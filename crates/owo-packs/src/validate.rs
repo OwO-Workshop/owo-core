@@ -1,0 +1,1416 @@
+use crate::audio::{
+    validate_audio_manifest, validate_opus_bytes, validate_tone_presets, validate_wav_bytes,
+};
+use crate::color::{check_palette_wcag_aa, parse_color, validate_shadow};
+use crate::error::PackError;
+use crate::fs_safe::{
+    audit_pack_tree_nofollow, open_dir_nofollow, read_rel_file_nofollow, root_entry_is_regular,
+    validate_safe_rel_path,
+};
+use crate::model::{
+    AudioPack, AudioRef, BiomeMode, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec, GearPack,
+    PackManifest, PropPack, PropRef, SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO,
+    SCHEMA_BIOME, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SPRITE,
+};
+use crate::png::{validate_png_bytes_named, validate_sprite_png_named};
+use crate::svg::{validate_svg_named, MAX_SVG_BYTES};
+use crate::{
+    ValidatedPack, MAX_DECODED_RGBA_BYTES, MAX_DELETE_HOLD_MS, MAX_OPUS_BYTES, MAX_TONES_BYTES,
+    MAX_WAV_BYTES, MIN_DELETE_HOLD_MS,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::Path;
+
+/// Maximum JSON manifest file size (1 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Maximum PNG file size read from disk (16 MiB).
+pub const MAX_PNG_FILE_BYTES: usize = MAX_DECODED_RGBA_BYTES as usize;
+/// Maximum animations per `owo.sprite.v1` descriptor.
+pub const MAX_ANIMATIONS: usize = 64;
+/// Maximum socket anchors per `owo.sprite.v1` descriptor.
+pub const MAX_SOCKETS: usize = 32;
+/// Maximum props inside a biome `rooms.props` array.
+pub const MAX_BIOME_PROPS: usize = 8;
+/// Maximum states in a `owo.prop-pack.v1` bounded FSM.
+pub const MAX_PROP_STATES: usize = 16;
+/// Maximum triggers in a `owo.prop-pack.v1` bounded FSM.
+pub const MAX_PROP_TRIGGERS: usize = 32;
+/// Maximum transition rate in a `owo.prop-pack.v1` bounded FSM.
+pub const MAX_PROP_TRANSITIONS_PER_SEC: u32 = 20;
+
+const PRIMARY_MANIFEST_FILES: &[&str] = &[
+    "biome.json",
+    "buddy.json",
+    "gear.json",
+    "prop.json",
+    "pack.json",
+];
+const STANDALONE_MANIFEST_FILES: &[&str] = &["audio.json", "sprite.json"];
+
+const OLED_COLOR_TOKENS: &[&str] = &[
+    "states.alert",
+    "states.happy",
+    "states.idle",
+    "states.thinking",
+    "states.working",
+    "brand.brass",
+    "brand.keycapGray",
+    "brand.starlight",
+];
+
+/// Single source of truth for forbidden URL schemes across manifests, paths, and SVGs.
+pub(crate) const FORBIDDEN_URL_SCHEMES: &[&str] = &[
+    "http://",
+    "https://",
+    "ftp://",
+    "ws://",
+    "wss://",
+    "file://",
+    "javascript:",
+    "vbscript:",
+    "data:",
+];
+
+/// Parses and validates a single JSON manifest string in memory.
+pub fn parse_manifest_str(json: &str, strict: bool) -> Result<PackManifest, PackError> {
+    parse_manifest_named("<memory>", json, strict)
+}
+
+/// Loads a pack directory in runtime forward-tolerant mode (`strict = false`).
+///
+/// Additive unknown JSON keys are preserved in `extra`, while all security, symlink,
+/// remote-URL, SVG, PNG, WCAG AA, `hold_ms`, audio, and FSM bounds remain fail-closed.
+pub fn load_pack(dir: &Path) -> Result<ValidatedPack, PackError> {
+    validate_pack(dir, false)
+}
+
+/// Validates a pack directory fail-closed (`strict = true` additionally rejects unknown keys).
+pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackError> {
+    let root_fd = open_dir_nofollow(dir)?;
+    audit_pack_tree_nofollow(root_fd.as_raw_fd(), dir)?;
+
+    let manifest_file = detect_manifest_file(root_fd.as_raw_fd(), dir)?;
+    let raw_str = read_utf8_rel_file(root_fd.as_raw_fd(), &manifest_file, MAX_MANIFEST_BYTES)?;
+
+    let manifest = parse_manifest_named(&manifest_file, &raw_str, strict)?;
+    let validated_assets = validate_pack_assets(root_fd.as_raw_fd(), &manifest, strict)?;
+
+    Ok(ValidatedPack {
+        kind: manifest.kind(),
+        manifest_file,
+        manifest,
+        validated_assets,
+    })
+}
+
+fn detect_manifest_file(root_fd: RawFd, dir: &Path) -> Result<String, PackError> {
+    for group in [PRIMARY_MANIFEST_FILES, STANDALONE_MANIFEST_FILES] {
+        let mut matches = Vec::new();
+        for &candidate in group {
+            if root_entry_is_regular(root_fd, candidate)? {
+                matches.push(candidate.to_owned());
+            }
+        }
+        match matches.len() {
+            1 => {
+                if let Some(found) = matches.pop() {
+                    return Ok(found);
+                }
+            }
+            2.. => {
+                return Err(PackError::AmbiguousManifest {
+                    dir: dir.display().to_string(),
+                    found: matches,
+                });
+            }
+            0 => {}
+        }
+    }
+    Err(PackError::MissingManifest {
+        dir: dir.display().to_string(),
+    })
+}
+
+fn parse_manifest_named(path: &str, json: &str, strict: bool) -> Result<PackManifest, PackError> {
+    let val: Value = serde_json::from_str(json).map_err(|e| PackError::InvalidJson {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })?;
+
+    // Unconditional security invariant: zero remote URLs anywhere in keys or values (even `extra`).
+    scan_json_for_remote_urls(path, &val)?;
+    // Reject explicit JSON `null` anywhere in strict mode, and on security/const fields always.
+    reject_disallowed_nulls(path, &val, strict)?;
+
+    let obj = val.as_object().ok_or_else(|| PackError::InvalidJson {
+        path: path.to_owned(),
+        message: "manifest root must be a JSON object".to_owned(),
+    })?;
+
+    let schema = match obj.get("schema") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(PackError::SchemaViolation {
+                field: format!("{path}.schema"),
+                reason: "schema must be a string".to_owned(),
+            });
+        }
+        None => None,
+    };
+
+    let manifest = match schema {
+        Some(SCHEMA_BIOME) => {
+            let parsed: BiomePack = decode_json_value(path, val)?;
+            validate_biome_manifest(&parsed, strict)?;
+            PackManifest::Biome(Box::new(parsed))
+        }
+        Some(SCHEMA_BUDDY) => {
+            let parsed: BuddyPersonality = decode_json_value(path, val)?;
+            validate_buddy_manifest(&parsed, strict)?;
+            PackManifest::Buddy(Box::new(parsed))
+        }
+        Some(SCHEMA_GEAR) => {
+            let parsed: GearPack = decode_json_value(path, val)?;
+            validate_gear_manifest(&parsed, strict)?;
+            PackManifest::Gear(Box::new(parsed))
+        }
+        Some(SCHEMA_PROP) => {
+            let parsed: PropPack = decode_json_value(path, val)?;
+            validate_prop_manifest(&parsed, strict)?;
+            PackManifest::Prop(Box::new(parsed))
+        }
+        Some(SCHEMA_AUDIO) => {
+            let parsed: AudioPack = decode_json_value(path, val)?;
+            validate_audio_manifest(&parsed, strict)?;
+            PackManifest::Audio(Box::new(parsed))
+        }
+        Some(SCHEMA_SPRITE)
+        | None
+            if schema == Some(SCHEMA_SPRITE)
+                || (obj.contains_key("sheet_path") && obj.contains_key("animations")) =>
+        {
+            let parsed: SpriteDescriptor = decode_json_value(path, val)?;
+            validate_sprite_manifest("sprite", &parsed, strict, false)?;
+            PackManifest::Sprite(Box::new(parsed))
+        }
+        Some(other) => {
+            return Err(PackError::UnsupportedSchema {
+                schema: other.to_owned(),
+            });
+        }
+        None => {
+            return Err(PackError::UnsupportedSchema {
+                schema: "<missing>".to_owned(),
+            });
+        }
+    };
+
+    Ok(manifest)
+}
+
+fn validate_pack_assets(
+    root_fd: RawFd,
+    manifest: &PackManifest,
+    strict: bool,
+) -> Result<usize, PackError> {
+    let mut count = 0usize;
+    match manifest {
+        PackManifest::Sprite(sprite) => {
+            validate_sprite_disk(root_fd, sprite)?;
+            count += 1;
+        }
+        PackManifest::Buddy(buddy) => {
+            validate_sprite_disk(root_fd, &buddy.sprite)?;
+            count += 1;
+        }
+        PackManifest::Gear(gear) => {
+            if let Some(sprite) = &gear.sprite {
+                validate_sprite_disk(root_fd, sprite)?;
+                count += 1;
+            } else if let Some(static_path) = &gear.static_path {
+                validate_visual_asset_disk(root_fd, static_path)?;
+                count += 1;
+            }
+        }
+        PackManifest::Prop(prop) => {
+            validate_sprite_disk(root_fd, &prop.sprite)?;
+            count += 1;
+        }
+        PackManifest::Audio(audio) => {
+            count += validate_audio_disk(root_fd, audio, strict)?;
+        }
+        PackManifest::Biome(biome) => {
+            count += validate_biome_disk(root_fd, biome, strict)?;
+        }
+    }
+    Ok(count)
+}
+
+fn validate_biome_disk(
+    root_fd: RawFd,
+    biome: &BiomePack,
+    strict: bool,
+) -> Result<usize, PackError> {
+    let mut count = 0usize;
+    if let Some(fs_cfg) = &biome.frame_style {
+        if let Some(pattern) = &fs_cfg.pattern {
+            count += validate_visual_or_json_asset_disk(root_fd, pattern, strict)?;
+        }
+    }
+    if let Some(icons) = &biome.icons {
+        for (_, slot_opt) in icons.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
+        }
+    }
+    if let Some(corners) = &biome.corner_ornaments {
+        for (_, slot_opt) in corners.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
+        }
+    }
+    if let Some(edges) = &biome.edge_decor {
+        for (_, slot_opt) in edges.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
+        }
+    }
+    if let Some(rooms) = &biome.rooms {
+        for (_, slot_opt) in rooms.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
+        }
+        if let Some(props) = &rooms.props {
+            for prop_ref in props {
+                match prop_ref {
+                    PropRef::Path(rel) => {
+                        let text = read_utf8_rel_file(root_fd, rel, MAX_MANIFEST_BYTES)?;
+                        let prop_manifest = parse_manifest_named(rel, &text, strict)?;
+                        match prop_manifest {
+                            PackManifest::Prop(prop) => {
+                                validate_sprite_disk(root_fd, &prop.sprite)?;
+                                count += 2;
+                            }
+                            _ => {
+                                return Err(PackError::SchemaViolation {
+                                    field: format!("rooms.props({rel})"),
+                                    reason: "referenced prop file must use schema owo.prop-pack.v1"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    PropRef::Inline(prop) => {
+                        validate_sprite_disk(root_fd, &prop.sprite)?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(DeleteFx::Path(rel)) = &biome.delete_fx {
+        let val = read_clean_json_rel_file(root_fd, rel, MAX_MANIFEST_BYTES, strict)?;
+        let spec: DeleteFxSpec = decode_json_value(rel, val)?;
+        validate_delete_fx_spec(&spec, strict)?;
+        count += 1;
+    }
+    if let Some(audio_ref) = &biome.audio {
+        match audio_ref {
+            AudioRef::Path(rel) => {
+                let text = read_utf8_rel_file(root_fd, rel, MAX_MANIFEST_BYTES)?;
+                let audio_manifest = parse_manifest_named(rel, &text, strict)?;
+                match audio_manifest {
+                    PackManifest::Audio(audio) => {
+                        count += 1 + validate_audio_disk(root_fd, &audio, strict)?;
+                    }
+                    _ => {
+                        return Err(PackError::SchemaViolation {
+                            field: format!("audio({rel})"),
+                            reason: "referenced audio file must use schema owo.audio-pack.v1"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+            AudioRef::Inline(audio) => {
+                count += validate_audio_disk(root_fd, audio, strict)?;
+            }
+        }
+    }
+    if let Some(skin) = &biome.speak_pill_skin {
+        if skin.ends_with(".json") {
+            read_clean_json_rel_file(root_fd, skin, MAX_MANIFEST_BYTES, strict)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn validate_visual_slot_disk(
+    root_fd: RawFd,
+    slot: &VisualSlot,
+    strict: bool,
+) -> Result<usize, PackError> {
+    match slot {
+        VisualSlot::Path(rel) => validate_visual_or_json_asset_disk(root_fd, rel, strict),
+        VisualSlot::Sprite(sprite) => {
+            validate_sprite_disk(root_fd, sprite)?;
+            Ok(1)
+        }
+    }
+}
+
+fn validate_visual_or_json_asset_disk(
+    root_fd: RawFd,
+    rel: &str,
+    strict: bool,
+) -> Result<usize, PackError> {
+    if rel.ends_with(".json") {
+        let val = read_clean_json_rel_file(root_fd, rel, MAX_MANIFEST_BYTES, strict)?;
+        let is_sprite = val.as_object().is_some_and(|obj| {
+            obj.get("schema").and_then(Value::as_str) == Some(SCHEMA_SPRITE)
+                || (obj.contains_key("sheet_path") && obj.contains_key("animations"))
+        });
+        if is_sprite {
+            let sprite: SpriteDescriptor = decode_json_value(rel, val)?;
+            validate_sprite_manifest(rel, &sprite, strict, false)?;
+            validate_sprite_disk(root_fd, &sprite)?;
+            return Ok(2);
+        }
+        return Ok(1);
+    }
+    validate_visual_asset_disk(root_fd, rel)?;
+    Ok(1)
+}
+
+fn validate_visual_asset_disk(root_fd: RawFd, rel: &str) -> Result<(), PackError> {
+    if rel.ends_with(".svg") {
+        let svg = read_utf8_rel_file(root_fd, rel, MAX_SVG_BYTES).map_err(|e| match e {
+            PackError::InvalidJson { path, message } => PackError::SvgSecurityViolation {
+                path,
+                reason: message,
+            },
+            other => other,
+        })?;
+        validate_svg_named(rel, &svg)?;
+        Ok(())
+    } else if rel.ends_with(".png") {
+        let bytes = read_rel_file_nofollow(root_fd, rel, MAX_PNG_FILE_BYTES)?;
+        validate_png_bytes_named(rel, &bytes)?;
+        Ok(())
+    } else {
+        Err(PackError::SchemaViolation {
+            field: rel.to_owned(),
+            reason: "unsupported visual asset extension".to_owned(),
+        })
+    }
+}
+
+fn validate_sprite_disk(root_fd: RawFd, sprite: &SpriteDescriptor) -> Result<(), PackError> {
+    let bytes = read_rel_file_nofollow(root_fd, &sprite.sheet_path, MAX_PNG_FILE_BYTES)?;
+    validate_sprite_png_named(&sprite.sheet_path, &bytes, sprite)?;
+    Ok(())
+}
+
+fn validate_audio_disk(
+    root_fd: RawFd,
+    audio: &AudioPack,
+    strict: bool,
+) -> Result<usize, PackError> {
+    let mut count = 0usize;
+    if let Some(sfx) = &audio.sfx {
+        for cue in sfx.values() {
+            let bytes = read_rel_file_nofollow(root_fd, &cue.path, MAX_WAV_BYTES as usize)?;
+            validate_wav_bytes(&cue.path, &bytes, cue.byte_len)?;
+            count += 1;
+        }
+    }
+    if let Some(ambient) = &audio.ambient {
+        for track in ambient.values() {
+            let bytes = read_rel_file_nofollow(root_fd, &track.path, MAX_OPUS_BYTES as usize)?;
+            validate_opus_bytes(&track.path, &bytes, track.byte_len)?;
+            count += 1;
+        }
+    }
+    if let Some(tones) = &audio.tones {
+        let bytes = read_rel_file_nofollow(root_fd, &tones.path, MAX_TONES_BYTES as usize)?;
+        let actual_len = bytes.len() as u64;
+        if actual_len != tones.byte_len {
+            return Err(PackError::AudioAssetInvalid {
+                path: tones.path.clone(),
+                reason: format!(
+                    "tones.json actual byte length {actual_len} does not match manifest byte_len {}",
+                    tones.byte_len
+                ),
+            });
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| PackError::AudioAssetInvalid {
+            path: tones.path.clone(),
+            reason: format!("tones.json is not valid UTF-8: {e}"),
+        })?;
+        let val: Value = serde_json::from_str(text).map_err(|e| PackError::AudioAssetInvalid {
+            path: tones.path.clone(),
+            reason: format!("tones.json is not valid JSON: {e}"),
+        })?;
+        if !val.is_object() {
+            return Err(PackError::AudioAssetInvalid {
+                path: tones.path.clone(),
+                reason: "tones.json root must be a JSON object".to_owned(),
+            });
+        }
+        scan_json_for_remote_urls(&tones.path, &val)?;
+        reject_disallowed_nulls(&tones.path, &val, strict)?;
+        let presets: BTreeMap<String, Vec<ToneStep>> =
+            serde_json::from_value(val).map_err(|e| PackError::AudioAssetInvalid {
+                path: tones.path.clone(),
+                reason: format!("tones.json must map preset names to tone step arrays: {e}"),
+            })?;
+        validate_tone_presets(&tones.path, &presets, strict)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn validate_sprite_manifest(
+    prefix: &str,
+    sprite: &SpriteDescriptor,
+    strict: bool,
+    buddy_local_only: bool,
+) -> Result<(), PackError> {
+    check_no_extra(prefix, &sprite.extra, strict)?;
+    if let Some(schema) = &sprite.schema {
+        if schema != SCHEMA_SPRITE {
+            return Err(PackError::UnsupportedSchema {
+                schema: schema.clone(),
+            });
+        }
+    }
+    validate_safe_rel_path(&format!("{prefix}.sheet_path"), &sprite.sheet_path)?;
+    if !has_nonempty_stem_with_ext(&sprite.sheet_path, ".png") {
+        return Err(PackError::SchemaViolation {
+            field: format!("{prefix}.sheet_path"),
+            reason: "sheet_path must have a non-empty stem ending in .png".to_owned(),
+        });
+    }
+    if buddy_local_only {
+        if sprite.sheet_path.contains('/') {
+            return Err(PackError::PathTraversal {
+                path: sprite.sheet_path.clone(),
+            });
+        }
+        if !is_valid_buddy_sheet_filename(&sprite.sheet_path) {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.sheet_path"),
+                reason: "buddy sheet_path must match ^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.png$"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let (min_dim, max_dim) = if buddy_local_only { (16, 256) } else { (8, 1024) };
+    if !(min_dim..=max_dim).contains(&sprite.frame_w) {
+        return Err(PackError::SchemaViolation {
+            field: format!("{prefix}.frame_w"),
+            reason: format!("frame_w {} must be {min_dim}..={max_dim}", sprite.frame_w),
+        });
+    }
+    if !(min_dim..=max_dim).contains(&sprite.frame_h) {
+        return Err(PackError::SchemaViolation {
+            field: format!("{prefix}.frame_h"),
+            reason: format!("frame_h {} must be {min_dim}..={max_dim}", sprite.frame_h),
+        });
+    }
+
+    if sprite.sockets.len() > MAX_SOCKETS {
+        return Err(PackError::SchemaViolation {
+            field: format!("{prefix}.sockets"),
+            reason: format!("socket count {} exceeds cap {MAX_SOCKETS}", sprite.sockets.len()),
+        });
+    }
+    let (min_sock, max_sock) = if buddy_local_only { (-16, 32) } else { (-64, 256) };
+    for (sock_name, pt) in &sprite.sockets {
+        if !is_ascii_slug(sock_name, 1, 32, false, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.sockets.{sock_name}"),
+                reason: "invalid socket name".to_owned(),
+            });
+        }
+        check_no_extra(&format!("{prefix}.sockets.{sock_name}"), &pt.extra, strict)?;
+        if !(min_sock..=max_sock).contains(&pt.x) || !(min_sock..=max_sock).contains(&pt.y) {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.sockets.{sock_name}"),
+                reason: format!("socket coordinates must be {min_sock}..={max_sock}"),
+            });
+        }
+    }
+
+    if sprite.animations.is_empty() || sprite.animations.len() > MAX_ANIMATIONS {
+        return Err(PackError::SchemaViolation {
+            field: format!("{prefix}.animations"),
+            reason: format!(
+                "animation count {} must be 1..={MAX_ANIMATIONS}",
+                sprite.animations.len()
+            ),
+        });
+    }
+    for (anim_name, anim) in &sprite.animations {
+        if !is_ascii_slug(anim_name, 1, 32, false, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.animations.{anim_name}"),
+                reason: "invalid animation name".to_owned(),
+            });
+        }
+        check_no_extra(
+            &format!("{prefix}.animations.{anim_name}"),
+            &anim.extra,
+            strict,
+        )?;
+        if anim.row > 255 {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.animations.{anim_name}.row"),
+                reason: "row must be 0..=255".to_owned(),
+            });
+        }
+        if anim.frames == 0 || anim.frames > 256 {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.animations.{anim_name}.frames"),
+                reason: "frames must be 1..=256".to_owned(),
+            });
+        }
+        if !anim.fps.is_finite() || !(0.5..=60.0).contains(&anim.fps) {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.animations.{anim_name}.fps"),
+                reason: "fps must be 0.5..=60.0".to_owned(),
+            });
+        }
+        if let Some(fb) = &anim.fallback {
+            if !is_ascii_slug(fb, 1, 32, false, b"_-") || !sprite.animations.contains_key(fb) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.animations.{anim_name}.fallback"),
+                    reason: format!("fallback '{fb}' missing from animations"),
+                });
+            }
+        }
+        if let Some(luma) = anim.luma_scale {
+            if !luma.is_finite() || !(0.0..=1.0).contains(&luma) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.animations.{anim_name}.luma_scale"),
+                    reason: "luma_scale must be 0.0..=1.0".to_owned(),
+                });
+            }
+        }
+        if let Some(bob) = &anim.bob {
+            if bob.is_empty() || bob.len() > 256 || bob.len() > anim.frames as usize {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.animations.{anim_name}.bob"),
+                    reason: format!(
+                        "bob length {} must be 1..={}",
+                        bob.len(),
+                        anim.frames.min(256)
+                    ),
+                });
+            }
+            for (idx, step) in bob.iter().enumerate() {
+                check_no_extra(
+                    &format!("{prefix}.animations.{anim_name}.bob[{idx}]"),
+                    &step.extra,
+                    strict,
+                )?;
+                if !(-8..=8).contains(&step.dx) || !(-8..=8).contains(&step.dy) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.animations.{anim_name}.bob[{idx}]"),
+                        reason: "bob dx/dy must be -8..=8".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackError> {
+    check_no_extra("biome", &biome.extra, strict)?;
+    if !is_ascii_slug(&biome.id, 2, 32, true, b"_-") {
+        return Err(PackError::SchemaViolation {
+            field: "biome.id".to_owned(),
+            reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
+        });
+    }
+    let name_len = biome.name.chars().count();
+    if name_len == 0 || name_len > 48 {
+        return Err(PackError::SchemaViolation {
+            field: "biome.name".to_owned(),
+            reason: "length must be 1..=48".to_owned(),
+        });
+    }
+
+    let p = &biome.palette;
+    check_no_extra("biome.palette", &p.extra, strict)?;
+    for (field, val) in [
+        ("palette.bg", p.bg.as_str()),
+        ("palette.surface", p.surface.as_str()),
+        ("palette.chrome", p.chrome.as_str()),
+        ("palette.border", p.border.as_str()),
+        ("palette.accent", p.accent.as_str()),
+        ("palette.glow", p.glow.as_str()),
+        ("palette.text", p.text.as_str()),
+        ("palette.muted", p.muted.as_str()),
+    ] {
+        parse_color(field, val)?;
+    }
+    for (field, opt) in [
+        ("palette.accent2", &p.accent2),
+        ("palette.panel2", &p.panel2),
+        ("palette.ok", &p.ok),
+        ("palette.warn", &p.warn),
+        ("palette.err", &p.err),
+        ("palette.idle", &p.idle),
+        ("palette.drag", &p.drag),
+        ("palette.scrollbar_thumb", &p.scrollbar_thumb),
+    ] {
+        if let Some(val) = opt {
+            parse_color(field, val)?;
+        }
+    }
+    if let Some(shadow) = &p.shadow {
+        validate_shadow("palette.shadow", shadow)?;
+    }
+    if let Some(track) = &p.scrollbar_track {
+        if track != "transparent" {
+            parse_color("palette.scrollbar_track", track)?;
+        }
+    }
+    check_palette_wcag_aa(&p.text, &p.bg, &p.surface, &p.chrome)?;
+
+    if let Some(fs_cfg) = &biome.frame_style {
+        check_no_extra("biome.frame_style", &fs_cfg.extra, strict)?;
+        if let Some(bw) = fs_cfg.border_width {
+            if !(1..=4).contains(&bw) {
+                return Err(PackError::SchemaViolation {
+                    field: "frame_style.border_width".to_owned(),
+                    reason: "must be 1..=4".to_owned(),
+                });
+            }
+        }
+        if let Some(br) = fs_cfg.border_radius {
+            if br > 4 {
+                return Err(PackError::SchemaViolation {
+                    field: "frame_style.border_radius".to_owned(),
+                    reason: "must be 0..=4".to_owned(),
+                });
+            }
+            if biome.mode == BiomeMode::Pixel && br != 0 {
+                return Err(PackError::SchemaViolation {
+                    field: "frame_style.border_radius".to_owned(),
+                    reason: "pixel mode requires border_radius == 0".to_owned(),
+                });
+            }
+        }
+        if let Some(pattern) = &fs_cfg.pattern {
+            validate_visual_or_json_path("frame_style.pattern", pattern)?;
+        }
+    }
+
+    if let Some(icons) = &biome.icons {
+        check_no_extra("biome.icons", &icons.extra, strict)?;
+        for (field, slot_opt) in icons.named_slots() {
+            if let Some(slot) = slot_opt {
+                validate_visual_slot(field, slot, strict)?;
+            }
+        }
+    }
+    if let Some(corners) = &biome.corner_ornaments {
+        check_no_extra("biome.corner_ornaments", &corners.extra, strict)?;
+        for (field, slot_opt) in corners.named_slots() {
+            if let Some(slot) = slot_opt {
+                validate_visual_slot(field, slot, strict)?;
+            }
+        }
+    }
+    if let Some(edges) = &biome.edge_decor {
+        check_no_extra("biome.edge_decor", &edges.extra, strict)?;
+        for (field, slot_opt) in edges.named_slots() {
+            if let Some(slot) = slot_opt {
+                validate_visual_slot(field, slot, strict)?;
+            }
+        }
+    }
+    if let Some(rooms) = &biome.rooms {
+        check_no_extra("biome.rooms", &rooms.extra, strict)?;
+        for (field, slot_opt) in rooms.named_slots() {
+            if let Some(slot) = slot_opt {
+                validate_visual_slot(field, slot, strict)?;
+            }
+        }
+        if let Some(props) = &rooms.props {
+            if props.len() > MAX_BIOME_PROPS {
+                return Err(PackError::FsmCapViolation {
+                    field: "rooms.props".to_owned(),
+                    reason: format!("prop count {} exceeds cap {MAX_BIOME_PROPS}", props.len()),
+                });
+            }
+            for (idx, prop_ref) in props.iter().enumerate() {
+                match prop_ref {
+                    PropRef::Path(p) => validate_json_rel_path(&format!("rooms.props[{idx}]"), p)?,
+                    PropRef::Inline(prop) => validate_prop_manifest(prop, strict)?,
+                }
+            }
+        }
+    }
+
+    if let Some(fx) = &biome.backdrop_fx {
+        check_no_extra("biome.backdrop_fx", &fx.extra, strict)?;
+        if let Some(density) = fx.density {
+            if density > 100 {
+                return Err(PackError::SchemaViolation {
+                    field: "backdrop_fx.density".to_owned(),
+                    reason: "must be 0..=100".to_owned(),
+                });
+            }
+        }
+        if let Some(color) = &fx.color {
+            parse_color("backdrop_fx.color", color)?;
+        }
+        if let Some(speed) = fx.speed {
+            if !speed.is_finite() || !(0.1..=5.0).contains(&speed) {
+                return Err(PackError::SchemaViolation {
+                    field: "backdrop_fx.speed".to_owned(),
+                    reason: "must be 0.1..=5.0".to_owned(),
+                });
+            }
+        }
+    }
+
+    if let Some(dfx) = &biome.delete_fx {
+        match dfx {
+            DeleteFx::Path(p) => validate_json_rel_path("biome.delete_fx", p)?,
+            DeleteFx::Inline(spec) => validate_delete_fx_spec(spec, strict)?,
+        }
+    }
+
+    if let Some(audio_ref) = &biome.audio {
+        match audio_ref {
+            AudioRef::Path(p) => validate_json_rel_path("biome.audio", p)?,
+            AudioRef::Inline(audio) => validate_audio_manifest(audio, strict)?,
+        }
+    }
+
+    if let Some(hat) = &biome.biome_auto_hat {
+        if !is_ascii_slug(hat, 1, 32, true, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: "biome.biome_auto_hat".to_owned(),
+                reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
+            });
+        }
+    }
+
+    if let Some(skin) = &biome.speak_pill_skin {
+        if !matches!(skin.as_str(), "pixel" | "enterprise" | "minimal") {
+            validate_json_rel_path("biome.speak_pill_skin", skin)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_delete_fx_spec(spec: &DeleteFxSpec, strict: bool) -> Result<(), PackError> {
+    check_no_extra("delete_fx", &spec.extra, strict)?;
+    if spec.hold_ms < MIN_DELETE_HOLD_MS {
+        return Err(PackError::DeleteHoldTooShort {
+            hold_ms: spec.hold_ms,
+            min_ms: MIN_DELETE_HOLD_MS,
+        });
+    }
+    if spec.hold_ms > MAX_DELETE_HOLD_MS {
+        return Err(PackError::SchemaViolation {
+            field: "delete_fx.hold_ms".to_owned(),
+            reason: format!("hold_ms {} exceeds max {MAX_DELETE_HOLD_MS}", spec.hold_ms),
+        });
+    }
+    if let Some(preset) = &spec.preset {
+        let len = preset.chars().count();
+        if len == 0 || len > 32 {
+            return Err(PackError::SchemaViolation {
+                field: "delete_fx.preset".to_owned(),
+                reason: "length must be 1..=32".to_owned(),
+            });
+        }
+    }
+    if let Some(easing) = &spec.easing {
+        let len = easing.chars().count();
+        if len == 0 || len > 32 {
+            return Err(PackError::SchemaViolation {
+                field: "delete_fx.easing".to_owned(),
+                reason: "length must be 1..=32".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_buddy_manifest(buddy: &BuddyPersonality, strict: bool) -> Result<(), PackError> {
+    check_no_extra("buddy", &buddy.extra, strict)?;
+    if !is_ascii_slug(&buddy.id, 2, 32, false, b"_") {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.id".to_owned(),
+            reason: "must match ^[a-z][a-z0-9_]{1,31}$".to_owned(),
+        });
+    }
+    let label_len = buddy.label.chars().count();
+    if label_len == 0 || label_len > 24 {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.label".to_owned(),
+            reason: "length must be 1..=24".to_owned(),
+        });
+    }
+    let trait_len = buddy.trait_label.chars().count();
+    if !(2..=24).contains(&trait_len) {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.trait".to_owned(),
+            reason: "length must be 2..=24".to_owned(),
+        });
+    }
+    let bio_len = buddy.bio.chars().count();
+    if !(4..=72).contains(&bio_len) || has_line_breaks_or_tab(&buddy.bio) {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.bio".to_owned(),
+            reason: "single-line bio length must be 4..=72".to_owned(),
+        });
+    }
+    if let Some(vp) = &buddy.voice_prompt {
+        let vp_len = vp.chars().count();
+        if !(4..=280).contains(&vp_len) {
+            return Err(PackError::SchemaViolation {
+                field: "buddy.voice_prompt".to_owned(),
+                reason: format!("voice_prompt length {vp_len} must be 4..=280"),
+            });
+        }
+    }
+    if let Some(expr) = &buddy.face_expression {
+        let expr_len = expr.chars().count();
+        if !(3..=9).contains(&expr_len) {
+            return Err(PackError::SchemaViolation {
+                field: "buddy.face_expression".to_owned(),
+                reason: "length must be 3..=9".to_owned(),
+            });
+        }
+    }
+
+    validate_sprite_manifest("buddy.sprite", &buddy.sprite, strict, true)?;
+
+    check_no_extra("buddy.pace", &buddy.pace.extra, strict)?;
+    if !buddy.pace.speed.is_finite() || !(0.5..=1.75).contains(&buddy.pace.speed) {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.pace.speed".to_owned(),
+            reason: "must be 0.5..=1.75".to_owned(),
+        });
+    }
+    if !buddy.pace.nap_chance.is_finite() || !(0.0..=0.6).contains(&buddy.pace.nap_chance) {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.pace.nap_chance".to_owned(),
+            reason: "must be 0.0..=0.6".to_owned(),
+        });
+    }
+
+    check_no_extra("buddy.quips", &buddy.quips.extra, strict)?;
+    validate_quip_list("buddy.quips.idle", &buddy.quips.idle)?;
+    validate_quip_list("buddy.quips.work", &buddy.quips.work)?;
+    validate_quip_list("buddy.quips.react", &buddy.quips.react)?;
+    if let Some(alert) = &buddy.quips.alert {
+        validate_quip_list("buddy.quips.alert", alert)?;
+    }
+
+    if let Some(pairing) = &buddy.pairing {
+        check_no_extra("buddy.pairing", &pairing.extra, strict)?;
+        if let Some(hat) = &pairing.hat {
+            if !is_ascii_slug(hat, 1, 32, true, b"_-") {
+                return Err(PackError::SchemaViolation {
+                    field: "buddy.pairing.hat".to_owned(),
+                    reason: "invalid slug".to_owned(),
+                });
+            }
+        }
+        if let Some(acc) = &pairing.accessory {
+            if !is_ascii_slug(acc, 1, 32, true, b"_-") {
+                return Err(PackError::SchemaViolation {
+                    field: "buddy.pairing.accessory".to_owned(),
+                    reason: "invalid slug".to_owned(),
+                });
+            }
+        }
+    }
+
+    if let Some(oled) = &buddy.oled {
+        check_no_extra("buddy.oled", &oled.extra, strict)?;
+        if let Some(tok) = &oled.color_token {
+            if !OLED_COLOR_TOKENS.contains(&tok.as_str()) {
+                return Err(PackError::SchemaViolation {
+                    field: "buddy.oled.color_token".to_owned(),
+                    reason: format!("unknown OLED token '{tok}'"),
+                });
+            }
+        }
+        if let Some(hex) = &oled.accent_hex {
+            if hex.len() != 7
+                || !hex.starts_with('#')
+                || !hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(PackError::InvalidColor {
+                    field: "buddy.oled.accent_hex".to_owned(),
+                    value: hex.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_gear_manifest(gear: &GearPack, strict: bool) -> Result<(), PackError> {
+    check_no_extra("gear", &gear.extra, strict)?;
+    if !is_ascii_slug(&gear.id, 1, 32, true, b"_-") {
+        return Err(PackError::SchemaViolation {
+            field: "gear.id".to_owned(),
+            reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
+        });
+    }
+    let label_len = gear.label.chars().count();
+    if label_len == 0 || label_len > 32 {
+        return Err(PackError::SchemaViolation {
+            field: "gear.label".to_owned(),
+            reason: "length must be 1..=32".to_owned(),
+        });
+    }
+    if !is_ascii_slug(&gear.slot, 1, 32, true, b"_-") {
+        return Err(PackError::SchemaViolation {
+            field: "gear.slot".to_owned(),
+            reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
+        });
+    }
+    if let Some(socket) = &gear.socket {
+        if !is_ascii_slug(socket, 1, 32, false, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: "gear.socket".to_owned(),
+                reason: "invalid socket name".to_owned(),
+            });
+        }
+    }
+    if let Some(z) = gear.z_order {
+        if !(-10..=20).contains(&z) {
+            return Err(PackError::SchemaViolation {
+                field: "gear.z_order".to_owned(),
+                reason: "must be -10..=20".to_owned(),
+            });
+        }
+    }
+    if let Some(off) = &gear.offset {
+        check_no_extra("gear.offset", &off.extra, strict)?;
+        if !(-16..=16).contains(&off.dx) || !(-16..=16).contains(&off.dy) {
+            return Err(PackError::SchemaViolation {
+                field: "gear.offset".to_owned(),
+                reason: "dx/dy must be -16..=16".to_owned(),
+            });
+        }
+    }
+
+    match (&gear.static_path, &gear.sprite) {
+        (Some(path), None) => {
+            validate_safe_rel_path("gear.static_path", path)?;
+            if !(has_nonempty_stem_with_ext(path, ".svg")
+                || has_nonempty_stem_with_ext(path, ".png"))
+            {
+                return Err(PackError::SchemaViolation {
+                    field: "gear.static_path".to_owned(),
+                    reason: "static_path must have a non-empty stem ending in .svg or .png"
+                        .to_owned(),
+                });
+            }
+        }
+        (None, Some(sprite)) => {
+            validate_sprite_manifest("gear.sprite", sprite, strict, false)?;
+        }
+        (Some(_), Some(_)) => {
+            return Err(PackError::SchemaViolation {
+                field: "gear".to_owned(),
+                reason: "cannot declare both static_path and sprite (oneOf)".to_owned(),
+            });
+        }
+        (None, None) => {
+            return Err(PackError::SchemaViolation {
+                field: "gear".to_owned(),
+                reason: "must declare either static_path or sprite".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError> {
+    check_no_extra("prop", &prop.extra, strict)?;
+    if prop.schema != SCHEMA_PROP {
+        return Err(PackError::UnsupportedSchema {
+            schema: prop.schema.clone(),
+        });
+    }
+    if !is_ascii_slug(&prop.id, 2, 32, true, b"_-") {
+        return Err(PackError::SchemaViolation {
+            field: "prop.id".to_owned(),
+            reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
+        });
+    }
+    let name_len = prop.name.chars().count();
+    if name_len == 0 || name_len > 48 {
+        return Err(PackError::SchemaViolation {
+            field: "prop.name".to_owned(),
+            reason: "length must be 1..=48".to_owned(),
+        });
+    }
+    validate_sprite_manifest("prop.sprite", &prop.sprite, strict, false)?;
+
+    if let Some(rate) = prop.max_transitions_per_sec {
+        if rate == 0 || rate > MAX_PROP_TRANSITIONS_PER_SEC {
+            return Err(PackError::FsmCapViolation {
+                field: "prop.max_transitions_per_sec".to_owned(),
+                reason: format!("rate {rate} must be 1..={MAX_PROP_TRANSITIONS_PER_SEC}"),
+            });
+        }
+    }
+    if prop.states.is_empty() || prop.states.len() > MAX_PROP_STATES {
+        return Err(PackError::FsmCapViolation {
+            field: "prop.states".to_owned(),
+            reason: format!("state count {} must be 1..={MAX_PROP_STATES}", prop.states.len()),
+        });
+    }
+    if !is_ascii_slug(&prop.initial_state, 1, 32, false, b"_-")
+        || !prop.states.contains_key(&prop.initial_state)
+    {
+        return Err(PackError::FsmReferenceInvalid {
+            field: "prop.initial_state".to_owned(),
+            reason: format!("initial_state '{}' missing from states", prop.initial_state),
+        });
+    }
+
+    for (state_name, state) in &prop.states {
+        if !is_ascii_slug(state_name, 1, 32, false, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: format!("prop.states.{state_name}"),
+                reason: "invalid state name".to_owned(),
+            });
+        }
+        check_no_extra(&format!("prop.states.{state_name}"), &state.extra, strict)?;
+        if !prop.sprite.animations.contains_key(&state.animation) {
+            return Err(PackError::FsmReferenceInvalid {
+                field: format!("prop.states.{state_name}.animation"),
+                reason: format!(
+                    "animation '{}' missing from sprite.animations",
+                    state.animation
+                ),
+            });
+        }
+        if let Some(quip) = &state.quip {
+            let len = quip.chars().count();
+            if !(2..=40).contains(&len) || has_line_breaks_or_tab(quip) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("prop.states.{state_name}.quip"),
+                    reason: "single-line quip length must be 2..=40".to_owned(),
+                });
+            }
+        }
+        if let Some(cue) = &state.audio_cue {
+            if !is_ascii_slug(cue, 1, 64, true, b"_.-") {
+                return Err(PackError::SchemaViolation {
+                    field: format!("prop.states.{state_name}.audio_cue"),
+                    reason: "invalid audio_cue identifier".to_owned(),
+                });
+            }
+        }
+        if let Some(auto) = &state.auto_next {
+            check_no_extra(
+                &format!("prop.states.{state_name}.auto_next"),
+                &auto.extra,
+                strict,
+            )?;
+            if !prop.states.contains_key(&auto.to) {
+                return Err(PackError::FsmReferenceInvalid {
+                    field: format!("prop.states.{state_name}.auto_next.to"),
+                    reason: format!("target state '{}' missing from states", auto.to),
+                });
+            }
+            if !(100..=60_000).contains(&auto.after_ms) {
+                return Err(PackError::FsmCapViolation {
+                    field: format!("prop.states.{state_name}.auto_next.after_ms"),
+                    reason: "after_ms must be 100..=60000".to_owned(),
+                });
+            }
+        }
+    }
+
+    if prop.triggers.is_empty() || prop.triggers.len() > MAX_PROP_TRIGGERS {
+        return Err(PackError::FsmCapViolation {
+            field: "prop.triggers".to_owned(),
+            reason: format!(
+                "trigger count {} must be 1..={MAX_PROP_TRIGGERS}",
+                prop.triggers.len()
+            ),
+        });
+    }
+    for (idx, trig) in prop.triggers.iter().enumerate() {
+        check_no_extra(&format!("prop.triggers[{idx}]"), &trig.extra, strict)?;
+        if trig.from != "*" && !prop.states.contains_key(&trig.from) {
+            return Err(PackError::FsmReferenceInvalid {
+                field: format!("prop.triggers[{idx}].from"),
+                reason: format!("source state '{}' missing from states", trig.from),
+            });
+        }
+        if !prop.states.contains_key(&trig.to) {
+            return Err(PackError::FsmReferenceInvalid {
+                field: format!("prop.triggers[{idx}].to"),
+                reason: format!("target state '{}' missing from states", trig.to),
+            });
+        }
+        if let Some(cue) = &trig.audio_cue {
+            if !is_ascii_slug(cue, 1, 64, true, b"_.-") {
+                return Err(PackError::SchemaViolation {
+                    field: format!("prop.triggers[{idx}].audio_cue"),
+                    reason: "invalid audio_cue identifier".to_owned(),
+                });
+            }
+        }
+        if let Some(cd) = trig.cooldown_ms {
+            if cd > 60_000 {
+                return Err(PackError::FsmCapViolation {
+                    field: format!("prop.triggers[{idx}].cooldown_ms"),
+                    reason: "cooldown_ms must be 0..=60000".to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_visual_slot(field: &str, slot: &VisualSlot, strict: bool) -> Result<(), PackError> {
+    match slot {
+        VisualSlot::Path(p) => validate_visual_or_json_path(field, p),
+        VisualSlot::Sprite(sprite) => validate_sprite_manifest(field, sprite, strict, false),
+    }
+}
+
+fn validate_visual_or_json_path(field: &str, path: &str) -> Result<(), PackError> {
+    validate_safe_rel_path(field, path)?;
+    if !(has_nonempty_stem_with_ext(path, ".svg")
+        || has_nonempty_stem_with_ext(path, ".png")
+        || has_nonempty_stem_with_ext(path, ".json"))
+    {
+        return Err(PackError::SchemaViolation {
+            field: field.to_owned(),
+            reason: "path must have a non-empty stem ending in .svg, .png, or .json".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_json_rel_path(field: &str, path: &str) -> Result<(), PackError> {
+    validate_safe_rel_path(field, path)?;
+    if !has_nonempty_stem_with_ext(path, ".json") {
+        return Err(PackError::SchemaViolation {
+            field: field.to_owned(),
+            reason: "path must have a non-empty stem ending in .json".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_quip_list(field: &str, list: &[String]) -> Result<(), PackError> {
+    if list.is_empty() || list.len() > 8 {
+        return Err(PackError::SchemaViolation {
+            field: field.to_owned(),
+            reason: "quip list must have 1..=8 entries".to_owned(),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for item in list {
+        let len = item.chars().count();
+        if !(2..=40).contains(&len) || has_line_breaks_or_tab(item) {
+            return Err(PackError::SchemaViolation {
+                field: field.to_owned(),
+                reason: "quip must be single-line and 2..=40 chars".to_owned(),
+            });
+        }
+        if !seen.insert(item.as_str()) {
+            return Err(PackError::SchemaViolation {
+                field: field.to_owned(),
+                reason: format!("duplicate quip '{item}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_utf8_rel_file(root_fd: RawFd, rel: &str, max_bytes: usize) -> Result<String, PackError> {
+    let bytes = read_rel_file_nofollow(root_fd, rel, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| PackError::InvalidJson {
+        path: rel.to_owned(),
+        message: format!("file is not valid UTF-8: {e}"),
+    })
+}
+
+fn read_clean_json_rel_file(
+    root_fd: RawFd,
+    rel: &str,
+    max_bytes: usize,
+    strict: bool,
+) -> Result<Value, PackError> {
+    let text = read_utf8_rel_file(root_fd, rel, max_bytes)?;
+    let val: Value = serde_json::from_str(&text).map_err(|e| PackError::InvalidJson {
+        path: rel.to_owned(),
+        message: e.to_string(),
+    })?;
+    scan_json_for_remote_urls(rel, &val)?;
+    reject_disallowed_nulls(rel, &val, strict)?;
+    Ok(val)
+}
+
+fn decode_json_value<T: DeserializeOwned>(path: &str, val: Value) -> Result<T, PackError> {
+    serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })
+}
+
+fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackError> {
+    match val {
+        Value::String(s) => check_string_no_remote_url(location, s)?,
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                scan_json_for_remote_urls(&format!("{location}[{idx}]"), item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                check_string_no_remote_url(&format!("{location}.<key>"), k)?;
+                scan_json_for_remote_urls(&format!("{location}.{k}"), v)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+fn check_string_no_remote_url(location: &str, s: &str) -> Result<(), PackError> {
+    let lower = s.to_ascii_lowercase();
+    for scheme in FORBIDDEN_URL_SCHEMES {
+        if lower.contains(scheme) {
+            return Err(PackError::RemoteUrlForbidden {
+                location: location.to_owned(),
+                value: s.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// None of the six OwO v2 pack schemas allow JSON `null`. In strict mode, reject `null` anywhere;
+/// in runtime mode, reject `null` on security-critical / const fields so `"default_enabled": null`
+/// or `"schema": null` can never silently deserialize as `None`.
+fn reject_disallowed_nulls(location: &str, val: &Value, strict: bool) -> Result<(), PackError> {
+    const ALWAYS_NON_NULL_KEYS: &[&str] = &[
+        "schema",
+        "default_enabled",
+        "respect_speak_mute",
+        "delete_fx",
+        "frame_style",
+        "palette",
+        "sprite",
+    ];
+    match val {
+        Value::Null if strict => Err(PackError::SchemaViolation {
+            field: location.to_owned(),
+            reason: "null value is disallowed by OwO v2 pack schemas".to_owned(),
+        }),
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_disallowed_nulls(&format!("{location}[{idx}]"), item, strict)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child = format!("{location}.{k}");
+                if v.is_null() && (strict || ALWAYS_NON_NULL_KEYS.contains(&k.as_str())) {
+                    return Err(PackError::SchemaViolation {
+                        field: child,
+                        reason: "null value is disallowed by OwO v2 pack schemas".to_owned(),
+                    });
+                }
+                reject_disallowed_nulls(&child, v, strict)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn check_no_extra(
+    path: &str,
+    extra: &BTreeMap<String, Value>,
+    strict: bool,
+) -> Result<(), PackError> {
+    if strict {
+        if let Some(first_key) = extra.keys().next() {
+            return Err(PackError::UnknownField {
+                path: path.to_owned(),
+                field: first_key.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_nonempty_stem_with_ext(path: &str, ext: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    leaf.strip_suffix(ext).is_some_and(|stem| !stem.is_empty())
+}
+
+fn is_valid_buddy_sheet_filename(path: &str) -> bool {
+    let Some(stem) = path.strip_suffix(".png") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+pub(crate) fn is_ascii_slug(
+    s: &str,
+    min: usize,
+    max: usize,
+    digit_start: bool,
+    extra: &[u8],
+) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < min || bytes.len() > max {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || (digit_start && bytes[0].is_ascii_digit());
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(b))
+}
+
+fn has_line_breaks_or_tab(s: &str) -> bool {
+    s.contains('\r') || s.contains('\n') || s.contains('\t')
+}
