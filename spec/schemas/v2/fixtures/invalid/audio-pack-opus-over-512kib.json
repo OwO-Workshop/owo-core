@@ -1,0 +1,12 @@
+{
+  "schema": "owo.audio-pack.v1",
+  "id": "oversized-opus",
+  "name": "Oversized Opus",
+  "ambient": {
+    "wind": {
+      "path": "ambient/wind.ogg",
+      "codec": "opus",
+      "byte_len": 524289
+    }
+  }
+}

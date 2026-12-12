@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/buddy-personality.schema.json",
+  "title": "OwO Buddy Personality (owo.buddy-personality.v1)",
+  "description": "Fail-closed local-only 1-file personality and owo.sprite.v1 contract for built-in and custom buddies at ~/.owo/buddy/global/buddies/<id>/buddy.json (zero cross-buddy borrowing, voice_prompt <= 280 chars, open-slug gear pairing).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "label",
+    "trait",
+    "bio",
+    "sprite",
+    "pace",
+    "quips"
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.buddy-personality.v1",
+      "description": "Contract identifier. Must be 'owo.buddy-personality.v1'."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,31}$",
+      "description": "Unique lowercase slug matching the parent directory name under ~/.owo/buddy/global/buddies/<id>/."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "description": "Human-readable display name shown in Dressing Room, Helper Hallway, and AMOLED header."
+    },
+    "trait": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 24,
+      "description": "Short 2-word archetype badge (e.g. 'Snappy Guard', 'Speedrunner')."
+    },
+    "bio": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 72,
+      "description": "Single-line personality bio displayed in the Dressing Room."
+    },
+    "voice_prompt": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 280,
+      "description": "Optional concise system-voice hint (<= 280 chars) fed exclusively to optional LocalLlm; ignored by CodeBrain."
+    },
+    "face_expression": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 9,
+      "default": "o w o",
+      "description": "Compact ASCII/kaomoji fallback for narrow status bars and 1-line hardware headers."
+    },
+    "sprite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sheet_path",
+        "frame_w",
+        "frame_h",
+        "animations"
+      ],
+      "description": "Local-only owo.sprite.v1 descriptor (full RGBA32 default; no external URLs, no path traversal, zero cross-buddy borrowing).",
+      "properties": {
+        "sheet_path": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.png$",
+          "default": "sheet.png",
+          "description": "Filename inside the buddy directory (canonical: 'sheet.png'; no subdirectories or traversal)."
+        },
+        "frame_w": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 256,
+          "default": 64
+        },
+        "frame_h": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 256,
+          "default": 64
+        },
+        "silhouette_tint": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional 2-color silhouette tint mode (false = full RGBA32 default for GPUI & RGB565 AMOLED)."
+        },
+        "sockets": {
+          "type": "object",
+          "description": "Named logical 16x16 anchor points for open-slug gear (hat, eyes, ears, neck, back, aura).",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x",
+              "y"
+            ],
+            "properties": {
+              "x": {
+                "type": "integer",
+                "minimum": -16,
+                "maximum": 32
+              },
+              "y": {
+                "type": "integer",
+                "minimum": -16,
+                "maximum": 32
+              }
+            }
+          }
+        },
+        "animations": {
+          "$ref": "sprite.schema.json#/$defs/animationMap"
+        }
+      }
+    },
+    "pace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "speed",
+        "nap_chance"
+      ],
+      "description": "Autonomous Pet Habitat movement and napping weights.",
+      "properties": {
+        "speed": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.75,
+          "description": "Horizontal patrol speed multiplier applied to the 3.5px/tick base step."
+        },
+        "nap_chance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.6,
+          "description": "Probability [0.0..0.6] of entering Snoozing on an open-floor rest stop."
+        }
+      }
+    },
+    "quips": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "idle",
+        "work",
+        "react"
+      ],
+      "description": "Short, single-line micro-copy pools (1..8 entries per bucket, <= 40 chars each).",
+      "properties": {
+        "idle": {
+          "$ref": "#/$defs/quipList"
+        },
+        "work": {
+          "$ref": "#/$defs/quipList"
+        },
+        "react": {
+          "$ref": "#/$defs/quipList"
+        },
+        "alert": {
+          "$ref": "#/$defs/quipList"
+        }
+      }
+    },
+    "pairing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional default Dressing Room open-slug gear recommendation (resolving under ~/.owo/buddy/global/gear/<slot>/<id>/).",
+      "properties": {
+        "hat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "default": "auto"
+        },
+        "accessory": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "default": "none"
+        }
+      }
+    },
+    "oled": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Hardware AMOLED accent token and color metadata.",
+      "properties": {
+        "color_token": {
+          "type": "string",
+          "enum": [
+            "states.alert",
+            "states.happy",
+            "states.idle",
+            "states.thinking",
+            "states.working",
+            "brand.brass",
+            "brand.keycapGray",
+            "brand.starlight"
+          ]
+        },
+        "accent_hex": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "quipList": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 40,
+        "pattern": "^[^\\r\\n\\t]+$"
+      }
+    }
+  }
+}

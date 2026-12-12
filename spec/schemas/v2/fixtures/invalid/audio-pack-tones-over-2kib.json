@@ -1,0 +1,9 @@
+{
+  "schema": "owo.audio-pack.v1",
+  "id": "oversized-tones",
+  "name": "Oversized Tones",
+  "tones": {
+    "path": "tones.json",
+    "byte_len": 2049
+  }
+}

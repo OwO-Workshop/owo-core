@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/gear-pack.schema.json",
+  "title": "OwO Open-Slug Gear Pack (owo.gear-pack.v1)",
+  "description": "Open-slug buddy gear descriptor (~/.owo/buddy/global/gear/<slot>/<id>/) supporting static shorthand or animated owo.sprite.v1 strips attached to named buddy sockets.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "label",
+    "slot"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "sprite"
+      ]
+    },
+    {
+      "required": [
+        "static_path"
+      ]
+    }
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.gear-pack.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Open lowercase gear slug matching the directory name."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "slot": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Open-slug gear slot (e.g. hat, accessory, eyes, ears, neck, back, aura)."
+    },
+    "socket": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+      "description": "Target buddy socket anchor name on the 16x16 logical grid."
+    },
+    "z_order": {
+      "type": "integer",
+      "minimum": -10,
+      "maximum": 20
+    },
+    "silhouette_tint": {
+      "type": "boolean",
+      "default": false
+    },
+    "offset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dx",
+        "dy"
+      ],
+      "properties": {
+        "dx": {
+          "type": "integer",
+          "minimum": -16,
+          "maximum": 16
+        },
+        "dy": {
+          "type": "integer",
+          "minimum": -16,
+          "maximum": 16
+        }
+      }
+    },
+    "static_path": {
+      "$ref": "#/$defs/safeVisualAssetPath"
+    },
+    "sprite": {
+      "$ref": "sprite.schema.json"
+    }
+  },
+  "$defs": {
+    "safeVisualAssetPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.(svg|png)$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    }
+  }
+}

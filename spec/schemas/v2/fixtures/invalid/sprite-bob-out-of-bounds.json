@@ -1,0 +1,16 @@
+{
+  "schema": "owo.sprite.v1",
+  "sheet_path": "sheet.png",
+  "frame_w": 64,
+  "frame_h": 64,
+  "animations": {
+    "typing": {
+      "row": 0,
+      "frames": 1,
+      "fps": 8.0,
+      "bob": [
+        { "dx": 0, "dy": 12 }
+      ]
+    }
+  }
+}

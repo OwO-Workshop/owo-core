@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/sprite.schema.json",
+  "title": "OwO Unified Sprite Descriptor (owo.sprite.v1)",
+  "description": "Unified PNG-32 horizontal/multi-row sprite sheet descriptor declaring frame_w, frame_h, sockets, per-frame bob.{dx,dy}, silhouette_tint, and open named animations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sheet_path",
+    "frame_w",
+    "frame_h",
+    "animations"
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.sprite.v1",
+      "description": "Optional standalone contract identifier; must be 'owo.sprite.v1' when present."
+    },
+    "sheet_path": {
+      "$ref": "#/$defs/safePngRelPath",
+      "description": "Relative PNG-32 sprite sheet path inside the owning pack directory."
+    },
+    "frame_w": {
+      "type": "integer",
+      "minimum": 8,
+      "maximum": 1024,
+      "description": "Logical or pixel frame width in pixels."
+    },
+    "frame_h": {
+      "type": "integer",
+      "minimum": 8,
+      "maximum": 1024,
+      "description": "Logical or pixel frame height in pixels."
+    },
+    "silhouette_tint": {
+      "type": "boolean",
+      "default": false,
+      "description": "Optional 2-color silhouette tint mode (false = full RGBA32 default)."
+    },
+    "sockets": {
+      "$ref": "#/$defs/socketMap",
+      "description": "Named 16x16 logical anchor points for attached open-slug gear."
+    },
+    "animations": {
+      "$ref": "#/$defs/animationMap",
+      "description": "Open named animation map (not a closed pose enum)."
+    }
+  },
+  "$defs": {
+    "safePngRelPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.png$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "socketMap": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "x",
+          "y"
+        ],
+        "properties": {
+          "x": {
+            "type": "integer",
+            "minimum": -64,
+            "maximum": 256
+          },
+          "y": {
+            "type": "integer",
+            "minimum": -64,
+            "maximum": 256
+          }
+        }
+      }
+    },
+    "animationMap": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/animationSpec"
+      }
+    },
+    "animationSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "row",
+        "frames",
+        "fps"
+      ],
+      "properties": {
+        "row": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "fps": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 60
+        },
+        "loop": {
+          "type": "boolean",
+          "default": true
+        },
+        "fallback": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "luma_scale": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "bob": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "description": "Per-frame logical-pixel socket offsets keeping attached gear pixel-locked.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dx",
+              "dy"
+            ],
+            "properties": {
+              "dx": {
+                "type": "integer",
+                "minimum": -8,
+                "maximum": 8
+              },
+              "dy": {
+                "type": "integer",
+                "minimum": -8,
+                "maximum": 8
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

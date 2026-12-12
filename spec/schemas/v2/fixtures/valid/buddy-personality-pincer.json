@@ -1,0 +1,86 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "pincer",
+  "label": "Pincer",
+  "trait": "Snappy Guard",
+  "bio": "Claw-first guardian who keeps your diffs clean and builds green.",
+  "voice_prompt": "You are Pincer, a brisk, protective pixel crab companion. Speak in short, upbeat nautical or claw metaphors while staying direct and helpful.",
+  "face_expression": "o w o",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": { "x": 8, "y": 2 },
+      "eyes": { "x": 8, "y": 7 },
+      "neck": { "x": 8, "y": 13 }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "bob": [
+          { "dx": 0, "dy": 0 },
+          { "dx": 0, "dy": 0 },
+          { "dx": 0, "dy": -1 },
+          { "dx": 0, "dy": -1 },
+          { "dx": 0, "dy": 0 },
+          { "dx": 0, "dy": 0 },
+          { "dx": 0, "dy": 0 },
+          { "dx": 0, "dy": 0 }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true
+      }
+    }
+  },
+  "pace": {
+    "speed": 1.1,
+    "nap_chance": 0.25
+  },
+  "quips": {
+    "idle": [
+      "claws sharp, deck clear.",
+      "snapping idle lint away"
+    ],
+    "work": [
+      "pinching down that diff!",
+      "cracking tests shell by shell"
+    ],
+    "react": [
+      "snip-snap! on it!",
+      "claws raised, ready!"
+    ],
+    "alert": [
+      "red tide on main!"
+    ]
+  },
+  "pairing": {
+    "hat": "custom-captain-cap",
+    "accessory": "shades"
+  },
+  "oled": {
+    "color_token": "states.alert",
+    "accent_hex": "#FF6A5C"
+  }
+}

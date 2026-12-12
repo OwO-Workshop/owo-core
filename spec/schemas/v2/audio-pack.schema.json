@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/audio-pack.schema.json",
+  "title": "OwO Opt-In Audio Pack (owo.audio-pack.v1)",
+  "description": "Opt-in biome and global audio pack descriptor enforcing 16-bit mono 22.05 kHz WAV <= 128 KiB, Opus OGG <= 512 KiB, tones.json <= 2 KiB, default-off audio, and fail-closed OwO Speak Listening hard-mute.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "name"
+  ],
+  "anyOf": [
+    {
+      "required": [
+        "sfx"
+      ]
+    },
+    {
+      "required": [
+        "ambient"
+      ]
+    },
+    {
+      "required": [
+        "tones"
+      ]
+    }
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.audio-pack.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "default_enabled": {
+      "const": false,
+      "description": "Audio packs default to opt-out (display.audio = false)."
+    },
+    "respect_speak_mute": {
+      "const": true,
+      "description": "Fail-closed hard-mute on Mux and Hardware whenever OwO Speak enters Listening."
+    },
+    "sfx": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9_.-]{0,31}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "byte_len",
+          "sample_rate_hz",
+          "channels",
+          "bit_depth"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/safeWavRelPath"
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 131072,
+            "description": "WAV byte length cap: <= 128 KiB (131072 bytes)."
+          },
+          "sample_rate_hz": {
+            "const": 22050
+          },
+          "channels": {
+            "const": 1
+          },
+          "bit_depth": {
+            "const": 16
+          },
+          "gain": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          }
+        }
+      }
+    },
+    "ambient": {
+      "type": "object",
+      "maxProperties": 8,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9_.-]{0,31}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "codec",
+          "byte_len"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/safeOpusRelPath"
+          },
+          "codec": {
+            "const": "opus"
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 524288,
+            "description": "Opus OGG byte length cap: <= 512 KiB (524288 bytes)."
+          },
+          "loop": {
+            "type": "boolean",
+            "default": true
+          },
+          "gain": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          }
+        }
+      }
+    },
+    "tones": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "byte_len"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/safeTonesRelPath"
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048,
+          "description": "tones.json byte length cap: <= 2 KiB (2048 bytes)."
+        },
+        "presets": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "freq_hz",
+                "duration_ms"
+              ],
+              "properties": {
+                "freq_hz": {
+                  "type": "integer",
+                  "minimum": 20,
+                  "maximum": 20000
+                },
+                "duration_ms": {
+                  "type": "integer",
+                  "minimum": 5,
+                  "maximum": 2000
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "safeWavRelPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.wav$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "safeOpusRelPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.(ogg|opus)$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "safeTonesRelPath": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 256,
+      "pattern": "^([A-Za-z0-9._-]+/)*tones\\.json$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    }
+  }
+}

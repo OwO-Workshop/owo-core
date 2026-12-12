@@ -1,0 +1,20 @@
+{
+  "schema": "owo.biome-pack.v1",
+  "id": "fast-delete",
+  "name": "Fast Delete",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b1215",
+    "surface": "#132026",
+    "chrome": "#080e11",
+    "border": "#2a444e",
+    "accent": "#84cc16",
+    "glow": "rgba(132, 204, 22, 0.38)",
+    "text": "#ecfdf5",
+    "muted": "#7da0a8"
+  },
+  "delete_fx": {
+    "preset": "instant",
+    "hold_ms": 400
+  }
+}

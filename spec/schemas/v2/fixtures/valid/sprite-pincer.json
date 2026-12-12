@@ -1,0 +1,57 @@
+{
+  "schema": "owo.sprite.v1",
+  "sheet_path": "sheet.png",
+  "frame_w": 64,
+  "frame_h": 64,
+  "silhouette_tint": false,
+  "sockets": {
+    "hat": {
+      "x": 8,
+      "y": 2
+    },
+    "eyes": {
+      "x": 8,
+      "y": 7
+    },
+    "neck": {
+      "x": 8,
+      "y": 12
+    }
+  },
+  "animations": {
+    "typing": {
+      "row": 0,
+      "frames": 8,
+      "fps": 8.0,
+      "loop": true,
+      "luma_scale": 1.0,
+      "bob": [
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": -1 },
+        { "dx": 0, "dy": -1 },
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": 0 }
+      ]
+    },
+    "waving": {
+      "row": 1,
+      "frames": 8,
+      "fps": 8.0,
+      "loop": true,
+      "fallback": "typing",
+      "bob": [
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": -1 },
+        { "dx": 0, "dy": -2 },
+        { "dx": 0, "dy": -1 },
+        { "dx": 0, "dy": 0 },
+        { "dx": 0, "dy": -1 },
+        { "dx": 0, "dy": -2 },
+        { "dx": 0, "dy": -1 }
+      ]
+    }
+  }
+}

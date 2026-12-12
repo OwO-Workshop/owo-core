@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "service_id": "synth",
+  "version": "2.0.0",
+  "name": "OwO Synth",
+  "description": "Zero-core-edit polyphonic audio synthesizer plugin.",
+  "transport": "unix",
+  "executable_rel": "bin/owo-synthd",
+  "launch": {
+    "bin_rel": "bin/owo-synthd",
+    "label": "dev.owo.synthd",
+    "args": [
+      "--owod-sock",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": false,
+    "run_at_load": false
+  },
+  "storage": {
+    "sqlite_dbs": [
+      {
+        "name": "synth.db",
+        "rel_path": "synth.db",
+        "schema_version": 1,
+        "backup": true,
+        "rollback": true
+      }
+    ]
+  },
+  "doctor": {
+    "bin_rel": "bin/owo-synth-doctor",
+    "supports_fix": true
+  },
+  "icon_rel": "assets/synth-icon.png",
+  "config_schema_rel": "share/owo/schemas/synth.schema.json",
+  "abilities_seed_rel": "share/owo/abilities/synth.seed.json",
+  "host_id": "local",
+  "settings_meta": {
+    "category": "Audio Plugins",
+    "order": 40,
+    "icon_svg_rel": "assets/synth-icon.svg",
+    "x-owo-scope": "product",
+    "properties": {
+      "synth.polyphony": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 64,
+        "default": 8,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      }
+    }
+  },
+  "x_forward_compatible_extension": {
+    "notes": "Preserved via serde flatten forward tolerance."
+  }
+}

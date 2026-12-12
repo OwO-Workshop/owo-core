@@ -1,0 +1,9 @@
+{
+  "schema": "owo.gear-pack.v1",
+  "id": "pixel-monocle",
+  "label": "Pixel Monocle",
+  "slot": "eyewear-custom",
+  "socket": "eyes",
+  "z_order": 4,
+  "static_path": "monocle.svg"
+}

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/prop-pack.schema.json",
+  "title": "OwO Bounded Declarative Habitat Prop FSM (owo.prop-pack.v1)",
+  "description": "Zero-RCE bounded declarative JSON FSM for interactive Habitat props (rooms/props/<prop-id>.json) paired with an owo.sprite.v1 descriptor.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "name",
+    "sprite",
+    "initial_state",
+    "states",
+    "triggers"
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.prop-pack.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "slot": {
+      "type": "string",
+      "enum": [
+        "left",
+        "right",
+        "either"
+      ]
+    },
+    "sprite": {
+      "$ref": "sprite.schema.json"
+    },
+    "initial_state": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+    },
+    "max_transitions_per_sec": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "states": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "animation"
+        ],
+        "properties": {
+          "animation": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "quip": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 40,
+            "pattern": "^[^\\r\\n\\t]+$"
+          },
+          "audio_cue": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+          },
+          "auto_next": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "to",
+              "after_ms"
+            ],
+            "properties": {
+              "to": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+              },
+              "after_ms": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 60000
+              }
+            }
+          }
+        }
+      }
+    },
+    "triggers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "from",
+          "event",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "pattern": "^(\\*|[a-z][a-z0-9_-]{0,31})$"
+          },
+          "event": {
+            "type": "string",
+            "enum": [
+              "tap",
+              "double_tap",
+              "hover",
+              "buddy_arrive",
+              "buddy_depart",
+              "timer",
+              "macro_fire",
+              "build_green",
+              "build_fail"
+            ]
+          },
+          "to": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          },
+          "audio_cue": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+          },
+          "cooldown_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      }
+    }
+  }
+}

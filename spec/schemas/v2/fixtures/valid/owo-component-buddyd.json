@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "service_id": "buddy",
+  "version": "2.0.0",
+  "name": "OwO Buddy",
+  "description": "Optional Fun mode daemon driving biomes, buddies, props, and opt-in audio.",
+  "transport": "owod",
+  "launch": {
+    "bin_rel": "libexec/owo-buddyd",
+    "label": "dev.owo.buddyd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "on_demand": true
+  },
+  "storage": {
+    "sqlite_dbs": [
+      {
+        "name": "buddy.db",
+        "rel_path": "buddy.db",
+        "schema_version": 1
+      }
+    ]
+  },
+  "doctor": {
+    "supports_fix": true,
+    "checks": [
+      {
+        "id": "buddy-db-mode",
+        "kind": "mode_check",
+        "target_rel": "buddy.db",
+        "fix_hint": "chmod 0600 buddy.db"
+      }
+    ]
+  },
+  "icon_rel": "assets/buddy-icon.svg",
+  "settings_meta": {
+    "category": "Fun & Companions",
+    "order": 90,
+    "x-owo-scope": "global",
+    "x-owo-widget": "toggle"
+  }
+}

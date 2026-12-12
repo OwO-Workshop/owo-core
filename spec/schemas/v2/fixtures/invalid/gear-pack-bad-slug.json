@@ -1,0 +1,7 @@
+{
+  "schema": "owo.gear-pack.v1",
+  "id": "Fancy Hat!",
+  "label": "Fancy Hat",
+  "slot": "hat",
+  "static_path": "hat.png"
+}

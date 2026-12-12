@@ -1,0 +1,36 @@
+{
+  "schema": "owo.audio-pack.v1",
+  "id": "ancient-temple-audio",
+  "name": "Ancient Temple Sound Pack",
+  "default_enabled": false,
+  "respect_speak_mute": true,
+  "sfx": {
+    "brazier.ignite": {
+      "path": "sfx/brazier-ignite.wav",
+      "byte_len": 131072,
+      "sample_rate_hz": 22050,
+      "channels": 1,
+      "bit_depth": 16,
+      "gain": 0.8
+    }
+  },
+  "ambient": {
+    "temple.wind": {
+      "path": "ambient/temple-wind.ogg",
+      "codec": "opus",
+      "byte_len": 524288,
+      "loop": true,
+      "gain": 0.35
+    }
+  },
+  "tones": {
+    "path": "tones.json",
+    "byte_len": 2048,
+    "presets": {
+      "chime-ok": [
+        { "freq_hz": 523, "duration_ms": 60 },
+        { "freq_hz": 659, "duration_ms": 80 }
+      ]
+    }
+  }
+}

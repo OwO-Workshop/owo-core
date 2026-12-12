@@ -1,0 +1,31 @@
+{
+  "schema": "owo.prop-pack.v1",
+  "id": "scripted-prop",
+  "name": "Scripted Prop",
+  "initial_state": "idle",
+  "on_tap_script": "process.exit(1)",
+  "sprite": {
+    "sheet_path": "prop.png",
+    "frame_w": 24,
+    "frame_h": 24,
+    "animations": {
+      "idle": {
+        "row": 0,
+        "frames": 1,
+        "fps": 1.0
+      }
+    }
+  },
+  "states": {
+    "idle": {
+      "animation": "idle"
+    }
+  },
+  "triggers": [
+    {
+      "from": "idle",
+      "event": "tap",
+      "to": "idle"
+    }
+  ]
+}

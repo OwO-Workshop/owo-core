@@ -1,0 +1,36 @@
+{
+  "schema": "owo.prop-pack.v1",
+  "id": "unbounded-prop",
+  "name": "Unbounded Prop",
+  "initial_state": "s01",
+  "sprite": {
+    "sheet_path": "prop.png",
+    "frame_w": 24,
+    "frame_h": 24,
+    "animations": {
+      "idle": { "row": 0, "frames": 1, "fps": 1.0 }
+    }
+  },
+  "states": {
+    "s01": { "animation": "idle" },
+    "s02": { "animation": "idle" },
+    "s03": { "animation": "idle" },
+    "s04": { "animation": "idle" },
+    "s05": { "animation": "idle" },
+    "s06": { "animation": "idle" },
+    "s07": { "animation": "idle" },
+    "s08": { "animation": "idle" },
+    "s09": { "animation": "idle" },
+    "s10": { "animation": "idle" },
+    "s11": { "animation": "idle" },
+    "s12": { "animation": "idle" },
+    "s13": { "animation": "idle" },
+    "s14": { "animation": "idle" },
+    "s15": { "animation": "idle" },
+    "s16": { "animation": "idle" },
+    "s17": { "animation": "idle" }
+  },
+  "triggers": [
+    { "from": "s01", "event": "tap", "to": "s02" }
+  ]
+}

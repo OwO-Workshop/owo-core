@@ -1,0 +1,19 @@
+{
+  "schema": "owo.gear-pack.v1",
+  "id": "ambiguous-hat",
+  "label": "Ambiguous Hat",
+  "slot": "hat",
+  "static_path": "hat.png",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 32,
+    "frame_h": 32,
+    "animations": {
+      "idle": {
+        "row": 0,
+        "frames": 2,
+        "fps": 2.0
+      }
+    }
+  }
+}
