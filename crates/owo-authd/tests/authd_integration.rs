@@ -1,0 +1,860 @@
+//! Comprehensive unit and end-to-end integration tests for `owo-authd`:
+//! - Hardened `0600` WAL + `fullfsync=ON` + pre-migration `VACUUM INTO .pre-v<N>.bak` + downgrade refusal
+//! - Keychain-only secret boundary (zero raw credential bytes in `authd.db`, `StateTable`, or Markdown)
+//! - Configurable `auth.enabled_providers` across all 8 providers (`gh`, `aws`, `tailscale`, `agy`, `claude`, `codex`, `kimi`, `grok`)
+//! - 3-tier switching (Tier 1 instant vs Tier 2/3 Agent Handoff Markdown gated by `auth.switch_confirm`)
+//! - Strict concrete `host_id` scoping and tunnel `reconnecting` state machine
+//! - Live `owod::hub::HubServer` integration (`service.register`, `service.call`, `config.get`, Functional State Ownership `state.publish`/`state.get`)
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use owo_authd::{
+    ALL_PROVIDERS, AUTH_SERVICE_ID, AuthConfig, AuthDaemon, AuthError, AuthProvider, AuthService,
+    AuthStore, COMPONENT_MANIFEST_JSON, CredentialBlob, HandoffStatus, KeychainRef,
+    MemoryKeychainBackend, Migration, ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest,
+    SessionRecord, SwitchConfirmRequest, SwitchRequest, SwitchStatus, SwitchTier, TunnelState,
+    UpsertProfileInput, auth_ability_manifest, authd_db_migrations, lkg_path,
+    pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
+    switch_tier_for_provider, validate_component_manifest, validate_concrete_host_id,
+    validate_keychain_uri,
+};
+use owo_ctl::{
+    ClientIdentity, CtlClient, ErrorCode, FEATURE_RPC_CANCEL, HelloParams, MAX_FRAME_BYTES,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, StatePublishParams, SummaryState, connect_verified,
+};
+use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use serde_json::{Map, Value, json};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::AcqRel);
+        let dir = std::env::temp_dir().join(format!("oa-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn synthetic_bearer_fixture(tag: &str) -> String {
+    let prefix = ["g", "h", "p", "_"].concat();
+    format!("{prefix}FixtureSampleValue{tag}9876543210")
+}
+
+fn synthetic_api_fixture(tag: &str) -> String {
+    let prefix = ["s", "k", "-", "a", "n", "t", "-"].concat();
+    format!("{prefix}FixtureApiSample{tag}1234567890")
+}
+
+fn to_map(val: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+    match val {
+        Value::Object(m) => Ok(m),
+        _ => Err("expected JSON object".into()),
+    }
+}
+
+fn make_hello(role: PeerRole, name: &str, service_id: Option<&str>) -> HelloParams {
+    HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role,
+        client: ClientIdentity {
+            instance_id: name.to_owned(),
+            version: "2.0.0".to_owned(),
+            pid: std::process::id(),
+            service_id: service_id.map(str::to_owned),
+        },
+        capabilities: Vec::new(),
+        features: vec![FEATURE_RPC_CANCEL.to_owned()],
+        required_features: Vec::new(),
+    }
+}
+
+fn connect_client(
+    sock_path: &Path,
+    role: PeerRole,
+    name: &str,
+    service_id: Option<&str>,
+) -> Result<CtlClient<std::os::unix::net::UnixStream>, Box<dyn std::error::Error>> {
+    let (stream, peer) = connect_verified(sock_path, Duration::from_secs(2))?;
+    let mut client = CtlClient::from_stream(stream, peer);
+    let _hello = client.handshake(&make_hello(role, name, service_id))?;
+    Ok(client)
+}
+
+#[test]
+fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(ALL_PROVIDERS.len(), 8);
+    assert_eq!(switch_tier_for_provider("gh"), Some(SwitchTier::Tier1Instant));
+    assert_eq!(switch_tier_for_provider("aws"), Some(SwitchTier::Tier1Instant));
+    assert_eq!(
+        switch_tier_for_provider("tailscale"),
+        Some(SwitchTier::Tier1Instant)
+    );
+    assert_eq!(switch_tier_for_provider("agy"), Some(SwitchTier::Tier2Resume));
+    assert_eq!(
+        switch_tier_for_provider("claude"),
+        Some(SwitchTier::Tier2Resume)
+    );
+    assert_eq!(switch_tier_for_provider("kimi"), Some(SwitchTier::Tier2Resume));
+    assert_eq!(switch_tier_for_provider("grok"), Some(SwitchTier::Tier2Resume));
+    assert_eq!(
+        switch_tier_for_provider("codex"),
+        Some(SwitchTier::Tier3Handoff)
+    );
+    assert_eq!(switch_tier_for_provider("unknown"), None);
+
+    let manifest = validate_component_manifest(COMPONENT_MANIFEST_JSON)?;
+    assert_eq!(
+        manifest.get("service_id").and_then(Value::as_str),
+        Some(AUTH_SERVICE_ID)
+    );
+    assert_eq!(
+        manifest.get("schema_version").and_then(Value::as_u64),
+        Some(2)
+    );
+
+    let abilities = auth_ability_manifest()?;
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.switch"));
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.switch_confirm"));
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.list"));
+    Ok(())
+}
+
+#[test]
+fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("products").join("authd").join("authd.db");
+
+    // 1. Open genesis v1 DB and check 0700 parent, 0600 DB, header version, and .lkg.
+    let (mut store, outcome) = AuthStore::open(&db_path)?;
+    assert_eq!(outcome.previous_version, 0);
+    assert_eq!(outcome.current_version, 1);
+    assert_eq!(outcome.applied_versions, vec![1]);
+    assert!(outcome.pre_migration_backup.is_none());
+    assert_eq!(outcome.lkg_path, Some(lkg_path(&db_path)));
+
+    let parent_mode = fs::metadata(db_path.parent().ok_or("missing parent")?)?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(parent_mode, 0o700);
+    let db_mode = fs::metadata(&db_path)?.permissions().mode() & 0o777;
+    assert_eq!(db_mode, 0o600);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+
+    // Insert a metadata row before upgrading to v2.
+    store.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Gh,
+        profile: "personal".to_owned(),
+        account_label: "octocat".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: true,
+    })?;
+    drop(store);
+
+    // 2. Forward migration v1 -> v2 must create atomic 0600 VACUUM INTO .pre-v2.bak.
+    let v1 = authd_db_migrations()[0];
+    let v2 = Migration {
+        version: 2,
+        name: "add_audit_note_column",
+        sql: "ALTER TABLE auth_profiles ADD COLUMN audit_note TEXT;",
+    };
+    let (store_v2, outcome_v2) = AuthStore::open_with_migrations(&db_path, &[v1, v2])?;
+    assert_eq!(outcome_v2.previous_version, 1);
+    assert_eq!(outcome_v2.current_version, 2);
+    assert_eq!(outcome_v2.applied_versions, vec![2]);
+    let bak = pre_migration_backup_path(&db_path, 2);
+    assert_eq!(outcome_v2.pre_migration_backup, Some(bak.clone()));
+    assert!(bak.exists());
+    assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    drop(store_v2);
+
+    // 3. Reopening v2 DB with v1 binary must fail closed (SchemaDowngrade).
+    let downgrade_err = match AuthStore::open(&db_path) {
+        Ok(_) => return Err("expected SchemaDowngrade error".into()),
+        Err(err) => err,
+    };
+    assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
+
+    // 4. Symlink at DB path must fail closed with Unauthorized.
+    let real_file = tmp.path().join("real.db");
+    fs::write(&real_file, b"")?;
+    let link_db = tmp.path().join("link.db");
+    symlink(&real_file, &link_db)?;
+    let sym_err = match AuthStore::open(&link_db) {
+        Ok(_) => return Err("expected SymlinkRefused error".into()),
+        Err(err) => err,
+    };
+    assert_eq!(sym_err.error_code(), ErrorCode::Unauthorized);
+
+    Ok(())
+}
+
+#[test]
+fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let keychain = MemoryKeychainBackend::new();
+    let mut svc = AuthService::new(store, keychain, AuthConfig::default());
+
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Gh,
+        profile: "work".to_owned(),
+        account_label: "work-gh".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: true,
+    })?;
+
+    let sample_gh = synthetic_bearer_fixture("Alpha");
+    let blob = CredentialBlob::from_utf8(sample_gh.clone())?;
+    let debug_repr = format!("{blob:?}");
+    assert!(debug_repr.contains("[REDACTED]"));
+    assert!(!debug_repr.contains(&sample_gh));
+
+    let updated = svc.store_credential("local", AuthProvider::Gh, "work", &blob)?;
+    let expected_uri = KeychainRef::for_profile("local", AuthProvider::Gh, "work")?.to_uri();
+    assert_eq!(updated.keychain_ref.as_deref(), Some(expected_uri.as_str()));
+    assert_eq!(svc.keychain().entry_count()?, 1);
+
+    // Flush WAL and scan raw authd.db bytes on disk: ZERO credential bytes may appear!
+    assert!(svc.store().checkpoint_truncate()?);
+    let raw_db_bytes = fs::read(&db_path)?;
+    let needle = sample_gh.as_bytes();
+    assert!(
+        !raw_db_bytes.windows(needle.len()).any(|w| w == needle),
+        "raw credential bytes leaked into authd.db"
+    );
+
+    // StateTable projections and auth.list must also contain zero raw credential bytes.
+    let list_json = serde_json::to_string(&svc.list(Some("local"), false)?)?;
+    assert!(!list_json.contains(&sample_gh));
+    let state_json = serde_json::to_string(&svc.build_state_publications()?)?;
+    assert!(!state_json.contains(&sample_gh));
+
+    // Direct child env injection resolves credential strictly from Keychain.
+    let (env_key, resolved_blob) = svc
+        .resolve_child_env("local", AuthProvider::Gh, "work")?
+        .ok_or("expected resolved child env")?;
+    assert_eq!(env_key, "GH_TOKEN");
+    assert_eq!(resolved_blob.as_str()?, sample_gh);
+
+    // Reject raw credentials in metadata fields and non-keychain URIs fail closed.
+    let sample_api = synthetic_api_fixture("Beta");
+    let label_err = svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Claude,
+        profile: "bad".to_owned(),
+        account_label: sample_api.clone(),
+        status: ProfileStatus::Unknown,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: false,
+    });
+    assert!(matches!(
+        label_err,
+        Err(AuthError::SecretRejected { .. })
+    ));
+    assert!(matches!(
+        reject_raw_credentials("metadata", &sample_gh),
+        Err(AuthError::SecretRejected { .. })
+    ));
+    assert!(matches!(
+        validate_keychain_uri("keychain_ref", &sample_api),
+        Err(AuthError::SecretRejected { .. })
+    ));
+
+    // Deleting credential removes from Keychain and clears URI metadata.
+    assert!(svc.delete_credential("local", AuthProvider::Gh, "work")?);
+    assert_eq!(svc.keychain().entry_count()?, 0);
+    assert!(svc.resolve_child_env("local", AuthProvider::Gh, "work")?.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn enabled_providers_filters_active_providers_and_rejects_disabled_switches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let cfg = AuthConfig::from_provider_names(["gh", "aws", "tailscale", "agy"], true)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), cfg);
+
+    for (provider, profile) in [
+        (AuthProvider::Gh, "personal"),
+        (AuthProvider::Aws, "prod"),
+        (AuthProvider::Tailscale, "corp"),
+        (AuthProvider::Agy, "work"),
+        (AuthProvider::Claude, "personal"),
+        (AuthProvider::Codex, "work"),
+        (AuthProvider::Kimi, "main"),
+        (AuthProvider::Grok, "main"),
+    ] {
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".to_owned(),
+            provider,
+            profile: profile.to_owned(),
+            account_label: format!("{}-{profile}", provider.as_str()),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: true,
+        })?;
+    }
+
+    let list = svc.list(Some("local"), false)?;
+    assert_eq!(list.profiles.len(), 4);
+    assert!(list.profiles.iter().all(|p| matches!(
+        p.provider,
+        AuthProvider::Gh | AuthProvider::Aws | AuthProvider::Tailscale | AuthProvider::Agy
+    )));
+
+    // Disabled providers fail closed on switch and probe_report.
+    let disabled_switch = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Codex,
+        profile: "work".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    });
+    assert!(matches!(
+        disabled_switch,
+        Err(AuthError::ProviderDisabled { .. })
+    ));
+
+    let disabled_probe = svc.report_probe(
+        Some("local"),
+        AuthProvider::Grok,
+        "main",
+        ProfileStatus::Expiring,
+        None,
+    );
+    assert!(matches!(
+        disabled_probe,
+        Err(AuthError::ProviderDisabled { .. })
+    ));
+
+    // Unknown provider in auth.enabled_providers fails closed.
+    let unknown_cfg = AuthConfig::from_provider_names(["gh", "bogus"], true);
+    assert!(matches!(unknown_cfg, Err(AuthError::InvalidParams(_))));
+
+    Ok(())
+}
+
+#[test]
+fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    for (provider, active, target, dir) in [
+        (AuthProvider::Gh, "personal", "work", None),
+        (AuthProvider::Claude, "personal", "work", None),
+        (AuthProvider::Codex, "personal", "work", Some("~/.codex-work")),
+    ] {
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".to_owned(),
+            provider,
+            profile: active.to_owned(),
+            account_label: format!("{active}@acct"),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: true,
+        })?;
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".to_owned(),
+            provider,
+            profile: target.to_owned(),
+            account_label: format!("{target}@acct"),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: dir.map(str::to_owned),
+            keychain_ref: None,
+            set_active: false,
+        })?;
+    }
+
+    // Track an active Codex session so Tier 3 Handoff Markdown enumerates it.
+    svc.register_session(&SessionRecord {
+        host_id: "local".to_owned(),
+        session_id: "ses_codex_01".to_owned(),
+        provider: AuthProvider::Codex,
+        profile: "personal".to_owned(),
+        resume_session_ref: None,
+        state: "active".to_owned(),
+        updated_at_unix_ms: 1_700_000_000_000,
+    })?;
+
+    // 1. Tier 1 (`gh`): completes immediately even with auth.switch_confirm == true.
+    let gh_res = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Gh,
+        profile: "work".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: true,
+    })?;
+    assert!(gh_res.applied);
+    assert_eq!(gh_res.status, SwitchStatus::Completed);
+    assert_eq!(gh_res.tier, SwitchTier::Tier1Instant);
+    assert!(gh_res.handoff.is_none());
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Gh)?
+            .map(|p| p.profile),
+        Some("work".to_owned())
+    );
+
+    // 2. Tier 2 (`claude`): gated by auth.switch_confirm (fails closed until confirmed!).
+    let claude_pending = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Claude,
+        profile: "work".to_owned(),
+        active_sessions: vec!["ses_claude_01".to_owned()],
+        require_immediate: false,
+    })?;
+    assert!(!claude_pending.applied);
+    assert_eq!(claude_pending.status, SwitchStatus::AwaitingConfirmation);
+    assert!(claude_pending.requires_confirm);
+    let claude_handoff = claude_pending.handoff.ok_or("expected handoff")?;
+    assert_eq!(claude_handoff.status, HandoffStatus::PendingConfirm);
+    assert!(claude_handoff.handoff_markdown.contains("# Agent Handoff: claude (local)"));
+    assert!(claude_handoff.handoff_markdown.contains("handoff-ses_claude_01.md"));
+    assert!(claude_handoff.handoff_markdown.contains("auth.switch_confirm"));
+    // Active profile MUST still be "personal" before confirmation.
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Claude)?
+            .map(|p| p.profile),
+        Some("personal".to_owned())
+    );
+
+    // Wrong host_id on switch_confirm fails closed.
+    let wrong_host = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("box-remote".to_owned()),
+        handoff_id: claude_handoff.handoff_id.clone(),
+        approve: true,
+    });
+    assert!(matches!(wrong_host, Err(AuthError::Conflict(_))));
+
+    // Approving on matching host_id activates target profile atomically.
+    let claude_confirmed = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("local".to_owned()),
+        handoff_id: claude_handoff.handoff_id.clone(),
+        approve: true,
+    })?;
+    assert!(claude_confirmed.applied);
+    assert_eq!(claude_confirmed.status, SwitchStatus::Completed);
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Claude)?
+            .map(|p| p.profile),
+        Some("work".to_owned())
+    );
+    // Re-confirming an already confirmed handoff fails closed.
+    assert!(matches!(
+        svc.switch_confirm(&SwitchConfirmRequest {
+            host_id: Some("local".to_owned()),
+            handoff_id: claude_handoff.handoff_id,
+            approve: true,
+        }),
+        Err(AuthError::Conflict(_))
+    ));
+
+    // 3. Tier 3 (`codex`) with `require_immediate: true` fails closed with ApprovalRequired
+    //    and attaches handoff_id + CODEX_HOME Handoff Markdown.
+    let codex_err = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Codex,
+        profile: "work".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: true,
+    });
+    let (codex_handoff_id, codex_md) = match codex_err {
+        Err(AuthError::ConfirmationRequired {
+            handoff_id,
+            handoff_markdown,
+        }) => (handoff_id, handoff_markdown),
+        other => return Err(format!("expected ConfirmationRequired, got {other:?}").into()),
+    };
+    assert!(codex_md.contains("CODEX_HOME"));
+    assert!(codex_md.contains("handoff-ses_codex_01.md"));
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Codex)?
+            .map(|p| p.profile),
+        Some("personal".to_owned())
+    );
+
+    // Cancelling leaves active profile unchanged.
+    let cancelled = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("local".to_owned()),
+        handoff_id: codex_handoff_id,
+        approve: false,
+    })?;
+    assert!(!cancelled.applied);
+    assert_eq!(cancelled.status, SwitchStatus::Cancelled);
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Codex)?
+            .map(|p| p.profile),
+        Some("personal".to_owned())
+    );
+
+    // 4. Auto-magic mode (`auth.switch_confirm == false`) emits Markdown and applies immediately.
+    let auto_cfg = AuthConfig {
+        switch_confirm: false,
+        ..AuthConfig::default()
+    };
+    svc.set_config(auto_cfg);
+    let auto_res = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Codex,
+        profile: "work".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: true,
+    })?;
+    assert!(auto_res.applied);
+    assert_eq!(auto_res.status, SwitchStatus::Completed);
+    let auto_handoff = auto_res.handoff.ok_or("expected handoff in auto mode")?;
+    assert_eq!(auto_handoff.status, HandoffStatus::AutoConfirmed);
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Codex)?
+            .map(|p| p.profile),
+        Some("work".to_owned())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn host_id_scoping_and_tunnel_reconnecting_state_transitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    // Reject 'all' and malformed host_ids on single-host mutations.
+    assert!(validate_concrete_host_id(Some("all")).is_err());
+    assert!(validate_concrete_host_id(Some("BAD_HOST")).is_err());
+    assert_eq!(validate_concrete_host_id(Some("box-prod-1"))?, "box-prod-1");
+
+    for host in ["local", "box-prod-1"] {
+        for (provider, p1, p2) in [
+            (AuthProvider::Aws, "dev", "prod"),
+            (AuthProvider::Tailscale, "personal", "corp"),
+        ] {
+            svc.upsert_profile(&UpsertProfileInput {
+                host_id: host.to_owned(),
+                provider,
+                profile: p1.to_owned(),
+                account_label: format!("{host}-{p1}"),
+                status: ProfileStatus::Fresh,
+                expires_at_unix_ms: None,
+                config_dir: None,
+                keychain_ref: None,
+                set_active: true,
+            })?;
+            svc.upsert_profile(&UpsertProfileInput {
+                host_id: host.to_owned(),
+                provider,
+                profile: p2.to_owned(),
+                account_label: format!("{host}-{p2}"),
+                status: ProfileStatus::Fresh,
+                expires_at_unix_ms: None,
+                config_dir: None,
+                keychain_ref: None,
+                set_active: false,
+            })?;
+        }
+    }
+
+    // Switch AWS on box-prod-1 only: enters reconnecting on box-prod-1 without touching local!
+    let aws_sw = svc.switch(&SwitchRequest {
+        host_id: Some("box-prod-1".to_owned()),
+        provider: AuthProvider::Aws,
+        profile: "prod".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    assert!(aws_sw.applied);
+    let tunnel = aws_sw.tunnel.ok_or("expected tunnel record")?;
+    assert_eq!(tunnel.host_id, "box-prod-1");
+    assert_eq!(tunnel.state, TunnelState::Reconnecting);
+    let switch_id = tunnel.switch_id.ok_or("expected switch_id")?;
+
+    // Local host remains completely unaffected.
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Aws)?
+            .map(|p| p.profile),
+        Some("dev".to_owned())
+    );
+    assert!(
+        svc.store()
+            .get_tunnel_state("local", AuthProvider::Aws)?
+            .is_none()
+    );
+
+    // Mismatched switch_id fails closed.
+    assert!(matches!(
+        svc.complete_reconnect(&ReconnectCompleteRequest {
+            host_id: Some("box-prod-1".to_owned()),
+            provider: AuthProvider::Aws,
+            switch_id: Some("sw_wrong_999".to_owned()),
+        }),
+        Err(AuthError::Conflict(_))
+    ));
+
+    // Complete reconnect clears reconnecting -> connected and restores profile Fresh status.
+    let done = svc.complete_reconnect(&ReconnectCompleteRequest {
+        host_id: Some("box-prod-1".to_owned()),
+        provider: AuthProvider::Aws,
+        switch_id: Some(switch_id),
+    })?;
+    assert_eq!(done.state, TunnelState::Connected);
+    assert_eq!(
+        svc.store()
+            .get_active_profile("box-prod-1", AuthProvider::Aws)?
+            .map(|p| p.status),
+        Some(ProfileStatus::Fresh)
+    );
+
+    // Tailscale switch -> reconnect_fail transitions to Disconnected + NeedsLogin.
+    let ts_sw = svc.switch(&SwitchRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Tailscale,
+        profile: "corp".to_owned(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    let ts_tunnel = ts_sw.tunnel.ok_or("expected tailscale tunnel")?;
+    assert_eq!(ts_tunnel.state, TunnelState::Reconnecting);
+
+    let failed = svc.fail_reconnect(&ReconnectFailRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Tailscale,
+        switch_id: ts_tunnel.switch_id,
+        reason: "tailnet handshake timed out".to_owned(),
+    })?;
+    assert_eq!(failed.state, TunnelState::Disconnected);
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Tailscale)?
+            .map(|p| p.status),
+        Some(ProfileStatus::NeedsLogin)
+    );
+
+    // Query with host_id = "all" spans both hosts cleanly.
+    let all_list = svc.list(Some("all"), false)?;
+    assert_eq!(all_list.profiles.len(), 8);
+    assert_eq!(all_list.tunnels.len(), 2);
+
+    Ok(())
+}
+
+#[test]
+fn live_owod_integration_publishes_readonly_state_and_routes_service_calls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Configure auth.enabled_providers and auth.switch_confirm in owod BEFORE authd connects.
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-test", None)?;
+    let _ = cli.call(
+        "config.set",
+        to_map(json!({
+            "entries": [
+                { "key": "auth.enabled_providers", "value": ["gh", "aws", "codex"] },
+                { "key": "auth.switch_confirm", "value": true }
+            ]
+        }))?,
+    )?;
+
+    // Launch AuthDaemon in background thread connected strictly over owod.sock.
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let auth_svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), auth_svc)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&shutdown_clone));
+
+    // 1. Verify AbilityManifest is discoverable under service_id = "auth".
+    let discovered = cli.call(
+        "service.discover",
+        to_map(json!({ "service_id": AUTH_SERVICE_ID }))?,
+    )?;
+    let discovered_str = serde_json::to_string(&discovered)?;
+    assert!(discovered_str.contains("switch_confirm"));
+
+    // 2. Verify initial read-only StateTable projection synced owod config.
+    let fleet_state = cli.call(
+        "state.get",
+        to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "fleet" }))?,
+    )?;
+    let fleet_str = serde_json::to_string(&fleet_state)?;
+    assert!(fleet_str.contains("\"aws\""));
+    assert!(fleet_str.contains("\"codex\""));
+    assert!(!fleet_str.contains("\"grok\""));
+
+    // 3. Upsert AWS + Codex profiles and execute switches through owod service.call!
+    for args in [
+        json!({ "host_id": "local", "provider": "aws", "profile": "dev", "account_label": "aws-dev", "status": "fresh", "set_active": true }),
+        json!({ "host_id": "local", "provider": "aws", "profile": "prod", "account_label": "aws-prod", "status": "fresh" }),
+        json!({ "host_id": "local", "provider": "codex", "profile": "p1", "account_label": "codex-p1", "status": "fresh", "set_active": true }),
+        json!({ "host_id": "local", "provider": "codex", "profile": "p2", "account_label": "codex-p2", "status": "fresh" }),
+    ] {
+        let _ = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "action": "profile_upsert",
+                "arguments": args
+            }))?,
+        )?;
+    }
+
+    // Tier 1 AWS switch enters reconnecting and publishes Working + reconnecting=true to StateTable.
+    let aws_sw = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "switch",
+            "arguments": { "host_id": "local", "provider": "aws", "profile": "prod" }
+        }))?,
+    )?;
+    assert_eq!(aws_sw.get("applied").and_then(Value::as_bool), Some(true));
+    let switch_id = aws_sw
+        .get("tunnel")
+        .and_then(|t| t.get("switch_id"))
+        .and_then(Value::as_str)
+        .ok_or("missing tunnel.switch_id")?
+        .to_owned();
+
+    // Wait briefly for one-way state.publish notify to land in owod StateTable.
+    thread::sleep(Duration::from_millis(40));
+    let host_state = cli.call(
+        "state.get",
+        to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "host.local" }))?,
+    )?;
+    let host_entries = host_state
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or("expected state entries")?;
+    let local_entry = host_entries.first().ok_or("expected host.local entry")?;
+    assert_eq!(
+        local_entry
+            .get("payload")
+            .and_then(|p| p.get("reconnecting"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Clear reconnect via service.call.
+    let _ = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "reconnect_complete",
+            "arguments": { "host_id": "local", "provider": "aws", "switch_id": switch_id }
+        }))?,
+    )?;
+
+    // Tier 3 Codex switch awaits auth.switch_confirm, then completes on confirm.
+    let codex_pending = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "switch",
+            "arguments": { "host_id": "local", "provider": "codex", "profile": "p2", "active_sessions": ["ses_live_1"] }
+        }))?,
+    )?;
+    assert_eq!(
+        codex_pending.get("applied").and_then(Value::as_bool),
+        Some(false)
+    );
+    let handoff_id = codex_pending
+        .get("handoff")
+        .and_then(|h| h.get("handoff_id"))
+        .and_then(Value::as_str)
+        .ok_or("missing handoff_id")?
+        .to_owned();
+
+    let codex_done = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "switch_confirm",
+            "arguments": { "host_id": "local", "handoff_id": handoff_id, "approve": true }
+        }))?,
+    )?;
+    assert_eq!(
+        codex_done.get("applied").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 4. Functional State Ownership: another product MUST be FORBIDDEN from mutating auth state.
+    let mut rogue = connect_client(&sock_path, PeerRole::Product, "rogue-svc", Some("rogue"))?;
+    let rogue_pub = StatePublishParams {
+        service_id: AUTH_SERVICE_ID.to_owned(),
+        key: "host.local".to_owned(),
+        summary_state: Some(SummaryState::Alert),
+        payload: Map::new(),
+        host_id: Some("local".to_owned()),
+    };
+    let forbidden_res = rogue.call("state.publish", to_map(serde_json::to_value(rogue_pub)?)?);
+    match forbidden_res {
+        Err(owo_ctl::CtlError::Remote(err)) => assert_eq!(err.code, ErrorCode::Forbidden),
+        other => return Err(format!("expected FORBIDDEN cross-owner state.publish, got {other:?}").into()),
+    }
+
+    shutdown.store(true, Ordering::Release);
+    server.stop();
+    let _ = daemon_handle.join();
+    Ok(())
+}

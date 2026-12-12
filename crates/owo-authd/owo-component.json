@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "service_id": "auth",
+  "version": "2.0.0",
+  "name": "OwO Fleet Auth",
+  "description": "Fleet-wide 3-tier auth metadata daemon with macOS Keychain secret isolation",
+  "transport": "owod",
+  "executable_rel": "libexec/owo-authd",
+  "launch": {
+    "bin_rel": "libexec/owo-authd",
+    "label": "dev.owo.authd",
+    "keep_alive": true,
+    "run_at_load": true
+  },
+  "storage": {
+    "sqlite_dbs": [
+      {
+        "name": "authd.db",
+        "rel_path": "products/authd/authd.db",
+        "schema_version": 1,
+        "backup": true,
+        "rollback": true
+      }
+    ]
+  },
+  "doctor": {
+    "checks": [
+      {
+        "id": "authd-db-header",
+        "kind": "sqlite_header",
+        "target_rel": "products/authd/authd.db",
+        "fix_hint": "Run owo doctor --fix to verify or restore authd.db from its .lkg snapshot"
+      }
+    ]
+  },
+  "host_id": "local",
+  "settings_meta": {
+    "category": "Auth",
+    "order": 20,
+    "x-owo-scope": "global",
+    "properties": {
+      "auth.enabled_providers": {
+        "type": "array",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "auth.switch_confirm": {
+        "type": "boolean",
+        "x-owo-scope": "global",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}
