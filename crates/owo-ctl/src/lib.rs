@@ -12,6 +12,7 @@ pub mod reconnect;
 pub mod server;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+pub mod stream;
 pub mod transport;
 pub mod version;
 
@@ -125,6 +126,13 @@ pub use server::{CtlServerSession, ServerConfig, negotiate_hello};
 pub use sim::{
     Clock, CtlListener, CtlTransport, InMemoryListener, InMemoryTransport, PeerAuth, SimClock,
     SimPeerAuth,
+};
+pub use stream::{
+    CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_HEADER_LEN,
+    INBAND_STREAM_ID_LEN, InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_RECV_CMSG_FDS,
+    MAX_SHM_BYTES, SHM_HEADER_BYTES, ShmRegion, ShmSeqlockHeader, StreamFdKind, StreamTransport,
+    decode_inband_frame, encode_inband_frame, is_fd_cloexec, parse_wire_header, read_inband_frame,
+    recv_stream_fd, send_stream_fd, set_fd_cloexec, verify_fd_kind, write_inband_frame,
 };
 pub use transport::{
     CtlUnixListener, DEFAULT_LOCK_NAME, DEFAULT_SOCKET_NAME, connect_verified,
