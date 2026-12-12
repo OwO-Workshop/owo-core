@@ -2,7 +2,7 @@
 
 This guide is the engineering blueprint for adding a parked or third-party product to **The OwO Line v2 ("Playfully Powerful")** with **zero edits to core** (`owod`, `owo-cli`, `owo-mux`, `owo-macros`).
 
-It derives directly from [`CHARTER.md`](../CHARTER.md), [`AGENTS.md`](../AGENTS.md), [`scripts/ci.sh`](../scripts/ci.sh), and the [`owo-ctl`](../crates/owo-ctl/src/lib.rs) protocol contract. If anything here conflicts with `CHARTER.md`, `CHARTER.md` wins.
+It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 target extensions), [`AGENTS.md`](../AGENTS.md), [`scripts/ci.sh`](../scripts/ci.sh), and the [`owo-ctl`](../crates/owo-ctl/src/lib.rs) protocol contract. Where Wave 0 scaffold checks differ from v2 targets, both are called out explicitly; if anything here conflicts with `CHARTER.md`, `CHARTER.md` wins.
 
 ---
 
@@ -182,25 +182,24 @@ When your daemon connects to `owod.sock` and completes `hello`, it registers its
 
 All product daemons, UIs, CLIs, and MCP bridges connect **outbound-only** to the single control-plane socket:
 
-- **Socket path:** `~/.owo/global/run/owod.sock` (`$OWO_HOME/global/run/owod.sock`), inside a `0700` directory with `0600` socket permissions (using `$DARWIN_USER_TEMP_DIR` fallback only if the path exceeds `MAX_SUN_PATH_BYTES = 103` bytes).
-- **Zero side sockets:** Products MUST NOT bind secondary Unix sockets or HTTP listeners. `RegisterParams::direct_socket_path` / `unix_path` is removed in v2.
+- **Socket path:** v2 target path is `~/.owo/global/run/owod.sock` (`$OWO_HOME/global/run/owod.sock`) inside a `0700` directory with `0600` socket permissions, falling back to macOS `confstr(_CS_DARWIN_USER_TEMP_DIR)` if the path exceeds `MAX_SUN_PATH_BYTES = 103` bytes. *(Wave 0 `transport.rs` `resolve_socket_path()` currently resolves `$OWO_CTL_SOCK` / `$OWO_RUNTIME_DIR` / `~/Library/Application Support/owo/owod.sock` until v2 layout migration.)*
+- **Zero side sockets:** Products MUST NOT bind secondary Unix sockets or HTTP listeners. `RegisterParams::direct_socket_path` / `unix_path` is removed in v2 (`CHARTER.md` §10.2).
 
 ### Kernel Peer Authentication & Framing
 
-1. **Fail-closed peer verification (`crates/owo-ctl/src/peer.rs`):** Every `owod.sock` accept verifies `getpeereid`, `LOCAL_PEERPID`, and `LOCAL_PEERTOKEN` (32-byte Mach `audit_token_t`, rejecting all-zero and `INVALID_AUDIT_TOKEN = [u32::MAX; 8]`), handles cold `launchd` `pid == 1` activation cleanly (`from_launchd_fd()`), and stamps ownership with `(owner_pid, pidversion)` to defeat PID reuse.
-2. **Wire framing (`crates/owo-ctl/src/codec.rs`):**
-   - `u32 BE` length prefix + UTF-8 JSON payload (`MAX_FRAME_BYTES = 262_144`, `MAX_JSON_DEPTH = 64`).
-   - `owod` forwards payloads via zero-parse `serde_json::value::RawValue` (`&RawValue` / `Box<RawValue>`).
-   - MSB bit 31 flags inband binary stream frames; bit 30 is reserved for future CBOR and MUST fail closed if set.
+1. **Fail-closed peer verification (`crates/owo-ctl/src/peer.rs` + v2 `owod`):** Every `AF_UNIX` connection verifies `getpeereid`, `LOCAL_PEERPID`, and `LOCAL_PEERTOKEN` (32-byte Mach `audit_token_t`, rejecting all-zero and `INVALID_AUDIT_TOKEN = [u32::MAX; 8]`) into `VerifiedPeer { euid, egid, pid, pidversion, audit_token }`. Server-side `accept_verified` fails closed on UID mismatch while client-side `verify_client_peer_with_policy` handles cold `launchd` `pid == 1` activation cleanly; v2 `owod` adds `(owner_pid, pidversion)` lease stamping and `from_launchd_fd()` socket handoff (`CHARTER.md` §10.5).
+2. **Wire framing (`crates/owo-ctl/src/codec.rs` + v2 `owod`):**
+   - `u32 BE` length prefix (`1..=MAX_FRAME_BYTES`, `262_144` bytes) + UTF-8 JSON payload (`MAX_JSON_DEPTH = 64`).
+   - v2 `owod` forwards hot-path RPC payloads via zero-parse `serde_json::value::RawValue` framing (`CHARTER.md` §7).
 3. **Mandatory frame #1 `hello` handshake:**
    - Completes within `HANDSHAKE_TIMEOUT_MS = 2_000` ms.
    - Negotiates `features[]` intersection (`"scm_rights"` is strictly gated to direct local sockets).
-   - `ping_interval_ms = 0` is the v2 default so macOS App Nap can keep idle daemons at `0.0%` CPU.
+   - `ping_interval_ms = 0` is the v2 App Nap target (`CHARTER.md` §10.6; Wave 0 `HelloResult::validate` currently enforces `1_000..=60_000` around `PING_INTERVAL_MS = 15_000`).
 4. **Out-of-band bulk data (`stream.open`):**
    - Bulk audio, video, PTY, or frame streams negotiate `fd` (`SCM_RIGHTS` passing `socket` | `shm` | `blob`) or `inband` only.
    - `owod` brokers authorization and exits the data path (`0%` hub CPU).
 5. **Loop, timeout, and sleep/wake resilience:**
-   - `service.call` carries `call_stack` (cycle guard failing closed with `CycleDetected`), `deadline_unix_ms`, and `reaction_depth == 0` guardrails.
+   - `service.call` carries `call_stack` (cycle guard failing closed with `CycleDetected` per `CHARTER.md` §6), `deadline_unix_ms`, and `reaction_depth == 0` guardrails.
    - Timers use monotonic `CLOCK_UPTIME_RAW` with a `3s` wake grace window and `1.5s` boot-reconcile window.
    - Hung daemons face on-demand `2s` eviction; `hub.draining` + `{ hub_epoch, since_seq }` lets surviving daemons reconnect seamlessly across `launchd` upgrades.
 
@@ -219,7 +218,7 @@ OwO v2 separates **read-only state projections** from **action-only mutation**:
    - `owod` stamps `updated_at_unix_ms` and retains the latest snapshot in `StateTable`, emitting `state.delta` to subscribers and auto-cleaning entries via `EVFILT_PROC` when the owner exits.
 3. **Read-only to everyone else (`state.get` / `state.watch`):**
    - `OwO Mux`, `owo` CLI, `owo mcp`, `OwO Macros`, and sibling products read state via `state.get` and `state.watch`.
-   - Any cross-owner `state.publish` fails closed with `FORBIDDEN` (policy-denied).
+   - Any cross-owner `state.publish` fails closed (`FORBIDDEN` per `CHARTER.md` §3 / `ErrorCode::PolicyDenied`).
 4. **Action-only mutation (`service.call`):**
    - Callers never mutate `StateTable` directly. To change a product's state, invoke a declared command in its `AbilityManifest` via `service.call`; the product validates input, executes the transition, and publishes the updated projection.
 
@@ -237,7 +236,7 @@ Every control-plane action, state change, and diagnostic record flows through th
    - Slow subscribers receive `log.lagged` from drop-oldest rings rather than stalling `owod`.
    - Subscribers MUST enforce self-log suppression so observing `log.*` never triggers recursive `service.call` feedback loops.
 3. **Local structured JSONL fallback (`owo_ctl::logging::OwoLogger`):**
-   - Before `owod` connects (or during bootstrap/doctor), `OwoLogger` writes `ADR-0002`-redacted JSONL to `0700` dir / `0600` `O_NOFOLLOW` files with `OWO_LOG` level overrides (`trace|debug|info|warn|error|off`) and size-based rotation.
+   - Before `owod` connects (or during bootstrap/doctor), `OwoLogger` writes `ADR-0002`-redacted JSONL to `0700` dir / `0600` `O_NOFOLLOW` files (defaulting `default_log_dir()` to `~/Library/Logs/OwO` in Wave 0 unless `log_dir` is overridden) with `OWO_LOG` level overrides (`trace|debug|info|warn|error|off`) and size-based rotation.
 4. **Deterministic replay & Genesis config history:**
    - Every routed message/event carries `(hub_epoch, seq: u64)`.
    - Recorded streams feed a pure `step(state, event)` reducer powering both `owo replay` and the `⌘M ×2` Wire Inspector (`< 1 ms` replay).
