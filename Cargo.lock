@@ -81,7 +81,11 @@ dependencies = [
 name = "owo-buddyd"
 version = "2.0.0"
 dependencies = [
+ "libc",
  "owo-ctl",
+ "owo-packs",
+ "owod",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
