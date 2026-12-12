@@ -32,8 +32,11 @@ const NANOS_PER_MILLI: u64 = 1_000_000;
 /// Exclusive upper bound on valid `timespec::tv_nsec`.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
+/// Platform clock ID for [`UptimeClock`]: macOS uses `CLOCK_UPTIME_RAW` (monotonic uptime
+/// unaffected by NTP/wall-clock slew); non-macOS targets fall back to `CLOCK_MONOTONIC`.
 #[cfg(target_os = "macos")]
 const UPTIME_CLOCK_ID: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+/// Platform clock ID for [`UptimeClock`] on non-macOS targets (`CLOCK_MONOTONIC`).
 #[cfg(not(target_os = "macos"))]
 const UPTIME_CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
@@ -73,6 +76,8 @@ impl UptimeClock {
     }
 }
 
+/// Convert a validated `libc::timespec` to truncated monotonic milliseconds, rejecting
+/// negative fields, out-of-range nanoseconds (`>= 1_000_000_000`), and `u64` overflow.
 fn timespec_to_ms(ts: libc::timespec) -> io::Result<u64> {
     let secs = u64::try_from(ts.tv_sec)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative clock_gettime tv_sec"))?;
@@ -101,6 +106,8 @@ fn timespec_to_ms(ts: libc::timespec) -> io::Result<u64> {
 
 impl Clock for UptimeClock {
     fn now_ms(&self) -> u64 {
+        // `Clock::now_ms` is infallible under `panic = "deny"`; callers needing syscall error
+        // handling should invoke `UptimeClock::read_ms()`.
         Self::read_ms().unwrap_or(0)
     }
 
@@ -142,6 +149,7 @@ impl SimClock {
 
     /// Advances the clock by `delta`.
     pub fn advance(&self, delta: Duration) {
+        // Clamp `u128` milliseconds at `u64::MAX` to match `advance_ms` saturating semantics.
         let add = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
         self.advance_ms(add);
     }
@@ -338,9 +346,9 @@ mod tests {
         assert_eq!(
             timespec_to_ms(libc::timespec {
                 tv_sec: 12,
-                tv_nsec: 345_999_999,
+                tv_nsec: 999_999_999,
             })?,
-            12_345
+            12_999
         );
         assert_eq!(
             timespec_to_ms(libc::timespec {
@@ -367,11 +375,23 @@ mod tests {
         });
         assert_eq!(oob_nsec.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
 
-        let overflow = timespec_to_ms(libc::timespec {
+        let mul_overflow = timespec_to_ms(libc::timespec {
             tv_sec: libc::time_t::MAX,
             tv_nsec: 0,
         });
-        assert_eq!(overflow.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+        assert_eq!(
+            mul_overflow.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        let add_overflow = timespec_to_ms(libc::timespec {
+            tv_sec: 18_446_744_073_709_551,
+            tv_nsec: 616_000_000,
+        });
+        assert_eq!(
+            add_overflow.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         Ok(())
     }
 }
