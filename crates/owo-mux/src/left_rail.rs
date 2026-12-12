@@ -348,17 +348,43 @@ impl LeftRailState {
         }
     }
 
+    /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`).
+    pub fn replace_sessions(
+        &mut self,
+        folders: Vec<FolderGroup>,
+        sessions: Vec<SessionItem>,
+        active_id: Option<&str>,
+    ) {
+        self.folders = folders;
+        self.sessions = sessions;
+        for s in &mut self.sessions {
+            s.folder = ensure_folder_in(&mut self.folders, &s.folder);
+        }
+        if self.folders.is_empty() {
+            self.folders.push(FolderGroup {
+                name: DEFAULT_FOLDER_NAME.to_owned(),
+                collapsed: false,
+            });
+        }
+        self.inline_edit = None;
+        self.active_session_id = active_id
+            .filter(|id| self.sessions.iter().any(|s| s.id == *id))
+            .map(str::to_owned)
+            .or_else(|| self.sessions.first().map(|s| s.id.clone()))
+            .unwrap_or_default();
+    }
+
     pub fn cycle_session(&mut self, delta: isize) -> Option<String> {
         if self.sessions.is_empty() {
             return None;
         }
-        let len = self.sessions.len();
+        let len = self.sessions.len() as i128;
         let idx = self
             .sessions
             .iter()
             .position(|s| s.id == self.active_session_id)
-            .unwrap_or(0);
-        let next = (idx as isize + delta).rem_euclid(len as isize) as usize;
+            .unwrap_or(0) as i128;
+        let next = (idx + i128::from(delta as i64)).rem_euclid(len) as usize;
         self.active_session_id = self.sessions[next].id.clone();
         Some(self.active_session_id.clone())
     }
@@ -367,11 +393,11 @@ impl LeftRailState {
     pub fn create_quick_session(&mut self, folder: Option<&str>) -> String {
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.saturating_add(1);
-        let target_folder = folder
+        let raw_folder = folder
             .map(str::to_owned)
             .or_else(|| self.active_session().map(|s| s.folder.clone()))
             .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
-        self.ensure_folder_exists(&target_folder);
+        let target_folder = self.ensure_folder_exists(&raw_folder);
         let id = format!("scratch-{seq}");
         let item = SessionItem {
             id: id.clone(),
@@ -486,6 +512,9 @@ impl LeftRailState {
                 );
                 fallback
             };
+            if let Some(folder) = self.folders.iter_mut().find(|f| f.name == chosen) {
+                folder.collapsed = false;
+            }
             for sess in &mut self.sessions {
                 if sess.folder == folder_name {
                     sess.folder = chosen.clone();
@@ -525,12 +554,12 @@ impl LeftRailState {
         if !self.sessions.iter().any(|s| s.id == session_id) {
             return false;
         }
-        self.ensure_folder_exists(folder_name);
-        if let Some(folder) = self.folders.iter_mut().find(|f| f.name == folder_name) {
+        let canonical = self.ensure_folder_exists(folder_name);
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.name == canonical) {
             folder.collapsed = false;
         }
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            sess.folder = folder_name.to_owned();
+            sess.folder = canonical;
             return true;
         }
         false
@@ -624,18 +653,12 @@ impl LeftRailState {
         self.inline_edit.take().is_some()
     }
 
-    fn ensure_folder_exists(&mut self, folder_name: &str) {
-        if !self.folders.iter().any(|f| f.name == folder_name) {
-            self.folders.push(FolderGroup {
-                name: folder_name.to_owned(),
-                collapsed: false,
-            });
-        }
+    fn ensure_folder_exists(&mut self, folder_name: &str) -> String {
+        ensure_folder_in(&mut self.folders, folder_name)
     }
 
     /// Builds canonical Left Rail quads (`92px` status strip, folders, `62px` session tiles,
     /// and `4x2` keybar with twin `3x2` pixel pips on `Cmd+K`, `Cmd+N`, `Cmd+M`).
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn build_quads(
         &self,
@@ -963,4 +986,22 @@ impl LeftRailState {
 
         quads
     }
+}
+
+fn ensure_folder_in(folders: &mut Vec<FolderGroup>, folder_name: &str) -> String {
+    let trimmed = folder_name.trim();
+    let target = if trimmed.is_empty() {
+        DEFAULT_FOLDER_NAME
+    } else {
+        trimmed
+    };
+    if let Some(existing) = folders.iter().find(|f| f.name.eq_ignore_ascii_case(target)) {
+        return existing.name.clone();
+    }
+    let owned = target.to_owned();
+    folders.push(FolderGroup {
+        name: owned.clone(),
+        collapsed: false,
+    });
+    owned
 }

@@ -126,8 +126,14 @@ pub fn replay_step(mut state: ReplaySummary, frame: &WireFrame) -> ReplaySummary
     state.last_method.clone_from(&frame.method);
     state.frame_count = state.frame_count.saturating_add(1);
     if let Some(obj) = frame.payload.as_object() {
-        if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
-            state.mode = mode.to_owned();
+        if frame.method == "hello" || frame.method == "config.set" {
+            if let Some(mode) = obj
+                .get("display_mode")
+                .or_else(|| obj.get("mode"))
+                .and_then(Value::as_str)
+            {
+                state.mode = mode.to_owned();
+            }
         }
         if let Some(rev) = obj.get("config_rev").and_then(Value::as_u64) {
             state.config_rev = rev;
@@ -139,22 +145,53 @@ pub fn replay_step(mut state: ReplaySummary, frame: &WireFrame) -> ReplaySummary
     state
 }
 
-/// Recursively scrubs sensitive JSON keys so Wire Inspector payloads never expose secrets.
+fn is_sensitive_field_name(name: &str) -> bool {
+    let norm = name.to_ascii_lowercase().replace('-', "_");
+    norm.contains("token")
+        || norm.contains("password")
+        || norm.contains("passwd")
+        || norm.contains("passphrase")
+        || norm.contains("secret")
+        || norm.contains("authorization")
+        || norm.contains("credential")
+        || norm.contains("cookie")
+        || norm.contains("bearer")
+        || norm.contains("jwt")
+        || norm.contains("apikey")
+        || norm.ends_with("_key")
+}
+
+fn scrub_string_value(s: String) -> Value {
+    if s.starts_with("keychain://") || s.starts_with("x-owo-secret-ref://") {
+        return Value::String(s);
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("bearer ")
+        || s.starts_with("ghp_")
+        || s.starts_with("gho_")
+        || s.starts_with("AKIA")
+    {
+        return Value::String("[REDACTED]".into());
+    }
+    Value::String(s)
+}
+
+/// Recursively scrubs sensitive JSON keys and raw credential strings so Wire Inspector
+/// payloads never expose secrets while keeping benign config key names visible.
 #[must_use]
 pub fn scrub_wire_payload(val: Value) -> Value {
     match val {
         Value::Object(map) => {
+            let sibling_key_sensitive = map
+                .get("key")
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(is_sensitive_field_name);
             let mut clean = Map::with_capacity(map.len());
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                let is_sensitive = lower.contains("token")
-                    || lower.contains("password")
-                    || lower.contains("secret")
-                    || lower.contains("authorization")
-                    || lower.contains("credential")
-                    || lower.ends_with("_key")
-                    || lower == "key";
-                if is_sensitive {
+                let redact_sibling = sibling_key_sensitive
+                    && matches!(k.as_str(), "value" | "old_value" | "new_value");
+                if is_sensitive_field_name(&k) || redact_sibling {
                     clean.insert(k, Value::String("[REDACTED]".into()));
                 } else {
                     clean.insert(k, scrub_wire_payload(v));
@@ -163,6 +200,7 @@ pub fn scrub_wire_payload(val: Value) -> Value {
             Value::Object(clean)
         }
         Value::Array(items) => Value::Array(items.into_iter().map(scrub_wire_payload).collect()),
+        Value::String(s) => scrub_string_value(s),
         other => other,
     }
 }
@@ -211,11 +249,11 @@ impl MonitorWireState {
         state.record_wire_frame(
             1,
             "owo-mux",
-            "owo-ptyd",
+            "owod",
             "stream.open",
             142,
             128,
-            json!({ "session": "mux-dev", "transport": "fd", "fd_kind": "socket" }),
+            json!({ "service_id": "ptyd", "session": "mux-dev", "transport": "fd", "fd_kind": "socket" }),
         );
         state
     }
@@ -261,6 +299,10 @@ impl MonitorWireState {
 
     pub fn set_wire_filter(&mut self, query: impl Into<String>) {
         self.wire_filter = query.into();
+    }
+
+    pub fn pop_wire_filter_char(&mut self) {
+        self.wire_filter.pop();
     }
 
     #[must_use]
@@ -331,6 +373,18 @@ impl MonitorWireState {
         if self.wire_frames.len() > MAX_WIRE_FRAMES {
             let overflow = self.wire_frames.len() - MAX_WIRE_FRAMES;
             self.wire_frames.drain(0..overflow);
+            if let Some(first) = self.wire_frames.first().map(|f| f.seq) {
+                if let Some(ref mut rseq) = self.replay_seq {
+                    if *rseq < first {
+                        *rseq = first;
+                    }
+                }
+                if let Some(ref mut sseq) = self.selected_seq {
+                    if *sseq < first {
+                        *sseq = first;
+                    }
+                }
+            }
         }
         if self.replay_seq.is_none() {
             self.selected_seq = Some(seq);
@@ -393,11 +447,14 @@ impl MonitorWireState {
     }
 
     pub fn scrub_next(&mut self) {
+        let Some(first) = self.wire_frames.first().map(|f| f.seq) else {
+            return;
+        };
         let Some(last) = self.wire_frames.last().map(|f| f.seq) else {
             return;
         };
-        let cur = self.replay_seq.unwrap_or(last);
-        let next = cur.saturating_add(1).min(last);
+        let cur = self.replay_seq.unwrap_or(last).max(first);
+        let next = cur.saturating_add(1).clamp(first, last);
         if next >= last {
             self.replay_seq = None;
         } else {
@@ -495,14 +552,16 @@ impl MonitorWireState {
                     ));
                 }
 
-                // Segmented RAM bar
+                // Segmented RAM bar (sanitized against non-finite/negative values; never overflows track)
                 let ram_top = cores_top + cores_h + 12.0;
-                let ram_total = f64::from(self.snapshot.ram_total_gb.max(1.0));
-                let active_w = (inner_w * (f64::from(self.snapshot.ram_active_gb) / ram_total)).min(inner_w);
-                let wired_w = (inner_w * (f64::from(self.snapshot.ram_wired_gb) / ram_total))
-                    .min((inner_w - active_w).max(0.0));
-                let cached_w = (inner_w * (f64::from(self.snapshot.ram_cached_gb) / ram_total))
-                    .min((inner_w - active_w - wired_w).max(0.0));
+                let clean_gb = |v: f32| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 };
+                let ram_total = clean_gb(self.snapshot.ram_total_gb).max(1.0);
+                let active_w = (inner_w * (clean_gb(self.snapshot.ram_active_gb) / ram_total))
+                    .clamp(0.0, inner_w);
+                let wired_w = (inner_w * (clean_gb(self.snapshot.ram_wired_gb) / ram_total))
+                    .clamp(0.0, (inner_w - active_w).max(0.0));
+                let cached_w = (inner_w * (clean_gb(self.snapshot.ram_cached_gb) / ram_total))
+                    .clamp(0.0, (inner_w - active_w - wired_w).max(0.0));
                 quads.push(SceneQuad::new(
                     "monitor_ram_track",
                     "decoration",
@@ -512,33 +571,39 @@ impl MonitorWireState {
                     12.0,
                     t.surface,
                 ));
-                quads.push(SceneQuad::new(
-                    "monitor_ram_active",
-                    "decoration",
-                    x + pad,
-                    ram_top,
-                    active_w.max(2.0),
-                    12.0,
-                    t.accent,
-                ));
-                quads.push(SceneQuad::new(
-                    "monitor_ram_wired",
-                    "decoration",
-                    x + pad + active_w,
-                    ram_top,
-                    wired_w.max(2.0),
-                    12.0,
-                    t.warn,
-                ));
-                quads.push(SceneQuad::new(
-                    "monitor_ram_cached",
-                    "decoration",
-                    x + pad + active_w + wired_w,
-                    ram_top,
-                    cached_w.max(2.0),
-                    12.0,
-                    t.ok,
-                ));
+                if active_w > 0.0 {
+                    quads.push(SceneQuad::new(
+                        "monitor_ram_active",
+                        "decoration",
+                        x + pad,
+                        ram_top,
+                        active_w,
+                        12.0,
+                        t.accent,
+                    ));
+                }
+                if wired_w > 0.0 {
+                    quads.push(SceneQuad::new(
+                        "monitor_ram_wired",
+                        "decoration",
+                        x + pad + active_w,
+                        ram_top,
+                        wired_w,
+                        12.0,
+                        t.warn,
+                    ));
+                }
+                if cached_w > 0.0 {
+                    quads.push(SceneQuad::new(
+                        "monitor_ram_cached",
+                        "decoration",
+                        x + pad + active_w + wired_w,
+                        ram_top,
+                        cached_w,
+                        12.0,
+                        t.ok,
+                    ));
+                }
 
                 // Daemon fleet health rows
                 let mut row_y = ram_top + 26.0;

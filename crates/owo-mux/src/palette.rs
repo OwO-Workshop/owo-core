@@ -99,6 +99,9 @@ pub fn parse_hex_rgba(hex: &str) -> Result<ColorRgba, PaletteError> {
     let raw = trimmed
         .strip_prefix('#')
         .ok_or_else(|| PaletteError::InvalidHex(trimmed.to_owned()))?;
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PaletteError::InvalidHex(trimmed.to_owned()));
+    }
     let parse_byte = |pair: &str| {
         u8::from_str_radix(pair, 16).map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))
     };
@@ -146,25 +149,7 @@ impl PaletteRegistry {
                     label: "Slate Dark".into(),
                     tag: "DEFAULT DARK".into(),
                     kind: PaletteKind::Boring,
-                    tokens: PaletteTokens {
-                        bg: rgb(0x0f, 0x11, 0x17),
-                        panel: rgb(0x16, 0x19, 0x22),
-                        panel_2: rgb(0x1e, 0x22, 0x2e),
-                        term_bg: rgb(0x0c, 0x0e, 0x13),
-                        border: rgb(0x2b, 0x32, 0x42),
-                        border_hi: rgb(0x42, 0x4d, 0x66),
-                        text: rgb(0xe6, 0xea, 0xf2),
-                        muted: rgb(0x8b, 0x95, 0xa8),
-                        accent: rgb(0x5b, 0x8d, 0xef),
-                        accent_2: rgb(0x38, 0xbd, 0xf8),
-                        ok: rgb(0x34, 0xd3, 0x99),
-                        warn: rgb(0xf5, 0x9e, 0x0b),
-                        err: rgb(0xf8, 0x71, 0x71),
-                        idle: rgb(0x6b, 0x72, 0x80),
-                        surface: rgb(0x12, 0x15, 0x1d),
-                        chrome: rgb(0x1a, 0x1e, 0x29),
-                        swatch: rgb(0x5b, 0x8d, 0xef),
-                    },
+                    tokens: default_slate_tokens(),
                 },
                 PaletteDescriptor {
                     id: "graphite".into(),
@@ -566,16 +551,22 @@ impl PaletteRegistry {
             kind: PaletteKind::Boring,
             tokens,
         };
+        self.register_descriptor(descriptor);
+        Ok(id)
+    }
+
+    /// Registers or replaces an open-slug Boring palette or Fun biome color token descriptor
+    /// (enables Wave 5 `#11` custom biome packs without editing `palette.rs`).
+    pub fn register_descriptor(&mut self, descriptor: PaletteDescriptor) {
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.kind == PaletteKind::Boring && e.id == id)
+            .find(|e| e.kind == descriptor.kind && e.id == descriptor.id)
         {
             *existing = descriptor;
         } else {
             self.entries.push(descriptor);
         }
-        Ok(id)
     }
 }
 
@@ -588,9 +579,9 @@ fn step_in_slice(
     if list.is_empty() {
         return fallback.to_owned();
     }
-    let len = list.len();
-    let idx = list.iter().position(|p| p.id == current).unwrap_or(0);
-    let shifted = (idx as isize + delta).rem_euclid(len as isize) as usize;
+    let len = list.len() as i128;
+    let idx = list.iter().position(|p| p.id == current).unwrap_or(0) as i128;
+    let shifted = (idx + i128::from(delta as i64)).rem_euclid(len) as usize;
     list[shifted].id.clone()
 }
 

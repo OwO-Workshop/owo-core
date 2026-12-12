@@ -167,6 +167,7 @@ impl Error for SettingsError {}
 #[derive(Debug, Clone)]
 pub struct SettingsViewState {
     pub is_open: bool,
+    buddy_installed: bool,
     search_query: String,
     active_category: String,
     config_rev: u64,
@@ -187,6 +188,7 @@ impl SettingsViewState {
     pub fn with_core_defaults() -> Self {
         let mut view = Self {
             is_open: false,
+            buddy_installed: false,
             search_query: String::new(),
             active_category: "all".into(),
             config_rev: 0,
@@ -263,6 +265,10 @@ impl SettingsViewState {
         });
         let _ = view.ingest_config_schema(&core_schema);
         view
+    }
+
+    pub fn set_buddy_installed(&mut self, installed: bool) {
+        self.buddy_installed = installed;
     }
 
     #[must_use]
@@ -350,23 +356,26 @@ impl SettingsViewState {
             let category = category_from_key(&key);
             self.ensure_category(&category, &title_case(&category), default_category_order(&category));
 
-            let (value_type, options) = parse_config_value_type(obj.get("value_type"));
+            let (value_type, options, type_min, type_max) =
+                parse_config_value_type(obj.get("value_type"));
             let read_only = obj.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+            let widget_raw = obj.get("x-owo-widget").and_then(Value::as_str);
             let is_secret = value_type == "secret"
+                || widget_raw == Some("secret")
                 || obj
                     .get("x-owo-secret-ref")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
-                || key_looks_secret(&key);
+                || key_looks_secret(&key, &value_type);
             let scope = SettingScope::parse(obj.get("x-owo-scope").and_then(Value::as_str));
             let widget = SettingWidget::parse(
-                obj.get("x-owo-widget").and_then(Value::as_str),
+                widget_raw,
                 &value_type,
                 !options.is_empty(),
                 read_only,
                 is_secret,
             );
-            let default_value = obj.get("default_value").cloned();
+            let default_value = sanitize_default_value(obj.get("default_value").cloned(), is_secret);
             let current_value = default_value.clone().unwrap_or(Value::Null);
             let description = obj
                 .get("description")
@@ -384,8 +393,8 @@ impl SettingsViewState {
                 widget,
                 value_type,
                 options,
-                min: obj.get("minimum").and_then(Value::as_f64),
-                max: obj.get("maximum").and_then(Value::as_f64),
+                min: obj.get("minimum").and_then(Value::as_f64).or(type_min),
+                max: obj.get("maximum").and_then(Value::as_f64).or(type_max),
                 read_only,
                 secret: is_secret,
                 default_value,
@@ -422,14 +431,18 @@ impl SettingsViewState {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(100);
         let default_scope = meta.get("x-owo-scope").and_then(Value::as_str);
+        let default_widget = meta.get("x-owo-widget").and_then(Value::as_str);
         self.ensure_category(&cat_id, &cat_label, order);
 
-        let props = meta
-            .get("properties")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                SettingsError::InvalidSchema("settings_meta missing 'properties' object".into())
-            })?;
+        // `settings_meta.properties` is optional in `owo-component.schema.json`.
+        let Some(props) = meta.get("properties").and_then(Value::as_object) else {
+            if meta.get("properties").is_some() {
+                return Err(SettingsError::InvalidSchema(
+                    "settings_meta 'properties' must be an object".into(),
+                ));
+            }
+            return Ok(0);
+        };
         let mut count = 0usize;
         for (key, prop_val) in props {
             let prop = prop_val.as_object().ok_or_else(|| {
@@ -456,13 +469,16 @@ impl SettingsViewState {
                 .get("readOnly")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let widget_raw = prop.get("x-owo-widget").and_then(Value::as_str);
+            let widget_raw = prop
+                .get("x-owo-widget")
+                .and_then(Value::as_str)
+                .or(default_widget);
             let is_secret = widget_raw == Some("secret")
                 || prop
                     .get("x-owo-secret-ref")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
-                || key_looks_secret(key);
+                || key_looks_secret(key, &value_type);
             let scope = SettingScope::parse(
                 prop.get("x-owo-scope")
                     .and_then(Value::as_str)
@@ -475,7 +491,7 @@ impl SettingsViewState {
                 read_only,
                 is_secret,
             );
-            let default_value = prop.get("default").cloned();
+            let default_value = sanitize_default_value(prop.get("default").cloned(), is_secret);
             let current_value = default_value.clone().unwrap_or(Value::Null);
             let description = prop
                 .get("description")
@@ -509,13 +525,19 @@ impl SettingsViewState {
         Ok(count)
     }
 
-    /// Returns filtered settings matching the active search query (or active category when search is empty).
+    /// Returns filtered settings matching search/category while hiding Fun `buddy.*` entries
+    /// whenever `owo-buddy` is absent (`CHARTER.md` §5).
     #[must_use]
     pub fn visible_entries(&self) -> Vec<&SettingEntry> {
         let q = self.search_query.trim().to_ascii_lowercase();
         self.entries
             .iter()
             .filter(|e| {
+                if !self.buddy_installed
+                    && (e.category == "buddy" || e.key == "display.biome")
+                {
+                    return false;
+                }
                 if !q.is_empty() {
                     e.key.to_ascii_lowercase().contains(&q)
                         || e.label.to_ascii_lowercase().contains(&q)
@@ -539,8 +561,7 @@ impl SettingsViewState {
         if entry.secret || entry.widget == SettingWidget::Secret {
             match &value {
                 Value::Null => {}
-                Value::String(s)
-                    if s.starts_with("keychain://") || s.starts_with("x-owo-secret-ref://") => {}
+                Value::String(s) if is_valid_secret_ref(s) => {}
                 _ => return Err(SettingsError::RawSecretRejected(key.to_owned())),
             }
         }
@@ -558,13 +579,14 @@ impl SettingsViewState {
         Ok(self.config_rev)
     }
 
-    /// Undoes the most recent config write and restores the previous value.
+    /// Undoes the most recent config write and restores the previous value, advancing
+    /// `config_rev` monotonically per `CHARTER.md` §7.
     pub fn undo_last(&mut self) -> Option<ConfigHistoryEntry> {
         let last = self.history.pop()?;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == last.key) {
             entry.current_value = last.old_value.clone();
         }
-        self.config_rev = self.config_rev.saturating_sub(1);
+        self.config_rev = self.config_rev.saturating_add(1);
         Some(last)
     }
 
@@ -579,8 +601,19 @@ impl SettingsViewState {
         }
     }
 
-    fn upsert_entry(&mut self, entry: SettingEntry) {
+    fn upsert_entry(&mut self, mut entry: SettingEntry) {
         if let Some(existing) = self.entries.iter_mut().find(|e| e.key == entry.key) {
+            // Preserve valid user value across schema reloads without dropping overrides.
+            let prev_valid = (!entry.secret
+                || matches!(&existing.current_value, Value::Null)
+                || existing
+                    .current_value
+                    .as_str()
+                    .is_some_and(is_valid_secret_ref))
+                && validate_entry_value(&entry, &existing.current_value).is_ok();
+            if prev_valid && !existing.current_value.is_null() {
+                entry.current_value = existing.current_value.clone();
+            }
             *existing = entry;
         } else {
             self.entries.push(entry);
@@ -731,9 +764,30 @@ fn validate_entry_value(entry: &SettingEntry, value: &Value) -> Result<(), Setti
             };
             check_bounds(&entry.key, num, entry.min, entry.max)?;
         }
-        "string_array" | "array" if !value.is_array() => {
+        "string_array" => match value.as_array() {
+            Some(items) if items.iter().all(Value::is_string) => {}
+            _ => {
+                return Err(SettingsError::InvalidValue(format!(
+                    "'{}' expects a JSON array of strings",
+                    entry.key
+                )));
+            }
+        },
+        "array" if !value.is_array() => {
             return Err(SettingsError::InvalidValue(format!(
                 "'{}' expects a JSON array",
+                entry.key
+            )));
+        }
+        "string" if !value.is_string() && !value.is_null() => {
+            return Err(SettingsError::InvalidValue(format!(
+                "'{}' expects a string",
+                entry.key
+            )));
+        }
+        "object" if !value.is_object() && !value.is_null() => {
+            return Err(SettingsError::InvalidValue(format!(
+                "'{}' expects a JSON object",
                 entry.key
             )));
         }
@@ -765,9 +819,9 @@ fn check_bounds(key: &str, v: f64, min: Option<f64>, max: Option<f64>) -> Result
     Ok(())
 }
 
-fn parse_config_value_type(raw: Option<&Value>) -> (String, Vec<String>) {
+fn parse_config_value_type(raw: Option<&Value>) -> (String, Vec<String>, Option<f64>, Option<f64>) {
     match raw {
-        Some(Value::String(s)) => (s.to_ascii_lowercase(), Vec::new()),
+        Some(Value::String(s)) => (s.to_ascii_lowercase(), Vec::new(), None, None),
         Some(Value::Object(map)) => {
             if let Some(arr) = map.get("enum").and_then(Value::as_array) {
                 let opts = arr
@@ -775,11 +829,52 @@ fn parse_config_value_type(raw: Option<&Value>) -> (String, Vec<String>) {
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect();
-                return ("enum".to_owned(), opts);
+                return ("enum".to_owned(), opts, None, None);
             }
-            ("string".to_owned(), Vec::new())
+            if let Some(int_obj) = map.get("integer").and_then(Value::as_object) {
+                let min = int_obj.get("min").and_then(Value::as_f64);
+                let max = int_obj.get("max").and_then(Value::as_f64);
+                return ("integer".to_owned(), Vec::new(), min, max);
+            }
+            if let Some(flt_obj) = map.get("float").and_then(Value::as_object) {
+                let min = flt_obj.get("min").and_then(Value::as_f64);
+                let max = flt_obj.get("max").and_then(Value::as_f64);
+                return ("number".to_owned(), Vec::new(), min, max);
+            }
+            ("string".to_owned(), Vec::new(), None, None)
         }
-        _ => ("string".to_owned(), Vec::new()),
+        _ => ("string".to_owned(), Vec::new(), None, None),
+    }
+}
+
+fn is_valid_secret_ref(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix("keychain://")
+        .or_else(|| raw.strip_prefix("x-owo-secret-ref://"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(service) = parts.next() else {
+        return false;
+    };
+    let Some(account) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !service.is_empty()
+        && !account.is_empty()
+        && !service.chars().any(char::is_whitespace)
+        && !account.chars().any(char::is_whitespace)
+}
+
+fn sanitize_default_value(val: Option<Value>, is_secret: bool) -> Option<Value> {
+    if !is_secret {
+        return val;
+    }
+    match val {
+        Some(Value::String(s)) if is_valid_secret_ref(&s) => Some(Value::String(s)),
+        _ => None,
     }
 }
 
@@ -822,10 +917,24 @@ fn label_from_key(key: &str) -> String {
         .join(" ")
 }
 
-fn key_looks_secret(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower.contains("secret")
-        || lower.contains("token")
+fn key_looks_secret(key: &str, value_type: &str) -> bool {
+    let lower = key.to_ascii_lowercase().replace('-', "_");
+    let always_secret = lower.contains("secret")
         || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passphrase")
         || lower.contains("credential")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("private_key")
+        || lower.contains("access_key")
+        || lower.contains("signing_key")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("bearer");
+    if always_secret {
+        return true;
+    }
+    matches!(value_type, "string" | "secret")
+        && (lower.ends_with("token") || lower.contains("_token"))
 }

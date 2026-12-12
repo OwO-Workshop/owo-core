@@ -15,7 +15,6 @@ pub enum RightPanelTab {
     Tickets,
     Speak,
     Files,
-    Agent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +199,7 @@ impl RightPanelState {
                     row_y += 62.0;
                 }
             }
-            RightPanelTab::Files | RightPanelTab::Agent => {
+            RightPanelTab::Files => {
                 for (idx, _art) in self.artifacts.iter().enumerate() {
                     if row_y + 36.0 > y + h - 10.0 {
                         break;

@@ -351,18 +351,34 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
     shell.monitor_wire_mut().record_wire_frame(
         5_200,
         "owo-mux",
-        "owo-authd",
-        "auth.list",
+        "owod",
+        "service.call",
         42,
         128,
-        json!({ "provider": "gh", "token": "ghp_should_be_scrubbed" }),
+        json!({ "service_id": "auth", "provider": "gh", "token": "mock-gh-token-redaction-test" }),
     );
-    let last_frame = shell
-        .monitor_wire()
-        .wire_frames()
-        .last()
-        .ok_or_else(|| RenderError::CommandExecution("missing wire frame".into()))?;
-    assert_eq!(last_frame.payload["token"], "[REDACTED]");
+    shell.monitor_wire_mut().record_wire_frame(
+        5_210,
+        "owo-mux",
+        "owod",
+        "config.set",
+        30,
+        96,
+        json!({ "key": "display.mode", "value": "boring" }),
+    );
+    shell.monitor_wire_mut().record_wire_frame(
+        5_220,
+        "owo-mux",
+        "owod",
+        "config.set",
+        31,
+        96,
+        json!({ "key": "auth.api_token", "value": "mock-raw-api-value" }),
+    );
+    let frames = shell.monitor_wire().wire_frames();
+    assert_eq!(frames[frames.len() - 3].payload["token"], "[REDACTED]");
+    assert_eq!(frames[frames.len() - 2].payload["key"], "display.mode");
+    assert_eq!(frames[frames.len() - 1].payload["value"], "[REDACTED]");
     let live_seq = shell.monitor_wire().replay_summary().seq;
     shell.monitor_wire_mut().scrub_prev();
     assert!(shell.monitor_wire().replay_summary().seq < live_seq);
@@ -410,6 +426,7 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
         &clock,
     )?;
     assert!(res.helper_modal_open);
+    let sessions_before_picker = shell.left_rail().sessions().len();
     let res = shell.inject_batch(
         &batch(vec![
             InjectEvent::AdvanceMs { ms: 400 },
@@ -418,6 +435,11 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
         &clock,
     )?;
     assert!(res.session_picker_open);
+    assert_eq!(
+        shell.left_rail().sessions().len(),
+        sessions_before_picker,
+        "Cmd+N x2 must not leak a stray scratch session"
+    );
     assert_eq!(KEYBAR_SPECS[0].id, KeybarKeyId::CmdK);
     Ok(())
 }
@@ -615,10 +637,147 @@ fn unified_searchable_settings_schema_rendering_readonly_and_secret_redaction()
     assert_eq!(AuthProviderStatus::Expiring.accessible_shape(), "!");
     assert_eq!(AuthProviderStatus::NeedsLogin.accessible_shape(), "×");
 
-    // Undo restores previous value and decrements config_rev.
+    // Undo restores previous value while advancing config_rev monotonically (CHARTER.md §7).
     settings.undo_last();
     settings.undo_last();
-    assert_eq!(settings.config_rev(), 0);
+    assert_eq!(settings.config_rev(), 4);
+    let restored = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "hw.brightness")
+        .ok_or_else(|| SettingsError::NotFound("hw.brightness".into()))?;
+    assert_eq!(restored.current_value, json!(80));
+    Ok(())
+}
+
+#[test]
+fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Non-ASCII 6-byte hex & signed "+1" hex fail closed without panicking.
+    assert!(owo_mux::palette::parse_hex_rgba("#ああ").is_err());
+    assert!(owo_mux::palette::parse_hex_rgba("#+1+2+3").is_err());
+
+    // 2. Backdrop slot draws behind canonical chrome; HabitatStrip draws beneath overlays.
+    let mut shell = BoringShell::new();
+    shell.set_buddy_installed(true);
+    // Rejecting Fun while buddy was uninstalled must NOT leave a sticky Fun request.
+    let mut gated = BoringShell::new();
+    assert_eq!(gated.set_display_mode(DisplayMode::Fun), DisplayMode::Boring);
+    gated.set_buddy_installed(true);
+    assert_eq!(gated.effective_display_mode(), DisplayMode::Boring);
+
+    let bg_calls = Arc::new(AtomicU64::new(0));
+    shell.register_slot_bridge(
+        MuxSlotId::Backdrop,
+        Box::new(CountingSlotBridge {
+            slot: "backdrop",
+            fun_calls: Arc::clone(&bg_calls),
+        }),
+    );
+    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+    let (scene, _) = shell.build_scene(1_440, 900, 1.0, 42)?;
+    assert_eq!(bg_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        scene.quads[0].id, "slot_fun_marker",
+        "Backdrop slot must render behind top_bar/chrome"
+    );
+
+    // 3. Rapid two-tap Cmd+N x2 rolls back tentative scratch session cleanly.
+    let clock = ManualClock::new(30_000);
+    let mut shell2 = BoringShell::new();
+    let count0 = shell2.left_rail().sessions().len();
+    let active0 = shell2.left_rail().active_session_id().to_owned();
+    let res = shell2.inject_batch(
+        &batch(vec![
+            key_tap("n", &["cmd"], 1),
+            InjectEvent::AdvanceMs { ms: 100 },
+            key_tap("n", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(res.session_picker_open);
+    assert_eq!(shell2.left_rail().sessions().len(), count0);
+    assert_eq!(shell2.left_rail().active_session_id(), active0);
+
+    // 4. Folder safe-ungroup delete preserves ReplaySummary.mode ("clean-studio").
+    shell2.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("folder_del_Lab".into()),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell2.monitor_wire().replay_summary().mode, "clean-studio");
+
+    // 5. Session cycle syncs terminal.session_id and hold_delete_triggered resets per batch.
+    shell2.inject_batch(&batch(vec![key_tap("down", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell2.terminal().session_id(),
+        shell2.left_rail().active_session_id()
+    );
+
+    // 6. VT100 oversized OSC (>512B), 24-bit truecolor SGR, DEC private CSI, UTF-8 spacing, EOF detach.
+    let (mux_end, mut ptyd_end) = UnixStream::pair()?;
+    let mut term = PtyStreamTerminal::new("vt-reg", 80, 24)?;
+    term.attach_stream(mux_end)?;
+    let long_osc = format!("\x1b]52;c;{}\x07", "A".repeat(600));
+    ptyd_end.write_all(long_osc.as_bytes())?;
+    ptyd_end.write_all(b"\x1b[38;2;0;7;31m\x1b[?u\xe2\x9c\x93 ")?;
+    ptyd_end.flush()?;
+    drop(ptyd_end);
+    let _ = term.poll_output()?;
+    assert!(!term.is_attached(), "EOF must detach stream");
+    assert_eq!(term.screen().visible_lines()[0], "✓ ");
+
+    // 7. Settings: optional properties in component manifest, owod integer bounds, empty secret ref,
+    //    value preservation across reload, and buddy.* hidden when buddy_installed == false.
+    let mut settings = SettingsViewState::with_core_defaults();
+    assert!(
+        !settings
+            .visible_entries()
+            .iter()
+            .any(|e| e.category == "buddy"),
+        "buddy.* settings must be hidden when owo-buddy is uninstalled"
+    );
+    let no_props_manifest = json!({
+        "service_id": "buddyd",
+        "settings_meta": { "category": "Buddy", "order": 70, "x-owo-scope": "global", "x-owo-widget": "toggle" }
+    });
+    assert_eq!(settings.ingest_component_manifest(&no_props_manifest)?, 0);
+
+    let owod_int_schema = json!({
+        "fields": [{
+            "key": "hw.refresh_hz",
+            "value_type": { "integer": { "min": 10, "max": 90 } },
+            "default_value": 60,
+            "description": "Panel refresh rate"
+        }]
+    });
+    assert_eq!(settings.ingest_config_schema(&owod_int_schema)?, 1);
+    assert!(settings.set_value("hw.refresh_hz", json!(120), 1).is_err());
+    settings.set_value("hw.refresh_hz", json!(45), 2)?;
+    // Reloading schema must preserve the user's valid value (45).
+    settings.ingest_config_schema(&owod_int_schema)?;
+    let preserved = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "hw.refresh_hz")
+        .ok_or_else(|| SettingsError::NotFound("hw.refresh_hz".into()))?;
+    assert_eq!(preserved.current_value, json!(45));
+    // Empty secret ref path rejected fail-closed.
+    assert!(
+        settings
+            .ingest_config_schema(&json!({
+                "fields": [{ "key": "svc.api_key", "value_type": "string", "default_value": "raw-default", "description": "API" }]
+            }))
+            .is_ok()
+    );
+    assert!(matches!(
+        settings.set_value("svc.api_key", json!("keychain://"), 3),
+        Err(SettingsError::RawSecretRejected(_))
+    ));
     Ok(())
 }
 

@@ -25,8 +25,8 @@ use crate::palette::{
     DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteRegistry, ResolvedTheme,
 };
 use crate::render_target::{
-    BoringSlotBridge, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget,
-    MuxSlotBridge, RenderError, RenderScene, SceneQuad,
+    BoringSlotBridge, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE, DEFAULT_CAPTURE_WIDTH,
+    MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SceneQuad,
 };
 use crate::right_panel::{RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
@@ -111,6 +111,7 @@ pub struct BoringShell {
     focused_id: Option<String>,
     hold_delete_triggered: bool,
     last_tap: Option<(String, Vec<String>, u64)>,
+    pending_quick_session: Option<(String, String)>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
 
@@ -126,11 +127,7 @@ impl BoringShell {
     pub fn new() -> Self {
         let left_rail = LeftRailState::default_seeded();
         let active_id = left_rail.active_session_id().to_owned();
-        // Grid `80x24` is statically non-zero, so construction cannot fail.
-        let terminal = match PtyStreamTerminal::new(active_id, 80, 24) {
-            Ok(t) => t,
-            Err(_) => unreachable_fallback_terminal(),
-        };
+        let terminal = PtyStreamTerminal::default_80x24(active_id);
         Self {
             palette_registry: PaletteRegistry::new(),
             requested_mode: DisplayMode::Boring,
@@ -149,6 +146,7 @@ impl BoringShell {
             focused_id: Some("terminal_viewport".into()),
             hold_delete_triggered: false,
             last_tap: None,
+            pending_quick_session: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -172,6 +170,7 @@ impl BoringShell {
 
     pub fn set_buddy_installed(&mut self, installed: bool) {
         self.buddy_installed = installed;
+        self.settings.set_buddy_installed(installed);
         if !installed {
             self.requested_mode = DisplayMode::Boring;
         }
@@ -179,8 +178,9 @@ impl BoringShell {
 
     /// Switches requested display mode; fails closed to [`DisplayMode::Boring`] when `!buddy_installed`.
     pub fn set_display_mode(&mut self, requested: DisplayMode) -> DisplayMode {
-        self.requested_mode = requested;
-        self.effective_display_mode()
+        let effective = resolve_display_mode(requested, self.buddy_installed);
+        self.requested_mode = effective;
+        effective
     }
 
     #[must_use]
@@ -333,10 +333,15 @@ impl BoringShell {
         self.terminal.resize(cols, rows)
     }
 
-    /// Pure layout & quad builder (zero side effects on `slots`), preserving §3.4 Strict Layout
-    /// Invariance between Boring (`clean-studio`) and Fun (`pixel-biome`) modes.
+    /// Pure layout & quad builder splitting primary cockpit panes from popovers/modals so
+    /// [`MuxSlotId::Backdrop`] renders behind panes and chrome slots stay beneath modals while
+    /// canonical [`LayoutRect`]s remain strictly §3.4 invariant.
     #[must_use]
-    fn build_canonical_quads(&self, logical_width: u32, logical_height: u32) -> (ResolvedTheme, Vec<SceneQuad>) {
+    fn build_canonical_layers(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> (ResolvedTheme, Vec<SceneQuad>, Vec<SceneQuad>) {
         let theme = self.resolved_theme();
         let w = f64::from(logical_width);
         let h = f64::from(logical_height);
@@ -351,9 +356,9 @@ impl BoringShell {
         };
         let center_w = (w - left_w - right_w).max(1.0);
 
-        let mut quads = Vec::with_capacity(96);
-        quads.extend(self.top_bar.build_quads(w, &theme));
-        quads.extend(self.left_rail.build_quads(
+        let mut base_quads = Vec::with_capacity(80);
+        base_quads.extend(self.top_bar.build_quads(w, &theme));
+        base_quads.extend(self.left_rail.build_quads(
             left_w,
             TOP_BAR_HEIGHT,
             content_h,
@@ -361,7 +366,7 @@ impl BoringShell {
             self.top_bar.auth_popover_open,
             self.settings.is_open,
         ));
-        quads.extend(self.terminal.build_quads(
+        base_quads.extend(self.terminal.build_quads(
             left_w,
             TOP_BAR_HEIGHT,
             center_w,
@@ -370,7 +375,7 @@ impl BoringShell {
             self.monitor_wire.mode() != MonitorOverlay::Closed,
         ));
         if show_right {
-            quads.extend(self.right_panel.build_quads(
+            base_quads.extend(self.right_panel.build_quads(
                 left_w + center_w,
                 TOP_BAR_HEIGHT,
                 right_w,
@@ -380,15 +385,16 @@ impl BoringShell {
             ));
         }
 
-        // Popovers & centered modals rendered above primary cockpit panes.
-        quads.extend(
+        // Popovers & centered modals rendered strictly above primary panes and chrome slots.
+        let mut overlay_quads = Vec::with_capacity(32);
+        overlay_quads.extend(
             self.top_bar
                 .build_popover_quads(w, &theme, &self.palette_registry),
         );
         if self.command_palette_open {
             let pal_w = 520.0_f64.min((w - 64.0).max(160.0));
             let pal_h = 240.0_f64.min(content_h * 0.55);
-            quads.push(SceneQuad::new(
+            overlay_quads.push(SceneQuad::new(
                 "command_palette",
                 "overlay",
                 ((w - pal_w) * 0.5).floor(),
@@ -401,7 +407,7 @@ impl BoringShell {
         if self.helper_modal_open {
             let hw = 600.0_f64.min((w - 64.0).max(180.0));
             let hh = 320.0_f64.min(content_h * 0.65);
-            quads.push(SceneQuad::new(
+            overlay_quads.push(SceneQuad::new(
                 "helper_modal",
                 "overlay",
                 ((w - hw) * 0.5).floor(),
@@ -414,7 +420,7 @@ impl BoringShell {
         if self.session_picker_open {
             let sw = 520.0_f64.min((w - 64.0).max(160.0));
             let sh = 280.0_f64.min(content_h * 0.6);
-            quads.push(SceneQuad::new(
+            overlay_quads.push(SceneQuad::new(
                 "session_picker",
                 "overlay",
                 ((w - sw) * 0.5).floor(),
@@ -424,12 +430,13 @@ impl BoringShell {
                 theme.tokens.panel,
             ));
         }
-        quads.extend(self.settings.build_quads(w, h, &theme));
-        (theme, quads)
+        overlay_quads.extend(self.settings.build_quads(w, h, &theme));
+        (theme, base_quads, overlay_quads)
     }
 
-    /// Builds a [`RenderScene`] and canonical §3.4 invariant [`LayoutRect`]s for the current state,
-    /// syncing all 6 [`MuxSlotBridge`] seams strictly after canonical layout extraction.
+    /// Builds a [`RenderScene`] and canonical §3.4 invariant [`LayoutRect`]s for the current state.
+    ///
+    /// Draw order: `Backdrop` slot -> canonical panes -> chrome/habitat slots -> modals/popovers.
     pub fn build_scene(
         &mut self,
         logical_width: u32,
@@ -437,16 +444,26 @@ impl BoringShell {
         scale: f64,
         now_ms: u64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
-        let (theme, mut quads) = self.build_canonical_quads(logical_width, logical_height);
-        let canonical_rects: Vec<LayoutRect> =
-            quads.iter().map(SceneQuad::to_layout_rect).collect();
+        let (theme, base_quads, overlay_quads) =
+            self.build_canonical_layers(logical_width, logical_height);
+        let mut canonical_rects: Vec<LayoutRect> =
+            Vec::with_capacity(base_quads.len() + overlay_quads.len());
+        canonical_rects.extend(base_quads.iter().map(SceneQuad::to_layout_rect));
+        canonical_rects.extend(overlay_quads.iter().map(SceneQuad::to_layout_rect));
 
-        // Delegate the 6 biome/buddy slots through MuxSlotBridge (strictly no-op in Boring mode).
-        for slot in &mut self.slots {
+        let mut quads = Vec::with_capacity(base_quads.len() + overlay_quads.len() + 16);
+        if let Some(backdrop) = self.slots[MuxSlotId::Backdrop as usize]
+            .sync_frame(now_ms, theme.mode)?
+        {
+            quads.extend(backdrop.quads);
+        }
+        quads.extend(base_quads);
+        for slot in &mut self.slots[1..] {
             if let Some(desc) = slot.sync_frame(now_ms, theme.mode)? {
                 quads.extend(desc.quads);
             }
         }
+        quads.extend(overlay_quads);
 
         let scene = RenderScene {
             logical_width,
@@ -461,15 +478,24 @@ impl BoringShell {
         Ok((scene, canonical_rects))
     }
 
-    /// Captures the Variant `#16` shell through [`HeadlessMuxHost::capture_scene`] (Metal offscreen PNG).
+    /// Captures the Variant `#16` shell through [`HeadlessMuxHost::capture_scene`] (Metal offscreen PNG),
+    /// validating `req` and surface fail-closed before triggering any slot bridge frame sync.
     pub fn capture_with_host<T: MuxRenderTarget, C: Clock>(
         &mut self,
         host: &mut HeadlessMuxHost<T, C>,
         req: &CaptureRequest,
     ) -> Result<CaptureResult, RenderError> {
+        req.validate()?;
+        if let Some(ref surface) = req.surface {
+            if surface != "mux" {
+                return Err(RenderError::Ctl(CtlError::InvalidParams(format!(
+                    "owo-mux only serves surface 'mux', got '{surface}'"
+                ))));
+            }
+        }
         let logical_w = req.width.unwrap_or(DEFAULT_CAPTURE_WIDTH);
         let logical_h = req.height.unwrap_or(DEFAULT_CAPTURE_HEIGHT);
-        let scale = req.scale.unwrap_or(1.0);
+        let scale = req.scale.unwrap_or(DEFAULT_CAPTURE_SCALE);
         let now_ms = host.clock().now_ms();
         let (scene, layout_rects) = self.build_scene(logical_w, logical_h, scale, now_ms)?;
         host.capture_scene(req, &scene, &layout_rects)
@@ -488,12 +514,23 @@ impl BoringShell {
         Ok(rects)
     }
 
-    /// Dispatches a batch of `mux.inject` events through real `LayoutRect` hit-testing and
-    /// deterministic `Clock` windows (`<= 300ms` double-tap, `>= 1600ms` hold-to-delete).
+    /// Dispatches a batch of `mux.inject` events against canonical `1440x900` logical geometry.
     pub fn inject_batch(
         &mut self,
         batch: &InjectBatchParams,
         clock: &impl Clock,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        self.inject_batch_in_viewport(batch, clock, DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)
+    }
+
+    /// Dispatches a batch of `mux.inject` events against explicit logical `(width, height)` bounds
+    /// (supports both headless `1440x900` and live resized Adapter A windows).
+    pub fn inject_batch_in_viewport(
+        &mut self,
+        batch: &InjectBatchParams,
+        clock: &impl Clock,
+        logical_width: u32,
+        logical_height: u32,
     ) -> Result<ShellInjectOutcome, RenderError> {
         batch.validate()?;
         if let Some(ref surface) = batch.surface {
@@ -503,12 +540,16 @@ impl BoringShell {
                 ))));
             }
         }
+        self.hold_delete_triggered = false;
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
-            let (_, quads) =
-                self.build_canonical_quads(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT);
-            let rects: Vec<LayoutRect> = quads.iter().map(SceneQuad::to_layout_rect).collect();
+            let (_, base_quads, overlay_quads) =
+                self.build_canonical_layers(logical_width, logical_height);
+            let mut rects: Vec<LayoutRect> =
+                Vec::with_capacity(base_quads.len() + overlay_quads.len());
+            rects.extend(base_quads.iter().map(SceneQuad::to_layout_rect));
+            rects.extend(overlay_quads.iter().map(SceneQuad::to_layout_rect));
             dispatched.push(self.dispatch_event(event, &rects, clock)?);
         }
 
@@ -568,20 +609,30 @@ impl BoringShell {
                 let key_lower = key.to_ascii_lowercase();
                 let norm = normalize_mods(modifiers);
                 let now = clock.now_ms();
-                let mut action = String::new();
-                for _ in 0..*count {
-                    let is_double = self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
-                        *lk == key_lower
-                            && *lm == norm
-                            && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
-                    });
-                    if is_double {
-                        self.last_tap = None;
-                    } else {
-                        self.last_tap = Some((key_lower.clone(), norm.clone(), now));
+                let is_double_chord_key = norm.iter().any(|m| m == "cmd")
+                    && !norm.iter().any(|m| m == "shift")
+                    && matches!(key_lower.as_str(), "k" | "n" | "m");
+                let action = if *count >= 2 && is_double_chord_key {
+                    self.last_tap = None;
+                    self.pending_quick_session = None;
+                    self.apply_key_tap(&key_lower, &norm, true, now)
+                } else {
+                    let mut last_action = String::new();
+                    for _ in 0..*count {
+                        let is_double = self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
+                            *lk == key_lower
+                                && *lm == norm
+                                && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
+                        });
+                        if is_double {
+                            self.last_tap = None;
+                        } else {
+                            self.last_tap = Some((key_lower.clone(), norm.clone(), now));
+                        }
+                        last_action = self.apply_key_tap(&key_lower, &norm, is_double, now);
                     }
-                    action = self.apply_key_tap(&key_lower, &norm, is_double, now);
-                }
+                    last_action
+                };
                 Ok(DispatchedInput {
                     timestamp_ms: now,
                     action,
@@ -622,7 +673,9 @@ impl BoringShell {
                     self.monitor_wire.set_wire_filter(next);
                     "text:wire_filter".to_owned()
                 } else if self.terminal.is_attached() {
-                    let _ = self.terminal.send_input(text.as_bytes());
+                    self.terminal
+                        .send_input(text.as_bytes())
+                        .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
                     "text:pty_stream".to_owned()
                 } else {
                     self.terminal.push_composer_text(text);
@@ -676,8 +729,13 @@ impl BoringShell {
                             .strip_prefix("session_close_")
                             .or_else(|| tid.strip_prefix("session_tile_"))
                         {
+                            let was_active = self.left_rail.active_session_id() == sid;
                             if self.left_rail.delete_session(sid) {
                                 self.hold_delete_triggered = true;
+                                if was_active {
+                                    self.terminal.detach_stream();
+                                }
+                                self.sync_terminal_session();
                             }
                         }
                     }
@@ -753,15 +811,40 @@ impl BoringShell {
                     point: Some(pt),
                 })
             }
+            InjectEvent::HardwareKey { key_id, pressed } => Ok(DispatchedInput {
+                timestamp_ms: clock.now_ms(),
+                action: format!(
+                    "hardware_key:{key_id}:{}",
+                    if *pressed { "down" } else { "up" }
+                ),
+                hit_target_id: self.focused_id.clone(),
+                point: None,
+            }),
+            InjectEvent::AudioFixture { path } => Ok(DispatchedInput {
+                timestamp_ms: clock.now_ms(),
+                action: format!("audio_fixture:{path}"),
+                hit_target_id: self.focused_id.clone(),
+                point: None,
+            }),
             _ => Err(RenderError::Ctl(CtlError::InvalidParams(
                 "unsupported InjectEvent variant for BoringShell".into(),
             ))),
         }
     }
 
+    fn sync_terminal_session(&mut self) {
+        let active = self.left_rail.active_session_id().to_owned();
+        if !active.is_empty() {
+            self.terminal.set_session_id(active);
+        }
+    }
+
     fn apply_key_tap(&mut self, key: &str, mods: &[String], is_double: bool, now_ms: u64) -> String {
         let has_cmd = mods.iter().any(|m| m == "cmd");
         let has_shift = mods.iter().any(|m| m == "shift");
+        if !(has_cmd && key == "n" && !has_shift) {
+            self.pending_quick_session = None;
+        }
 
         if has_cmd {
             match key {
@@ -770,30 +853,38 @@ impl BoringShell {
                     self.monitor_wire.record_wire_frame(
                         now_ms,
                         "owo-mux",
-                        "owo-ptyd",
-                        "folder.create",
+                        "owod",
+                        "service.call",
                         42,
                         64,
-                        json!({ "name": name }),
+                        json!({ "service_id": "ptyd", "action": "folder_create", "name": name }),
                     );
                     return format!("chord:cmd+shift+n->folder:{name}");
                 }
                 "n" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdN);
                     if is_double {
+                        // Roll back any tentative tap-1 quick session so Cmd+N x2 never leaks a scratch PTY.
+                        if let Some((created_id, prev_active)) = self.pending_quick_session.take() {
+                            let _ = self.left_rail.delete_session(&created_id);
+                            let _ = self.left_rail.select_session(&prev_active);
+                            self.sync_terminal_session();
+                        }
                         self.session_picker_open = !self.session_picker_open;
                         return format!("chord:cmd+nx2->picker:{}", self.session_picker_open);
                     }
+                    let prev_active = self.left_rail.active_session_id().to_owned();
                     let id = self.left_rail.create_quick_session(None);
-                    self.terminal.set_session_id(id.clone());
+                    self.pending_quick_session = Some((id.clone(), prev_active));
+                    self.sync_terminal_session();
                     self.monitor_wire.record_wire_frame(
                         now_ms,
                         "owo-mux",
-                        "owo-ptyd",
-                        "session.create",
+                        "owod",
+                        "service.call",
                         68,
                         96,
-                        json!({ "session": id }),
+                        json!({ "service_id": "ptyd", "action": "session_create", "session": id }),
                     );
                     return format!("chord:cmd+n->session:{id}");
                 }
@@ -839,20 +930,24 @@ impl BoringShell {
                     self.monitor_wire.record_wire_frame(
                         now_ms,
                         "owo-mux",
-                        "owo-ptyd",
-                        "session.refresh",
+                        "owod",
+                        "service.call",
                         36,
                         64,
-                        json!({ "session": sid }),
+                        json!({ "service_id": "ptyd", "action": "session_refresh", "session": sid }),
                     );
                     return "chord:cmd+r->refresh".to_owned();
                 }
                 "arrowup" | "up" => {
-                    let _ = self.left_rail.cycle_session(-1);
+                    if self.left_rail.cycle_session(-1).is_some() {
+                        self.sync_terminal_session();
+                    }
                     return "chord:cmd+up->session_prev".to_owned();
                 }
                 "arrowdown" | "down" => {
-                    let _ = self.left_rail.cycle_session(1);
+                    if self.left_rail.cycle_session(1).is_some() {
+                        self.sync_terminal_session();
+                    }
                     return "chord:cmd+down->session_next".to_owned();
                 }
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && self.settings.is_open => {
@@ -878,14 +973,18 @@ impl BoringShell {
                 }
                 "enter" | "return" => {
                     if let Some(outcome) = self.left_rail.commit_inline_edit() {
+                        let action = match outcome {
+                            crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
+                            crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
+                        };
                         self.monitor_wire.record_wire_frame(
                             now_ms,
                             "owo-mux",
-                            "owo-ptyd",
-                            "rename.commit",
+                            "owod",
+                            "service.call",
                             34,
                             72,
-                            json!({ "outcome": format!("{outcome:?}") }),
+                            json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
                         );
                         return "key_tap:enter->commit_rename".to_owned();
                     }
@@ -899,6 +998,12 @@ impl BoringShell {
                         self.settings.backspace_search();
                         return "key_tap:backspace->settings_search".to_owned();
                     }
+                    if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
+                        self.monitor_wire.pop_wire_filter_char();
+                        return "key_tap:backspace->wire_filter".to_owned();
+                    }
+                    self.terminal.pop_composer_char();
+                    return "key_tap:backspace->composer".to_owned();
                 }
                 _ => {}
             }
@@ -933,7 +1038,9 @@ impl BoringShell {
             }
             "keycap_u" => self.apply_key_tap("u", &["cmd".into()], false, now_ms),
             "keycap_nav" => {
-                let _ = self.left_rail.cycle_session(1);
+                if self.left_rail.cycle_session(1).is_some() {
+                    self.sync_terminal_session();
+                }
                 "click:keycap_nav->cycle".to_owned()
             }
             "keycap_b" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
@@ -957,13 +1064,15 @@ impl BoringShell {
                         self.monitor_wire.record_wire_frame(
                             now_ms,
                             "owo-mux",
-                            "owo-ptyd",
-                            "folder.delete",
+                            "owod",
+                            "service.call",
                             44,
                             88,
                             json!({
+                                "service_id": "ptyd",
+                                "action": "folder_delete",
                                 "folder": outcome.deleted_folder,
-                                "mode": "safe_ungroup",
+                                "delete_mode": "safe_ungroup",
                                 "moved_to": outcome.fallback_folder,
                                 "moved_count": outcome.moved_session_ids.len(),
                             }),
@@ -980,13 +1089,25 @@ impl BoringShell {
                     return format!("click:folder_hdr:{folder}->toggle");
                 }
                 if let Some(sid) = other.strip_prefix("session_tile_") {
-                    let _ = self.left_rail.select_session(sid);
-                    self.terminal.set_session_id(sid);
-                    if count >= 2 {
-                        let _ = self.left_rail.start_rename_session(sid);
-                        return format!("dblclick:session_tile:{sid}->rename");
+                    if self.left_rail.select_session(sid) {
+                        self.sync_terminal_session();
+                        if count >= 2 {
+                            let _ = self.left_rail.start_rename_session(sid);
+                            return format!("dblclick:session_tile:{sid}->rename");
+                        }
+                        return format!("click:session_tile:{sid}");
                     }
-                    return format!("click:session_tile:{sid}");
+                }
+                if let Some(prov_id) = other.strip_prefix("auth_provider_") {
+                    if self.top_bar.select_auth_provider(prov_id) {
+                        return format!("click:auth_provider:{prov_id}");
+                    }
+                }
+                if let Some(seq_str) = other.strip_prefix("wire_row_") {
+                    if let Ok(seq) = seq_str.parse::<u64>() {
+                        self.monitor_wire.select_frame(seq);
+                        return format!("click:wire_row:{seq}");
+                    }
                 }
                 if let Some(opt_id) = other.strip_prefix("palette_opt_") {
                     match self.effective_display_mode() {
@@ -1003,6 +1124,14 @@ impl BoringShell {
                 if let Some(cat_id) = other.strip_prefix("settings_cat_") {
                     self.settings.select_category(cat_id);
                     return format!("click:settings_cat:{cat_id}");
+                }
+                if let Some(key) = other.strip_prefix("settings_row_") {
+                    if let Some(entry) = self.settings.entries().iter().find(|e| e.key == key) {
+                        if let Some(cur) = entry.current_value.as_bool() {
+                            let _ = self.settings.set_value(key, json!(!cur), now_ms);
+                            return format!("click:settings_toggle:{key}");
+                        }
+                    }
                 }
                 format!("click:{other}")
             }
@@ -1033,13 +1162,4 @@ fn normalize_mods(modifiers: &[String]) -> Vec<String> {
     norm.sort();
     norm.dedup();
     norm
-}
-
-fn unreachable_fallback_terminal() -> PtyStreamTerminal {
-    // 1x1 grid construction is guaranteed non-zero; loop avoids any panic/unwrap lint.
-    loop {
-        if let Ok(term) = PtyStreamTerminal::new("mux-dev", 1, 1) {
-            return term;
-        }
-    }
 }

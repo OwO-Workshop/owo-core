@@ -4,6 +4,7 @@
 //! Connects directly to a local `AF_UNIX` `socketpair` FD handed off by `owod` `stream.open`
 //! (`0%` hub CPU on the data path, strictly zero IP networking for Zone B1 compliance).
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -85,8 +86,8 @@ pub struct ResizeRequest {
 enum ParserState {
     Ground,
     Escape,
-    Csi { params: String },
-    Osc { buf: String, esc_seen: bool },
+    Csi { params: String, overflowed: bool },
+    Osc { buf: String, esc_seen: bool, overflowed: bool },
 }
 
 /// Pure incremental VT100 / ANSI screen grid + bounded scrollback buffer.
@@ -95,7 +96,7 @@ pub struct Vt100Screen {
     cols: u16,
     rows: u16,
     cells: Vec<Vec<TerminalCell>>,
-    scrollback: Vec<String>,
+    scrollback: VecDeque<String>,
     cursor_row: u16,
     cursor_col: u16,
     saved_cursor: (u16, u16),
@@ -110,6 +111,28 @@ pub struct Vt100Screen {
 }
 
 impl Vt100Screen {
+    /// Creates an infallible default `80x24` VT100 screen grid.
+    #[must_use]
+    pub fn default_80x24() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            cells: vec![vec![TerminalCell::default(); 80]; 24],
+            scrollback: VecDeque::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            saved_cursor: (0, 0),
+            active_fg: None,
+            active_bg: None,
+            active_bold: false,
+            active_inverse: false,
+            title: None,
+            bell_count: 0,
+            parser: ParserState::Ground,
+            utf8_pending: Vec::new(),
+        }
+    }
+
     /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
     pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
         if cols == 0 || rows == 0 {
@@ -119,7 +142,7 @@ impl Vt100Screen {
             cols,
             rows,
             cells: vec![vec![TerminalCell::default(); usize::from(cols)]; usize::from(rows)],
-            scrollback: Vec::new(),
+            scrollback: VecDeque::new(),
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
@@ -160,7 +183,7 @@ impl Vt100Screen {
     }
 
     #[must_use]
-    pub fn scrollback(&self) -> &[String] {
+    pub fn scrollback(&self) -> &VecDeque<String> {
         &self.scrollback
     }
 
@@ -182,7 +205,7 @@ impl Vt100Screen {
                 if row_idx == usize::from(self.cursor_row) {
                     let trimmed = raw.trim_end();
                     let min_len = usize::from(self.cursor_col).min(row.len());
-                    if trimmed.len() >= min_len {
+                    if trimmed.chars().count() >= min_len {
                         trimmed.to_owned()
                     } else {
                         row.iter().take(min_len).map(|c| c.ch).collect()
@@ -268,7 +291,7 @@ impl Vt100Screen {
                 '\n' => self.line_feed(),
                 '\x08' => self.cursor_col = self.cursor_col.saturating_sub(1),
                 '\t' => {
-                    let next_stop = ((self.cursor_col / 8) + 1) * 8;
+                    let next_stop = (self.cursor_col / 8).saturating_add(1).saturating_mul(8);
                     self.cursor_col = next_stop.min(self.cols.saturating_sub(1));
                 }
                 '\x07' => self.bell_count = self.bell_count.saturating_add(1),
@@ -279,12 +302,14 @@ impl Vt100Screen {
                 '[' => {
                     self.parser = ParserState::Csi {
                         params: String::new(),
+                        overflowed: false,
                     };
                 }
                 ']' => {
                     self.parser = ParserState::Osc {
                         buf: String::new(),
                         esc_seen: false,
+                        overflowed: false,
                     };
                 }
                 '7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
@@ -294,27 +319,50 @@ impl Vt100Screen {
                 }
                 _ => {}
             },
-            ParserState::Csi { mut params } => {
-                if ('@'..='~').contains(&ch) {
-                    self.execute_csi(&params, ch);
-                } else if params.len() < 64 {
-                    params.push(ch);
-                    self.parser = ParserState::Csi { params };
+            ParserState::Csi {
+                mut params,
+                mut overflowed,
+            } => {
+                if ch == '\x1b' {
+                    self.parser = ParserState::Escape;
+                } else if ('@'..='~').contains(&ch) {
+                    if !overflowed {
+                        self.execute_csi(&params, ch);
+                    }
+                } else {
+                    if params.len() < 64 {
+                        params.push(ch);
+                    } else {
+                        overflowed = true;
+                    }
+                    self.parser = ParserState::Csi { params, overflowed };
                 }
             }
-            ParserState::Osc { mut buf, esc_seen } => {
+            ParserState::Osc {
+                mut buf,
+                esc_seen,
+                mut overflowed,
+            } => {
                 if ch == '\x07' || (esc_seen && ch == '\\') {
-                    self.execute_osc(&buf);
+                    if !overflowed {
+                        self.execute_osc(&buf);
+                    }
                 } else if ch == '\x1b' {
                     self.parser = ParserState::Osc {
                         buf,
                         esc_seen: true,
+                        overflowed,
                     };
-                } else if buf.len() < 512 {
-                    buf.push(ch);
+                } else {
+                    if buf.len() < 512 {
+                        buf.push(ch);
+                    } else {
+                        overflowed = true;
+                    }
                     self.parser = ParserState::Osc {
                         buf,
                         esc_seen: false,
+                        overflowed,
                     };
                 }
             }
@@ -346,10 +394,9 @@ impl Vt100Screen {
         } else {
             let evicted = self.cells.remove(0);
             let text: String = evicted.iter().map(|c| c.ch).collect();
-            self.scrollback.push(text.trim_end().to_owned());
-            if self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES {
-                let overflow = self.scrollback.len() - MAX_VIEWER_SCROLLBACK_LINES;
-                self.scrollback.drain(0..overflow);
+            self.scrollback.push_back(text.trim_end().to_owned());
+            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES {
+                let _ = self.scrollback.pop_front();
             }
             self.cells
                 .push(vec![TerminalCell::default(); usize::from(self.cols)]);
@@ -366,8 +413,11 @@ impl Vt100Screen {
     }
 
     fn execute_csi(&mut self, raw_params: &str, cmd: char) {
-        let cleaned = raw_params.trim_start_matches('?');
-        let nums: Vec<u16> = cleaned
+        // Ignore DEC private-mode / secondary DA sequences (`?`, `>`, `<`, `=`) in standard CSI.
+        if raw_params.starts_with(['?', '>', '<', '=']) {
+            return;
+        }
+        let nums: Vec<u16> = raw_params
             .split(';')
             .map(|part| part.parse::<u16>().unwrap_or(0))
             .collect();
@@ -450,7 +500,9 @@ impl Vt100Screen {
                 self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
             }
             'm' => {
-                for code in nums {
+                let mut idx = 0usize;
+                while idx < nums.len() {
+                    let code = nums[idx];
                     match code {
                         0 => {
                             self.active_fg = None;
@@ -463,11 +515,36 @@ impl Vt100Screen {
                         22 => self.active_bold = false,
                         27 => self.active_inverse = false,
                         30..=37 => self.active_fg = Some((code - 30) as u8),
+                        38 | 48 => {
+                            // Consume 256-color (`5;N`) or 24-bit truecolor (`2;R;G;B`) sub-params
+                            // so channel values never execute as SGR commands.
+                            let mode = nums.get(idx + 1).copied();
+                            match mode {
+                                Some(5) => {
+                                    if let Some(color_idx) = nums.get(idx + 2).copied() {
+                                        let c = (color_idx & 0xFF) as u8;
+                                        if code == 38 {
+                                            self.active_fg = Some(c);
+                                        } else {
+                                            self.active_bg = Some(c);
+                                        }
+                                    }
+                                    idx += 3;
+                                    continue;
+                                }
+                                Some(2) => {
+                                    idx += 5;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         39 => self.active_fg = None,
                         40..=47 => self.active_bg = Some((code - 40) as u8),
                         49 => self.active_bg = None,
                         _ => {}
                     }
+                    idx += 1;
                 }
             }
             _ => {}
@@ -487,6 +564,27 @@ pub struct PtyStreamTerminal {
 }
 
 impl PtyStreamTerminal {
+    /// Creates an infallible default `80x24` terminal pane for initial shell boot.
+    #[must_use]
+    pub fn default_80x24(session_id: impl Into<String>) -> Self {
+        let mut screen = Vt100Screen::default_80x24();
+        let session_id = session_id.into();
+        screen.feed_bytes(
+            format!(
+                "$ owo session attach {session_id}\r\n[OK] attached via stream.open socketpair (0% hub CPU)\r\n$ "
+            )
+            .as_bytes(),
+        );
+        Self {
+            session_id,
+            screen,
+            stream: None,
+            link_state: SessionLinkState::Connected,
+            composer_draft: String::new(),
+            last_resize: None,
+        }
+    }
+
     pub fn new(
         session_id: impl Into<String>,
         cols: u16,
@@ -565,6 +663,10 @@ impl PtyStreamTerminal {
         self.composer_draft.push_str(text);
     }
 
+    pub fn pop_composer_char(&mut self) {
+        self.composer_draft.pop();
+    }
+
     pub fn take_composer_draft(&mut self) -> String {
         std::mem::take(&mut self.composer_draft)
     }
@@ -574,42 +676,92 @@ impl PtyStreamTerminal {
         self.last_resize.as_ref()
     }
 
-    /// Writes interactive user keystrokes directly to the attached `stream.open` `socketpair`.
+    /// Writes interactive user keystrokes directly to the attached non-blocking `stream.open` `socketpair`.
     pub fn send_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        let Some(ref mut stream) = self.stream else {
+        if self.stream.is_none() {
             return Err(TerminalError::NotAttached);
-        };
+        }
         if bytes.is_empty() {
             return Ok(0);
         }
-        stream.write_all(bytes)?;
-        stream.flush()?;
-        Ok(bytes.len())
+        let mut written = 0usize;
+        let mut disconnect = false;
+        let mut write_err = None;
+        if let Some(ref mut stream) = self.stream {
+            while written < bytes.len() {
+                match stream.write(&bytes[written..]) {
+                    Ok(0) => {
+                        disconnect = true;
+                        write_err = Some(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "PTY stream closed during write",
+                        ));
+                        break;
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) {
+                            disconnect = true;
+                        }
+                        write_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnect {
+            self.stream = None;
+            self.link_state = SessionLinkState::Disconnected;
+        }
+        if let Some(err) = write_err {
+            return Err(TerminalError::Io(err));
+        }
+        Ok(written)
     }
 
     /// Drains all currently readable bytes from the non-blocking `socketpair` into the VT100 grid.
     pub fn poll_output(&mut self) -> Result<usize, TerminalError> {
-        let Some(ref mut stream) = self.stream else {
+        if self.stream.is_none() {
             return Ok(0);
-        };
+        }
         let mut total = 0usize;
+        let mut eof = false;
+        let mut read_err = None;
         let mut buf = [0u8; 4_096];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => {
-                    self.link_state = SessionLinkState::Disconnected;
-                    break;
-                }
-                Ok(n) => {
-                    self.screen.feed_bytes(&buf[..n]);
-                    total = total.saturating_add(n);
-                    if total >= 256 * 1024 {
+        if let Some(ref mut stream) = self.stream {
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.screen.feed_bytes(&buf[..n]);
+                        total = total.saturating_add(n);
+                        if total >= 256 * 1024 {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        read_err = Some(err);
                         break;
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(TerminalError::Io(err)),
             }
+        }
+        if eof {
+            self.stream = None;
+            self.link_state = SessionLinkState::Disconnected;
+        }
+        if let Some(err) = read_err {
+            return Err(TerminalError::Io(err));
         }
         Ok(total)
     }
@@ -690,7 +842,9 @@ impl PtyStreamTerminal {
             if ly + 8.0 >= y + 10.0 + term_h {
                 break;
             }
-            let bar_w = ((line.len() as f64) * 7.2).min(max_line_w).max(14.0);
+            let bar_w = ((line.chars().count() as f64) * 7.2)
+                .min(max_line_w)
+                .max(14.0);
             let color = if line.starts_with("$ ") || line.starts_with("> ") {
                 t.accent
             } else if line.starts_with("[OK]") || line.starts_with("PASS") {
