@@ -1,66 +1,48 @@
-use serde::{Deserialize, Serialize};
+use std::process::ExitCode;
 
-pub const TARGET_REFRESH_HZ: u32 = 120;
+use owo_ctl::CaptureRequest;
+use owo_mux::TARGET_REFRESH_HZ;
+use owo_mux::clock::ManualClock;
+use owo_mux::headless::HeadlessMuxHost;
+use owo_mux::render_target::MetalOffscreenTarget;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DisplayMode {
-    Boring,
-    Fun,
-}
-
-/// `⌘M` opens Monitor; `⌘M ×2` promotes to the live Wire Inspector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MonitorOverlay {
-    Closed,
-    Monitor,
-    WireInspector,
-}
-
-impl MonitorOverlay {
-    pub fn on_cmd_m(self) -> Self {
-        match self {
-            Self::Closed => Self::Monitor,
-            Self::Monitor => Self::WireInspector,
-            Self::WireInspector => Self::Closed,
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        if flag == "--headless-capture" {
+            let out_path = args.next();
+            let req = CaptureRequest {
+                surface: Some("mux".into()),
+                out_path,
+                width: None,
+                height: None,
+                scale: Some(1.0),
+                include_layout_rects: true,
+                host_id: None,
+                extra: serde_json::Map::new(),
+            };
+            match MetalOffscreenTarget::new()
+                .and_then(|target| HeadlessMuxHost::new(target, ManualClock::new(0)).capture(&req))
+                .and_then(|res| {
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| owo_mux::render_target::RenderError::CommandExecution(e.to_string()))
+                }) {
+                Ok(json) => {
+                    println!("{json}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("owo-mux headless capture error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
-}
 
-/// Pure display-only Fun gate: `Fun` is available only when `owo-buddy` is installed.
-pub fn resolve_display_mode(requested: DisplayMode, buddy_installed: bool) -> DisplayMode {
-    match (requested, buddy_installed) {
-        (DisplayMode::Fun, true) => DisplayMode::Fun,
-        _ => DisplayMode::Boring,
-    }
-}
-
-fn main() {
     println!(
-        "owo-mux {} ({TARGET_REFRESH_HZ}Hz GPUI stub, protocol {})",
+        "owo-mux {} ({TARGET_REFRESH_HZ}Hz Metal/GPUI viewer, protocol {})",
         env!("CARGO_PKG_VERSION"),
         owo_ctl::PROTOCOL_VERSION
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cmd_m_cycles_monitor_and_wire_inspector() {
-        let s = MonitorOverlay::Closed.on_cmd_m();
-        assert_eq!(s, MonitorOverlay::Monitor);
-        let s = s.on_cmd_m();
-        assert_eq!(s, MonitorOverlay::WireInspector);
-        let s = s.on_cmd_m();
-        assert_eq!(s, MonitorOverlay::Closed);
-    }
-
-    #[test]
-    fn fun_mode_requires_owo_buddy_component() {
-        assert_eq!(resolve_display_mode(DisplayMode::Fun, false), DisplayMode::Boring);
-        assert_eq!(resolve_display_mode(DisplayMode::Fun, true), DisplayMode::Fun);
-        assert_eq!(resolve_display_mode(DisplayMode::Boring, true), DisplayMode::Boring);
-    }
+    ExitCode::SUCCESS
 }
