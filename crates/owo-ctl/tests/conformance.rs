@@ -814,6 +814,7 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
         return Err("second bind on live socket must fail".into());
     }
 
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server_handle = thread::spawn(move || -> Result<(), String> {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
         let mut session = CtlServerSession::new(stream, peer);
@@ -842,6 +843,8 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
         if daemon_req_id != 2 {
             return Err(format!("expected even daemon id 2, got {daemon_req_id}"));
         }
+        // Keep the accepted stream open until the client finishes split/read verification.
+        let _ = done_rx.recv();
         Ok(())
     });
 
@@ -894,6 +897,7 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
         other => return Err(format!("unexpected daemon frame: {other:?}").into()),
     }
 
+    let _ = done_tx.send(());
     server_handle
         .join()
         .map_err(|_| "server thread panicked")?
@@ -3263,7 +3267,13 @@ fn launchd_socket_activation_peer_policy_and_connect_fail_closed() -> TestResult
     let dir = TempTestDir::create("lchd")?;
     let sock_path = dir.path().join("ctl.sock");
     let listener = CtlUnixListener::bind(&sock_path)?;
-    let accept_handle = thread::spawn(move || listener.accept_verified().map(|(_, peer)| peer));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let accept_handle = thread::spawn(move || {
+        let (_stream, peer) = listener.accept_verified()?;
+        // Keep the accepted stream open until the client finishes peer verification.
+        let _ = done_rx.recv();
+        Ok::<_, CtlError>(peer)
+    });
 
     let (_stream, peer) = owo_ctl::connect_verified_with_policy(
         &sock_path,
@@ -3275,6 +3285,7 @@ fn launchd_socket_activation_peer_policy_and_connect_fail_closed() -> TestResult
     assert_eq!(peer.euid, my_uid);
     assert_eq!(peer.pid, i32::try_from(std::process::id())?);
 
+    let _ = done_tx.send(());
     let accepted_peer = accept_handle
         .join()
         .map_err(|_| "accept thread panicked")??;
@@ -3306,5 +3317,46 @@ fn launchd_socket_activation_peer_policy_and_connect_fail_closed() -> TestResult
         Err(CtlError::SymlinkRefused(_))
     ));
 
+    Ok(())
+}
+
+#[test]
+fn split_stream_tolerates_peer_closed_and_drains_buffered_frame() -> TestResult {
+    let dir = TempTestDir::create("splc")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+    let (connected_tx, connected_rx) = std::sync::mpsc::channel::<()>();
+
+    let server_handle = thread::spawn(move || -> Result<(), String> {
+        let (mut stream, _peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        // Wait for client peer verification to finish before deliberately closing the peer socket.
+        let _ = connected_rx.recv();
+        owo_ctl::write_frame(&mut stream, &Envelope::Pong { ts_ms: 99_001 }, 131_072)
+            .map_err(|e| e.to_string())?;
+        drop(stream);
+        Ok(())
+    });
+
+    let (client_stream, _peer) = owo_ctl::connect_verified(&sock_path, Duration::from_secs(2))?;
+    let _ = connected_tx.send(());
+    server_handle
+        .join()
+        .map_err(|_| "server thread panicked")?
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    // Wait until kernel delivers the buffered frame + peer hangup.
+    let ready = wait_ready(
+        client_stream.as_raw_fd(),
+        PollInterest::Readable,
+        Duration::from_secs(2),
+    )?;
+    if !ready.readable && !ready.hangup {
+        return Err("expected readable or hangup after peer close".into());
+    }
+
+    let split = SplitStream::split(client_stream)?;
+    let mut reader = split.reader;
+    let env = owo_ctl::read_frame(&mut reader, 131_072)?;
+    assert_eq!(env, Envelope::Pong { ts_ms: 99_001 });
     Ok(())
 }
