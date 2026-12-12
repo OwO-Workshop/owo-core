@@ -7,18 +7,18 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{Clock, ConfigSetEntry, ErrorCode, LogLevel, REDACTED};
 use serde_json::{Value, json};
 
 use owod::config_store::{
-    ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry, ConfigStore, ConfigValueType,
-    ConfigWriteRequest,
+    ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry, ConfigStore, ConfigStoreError,
+    ConfigValueType, ConfigWriteRequest,
 };
 use owod::db_migrations::{
-    DB_VERSIONS_FILENAME, Migration, OWO_DB_SCHEMA_VERSION, apply_migrations, lkg_path,
-    open_owo_db, pre_migration_backup_path, read_pragma_user_version,
+    DB_VERSIONS_FILENAME, DbError, Migration, OWO_DB_SCHEMA_VERSION, apply_migrations, lkg_path,
+    open_owo_db, open_readonly_connection, pre_migration_backup_path, read_pragma_user_version,
     read_sqlite_header_user_version, recover_from_lkg, restore_pre_migration_backup,
     write_lkg_checkpoint,
 };
@@ -62,6 +62,7 @@ impl Drop for TempTestDir {
 struct SteppingClock {
     now_ms: AtomicU64,
     step_ms: u64,
+    calls: AtomicU64,
 }
 
 impl SteppingClock {
@@ -69,12 +70,18 @@ impl SteppingClock {
         Self {
             now_ms: AtomicU64::new(start_ms),
             step_ms,
+            calls: AtomicU64::new(0),
         }
+    }
+
+    fn calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
 impl Clock for SteppingClock {
     fn now_ms(&self) -> u64 {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.now_ms.fetch_add(self.step_ms, Ordering::SeqCst)
     }
 
@@ -127,8 +134,10 @@ fn owo_db_enforces_0600_permissions_wal_fullfsync_and_refuses_symlinks()
     // Symlink target must fail closed.
     let link_path = db_dir.join("symlinked.db");
     symlink(&db_path, &link_path)?;
-    let sym_err = open_owo_db(&link_path);
-    assert!(sym_err.is_err(), "opening a symlinked DB must fail closed");
+    let sym_err = open_owo_db(&link_path)
+        .err()
+        .ok_or("opening a symlinked DB must fail closed")?;
+    assert_eq!(sym_err.error_code(), ErrorCode::Unauthorized);
 
     Ok(())
 }
@@ -154,6 +163,12 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     assert!(lkg.exists());
     drop(store);
 
+    // Missing pre-migration backup must return BackupMissing (not InvalidSqliteHeader).
+    let missing_err = restore_pre_migration_backup(&db_path, 99)
+        .err()
+        .ok_or("expected missing backup error")?;
+    assert!(matches!(missing_err, DbError::BackupMissing(_)));
+
     // Run a simulated v1 -> v2 migration.
     let (mut conn, _) = open_owo_db(&db_path)?;
     let v2_migrations = [
@@ -177,7 +192,7 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
 
-    // db-versions.json must exist with 0600 and record version 2 + backup name.
+    // db-versions.json must exist with 0600 and record version 2 + pre_migration_backup name.
     let versions_path = dir
         .path()
         .join("global")
@@ -187,10 +202,17 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     assert_eq!(versions_mode, 0o600);
     let versions_json: Value = serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
     assert_eq!(versions_json["owo.db"]["user_version"], json!(2));
+    assert_eq!(
+        versions_json["owo.db"]["pre_migration_backup"],
+        json!("owo.db.pre-v2.bak")
+    );
 
-    // Attempting to open a v2 DB with v1 migrations must fail closed (schema downgrade).
-    let downgrade_err = apply_migrations(&mut conn, &db_path, owod::db_migrations::owo_db_migrations());
-    assert!(downgrade_err.is_err(), "schema downgrade must fail closed");
+    // Attempting to open a v2 DB with v1 migrations must fail closed (UnsupportedVersion).
+    let downgrade_err =
+        apply_migrations(&mut conn, &db_path, owod::db_migrations::owo_db_migrations())
+            .err()
+            .ok_or("schema downgrade must fail closed")?;
+    assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
     drop(conn);
 
     // Offline pre-migration rollback restores v1 cleanly.
@@ -236,6 +258,22 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     let db_path = dir.path().join("owo.db");
     let mut store = ConfigStore::open(&db_path)?;
 
+    // dry_run validates and previews changed_keys without bumping rev or persisting.
+    let dry = store.set_batch(ConfigWriteRequest {
+        entries: vec![entry("display.mode", json!("fun"))],
+        actor_id: "mux-ui".to_owned(),
+        origin_client_id: Some("client-alpha".to_owned()),
+        expected_rev: Some(0),
+        batch_id: Some("batch-dry-1".to_owned()),
+        tag: None,
+        dry_run: true,
+    })?;
+    assert!(dry.dry_run);
+    assert_eq!(dry.config_rev, 0);
+    assert_eq!(dry.changed_keys, vec!["display.mode"]);
+    assert!(dry.notification.is_none());
+    assert!(store.get("display.mode")?.is_none());
+
     // Multi-key atomic set succeeds and bumps config_rev once.
     let res1 = store.set_batch(ConfigWriteRequest {
         entries: vec![
@@ -260,6 +298,28 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     assert!(notif.should_suppress_echo(Some("client-alpha")));
     assert!(!notif.should_suppress_echo(Some("client-beta")));
     assert!(!notif.should_suppress_echo(None));
+
+    // All 3 keys share batch-001 in Genesis config_history.
+    let batch_rows = store.history(&ConfigHistoryFilter {
+        batch_id: Some("batch-001".to_owned()),
+        ..ConfigHistoryFilter::default()
+    })?;
+    assert_eq!(batch_rows.len(), 3);
+
+    // Reusing an existing batch_id fails closed with ErrorCode::Conflict.
+    let dup_batch_err = store
+        .set_batch(ConfigWriteRequest {
+            entries: vec![entry("display.palette", json!("cobalt"))],
+            actor_id: "mux-ui".to_owned(),
+            origin_client_id: None,
+            expected_rev: Some(1),
+            batch_id: Some("batch-001".to_owned()),
+            tag: None,
+            dry_run: false,
+        })
+        .err()
+        .ok_or("expected duplicate batch_id conflict")?;
+    assert_eq!(dup_batch_err.error_code(), ErrorCode::Conflict);
 
     // Canonical no-op write does NOT bump config_rev or emit a notification.
     let noop = store.set_batch(ConfigWriteRequest {
@@ -333,9 +393,10 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
         origin_client_id: Some("agent-client-a".to_owned()),
         expected_rev: Some(0),
         batch_id: Some("batch-rev-1".to_owned()),
-        tag: Some("baseline".to_owned()),
+        tag: None,
         dry_run: false,
     })?;
+    assert_eq!(store.tag_rev(Some(1), "baseline")?, 1);
 
     // Rev 2: set logging.level (disjoint key)
     store.set_batch(ConfigWriteRequest {
@@ -359,17 +420,23 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
         dry_run: false,
     })?;
 
-    // Undoing batch-rev-1 MUST return ErrorCode::Conflict because display.mode was superseded by rev 3.
+    // Undoing batch-rev-1 MUST return ErrorCode::Conflict naming conflicting key "display.mode".
     let undo_conflict = store
         .undo_batch("batch-rev-1", "human", Some("cli-1".to_owned()))
         .err()
         .ok_or("expected CONFLICT when undoing superseded batch")?;
     assert_eq!(undo_conflict.error_code(), ErrorCode::Conflict);
+    match undo_conflict {
+        ConfigStoreError::Conflict {
+            conflicting_keys, ..
+        } => assert_eq!(conflicting_keys, vec!["display.mode"]),
+        other => return Err(format!("expected Conflict variant, got {other}").into()),
+    }
     assert_eq!(store.current_rev()?, 3);
 
-    // Undoing batch-rev-2 (disjoint key logging.level) MUST succeed cleanly and remove logging.level.
-    let undo_disjoint = store.undo_batch("batch-rev-2", "human", Some("cli-1".to_owned()))?;
-    assert_eq!(undo_disjoint.config_rev, 4);
+    // undo_last_by_actor("agent-b") undoes rev 2 cleanly (disjoint key logging.level).
+    let undo_actor = store.undo_last_by_actor("agent-b", "human", Some("cli-1".to_owned()))?;
+    assert_eq!(undo_actor.config_rev, 4);
     assert!(store.get("logging.level")?.is_none());
 
     // Undoing batch-rev-2 a second time returns Conflict (already undone).
@@ -382,15 +449,23 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
     // Rollback to tag "baseline" (rev 1) restores display.mode="fun" and display.palette="cobalt".
     let rb = store.rollback_to_tag("baseline", "human", Some("cli-1".to_owned()))?;
     assert_eq!(rb.config_rev, 5);
-    assert_eq!(store.get("display.mode")?.map(|e| e.value), Some(json!("fun")));
+    assert_eq!(
+        store.get("display.mode")?.map(|e| e.value),
+        Some(json!("fun"))
+    );
     assert_eq!(
         store.get("display.palette")?.map(|e| e.value),
         Some(json!("cobalt"))
     );
     assert!(store.get("logging.level")?.is_none());
 
+    // Rollback to rev 0 restores empty Genesis state while preserving full audit history.
+    let rb0 = store.rollback_to_rev(0, "human", Some("cli-1".to_owned()))?;
+    assert_eq!(rb0.config_rev, 6);
+    assert!(store.get_all()?.is_empty());
+
     let hist = store.history(&ConfigHistoryFilter::default())?;
-    assert!(hist.len() >= 5, "full Genesis history must be preserved");
+    assert!(hist.len() >= 7, "full Genesis history must be preserved");
 
     Ok(())
 }
@@ -408,12 +483,62 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
         default_value: None,
         description: "Keychain reference for provider credential".to_owned(),
     })?;
+    // Explicit non-Secret schema key whose name contains "token" must remain allowed.
+    schema.register(ConfigSchemaField {
+        key: "llm.max_tokens".to_owned(),
+        value_type: ConfigValueType::Integer {
+            min: Some(1),
+            max: Some(128_000),
+        },
+        default_value: Some(json!(4096)),
+        description: "Context token budget".to_owned(),
+    })?;
     let mut store = ConfigStore::open_with_schema(&db_path, schema)?;
 
-    // Schema-typed secret key rejects raw values with ErrorCode::SecretRejected.
-    let err1 = store
+    // Schema-typed secret key rejects raw values and malformed keychain:// strings without <service>/<account>.
+    for bad_val in [
+        json!("raw-credential-value-999"),
+        json!("keychain://raw-without-slash"),
+        json!("keychain:///"),
+        json!("keychain://svc/a/b"),
+    ] {
+        let err = store
+            .set_batch(ConfigWriteRequest {
+                entries: vec![entry("provider.auth_handle", bad_val)],
+                actor_id: "user".to_owned(),
+                origin_client_id: None,
+                expected_rev: Some(0),
+                batch_id: None,
+                tag: None,
+                dry_run: false,
+            })
+            .err()
+            .ok_or("expected SecretRejected on invalid secret value")?;
+        assert_eq!(err.error_code(), ErrorCode::SecretRejected);
+    }
+
+    // Heuristic secret-named keys (including hyphenated api-key & authorization) reject raw values.
+    for key_name in ["custom.api_token", "provider.api-key", "http.authorization"] {
+        let err = store
+            .set_batch(ConfigWriteRequest {
+                entries: vec![entry(key_name, json!("raw-value-must-fail"))],
+                actor_id: "user".to_owned(),
+                origin_client_id: None,
+                expected_rev: Some(0),
+                batch_id: None,
+                tag: None,
+                dry_run: false,
+            })
+            .err()
+            .ok_or("expected SecretRejected on secret-named key")?;
+        assert_eq!(err.error_code(), ErrorCode::SecretRejected);
+    }
+
+    // Defense in depth: raw token or nested secret field inside a non-secret key is rejected.
+    let sk_fixture = format!("{}{}", "sk-", "1234567890abcdef123456");
+    let nested_err = store
         .set_batch(ConfigWriteRequest {
-            entries: vec![entry("provider.auth_handle", json!("raw-credential-value-999"))],
+            entries: vec![entry("custom.meta", json!({ "password": "raw-password" }))],
             actor_id: "user".to_owned(),
             origin_client_id: None,
             expected_rev: Some(0),
@@ -422,13 +547,12 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
             dry_run: false,
         })
         .err()
-        .ok_or("expected SecretRejected on schema-typed secret field")?;
-    assert_eq!(err1.error_code(), ErrorCode::SecretRejected);
+        .ok_or("expected SecretRejected on nested password key")?;
+    assert_eq!(nested_err.error_code(), ErrorCode::SecretRejected);
 
-    // Heuristic secret-named key also rejects raw values with ErrorCode::SecretRejected.
-    let err2 = store
+    let raw_sk_err = store
         .set_batch(ConfigWriteRequest {
-            entries: vec![entry("custom.api_token", json!("raw-value-must-fail"))],
+            entries: vec![entry("display.palette", json!(sk_fixture))],
             actor_id: "user".to_owned(),
             origin_client_id: None,
             expected_rev: Some(0),
@@ -437,13 +561,15 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
             dry_run: false,
         })
         .err()
-        .ok_or("expected SecretRejected on token-named key")?;
-    assert_eq!(err2.error_code(), ErrorCode::SecretRejected);
+        .ok_or("expected SecretRejected on raw sk- token in non-secret key")?;
+    assert_eq!(raw_sk_err.error_code(), ErrorCode::SecretRejected);
 
-    // Safe Keychain URI reference is accepted on a secret-typed key, but excluded from export().
+    // Valid keychain://<service>/<account> ref, Value::Null clear, and explicit non-Secret
+    // `llm.max_tokens` are accepted; secret keys are excluded from export_non_secret().
     let ok_ref = store.set_batch(ConfigWriteRequest {
         entries: vec![
             entry("display.mode", json!("boring")),
+            entry("llm.max_tokens", json!(8192)),
             entry("provider.auth_handle", json!("keychain://owo-auth/work-profile")),
         ],
         actor_id: "user".to_owned(),
@@ -457,16 +583,29 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
 
     let exported = store.export_non_secret()?;
     assert_eq!(exported.get("display.mode"), Some(&json!("boring")));
+    assert_eq!(exported.get("llm.max_tokens"), Some(&json!(8192)));
     assert!(
         !exported.contains_key("provider.auth_handle"),
         "config export must never emit secret-typed keys"
     );
 
+    // Value::Null clears a secret-typed key cleanly.
+    let cleared = store.set_batch(ConfigWriteRequest {
+        entries: vec![entry("provider.auth_handle", Value::Null)],
+        actor_id: "user".to_owned(),
+        origin_client_id: None,
+        expected_rev: Some(1),
+        batch_id: None,
+        tag: None,
+        dry_run: false,
+    })?;
+    assert_eq!(cleared.config_rev, 2);
+
     Ok(())
 }
 
 #[test]
-fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
+fn log_store_scrubs_secrets_preserves_newlines_auto_flushes_and_filters_fts5()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(DEFAULT_LOG_DB_MAX_BYTES, 64 * 1024 * 1024);
     assert_eq!(DEFAULT_BATCH_FLUSH_INTERVAL_MS, 50);
@@ -486,6 +625,7 @@ fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
     let gh_fixture = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
     let bearer_fixture = format!("{} {}", "Bearer", "tok_live_9876543210abcdef");
     let aws_fixture = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let sk_attached = format!("OPENAI_KEY={}{}", "sk-", "1234567890abcdef123456");
 
     let seq1 = store.emit(LogEmitInput {
         ts_ms: Some(1_700_000_001_000),
@@ -495,10 +635,12 @@ fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
         session_id: Some("sess-1".to_owned()),
         op_id: Some("op-42".to_owned()),
         kind: LogKind::PtyOut,
-        message: format!("\x1b[31mdeploy failed\x1b[0m using {gh_fixture} and {aws_fixture}"),
+        message: format!(
+            "\x1b[31mdeploy failed\x1b[0m\nline2 using {gh_fixture} {aws_fixture} {sk_attached}"
+        ),
         payload: json!({
             "authorization": bearer_fixture,
-            "note": "\x1b[32mok-status\x1b[0m",
+            "note": "\x1b[32mline-a\nline-b\x1b[0m",
             "nested": {
                 "api_key": "should-never-persist"
             }
@@ -506,7 +648,7 @@ fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
     })?;
     assert_eq!(seq1, 1);
 
-    // Live subscriber receives the scrubbed, ANSI-stripped record immediately (notify hot path).
+    // Live subscriber receives scrubbed, ANSI-stripped, newline-preserving record immediately.
     let sub_item = live_sub
         .recv_timeout(Duration::from_secs(2))
         .ok_or("expected subscriber record")?;
@@ -514,43 +656,101 @@ fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
         LogSubscriptionItem::Record(rec) => {
             assert_eq!(rec.seq, 1);
             assert!(!rec.message.contains('\x1b'));
+            assert!(rec.message.contains('\n'), "newlines must be preserved");
             assert!(!rec.message.contains(&gh_fixture));
             assert!(!rec.message.contains(&aws_fixture));
+            assert!(!rec.message.contains("1234567890abcdef123456"));
             assert!(rec.message.contains("deploy failed"));
             assert!(rec.message.contains(REDACTED));
             assert_eq!(rec.payload["authorization"], json!(REDACTED));
             assert_eq!(rec.payload["nested"]["api_key"], json!(REDACTED));
-            assert_eq!(rec.payload["note"], json!("ok-status"));
+            assert_eq!(rec.payload["note"], json!("line-a\nline-b"));
         }
         LogSubscriptionItem::Lagged(_) => return Err("unexpected lag on first item".into()),
     }
 
-    // Flush batched writer and query via FTS5.
-    store.flush()?;
+    // Prove 50ms timer auto-flushes without calling store.flush().
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while store.stats()?.flushed_rows < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "50ms batch timer failed to auto-flush first row"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
-    let rows = store.query(&LogQueryFilter {
-        fts_query: Some("deploy".to_owned()),
+    // FTS5 phrase search, edge syntax queries (*, OR, NEAR), and secret absence check.
+    let phrase_rows = store.query(&LogQueryFilter {
+        fts_query: Some("\"deploy failed\"".to_owned()),
         service: Some("ptyd".to_owned()),
         kind: Some(LogKind::PtyOut),
         ..LogQueryFilter::default()
     })?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].seq, 1);
-    assert!(!rows[0].message.contains(&gh_fixture));
-    assert!(!rows[0].message.contains(&aws_fixture));
-    assert_eq!(rows[0].payload["authorization"], json!(REDACTED));
+    assert_eq!(phrase_rows.len(), 1);
+    assert_eq!(phrase_rows[0].seq, 1);
+    assert!(!phrase_rows[0].message.contains(&gh_fixture));
 
-    // Confirm scrubbed tokens are completely absent from FTS5 index too.
+    for tricky in ["*", "deploy OR", "NEAR"] {
+        let _ = store.query(&LogQueryFilter {
+            fts_query: Some(tricky.to_owned()),
+            ..LogQueryFilter::default()
+        })?;
+    }
+
     let leaked_rows = store.query(&LogQueryFilter {
         fts_query: Some(gh_fixture),
         ..LogQueryFilter::default()
     })?;
     assert!(leaked_rows.is_empty(), "scrubbed tokens must never be indexed");
 
-    // Verify 500-row threshold triggers flush cleanly without manual flush().
-    for i in 0..500u32 {
+    // Emit 100 Info rows then 5 Error rows; verify min_level + limit pushes into SQL WHERE.
+    for i in 0..100u32 {
         store.emit(LogEmitInput {
             ts_ms: Some(1_700_000_002_000 + u64::from(i)),
+            ts_mono_ns: None,
+            level: LogLevel::Info,
+            service: "owod".to_owned(),
+            session_id: None,
+            op_id: None,
+            kind: LogKind::Event,
+            message: format!("info-noise-{i}"),
+            payload: json!({ "idx": i }),
+        })?;
+    }
+    for i in 0..5u32 {
+        store.emit(LogEmitInput {
+            ts_ms: Some(1_700_000_003_000 + u64::from(i)),
+            ts_mono_ns: None,
+            level: LogLevel::Error,
+            service: "owod".to_owned(),
+            session_id: None,
+            op_id: None,
+            kind: LogKind::Error,
+            message: format!("critical-err-{i}"),
+            payload: json!({ "err_idx": i }),
+        })?;
+    }
+    store.flush()?;
+
+    let error_rows = store.query(&LogQueryFilter {
+        service: Some("owod".to_owned()),
+        min_level: Some(LogLevel::Error),
+        limit: 50,
+        descending: false,
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(
+        error_rows.len(),
+        5,
+        "min_level must filter in SQL before LIMIT so preceding Info rows never hide Errors"
+    );
+
+    // Emit 500 rows and verify 500-row threshold auto-flushes WITHOUT calling store.flush().
+    let before_rows = store.stats()?.flushed_rows;
+    let before_batches = store.stats()?.flushed_batches;
+    for i in 0..500u32 {
+        store.emit(LogEmitInput {
+            ts_ms: Some(1_700_000_004_000 + u64::from(i)),
             ts_mono_ns: None,
             level: LogLevel::Info,
             service: "owod".to_owned(),
@@ -561,10 +761,15 @@ fn log_store_scrubs_secrets_strips_ansi_batches_writes_and_serves_fts5_queries()
             payload: json!({ "idx": i }),
         })?;
     }
-    store.flush()?;
-    let stats = store.stats()?;
-    assert!(stats.flushed_rows >= 501);
-    assert!(stats.flushed_batches >= 1);
+    let batch_deadline = Instant::now() + Duration::from_secs(2);
+    while store.stats()?.flushed_rows < before_rows + 500 {
+        assert!(
+            Instant::now() < batch_deadline,
+            "500-row threshold failed to auto-flush without manual flush()"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(store.stats()?.flushed_batches > before_batches);
 
     store.shutdown()?;
     Ok(())
@@ -584,7 +789,6 @@ fn log_store_subscribe_drop_oldest_emits_log_lagged_and_self_suppression()
         ..LogSubscribeFilter::default()
     })?;
 
-    // Emit 2 self-logs (must be filtered out) and 7 matching events (4 dropped -> lag notification).
     for i in 0..2u32 {
         store.emit(LogEmitInput {
             ts_ms: None,
@@ -612,7 +816,6 @@ fn log_store_subscribe_drop_oldest_emits_log_lagged_and_self_suppression()
         })?;
     }
 
-    // First item MUST be LogSubscriptionItem::Lagged reporting 4 dropped records.
     let first = sub.try_recv().ok_or("expected lagged notification")?;
     match first {
         LogSubscriptionItem::Lagged(lag) => {
@@ -629,7 +832,6 @@ fn log_store_subscribe_drop_oldest_emits_log_lagged_and_self_suppression()
         }
     }
 
-    // Next 3 items must be the newest 3 retained records (seq 7, 8, 9).
     let mut seqs = Vec::new();
     while let Some(item) = sub.try_recv() {
         match item {
@@ -647,12 +849,12 @@ fn log_store_subscribe_drop_oldest_emits_log_lagged_and_self_suppression()
 }
 
 #[test]
-fn log_store_enforces_storage_cap_and_bounded_read_snapshots()
+fn log_store_enforces_storage_cap_backs_off_for_readers_and_bounds_read_snapshots()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempTestDir::new("log-cap-timeout")?;
     let log_path = dir.path().join("owo-log.db");
 
-    // 1. Storage cap enforcement (256 KiB test cap exercising auto_vacuum=INCREMENTAL,
+    // 1. Storage cap enforcement (256 KiB cap exercising auto_vacuum=INCREMENTAL,
     //    FTS5 optimize, incremental_vacuum, and wal_checkpoint(TRUNCATE)).
     let test_cap: u64 = 256 * 1024;
     let mut cfg = LogStoreConfig::new(log_path.clone());
@@ -660,7 +862,7 @@ fn log_store_enforces_storage_cap_and_bounded_read_snapshots()
     cfg.batch_max_rows = 64;
     let store = LogStore::open(cfg)?;
 
-    let filler = "alpha beta gamma delta epsilon zeta ".repeat(60); // ~2.1 KiB per row
+    let filler = "alpha beta gamma delta epsilon zeta ".repeat(60);
     for i in 0..400u32 {
         store.emit(LogEmitInput {
             ts_ms: Some(1_700_000_100_000 + u64::from(i)),
@@ -678,30 +880,20 @@ fn log_store_enforces_storage_cap_and_bounded_read_snapshots()
 
     let stats = store.stats()?;
     assert!(stats.pruned_rows > 0, "cap enforcement must prune old rows");
-    assert!(
-        stats.fts_optimize_runs > 0,
-        "cap enforcement must run FTS5 optimize"
-    );
+    assert!(stats.fts_optimize_runs > 0, "must run FTS5 optimize");
     assert!(
         stats.incremental_vacuum_runs > 0,
-        "cap enforcement must run PRAGMA incremental_vacuum"
+        "must run PRAGMA incremental_vacuum"
     );
     assert!(
         stats.wal_truncate_runs > 0,
-        "cap enforcement must run PRAGMA wal_checkpoint(TRUNCATE)"
+        "must run PRAGMA wal_checkpoint(TRUNCATE)"
     );
 
     let footprint = store.db_footprint_bytes()?;
-    let main_len = fs::metadata(&log_path).map_or(0, |m| m.len());
-    let wal_len = fs::metadata(format!("{}-wal", log_path.display())).map_or(0, |m| m.len());
-    let all_remaining = store.query(&LogQueryFilter {
-        limit: 1_000,
-        ..LogQueryFilter::default()
-    })?;
     assert!(
         footprint <= test_cap,
-        "owo-log.db + WAL footprint ({footprint} = main:{main_len} + wal:{wal_len}) must stay <= cap ({test_cap}); remaining={}, stats={stats:?}",
-        all_remaining.len()
+        "owo-log.db + WAL footprint ({footprint} bytes) must stay <= cap ({test_cap} bytes)"
     );
 
     // Newest rows must remain queryable while oldest rows were evicted.
@@ -709,37 +901,93 @@ fn log_store_enforces_storage_cap_and_bounded_read_snapshots()
         fts_query: Some("cap-entry-399".to_owned()),
         ..LogQueryFilter::default()
     })?;
-    assert_eq!(
-        newest.len(),
-        1,
-        "expected cap-entry-399 to remain (remaining={}, first={:?}, last={:?}, footprint={footprint}, stats={stats:?})",
-        all_remaining.len(),
-        all_remaining.first().map(|r| r.seq),
-        all_remaining.last().map(|r| r.seq)
-    );
+    assert_eq!(newest.len(), 1);
     let oldest = store.query(&LogQueryFilter {
         fts_query: Some("cap-entry-0".to_owned()),
         ..LogQueryFilter::default()
     })?;
     assert!(oldest.is_empty(), "oldest row must have been pruned");
 
+    // 2. Concurrent active reader pins WAL: compaction must back off cleanly instead of wiping logs.
+    let pinned_reader = open_readonly_connection(&log_path, 500)?;
+    pinned_reader.execute_batch("BEGIN DEFERRED;")?;
+    let before_pin_count: i64 =
+        pinned_reader.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))?;
+    assert!(before_pin_count > 0);
+
+    for i in 400..520u32 {
+        store.emit(LogEmitInput {
+            ts_ms: Some(1_700_000_200_000 + u64::from(i)),
+            ts_mono_ns: None,
+            level: LogLevel::Info,
+            service: "ptyd".to_owned(),
+            session_id: Some("sess-cap".to_owned()),
+            op_id: None,
+            kind: LogKind::PtyOut,
+            message: format!("pinned-entry-{i} {filler}"),
+            payload: json!({ "seq_hint": i }),
+        })?;
+    }
+    store.flush()?;
+
+    let pinned_stats = store.stats()?;
+    assert!(
+        pinned_stats.checkpoint_busy_skips > 0,
+        "compaction must detect busy WAL checkpoint and back off"
+    );
+    let still_present = store.query(&LogQueryFilter {
+        fts_query: Some("pinned-entry-519".to_owned()),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(
+        still_present.len(),
+        1,
+        "active reader must not cause compaction to wipe all rows"
+    );
+
+    // Release reader and verify next flush reclaims space back under cap.
+    pinned_reader.execute_batch("COMMIT;")?;
+    drop(pinned_reader);
+    store.flush()?;
+    assert!(store.db_footprint_bytes()? <= test_cap);
+
     store.shutdown()?;
 
-    // 2. Bounded <= 5s read snapshot timeout using deterministic SteppingClock.
-    let clock = Arc::new(SteppingClock::new(1_000, 6_000));
-    let mut bounded_cfg = LogStoreConfig::new(log_path);
-    // Attempting to configure > 5s must clamp to 5_000ms.
-    bounded_cfg.max_read_snapshot_ms = 60_000;
-    let bounded_store = LogStore::open_with_clock(bounded_cfg, clock)?;
+    // 3. Bounded <= 5s read snapshot timeout genuinely interrupting SQLite via progress_handler.
+    //    step_ms=1_500 -> started_ms=1_000, then progress_handler fires mid-query once > 5_000ms.
+    let clock = Arc::new(SteppingClock::new(1_000, 1_500));
+    let mut bounded_cfg = LogStoreConfig::new(log_path.clone());
+    bounded_cfg.max_read_snapshot_ms = 60_000; // clamped to <= 5_000ms
+    let clock_dyn: Arc<dyn Clock + Send + Sync> = Arc::clone(&clock) as _;
+    let bounded_store = LogStore::open_with_clock(bounded_cfg, clock_dyn)?;
     let timeout_err = bounded_store
         .query(&LogQueryFilter {
             fts_query: Some("alpha".to_owned()),
+            limit: 1_000,
             ..LogQueryFilter::default()
         })
         .err()
-        .ok_or("expected <= 5s read snapshot timeout")?;
+        .ok_or("expected <= 5s read snapshot timeout via SQLite progress_handler")?;
     assert_eq!(timeout_err.error_code(), ErrorCode::Timeout);
-
+    assert!(
+        clock.calls() >= 4,
+        "progress_handler must advance clock multiple times during query execution (calls={})",
+        clock.calls()
+    );
     bounded_store.shutdown()?;
+
+    // 4. owo-log.db schema downgrade fails closed with ErrorCode::UnsupportedVersion.
+    let raw_conn = owod::db_migrations::open_hardened_connection(
+        &log_path,
+        owod::db_migrations::DbOpenOptions::owo_log(),
+    )?;
+    raw_conn.pragma_update(None, "user_version", 99_u32)?;
+    drop(raw_conn);
+
+    let log_downgrade = LogStore::open(LogStoreConfig::new(log_path))
+        .err()
+        .ok_or("owo-log.db schema downgrade must fail closed")?;
+    assert_eq!(log_downgrade.error_code(), ErrorCode::UnsupportedVersion);
+
     Ok(())
 }

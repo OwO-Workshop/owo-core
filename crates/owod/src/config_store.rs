@@ -6,21 +6,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use owo_ctl::{
-    ConfigChangedParams, ConfigSetEntry, ErrorCode, REDACTED, is_valid_config_key, is_valid_job_id,
-    redact_fields,
-};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use owo_ctl::{ConfigSetEntry, ErrorCode, REDACTED, is_valid_config_key, is_valid_job_id};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::db_migrations::{DbError, now_unix_ms, open_owo_db, write_lkg_checkpoint};
+use crate::log_store::contains_raw_secret_str;
 
 /// Maximum entries permitted in a single `config.set` / `import_batch` transaction.
 pub const MAX_BATCH_ENTRIES: usize = 4_096;
 
-/// Sensitive key segments that classify a config key as secret-typed even without an explicit
-/// schema registration (`CHARTER.md` §10.6, `ADR-0002`).
+/// Normalized sensitive key segments that classify an unregistered config key as secret-typed
+/// (`CHARTER.md` §10.6, `ADR-0002`). Hyphens are normalized to underscores before matching.
 const SECRET_KEY_SEGMENTS: &[&str] = &[
     "secret",
     "token",
@@ -32,6 +30,8 @@ const SECRET_KEY_SEGMENTS: &[&str] = &[
     "credential",
     "access_code",
     "signing_key",
+    "authorization",
+    "cookie",
 ];
 
 /// Unified fail-closed error type for [`ConfigStore`].
@@ -44,7 +44,7 @@ pub enum ConfigStoreError {
     InvalidParams(String),
     /// Raw value was rejected on a `secret`-typed key or contained raw credential material.
     SecretRejected { key: String, reason: String },
-    /// Optimistic concurrency mismatch (`expected_rev`) or superseded undo conflict.
+    /// Optimistic concurrency mismatch (`expected_rev`), duplicate `batch_id`, or superseded undo.
     Conflict {
         message: String,
         current_rev: u64,
@@ -52,6 +52,8 @@ pub enum ConfigStoreError {
     },
     /// Requested revision, batch ID, or tag does not exist.
     NotFound(String),
+    /// Stored database row failed integer or JSON integrity validation.
+    CorruptData(String),
     /// Underlying SQLite error.
     Sqlite {
         context: String,
@@ -73,7 +75,9 @@ impl ConfigStoreError {
             Self::InvalidParams(_) | Self::NotFound(_) => ErrorCode::InvalidParams,
             Self::SecretRejected { .. } => ErrorCode::SecretRejected,
             Self::Conflict { .. } => ErrorCode::Conflict,
-            Self::Sqlite { .. } | Self::Json { .. } => ErrorCode::InternalError,
+            Self::CorruptData(_) | Self::Sqlite { .. } | Self::Json { .. } => {
+                ErrorCode::InternalError
+            }
         }
     }
 
@@ -122,6 +126,7 @@ impl fmt::Display for ConfigStoreError {
                 }
             }
             Self::NotFound(msg) => write!(f, "NOT_FOUND: {msg}"),
+            Self::CorruptData(msg) => write!(f, "INTERNAL_ERROR (corrupt config row): {msg}"),
             Self::Sqlite { context, source } => write!(f, "SQLite error ({context}): {source}"),
             Self::Json { context, source } => write!(f, "JSON error ({context}): {source}"),
         }
@@ -150,7 +155,7 @@ pub enum ConfigValueType {
     Enum(Vec<String>),
     StringArray,
     Object,
-    /// Keychain-only reference (`keychain://...` or `null`); raw secret values fail closed.
+    /// Keychain-only reference (`keychain://<service>/<account>` or `null`); raw values fail closed.
     Secret,
     AnyJson,
 }
@@ -292,23 +297,17 @@ impl ConfigSchemaRegistry {
         &self.fields
     }
 
-    /// Returns `true` if `key` is declared [`ConfigValueType::Secret`] or matches sensitive
-    /// secret key naming conventions.
+    /// Returns `true` if `key` is declared [`ConfigValueType::Secret`] or (for unregistered keys)
+    /// matches sensitive secret key naming conventions.
+    ///
+    /// Explicit non-`Secret` schema registrations (e.g. `llm.max_tokens: Integer`) are respected
+    /// while values still pass defense-in-depth credential scanning.
     #[must_use]
     pub fn is_secret_key(&self, key: &str) -> bool {
-        if self
-            .fields
-            .get(key)
-            .is_some_and(|field| matches!(field.value_type, ConfigValueType::Secret))
-        {
-            return true;
+        if let Some(field) = self.fields.get(key) {
+            return matches!(field.value_type, ConfigValueType::Secret);
         }
-        let lower = key.to_ascii_lowercase();
-        lower.split('.').any(|seg| {
-            SECRET_KEY_SEGMENTS
-                .iter()
-                .any(|needle| seg == *needle || seg.contains(needle))
-        })
+        is_secret_key_name(key)
     }
 
     /// Validates a single `(key, value)` pair against syntax, secret-key rules, and schema types.
@@ -323,7 +322,7 @@ impl ConfigSchemaRegistry {
             return validate_secret_value(key, value);
         }
 
-        // Defense in depth: reject raw credential signatures even in non-secret keys.
+        // Defense in depth: reject raw credential material even inside non-secret keys/objects.
         if value_contains_raw_credential(value) {
             return Err(ConfigStoreError::SecretRejected {
                 key: key.to_owned(),
@@ -337,6 +336,13 @@ impl ConfigSchemaRegistry {
         }
         Ok(())
     }
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    normalized
+        .split('.')
+        .any(|seg| SECRET_KEY_SEGMENTS.iter().any(|needle| seg.contains(needle)))
 }
 
 fn validate_secret_value(key: &str, value: &Value) -> Result<(), ConfigStoreError> {
@@ -358,28 +364,33 @@ fn is_valid_keychain_ref(raw: &str) -> bool {
     if rest.is_empty() || rest.len() > 240 || rest.contains("..") {
         return false;
     }
-    let valid_chars = rest
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
-    valid_chars && !value_contains_raw_credential(&Value::String(raw.to_owned()))
+    let Some((service, account)) = rest.split_once('/') else {
+        return false;
+    };
+    if service.is_empty() || account.is_empty() || account.contains('/') {
+        return false;
+    }
+    let is_seg_valid = |s: &str| {
+        s != "."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    is_seg_valid(service) && is_seg_valid(account) && !contains_raw_secret_str(raw)
 }
 
 fn value_contains_raw_credential(value: &Value) -> bool {
     match value {
-        Value::String(s) => {
-            if s == REDACTED {
-                return false;
-            }
-            let mut probe = Map::with_capacity(1);
-            probe.insert("v".to_owned(), Value::String(s.clone()));
-            let scrubbed = redact_fields(probe);
-            scrubbed
-                .get("v")
-                .and_then(Value::as_str)
-                .is_some_and(|out| out == REDACTED)
-        }
+        Value::String(s) => s != REDACTED && contains_raw_secret_str(s),
         Value::Array(items) => items.iter().any(value_contains_raw_credential),
-        Value::Object(map) => map.values().any(value_contains_raw_credential),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            if contains_raw_secret_str(k) {
+                return true;
+            }
+            if is_secret_key_name(k) && validate_secret_value(k, v).is_err() {
+                return true;
+            }
+            value_contains_raw_credential(v)
+        }),
         _ => false,
     }
 }
@@ -532,28 +543,6 @@ impl ConfigChangeNotification {
             _ => false,
         }
     }
-
-    /// Converts this change notification into an `owo-ctl` v2 wire [`ConfigChangedParams`].
-    #[must_use]
-    pub fn to_wire_params(
-        &self,
-        file: impl Into<String>,
-        blake3: impl Into<String>,
-        hub_epoch: Option<u64>,
-        seq: Option<u64>,
-    ) -> ConfigChangedParams {
-        ConfigChangedParams {
-            file: file.into(),
-            generation: self.config_rev.max(1),
-            blake3: blake3.into(),
-            changed_keys: self.changed_keys.clone(),
-            config_rev: Some(self.config_rev),
-            origin_client_id: self.origin_client_id.clone(),
-            batch_id: Some(self.batch_id.clone()),
-            hub_epoch,
-            seq,
-        }
-    }
 }
 
 /// Result returned by atomic config writes, imports, undos, and rollbacks.
@@ -593,6 +582,15 @@ pub struct ConfigHistoryFilter {
     pub batch_id: Option<String>,
     pub tag: Option<String>,
     pub limit: Option<usize>,
+}
+
+struct WriteAuditCtx<'a> {
+    rev: i64,
+    ts_ms: i64,
+    actor_id: &'a str,
+    origin_client_id: Option<&'a str>,
+    batch_id: &'a str,
+    tag: Option<&'a str>,
 }
 
 /// Single-writer `owo.db` configuration engine (`config_kv` + Genesis `config_history`).
@@ -638,6 +636,12 @@ impl ConfigStore {
         &self.conn
     }
 
+    /// Mutable access to the underlying SQLite connection for transactional registry tables
+    /// (`components`, `hosts`, `workspaces`) in `owod`.
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Returns the current persisted `config_rev: u64`.
     pub fn current_rev(&self) -> Result<u64, ConfigStoreError> {
         read_current_rev(&self.conn)
@@ -678,8 +682,8 @@ impl ConfigStore {
                 Ok(Some(ConfigEntrySnapshot {
                     key: k,
                     value,
-                    rev: u64::try_from(rev).unwrap_or(0),
-                    updated_ts_ms: u64::try_from(ts).unwrap_or(0),
+                    rev: parse_nonneg_u64(rev, "config_kv.rev")?,
+                    updated_ts_ms: parse_nonneg_u64(ts, "config_kv.updated_ts_ms")?,
                     actor_id,
                     origin_client_id,
                 }))
@@ -716,7 +720,7 @@ impl ConfigStore {
             .collect())
     }
 
-    /// Atomically validates and applies a multi-key `config.set` batch under one `batch_id`
+    /// Atomically validates and applies a multi-key `config.set` batch under one unique `batch_id`
     /// and `config_rev`, honoring `expected_rev` optimistic concurrency and canonical no-ops.
     pub fn set_batch(
         &mut self,
@@ -744,7 +748,6 @@ impl ConfigStore {
             )));
         }
 
-        // Validate every key, uniqueness, secret gate, and schema type before touching SQLite.
         let mut seen = HashSet::with_capacity(req.entries.len());
         for item in &req.entries {
             if !seen.insert(item.key.as_str()) {
@@ -772,6 +775,28 @@ impl ConfigStore {
             }
         }
 
+        let ts_ms = now_unix_ms();
+        let resolved_batch_id = req
+            .batch_id
+            .unwrap_or_else(|| format!("batch-{}-{ts_ms}", current_rev.saturating_add(1)));
+
+        // Enforce unique batch_id across Genesis history so `undo_batch` is always deterministic.
+        let batch_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM config_history WHERE batch_id = ?1 LIMIT 1",
+                [&resolved_batch_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| ConfigStoreError::sqlite("check duplicate batch_id", err))?;
+        if batch_exists.is_some() {
+            return Err(ConfigStoreError::Conflict {
+                message: format!("batch_id '{resolved_batch_id}' already exists"),
+                current_rev,
+                conflicting_keys: Vec::new(),
+            });
+        }
+
         let mut pending_changes: Vec<(String, Option<String>, String)> = Vec::new();
         for item in &req.entries {
             let existing_raw: Option<String> = tx
@@ -784,9 +809,11 @@ impl ConfigStore {
                 .map_err(|err| ConfigStoreError::sqlite("read existing config_kv", err))?;
 
             let is_unchanged = match existing_raw.as_deref() {
-                Some(raw) => serde_json::from_str::<Value>(raw)
-                    .map(|existing_val| existing_val == item.value)
-                    .unwrap_or(false),
+                Some(raw) => {
+                    let existing_val: Value = serde_json::from_str(raw)
+                        .map_err(|err| ConfigStoreError::json("decode existing config_kv", err))?;
+                    existing_val == item.value
+                }
                 None => false,
             };
             if !is_unchanged {
@@ -795,11 +822,6 @@ impl ConfigStore {
                 pending_changes.push((item.key.clone(), existing_raw, encoded));
             }
         }
-
-        let ts_ms = now_unix_ms();
-        let resolved_batch_id = req
-            .batch_id
-            .unwrap_or_else(|| format!("batch-{}-{ts_ms}", current_rev.saturating_add(1)));
 
         // Canonical no-op: equal values never bump `config_rev` or emit notifications.
         if pending_changes.is_empty() {
@@ -827,79 +849,29 @@ impl ConfigStore {
             });
         }
 
-        let next_rev = current_rev.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::InvalidParams("config_rev overflow".into())
-        })?;
-        let next_rev_i64 = i64::try_from(next_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("config_rev exceeds i64::MAX".into())
-        })?;
-        let ts_i64 = i64::try_from(ts_ms).unwrap_or(i64::MAX);
-
-        tx.execute(
-            "UPDATE config_meta SET current_rev = ?1 WHERE id = 1",
-            [next_rev_i64],
-        )
-        .map_err(|err| ConfigStoreError::sqlite("bump config_rev", err))?;
+        let (next_rev, next_rev_i64) = bump_rev(&tx, current_rev)?;
+        let audit = WriteAuditCtx {
+            rev: next_rev_i64,
+            ts_ms: i64::try_from(ts_ms).unwrap_or(i64::MAX),
+            actor_id: &req.actor_id,
+            origin_client_id: req.origin_client_id.as_deref(),
+            batch_id: &resolved_batch_id,
+            tag: req.tag.as_deref(),
+        };
 
         for (key, old_val, new_val) in &pending_changes {
-            tx.execute(
-                "INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(key) DO UPDATE SET
-                   value_json = excluded.value_json,
-                   rev = excluded.rev,
-                   updated_ts_ms = excluded.updated_ts_ms,
-                   actor_id = excluded.actor_id,
-                   origin_client_id = excluded.origin_client_id",
-                params![
-                    key,
-                    new_val,
-                    next_rev_i64,
-                    ts_i64,
-                    &req.actor_id,
-                    req.origin_client_id.as_deref()
-                ],
-            )
-            .map_err(|err| ConfigStoreError::sqlite("upsert config_kv", err))?;
-
-            tx.execute(
-                "INSERT INTO config_history
-                    (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    next_rev_i64,
-                    key,
-                    old_val.as_deref(),
-                    new_val,
-                    &req.actor_id,
-                    req.origin_client_id.as_deref(),
-                    &resolved_batch_id,
-                    req.tag.as_deref(),
-                    ts_i64
-                ],
-            )
-            .map_err(|err| ConfigStoreError::sqlite("insert config_history", err))?;
+            upsert_kv_and_history(&tx, &audit, key, old_val.as_deref(), new_val)?;
         }
 
         tx.commit()
             .map_err(|err| ConfigStoreError::sqlite("commit config.set tx", err))?;
 
-        let notification = ConfigChangeNotification {
-            config_rev: next_rev,
-            batch_id: resolved_batch_id.clone(),
-            changed_keys: changed_keys.clone(),
-            origin_client_id: req.origin_client_id.clone(),
-        };
-
-        Ok(ConfigWriteOutcome {
-            config_rev: next_rev,
-            batch_id: resolved_batch_id,
+        Ok(committed_outcome(
+            next_rev,
+            resolved_batch_id,
             changed_keys,
-            no_op: false,
-            dry_run: false,
-            origin_client_id: req.origin_client_id,
-            notification: Some(notification),
-        })
+            req.origin_client_id,
+        ))
     }
 
     /// Convenience wrapper for atomic multi-key `config.import_batch`.
@@ -939,7 +911,7 @@ impl ConfigStore {
         let target_rev: Option<i64> = self
             .conn
             .query_row(
-                "SELECT rev FROM config_history WHERE batch_id = ?1 LIMIT 1",
+                "SELECT rev FROM config_history WHERE batch_id = ?1 ORDER BY rev DESC LIMIT 1",
                 [batch_id],
                 |r| r.get(0),
             )
@@ -951,28 +923,24 @@ impl ConfigStore {
                 "config batch '{batch_id}' not found"
             )));
         };
-        let rev = u64::try_from(rev_raw).unwrap_or(0);
+        let rev = parse_nonneg_u64(rev_raw, "config_history.rev")?;
         self.undo_rev(rev, actor_id, origin_client_id)
     }
 
-    /// Conflict-safe undo of the most recent non-undone revision authored by `target_actor_id`
-    /// (`owo undo --agent <id>`).
+    /// Conflict-safe undo of the most recent non-undone edit authored by `target_actor_id`
+    /// (`owo undo --agent <id>`), excluding synthetic undo batches.
     pub fn undo_last_by_actor(
         &mut self,
         target_actor_id: &str,
         actor_id: impl Into<String>,
         origin_client_id: Option<String>,
     ) -> Result<ConfigWriteOutcome, ConfigStoreError> {
-        if target_actor_id.is_empty() || target_actor_id.len() > 128 {
-            return Err(ConfigStoreError::InvalidParams(
-                "target_actor_id length must be 1..=128".into(),
-            ));
-        }
+        validate_actor_and_client(target_actor_id, None)?;
         let rev_raw: Option<i64> = self
             .conn
             .query_row(
                 "SELECT rev FROM config_history
-                 WHERE actor_id = ?1 AND undone_by_rev IS NULL
+                 WHERE actor_id = ?1 AND undone_by_rev IS NULL AND batch_id NOT LIKE 'undo-%'
                  ORDER BY rev DESC LIMIT 1",
                 [target_actor_id],
                 |r| r.get(0),
@@ -985,7 +953,11 @@ impl ConfigStore {
                 "no undoable config revision found for actor '{target_actor_id}'"
             )));
         };
-        self.undo_rev(u64::try_from(raw).unwrap_or(0), actor_id, origin_client_id)
+        self.undo_rev(
+            parse_nonneg_u64(raw, "config_history.rev")?,
+            actor_id,
+            origin_client_id,
+        )
     }
 
     /// Conflict-safe undo by revision number: fails closed with [`ErrorCode::Conflict`] when
@@ -1053,7 +1025,7 @@ impl ConfigStore {
             });
         }
 
-        // Check if any key in `target_rev` has been touched by a newer revision (> target_rev).
+        // Reject undo if any key in `target_rev` was superseded by a newer revision.
         let mut conflicting_keys = Vec::new();
         for (key, _, _) in &rows {
             let latest_for_key: i64 = tx
@@ -1077,21 +1049,16 @@ impl ConfigStore {
             });
         }
 
-        let next_rev = current_rev.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::InvalidParams("config_rev overflow".into())
-        })?;
-        let next_rev_i64 = i64::try_from(next_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("config_rev exceeds i64::MAX".into())
-        })?;
-        let ts_ms = now_unix_ms();
-        let ts_i64 = i64::try_from(ts_ms).unwrap_or(i64::MAX);
+        let (next_rev, next_rev_i64) = bump_rev(&tx, current_rev)?;
         let undo_batch_id = format!("undo-{target_rev}-{next_rev}");
-
-        tx.execute(
-            "UPDATE config_meta SET current_rev = ?1 WHERE id = 1",
-            [next_rev_i64],
-        )
-        .map_err(|err| ConfigStoreError::sqlite("bump rev for undo", err))?;
+        let audit = WriteAuditCtx {
+            rev: next_rev_i64,
+            ts_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+            actor_id: &actor_id,
+            origin_client_id: origin_client_id.as_deref(),
+            batch_id: &undo_batch_id,
+            tag: None,
+        };
 
         let mut changed_keys = Vec::with_capacity(rows.len());
         for (key, old_val, _) in &rows {
@@ -1105,61 +1072,9 @@ impl ConfigStore {
                 .map_err(|err| ConfigStoreError::sqlite("read current val for undo", err))?;
 
             if let Some(prev_json) = old_val {
-                tx.execute(
-                    "INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(key) DO UPDATE SET
-                       value_json = excluded.value_json,
-                       rev = excluded.rev,
-                       updated_ts_ms = excluded.updated_ts_ms,
-                       actor_id = excluded.actor_id,
-                       origin_client_id = excluded.origin_client_id",
-                    params![
-                        key,
-                        prev_json,
-                        next_rev_i64,
-                        ts_i64,
-                        &actor_id,
-                        origin_client_id.as_deref()
-                    ],
-                )
-                .map_err(|err| ConfigStoreError::sqlite("restore previous config_kv", err))?;
-
-                tx.execute(
-                    "INSERT INTO config_history
-                        (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
-                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, NULL, ?8)",
-                    params![
-                        next_rev_i64,
-                        key,
-                        current_val.as_deref(),
-                        prev_json,
-                        &actor_id,
-                        origin_client_id.as_deref(),
-                        &undo_batch_id,
-                        ts_i64
-                    ],
-                )
-                .map_err(|err| ConfigStoreError::sqlite("insert undo restore history", err))?;
+                upsert_kv_and_history(&tx, &audit, key, current_val.as_deref(), prev_json)?;
             } else {
-                tx.execute("DELETE FROM config_kv WHERE key = ?1", [key])
-                    .map_err(|err| ConfigStoreError::sqlite("delete key for undo", err))?;
-
-                tx.execute(
-                    "INSERT INTO config_history
-                        (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
-                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, NULL, ?7)",
-                    params![
-                        next_rev_i64,
-                        key,
-                        current_val.as_deref(),
-                        &actor_id,
-                        origin_client_id.as_deref(),
-                        &undo_batch_id,
-                        ts_i64
-                    ],
-                )
-                .map_err(|err| ConfigStoreError::sqlite("insert undo delete history", err))?;
+                delete_kv_and_history(&tx, &audit, key, current_val.as_deref())?;
             }
             changed_keys.push(key.clone());
         }
@@ -1173,22 +1088,12 @@ impl ConfigStore {
         tx.commit()
             .map_err(|err| ConfigStoreError::sqlite("commit undo_rev tx", err))?;
 
-        let notification = ConfigChangeNotification {
-            config_rev: next_rev,
-            batch_id: undo_batch_id.clone(),
-            changed_keys: changed_keys.clone(),
-            origin_client_id: origin_client_id.clone(),
-        };
-
-        Ok(ConfigWriteOutcome {
-            config_rev: next_rev,
-            batch_id: undo_batch_id,
+        Ok(committed_outcome(
+            next_rev,
+            undo_batch_id,
             changed_keys,
-            no_op: false,
-            dry_run: false,
             origin_client_id,
-            notification: Some(notification),
-        })
+        ))
     }
 
     /// Attaches a named tag to `rev` (or the latest revision when `rev` is `None`).
@@ -1250,7 +1155,8 @@ impl ConfigStore {
                 "config tag '{tag}' not found"
             )));
         };
-        self.rollback_to_rev(u64::try_from(raw).unwrap_or(0), actor_id, origin_client_id)
+        let rev = parse_nonneg_u64(raw, "config_history.rev")?;
+        self.rollback_to_rev(rev, actor_id, origin_client_id)
     }
 
     /// Rolls `config_kv` back to the exact state at `target_rev` (including `0` for empty Genesis)
@@ -1311,7 +1217,6 @@ impl ConfigStore {
             }
         }
 
-        // Load current live state from `config_kv`.
         let mut live_state: BTreeMap<String, String> = BTreeMap::new();
         {
             let mut stmt = tx
@@ -1326,14 +1231,20 @@ impl ConfigStore {
             }
         }
 
-        // Compute deterministic delta: upserts and deletes.
         let mut upserts: Vec<(String, Option<String>, String)> = Vec::new();
         let mut deletes: Vec<(String, String)> = Vec::new();
         for (k, desired_json) in &target_state {
-            let unchanged = live_state.get(k).is_some_and(|cur| {
-                serde_json::from_str::<Value>(cur).ok()
-                    == serde_json::from_str::<Value>(desired_json).ok()
-            });
+            let desired_val: Value = serde_json::from_str(desired_json)
+                .map_err(|err| ConfigStoreError::json("decode history value in rollback", err))?;
+            let unchanged = match live_state.get(k) {
+                Some(cur) => {
+                    let cur_val: Value = serde_json::from_str(cur).map_err(|err| {
+                        ConfigStoreError::json("decode live value in rollback", err)
+                    })?;
+                    cur_val == desired_val
+                }
+                None => false,
+            };
             if !unchanged {
                 upserts.push((k.clone(), live_state.get(k).cloned(), desired_json.clone()));
             }
@@ -1357,102 +1268,35 @@ impl ConfigStore {
             });
         }
 
-        let next_rev = current_rev.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::InvalidParams("config_rev overflow".into())
-        })?;
-        let next_rev_i64 = i64::try_from(next_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("config_rev exceeds i64::MAX".into())
-        })?;
-        let ts_ms = now_unix_ms();
-        let ts_i64 = i64::try_from(ts_ms).unwrap_or(i64::MAX);
-
-        tx.execute(
-            "UPDATE config_meta SET current_rev = ?1 WHERE id = 1",
-            [next_rev_i64],
-        )
-        .map_err(|err| ConfigStoreError::sqlite("bump rev for rollback", err))?;
+        let (next_rev, next_rev_i64) = bump_rev(&tx, current_rev)?;
+        let audit = WriteAuditCtx {
+            rev: next_rev_i64,
+            ts_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+            actor_id: &actor_id,
+            origin_client_id: origin_client_id.as_deref(),
+            batch_id: &batch_id,
+            tag: None,
+        };
 
         let mut changed_keys = Vec::with_capacity(upserts.len() + deletes.len());
         for (key, old_json, desired_json) in &upserts {
-            tx.execute(
-                "INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(key) DO UPDATE SET
-                   value_json = excluded.value_json,
-                   rev = excluded.rev,
-                   updated_ts_ms = excluded.updated_ts_ms,
-                   actor_id = excluded.actor_id,
-                   origin_client_id = excluded.origin_client_id",
-                params![
-                    key,
-                    desired_json,
-                    next_rev_i64,
-                    ts_i64,
-                    &actor_id,
-                    origin_client_id.as_deref()
-                ],
-            )
-            .map_err(|err| ConfigStoreError::sqlite("rollback upsert config_kv", err))?;
-
-            tx.execute(
-                "INSERT INTO config_history
-                    (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, NULL, ?8)",
-                params![
-                    next_rev_i64,
-                    key,
-                    old_json.as_deref(),
-                    desired_json,
-                    &actor_id,
-                    origin_client_id.as_deref(),
-                    &batch_id,
-                    ts_i64
-                ],
-            )
-            .map_err(|err| ConfigStoreError::sqlite("rollback insert history", err))?;
+            upsert_kv_and_history(&tx, &audit, key, old_json.as_deref(), desired_json)?;
             changed_keys.push(key.clone());
         }
-
         for (key, old_json) in &deletes {
-            tx.execute("DELETE FROM config_kv WHERE key = ?1", [key])
-                .map_err(|err| ConfigStoreError::sqlite("rollback delete config_kv", err))?;
-            tx.execute(
-                "INSERT INTO config_history
-                    (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
-                 VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, NULL, ?7)",
-                params![
-                    next_rev_i64,
-                    key,
-                    old_json,
-                    &actor_id,
-                    origin_client_id.as_deref(),
-                    &batch_id,
-                    ts_i64
-                ],
-            )
-            .map_err(|err| ConfigStoreError::sqlite("rollback delete history", err))?;
+            delete_kv_and_history(&tx, &audit, key, Some(old_json.as_str()))?;
             changed_keys.push(key.clone());
         }
 
         tx.commit()
             .map_err(|err| ConfigStoreError::sqlite("commit rollback_to_rev tx", err))?;
 
-        let notification = ConfigChangeNotification {
-            config_rev: next_rev,
-            batch_id: batch_id.clone(),
-            changed_keys: changed_keys.clone(),
-            origin_client_id: origin_client_id.clone(),
-        };
-
-        Ok(ConfigWriteOutcome {
-            config_rev: next_rev,
+        Ok(committed_outcome(
+            next_rev,
             batch_id,
             changed_keys,
-            no_op: false,
-            dry_run: false,
             origin_client_id,
-            notification: Some(notification),
-        })
+        ))
     }
 
     /// Queries Genesis `config_history` in descending `(rev, id)` order.
@@ -1530,9 +1374,13 @@ impl ConfigStore {
             };
             let new_val: Value = serde_json::from_str(&new_raw)
                 .map_err(|err| ConfigStoreError::json("decode history new_val", err))?;
+            let undone = match undone_by_rev {
+                Some(v) => Some(parse_nonneg_u64(v, "config_history.undone_by_rev")?),
+                None => None,
+            };
             out.push(ConfigHistoryRow {
                 id,
-                rev: u64::try_from(rev).unwrap_or(0),
+                rev: parse_nonneg_u64(rev, "config_history.rev")?,
                 key,
                 old_val,
                 new_val,
@@ -1541,8 +1389,8 @@ impl ConfigStore {
                 origin_client_id,
                 batch_id,
                 tag,
-                ts_ms: u64::try_from(ts_ms).unwrap_or(0),
-                undone_by_rev: undone_by_rev.and_then(|v| u64::try_from(v).ok()),
+                ts_ms: parse_nonneg_u64(ts_ms, "config_history.ts_ms")?,
+                undone_by_rev: undone,
             });
         }
         Ok(out)
@@ -1554,6 +1402,11 @@ impl ConfigStore {
     }
 }
 
+fn parse_nonneg_u64(raw: i64, column: &str) -> Result<u64, ConfigStoreError> {
+    u64::try_from(raw)
+        .map_err(|_| ConfigStoreError::CorruptData(format!("negative {column}: {raw}")))
+}
+
 fn read_current_rev(conn: &Connection) -> Result<u64, ConfigStoreError> {
     let raw: i64 = conn
         .query_row(
@@ -1562,27 +1415,142 @@ fn read_current_rev(conn: &Connection) -> Result<u64, ConfigStoreError> {
             |r| r.get(0),
         )
         .map_err(|err| ConfigStoreError::sqlite("read config_meta.current_rev", err))?;
-    u64::try_from(raw)
-        .map_err(|_| ConfigStoreError::InvalidParams(format!("negative config_rev {raw}")))
+    parse_nonneg_u64(raw, "config_meta.current_rev")
+}
+
+fn bump_rev(tx: &Transaction<'_>, current_rev: u64) -> Result<(u64, i64), ConfigStoreError> {
+    let next_rev = current_rev
+        .checked_add(1)
+        .ok_or_else(|| ConfigStoreError::InvalidParams("config_rev overflow".into()))?;
+    let next_rev_i64 = i64::try_from(next_rev)
+        .map_err(|_| ConfigStoreError::InvalidParams("config_rev exceeds i64::MAX".into()))?;
+    tx.execute(
+        "UPDATE config_meta SET current_rev = ?1 WHERE id = 1",
+        [next_rev_i64],
+    )
+    .map_err(|err| ConfigStoreError::sqlite("bump config_meta.current_rev", err))?;
+    Ok((next_rev, next_rev_i64))
+}
+
+fn upsert_kv_and_history(
+    tx: &Transaction<'_>,
+    audit: &WriteAuditCtx<'_>,
+    key: &str,
+    old_val: Option<&str>,
+    new_val: &str,
+) -> Result<(), ConfigStoreError> {
+    tx.execute(
+        "INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           rev = excluded.rev,
+           updated_ts_ms = excluded.updated_ts_ms,
+           actor_id = excluded.actor_id,
+           origin_client_id = excluded.origin_client_id",
+        params![
+            key,
+            new_val,
+            audit.rev,
+            audit.ts_ms,
+            audit.actor_id,
+            audit.origin_client_id
+        ],
+    )
+    .map_err(|err| ConfigStoreError::sqlite("upsert config_kv", err))?;
+
+    tx.execute(
+        "INSERT INTO config_history
+            (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            audit.rev,
+            key,
+            old_val,
+            new_val,
+            audit.actor_id,
+            audit.origin_client_id,
+            audit.batch_id,
+            audit.tag,
+            audit.ts_ms
+        ],
+    )
+    .map_err(|err| ConfigStoreError::sqlite("insert config_history", err))?;
+    Ok(())
+}
+
+fn delete_kv_and_history(
+    tx: &Transaction<'_>,
+    audit: &WriteAuditCtx<'_>,
+    key: &str,
+    old_val: Option<&str>,
+) -> Result<(), ConfigStoreError> {
+    tx.execute("DELETE FROM config_kv WHERE key = ?1", [key])
+        .map_err(|err| ConfigStoreError::sqlite("delete config_kv", err))?;
+
+    tx.execute(
+        "INSERT INTO config_history
+            (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+         VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            audit.rev,
+            key,
+            old_val,
+            audit.actor_id,
+            audit.origin_client_id,
+            audit.batch_id,
+            audit.tag,
+            audit.ts_ms
+        ],
+    )
+    .map_err(|err| ConfigStoreError::sqlite("insert config_history delete", err))?;
+    Ok(())
+}
+
+fn committed_outcome(
+    config_rev: u64,
+    batch_id: String,
+    changed_keys: Vec<String>,
+    origin_client_id: Option<String>,
+) -> ConfigWriteOutcome {
+    let notification = ConfigChangeNotification {
+        config_rev,
+        batch_id: batch_id.clone(),
+        changed_keys: changed_keys.clone(),
+        origin_client_id: origin_client_id.clone(),
+    };
+    ConfigWriteOutcome {
+        config_rev,
+        batch_id,
+        changed_keys,
+        no_op: false,
+        dry_run: false,
+        origin_client_id,
+        notification: Some(notification),
+    }
 }
 
 fn validate_actor_and_client(
     actor_id: &str,
     origin_client_id: Option<&str>,
 ) -> Result<(), ConfigStoreError> {
-    if actor_id.is_empty() || actor_id.len() > 128 {
+    if actor_id.is_empty() || actor_id.len() > 128 || has_control_bytes(actor_id) {
         return Err(ConfigStoreError::InvalidParams(
-            "actor_id length must be 1..=128".into(),
+            "actor_id must be 1..=128 printable bytes".into(),
         ));
     }
     if let Some(cid) = origin_client_id {
-        if cid.is_empty() || cid.len() > 128 {
+        if cid.is_empty() || cid.len() > 128 || has_control_bytes(cid) {
             return Err(ConfigStoreError::InvalidParams(
-                "origin_client_id length must be 1..=128".into(),
+                "origin_client_id must be 1..=128 printable bytes".into(),
             ));
         }
     }
     Ok(())
+}
+
+fn has_control_bytes(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn validate_tag(tag: &str) -> Result<(), ConfigStoreError> {

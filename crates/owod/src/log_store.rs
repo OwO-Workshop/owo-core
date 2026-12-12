@@ -1,7 +1,7 @@
 //! Isolated `owo-log.db` unified logging bus: non-blocking `notify` `log.emit` with edge
-//! ANSI/secret scrubbing, single-writer `50ms`/500-row batched WAL persistence, FTS5 `log.query`
-//! with `<= 5s` bounded read snapshots, drop-oldest `log.subscribe` emitting `log.lagged`, and
-//! `64 MiB` storage cap enforcement (`auto_vacuum=INCREMENTAL`, FTS5 `optimize`,
+//! ANSI/secret scrubbing, zero-idle-CPU single-writer `50ms`/500-row batched WAL persistence,
+//! FTS5 `log.query` with `<= 5s` bounded read snapshots, drop-oldest `log.subscribe` emitting
+//! `log.lagged`, and `64 MiB` storage cap enforcement (`auto_vacuum=INCREMENTAL`, FTS5 `optimize`,
 //! `incremental_vacuum`, `wal_checkpoint(TRUNCATE)`).
 
 use std::collections::VecDeque;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     Clock, ErrorCode, EventLaggedParams, LogLevel, REDACTED, UptimeClock, redact_fields, strip_ansi,
@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 
 use crate::db_migrations::{
     DbError, DbOpenOptions, now_unix_ms, open_hardened_connection, open_readonly_connection,
-    wal_path,
+    update_db_versions_json, wal_checkpoint_truncate, wal_path,
 };
 
 /// Default hard disk cap for `~/.owo/global/db/owo-log.db` (`64 MiB`, `CHARTER.md` §10.6).
@@ -107,12 +107,14 @@ END;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LogStoreError {
-    /// Underlying database hardening/open error.
+    /// Underlying database hardening/open/downgrade error.
     Db(DbError),
     /// Invalid log record or query parameter.
     InvalidParams(String),
     /// Read snapshot exceeded the bounded `<= 5s` limit and was interrupted.
     ReadSnapshotTimeout { elapsed_ms: u64, limit_ms: u64 },
+    /// Background batched writer thread encountered a persistence error.
+    WriteFailed(String),
     /// Background batched writer thread has stopped.
     WriterStopped,
     /// Underlying SQLite error.
@@ -138,7 +140,7 @@ impl LogStoreError {
             Self::InvalidParams(_) => ErrorCode::InvalidParams,
             Self::ReadSnapshotTimeout { .. } => ErrorCode::Timeout,
             Self::WriterStopped => ErrorCode::Unavailable,
-            Self::Sqlite { .. } | Self::Json { .. } | Self::LockPoisoned => {
+            Self::WriteFailed(_) | Self::Sqlite { .. } | Self::Json { .. } | Self::LockPoisoned => {
                 ErrorCode::InternalError
             }
         }
@@ -170,6 +172,7 @@ impl fmt::Display for LogStoreError {
                 f,
                 "TIMEOUT: owo-log.db read snapshot exceeded {limit_ms}ms cap (elapsed {elapsed_ms}ms)"
             ),
+            Self::WriteFailed(msg) => write!(f, "INTERNAL_ERROR (log writer): {msg}"),
             Self::WriterStopped => write!(f, "UNAVAILABLE: owo-log.db writer thread stopped"),
             Self::Sqlite { context, source } => write!(f, "SQLite error ({context}): {source}"),
             Self::Json { context, source } => write!(f, "JSON error ({context}): {source}"),
@@ -228,16 +231,23 @@ impl LogKind {
 }
 
 /// Input payload accepted by non-blocking `notify` [`LogStore::emit`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct LogEmitInput {
+    #[serde(default)]
     pub ts_ms: Option<u64>,
+    #[serde(default)]
     pub ts_mono_ns: Option<u64>,
+    #[serde(default)]
     pub level: LogLevel,
     pub service: String,
+    #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
     pub op_id: Option<String>,
     pub kind: LogKind,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub payload: Value,
 }
 
@@ -259,7 +269,8 @@ pub struct LogRecord {
 }
 
 /// Query filter for FTS5-backed [`LogStore::query`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct LogQueryFilter {
     pub fts_query: Option<String>,
     pub service: Option<String>,
@@ -293,7 +304,8 @@ impl Default for LogQueryFilter {
 }
 
 /// Filter and ring configuration for drop-oldest [`LogStore::subscribe`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct LogSubscribeFilter {
     pub service: Option<String>,
     /// Self-log suppression: excludes any records emitted by this service (`CHARTER.md` §6).
@@ -456,18 +468,32 @@ impl LogSubscription {
         SubscriberInner::pop_locked(&mut guard)
     }
 
-    /// Blocks up to `timeout` waiting for a lag notification or matching log record.
+    /// Blocks up to `timeout` waiting for a lag notification or matching log record,
+    /// looping cleanly across spurious `Condvar` wakeups.
     #[must_use]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<LogSubscriptionItem> {
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.inner.ring.lock().ok()?;
-        if let Some(item) = SubscriberInner::pop_locked(&mut guard) {
-            return Some(item);
+        loop {
+            if let Some(item) = SubscriberInner::pop_locked(&mut guard) {
+                return Some(item);
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = match deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_guard, wait_res) = self.inner.ready.wait_timeout(guard, remaining).ok()?;
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return SubscriberInner::pop_locked(&mut guard);
+            }
         }
-        if self.inner.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let (mut guard, _) = self.inner.ready.wait_timeout(guard, timeout).ok()?;
-        SubscriberInner::pop_locked(&mut guard)
     }
 }
 
@@ -512,20 +538,24 @@ impl LogStoreConfig {
 pub struct LogStoreStats {
     pub flushed_batches: u64,
     pub flushed_rows: u64,
+    pub failed_batches: u64,
     pub dropped_pending_rows: u64,
     pub pruned_rows: u64,
     pub fts_optimize_runs: u64,
     pub incremental_vacuum_runs: u64,
     pub wal_truncate_runs: u64,
+    pub checkpoint_busy_skips: u64,
     pub last_db_bytes: u64,
 }
 
 struct PendingQueue {
     entries: VecDeque<LogRecord>,
+    next_seq: u64,
     shutdown: bool,
     flush_requested: u64,
     flush_completed: u64,
     writer_dead: bool,
+    last_write_error: Option<String>,
 }
 
 struct SharedLogState {
@@ -533,7 +563,6 @@ struct SharedLogState {
     queue_cv: Condvar,
     subscribers: Arc<Mutex<Vec<Arc<SubscriberInner>>>>,
     stats: Mutex<LogStoreStats>,
-    next_seq: AtomicU64,
     next_sub_id: AtomicU64,
     clock: Arc<dyn Clock + Send + Sync>,
     batch_max_rows: usize,
@@ -541,8 +570,8 @@ struct SharedLogState {
     max_read_snapshot_ms: u64,
 }
 
-/// Isolated `owo-log.db` unified logging engine with batched single-writer thread, FTS5 search,
-/// drop-oldest subscriptions, and `64 MiB` disk cap enforcement.
+/// Isolated `owo-log.db` unified logging engine with zero-idle-CPU batched single-writer thread,
+/// FTS5 search, drop-oldest subscriptions, and `64 MiB` disk cap enforcement.
 pub struct LogStore {
     db_path: PathBuf,
     shared: Arc<SharedLogState>,
@@ -560,8 +589,8 @@ impl LogStore {
         config: LogStoreConfig,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, LogStoreError> {
-        let conn = open_hardened_connection(&config.db_path, DbOpenOptions::owo_log())?;
-        initialize_log_schema(&conn)?;
+        let mut conn = open_hardened_connection(&config.db_path, DbOpenOptions::owo_log())?;
+        initialize_log_schema(&mut conn, &config.db_path)?;
 
         let max_existing_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM logs", [], |r| r.get(0))
@@ -585,10 +614,12 @@ impl LogStore {
         let shared = Arc::new(SharedLogState {
             queue: Mutex::new(PendingQueue {
                 entries: VecDeque::with_capacity(batch_max_rows.min(1_024)),
+                next_seq: start_seq,
                 shutdown: false,
                 flush_requested: 0,
                 flush_completed: 0,
                 writer_dead: false,
+                last_write_error: None,
             }),
             queue_cv: Condvar::new(),
             subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -596,7 +627,6 @@ impl LogStore {
                 last_db_bytes: measure_db_footprint(&config.db_path),
                 ..LogStoreStats::default()
             }),
-            next_seq: AtomicU64::new(start_seq),
             next_sub_id: AtomicU64::new(1),
             clock,
             batch_max_rows,
@@ -626,8 +656,9 @@ impl LogStore {
         })
     }
 
-    /// Non-blocking `notify` `log.emit`: strips ANSI, scrubs secrets at the edge, fans out to
-    /// live drop-oldest subscribers, and enqueues for the `50ms`/500-row batched writer.
+    /// Non-blocking `notify` `log.emit`: strips ANSI, scrubs secrets at the edge, assigns monotonic
+    /// `seq` under the queue lock, fans out to drop-oldest subscribers, and enqueues for the
+    /// `50ms`/500-row batched writer.
     pub fn emit(&self, input: LogEmitInput) -> Result<u64, LogStoreError> {
         let service = scrub_text(&input.service).trim().to_owned();
         if service.is_empty() || service.len() > 64 {
@@ -636,14 +667,13 @@ impl LogStore {
             ));
         }
 
-        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts_ms = input.ts_ms.unwrap_or_else(now_unix_ms);
         let ts_mono_ns = input
             .ts_mono_ns
             .unwrap_or_else(|| self.shared.clock.now_ms().saturating_mul(1_000_000));
 
-        let record = LogRecord {
-            seq,
+        let mut record = LogRecord {
+            seq: 0,
             ts_ms,
             ts_mono_ns,
             level: input.level,
@@ -655,16 +685,9 @@ impl LogStore {
             payload: scrub_value(input.payload),
         };
 
-        // Fan out immediately to live subscribers (drop-oldest per subscriber ring).
-        if let Ok(subs) = self.shared.subscribers.lock() {
-            for sub in subs.iter() {
-                sub.push(record.clone());
-            }
-        }
-
-        // Enqueue into bounded pending write queue (never blocks caller on disk I/O).
+        // Assign monotonic `seq`, enqueue, and fan out strictly in `seq` order after shutdown gate.
         let mut dropped_one = false;
-        {
+        let seq = {
             let mut guard = self
                 .shared
                 .queue
@@ -673,15 +696,29 @@ impl LogStore {
             if guard.shutdown || guard.writer_dead {
                 return Err(LogStoreError::WriterStopped);
             }
+            let seq = guard.next_seq;
+            guard.next_seq = seq.saturating_add(1);
+            record.seq = seq;
+
             if guard.entries.len() >= self.shared.pending_queue_capacity {
                 let _ = guard.entries.pop_front();
                 dropped_one = true;
             }
-            guard.entries.push_back(record);
-            if guard.entries.len() >= self.shared.batch_max_rows {
+            let was_empty = guard.entries.is_empty();
+            guard.entries.push_back(record.clone());
+            // Wake idle writer on 0->1 transition (to arm 50ms flush window) or batch threshold.
+            if was_empty || guard.entries.len() >= self.shared.batch_max_rows {
                 self.shared.queue_cv.notify_all();
             }
-        }
+
+            if let Ok(subs) = self.shared.subscribers.lock() {
+                for sub in subs.iter() {
+                    sub.push(record.clone());
+                }
+            }
+            seq
+        };
+
         if dropped_one {
             if let Ok(mut st) = self.shared.stats.lock() {
                 st.dropped_pending_rows = st.dropped_pending_rows.saturating_add(1);
@@ -691,8 +728,8 @@ impl LogStore {
         Ok(seq)
     }
 
-    /// Signals the batched writer thread and waits until all currently queued rows are committed
-    /// and cap-checked in `owo-log.db`.
+    /// Signals the batched writer thread and waits until all records queued before this call have
+    /// been committed and cap-checked in `owo-log.db`.
     pub fn flush(&self) -> Result<(), LogStoreError> {
         let mut guard = self
             .shared
@@ -712,6 +749,9 @@ impl LogStore {
                 .queue_cv
                 .wait(guard)
                 .map_err(|_| LogStoreError::LockPoisoned)?;
+        }
+        if let Some(err_msg) = guard.last_write_error.take() {
+            return Err(LogStoreError::WriteFailed(err_msg));
         }
         if guard.flush_completed < target && guard.writer_dead {
             return Err(LogStoreError::WriterStopped);
@@ -755,12 +795,16 @@ impl LogStore {
     /// Executes an FTS5/filtered `log.query` inside a short-lived read-only snapshot bounded
     /// strictly to `<= 5s` via SQLite `progress_handler` and monotonic [`Clock`].
     pub fn query(&self, filter: &LogQueryFilter) -> Result<Vec<LogRecord>, LogStoreError> {
+        if filter.min_level == Some(LogLevel::Off) {
+            return Ok(Vec::new());
+        }
         let limit = filter.limit.clamp(1, MAX_LOG_QUERY_LIMIT);
-        let mut conn = open_readonly_connection(&self.db_path, 1_000)?;
-        let started_ms = self.shared.clock.now_ms();
         let limit_ms = self.shared.max_read_snapshot_ms;
+        let busy_ms = u32::try_from(limit_ms.min(1_000)).unwrap_or(1_000);
+        let mut conn = open_readonly_connection(&self.db_path, busy_ms)?;
+        let started_ms = self.shared.clock.now_ms();
 
-        // Arm SQLite progress_handler so long-running FTS/scan queries interrupt at <= 5s.
+        // Arm SQLite progress_handler so queries abort via SQLITE_INTERRUPT at <= 5s.
         let handler_clock = Arc::clone(&self.shared.clock);
         conn.progress_handler(
             READ_SNAPSHOT_PROGRESS_STEP,
@@ -778,7 +822,7 @@ impl LogStore {
             let trimmed = fts_raw.trim();
             if !trimmed.is_empty() {
                 sql.push_str(" JOIN logs_fts ON logs_fts.rowid = l.seq");
-                let formatted = format_fts5_query(trimmed);
+                let formatted = format_fts5_query(trimmed)?;
                 clauses.push(format!("logs_fts MATCH ?{}", bind_params.len() + 1));
                 bind_params.push(SqlValue::Text(formatted));
             }
@@ -798,6 +842,16 @@ impl LogStore {
         if let Some(kind) = filter.kind {
             clauses.push(format!("l.kind = ?{}", bind_params.len() + 1));
             bind_params.push(SqlValue::Text(kind.as_str().to_owned()));
+        }
+        if let Some(min_level) = filter.min_level {
+            // Push min_level into SQL WHERE before LIMIT so lower-level rows never starve results.
+            let allowed_levels = allowed_level_strings(min_level);
+            let mut placeholders = Vec::with_capacity(allowed_levels.len());
+            for lvl in allowed_levels {
+                placeholders.push(format!("?{}", bind_params.len() + 1));
+                bind_params.push(SqlValue::Text((*lvl).to_owned()));
+            }
+            clauses.push(format!("l.level IN ({})", placeholders.join(", ")));
         }
         if let Some(since_ts) = filter.since_ts_ms {
             clauses.push(format!("l.ts_ms >= ?{}", bind_params.len() + 1));
@@ -830,15 +884,6 @@ impl LogStore {
         sql.push_str(&format!(" LIMIT ?{}", bind_params.len() + 1));
         bind_params.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(100)));
 
-        // Pre-flight check before starting read transaction.
-        let pre_elapsed = self.shared.clock.now_ms().saturating_sub(started_ms);
-        if pre_elapsed > limit_ms {
-            return Err(LogStoreError::ReadSnapshotTimeout {
-                elapsed_ms: pre_elapsed,
-                limit_ms,
-            });
-        }
-
         let map_sql_err = |context: &str, err: rusqlite::Error| -> LogStoreError {
             if matches!(
                 err,
@@ -850,6 +895,11 @@ impl LogStore {
                     elapsed_ms,
                     limit_ms,
                 };
+            }
+            if let rusqlite::Error::SqliteFailure(_, Some(ref msg)) = err {
+                if msg.contains("fts5: syntax error") {
+                    return LogStoreError::InvalidParams(format!("invalid FTS5 query: {msg}"));
+                }
             }
             LogStoreError::sqlite(context, err)
         };
@@ -898,11 +948,6 @@ impl LogStore {
             }
 
             let level = level_raw.parse::<LogLevel>().unwrap_or(LogLevel::Info);
-            if let Some(min_level) = filter.min_level {
-                if !min_level.allows(level) {
-                    continue;
-                }
-            }
             let payload: Value = serde_json::from_str(&payload_raw).map_err(|source| {
                 LogStoreError::Json {
                     context: "decode log payload_json".into(),
@@ -951,11 +996,10 @@ impl LogStore {
 
     /// Flushes all pending records and joins the batched writer thread cleanly.
     pub fn shutdown(self) -> Result<(), LogStoreError> {
-        self.stop_writer();
-        Ok(())
+        self.stop_writer_inner()
     }
 
-    fn stop_writer(&self) {
+    fn stop_writer_inner(&self) -> Result<(), LogStoreError> {
         if let Ok(mut guard) = self.shared.queue.lock() {
             guard.shutdown = true;
             self.shared.queue_cv.notify_all();
@@ -968,29 +1012,73 @@ impl LogStore {
         }
         if let Ok(mut handle_slot) = self.writer.lock() {
             if let Some(handle) = handle_slot.take() {
-                let _ = handle.join();
+                if handle.join().is_err() {
+                    return Err(LogStoreError::WriteFailed(
+                        "owo-log writer thread terminated unexpectedly".into(),
+                    ));
+                }
             }
         }
+        if let Ok(mut guard) = self.shared.queue.lock() {
+            if let Some(err_msg) = guard.last_write_error.take() {
+                return Err(LogStoreError::WriteFailed(err_msg));
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for LogStore {
     fn drop(&mut self) {
-        self.stop_writer();
+        let _ = self.stop_writer_inner();
     }
 }
 
-fn initialize_log_schema(conn: &Connection) -> Result<(), LogStoreError> {
-    let ver: i64 = conn
+fn allowed_level_strings(min_level: LogLevel) -> &'static [&'static str] {
+    match min_level {
+        LogLevel::Trace => &["trace", "debug", "info", "warn", "error"],
+        LogLevel::Debug => &["debug", "info", "warn", "error"],
+        LogLevel::Info => &["info", "warn", "error"],
+        LogLevel::Warn => &["warn", "error"],
+        LogLevel::Error => &["error"],
+        LogLevel::Off => &[],
+    }
+}
+
+fn initialize_log_schema(conn: &mut Connection, db_path: &Path) -> Result<(), LogStoreError> {
+    let ver_raw: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|err| LogStoreError::sqlite("query owo-log user_version", err))?;
+    let ver = u32::try_from(ver_raw).map_err(|_| {
+        LogStoreError::Db(DbError::InvalidSqliteHeader {
+            path: db_path.to_path_buf(),
+            reason: format!("negative owo-log user_version {ver_raw}"),
+        })
+    })?;
+    if ver > OWO_LOG_DB_SCHEMA_VERSION {
+        return Err(LogStoreError::Db(DbError::SchemaDowngrade {
+            db_path: db_path.to_path_buf(),
+            current_version: ver,
+            supported_version: OWO_LOG_DB_SCHEMA_VERSION,
+        }));
+    }
     if ver == 0 {
-        conn.execute_batch(LOG_DB_SCHEMA_V1)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| LogStoreError::sqlite("begin owo-log schema v1", err))?;
+        tx.execute_batch(LOG_DB_SCHEMA_V1)
             .map_err(|err| LogStoreError::sqlite("init owo-log schema v1", err))?;
-        conn.pragma_update(None, "user_version", OWO_LOG_DB_SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", OWO_LOG_DB_SCHEMA_VERSION)
             .map_err(|err| LogStoreError::sqlite("set owo-log user_version", err))?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|err| LogStoreError::sqlite("checkpoint owo-log schema", err))?;
+        tx.commit()
+            .map_err(|err| LogStoreError::sqlite("commit owo-log schema v1", err))?;
+        if !wal_checkpoint_truncate(conn)? {
+            return Err(LogStoreError::Db(DbError::IntegrityCheckFailed {
+                path: db_path.to_path_buf(),
+                details: "initial owo-log wal_checkpoint(TRUNCATE) was busy".into(),
+            }));
+        }
+        update_db_versions_json(db_path, OWO_LOG_DB_SCHEMA_VERSION, None)?;
     }
     Ok(())
 }
@@ -1003,23 +1091,37 @@ fn run_writer_loop(
     max_db_bytes: u64,
 ) {
     loop {
-        let (batch, target_flush, should_exit) = {
+        let (batch, target_flush, flush_was_pending, should_exit) = {
             let Ok(mut guard) = shared.queue.lock() else {
                 break;
             };
-            if guard.entries.len() < shared.batch_max_rows
-                && guard.flush_requested == guard.flush_completed
-                && !guard.shutdown
-            {
-                let wait_res = shared.queue_cv.wait_timeout(guard, flush_interval);
-                guard = match wait_res {
-                    Ok((g, _)) => g,
-                    Err(_) => break,
-                };
+            // Sleep indefinitely (`0.0%` idle CPU) when empty; arm 50ms timer only when non-empty.
+            loop {
+                let flush_pending = guard.flush_requested > guard.flush_completed;
+                if guard.shutdown || flush_pending || guard.entries.len() >= shared.batch_max_rows {
+                    break;
+                }
+                if guard.entries.is_empty() {
+                    guard = match shared.queue_cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                } else {
+                    let wait_res = shared.queue_cv.wait_timeout(guard, flush_interval);
+                    let (g, timeout_res) = match wait_res {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    guard = g;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
             }
 
             let target = guard.flush_requested;
-            let drain_all = target > guard.flush_completed || guard.shutdown;
+            let flush_pending = target > guard.flush_completed;
+            let drain_all = flush_pending || guard.shutdown;
             let drain_count = if drain_all {
                 guard.entries.len()
             } else {
@@ -1032,26 +1134,44 @@ fn run_writer_loop(
                 }
             }
             let exit_now = guard.shutdown && guard.entries.is_empty();
-            (drained, target, exit_now)
+            (drained, target, flush_pending, exit_now)
         };
 
-        if !batch.is_empty() && flush_batch_to_sqlite(&mut conn, &batch).is_ok() {
-            if let Ok(mut st) = shared.stats.lock() {
-                st.flushed_batches = st.flushed_batches.saturating_add(1);
-                st.flushed_rows = st.flushed_rows.saturating_add(batch.len() as u64);
+        let mut write_error: Option<String> = None;
+        if !batch.is_empty() {
+            match flush_batch_to_sqlite(&mut conn, &batch) {
+                Ok(()) => {
+                    if let Ok(mut st) = shared.stats.lock() {
+                        st.flushed_batches = st.flushed_batches.saturating_add(1);
+                        st.flushed_rows = st.flushed_rows.saturating_add(batch.len() as u64);
+                    }
+                    enforce_storage_cap(&mut conn, db_path, max_db_bytes, &shared.stats);
+                }
+                Err(err) => {
+                    write_error = Some(err.to_string());
+                    if let Ok(mut st) = shared.stats.lock() {
+                        st.failed_batches = st.failed_batches.saturating_add(1);
+                    }
+                }
             }
-            enforce_storage_cap(&mut conn, db_path, max_db_bytes, &shared.stats);
-        } else if target_flush > 0 {
+        } else if flush_was_pending {
             enforce_storage_cap(&mut conn, db_path, max_db_bytes, &shared.stats);
         }
 
         if let Ok(mut guard) = shared.queue.lock() {
-            if guard.entries.is_empty() && target_flush > guard.flush_completed {
+            if let Some(err_msg) = write_error {
+                guard.last_write_error = Some(err_msg);
+            }
+            // Advance `flush_completed` unconditionally for the snapshotted `target_flush` so
+            // concurrent `emit()` calls can never livelock `flush()`.
+            if flush_was_pending && target_flush > guard.flush_completed {
                 guard.flush_completed = target_flush;
                 shared.queue_cv.notify_all();
             }
             if should_exit && guard.entries.is_empty() {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                if let Err(err) = wal_checkpoint_truncate(&conn) {
+                    guard.last_write_error.get_or_insert_with(|| err.to_string());
+                }
                 guard.flush_completed = guard.flush_requested;
                 guard.writer_dead = true;
                 shared.queue_cv.notify_all();
@@ -1106,16 +1226,45 @@ fn flush_batch_to_sqlite(conn: &mut Connection, batch: &[LogRecord]) -> Result<(
     Ok(())
 }
 
-fn run_incremental_vacuum_and_truncate(conn: &Connection) {
+/// Steps all freelist pages via `PRAGMA incremental_vacuum` and runs a non-stalling
+/// `PRAGMA wal_checkpoint(TRUNCATE)` (`busy_timeout = 0` so active readers never stall the writer).
+/// Returns `(vacuum_ok, checkpoint_completed_without_busy)`.
+fn run_incremental_vacuum_and_truncate(conn: &Connection) -> (bool, bool) {
     // `PRAGMA incremental_vacuum` yields one row per freed page; step until SQLITE_DONE.
-    let _ = conn.pragma_query(None, "incremental_vacuum", |_| Ok(()));
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    });
+    let vac_ok = conn
+        .pragma_query(None, "incremental_vacuum", |_| Ok(()))
+        .is_ok();
+    let _ = conn.busy_timeout(Duration::ZERO);
+    let ckpt_unblocked = matches!(wal_checkpoint_truncate(conn), Ok(true));
+    let _ = conn.busy_timeout(Duration::from_millis(u64::from(
+        crate::db_migrations::DEFAULT_BUSY_TIMEOUT_MS,
+    )));
+    (vac_ok, ckpt_unblocked)
+}
+
+fn record_vacuum_stats(
+    stats: &Mutex<LogStoreStats>,
+    vac_ok: bool,
+    ckpt_ok: bool,
+    footprint: u64,
+    pruned: u64,
+    optimized: bool,
+) {
+    if let Ok(mut st) = stats.lock() {
+        st.pruned_rows = st.pruned_rows.saturating_add(pruned);
+        if optimized {
+            st.fts_optimize_runs = st.fts_optimize_runs.saturating_add(1);
+        }
+        if vac_ok {
+            st.incremental_vacuum_runs = st.incremental_vacuum_runs.saturating_add(1);
+        }
+        if ckpt_ok {
+            st.wal_truncate_runs = st.wal_truncate_runs.saturating_add(1);
+        } else {
+            st.checkpoint_busy_skips = st.checkpoint_busy_skips.saturating_add(1);
+        }
+        st.last_db_bytes = footprint;
+    }
 }
 
 fn enforce_storage_cap(
@@ -1132,67 +1281,56 @@ fn enforce_storage_cap(
         return;
     }
 
-    // First try reclaiming WAL + existing freelist pages before deleting any rows.
-    run_incremental_vacuum_and_truncate(conn);
+    // First try reclaiming WAL + existing freelist pages without deleting rows.
+    let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
     footprint = measure_db_footprint(db_path);
-    if footprint <= max_db_bytes {
-        if let Ok(mut st) = stats.lock() {
-            st.incremental_vacuum_runs = st.incremental_vacuum_runs.saturating_add(1);
-            st.wal_truncate_runs = st.wal_truncate_runs.saturating_add(1);
-            st.last_db_bytes = footprint;
-        }
+    record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, 0, false);
+    if footprint <= max_db_bytes || !ckpt_ok {
+        // Back off if an active reader prevented WAL truncation (never wipe logs while WAL is pinned).
         return;
     }
 
     for pass in 0..MAX_COMPACTION_PASSES {
-        let row_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
-            .unwrap_or(0);
+        let Ok(row_count) = conn.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get::<_, i64>(0))
+        else {
+            break;
+        };
         if row_count <= 0 {
-            run_incremental_vacuum_and_truncate(conn);
+            let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
             footprint = measure_db_footprint(db_path);
-            if let Ok(mut st) = stats.lock() {
-                st.incremental_vacuum_runs = st.incremental_vacuum_runs.saturating_add(1);
-                st.wal_truncate_runs = st.wal_truncate_runs.saturating_add(1);
-                st.last_db_bytes = footprint;
-            }
+            record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, 0, false);
             break;
         }
 
-        // Escalate prune fraction across passes so large spikes converge rapidly.
         let divisor = if pass < 3 { 4 } else { 2 };
         let delete_count = (row_count / divisor).max(1);
-        let cutoff_seq: Option<i64> = conn
-            .query_row(
-                "SELECT seq FROM logs ORDER BY seq ASC LIMIT 1 OFFSET ?1",
-                [delete_count - 1],
-                |r| r.get(0),
-            )
-            .ok();
+        let Ok(cutoff) = conn.query_row(
+            "SELECT seq FROM logs ORDER BY seq ASC LIMIT 1 OFFSET ?1",
+            [delete_count - 1],
+            |r| r.get::<_, i64>(0),
+        ) else {
+            break;
+        };
 
         let mut deleted_rows = 0u64;
-        if let Some(cutoff) = cutoff_seq {
-            if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                if let Ok(n) = tx.execute("DELETE FROM logs WHERE seq <= ?1", [cutoff]) {
-                    deleted_rows = n as u64;
-                }
-                let _ = tx.execute("INSERT INTO logs_fts(logs_fts) VALUES('optimize')", []);
-                let _ = tx.commit();
-            }
+        let mut optimized = false;
+        let tx_res = (|| -> Result<(), rusqlite::Error> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let n = tx.execute("DELETE FROM logs WHERE seq <= ?1", [cutoff])?;
+            tx.execute("INSERT INTO logs_fts(logs_fts) VALUES('optimize')", [])?;
+            tx.commit()?;
+            deleted_rows = n as u64;
+            optimized = true;
+            Ok(())
+        })();
+        if tx_res.is_err() {
+            break;
         }
 
-        // Autocommit mode: step all freelist pages via incremental_vacuum, then truncate WAL.
-        run_incremental_vacuum_and_truncate(conn);
-
+        let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
         footprint = measure_db_footprint(db_path);
-        if let Ok(mut st) = stats.lock() {
-            st.pruned_rows = st.pruned_rows.saturating_add(deleted_rows);
-            st.fts_optimize_runs = st.fts_optimize_runs.saturating_add(1);
-            st.incremental_vacuum_runs = st.incremental_vacuum_runs.saturating_add(1);
-            st.wal_truncate_runs = st.wal_truncate_runs.saturating_add(1);
-            st.last_db_bytes = footprint;
-        }
-        if footprint <= max_db_bytes {
+        record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, deleted_rows, optimized);
+        if footprint <= max_db_bytes || !ckpt_ok {
             break;
         }
     }
@@ -1204,47 +1342,177 @@ fn measure_db_footprint(db_path: &Path) -> u64 {
     main_len.saturating_add(wal_len)
 }
 
-/// Formats a user search query safely for SQLite FTS5 `MATCH`, quoting hyphenated/dotted tokens
-/// (such as `cap-entry-399`) so FTS5 does not interpret `-` as the `NOT` operator.
-fn format_fts5_query(raw: &str) -> String {
-    let mut tokens = Vec::new();
-    for part in raw.split_whitespace() {
-        let is_safe_unquoted = matches!(part, "AND" | "OR" | "NOT")
-            || (part.starts_with('"') && part.ends_with('"') && part.len() >= 2)
-            || part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'*');
-        if is_safe_unquoted {
-            tokens.push(part.to_owned());
+/// Safely formats user search input for SQLite FTS5 `MATCH`:
+/// - preserves quoted phrases (`"deploy failed"`)
+/// - allows valid prefix wildcards (`word*` with non-empty alphanumeric prefix)
+/// - allows binary `AND`/`OR`/`NOT` only when bounded by operands
+/// - quotes hyphenated/dotted/reserved tokens (`cap-entry-399`, `NEAR`, `*`) so FTS5 never throws
+///   syntax errors on ordinary search strings.
+fn format_fts5_query(raw: &str) -> Result<String, LogStoreError> {
+    enum Token {
+        Term(String),
+        Op(&'static str),
+    }
+
+    let mut parsed: Vec<Token> = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            let trimmed = phrase.trim();
+            if !trimmed.is_empty() {
+                let escaped = trimmed.replace('"', "\"\"");
+                parsed.push(Token::Term(format!("\"{escaped}\"")));
+            }
         } else {
-            let escaped = part.replace('"', "\"\"");
-            tokens.push(format!("\"{escaped}\""));
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            match word.as_str() {
+                "AND" => parsed.push(Token::Op("AND")),
+                "OR" => parsed.push(Token::Op("OR")),
+                "NOT" => parsed.push(Token::Op("NOT")),
+                _ => {
+                    let valid_prefix = word.strip_suffix('*').is_some_and(|prefix| {
+                        !prefix.is_empty()
+                            && prefix != "NEAR"
+                            && prefix
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    });
+                    if valid_prefix {
+                        parsed.push(Token::Term(word));
+                    } else {
+                        let escaped = word.replace('"', "\"\"");
+                        parsed.push(Token::Term(format!("\"{escaped}\"")));
+                    }
+                }
+            }
         }
     }
-    if tokens.is_empty() {
-        "\"\"".to_owned()
-    } else {
-        tokens.join(" ")
+
+    // Build valid FTS5 expression: convert dangling/leading/consecutive operators into quoted terms.
+    let mut out: Vec<String> = Vec::with_capacity(parsed.len());
+    let mut prev_was_term = false;
+    for idx in 0..parsed.len() {
+        match &parsed[idx] {
+            Token::Term(t) => {
+                out.push(t.clone());
+                prev_was_term = true;
+            }
+            Token::Op(op) => {
+                let next_is_term = matches!(parsed.get(idx + 1), Some(Token::Term(_)));
+                if prev_was_term && next_is_term {
+                    out.push((*op).to_owned());
+                    prev_was_term = false;
+                } else {
+                    out.push(format!("\"{op}\""));
+                    prev_was_term = true;
+                }
+            }
+        }
     }
+
+    if out.is_empty() {
+        return Err(LogStoreError::InvalidParams(
+            "FTS5 search query contains no searchable terms".into(),
+        ));
+    }
+    Ok(out.join(" "))
 }
 
-/// Strips ANSI escapes and scrubs secrets inline while keeping surrounding prose searchable,
-/// with `owo_ctl::redact_fields` as a final fail-closed backstop.
+/// Shared fail-closed secret detector reused by both `log_store` and `config_store` (`RULE-027`).
+///
+/// Combines `owo_ctl::redact_fields` (PEM, `ghp_`, `gho_`, `github_pat_`, `sk-ant-`, `sk-proj-`,
+/// `xox*-`, `Bearer `, AWS `AKIA`, JWT `eyJ...`, `scheme://user:pass@host`) with substring
+/// detection for generic `sk-<16+ token chars>` credentials (including attached `KEY=sk-...`).
+pub(crate) fn contains_raw_secret_str(input: &str) -> bool {
+    if contains_sk_secret(input) {
+        return true;
+    }
+    let mut probe = Map::with_capacity(1);
+    probe.insert("v".to_owned(), Value::String(input.to_owned()));
+    let checked = redact_fields(probe);
+    checked.get("v").and_then(Value::as_str) == Some(REDACTED)
+}
+
+fn contains_sk_secret(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = input.get(offset..).and_then(|s| s.find("sk-")) {
+        let start = offset + rel;
+        let prev_is_alnum = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_alphanumeric);
+        if !prev_is_alnum {
+            let suffix_len = bytes.get(start + 3..).map_or(0, |tail| {
+                tail.iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    .count()
+            });
+            if suffix_len >= 16 {
+                return true;
+            }
+        }
+        offset = start + 3;
+    }
+    false
+}
+
+/// Strips ANSI escapes and scrubs secrets inline while preserving newlines, tabs, and surrounding
+/// searchable prose. Takes a zero-extra-allocation fast path when no secret is present.
 fn scrub_text(input: &str) -> String {
     let clean = strip_ansi(input);
+    if !contains_raw_secret_str(&clean) {
+        return clean;
+    }
     if clean.contains("-----BEGIN ") {
         return REDACTED.to_owned();
     }
 
+    // Slow path (secret detected): preserve exact whitespace delimiters while redacting tokens.
     let mut out = String::with_capacity(clean.len());
-    let mut first = true;
     let mut prev_was_bearer = false;
+    let mut i = 0usize;
+    let bytes = clean.as_bytes();
 
-    for token in clean.split_whitespace() {
-        if !first {
-            out.push(' ');
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(ws) = clean.get(ws_start..i) {
+                out.push_str(ws);
+            }
+            continue;
         }
-        first = false;
+        let tok_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(token) = clean.get(tok_start..i) else {
+            continue;
+        };
 
         if prev_was_bearer {
             out.push_str(REDACTED);
@@ -1257,70 +1525,59 @@ fn scrub_text(input: &str) -> String {
             continue;
         }
 
-        if is_secret_token(token) {
+        if contains_raw_secret_str(token) {
             out.push_str(REDACTED);
         } else {
             out.push_str(token);
         }
     }
 
-    // Fail-closed backstop using `owo_ctl::redact_fields`.
-    let mut probe = Map::with_capacity(1);
-    probe.insert("v".to_owned(), Value::String(out.clone()));
-    let checked = redact_fields(probe);
-    if checked.get("v").and_then(Value::as_str) == Some(REDACTED) {
+    // Final fail-closed backstop.
+    if contains_raw_secret_str(&out) {
         REDACTED.to_owned()
     } else {
         out
     }
 }
 
-fn is_secret_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
-    const TOKEN_PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "sk-ant-",
-        "sk-proj-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-    ];
-    if TOKEN_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix("sk-") {
-        if rest.len() >= 16
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return true;
-        }
-    }
-    // Delegate AWS AKIA, JWT, and URL user:pass@ checks to `owo_ctl::redact_fields`.
-    let mut probe = Map::with_capacity(1);
-    probe.insert("v".to_owned(), Value::String(trimmed.to_owned()));
-    let checked = redact_fields(probe);
-    checked.get("v").and_then(Value::as_str) == Some(REDACTED)
-}
-
-/// Recursively strips ANSI escapes and scrubs sensitive keys/values from a JSON payload.
+/// Strips ANSI escapes and recursively scrubs sensitive keys/values from a JSON payload.
+/// Runs `owo_ctl::redact_fields` once at the top level and applies `scrub_text` + `signing_key`
+/// enforcement across nested strings and keys.
 fn scrub_value(value: Value) -> Value {
     match value {
-        Value::Object(map) => {
-            let redacted = redact_fields(map);
-            Value::Object(
-                redacted
-                    .into_iter()
-                    .map(|(k, v)| (k, scrub_value(v)))
-                    .collect(),
-            )
-        }
+        Value::Object(map) => Value::Object(scrub_object_post_redact(redact_fields(map))),
         Value::Array(items) => Value::Array(items.into_iter().map(scrub_value).collect()),
+        Value::String(s) => Value::String(scrub_text(&s)),
+        other => other,
+    }
+}
+
+fn scrub_object_post_redact(map: Map<String, Value>) -> Map<String, Value> {
+    map.into_iter()
+        .map(|(k, v)| {
+            let clean_key = scrub_text(&k);
+            let lower = clean_key.to_ascii_lowercase().replace('-', "_");
+            if clean_key == REDACTED || lower.contains("signing_key") {
+                (clean_key, Value::String(REDACTED.to_owned()))
+            } else {
+                let clean_val = match v {
+                    Value::Object(inner) => Value::Object(scrub_object_post_redact(inner)),
+                    Value::Array(items) => {
+                        Value::Array(items.into_iter().map(scrub_post_redact_value).collect())
+                    }
+                    Value::String(s) => Value::String(scrub_text(&s)),
+                    other => other,
+                };
+                (clean_key, clean_val)
+            }
+        })
+        .collect()
+}
+
+fn scrub_post_redact_value(v: Value) -> Value {
+    match v {
+        Value::Object(inner) => Value::Object(scrub_object_post_redact(inner)),
+        Value::Array(items) => Value::Array(items.into_iter().map(scrub_post_redact_value).collect()),
         Value::String(s) => Value::String(scrub_text(&s)),
         other => other,
     }
