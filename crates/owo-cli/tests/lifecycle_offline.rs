@@ -1,0 +1,1477 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use owo_cli::daemon_cmd::{
+    CommandOutput, DaemonAction, DaemonEnv, LEGACY_CONTROL_UI_LABEL, LaunchctlRunner,
+    OWOD_LAUNCHD_LABEL, execute_daemon, parse_daemon_args, render_owod_plist,
+};
+use owo_cli::doctor_backup::{
+    discover_component_dbs, discover_component_manifests, execute_backup, execute_restore,
+    run_doctor,
+};
+use owo_cli::lifecycle::{
+    DB_VERSIONS_FILENAME, DEFAULT_UPDATE_HEALTH_TIMEOUT_MS, DbVersionRecord, HealthChecker,
+    HealthProbe, PollClock, RollbackOptions, SQLITE_MAGIC, SocketHealthChecker, UpdateOptions,
+    execute_offline_rollback, execute_update_from_dir, parse_rollback_args, parse_update_args,
+    read_db_versions_file, read_sqlite_header_user_version, write_db_versions_file,
+};
+use owo_cli::{LOCAL_BOOTSTRAP_COMMANDS, Route, parse_route};
+use owo_ctl::{
+    CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, PeerAuthPolicy, ServerConfig,
+    ThemePreset,
+};
+use serde_json::{Map, Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = PathBuf::from(format!(
+            "/tmp/owolife-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            nanos % 100_000
+        ));
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Builds a minimal valid 100-byte SQLite 3 file header with the given `user_version` at `[60..64]`
+/// plus an optional payload tag so tests can verify byte-for-byte restore integrity without `rusqlite`.
+fn write_synthetic_sqlite(path: &Path, user_version: u32, marker: &[u8]) -> TestResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut bytes = vec![0u8; 100];
+    bytes[..16].copy_from_slice(SQLITE_MAGIC);
+    // Page size 4096 (big-endian u16 at [16..18]).
+    bytes[16] = 0x10;
+    bytes[17] = 0x00;
+    bytes[60..64].copy_from_slice(&user_version.to_be_bytes());
+    bytes.extend_from_slice(marker);
+    let mut f = File::create(path)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn write_component_manifest(owo_home: &Path, filename: &str, body: &Value) -> TestResult {
+    let dir = owo_home.join("global").join("components");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let path = dir.join(filename);
+    fs::write(&path, serde_json::to_vec_pretty(body)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn setup_base_owo_home(root: &Path) -> TestResult {
+    for rel in [
+        "global",
+        "global/db",
+        "global/components",
+        "global/captures",
+        "global/run",
+        "global/releases",
+        "products",
+    ] {
+        let p = root.join(rel);
+        fs::create_dir_all(&p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+struct FakeLaunchctl {
+    calls: Vec<Vec<String>>,
+    responses: VecDeque<CommandOutput>,
+}
+
+impl FakeLaunchctl {
+    fn new(responses: Vec<CommandOutput>) -> Self {
+        Self {
+            calls: Vec::new(),
+            responses: responses.into(),
+        }
+    }
+}
+
+impl LaunchctlRunner for FakeLaunchctl {
+    fn run(&mut self, args: &[String]) -> Result<CommandOutput, owo_cli::rpc_client::RpcError> {
+        self.calls.push(args.to_vec());
+        Ok(self.responses.pop_front().unwrap_or(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        }))
+    }
+}
+
+struct FakeClock {
+    now_ms: u64,
+    sleeps: Vec<u64>,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        Self {
+            now_ms: 1_000,
+            sleeps: Vec::new(),
+        }
+    }
+}
+
+impl PollClock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        self.sleeps.push(ms);
+        self.now_ms = self.now_ms.saturating_add(ms);
+    }
+}
+
+struct ScriptedHealth {
+    probes: VecDeque<HealthProbe>,
+    calls: usize,
+}
+
+impl ScriptedHealth {
+    fn new(probes: Vec<HealthProbe>) -> Self {
+        Self {
+            probes: probes.into(),
+            calls: 0,
+        }
+    }
+}
+
+impl HealthChecker for ScriptedHealth {
+    fn check_health(
+        &mut self,
+        _remaining_timeout: Duration,
+    ) -> Result<HealthProbe, owo_cli::rpc_client::RpcError> {
+        self.calls += 1;
+        Ok(self.probes.pop_front().unwrap_or(HealthProbe::Pending {
+            reason: "still starting".to_owned(),
+        }))
+    }
+}
+
+#[test]
+fn cli_routing_includes_offline_bootstrap_commands_and_preserves_existing_routes() {
+    for required in [
+        "daemon", "doctor", "update", "rollback", "backup", "restore", "mcp",
+    ] {
+        assert!(
+            LOCAL_BOOTSTRAP_COMMANDS.contains(&required),
+            "LOCAL_BOOTSTRAP_COMMANDS missing '{required}'"
+        );
+    }
+
+    assert_eq!(
+        parse_route(&["rollback", "--dry-run"]),
+        Route::LocalBootstrap {
+            command: "rollback".to_owned(),
+            args: vec!["--dry-run".to_owned()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["daemon", "install", "--dry-run"]),
+        Route::LocalBootstrap {
+            command: "daemon".to_owned(),
+            args: vec!["install".to_owned(), "--dry-run".to_owned()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["update", "--from-dir", "/tmp/staged"]),
+        Route::LocalBootstrap {
+            command: "update".to_owned(),
+            args: vec!["--from-dir".to_owned(), "/tmp/staged".to_owned()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["backup", "--out", "/tmp/bak"]),
+        Route::LocalBootstrap {
+            command: "backup".to_owned(),
+            args: vec!["--out".to_owned(), "/tmp/bak".to_owned()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["restore", "--from", "/tmp/bak"]),
+        Route::LocalBootstrap {
+            command: "restore".to_owned(),
+            args: vec!["--from".to_owned(), "/tmp/bak".to_owned()],
+        }
+    );
+    // Existing #9 routes remain unaffected.
+    assert_eq!(
+        parse_route(&["capture", "all"]),
+        Route::Capture {
+            target: "all".to_owned(),
+            args: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_route(&["plugin", "enable", "synth"]),
+        Route::Plugin {
+            action: "enable".to_owned(),
+            plugin_id: Some("synth".to_owned()),
+            args: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_route(&["ptyd", "list"]),
+        Route::ServiceCall {
+            service: "ptyd".to_owned(),
+            action: "list".to_owned(),
+            args: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> TestResult {
+    let tmp = TempTestDir::new("daemon")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    fs::set_permissions(&plist_dir, fs::Permissions::from_mode(0o755))?;
+
+    // Plant legacy dev.owo.control-ui.plist so install cleans it up.
+    let legacy_plist = plist_dir.join(format!("{LEGACY_CONTROL_UI_LABEL}.plist"));
+    fs::write(&legacy_plist, "<plist/>")?;
+
+    let env = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: plist_dir.clone(),
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+    };
+
+    // Dry-run renders plist matching `owod serve --socket <sock>` without mutating disk.
+    let xml = render_owod_plist(&env)?;
+    assert!(xml.contains(OWOD_LAUNCHD_LABEL));
+    assert!(xml.contains("<string>serve</string>"));
+    assert!(xml.contains("<string>--socket</string>"));
+    assert!(!xml.contains("<key>Sockets</key>"));
+
+    let mut dry_runner = FakeLaunchctl::new(Vec::new());
+    let dry_report = execute_daemon(&DaemonAction::Install { dry_run: true }, &env, &mut dry_runner)?;
+    assert!(dry_report.dry_run);
+    assert!(!dry_report.plist_installed);
+    assert!(dry_runner.calls.is_empty());
+    assert!(legacy_plist.exists());
+
+    // Real install removes legacy plist, writes canonical plist at 0600, and preserves plist_dir mode.
+    let mut runner = FakeLaunchctl::new(vec![CommandOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }]);
+    let install_report = execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner)?;
+    assert!(install_report.plist_installed);
+    assert!(install_report.legacy_removed);
+    assert!(!legacy_plist.exists());
+    let plist_path = plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist"));
+    let mode = fs::symlink_metadata(&plist_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // Must not mutate pre-existing external LaunchAgents dir permissions.
+    assert_eq!(
+        fs::symlink_metadata(&plist_dir)?.permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        runner.calls,
+        vec![vec![
+            "bootout".to_owned(),
+            format!("gui/501/{LEGACY_CONTROL_UI_LABEL}"),
+        ]]
+    );
+
+    // Start -> bootstrap gui/501 <plist>
+    let mut start_runner = FakeLaunchctl::new(Vec::new());
+    let start_report = execute_daemon(&DaemonAction::Start, &env, &mut start_runner)?;
+    assert_eq!(start_report.loaded, Some(true));
+    assert_eq!(
+        start_runner.calls,
+        vec![vec![
+            "bootstrap".to_owned(),
+            "gui/501".to_owned(),
+            plist_path.display().to_string(),
+        ]]
+    );
+
+    // Restart -> kickstart -k gui/501/dev.owo.owod
+    let mut restart_runner = FakeLaunchctl::new(Vec::new());
+    let _ = execute_daemon(&DaemonAction::Restart, &env, &mut restart_runner)?;
+    assert_eq!(
+        restart_runner.calls,
+        vec![vec![
+            "kickstart".to_owned(),
+            "-k".to_owned(),
+            format!("gui/501/{OWOD_LAUNCHD_LABEL}"),
+        ]]
+    );
+
+    // Status -> print gui/501/dev.owo.owod
+    let mut status_runner = FakeLaunchctl::new(vec![CommandOutput {
+        exit_code: 0,
+        stdout: "state = running\n".to_owned(),
+        stderr: String::new(),
+    }]);
+    let status_report = execute_daemon(&DaemonAction::Status, &env, &mut status_runner)?;
+    assert_eq!(status_report.loaded, Some(true));
+    assert!(status_report.plist_installed);
+
+    // Stop -> bootout gui/501/dev.owo.owod
+    let mut stop_runner = FakeLaunchctl::new(Vec::new());
+    let stop_report = execute_daemon(&DaemonAction::Stop, &env, &mut stop_runner)?;
+    assert_eq!(stop_report.loaded, Some(false));
+    assert_eq!(
+        stop_runner.calls,
+        vec![vec![
+            "bootout".to_owned(),
+            format!("gui/501/{OWOD_LAUNCHD_LABEL}"),
+        ]]
+    );
+
+    // Verify argument parser accepts all actions and rejects invalid ones.
+    assert_eq!(
+        parse_daemon_args(&["install".to_owned(), "--dry-run".to_owned()])?,
+        DaemonAction::Install { dry_run: true }
+    );
+    assert!(parse_daemon_args(&["explode".to_owned()]).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_failure() -> TestResult {
+    let tmp = TempTestDir::new("update")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    let releases_dir = owo_home.join("global").join("releases");
+    let v1_dir = releases_dir.join("v1-baseline");
+    fs::create_dir_all(&v1_dir)?;
+    fs::set_permissions(&v1_dir, fs::Permissions::from_mode(0o700))?;
+    fs::write(v1_dir.join("owod"), b"v1-binary")?;
+    let current_link = releases_dir.join("current");
+    symlink("v1-baseline", &current_link)?;
+
+    // Stage source directory with new release artifacts.
+    let src_dir = tmp.path().join("staged-v2");
+    fs::create_dir_all(&src_dir)?;
+    fs::write(src_dir.join("owod"), b"v2-binary")?;
+    fs::set_permissions(src_dir.join("owod"), fs::Permissions::from_mode(0o755))?;
+    fs::write(src_dir.join("owo"), b"v2-cli")?;
+    fs::set_permissions(src_dir.join("owo"), fs::Permissions::from_mode(0o755))?;
+
+    // Case 1: Health fails to become healthy within <= 5s -> automatic rollback to v1-baseline.
+    let opts_fail = UpdateOptions {
+        from_dir: src_dir.clone(),
+        timeout_ms: DEFAULT_UPDATE_HEALTH_TIMEOUT_MS,
+        poll_interval_ms: 500,
+        release_id: Some("v2-bad".to_owned()),
+    };
+    let mut clock_fail = FakeClock::new();
+    let mut health_fail = ScriptedHealth::new(vec![
+        HealthProbe::Pending {
+            reason: "boot_reconciling".to_owned(),
+        },
+        HealthProbe::Pending {
+            reason: "socket connecting".to_owned(),
+        },
+    ]);
+    let report_fail =
+        execute_update_from_dir(&owo_home, &opts_fail, &mut health_fail, &mut clock_fail)?;
+    assert!(!report_fail.ok);
+    assert!(report_fail.rolled_back);
+    assert!(report_fail.elapsed_ms >= DEFAULT_UPDATE_HEALTH_TIMEOUT_MS);
+    assert_eq!(
+        fs::read_link(&current_link)?,
+        PathBuf::from("v1-baseline"),
+        "releases/current must automatically roll back to v1-baseline"
+    );
+
+    // Case 2: Immediate Unhealthy triggers immediate rollback without burning full timeout.
+    let opts_unhealthy = UpdateOptions {
+        from_dir: src_dir.clone(),
+        timeout_ms: 5_000,
+        poll_interval_ms: 250,
+        release_id: Some("v2-unhealthy".to_owned()),
+    };
+    let mut clock_unhealthy = FakeClock::new();
+    let mut health_unhealthy = ScriptedHealth::new(vec![HealthProbe::Unhealthy {
+        reason: "daemon reported unhealthy".to_owned(),
+    }]);
+    let report_unhealthy = execute_update_from_dir(
+        &owo_home,
+        &opts_unhealthy,
+        &mut health_unhealthy,
+        &mut clock_unhealthy,
+    )?;
+    assert!(!report_unhealthy.ok);
+    assert!(report_unhealthy.rolled_back);
+    assert_eq!(health_unhealthy.calls, 1);
+    assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v1-baseline"));
+
+    // Case 3: Pending -> Healthy within <= 5s commits releases/current -> v2-good with 0700 perms.
+    let opts_ok = UpdateOptions {
+        from_dir: src_dir,
+        timeout_ms: 5_000,
+        poll_interval_ms: 200,
+        release_id: Some("v2-good".to_owned()),
+    };
+    let mut clock_ok = FakeClock::new();
+    let mut health_ok = ScriptedHealth::new(vec![
+        HealthProbe::Pending {
+            reason: "boot_reconciling".to_owned(),
+        },
+        HealthProbe::Healthy {
+            detail: json!({ "service": "owod", "draining": false }),
+        },
+    ]);
+    let report_ok = execute_update_from_dir(&owo_home, &opts_ok, &mut health_ok, &mut clock_ok)?;
+    assert!(report_ok.ok);
+    assert!(!report_ok.rolled_back);
+    assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v2-good"));
+    let installed_mode = fs::symlink_metadata(releases_dir.join("v2-good/owod"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(installed_mode, 0o700);
+
+    // Reject timeout > 5000ms.
+    assert!(
+        parse_update_args(&[
+            "--from-dir".to_owned(),
+            "/tmp/x".to_owned(),
+            "--timeout-ms".to_owned(),
+            "9000".to_owned(),
+        ])
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn socket_health_checker_verifies_live_owod_sock_health_get() -> TestResult {
+    let tmp = TempTestDir::new("sockhealth")?;
+    let sock_path = tmp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        let mut session = CtlServerSession::new(stream, peer);
+        let cfg = ServerConfig::default();
+        let snapshot = HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        };
+        let _ = session
+            .accept_hello(&cfg, "ses_0000000000000001".to_owned(), snapshot)
+            .map_err(|e| e.to_string())?;
+        let env = session.recv_envelope().map_err(|e| e.to_string())?;
+        if let Envelope::Req { id, method, .. } = env {
+            assert_eq!(method, "health.get");
+            let mut result = Map::new();
+            result.insert("service".to_owned(), Value::String("owod".to_owned()));
+            result.insert("draining".to_owned(), Value::Bool(false));
+            result.insert("boot_reconciling".to_owned(), Value::Bool(false));
+            result.insert("hub_epoch".to_owned(), Value::from(7));
+            session
+                .send_response_ok(id, result)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+
+    let mut checker = SocketHealthChecker::new_with_policy(sock_path, PeerAuthPolicy::default());
+    let probe = checker.check_health(Duration::from_secs(2))?;
+    match probe {
+        HealthProbe::Healthy { detail } => {
+            assert_eq!(detail.get("service").and_then(Value::as_str), Some("owod"));
+        }
+        other => {
+            return Err(format!("expected Healthy probe, got {other:?}").into());
+        }
+    }
+
+    let server_res = server
+        .join()
+        .map_err(|_| "mock owod server thread panicked")?;
+    server_res.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[test]
+fn offline_rollback_inspects_sqlite_header_bytes_60_to_64_without_rusqlite() -> TestResult {
+    let tmp = TempTestDir::new("rollback")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    // Global DB: migrated to v2 with .pre-v2.bak at v1 + stale WAL/SHM sidecars.
+    let global_db_dir = owo_home.join("global").join("db");
+    let owo_db = global_db_dir.join("owo.db");
+    let owo_bak = global_db_dir.join("owo.db.pre-v2.bak");
+    write_synthetic_sqlite(&owo_db, 2, b"v2-global-live")?;
+    write_synthetic_sqlite(&owo_bak, 1, b"v1-global-backup")?;
+    fs::write(global_db_dir.join("owo.db-wal"), b"stale-wal")?;
+    fs::write(global_db_dir.join("owo.db-shm"), b"stale-shm")?;
+    assert_eq!(read_sqlite_header_user_version(&owo_db)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&owo_bak)?, 1);
+
+    let mut global_ledger = BTreeMap::new();
+    let mut global_extra = Map::new();
+    global_extra.insert("x_forward_tag".to_owned(), Value::String("keep-me".to_owned()));
+    global_ledger.insert(
+        "owo.db".to_owned(),
+        DbVersionRecord {
+            user_version: 2,
+            pre_migration_backup: Some("owo.db.pre-v2.bak".to_owned()),
+            updated_ts_ms: 1_700_000_000_000,
+            extra: global_extra,
+        },
+    );
+    write_db_versions_file(&global_db_dir.join(DB_VERSIONS_FILENAME), &global_ledger)?;
+
+    // Component DB discovered dynamically via owo-component.json (synth.db: v3 -> pre-v3.bak v2).
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/owo-synthd" },
+            "storage": {
+                "sqlite_dbs": [
+                    {
+                        "name": "synth.db",
+                        "rel_path": "synth.db",
+                        "schema_version": 3,
+                        "backup": true,
+                        "rollback": true
+                    }
+                ]
+            }
+        }),
+    )?;
+    let synth_dir = owo_home.join("products").join("synth");
+    let synth_db = synth_dir.join("synth.db");
+    let synth_bak = synth_dir.join("synth.db.pre-v3.bak");
+    write_synthetic_sqlite(&synth_db, 3, b"v3-synth-live")?;
+    write_synthetic_sqlite(&synth_bak, 2, b"v2-synth-backup")?;
+    let mut synth_ledger = BTreeMap::new();
+    synth_ledger.insert(
+        "synth.db".to_owned(),
+        DbVersionRecord {
+            user_version: 3,
+            pre_migration_backup: Some("synth.db.pre-v3.bak".to_owned()),
+            updated_ts_ms: 1_700_000_000_001,
+            extra: Map::new(),
+        },
+    );
+    write_db_versions_file(&synth_dir.join(DB_VERSIONS_FILENAME), &synth_ledger)?;
+
+    // Releases: v1 and v2 with current -> v2.
+    let releases_dir = owo_home.join("global").join("releases");
+    fs::create_dir_all(releases_dir.join("2026-01-v1"))?;
+    fs::create_dir_all(releases_dir.join("2026-02-v2"))?;
+    symlink("2026-02-v2", releases_dir.join("current"))?;
+
+    // Dry run mutates nothing.
+    let dry = execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: true,
+        },
+    )?;
+    assert!(dry.ok);
+    assert_eq!(read_sqlite_header_user_version(&owo_db)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&synth_db)?, 3);
+
+    // Real offline rollback (note: zero owod.sock exists!).
+    let report = execute_offline_rollback(&owo_home, &parse_rollback_args(&[])?)?;
+    assert!(report.ok);
+    assert_eq!(report.databases.len(), 2);
+    assert_eq!(read_sqlite_header_user_version(&owo_db)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&synth_db)?, 2);
+    assert!(fs::read(&owo_db)?.ends_with(b"v1-global-backup"));
+    assert!(fs::read(&synth_db)?.ends_with(b"v2-synth-backup"));
+    assert!(!global_db_dir.join("owo.db-wal").exists());
+    assert!(!global_db_dir.join("owo.db-shm").exists());
+    assert_eq!(
+        fs::symlink_metadata(&owo_db)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Updated db-versions.json reflects rolled-back versions and preserves unknown extra fields.
+    let updated_global = read_db_versions_file(&global_db_dir.join(DB_VERSIONS_FILENAME))?;
+    assert_eq!(
+        updated_global.get("owo.db").map(|r| r.user_version),
+        Some(1)
+    );
+    assert_eq!(
+        updated_global
+            .get("owo.db")
+            .and_then(|r| r.pre_migration_backup.as_deref()),
+        None
+    );
+    assert_eq!(
+        updated_global
+            .get("owo.db")
+            .and_then(|r| r.extra.get("x_forward_tag"))
+            .and_then(Value::as_str),
+        Some("keep-me")
+    );
+
+    // Release symlink rolled back to 2026-01-v1.
+    assert_eq!(
+        fs::read_link(releases_dir.join("current"))?,
+        PathBuf::from("2026-01-v1")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn offline_rollback_fails_closed_on_bad_headers_version_mismatch_and_symlinks() -> TestResult {
+    let tmp = TempTestDir::new("rollback-neg")?;
+    let bad_magic = tmp.path().join("not-sqlite.db");
+    fs::write(&bad_magic, [b'X'; 100])?;
+    assert!(read_sqlite_header_user_version(&bad_magic).is_err());
+
+    let truncated = tmp.path().join("short.db");
+    fs::write(&truncated, SQLITE_MAGIC)?;
+    assert!(read_sqlite_header_user_version(&truncated).is_err());
+
+    let real_db = tmp.path().join("real.db");
+    write_synthetic_sqlite(&real_db, 4, b"ok")?;
+    let sym_db = tmp.path().join("sym.db");
+    symlink(&real_db, &sym_db)?;
+    assert!(read_sqlite_header_user_version(&sym_db).is_err());
+
+    // Backup with user_version >= live_user_version must be rejected fail-closed.
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    let db_dir = owo_home.join("global").join("db");
+    write_synthetic_sqlite(&db_dir.join("owo.db"), 2, b"live-v2")?;
+    write_synthetic_sqlite(&db_dir.join("owo.db.pre-v2.bak"), 2, b"bad-bak-v2")?;
+    let mut ledger = BTreeMap::new();
+    ledger.insert(
+        "owo.db".to_owned(),
+        DbVersionRecord {
+            user_version: 2,
+            pre_migration_backup: Some("owo.db.pre-v2.bak".to_owned()),
+            updated_ts_ms: 1_700_000_000_000,
+            extra: Map::new(),
+        },
+    );
+    write_db_versions_file(&db_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
+
+    assert!(
+        execute_offline_rollback(
+            &owo_home,
+            &RollbackOptions {
+                to_release: None,
+                db_dir: None,
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
+
+    // Path traversal inside db-versions.json pre_migration_backup must fail closed on read/rollback.
+    fs::write(
+        db_dir.join(DB_VERSIONS_FILENAME),
+        serde_json::to_vec_pretty(&json!({
+            "owo.db": {
+                "user_version": 2,
+                "pre_migration_backup": "../escape.bak",
+                "updated_ts_ms": 1_700_000_000_000u64
+            }
+        }))?,
+    )?;
+    assert!(
+        execute_offline_rollback(
+            &owo_home,
+            &RollbackOptions {
+                to_release: None,
+                db_dir: None,
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_and_fixes_layout_permissions_and_component_probes() -> TestResult {
+    let tmp = TempTestDir::new("doctor")?;
+    let owo_home = tmp.path().join("owo-home");
+    fs::create_dir_all(owo_home.join("global/db"))?;
+    fs::create_dir_all(owo_home.join("global/components"))?;
+    fs::create_dir_all(owo_home.join("buddy"))?;
+
+    // Deliberately loosen permissions on dirs and buddy.db.
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(owo_home.join("global/db"), fs::Permissions::from_mode(0o755))?;
+    let buddy_db = owo_home.join("buddy/buddy.db");
+    write_synthetic_sqlite(&buddy_db, 1, b"buddy-v1")?;
+    fs::set_permissions(&buddy_db, fs::Permissions::from_mode(0o644))?;
+
+    write_component_manifest(
+        &owo_home,
+        "buddy.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-buddyd" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "buddy.db", "rel_path": "buddy.db", "schema_version": 1 }
+                ]
+            },
+            "doctor": {
+                "supports_fix": true,
+                "checks": [
+                    {
+                        "id": "buddy-db-mode",
+                        "kind": "mode_check",
+                        "target_rel": "buddy.db",
+                        "fix_hint": "chmod 0600 buddy.db"
+                    },
+                    {
+                        "id": "buddy-db-header",
+                        "kind": "sqlite_header",
+                        "target_rel": "buddy.db"
+                    }
+                ]
+            }
+        }),
+    )?;
+
+    let sock_path = owo_home.join("global/run/owod.sock");
+
+    // Without --fix: reports failures (missing dirs, loose perms).
+    let before = run_doctor(&owo_home, &sock_path, false)?;
+    assert!(!before.ok);
+    assert!(before.failed_count > 0);
+    assert_eq!(before.components_scanned, 1);
+
+    // With --fix: creates missing layout dirs at 0700 and tightens buddy.db to 0600.
+    let fixed = run_doctor(&owo_home, &sock_path, true)?;
+    assert!(fixed.ok, "doctor --fix failed: {:?}", fixed.checks);
+    assert!(fixed.fixed_count > 0);
+    assert_eq!(
+        fs::symlink_metadata(&buddy_db)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(owo_home.join("global/captures"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // Re-running without --fix is now clean.
+    let after = run_doctor(&owo_home, &sock_path, false)?;
+    assert!(after.ok);
+    assert_eq!(after.failed_count, 0);
+
+    Ok(())
+}
+
+#[test]
+fn backup_and_restore_roundtrip_discovers_dbs_from_component_manifests_only() -> TestResult {
+    let tmp = TempTestDir::new("backup")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    // Register two components: buddy (buddy.db) and synth (synth.db + ephemeral.db with backup: false).
+    write_component_manifest(
+        &owo_home,
+        "buddy.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-buddyd" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "buddy.db", "rel_path": "buddy.db", "schema_version": 1, "backup": true }
+                ]
+            }
+        }),
+    )?;
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/owo-synthd" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "synth.db", "rel_path": "data/synth.db", "schema_version": 2, "backup": true },
+                    { "name": "ephemeral.db", "rel_path": "ephemeral.db", "schema_version": 1, "backup": false }
+                ]
+            }
+        }),
+    )?;
+
+    let buddy_db = owo_home.join("buddy/buddy.db");
+    let synth_db = owo_home.join("products/synth/data/synth.db");
+    let ephemeral_db = owo_home.join("products/synth/ephemeral.db");
+    write_synthetic_sqlite(&buddy_db, 1, b"buddy-original")?;
+    write_synthetic_sqlite(&synth_db, 2, b"synth-original")?;
+    write_synthetic_sqlite(&ephemeral_db, 1, b"ephemeral-skip")?;
+
+    let manifests = discover_component_manifests(&owo_home)?;
+    assert_eq!(manifests.len(), 2);
+    let discovered = discover_component_dbs(&owo_home)?;
+    assert_eq!(discovered.len(), 3);
+
+    // Backup into explicit directory.
+    let backup_dir = tmp.path().join("snap-01");
+    let backup_report = execute_backup(&owo_home, Some(&backup_dir))?;
+    // Only backup=true DBs are included (buddy.db + synth.db; ephemeral.db skipped).
+    assert_eq!(backup_report.databases.len(), 2);
+    assert!(backup_report
+        .databases
+        .iter()
+        .any(|d| d.service_id == "buddy" && d.name == "buddy.db" && d.user_version == 1));
+    assert!(backup_report
+        .databases
+        .iter()
+        .any(|d| d.service_id == "synth" && d.rel_path == "data/synth.db" && d.user_version == 2));
+
+    // Verify 0600 permissions on backup manifest and archived DB files.
+    assert_eq!(
+        fs::symlink_metadata(&backup_report.manifest_path)?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    for rec in &backup_report.databases {
+        let archived = backup_dir.join(&rec.archive_rel_path);
+        assert_eq!(
+            fs::symlink_metadata(&archived)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Mutate live DBs and plant stale WAL/SHM sidecars.
+    write_synthetic_sqlite(&buddy_db, 9, b"buddy-mutated")?;
+    write_synthetic_sqlite(&synth_db, 9, b"synth-mutated")?;
+    fs::write(owo_home.join("buddy/buddy.db-wal"), b"dirty-wal")?;
+    fs::write(owo_home.join("products/synth/data/synth.db-shm"), b"dirty-shm")?;
+
+    // Restore from backup.
+    let restore_report = execute_restore(&owo_home, &backup_dir)?;
+    assert_eq!(restore_report.restored.len(), 2);
+    assert_eq!(read_sqlite_header_user_version(&buddy_db)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&synth_db)?, 2);
+    assert!(fs::read(&buddy_db)?.ends_with(b"buddy-original"));
+    assert!(fs::read(&synth_db)?.ends_with(b"synth-original"));
+    assert!(!owo_home.join("buddy/buddy.db-wal").exists());
+    assert!(!owo_home.join("products/synth/data/synth.db-shm").exists());
+    assert_eq!(
+        fs::symlink_metadata(&buddy_db)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&synth_db)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    Ok(())
+}
+
+#[test]
+fn manifest_discovery_and_backup_reject_traversal_symlinks_and_forbidden_fields() -> TestResult {
+    let tmp = TempTestDir::new("sec-neg")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    // 1. Reject traversal in storage.sqlite_dbs[].rel_path.
+    write_component_manifest(
+        &owo_home,
+        "evil.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "evil",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/evil" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "escape.db", "rel_path": "../escape.db", "schema_version": 1 }
+                ]
+            }
+        }),
+    )?;
+    assert!(discover_component_manifests(&owo_home).is_err());
+    fs::remove_file(owo_home.join("global/components/evil.json"))?;
+
+    // 2. Reject underscore in service_id (banned per CHARTER.md §10.1).
+    write_component_manifest(
+        &owo_home,
+        "bad-id.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "bad_plugin",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/bad" }
+        }),
+    )?;
+    assert!(discover_component_manifests(&owo_home).is_err());
+    fs::remove_file(owo_home.join("global/components/bad-id.json"))?;
+
+    // 3. Reject forbidden direct_socket_path field.
+    write_component_manifest(
+        &owo_home,
+        "side-sock.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "sidesock",
+            "version": "2.0.0",
+            "direct_socket_path": "/tmp/side.sock",
+            "launch": { "bin_rel": "bin/sidesock" }
+        }),
+    )?;
+    assert!(discover_component_manifests(&owo_home).is_err());
+    fs::remove_file(owo_home.join("global/components/side-sock.json"))?;
+
+    // 4. Reject symlinked DB during backup.
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "synth.db", "rel_path": "synth.db", "schema_version": 1 }
+                ]
+            }
+        }),
+    )?;
+    let external = tmp.path().join("external.db");
+    write_synthetic_sqlite(&external, 1, b"outside")?;
+    let synth_dir = owo_home.join("products/synth");
+    fs::create_dir_all(&synth_dir)?;
+    symlink(&external, synth_dir.join("synth.db"))?;
+    assert!(execute_backup(&owo_home, Some(&tmp.path().join("out"))).is_err());
+
+    // 5. Reject traversal in backup --out and restore --from.
+    assert!(execute_backup(&owo_home, Some(Path::new("/tmp/a/../b"))).is_err());
+    assert!(execute_restore(&owo_home, Path::new("/tmp/a/../b")).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn doctor_restore_daemon_and_update_refuse_symlinks_and_tampered_manifests() -> TestResult {
+    let tmp = TempTestDir::new("hardening")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    // 1. Doctor refuses to chmod a symlinked DB and marks ok=false.
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "synth.db", "rel_path": "synth.db", "schema_version": 1 }
+                ]
+            }
+        }),
+    )?;
+    let outside = tmp.path().join("outside.db");
+    write_synthetic_sqlite(&outside, 1, b"outside")?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644))?;
+    let synth_dir = owo_home.join("products/synth");
+    fs::create_dir_all(&synth_dir)?;
+    symlink(&outside, synth_dir.join("synth.db"))?;
+
+    let sock_path = owo_home.join("global/run/owod.sock");
+    let doc = run_doctor(&owo_home, &sock_path, true)?;
+    assert!(!doc.ok);
+    // Outside file mode must NOT have been mutated via symlink.
+    assert_eq!(
+        fs::symlink_metadata(&outside)?.permissions().mode() & 0o777,
+        0o644
+    );
+    fs::remove_file(synth_dir.join("synth.db"))?;
+
+    // 2. Restore rejects undeclared service/path in tampered backup-manifest.json.
+    let bad_backup = tmp.path().join("tampered-backup");
+    fs::create_dir_all(bad_backup.join("dbs/rogue"))?;
+    write_synthetic_sqlite(&bad_backup.join("dbs/rogue/rogue.db"), 1, b"rogue")?;
+    fs::write(
+        bad_backup.join("backup-manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "created_ts_ms": 1_700_000_000_000u64,
+            "databases": [
+                {
+                    "service_id": "rogue",
+                    "name": "rogue.db",
+                    "rel_path": "rogue.db",
+                    "archive_rel_path": "dbs/rogue/rogue.db",
+                    "user_version": 1,
+                    "size_bytes": 105
+                }
+            ]
+        }))?,
+    )?;
+    assert!(execute_restore(&owo_home, &bad_backup).is_err());
+
+    // 3. Daemon install refuses symlink at dev.owo.owod.plist.
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    symlink(&outside, plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist")))?;
+    let env = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir,
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/owod"),
+        socket_path: sock_path,
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+    };
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    assert!(execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner).is_err());
+
+    // 4. Update refuses symlink inside --from-dir and non-symlink releases/current.
+    let staged = tmp.path().join("staged-sym");
+    fs::create_dir_all(&staged)?;
+    symlink(&outside, staged.join("owod"))?;
+    let mut clock = FakeClock::new();
+    let mut health = ScriptedHealth::new(Vec::new());
+    let opts = UpdateOptions {
+        from_dir: staged,
+        timeout_ms: 1_000,
+        poll_interval_ms: 100,
+        release_id: Some("bad-sym".to_owned()),
+    };
+    assert!(execute_update_from_dir(&owo_home, &opts, &mut health, &mut clock).is_err());
+
+    let clean_staged = tmp.path().join("staged-clean");
+    fs::create_dir_all(&clean_staged)?;
+    fs::write(clean_staged.join("owod"), b"bin")?;
+    fs::create_dir_all(owo_home.join("global/releases/current"))?;
+    let opts2 = UpdateOptions {
+        from_dir: clean_staged,
+        timeout_ms: 1_000,
+        poll_interval_ms: 100,
+        release_id: Some("bad-cur".to_owned()),
+    };
+    assert!(execute_update_from_dir(&owo_home, &opts2, &mut health, &mut clock).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn cli_binary_offline_doctor_backup_restore_and_rollback_end_to_end() -> TestResult {
+    let tmp = TempTestDir::new("cli-e2e")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "synth.db", "rel_path": "synth.db", "schema_version": 2 }
+                ]
+            }
+        }),
+    )?;
+    let synth_dir = owo_home.join("products/synth");
+    let synth_db = synth_dir.join("synth.db");
+    let synth_bak = synth_dir.join("synth.db.pre-v2.bak");
+    write_synthetic_sqlite(&synth_db, 2, b"v2-live")?;
+    write_synthetic_sqlite(&synth_bak, 1, b"v1-pre-mig")?;
+    let mut ledger = BTreeMap::new();
+    ledger.insert(
+        "synth.db".to_owned(),
+        DbVersionRecord {
+            user_version: 2,
+            pre_migration_backup: Some("synth.db.pre-v2.bak".to_owned()),
+            updated_ts_ms: 1_700_000_000_000,
+            extra: Map::new(),
+        },
+    );
+    write_db_versions_file(&synth_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
+
+    let bin = env!("CARGO_BIN_EXE_owo");
+    let sock = owo_home.join("global/run/owod.sock");
+
+    // 1. `owo doctor --fix` succeeds offline.
+    let doc_out = std::process::Command::new(bin)
+        .args(["doctor", "--fix"])
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock)
+        .output()?;
+    assert!(
+        doc_out.status.success(),
+        "doctor --fix stderr: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout)?;
+    assert_eq!(doc_json.get("ok"), Some(&Value::Bool(true)));
+
+    // 2. `owo backup --out <dir>` backs up synth.db.
+    let backup_dir = tmp.path().join("cli-bak");
+    let bak_out = std::process::Command::new(bin)
+        .args(["backup", "--out"])
+        .arg(&backup_dir)
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock)
+        .output()?;
+    assert!(
+        bak_out.status.success(),
+        "backup stderr: {}",
+        String::from_utf8_lossy(&bak_out.stderr)
+    );
+
+    // 3. Offline `owo rollback` rolls synth.db from v2 -> v1 without owod running.
+    let rb_out = std::process::Command::new(bin)
+        .arg("rollback")
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock)
+        .output()?;
+    assert!(
+        rb_out.status.success(),
+        "rollback stderr: {}",
+        String::from_utf8_lossy(&rb_out.stderr)
+    );
+    assert_eq!(read_sqlite_header_user_version(&synth_db)?, 1);
+
+    // 4. `owo restore --from <dir>` restores v2 back from backup.
+    let res_out = std::process::Command::new(bin)
+        .args(["restore", "--from"])
+        .arg(&backup_dir)
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock)
+        .output()?;
+    assert!(
+        res_out.status.success(),
+        "restore stderr: {}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    assert_eq!(read_sqlite_header_user_version(&synth_db)?, 2);
+
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_mid_migration_crash_atomic_prevalidation_and_rollback_false() -> TestResult {
+    let tmp = TempTestDir::new("ratchet-rb")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    // Component with two DBs in the same directory: one rollback=true, one rollback=false.
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "main.db", "rel_path": "main.db", "schema_version": 2, "rollback": true },
+                    { "name": "cache.db", "rel_path": "cache.db", "schema_version": 2, "rollback": false }
+                ]
+            }
+        }),
+    )?;
+
+    let synth_dir = owo_home.join("products/synth");
+    let main_db = synth_dir.join("main.db");
+    let main_bak = synth_dir.join("main.db.pre-v2.bak");
+    let cache_db = synth_dir.join("cache.db");
+    let cache_bak = synth_dir.join("cache.db.pre-v2.bak");
+
+    // Simulate mid-migration crash on main.db: live header=2, ledger=1, pre-v2.bak header=1.
+    write_synthetic_sqlite(&main_db, 2, b"main-v2-crashed")?;
+    write_synthetic_sqlite(&main_bak, 1, b"main-v1-safe")?;
+    write_synthetic_sqlite(&cache_db, 2, b"cache-v2-keep")?;
+    write_synthetic_sqlite(&cache_bak, 1, b"cache-v1-ignored")?;
+
+    let mut ledger = BTreeMap::new();
+    ledger.insert(
+        "main.db".to_owned(),
+        DbVersionRecord {
+            user_version: 1,
+            pre_migration_backup: None,
+            updated_ts_ms: 1_700_000_000_000,
+            extra: Map::new(),
+        },
+    );
+    ledger.insert(
+        "cache.db".to_owned(),
+        DbVersionRecord {
+            user_version: 2,
+            pre_migration_backup: Some("cache.db.pre-v2.bak".to_owned()),
+            updated_ts_ms: 1_700_000_000_000,
+            extra: Map::new(),
+        },
+    );
+    write_db_versions_file(&synth_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
+
+    // Typo in --to-release must fail pre-validation BEFORE mutating main.db.
+    assert!(
+        execute_offline_rollback(
+            &owo_home,
+            &RollbackOptions {
+                to_release: Some("does-not-exist".to_owned()),
+                db_dir: None,
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(read_sqlite_header_user_version(&main_db)?, 2);
+
+    // Valid rollback recovers crashed main.db (2 -> 1) and leaves rollback=false cache.db untouched (2).
+    let report = execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: false,
+        },
+    )?;
+    assert!(report.ok);
+    assert_eq!(read_sqlite_header_user_version(&main_db)?, 1);
+    assert!(fs::read(&main_db)?.ends_with(b"main-v1-safe"));
+    assert_eq!(read_sqlite_header_user_version(&cache_db)?, 2);
+    assert!(fs::read(&cache_db)?.ends_with(b"cache-v2-keep"));
+
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_failed_update_quarantined_and_double_rollback_never_rolls_forward() -> TestResult {
+    let tmp = TempTestDir::new("ratchet-rel")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    let releases_dir = owo_home.join("global/releases");
+    fs::create_dir_all(releases_dir.join("2026-01-v1"))?;
+    fs::create_dir_all(releases_dir.join("2026-02-v2"))?;
+    fs::create_dir_all(releases_dir.join("2026-03-v3"))?;
+    symlink("2026-03-v3", releases_dir.join("current"))?;
+
+    // Failed update stages 2026-04-v4-bad, times out after <= 500ms, rolls back to v3, and quarantines v4-bad.
+    let staged = tmp.path().join("staged-v4");
+    fs::create_dir_all(&staged)?;
+    fs::write(staged.join("owod"), b"bad-v4")?;
+    let opts = UpdateOptions {
+        from_dir: staged,
+        timeout_ms: 500,
+        poll_interval_ms: 250,
+        release_id: Some("2026-04-v4-bad".to_owned()),
+    };
+    let mut clock = FakeClock::new();
+    let mut health = ScriptedHealth::new(vec![
+        HealthProbe::Pending {
+            reason: "p1".to_owned(),
+        },
+        HealthProbe::Pending {
+            reason: "p2".to_owned(),
+        },
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod"}),
+        },
+    ]);
+    let report = execute_update_from_dir(&owo_home, &opts, &mut health, &mut clock)?;
+    assert!(!report.ok);
+    assert!(report.rolled_back);
+    // Poll loop must stop at 500ms without invoking a 3rd probe after the deadline.
+    assert_eq!(health.calls, 2);
+    assert_eq!(
+        fs::read_link(releases_dir.join("current"))?,
+        PathBuf::from("2026-03-v3")
+    );
+    assert!(
+        !releases_dir.join("2026-04-v4-bad").exists(),
+        "failed release dir must be quarantined"
+    );
+
+    // Rollback #1: v3 -> v2 (never rolls forward into v4-bad).
+    let rb1 = execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: false,
+        },
+    )?;
+    assert_eq!(rb1.release_restored_to, Some(PathBuf::from("2026-02-v2")));
+    assert_eq!(
+        fs::read_link(releases_dir.join("current"))?,
+        PathBuf::from("2026-02-v2")
+    );
+
+    // Rollback #2: v2 -> v1 (never rolls forward back to v3).
+    let rb2 = execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: false,
+        },
+    )?;
+    assert_eq!(rb2.release_restored_to, Some(PathBuf::from("2026-01-v1")));
+    assert_eq!(
+        fs::read_link(releases_dir.join("current"))?,
+        PathBuf::from("2026-01-v1")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests() -> TestResult {
+    let tmp = TempTestDir::new("ratchet-sec")?;
+    let owo_home = tmp.path().join("owo-home");
+    fs::create_dir_all(&owo_home)?;
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+
+    // 1. Intermediate symlink at $OWO_HOME/global -> outside dir must NOT be traversed or mutated by doctor --fix.
+    let outside = tmp.path().join("outside-target");
+    fs::create_dir_all(&outside)?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))?;
+    symlink(&outside, owo_home.join("global"))?;
+
+    let sock = owo_home.join("global/run/owod.sock");
+    let doc = run_doctor(&owo_home, &sock, true)?;
+    assert!(!doc.ok);
+    assert!(
+        !outside.join("db").exists(),
+        "doctor --fix must never create subdirs through symlinked global/"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside)?.permissions().mode() & 0o777,
+        0o755
+    );
+
+    // 2. Intermediate symlink in component subdir (`products/synth/data` -> outside) must not chmod outside DB.
+    fs::remove_file(owo_home.join("global"))?;
+    setup_base_owo_home(&owo_home)?;
+    write_component_manifest(
+        &owo_home,
+        "synth.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "synth.db", "rel_path": "data/synth.db", "schema_version": 1 }
+                ]
+            },
+            "doctor": {
+                "checks": [
+                    { "id": "synth-mode", "kind": "mode_check", "target_rel": "data/synth.db" }
+                ]
+            }
+        }),
+    )?;
+    let outside_db = outside.join("synth.db");
+    write_synthetic_sqlite(&outside_db, 1, b"outside")?;
+    fs::set_permissions(&outside_db, fs::Permissions::from_mode(0o644))?;
+    fs::create_dir_all(owo_home.join("products/synth"))?;
+    symlink(&outside, owo_home.join("products/synth/data"))?;
+
+    let doc2 = run_doctor(&owo_home, &sock, true)?;
+    assert!(!doc2.ok);
+    assert_eq!(
+        fs::symlink_metadata(&outside_db)?.permissions().mode() & 0o777,
+        0o644,
+        "doctor --fix must not chmod files outside $OWO_HOME via intermediate symlink"
+    );
+    fs::remove_file(owo_home.join("products/synth/data"))?;
+
+    // 3. Non-empty WAL sidecar blocks raw offline backup (prevents silent WAL transaction loss).
+    let real_synth_db = owo_home.join("products/synth/data/synth.db");
+    write_synthetic_sqlite(&real_synth_db, 1, b"live")?;
+    fs::write(owo_home.join("products/synth/data/synth.db-wal"), b"uncheckpointed-wal-frame")?;
+    assert!(execute_backup(&owo_home, Some(&tmp.path().join("wal-bak"))).is_err());
+
+    // 4. Duplicate service_id manifests fail closed instead of silently overwriting.
+    write_component_manifest(
+        &owo_home,
+        "synth-copy.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/synth2" }
+        }),
+    )?;
+    assert!(discover_component_manifests(&owo_home).is_err());
+
+    Ok(())
+}

@@ -5,22 +5,54 @@
 //!   dynamic dispatch, and plugin opt-in config helpers).
 //! - [`capture`]: capability-driven `owo capture <svc|all>` discovery & invocation.
 //! - [`mcp`]: sanitized stdio MCP server (`owo mcp`) with third-party plugin gating.
+//! - [`daemon_cmd`]: macOS LaunchAgent lifecycle (`owo daemon <install|start|stop|restart|status>`).
+//! - [`lifecycle`]: atomic `owo update --from-dir` (`<= 5s` health check + auto-rollback) and
+//!   offline `owo rollback` via direct SQLite header `[60..64]` inspection.
+//! - [`doctor_backup`]: `owo doctor [--fix]` and manifest-driven `owo backup` / `owo restore`.
 
 pub mod capture;
+pub mod daemon_cmd;
+pub mod doctor_backup;
+pub mod lifecycle;
 pub mod mcp;
 pub mod rpc_client;
 
-use std::io::{BufRead, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::is_valid_service_id;
-use serde_json::{Value, json};
+use owo_ctl::{CtlError, is_valid_service_id};
+use serde_json::{Map, Value, json};
 
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::{McpServer, is_third_party_plugin};
 use crate::rpc_client::{RpcClient, RpcError, parse_cli_arguments, validate_plugin_id};
 
-/// Local bootstrap commands allowed before dialing `owod.sock` (`#15` extends with `"rollback"`).
-pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &["daemon", "doctor", "update", "mcp"];
+/// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
+pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
+    "daemon", "doctor", "update", "rollback", "backup", "restore", "mcp",
+];
+
+/// Platform `O_NOFOLLOW` flag for symlink-safe opens without a direct `libc` dependency.
+#[cfg(target_os = "macos")]
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+pub(crate) const O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+pub(crate) const O_NOFOLLOW: i32 = 0x20000;
+
+/// Platform `ELOOP` errno indicating `O_NOFOLLOW` encountered a symbolic link.
+#[cfg(target_os = "macos")]
+pub(crate) const ELOOP_ERRNO: i32 = 62;
+#[cfg(target_os = "linux")]
+pub(crate) const ELOOP_ERRNO: i32 = 40;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Top-level CLI route parsed from command-line arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +122,33 @@ pub fn parse_route(args: &[&str]) -> Route {
     }
 }
 
+/// Resolves the canonical OwO data root (`$OWO_HOME` or `$HOME/.owo`), rejecting traversal.
+pub fn resolve_owo_home() -> Result<PathBuf, RpcError> {
+    let owo_home = std::env::var_os("OWO_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_owo_home_with(owo_home.as_deref(), home.as_deref())
+}
+
+/// Pure, testable `$OWO_HOME` resolver.
+pub fn resolve_owo_home_with(
+    owo_home_env: Option<&Path>,
+    home_env: Option<&Path>,
+) -> Result<PathBuf, RpcError> {
+    let candidate = match owo_home_env.filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => path.to_path_buf(),
+        None => match home_env.filter(|p| !p.as_os_str().is_empty()) {
+            Some(home) => home.join(".owo"),
+            None => {
+                return Err(RpcError::InvalidArgument(
+                    "neither OWO_HOME nor non-empty HOME is set in environment".to_owned(),
+                ));
+            }
+        },
+    };
+    reject_traversal(&candidate, "OWO_HOME")?;
+    Ok(candidate)
+}
+
 /// Executes a parsed CLI command using explicit stdio streams (for binary entrypoint and tests).
 pub fn run_cli_with_io<R: BufRead, W: Write>(
     args: &[String],
@@ -144,7 +203,14 @@ Usage:
   owo plugin disable <id>               Disable a third-party plugin for owo mcp
   owo plugin list                       List discovered third-party plugins and opt-in state
   owo mcp [--list-tools]                Run sanitized stdio MCP server (or print tool catalog)
-  owo <daemon|doctor|update> [...]      Local bootstrap lifecycle commands";
+  owo daemon <install|start|stop|restart|status>
+                                        Manage macOS LaunchAgent lifecycle
+  owo update --from-dir <path>          Atomically swap releases/current with <=5s health rollback
+  owo rollback [--to-release <id>] [--dry-run]
+                                        Offline release + SQLite header [60..64] rollback
+  owo doctor [--fix]                    Validate and repair ~/.owo/ layout, perms, sockets & manifests
+  owo backup [--out <dir>]              Back up component SQLite DBs declared in storage.sqlite_dbs[]
+  owo restore --from <dir>              Restore component SQLite DBs safely with 0600 perms";
 
 fn run_capture_cmd<W: Write>(
     target: &str,
@@ -236,31 +302,36 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
     stdin: R,
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    if command == "mcp" {
-        let list_only = match args {
-            [] => false,
-            [flag] if flag == "--list-tools" => true,
-            _ => {
-                return Err(RpcError::InvalidArgument(
-                    "usage: owo mcp [--list-tools]".to_owned(),
-                ));
+    match command {
+        "mcp" => {
+            let list_only = match args {
+                [] => false,
+                [flag] if flag == "--list-tools" => true,
+                _ => {
+                    return Err(RpcError::InvalidArgument(
+                        "usage: owo mcp [--list-tools]".to_owned(),
+                    ));
+                }
+            };
+            let rpc = RpcClient::connect_default()?;
+            let mut server = McpServer::new(rpc);
+            if list_only {
+                let catalog = server.list_tools()?;
+                write_pretty_json(stdout, &catalog.to_list_json())?;
+                return Ok(());
             }
-        };
-        let rpc = RpcClient::connect_default()?;
-        let mut server = McpServer::new(rpc);
-        if list_only {
-            let catalog = server.list_tools()?;
-            write_pretty_json(stdout, &catalog.to_list_json())?;
-            return Ok(());
+            server.serve_stdio(stdin, stdout)
         }
-        return server.serve_stdio(stdin, stdout);
+        "daemon" => daemon_cmd::run_daemon_cli(args, stdout),
+        "update" => lifecycle::run_update_cli(args, stdout),
+        "rollback" => lifecycle::run_rollback_cli(args, stdout),
+        "doctor" => doctor_backup::run_doctor_cli(args, stdout),
+        "backup" => doctor_backup::run_backup_cli(args, stdout),
+        "restore" => doctor_backup::run_restore_cli(args, stdout),
+        other => Err(RpcError::InvalidArgument(format!(
+            "unsupported local bootstrap command '{other}'"
+        ))),
     }
-
-    write_line(
-        stdout,
-        &format!("owo: local bootstrap command '{command}' (handled by lifecycle module)"),
-    )?;
-    Ok(())
 }
 
 fn run_dynamic_service_call<W: Write>(
@@ -292,10 +363,490 @@ pub(crate) fn write_line<W: Write>(writer: &mut W, text: &str) -> Result<(), Rpc
         .write_all(text.as_bytes())
         .and_then(|()| writer.write_all(b"\n"))
         .and_then(|()| writer.flush())
-        .map_err(|source| {
-            RpcError::Ctl(owo_ctl::CtlError::Io {
-                context: "write CLI output".to_owned(),
-                source,
-            })
-        })
+        .map_err(|source| io_err("write CLI output", source))
+}
+
+pub(crate) fn io_err(context: impl Into<String>, source: io::Error) -> RpcError {
+    RpcError::Ctl(CtlError::Io {
+        context: context.into(),
+        source,
+    })
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn reject_traversal(path: &Path, label: &str) -> Result<(), RpcError> {
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        return Err(RpcError::InvalidArgument(format!("{label} must not be empty")));
+    }
+    if raw.iter().any(|&b| b == 0 || b < 0x20) {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} contains NUL or control bytes"
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(RpcError::InvalidArgument(format!(
+                "{label} '{}' contains disallowed '..' traversal",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a manifest relative path matching `owo-component.schema.json#/$defs/safeRelPath`.
+pub(crate) fn validate_safe_rel_path(raw: &str, label: &str) -> Result<PathBuf, RpcError> {
+    validate_safe_rel_path_max(raw, 256, label)
+}
+
+/// Validates a normalized relative path up to `max_len` bytes with no traversal or special chars.
+pub(crate) fn validate_safe_rel_path_max(
+    raw: &str,
+    max_len: usize,
+    label: &str,
+) -> Result<PathBuf, RpcError> {
+    if raw.is_empty() || raw.len() > max_len {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} '{raw}' must be 1..={max_len} bytes"
+        )));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") || raw.contains('\\') {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} '{raw}' must be a normalized relative path"
+        )));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(RpcError::InvalidArgument(format!(
+                "{label} '{raw}' contains disallowed path segment '{seg}'"
+            )));
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(RpcError::InvalidArgument(format!(
+                "{label} '{raw}' contains disallowed characters"
+            )));
+        }
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Validates a single filename (no directory separators, `.` or `..`, or control bytes).
+pub(crate) fn validate_safe_filename<'a>(raw: &'a str, label: &str) -> Result<&'a str, RpcError> {
+    if raw.is_empty() || raw.len() > 128 || raw == "." || raw == ".." {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} '{raw}' is not a valid filename"
+        )));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} '{raw}' contains disallowed filename characters"
+        )));
+    }
+    Ok(raw)
+}
+
+/// Checks `symlink_metadata` on `path`, returning `Ok(None)` if absent and failing closed on symlinks.
+pub(crate) fn check_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, RpcError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RpcError::Ctl(CtlError::SymlinkRefused(path.to_path_buf())));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err(format!("stat '{}'", path.display()), err)),
+    }
+}
+
+/// Ensures no existing intermediate component from `root` down to `target` is a symlink.
+pub(crate) fn check_no_symlink_components_under(root: &Path, target: &Path) -> Result<(), RpcError> {
+    let rel = target.strip_prefix(root).map_err(|_| {
+        RpcError::InvalidArgument(format!(
+            "path '{}' escapes root '{}'",
+            target.display(),
+            root.display()
+        ))
+    })?;
+    let _ = check_not_symlink(root)?;
+    let mut cursor = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cursor.push(part);
+                let _ = check_not_symlink(&cursor)?;
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(RpcError::InvalidArgument(format!(
+                    "disallowed path component in '{}'",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing regular file with `O_NOFOLLOW`, rejecting symlinks and non-regular files.
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, RpcError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(ELOOP_ERRNO) {
+                RpcError::Ctl(CtlError::SymlinkRefused(path.to_path_buf()))
+            } else {
+                io_err(format!("open '{}'", path.display()), err)
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| io_err(format!("fstat '{}'", path.display()), err))?;
+    if !meta.file_type().is_file() {
+        return Err(RpcError::InvalidArgument(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Reads a bounded JSON object from a regular `O_NOFOLLOW` file.
+pub(crate) fn read_json_object_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Map<String, Value>, RpcError> {
+    reject_traversal(path, label)?;
+    let file = open_regular_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| io_err(format!("read {label} '{}'", path.display()), err))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(RpcError::Protocol(format!(
+            "{label} '{}' exceeds {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
+        RpcError::InvalidArgument(format!("invalid JSON in {label} '{}': {err}", path.display()))
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(RpcError::InvalidArgument(format!(
+            "{label} '{}' must be a JSON object",
+            path.display()
+        ))),
+    }
+}
+
+/// Fsyncs a directory via `O_NOFOLLOW` FD after atomic renames or sidecar unlinks.
+pub(crate) fn fsync_dir(dir: &Path) -> Result<(), RpcError> {
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(dir)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(ELOOP_ERRNO) {
+                RpcError::Ctl(CtlError::SymlinkRefused(dir.to_path_buf()))
+            } else {
+                io_err(format!("open dir for fsync '{}'", dir.display()), err)
+            }
+        })?;
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| io_err(format!("fstat dir '{}'", dir.display()), err))?;
+    if !meta.is_dir() {
+        return Err(RpcError::InvalidArgument(format!(
+            "'{}' is not a directory",
+            dir.display()
+        )));
+    }
+    dir_fd
+        .sync_all()
+        .map_err(|err| io_err(format!("fsync dir '{}'", dir.display()), err))
+}
+
+/// Creates `dir` (recursively) at `0700` if missing, refusing symlinks and tightening drifted perms.
+pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), RpcError> {
+    ensure_dir_internal(dir, true)
+}
+
+/// Creates an external directory (`~/Library/LaunchAgents`, `--out`) at `0700` only if absent,
+/// refusing symlinks without `chmod`ing an already-existing system or user directory.
+pub(crate) fn ensure_external_dir(dir: &Path) -> Result<(), RpcError> {
+    ensure_dir_internal(dir, false)
+}
+
+fn ensure_dir_internal(dir: &Path, tighten_existing: bool) -> Result<(), RpcError> {
+    reject_traversal(dir, "directory path")?;
+    if check_not_symlink(dir)?.is_none() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| io_err(format!("mkdir 0700 '{}'", dir.display()), err))?;
+    }
+    let Some(meta) = check_not_symlink(dir)? else {
+        return Err(RpcError::Protocol(format!(
+            "directory '{}' vanished after creation",
+            dir.display()
+        )));
+    };
+    if !meta.is_dir() {
+        return Err(RpcError::InvalidArgument(format!(
+            "'{}' exists and is not a directory",
+            dir.display()
+        )));
+    }
+    if tighten_existing && (meta.permissions().mode() & 0o777) != 0o700 {
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(dir)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(ELOOP_ERRNO) {
+                    RpcError::Ctl(CtlError::SymlinkRefused(dir.to_path_buf()))
+                } else {
+                    io_err(format!("open dir '{}'", dir.display()), err)
+                }
+            })?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|err| io_err(format!("fstat dir '{}'", dir.display()), err))?;
+        if !fd_meta.is_dir() {
+            return Err(RpcError::InvalidArgument(format!(
+                "'{}' ceased to be a directory before chmod",
+                dir.display()
+            )));
+        }
+        dir_fd
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|err| io_err(format!("chmod 0700 '{}'", dir.display()), err))?;
+    }
+    Ok(())
+}
+
+/// Hardens an existing regular file to `0600` via `O_NOFOLLOW` FD (immune to symlink races).
+pub(crate) fn harden_regular_file_0600(path: &Path) -> Result<(), RpcError> {
+    let file = open_regular_nofollow(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|err| io_err(format!("fstat '{}'", path.display()), err))?;
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| io_err(format!("chmod 0600 '{}'", path.display()), err))?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when `socket_path` exists (non-symlink) and accepts a Unix stream connection.
+pub(crate) fn is_socket_actively_listening(socket_path: &Path) -> bool {
+    matches!(check_not_symlink(socket_path), Ok(Some(_))) && UnixStream::connect(socket_path).is_ok()
+}
+
+pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub(crate) fn unique_tmp_path(base: &Path, tag: &str) -> PathBuf {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    append_suffix(base, &format!(".{tag}.{}.{seq}.tmp", std::process::id()))
+}
+
+/// RAII cleanup guard removing an uncommitted temp file or staging directory on error.
+pub(crate) struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    pub(crate) fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: false,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn dir(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: true,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if self.is_dir {
+                let _ = fs::remove_dir_all(&self.path);
+            } else {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Shared atomic `0600` file staging, pre-rename hook, `rename`, and parent directory `fsync`.
+pub(crate) fn stage_and_commit_0600<T, W, B>(
+    dest: &Path,
+    tag: &str,
+    enforce_parent_0700: bool,
+    write_fn: W,
+    before_rename: B,
+) -> Result<T, RpcError>
+where
+    W: FnOnce(&mut File) -> Result<T, RpcError>,
+    B: FnOnce(&Path) -> Result<(), RpcError>,
+{
+    reject_traversal(dest, "destination file")?;
+    if let Some(meta) = check_not_symlink(dest)? {
+        if meta.is_dir() {
+            return Err(RpcError::InvalidArgument(format!(
+                "refusing to overwrite directory '{}' with a file",
+                dest.display()
+            )));
+        }
+    }
+    let parent = dest.parent().ok_or_else(|| {
+        RpcError::InvalidArgument(format!("'{}' has no parent directory", dest.display()))
+    })?;
+    if enforce_parent_0700 {
+        ensure_dir_0700(parent)?;
+    } else {
+        ensure_external_dir(parent)?;
+    }
+
+    let mut tmp = TempPathGuard::file(unique_tmp_path(dest, tag));
+    let outcome = {
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(tmp.path())
+            .map_err(|err| io_err(format!("create '{}'", tmp.path().display()), err))?;
+        writer
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| io_err(format!("chmod 0600 '{}'", tmp.path().display()), err))?;
+        let res = write_fn(&mut writer)?;
+        writer
+            .sync_all()
+            .map_err(|err| io_err(format!("fsync '{}'", tmp.path().display()), err))?;
+        res
+    };
+
+    before_rename(tmp.path())?;
+
+    fs::rename(tmp.path(), dest).map_err(|err| {
+        io_err(
+            format!("rename '{}' -> '{}'", tmp.path().display(), dest.display()),
+            err,
+        )
+    })?;
+    tmp.disarm();
+    fsync_dir(parent)?;
+    Ok(outcome)
+}
+
+/// Atomically writes `bytes` to `dest` with `0600` perms and `0700` parent enforcement.
+pub(crate) fn write_atomic_0600(dest: &Path, bytes: &[u8], tag: &str) -> Result<(), RpcError> {
+    stage_and_commit_0600(
+        dest,
+        tag,
+        true,
+        |file| {
+            file.write_all(bytes)
+                .map_err(|err| io_err(format!("write '{}'", dest.display()), err))
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Atomically writes `bytes` to `dest` at `0600` without mutating an existing external parent's mode.
+pub(crate) fn write_atomic_0600_external(
+    dest: &Path,
+    bytes: &[u8],
+    tag: &str,
+) -> Result<(), RpcError> {
+    stage_and_commit_0600(
+        dest,
+        tag,
+        false,
+        |file| {
+            file.write_all(bytes)
+                .map_err(|err| io_err(format!("write '{}'", dest.display()), err))
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Atomically copies regular file `src` to `dest` with `0600` permissions (`O_NOFOLLOW` on both).
+pub(crate) fn copy_atomic_0600(
+    src: &Path,
+    dest: &Path,
+    tag: &str,
+    enforce_parent_0700: bool,
+) -> Result<u64, RpcError> {
+    reject_traversal(src, "source file")?;
+    let mut reader = open_regular_nofollow(src)?;
+    stage_and_commit_0600(
+        dest,
+        tag,
+        enforce_parent_0700,
+        |writer| {
+            io::copy(&mut reader, writer)
+                .map_err(|err| io_err(format!("copy '{}' -> '{}'", src.display(), dest.display()), err))
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Removes stale SQLite `-wal` and `-shm` sidecar files for `db_path`, refusing symlinks.
+/// Returns `true` if any sidecar was removed.
+pub(crate) fn remove_sqlite_sidecars(db_path: &Path) -> Result<bool, RpcError> {
+    let mut removed = false;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = append_suffix(db_path, suffix);
+        if check_not_symlink(&sidecar)?.is_some() {
+            fs::remove_file(&sidecar)
+                .map_err(|err| io_err(format!("remove stale '{}'", sidecar.display()), err))?;
+            removed = true;
+        }
+    }
+    if removed {
+        if let Some(parent) = db_path.parent() {
+            fsync_dir(parent)?;
+        }
+    }
+    Ok(removed)
 }
