@@ -7,7 +7,9 @@ description = "The OwO Line v2 5-primitive microkernel hub daemon (Zone B1 zero-
 publish = false
 
 [dependencies]
+libc.workspace = true
 owo-ctl.workspace = true
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 
