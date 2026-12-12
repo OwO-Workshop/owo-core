@@ -1,0 +1,1078 @@
+use std::fs;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use owo_ctl::{
+    CaptureRequest, CaptureResult, ClientIdentity, CtlClient, DrawCmd, EventSubscribeParams,
+    HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, ServiceCallParams,
+    StateGetParams,
+};
+use owo_hw_broker::{
+    AdapterMode, AssetUploadParams, AudioPolicy, DISPLAY_HEIGHT, DISPLAY_WIDTH, DrawRequestParams,
+    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, HwBroker, HwBrokerConfig, LeaseAcquireParams,
+    LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
+    ManualClock, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, PadActor, PadKey,
+    RAW_HID_USAGE_PAGE, RealUsbTerminalTransport, STATE_KEY_DISPLAY_ACTIVE, SimWindowBridge,
+    SimWindowLayout, TerminalActor, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    VirtualPadTransport, VirtualTerminalTransport, build_ability_manifest, compute_asset_blake3,
+    encode_draw_batch_cobs, rgb8_to_rgb565, run_headless_self_capture, run_owod_service_loop,
+    sha256_hex,
+};
+use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use serde_json::{Map, Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = PathBuf::from(format!("/tmp/owohw-{tag}-{}-{seq}", nanos % 100_000));
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+struct DirCleanup(PathBuf);
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 33 || bytes[..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
+#[test]
+fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult {
+    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("owo-component.json");
+    let raw = fs::read_to_string(&manifest_path)?;
+    let doc: Value = serde_json::from_str(&raw)?;
+    let obj = doc
+        .as_object()
+        .ok_or("owo-component.json must be a JSON object")?;
+
+    assert_eq!(obj.get("schema_version").and_then(Value::as_u64), Some(2));
+    assert_eq!(obj.get("service_id").and_then(Value::as_str), Some("hw"));
+    assert_eq!(obj.get("transport").and_then(Value::as_str), Some("owod"));
+    assert!(!obj.contains_key("direct_socket_path"));
+    assert!(!obj.contains_key("unix_path"));
+
+    let bin_rel = obj
+        .get("launch")
+        .and_then(|l| l.get("bin_rel"))
+        .and_then(Value::as_str)
+        .ok_or("missing launch.bin_rel")?;
+    assert!(!bin_rel.starts_with('/'));
+    assert!(!bin_rel.contains(".."));
+    assert_eq!(bin_rel, "libexec/owo-hw-broker");
+
+    let abilities = build_ability_manifest();
+    abilities.validate()?;
+    assert!(
+        abilities
+            .surfaces
+            .iter()
+            .any(|s| s.surface == "hw" && s.supports_capture && s.supports_inject)
+    );
+    for expected_cmd in [
+        "hw.status",
+        "hw.lease_acquire",
+        "hw.lease_release",
+        "hw.draw",
+        "hw.asset_upload",
+        "hw.inject",
+        "hw.capture",
+        "hw.sim",
+    ] {
+        assert!(
+            abilities.commands.iter().any(|c| c.name == expected_cmd),
+            "missing command {expected_cmd}"
+        );
+    }
+
+    // Verify 100% buddy-blind and display.mode-blind source tree (zero buddy/Fun/Boring imports or branches).
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in fs::read_dir(&src_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path)?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            assert!(
+                !lower.contains("owo_buddyd")
+                    && !lower.contains("owo-buddyd")
+                    && !lower.contains("display.mode")
+                    && !lower.contains("pixel-biome")
+                    && !lower.contains("clean-studio"),
+                "domain-blindness violation in {}: {trimmed}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_pad_operates_with_zero_terminals_and_tracks_heartbeat_fallback() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::with_transports(
+        AdapterMode::HeadlessVirtual,
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+        Box::new(VirtualPadTransport::new("standalone-pad")),
+        Box::new(RealUsbTerminalTransport::new()), // 0 Terminals attached!
+        None,
+        64 * 1024,
+        false,
+        1_000,
+    )?;
+
+    assert!(broker.pad().is_connected());
+    assert!(!broker.terminal().is_connected());
+    assert_eq!(USB_VID_OWO_PAD, 0x1209);
+    assert_eq!(RAW_HID_USAGE_PAGE, 0xFF60);
+
+    // Tick heartbeat on standalone Pad.
+    let (_, _) = broker.tick(Duration::ZERO)?;
+    assert_eq!(broker.pad().heartbeat_seq(), 1);
+    assert!(!broker.pad().firmware_fallback_expected());
+    assert!(!broker.pad().is_heartbeat_timed_out(1_000));
+
+    // Inject k1 + k2 + k3 chord within <= 60 ms while 0 Terminals are connected.
+    let inject = broker.inject(&InjectBatchParams {
+        surface: Some("hw".into()),
+        events: vec![
+            InjectEvent::HardwareKey {
+                key_id: "k1".into(),
+                pressed: true,
+            },
+            InjectEvent::AdvanceMs { ms: 20 },
+            InjectEvent::HardwareKey {
+                key_id: "k2".into(),
+                pressed: true,
+            },
+            InjectEvent::AdvanceMs { ms: 20 },
+            InjectEvent::HardwareKey {
+                key_id: "k3".into(),
+                pressed: true,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert_eq!(inject.events_emitted.len(), 3);
+    let chord_ev = inject
+        .events_emitted
+        .last()
+        .ok_or("expected 3rd key event")?;
+    assert_eq!(
+        chord_ev.chord.as_deref(),
+        Some(&["k1".to_owned(), "k2".to_owned(), "k3".to_owned()][..])
+    );
+
+    // Verify firmware keyboard fallback detection when heartbeat stops for >= 1500 ms.
+    let mut pad = PadActor::new(Box::new(VirtualPadTransport::new("pad-hb")));
+    assert!(pad.tick_heartbeat(1_000)?);
+    assert!(!pad.is_heartbeat_timed_out(1_000 + PAD_HEARTBEAT_INTERVAL_MS));
+    assert!(pad.is_heartbeat_timed_out(1_000 + PAD_HEARTBEAT_TIMEOUT_MS));
+    Ok(())
+}
+
+#[test]
+fn terminal_enforces_250ms_usb_settle_cobs_under_2kb_and_psram_blit() -> TestResult {
+    assert_eq!(USB_VID_OWO_TERMINAL, 0x303A);
+    assert_eq!(USB_SETTLE_DELAY_MS, 250);
+
+    let mut term = TerminalActor::new(
+        Box::new(VirtualTerminalTransport::new("virtual-term")),
+        10_000,
+    );
+    assert!(!term.is_settled(10_100));
+    assert_eq!(term.settle_remaining_ms(10_100), 150);
+
+    // Submit draw commands during 250 ms settle window -> deferred, 0 bytes sent prematurely.
+    let cmds = vec![
+        DrawCmd::Clear {
+            color_rgb565: 0x001F,
+        },
+        DrawCmd::Present,
+    ];
+    let early = term.submit_draw_cmds(&cmds, 10_100)?;
+    assert!(!early.settled);
+    assert_eq!(early.packets_sent_now, 0);
+    assert_eq!(early.packets_deferred_settling, 1);
+    assert_eq!(term.packets_sent(), 0);
+
+    // At t = 10_250 ms (exact 250 ms boundary), flush completes deterministically.
+    assert!(term.is_settled(10_250));
+    let flushed = term.flush_settled(10_250)?;
+    assert_eq!(flushed, 1);
+    assert_eq!(term.packets_sent(), 1);
+
+    // Verify 60 fps pacing indicator when frames arrive faster than 16 ms.
+    let fast = term.submit_draw_cmds(&cmds, 10_255)?;
+    assert!(fast.frame_paced);
+    let paced = term.submit_draw_cmds(&cmds, 10_280)?;
+    assert!(!paced.frame_paced);
+
+    // Verify BLAKE3 PSRAM upload + BlitAsset rendering into RGB565 framebuffer.
+    let clock = Arc::new(ManualClock::new(0));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    let red = rgb8_to_rgb565(255, 0, 0);
+    let pixels = vec![red; 4 * 4];
+    let expected_b3 = compute_asset_blake3(4, 4, &pixels);
+    let up1 = broker.asset_upload(AssetUploadParams {
+        width: 4,
+        height: 4,
+        pixels_rgb565: pixels.clone(),
+    })?;
+    assert_eq!(up1.asset_blake3, expected_b3);
+    assert!(!up1.cache_hit);
+
+    let up2 = broker.asset_upload(AssetUploadParams {
+        width: 4,
+        height: 4,
+        pixels_rgb565: pixels,
+    })?;
+    assert!(up2.cache_hit);
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 1,
+        owner_id: "ambient-svc".into(),
+        owner_pid: 4001,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+
+    let blit_cmds = vec![
+        DrawCmd::Clear { color_rgb565: 0 },
+        DrawCmd::BlitAsset {
+            asset_blake3: expected_b3,
+            x: 10,
+            y: 12,
+            src_x: None,
+            src_y: None,
+            width: None,
+            height: None,
+        },
+        DrawCmd::Present,
+    ];
+    let pkts = encode_draw_batch_cobs(&blit_cmds)?;
+    assert!(pkts.iter().all(|p| p.len() < MAX_COBS_PACKET_BYTES));
+
+    let draw_out = broker.draw(&DrawRequestParams {
+        lease_id: lease.lease_id,
+        commands: blit_cmds,
+    })?;
+    assert!(draw_out.visible);
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(10, 12), Some(red));
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(13, 15), Some(red));
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(14, 15), Some(0));
+    Ok(())
+}
+
+#[test]
+fn four_tier_lease_priority_preemption_0rtt_shadow_resume_ttl_and_audio_mute() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    // Tier 3 overlay MUST reject ttl_ms > 60_000 fail-closed.
+    assert!(
+        broker
+            .lease_acquire(&LeaseAcquireParams {
+                tier: 3,
+                owner_id: "overlay-bad".into(),
+                owner_pid: 3000,
+                pidversion: 1,
+                ttl_ms: MAX_OVERLAY_TTL_MS + 1,
+                audio_policy: AudioPolicy::Mute,
+            })
+            .is_err()
+    );
+
+    // Lower tiers MUST reject AudioPolicy::Mute fail-closed.
+    assert!(
+        broker
+            .lease_acquire(&LeaseAcquireParams {
+                tier: 2,
+                owner_id: "interactive-bad".into(),
+                owner_pid: 2000,
+                pidversion: 1,
+                ttl_ms: 10_000,
+                audio_policy: AudioPolicy::Mute,
+            })
+            .is_err()
+    );
+
+    let c0 = rgb8_to_rgb565(0, 0, 255); // Tier 0 blue
+    let c1 = rgb8_to_rgb565(0, 255, 0); // Tier 1 green
+    let c2 = rgb8_to_rgb565(255, 255, 0); // Tier 2 yellow
+    let c3 = rgb8_to_rgb565(255, 0, 0); // Tier 3 red
+    let c0_updated = rgb8_to_rgb565(0, 128, 255);
+
+    // Acquire Tier 0 -> draw blue.
+    let (l0, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 0,
+        owner_id: "tier0".into(),
+        owner_pid: 1000,
+        pidversion: 1,
+        ttl_ms: 120_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let d0 = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id.clone(),
+        commands: vec![DrawCmd::Clear { color_rgb565: c0 }, DrawCmd::Present],
+    })?;
+    assert!(d0.visible);
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c0));
+
+    // Acquire Tier 1 -> preempts Tier 0 -> draw green.
+    let (l1, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 1,
+        owner_id: "tier1".into(),
+        owner_pid: 1001,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let d1 = broker.draw(&DrawRequestParams {
+        lease_id: l1.lease_id.clone(),
+        commands: vec![DrawCmd::Clear { color_rgb565: c1 }, DrawCmd::Present],
+    })?;
+    assert!(d1.visible);
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c1));
+
+    // Tier 0 draws while preempted -> updates Tier 0 shadow buffer silently, visible stays Tier 1!
+    let d0_bg = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id.clone(),
+        commands: vec![
+            DrawCmd::Clear {
+                color_rgb565: c0_updated,
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+    assert!(!d0_bg.visible);
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c1));
+
+    // Acquire Tier 2 -> preempts Tier 1 -> draw yellow.
+    let (l2, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 2,
+        owner_id: "tier2".into(),
+        owner_pid: 1002,
+        pidversion: 1,
+        ttl_ms: 10_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l2.lease_id.clone(),
+        commands: vec![DrawCmd::Clear { color_rgb565: c2 }, DrawCmd::Present],
+    })?;
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c2));
+
+    // Acquire Tier 3 overlay with Mute -> preempts Tier 2 -> draw red.
+    let (l3, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 3,
+        owner_id: "tier3".into(),
+        owner_pid: 1003,
+        pidversion: 1,
+        ttl_ms: 3_000,
+        audio_policy: AudioPolicy::Mute,
+    })?;
+    assert!(broker.display_active_state().audio_muted);
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l3.lease_id.clone(),
+        commands: vec![DrawCmd::Clear { color_rgb565: c3 }, DrawCmd::Present],
+    })?;
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c3));
+
+    // Release Tier 3 -> 0-RTT shadow resume to Tier 2 (yellow) & unmutes audio!
+    let tr3 = broker.lease_release(&LeaseReleaseParams {
+        lease_id: l3.lease_id,
+        owner_id: Some("tier3".into()),
+    })?;
+    assert!(tr3.shadow_resumed);
+    assert_eq!(tr3.new_active_tier, Some(LeaseTier::Interactive));
+    assert!(!broker.display_active_state().audio_muted);
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c2));
+
+    // Wrong `(pid, pidversion)` exit must NOT release Tier 2 (PID-reuse immunity!).
+    let wrong_exit = broker.handle_owner_exit(LeaseOwnerIdentity::new(1002, 999))?;
+    assert!(wrong_exit.released_lease_ids.is_empty());
+    assert_eq!(broker.leases().active_tier(), Some(LeaseTier::Interactive));
+
+    // Exact `(pid, pidversion)` exit releases Tier 2 -> 0-RTT shadow resume to Tier 1 (green)!
+    let exact_exit = broker.handle_owner_exit(LeaseOwnerIdentity::new(1002, 1))?;
+    assert!(exact_exit.shadow_resumed);
+    assert_eq!(exact_exit.new_active_tier, Some(LeaseTier::Ambient));
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c1));
+
+    // Advance monotonic clock past Tier 1's 5000 ms TTL -> expires -> 0-RTT resume to Tier 0's updated shadow!
+    let _ = broker.advance_ms(6_000);
+    let (dirty, _) = broker.tick(Duration::ZERO)?;
+    assert!(dirty);
+    assert_eq!(broker.leases().active_tier(), Some(LeaseTier::Fallback));
+    assert_eq!(
+        broker.leases().live_framebuffer().pixel_at(5, 5),
+        Some(c0_updated)
+    );
+    assert_eq!(broker.leases().shadow_resumes(), 3);
+    Ok(())
+}
+
+#[test]
+fn real_kqueue_evfilt_proc_auto_releases_lease_on_child_exit_with_0rtt_resume() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: true, // REAL macOS kqueue EVFILT_PROC!
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    let self_pid = i32::try_from(std::process::id())?;
+    let c0 = rgb8_to_rgb565(12, 200, 120);
+    let c2 = rgb8_to_rgb565(240, 40, 40);
+
+    let (l0, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 0,
+        owner_id: "fallback-self".into(),
+        owner_pid: self_pid,
+        pidversion: 1,
+        ttl_ms: 60_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id,
+        commands: vec![DrawCmd::Clear { color_rgb565: c0 }, DrawCmd::Present],
+    })?;
+
+    // Spawn a real short-lived child process and watch it via kqueue EVFILT_PROC.
+    let mut child = Command::new("/bin/sleep").arg("0.15").spawn()?;
+    let child_pid = i32::try_from(child.id())?;
+
+    let (l2, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 2,
+        owner_id: "child-interactive".into(),
+        owner_pid: child_pid,
+        pidversion: 77,
+        ttl_ms: 30_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l2.lease_id,
+        commands: vec![DrawCmd::Clear { color_rgb565: c2 }, DrawCmd::Present],
+    })?;
+    assert_eq!(broker.leases().active_tier(), Some(LeaseTier::Interactive));
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(8, 8), Some(c2));
+
+    let _ = child.wait()?;
+
+    let mut resumed = false;
+    for _ in 0..20 {
+        let (dirty, _) = broker.tick(Duration::from_millis(50))?;
+        if dirty && broker.leases().active_tier() == Some(LeaseTier::Fallback) {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "kqueue EVFILT_PROC must auto-release child lease and resume Tier 0 in 0-RTT"
+    );
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(8, 8), Some(c0));
+    assert_eq!(broker.leases().shadow_resumes(), 1);
+    Ok(())
+}
+
+#[test]
+fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_symlinks()
+-> TestResult {
+    let tmp = unique_tmp_dir("cap")?;
+    let _cleanup = DirCleanup(tmp.clone());
+
+    let cap = run_headless_self_capture(None, Some(tmp.clone()))?;
+    assert_eq!(cap.width, DISPLAY_WIDTH);
+    assert_eq!(cap.height, DISPLAY_HEIGHT);
+    assert_eq!(cap.skin, "hardware-rgb565");
+    assert_eq!(cap.display_mode, "hardware");
+    assert!(cap.png_path.contains("/global/captures/"));
+
+    let png_bytes = fs::read(&cap.png_path)?;
+    assert_eq!(png_dimensions(&png_bytes), Some((600, 450)));
+    assert_eq!(sha256_hex(&png_bytes), cap.sha256);
+
+    let file_meta = fs::symlink_metadata(&cap.png_path)?;
+    assert_eq!(file_meta.mode() & 0o777, 0o600);
+    let dir_meta = fs::symlink_metadata(tmp.join("global/captures"))?;
+    assert_eq!(dir_meta.mode() & 0o777, 0o700);
+
+    let rects = cap.layout_rects.ok_or("expected layout_rects")?;
+    assert!(rects.iter().any(|r| r.id == "hw.display"));
+    assert!(rects.iter().any(|r| r.id == "hw.pad.k1"));
+    assert!(rects.iter().any(|r| r.id == "hw.pad.k2"));
+    assert!(rects.iter().any(|r| r.id == "hw.pad.k3"));
+
+    // Reject path traversal (`..`), `.` segment, symlink destination, and symlink parent dir.
+    let clock = Arc::new(ManualClock::new(0));
+    let mut broker = HwBroker::new(HwBrokerConfig::headless_virtual(tmp.clone()), clock)?;
+
+    assert!(
+        broker
+            .capture(&CaptureRequest {
+                out_path: Some(format!("{}/../escape.png", tmp.display())),
+                ..CaptureRequest::default()
+            })
+            .is_err()
+    );
+    assert!(
+        broker
+            .capture(&CaptureRequest {
+                out_path: Some(format!("{}/./dot.png", tmp.display())),
+                ..CaptureRequest::default()
+            })
+            .is_err()
+    );
+
+    let real_file = tmp.join("real.png");
+    fs::write(&real_file, b"sentinel")?;
+    let sym_dest = tmp.join("sym-dest.png");
+    symlink(&real_file, &sym_dest)?;
+    assert!(
+        broker
+            .capture(&CaptureRequest {
+                out_path: Some(sym_dest.to_string_lossy().into_owned()),
+                ..CaptureRequest::default()
+            })
+            .is_err()
+    );
+
+    let real_dir = tmp.join("real-dir");
+    fs::create_dir_all(&real_dir)?;
+    let sym_dir = tmp.join("sym-dir");
+    symlink(&real_dir, &sym_dir)?;
+    assert!(
+        broker
+            .capture(&CaptureRequest {
+                out_path: Some(sym_dir.join("out.png").to_string_lossy().into_owned()),
+                ..CaptureRequest::default()
+            })
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn hw_draw_infinite_loop_guardrail_never_emits_input_events() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 0,
+        owner_id: "loop-guard".into(),
+        owner_pid: 4242,
+        pidversion: 1,
+        ttl_ms: 10_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+
+    let mut draw_args = Map::new();
+    draw_args.insert("lease_id".into(), Value::String(lease.lease_id));
+    draw_args.insert(
+        "commands".into(),
+        json!([
+            { "op": "clear", "color_rgb565": 1234 },
+            { "op": "present" }
+        ]),
+    );
+    let out = broker.dispatch_action("draw", &draw_args)?;
+    assert!(
+        out.emitted_input_events.is_empty(),
+        "Infinite-Loop Guardrail #1: hw.draw must NEVER emit hw.input.* events"
+    );
+    Ok(())
+}
+
+#[test]
+fn sim_window_layout_hit_tests_k1_k2_k3_and_bridge_is_headless_safe() -> TestResult {
+    let layout = SimWindowLayout::canonical();
+    assert_eq!(layout.display_rect.width, 600.0);
+    assert_eq!(layout.display_rect.height, 450.0);
+    assert_eq!(layout.hit_test_pad_key(50.0, 500.0), Some(PadKey::K1));
+    assert_eq!(layout.hit_test_pad_key(300.0, 500.0), Some(PadKey::K2));
+    assert_eq!(layout.hit_test_pad_key(500.0, 500.0), Some(PadKey::K3));
+    assert_eq!(layout.hit_test_pad_key(100.0, 100.0), None);
+
+    let bridge = Arc::new(SimWindowBridge::new());
+    bridge.push_key_click(PadKey::K2);
+    let actions = bridge.drain_key_actions();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].key, PadKey::K2);
+    assert!(actions[0].pressed);
+    assert!(!actions[1].pressed);
+    Ok(())
+}
+
+#[test]
+fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> TestResult {
+    let tmp = unique_tmp_dir("e2e")?;
+    let _cleanup = DirCleanup(tmp.clone());
+
+    let sock_path = tmp.join("owod.sock");
+    let hub_cfg = HubConfig::in_dir(&tmp);
+    let hub = MicrokernelHub::open(hub_cfg)?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker_inner.advance_ms(300);
+    let sim_bridge = Arc::new(SimWindowBridge::new());
+    broker_inner.attach_sim_bridge(Arc::clone(&sim_bridge));
+
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let svc_sock = sock_path.clone();
+    let svc_broker = Arc::clone(&broker_arc);
+    let svc_shutdown = Arc::clone(&shutdown);
+    let svc_thread = thread::spawn(move || {
+        let _ = run_owod_service_loop(&svc_sock, svc_broker, svc_shutdown);
+    });
+
+    // Connect an independent control-plane client to `owod.sock`.
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(5))?;
+    let pid = std::process::id().max(1);
+    let hello_res = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".to_owned(),
+            pid,
+            instance_id: format!("test-cli-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let hub_epoch = hello_res.hub_epoch;
+
+    // Wait until `hw` registers on `owod`.
+    let mut discovered_hw = false;
+    for _ in 0..40 {
+        let mut params = Map::new();
+        params.insert("service_id".into(), Value::String(HW_SERVICE_ID.to_owned()));
+        let res = client.call("service.discover", params)?;
+        if res
+            .get("products")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|p| {
+                    p.get("service_id").and_then(Value::as_str) == Some("hw")
+                        && p.get("online").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        {
+            discovered_hw = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(discovered_hw, "hw service must register online on owod");
+
+    // Verify `hw.display_active` is published in `StateTable`.
+    let state_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
+        StateGetParams {
+            service_id: Some("hw".into()),
+            key: Some(STATE_KEY_DISPLAY_ACTIVE.into()),
+            host_id: None,
+        },
+    )?)?;
+    let state_res = client.call("state.get", state_params)?;
+    let entries = state_res
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or("expected state.get entries")?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0]
+            .get("payload")
+            .and_then(|p| p.get("active"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // Subscribe to `hw.input.key` on `owod` EventBus.
+    let sub_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
+        EventSubscribeParams {
+            topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
+            hub_epoch: None,
+            since_seq: None,
+            extra: Map::new(),
+        },
+    )?)?;
+    let _ = client.call("events.subscribe", sub_params)?;
+
+    // Helper for invoking `service.call("hw", action, args)`.
+    let call_hw = |cli: &mut CtlClient<std::os::unix::net::UnixStream>,
+                   action: &str,
+                   arguments: Map<String, Value>|
+     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let sc = ServiceCallParams {
+            service_id: "hw".into(),
+            action: action.to_owned(),
+            arguments,
+            timeout_ms: Some(5_000),
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        let map: Map<String, Value> = serde_json::from_value(serde_json::to_value(&sc)?)?;
+        Ok(cli.call("service.call", map)?)
+    };
+
+    // 1. Acquire lease via `owod` `service.call("hw", "lease_acquire")`.
+    let mut acq_args = Map::new();
+    acq_args.insert("tier".into(), json!(0));
+    acq_args.insert("owner_id".into(), json!("e2e-caller"));
+    acq_args.insert("owner_pid".into(), json!(pid));
+    acq_args.insert("pidversion".into(), json!(1));
+    acq_args.insert("ttl_ms".into(), json!(30_000));
+    let acq_res = call_hw(&mut client, "lease_acquire", acq_args)?;
+    let lease_id = acq_res
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("missing lease_id")?
+        .to_owned();
+
+    // 2. Draw via `service.call("hw", "draw")` and verify simulator bridge frame_seq advances!
+    let seq_before = sim_bridge.frame_seq();
+    let teal = rgb8_to_rgb565(45, 212, 191);
+    let mut draw_args = Map::new();
+    draw_args.insert("lease_id".into(), json!(lease_id));
+    draw_args.insert(
+        "commands".into(),
+        json!([
+            { "op": "clear", "color_rgb565": teal },
+            { "op": "draw_text", "x": 20, "y": 20, "text": "LIVE SIM OK", "color_rgb565": 65535, "scale": 2 },
+            { "op": "present" }
+        ]),
+    );
+    let draw_res = call_hw(&mut client, "draw", draw_args)?;
+    assert_eq!(draw_res.get("visible").and_then(Value::as_bool), Some(true));
+    assert!(sim_bridge.frame_seq() > seq_before);
+
+    // Verify `hw.display_active` updated to active=true on `owod` StateTable.
+    let active_state_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
+        StateGetParams {
+            service_id: Some("hw".into()),
+            key: Some(STATE_KEY_DISPLAY_ACTIVE.into()),
+            host_id: None,
+        },
+    )?)?;
+    let active_state = client.call("state.get", active_state_params)?;
+    let active_entries = active_state
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or("expected active state entries")?;
+    assert_eq!(
+        active_entries[0]
+            .get("payload")
+            .and_then(|p| p.get("active"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Verify Infinite-Loop Guardrail #1 on live `owod`: zero `hw.input.key` events emitted by `hw.draw`!
+    let replay_check_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
+        EventSubscribeParams {
+            topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
+            hub_epoch,
+            since_seq: Some(1),
+            extra: Map::new(),
+        },
+    )?)?;
+    let replay_before_input = client.call("events.subscribe", replay_check_params)?;
+    let events_after_draw = replay_before_input
+        .get("replayed_events")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        events_after_draw, 0,
+        "hw.draw must NEVER emit hw.input.key onto owod EventBus"
+    );
+    let seq_before_input = replay_before_input
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or("expected seq from events.subscribe")?;
+
+    // 3. Capture 600x450 PNG over `owod` `service.call("hw", "capture")`.
+    let mut cap_args = Map::new();
+    cap_args.insert("surface".into(), json!("hw"));
+    cap_args.insert("include_layout_rects".into(), json!(true));
+    let cap_map = call_hw(&mut client, "capture", cap_args)?;
+    let cap: CaptureResult = serde_json::from_value(Value::Object(cap_map))?;
+    cap.validate()?;
+    assert_eq!(cap.width, 600);
+    assert_eq!(cap.height, 450);
+    assert!(PathBuf::from(&cap.png_path).exists());
+
+    // 4. Inject k1..k3 press via `service.call("hw", "inject")` -> returns emitted events.
+    let mut inj_args = Map::new();
+    inj_args.insert("surface".into(), json!("hw"));
+    inj_args.insert(
+        "events".into(),
+        json!([
+            { "kind": "hardware_key", "key_id": "k1", "pressed": true },
+            { "kind": "hardware_key", "key_id": "k1", "pressed": false }
+        ]),
+    );
+    let inj_res = call_hw(&mut client, "inject", inj_args)?;
+    let inj_events = inj_res
+        .get("events_emitted")
+        .and_then(Value::as_array)
+        .ok_or("expected events_emitted")?;
+    assert_eq!(inj_events.len(), 2);
+
+    // 5. Simulate human clicking `K3` in the live simulator window (`SimWindowBridge`) and verify
+    //    the broker's background tick drains it and increments `pad.events_emitted()`.
+    let count_before_click = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pad()
+        .events_emitted();
+    sim_bridge.push_key_click(PadKey::K3);
+    let mut clicked_processed = false;
+    for _ in 0..30 {
+        let count_now = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted();
+        if count_now >= count_before_click + 2 {
+            clicked_processed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        clicked_processed,
+        "SimWindowBridge K3 click must be processed and emitted through owod"
+    );
+
+    // Verify all 4 `hw.input.key` events (k1 down/up + K3 down/up) arrived on `owod`'s live EventBus!
+    let mut observed_bus_events = 0usize;
+    for _ in 0..20 {
+        let replay_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
+            EventSubscribeParams {
+                topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
+                hub_epoch,
+                since_seq: Some(seq_before_input),
+                extra: Map::new(),
+            },
+        )?)?;
+        let replay_res = client.call("events.subscribe", replay_params)?;
+        observed_bus_events = replay_res
+            .get("replayed_events")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if observed_bus_events >= 4 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_bus_events >= 4,
+        "expected >= 4 hw.input.key events replayed from live owod EventBus, observed {observed_bus_events}"
+    );
+
+    // 6. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata.
+    let sim_res = call_hw(&mut client, "sim", Map::new())?;
+    assert_eq!(
+        sim_res.get("sim_window_active").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        sim_res.get("adapter_mode").and_then(Value::as_str),
+        Some("sim_window")
+    );
+
+    shutdown.store(true, Ordering::Release);
+    drop(client);
+    let _ = svc_thread.join();
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn cli_binary_version_and_headless_capture_work_without_hardware() -> TestResult {
+    let tmp = unique_tmp_dir("cli-bin")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let bin = env!("CARGO_BIN_EXE_owo-hw-broker");
+
+    let ver = Command::new(bin).arg("--version").output()?;
+    assert!(ver.status.success());
+    let ver_str = String::from_utf8(ver.stdout)?;
+    assert!(ver_str.contains("0x1209"));
+    assert!(ver_str.contains("0x303A"));
+    assert!(ver_str.contains("settle=250ms"));
+
+    let out_png = tmp.join("cli-shot.png");
+    let cap = Command::new(bin)
+        .arg("--owo-home")
+        .arg(&tmp)
+        .arg("--headless-capture")
+        .arg(&out_png)
+        .output()?;
+    assert!(cap.status.success());
+    let parsed: CaptureResult = serde_json::from_slice(&cap.stdout)?;
+    parsed.validate()?;
+    assert_eq!(parsed.width, 600);
+    assert_eq!(parsed.height, 450);
+    assert_eq!(PathBuf::from(&parsed.png_path), out_png);
+    let bytes = fs::read(&out_png)?;
+    assert_eq!(png_dimensions(&bytes), Some((600, 450)));
+    assert_eq!(fs::symlink_metadata(&out_png)?.mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult {
+    let clock = Arc::new(ManualClock::new(0));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+
+    let out = broker.inject(&InjectBatchParams {
+        surface: Some("hw".into()),
+        events: vec![
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("hw.pad.k1".into()),
+            },
+            InjectEvent::PointerClick {
+                x: 300.0,
+                y: 500.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: None,
+            },
+            InjectEvent::KeyTap {
+                key: "k3".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    let keys: Vec<&str> = out.events_emitted.iter().map(|e| e.key_id.as_str()).collect();
+    assert_eq!(keys, vec!["k1", "k1", "k2", "k2", "k3", "k3"]);
+
+    let mut fb = owo_hw_broker::Rgb565Framebuffer::default();
+    fb.set_pixel(10, 10, rgb8_to_rgb565(255, 255, 255));
+    fb.update_burn_in_shift(120_000); // step 2 -> (+2, 0)
+    assert_eq!(fb.burn_in_offset(), (2, 0));
+    let rgba = fb.to_rgba8();
+    let shifted_idx = (10 * 600 + 12) * 4;
+    assert_eq!(&rgba[shifted_idx..shifted_idx + 4], &[255, 255, 255, 255]);
+    Ok(())
+}
