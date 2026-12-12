@@ -1,4 +1,4 @@
-//! Canonical `owo-ctl/v1` error codes, wire error objects, and crate error types.
+//! Canonical `owo-ctl` v2 error codes, forward-tolerant wire error objects, and crate error types.
 
 use std::fmt;
 use std::io;

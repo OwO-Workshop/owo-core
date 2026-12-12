@@ -1,5 +1,5 @@
-//! Zero-async, handrolled `owo-ctl/v1` bidirectional control protocol and hardened UDS
-//! client/server crate for OwO products and `owod`.
+//! Zero-async, handrolled `owo-ctl` v2 (SemVer 2.0.0) bidirectional control protocol and
+//! hardened UDS client/server crate for OwO products and `owod`.
 
 pub mod client;
 pub mod clock;
