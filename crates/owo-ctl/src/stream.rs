@@ -2,7 +2,7 @@
 //! - Darwin fail-closed `SCM_RIGHTS` single-FD send/recv (`OwnedFd`, `FD_CLOEXEC`, `fstat`,
 //!   `MSG_CTRUNC`, and `> 1` FD rejection without FD leaks).
 //! - MSB `inband` binary frames (`bit 31 = 1`; `bit 30` reserved for future CBOR and fail-closed).
-//! - 16-byte cache-line-aligned `shm` seqlock header backed by unlinked `0600` files in a `0700`
+//! - 16-byte aligned `shm` seqlock header backed by unlinked `0600` files in a pinned `0700`
 //!   directory (strictly zero `unix_path` / `direct_socket_path` side sockets).
 
 use std::ffi::CString;
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::MAX_FRAME_BYTES;
 use crate::codec::FRAME_HEADER_LEN;
 use crate::error::{CtlError, ErrorCode};
-use crate::transport::{set_nosigpipe, verify_socket_dir};
+use crate::transport::set_nosigpipe;
 
 /// Maximum concurrent open streams permitted per peer (`v2-master.md` §7.1 #2).
 pub const MAX_OPEN_STREAMS_PER_PEER: usize = 32;
@@ -41,14 +41,14 @@ pub const FRAME_LEN_MASK: u32 = 0x3FFF_FFFF;
 /// Length of the `u32 BE` `stream_id` prefix inside an `inband` frame payload.
 pub const INBAND_STREAM_ID_LEN: usize = 4;
 
-/// Total wire header length for an `inband` frame (`u32 BE` frame header + `u32 BE` `stream_id`).
-pub const INBAND_HEADER_LEN: usize = FRAME_HEADER_LEN + INBAND_STREAM_ID_LEN;
-
 /// Exact byte size of [`ShmSeqlockHeader`].
 pub const SHM_HEADER_BYTES: usize = 16;
 
 /// Upper bound on a single `shm` mapping (`64 MiB`) to prevent unbounded allocations.
 pub const MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
+
+const _: () = assert!(MAX_FRAME_BYTES <= FRAME_LEN_MASK as usize);
+const _: () = assert!(MAX_SHM_BYTES <= u32::MAX as usize);
 
 static SHM_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -99,9 +99,9 @@ impl StreamTransport {
 pub enum StreamFdKind {
     /// Connected `AF_UNIX` `socketpair` descriptor (`S_IFSOCK`).
     Socket,
-    /// Unlinked user-owned `0600` regular file for seqlock shared memory (`S_IFREG`).
+    /// Unlinked user-owned `0600` regular file for seqlock shared memory (`S_IFREG`, `st_nlink == 0`).
     Shm,
-    /// Read-only regular file descriptor for zero-copy bulk transfers (`S_IFREG`).
+    /// Read-only regular file descriptor for zero-copy bulk transfers (`S_IFREG`, `O_RDONLY`).
     Blob,
 }
 
@@ -110,7 +110,7 @@ pub enum StreamFdKind {
 pub enum FrameHeaderKind {
     /// Standard JSON control-plane frame (`bit 31 = 0`, `bit 30 = 0`).
     Json { payload_len: usize },
-    /// Multiplexed binary `inband` stream frame (`bit 31 = 1`, `bit 30 = 0`).
+    /// Multiplexed binary `inband` stream frame (`bit 31 = 1`, `bit 30 = 0`, `>= 4` B).
     Inband { payload_len: usize },
 }
 
@@ -123,8 +123,9 @@ pub struct InbandFrame {
 
 /// Validates and classifies a 4-byte `u32 BE` wire header word.
 ///
-/// Always fails closed if reserved `bit 30` (`CBOR_RESERVED_BIT`) is set, if the payload length
-/// is zero, or if the payload length exceeds `max_frame_bytes.min(MAX_FRAME_BYTES)`.
+/// Fails closed if reserved `bit 30` (`CBOR_RESERVED_BIT`) is set, if `payload_len == 0`,
+/// if an `inband` frame declares fewer than 4 bytes (`stream_id`), or if `payload_len`
+/// exceeds `max_frame_bytes.min(MAX_FRAME_BYTES)`.
 pub fn parse_wire_header(
     header_word: u32,
     max_frame_bytes: usize,
@@ -148,9 +149,23 @@ pub fn parse_wire_header(
         });
     }
     if (header_word & INBAND_FRAME_BIT) != 0 {
+        if payload_len < INBAND_STREAM_ID_LEN {
+            return Err(CtlError::InvalidFrame(format!(
+                "inband frame body ({payload_len} B) shorter than 4-byte stream_id"
+            )));
+        }
         Ok(FrameHeaderKind::Inband { payload_len })
     } else {
         Ok(FrameHeaderKind::Json { payload_len })
+    }
+}
+
+fn parse_inband_body_len(header_word: u32, max_frame_bytes: usize) -> Result<usize, CtlError> {
+    match parse_wire_header(header_word, max_frame_bytes)? {
+        FrameHeaderKind::Inband { payload_len } => Ok(payload_len),
+        FrameHeaderKind::Json { .. } => Err(CtlError::InvalidFrame(
+            "expected inband MSB frame (bit 31 = 1), received JSON control frame".into(),
+        )),
     }
 }
 
@@ -173,17 +188,7 @@ pub fn encode_inband_frame(
             max: cap,
         });
     }
-    let body_u32 = u32::try_from(body_len).map_err(|_| CtlError::FrameTooLarge {
-        len: body_len,
-        max: cap,
-    })?;
-    if (body_u32 & !FRAME_LEN_MASK) != 0 {
-        return Err(CtlError::FrameTooLarge {
-            len: body_len,
-            max: cap,
-        });
-    }
-    let header_word = INBAND_FRAME_BIT | body_u32;
+    let header_word = INBAND_FRAME_BIT | (body_len as u32);
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + body_len);
     out.extend_from_slice(&header_word.to_be_bytes());
     out.extend_from_slice(&stream_id.to_be_bytes());
@@ -209,19 +214,7 @@ pub fn decode_inband_frame(
         frame_bytes[2],
         frame_bytes[3],
     ]);
-    let payload_len = match parse_wire_header(header_word, max_frame_bytes)? {
-        FrameHeaderKind::Inband { payload_len } => payload_len,
-        FrameHeaderKind::Json { .. } => {
-            return Err(CtlError::InvalidFrame(
-                "expected inband MSB frame (bit 31 = 1), received JSON control frame".into(),
-            ));
-        }
-    };
-    if payload_len < INBAND_STREAM_ID_LEN {
-        return Err(CtlError::InvalidFrame(format!(
-            "inband frame body ({payload_len} B) shorter than 4-byte stream_id"
-        )));
-    }
+    let payload_len = parse_inband_body_len(header_word, max_frame_bytes)?;
     let body = &frame_bytes[FRAME_HEADER_LEN..];
     if body.len() != payload_len {
         return Err(CtlError::InvalidFrame(format!(
@@ -261,19 +254,7 @@ pub fn read_inband_frame<R: Read>(
 ) -> Result<InbandFrame, CtlError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     read_exact_stream(reader, &mut header, "inband frame header")?;
-    let payload_len = match parse_wire_header(u32::from_be_bytes(header), max_frame_bytes)? {
-        FrameHeaderKind::Inband { payload_len } => payload_len,
-        FrameHeaderKind::Json { .. } => {
-            return Err(CtlError::InvalidFrame(
-                "expected inband MSB frame (bit 31 = 1), received JSON control frame".into(),
-            ));
-        }
-    };
-    if payload_len < INBAND_STREAM_ID_LEN {
-        return Err(CtlError::InvalidFrame(format!(
-            "inband frame body ({payload_len} B) shorter than 4-byte stream_id"
-        )));
-    }
+    let payload_len = parse_inband_body_len(u32::from_be_bytes(header), max_frame_bytes)?;
     let mut stream_id_buf = [0u8; INBAND_STREAM_ID_LEN];
     read_exact_stream(reader, &mut stream_id_buf, "inband stream_id")?;
     let mut payload = vec![0u8; payload_len - INBAND_STREAM_ID_LEN];
@@ -343,19 +324,6 @@ pub fn set_fd_cloexec(fd: RawFd) -> Result<(), CtlError> {
     Ok(())
 }
 
-/// Queries whether `FD_CLOEXEC` is currently set on `fd`.
-pub fn is_fd_cloexec(fd: RawFd) -> Result<bool, CtlError> {
-    // SAFETY: `F_GETFD` takes no variadic argument.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(CtlError::io(
-            "fcntl(F_GETFD)",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    Ok((flags & libc::FD_CLOEXEC) != 0)
-}
-
 fn fstat_fd(fd: RawFd) -> Result<libc::stat, CtlError> {
     // SAFETY: `libc::stat` is a plain C POD struct where all-zero initialization is valid.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -366,10 +334,7 @@ fn fstat_fd(fd: RawFd) -> Result<libc::stat, CtlError> {
     Ok(st)
 }
 
-/// Verifies via `fstat(2)` that `fd` matches the expected [`StreamFdKind`].
-///
-/// Fails closed with [`ErrorCode::InvalidFrame`] on type mismatch or insecure `Shm` ownership/mode.
-pub fn verify_fd_kind(fd: RawFd, expected: StreamFdKind) -> Result<(), CtlError> {
+fn verify_fd_kind_stat(fd: RawFd, expected: StreamFdKind) -> Result<libc::stat, CtlError> {
     let st = fstat_fd(fd)?;
     let file_type = st.st_mode & libc::S_IFMT;
     match expected {
@@ -388,6 +353,12 @@ pub fn verify_fd_kind(fd: RawFd, expected: StreamFdKind) -> Result<(), CtlError>
                     st.st_mode
                 )));
             }
+            if st.st_nlink != 0 {
+                return Err(CtlError::InvalidFrame(format!(
+                    "shm FD must be unlinked (st_nlink == 0), got {}",
+                    st.st_nlink
+                )));
+            }
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let expected_uid = unsafe { libc::geteuid() };
             if st.st_uid != expected_uid {
@@ -397,9 +368,9 @@ pub fn verify_fd_kind(fd: RawFd, expected: StreamFdKind) -> Result<(), CtlError>
                 )));
             }
             let perm = u32::from(st.st_mode) & 0o7777;
-            if (perm & 0o077) != 0 {
+            if perm != 0o600 {
                 return Err(CtlError::InvalidFrame(format!(
-                    "shm FD exposes group/world permission bits ({perm:#o}; must be 0600)"
+                    "shm FD mode must be 0600, got {perm:#o}"
                 )));
             }
         }
@@ -410,6 +381,43 @@ pub fn verify_fd_kind(fd: RawFd, expected: StreamFdKind) -> Result<(), CtlError>
                     st.st_mode
                 )));
             }
+            // SAFETY: `F_GETFL` takes no variadic argument.
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if fl < 0 {
+                return Err(CtlError::io(
+                    "fcntl(F_GETFL)",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            if (fl & libc::O_ACCMODE) != libc::O_RDONLY {
+                return Err(CtlError::InvalidFrame(
+                    "blob stream FD must be opened O_RDONLY".into(),
+                ));
+            }
+        }
+    }
+    Ok(st)
+}
+
+/// Verifies via `fstat(2)` (and `F_GETFL` for `Blob`) that `fd` matches `expected`.
+///
+/// Fails closed with [`ErrorCode::InvalidFrame`] on type mismatch, linked/non-`0600` `Shm`,
+/// or non-`O_RDONLY` `Blob`.
+pub fn verify_fd_kind(fd: RawFd, expected: StreamFdKind) -> Result<(), CtlError> {
+    verify_fd_kind_stat(fd, expected).map(|_| ())
+}
+
+fn apply_nosigpipe_best_effort(fd: RawFd) -> Result<(), CtlError> {
+    if let Err(err) = set_nosigpipe(fd) {
+        // Darwin returns EINVAL/ENOTCONN on `setsockopt(SO_NOSIGPIPE)` when the peer has already
+        // closed its end of an `AF_UNIX` stream.
+        let ignorable = matches!(
+            &err,
+            CtlError::Io { source, .. }
+                if matches!(source.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN))
+        );
+        if !ignorable {
+            return Err(err);
         }
     }
     Ok(())
@@ -428,6 +436,9 @@ pub fn send_stream_fd(
             "SCM_RIGHTS sendmsg requires at least 1 byte of payload".into(),
         ));
     }
+    #[cfg(target_os = "macos")]
+    apply_nosigpipe_best_effort(sock_fd)?;
+
     let mut iov = libc::iovec {
         iov_base: payload.as_ptr() as *mut libc::c_void,
         iov_len: payload.len(),
@@ -520,9 +531,10 @@ pub fn recv_stream_fd(
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_space as _;
 
     let received_bytes = loop {
+        msg.msg_controllen = cmsg_space as _;
+        msg.msg_flags = 0;
         // SAFETY: `msg`, `iov`, `buf`, and `cmsg_buf` remain live for the duration of `recvmsg`.
         let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
         if rc >= 0 {
@@ -574,6 +586,9 @@ pub fn recv_stream_fd(
                 (*cmsg).cmsg_len as usize,
             )
         };
+        if raw_len < size_of::<libc::cmsghdr>() {
+            break;
+        }
         let bounded_len = raw_len.min(ctrl_end.saturating_sub(cmsg_addr));
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && bounded_len > cmsg_hdr_len {
             // SAFETY: `CMSG_DATA` returns a pointer to the payload bytes within `cmsg_buf`.
@@ -600,7 +615,11 @@ pub fn recv_stream_fd(
             }
         }
         // SAFETY: Advances to the next control header within `cmsg_buf` or returns null.
-        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+        let next = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+        if !next.is_null() && (next as usize) <= cmsg_addr {
+            break;
+        }
+        cmsg = next;
     }
 
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
@@ -616,54 +635,36 @@ pub fn recv_stream_fd(
     if let Some(err) = cloexec_err {
         return Err(err);
     }
-    if received_fds.is_empty() {
-        return Err(CtlError::InvalidFrame(
-            "expected 1 FD via SCM_RIGHTS, received 0".into(),
-        ));
-    }
     if received_fds.len() > 1 {
         return Err(CtlError::InvalidFrame(format!(
             "expected 1 FD via SCM_RIGHTS, received {} (> 1)",
             received_fds.len()
         )));
     }
-
     let Some(fd) = received_fds.pop() else {
         return Err(CtlError::InvalidFrame(
             "expected 1 FD via SCM_RIGHTS, received 0".into(),
         ));
     };
+
     verify_fd_kind(fd.as_raw_fd(), expected_kind)?;
-    if expected_kind == StreamFdKind::Socket
-        && let Err(err) = set_nosigpipe(fd.as_raw_fd())
-    {
-        let ignorable = matches!(
-            &err,
-            CtlError::Io { source, .. }
-                if matches!(source.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN))
-        );
-        if !ignorable {
-            return Err(err);
-        }
+    if expected_kind == StreamFdKind::Socket {
+        apply_nosigpipe_best_effort(fd.as_raw_fd())?;
     }
     Ok((received_bytes, fd))
 }
 
-/// 16-byte cache-line-aligned `shm` seqlock header placed at offset `0` of every shared-memory
-/// stream mapping (`v2-master.md` §7.1 #7, §8).
+/// 16-byte aligned (page-aligned at offset `0`) `shm` seqlock header placed at the start of every
+/// shared-memory stream mapping (`v2-master.md` §7.1 #7, §8).
 ///
-/// Protocol:
-/// - `seq` is even when the payload slot is quiescent and odd while a write is in progress.
-/// - Writers increment `seq` to odd (`Release`), update `payload_len`/`flags` and payload bytes,
-///   issue a `Release` fence, then store `seq + 1` (`Release`).
-/// - Readers load `seq` (`Acquire`), retry if odd, copy `payload_len` bytes, issue an `Acquire`
-///   fence, re-read `seq`, and accept only when `seq1 == seq2`.
+/// Fields are private so safe callers holding a read-only (`PROT_READ`) [`ShmRegion`] cannot
+/// perform atomic writes through interior mutability.
 #[repr(C, align(16))]
 #[derive(Debug)]
 pub struct ShmSeqlockHeader {
-    pub seq: AtomicU64,
-    pub payload_len: AtomicU32,
-    pub flags: AtomicU32,
+    seq: AtomicU64,
+    payload_len: AtomicU32,
+    flags: AtomicU32,
 }
 
 const _: () = assert!(size_of::<ShmSeqlockHeader>() == SHM_HEADER_BYTES);
@@ -686,14 +687,14 @@ unsafe impl Send for ShmRegion {}
 unsafe impl Sync for ShmRegion {}
 
 impl ShmRegion {
-    /// Creates an unlinked `0600` backing file inside verified `0700` `shm_dir`, maps it
+    /// Creates an unlinked `0600` backing file inside pinned `0700` `shm_dir`, maps it
     /// read-write, initializes the 16-byte [`ShmSeqlockHeader`], and returns `(region, fd)` so the
     /// caller can transfer `fd` over `SCM_RIGHTS` and drop it once sent.
     pub fn create_unlinked(
         shm_dir: &Path,
         payload_capacity: usize,
     ) -> Result<(Self, OwnedFd), CtlError> {
-        verify_socket_dir(shm_dir)?;
+        let dir_fd = open_verified_shm_dir(shm_dir)?;
         if payload_capacity == 0 {
             return Err(CtlError::InvalidParams(
                 "shm payload_capacity must be >= 1 byte".into(),
@@ -712,26 +713,30 @@ impl ShmRegion {
                 max: MAX_SHM_BYTES,
             });
         }
-        let off_len = libc::off_t::try_from(total_len).map_err(|_| CtlError::FrameTooLarge {
-            len: total_len,
-            max: MAX_SHM_BYTES,
-        })?;
 
-        let owned_fd = open_and_unlink_shm_file(shm_dir)?;
+        let owned_fd = open_and_unlink_shm_file(&dir_fd, shm_dir)?;
 
-        // SAFETY: `owned_fd` is a newly created unlinked regular file owned by this process.
-        if unsafe { libc::fchmod(owned_fd.as_raw_fd(), 0o600) } != 0 {
-            return Err(CtlError::io(
-                "fchmod(0600) shm",
-                std::io::Error::last_os_error(),
-            ));
+        loop {
+            // SAFETY: `owned_fd` is a newly created unlinked regular file owned by this process.
+            if unsafe { libc::fchmod(owned_fd.as_raw_fd(), 0o600) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(CtlError::io("fchmod(0600) shm", err));
         }
-        // SAFETY: `owned_fd` is open `O_RDWR` and `off_len` is positive and bounded.
-        if unsafe { libc::ftruncate(owned_fd.as_raw_fd(), off_len) } != 0 {
-            return Err(CtlError::io(
-                "ftruncate shm",
-                std::io::Error::last_os_error(),
-            ));
+        loop {
+            // SAFETY: `owned_fd` is open `O_RDWR` and `total_len <= MAX_SHM_BYTES`.
+            if unsafe { libc::ftruncate(owned_fd.as_raw_fd(), total_len as libc::off_t) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(CtlError::io("ftruncate shm", err));
         }
 
         let region = mmap_fd(&owned_fd, total_len, true)?;
@@ -745,8 +750,7 @@ impl ShmRegion {
 
     /// Maps an `SCM_RIGHTS`-received `Shm` file descriptor after `fstat(2)` verification.
     pub fn map_from_fd(fd: &OwnedFd, writable: bool) -> Result<Self, CtlError> {
-        verify_fd_kind(fd.as_raw_fd(), StreamFdKind::Shm)?;
-        let st = fstat_fd(fd.as_raw_fd())?;
+        let st = verify_fd_kind_stat(fd.as_raw_fd(), StreamFdKind::Shm)?;
         let total_len = usize::try_from(st.st_size).map_err(|_| {
             CtlError::InvalidFrame(format!("invalid negative shm st_size {}", st.st_size))
         })?;
@@ -770,9 +774,13 @@ impl ShmRegion {
         self.total_len - SHM_HEADER_BYTES
     }
 
-    /// Returns a shared reference to the 16-byte seqlock header at offset `0`.
+    /// Reads the current seqlock sequence counter with `Acquire` ordering.
     #[must_use]
-    pub fn header(&self) -> &ShmSeqlockHeader {
+    pub fn seq(&self) -> u64 {
+        self.header().seq.load(Ordering::Acquire)
+    }
+
+    fn header(&self) -> &ShmSeqlockHeader {
         // SAFETY: `mmap` returns a page-aligned (>= 4096 B) pointer with `total_len > 16`.
         unsafe { &*self.ptr.as_ptr().cast::<ShmSeqlockHeader>() }
     }
@@ -804,30 +812,22 @@ impl ShmRegion {
                 max: self.capacity(),
             });
         }
-        let len_u32 = u32::try_from(payload.len()).map_err(|_| CtlError::FrameTooLarge {
-            len: payload.len(),
-            max: self.capacity(),
-        })?;
 
         let _guard = self.write_lock.lock().map_err(|_| CtlError::LockPoisoned)?;
         let header = self.header();
-        let prev = header.seq.load(Ordering::Relaxed);
-        let odd = if (prev & 1) == 0 {
-            prev.wrapping_add(1)
-        } else {
-            prev
-        };
+        let odd = header.seq.load(Ordering::Relaxed) | 1;
         header.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        header.payload_len.store(len_u32, Ordering::Relaxed);
+        header
+            .payload_len
+            .store(payload.len() as u32, Ordering::Relaxed);
         header.flags.store(flags, Ordering::Relaxed);
         let dst = self.payload_atoms();
         for (slot, &byte) in dst.iter().zip(payload.iter()) {
             slot.store(byte, Ordering::Relaxed);
         }
 
-        fence(Ordering::Release);
         let even = odd.wrapping_add(1);
         header.seq.store(even, Ordering::Release);
         Ok(even)
@@ -853,6 +853,7 @@ impl ShmRegion {
                     std::hint::spin_loop();
                     continue;
                 }
+                out.clear();
                 return Err(CtlError::InvalidFrame(format!(
                     "shm header payload_len {len} exceeds capacity {}",
                     src.len()
@@ -870,6 +871,7 @@ impl ShmRegion {
             }
             std::hint::spin_loop();
         }
+        out.clear();
         Err(CtlError::Timeout(
             "shm seqlock read exceeded retry budget under concurrent writes".into(),
         ))
@@ -883,38 +885,113 @@ impl Drop for ShmRegion {
     }
 }
 
-fn open_and_unlink_shm_file(shm_dir: &Path) -> Result<OwnedFd, CtlError> {
+fn open_verified_shm_dir(shm_dir: &Path) -> Result<OwnedFd, CtlError> {
+    let c_dir = CString::new(shm_dir.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
+        path: shm_dir.display().to_string(),
+        reason: "shm directory path contains NUL byte".into(),
+    })?;
+    // SAFETY: `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` pins the directory atomically against symlinks.
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP)
+            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                && std::fs::symlink_metadata(shm_dir)
+                    .is_ok_and(|meta| meta.file_type().is_symlink()))
+        {
+            return Err(CtlError::SymlinkRefused(shm_dir.to_path_buf()));
+        }
+        if err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(CtlError::InvalidPath {
+                path: shm_dir.display().to_string(),
+                reason: "shm parent is not a directory".into(),
+            });
+        }
+        return Err(CtlError::io(
+            format!("open shm dir {}", shm_dir.display()),
+            err,
+        ));
+    }
+    // SAFETY: `raw_fd` is a newly opened directory descriptor owned by this call.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let st = fstat_fd(dir_fd.as_raw_fd())?;
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let expected_uid = unsafe { libc::geteuid() };
+    let mode = u32::from(st.st_mode) & 0o7777;
+    if st.st_uid != expected_uid {
+        return Err(CtlError::InsecurePermissions {
+            path: shm_dir.to_path_buf(),
+            mode,
+            uid: st.st_uid,
+            expected_uid,
+            reason: "shm directory is not owned by the current effective user".into(),
+        });
+    }
+    if (mode & 0o077) != 0 {
+        return Err(CtlError::InsecurePermissions {
+            path: shm_dir.to_path_buf(),
+            mode,
+            uid: st.st_uid,
+            expected_uid,
+            reason: "shm directory exposes group or world permission bits (must be 0700)".into(),
+        });
+    }
+    Ok(dir_fd)
+}
+
+fn open_and_unlink_shm_file(dir_fd: &OwnedFd, shm_dir: &Path) -> Result<OwnedFd, CtlError> {
     let pid = std::process::id();
     for _ in 0..16 {
         let seq = SHM_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = shm_dir.join(format!(".owo-shm-{pid}-{seq}.tmp"));
-        let c_path =
-            CString::new(path.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "shm path contains NUL byte".into(),
-            })?;
-        // SAFETY: `c_path` is NUL-terminated; variadic `open(2)` mode uses `c_uint` on Darwin.
-        let raw_fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
+        let name = format!(".owo-shm-{pid}-{seq}.tmp");
+        let c_name = CString::new(name.as_str()).map_err(|_| CtlError::InvalidPath {
+            path: name.clone(),
+            reason: "shm filename contains NUL byte".into(),
+        })?;
+        let raw_fd = loop {
+            // SAFETY: `dir_fd` is a pinned `O_DIRECTORY | O_NOFOLLOW` descriptor; variadic mode uses `c_uint`.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EEXIST) {
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(CtlError::io(format!("open shm {}", path.display()), err));
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                break -1;
+            }
+            return Err(CtlError::io(
+                format!("openat shm {}/{name}", shm_dir.display()),
+                err,
+            ));
+        };
+        if raw_fd < 0 {
+            continue;
         }
         // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively by this call.
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        // Immediately unlink so zero backing path lingers on disk (`v2-master.md` §7.1 #7).
-        // SAFETY: `c_path` is the exact path just created with `O_CREAT | O_EXCL`.
-        if unsafe { libc::unlink(c_path.as_ptr()) } != 0 {
+        // Immediately unlink via `dir_fd` so zero backing path lingers on disk (`v2-master.md` §7.1 #7).
+        // SAFETY: `c_name` is the exact entry just created under `dir_fd` with `O_CREAT | O_EXCL`.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
             return Err(CtlError::io(
-                format!("unlink shm {}", path.display()),
+                format!("unlinkat shm {}/{name}", shm_dir.display()),
                 std::io::Error::last_os_error(),
             ));
         }

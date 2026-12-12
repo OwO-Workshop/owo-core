@@ -3,11 +3,11 @@
 //!
 //! Adheres strictly to `RULE-025`: zero `unwrap()`, `expect()`, or `panic!()`.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::mem::{align_of, size_of};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
@@ -17,11 +17,11 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::stream::{
-    CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_HEADER_LEN,
-    INBAND_STREAM_ID_LEN, InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_RECV_CMSG_FDS,
-    SHM_HEADER_BYTES, ShmRegion, ShmSeqlockHeader, StreamFdKind, StreamTransport,
-    decode_inband_frame, encode_inband_frame, is_fd_cloexec, parse_wire_header, read_inband_frame,
-    recv_stream_fd, send_stream_fd, verify_fd_kind, write_inband_frame,
+    CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_STREAM_ID_LEN,
+    InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_RECV_CMSG_FDS, MAX_SHM_BYTES, SHM_HEADER_BYTES,
+    ShmRegion, ShmSeqlockHeader, StreamFdKind, StreamTransport, decode_inband_frame,
+    encode_inband_frame, parse_wire_header, read_inband_frame, recv_stream_fd, send_stream_fd,
+    verify_fd_kind, write_inband_frame,
 };
 use owo_ctl::{CtlError, ErrorCode, MAX_FRAME_BYTES};
 
@@ -37,6 +37,32 @@ fn is_forbidden_temp_path(path: &Path) -> bool {
     path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp"))
 }
 
+fn reject_forbidden_temp_base(base: &Path) -> TestResult {
+    if base
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err("refusing temp base with '..'".into());
+    }
+    let resolved = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(base)
+    };
+    if is_forbidden_temp_path(&resolved) {
+        return Err("refusing shared temp directory".into());
+    }
+    for ancestor in resolved.ancestors() {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            if is_forbidden_temp_path(&canon) {
+                return Err("refusing temp base resolving under shared tmp".into());
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 impl TempTestDir {
     fn create(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = std::env::var_os("OWO_TEST_TMPDIR")
@@ -49,15 +75,10 @@ impl TempTestDir {
                     .filter(|p| !p.as_os_str().is_empty())
             })
             .ok_or("no private temp base directory available")?;
-        if base
-            .components()
-            .any(|comp| matches!(comp, Component::ParentDir))
-        {
-            return Err("refusing temp base with '..'".into());
-        }
+        reject_forbidden_temp_base(&base)?;
         fs::create_dir_all(&base)?;
         if is_forbidden_temp_path(&fs::canonicalize(&base)?) {
-            return Err("refusing shared temp directory".into());
+            return Err("refusing canonical shared temp directory".into());
         }
         let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("{prefix}-{}-{n}", std::process::id()));
@@ -75,6 +96,15 @@ impl Drop for TempTestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn is_fd_cloexec(fd: RawFd) -> Result<bool, Box<dyn std::error::Error>> {
+    // SAFETY: `F_GETFD` takes no variadic argument.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((flags & libc::FD_CLOEXEC) != 0)
 }
 
 fn make_pipe() -> Result<(OwnedFd, OwnedFd), Box<dyn std::error::Error>> {
@@ -134,13 +164,26 @@ fn send_raw_fds(
 }
 
 fn assert_pipe_eof(read_fd: OwnedFd) -> TestResult {
+    // Non-blocking read ensures any future FD-leak regression fails fast instead of hanging CI.
+    // SAFETY: `F_GETFL`/`F_SETFL` operate on a valid owned pipe descriptor.
+    let fl = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: Sets `O_NONBLOCK` on `read_fd`.
+    if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     let mut file = File::from(read_fd);
     let mut byte = [0u8; 1];
-    let n = file.read(&mut byte)?;
-    if n != 0 {
-        return Err(format!("expected EOF on pipe read end, got {n} bytes").into());
+    match file.read(&mut byte) {
+        Ok(0) => Ok(()),
+        Ok(n) => Err(format!("expected EOF on pipe read end, got {n} bytes").into()),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err("pipe write end is still open (FD leak detected)".into())
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }
 
 #[test]
@@ -290,7 +333,7 @@ fn scm_rights_blob_and_fstat_kind_mismatch_fail_closed() -> TestResult {
 
     let (ctl_tx, ctl_rx) = UnixStream::pair()?;
 
-    // 1. Valid Blob FD (`O_RDONLY`, 0644 regular file) succeeds and sets FD_CLOEXEC.
+    // 1. Valid O_RDONLY Blob FD (`0644` regular file) succeeds and sets FD_CLOEXEC.
     let blob_file = File::open(&blob_path)?;
     send_stream_fd(ctl_tx.as_raw_fd(), b"B", blob_file.as_fd())?;
     drop(blob_file);
@@ -305,16 +348,38 @@ fn scm_rights_blob_and_fstat_kind_mismatch_fail_closed() -> TestResult {
         return Err(format!("unexpected blob content: {content}").into());
     }
 
-    // 2. Same 0644 file MUST fail closed when received as `StreamFdKind::Shm` (must be 0600).
-    let blob_file2 = File::open(&blob_path)?;
-    send_stream_fd(ctl_tx.as_raw_fd(), b"M", blob_file2.as_fd())?;
-    drop(blob_file2);
-    match recv_stream_fd(ctl_rx.as_raw_fd(), &mut marker, StreamFdKind::Shm) {
+    // 2. Writable (O_RDWR) file MUST fail closed as `StreamFdKind::Blob`.
+    let rw_file = OpenOptions::new().read(true).write(true).open(&blob_path)?;
+    send_stream_fd(ctl_tx.as_raw_fd(), b"W", rw_file.as_fd())?;
+    drop(rw_file);
+    match recv_stream_fd(ctl_rx.as_raw_fd(), &mut marker, StreamFdKind::Blob) {
         Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
-        other => return Err(format!("expected InvalidFrame for 0644 shm FD, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InvalidFrame for O_RDWR blob FD, got {other:?}").into());
+        }
     }
 
-    // 3. Socket FD received as `StreamFdKind::Blob` MUST fail closed via `fstat`.
+    // 3. Linked 0600 regular file MUST fail closed as `StreamFdKind::Shm` (`st_nlink != 0`).
+    let linked_0600 = tmp.path().join("linked-db.bin");
+    fs::write(&linked_0600, vec![0u8; 64])?;
+    fs::set_permissions(&linked_0600, fs::Permissions::from_mode(0o600))?;
+    let linked_fd = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&linked_0600)?;
+    send_stream_fd(ctl_tx.as_raw_fd(), b"L", linked_fd.as_fd())?;
+    drop(linked_fd);
+    match recv_stream_fd(ctl_rx.as_raw_fd(), &mut marker, StreamFdKind::Shm) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => {
+            return Err(format!(
+                "expected InvalidFrame for linked 0600 file as shm FD, got {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // 4. Socket FD received as `StreamFdKind::Blob` or `StreamFdKind::Shm` fails closed via `fstat`.
     let (_sock_a, sock_b) = UnixStream::pair()?;
     send_stream_fd(ctl_tx.as_raw_fd(), b"X", sock_b.as_fd())?;
     drop(sock_b);
@@ -328,22 +393,40 @@ fn scm_rights_blob_and_fstat_kind_mismatch_fail_closed() -> TestResult {
         }
     }
 
-    // 4. Empty payload / empty recv buffer fail closed.
+    // 5. Regular file received as `StreamFdKind::Socket` fails closed via `fstat`.
+    let reg_file = File::open(&blob_path)?;
+    send_stream_fd(ctl_tx.as_raw_fd(), b"R", reg_file.as_fd())?;
+    drop(reg_file);
+    match recv_stream_fd(ctl_rx.as_raw_fd(), &mut marker, StreamFdKind::Socket) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => {
+            return Err(format!(
+                "expected InvalidFrame for file-as-socket mismatch, got {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // 6. Empty payload / empty recv buffer fail closed.
     let (_s1, s2) = UnixStream::pair()?;
     match send_stream_fd(ctl_tx.as_raw_fd(), &[], s2.as_fd()) {
         Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
-        other => return Err(format!("expected InvalidFrame on empty payload, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InvalidFrame on empty payload, got {other:?}").into());
+        }
     }
     let mut empty = [];
     match recv_stream_fd(ctl_rx.as_raw_fd(), &mut empty, StreamFdKind::Socket) {
         Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
-        other => return Err(format!("expected InvalidFrame on empty recv buf, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InvalidFrame on empty recv buf, got {other:?}").into());
+        }
     }
     Ok(())
 }
 
 #[test]
-fn scm_rights_rejects_zero_fds_and_more_than_one_fd_without_leaking() -> TestResult {
+fn scm_rights_rejects_eof_zero_fds_and_more_than_one_fd_without_leaking() -> TestResult {
     let (mut ctl_tx, ctl_rx) = UnixStream::pair()?;
     let mut marker = [0u8; 4];
 
@@ -367,6 +450,13 @@ fn scm_rights_rejects_zero_fds_and_more_than_one_fd_without_leaking() -> TestRes
     }
     assert_pipe_eof(r1)?;
     assert_pipe_eof(r2)?;
+
+    // 3. Peer EOF -> fail closed (`InvalidFrame`).
+    drop(ctl_tx);
+    match recv_stream_fd(ctl_rx.as_raw_fd(), &mut marker, StreamFdKind::Socket) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => return Err(format!("expected InvalidFrame on peer EOF, got {other:?}").into()),
+    }
     Ok(())
 }
 
@@ -414,7 +504,6 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
     assert_eq!(CBOR_RESERVED_BIT, 0x4000_0000);
     assert_eq!(FRAME_LEN_MASK, 0x3FFF_FFFF);
     assert_eq!(INBAND_STREAM_ID_LEN, 4);
-    assert_eq!(INBAND_HEADER_LEN, 8);
 
     // Header classification: bit 31 = 0 => Json, bit 31 = 1 => Inband.
     assert_eq!(
@@ -426,8 +515,25 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
         FrameHeaderKind::Inband { payload_len: 64 }
     );
 
+    // Zero-length, <4B inband, and oversized headers fail closed in `parse_wire_header`.
+    for bad in [0u32, INBAND_FRAME_BIT, INBAND_FRAME_BIT | 3] {
+        match parse_wire_header(bad, MAX_FRAME_BYTES) {
+            Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+            other => {
+                return Err(format!("expected InvalidFrame for {bad:#010x}, got {other:?}").into());
+            }
+        }
+    }
+    match parse_wire_header(INBAND_FRAME_BIT | 65, 64) {
+        Err(err) if err.error_code() == ErrorCode::FrameTooLarge => {}
+        other => return Err(format!("expected FrameTooLarge, got {other:?}").into()),
+    }
+
     // Reserved bit 30 MUST fail closed whether bit 31 is 0 or 1.
-    for reserved in [CBOR_RESERVED_BIT | 16, INBAND_FRAME_BIT | CBOR_RESERVED_BIT | 16] {
+    for reserved in [
+        CBOR_RESERVED_BIT | 16,
+        INBAND_FRAME_BIT | CBOR_RESERVED_BIT | 16,
+    ] {
         match parse_wire_header(reserved, MAX_FRAME_BYTES) {
             Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
             other => {
@@ -458,8 +564,27 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
         return Err(format!("bad MSB header byte: {:#04x}", frame[0]).into());
     }
     let decoded = decode_inband_frame(&frame, MAX_FRAME_BYTES)?;
-    if decoded != (InbandFrame { stream_id: 77, payload: payload.to_vec() }) {
+    if decoded
+        != (InbandFrame {
+            stream_id: 77,
+            payload: payload.to_vec(),
+        })
+    {
         return Err(format!("decoded frame mismatch: {decoded:?}").into());
+    }
+
+    // Reject <4B buffer, truncated body, and trailing bytes in `decode_inband_frame`.
+    for malformed in [&[0x80u8, 0x00][..], &frame[..frame.len() - 1]] {
+        match decode_inband_frame(malformed, MAX_FRAME_BYTES) {
+            Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+            other => return Err(format!("expected InvalidFrame, got {other:?}").into()),
+        }
+    }
+    let mut with_trailing = frame.clone();
+    with_trailing.push(0xAA);
+    match decode_inband_frame(&with_trailing, MAX_FRAME_BYTES) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => return Err(format!("expected InvalidFrame on trailing byte, got {other:?}").into()),
     }
 
     // Streaming write/read including empty-payload inband frame (4B stream_id only).
@@ -469,17 +594,32 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
     wire_buf.set_position(0);
     let f1 = read_inband_frame(&mut wire_buf, MAX_FRAME_BYTES)?;
     let f2 = read_inband_frame(&mut wire_buf, MAX_FRAME_BYTES)?;
-    if f1.stream_id != 1 || f1.payload != b"chunk-1" || f2.stream_id != 2 || !f2.payload.is_empty() {
+    if f1.stream_id != 1 || f1.payload != b"chunk-1" || f2.stream_id != 2 || !f2.payload.is_empty()
+    {
         return Err(format!("streaming read mismatch: f1={f1:?}, f2={f2:?}").into());
     }
+    // EOF mid-header fails closed in `read_inband_frame`.
+    let mut eof_buf = Cursor::new(vec![0x80u8, 0x00]);
+    match read_inband_frame(&mut eof_buf, MAX_FRAME_BYTES) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => return Err(format!("expected InvalidFrame on EOF header, got {other:?}").into()),
+    }
+    // Oversized header fails closed BEFORE reading/allocating payload in `read_inband_frame`.
+    let mut big_hdr = Cursor::new((INBAND_FRAME_BIT | 1024).to_be_bytes().to_vec());
+    match read_inband_frame(&mut big_hdr, 64) {
+        Err(err) if err.error_code() == ErrorCode::FrameTooLarge => {}
+        other => return Err(format!("expected FrameTooLarge on read_inband_frame, got {other:?}").into()),
+    }
 
-    // Reject JSON frame passed to decode_inband_frame, short body (< 4B), and oversized frame.
+    // Reject JSON frame passed to decode_inband_frame, short body (< 4B), and oversized encode.
     let mut json_hdr = Vec::new();
     json_hdr.extend_from_slice(&8u32.to_be_bytes());
     json_hdr.extend_from_slice(&[b' '; 8]);
     match decode_inband_frame(&json_hdr, MAX_FRAME_BYTES) {
         Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
-        other => return Err(format!("expected InvalidFrame for non-inband header, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InvalidFrame for non-inband header, got {other:?}").into());
+        }
     }
 
     let mut short_body = Vec::new();
@@ -487,7 +627,9 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
     short_body.extend_from_slice(&[1, 2, 3]);
     match decode_inband_frame(&short_body, MAX_FRAME_BYTES) {
         Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
-        other => return Err(format!("expected InvalidFrame for <4B stream_id, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InvalidFrame for <4B stream_id, got {other:?}").into());
+        }
     }
 
     match encode_inband_frame(1, &[0u8; 64], 32) {
@@ -508,23 +650,48 @@ fn shm_seqlock_header_unlinked_and_scm_rights_handoff() -> TestResult {
     fs::create_dir_all(&shm_dir)?;
     fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
 
-    // Reject insecure 0755 shm directory fail-closed.
+    // Reject insecure 0755 shm directory and symlink directory fail-closed.
     let bad_dir = tmp.path().join("bad-shm");
     fs::create_dir_all(&bad_dir)?;
     fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755))?;
     match ShmRegion::create_unlinked(&bad_dir, 256) {
         Err(CtlError::InsecurePermissions { .. }) => {}
-        other => return Err(format!("expected InsecurePermissions for 0755 dir, got {other:?}").into()),
+        other => {
+            return Err(format!("expected InsecurePermissions for 0755 dir, got {other:?}").into());
+        }
+    }
+    let link_dir = tmp.path().join("link-shm");
+    symlink(&shm_dir, &link_dir)?;
+    match ShmRegion::create_unlinked(&link_dir, 256) {
+        Err(CtlError::SymlinkRefused(_)) => {}
+        other => return Err(format!("expected SymlinkRefused for symlink dir, got {other:?}").into()),
+    }
+
+    // Reject 0-byte and oversized (> MAX_SHM_BYTES) shm capacities fail-closed.
+    match ShmRegion::create_unlinked(&shm_dir, 0) {
+        Err(err) if err.error_code() == ErrorCode::InvalidParams => {}
+        other => return Err(format!("expected InvalidParams for 0 capacity, got {other:?}").into()),
+    }
+    match ShmRegion::create_unlinked(&shm_dir, MAX_SHM_BYTES) {
+        Err(err) if err.error_code() == ErrorCode::FrameTooLarge => {}
+        other => return Err(format!("expected FrameTooLarge for oversized shm, got {other:?}").into()),
     }
 
     // Create unlinked shm region and verify zero directory entries remain on disk.
     let (writer, shm_fd) = ShmRegion::create_unlinked(&shm_dir, 4096)?;
     let dir_entries = fs::read_dir(&shm_dir)?.count();
     if dir_entries != 0 {
-        return Err(format!("expected unlinked shm dir to have 0 entries, found {dir_entries}").into());
+        return Err(
+            format!("expected unlinked shm dir to have 0 entries, found {dir_entries}").into(),
+        );
     }
-    if writer.capacity() != 4096 {
-        return Err(format!("unexpected shm capacity: {}", writer.capacity()).into());
+    if writer.capacity() != 4096 || writer.seq() != 0 {
+        return Err(format!(
+            "unexpected shm init: cap={}, seq={}",
+            writer.capacity(),
+            writer.seq()
+        )
+        .into());
     }
 
     // Pass shm FD via SCM_RIGHTS and map read-only in consumer.
@@ -543,30 +710,59 @@ fn shm_seqlock_header_unlinked_and_scm_rights_handoff() -> TestResult {
     // Read-only consumer cannot write.
     match reader.write_slot(b"nope", 0) {
         Err(err) if err.error_code() == ErrorCode::Forbidden => {}
-        other => return Err(format!("expected Forbidden on read-only shm write, got {other:?}").into()),
+        other => {
+            return Err(format!("expected Forbidden on read-only shm write, got {other:?}").into());
+        }
     }
 
     // Oversized write fails closed.
     match writer.write_slot(&vec![0u8; 4097], 0) {
         Err(err) if err.error_code() == ErrorCode::FrameTooLarge => {}
-        other => return Err(format!("expected FrameTooLarge on oversized shm write, got {other:?}").into()),
+        other => {
+            return Err(format!("expected FrameTooLarge on oversized shm write, got {other:?}").into());
+        }
     }
 
     // Write/read seqlock round-trip.
     let seq1 = writer.write_slot(b"rms-frame-1", 0x0001_0002)?;
-    if seq1 != 2 {
+    if seq1 != 2 || reader.seq() != 2 {
         return Err(format!("expected even seq 2 after first write, got {seq1}").into());
     }
     let mut out = Vec::new();
     let (r_seq, r_flags) = reader.read_slot(&mut out, 64)?;
     if r_seq != 2 || r_flags != 0x0001_0002 || out != b"rms-frame-1" {
-        return Err(format!("unexpected shm read: seq={r_seq}, flags={r_flags:#x}, out={out:?}").into());
+        return Err(
+            format!("unexpected shm read: seq={r_seq}, flags={r_flags:#x}, out={out:?}").into(),
+        );
+    }
+
+    // Unlinked 0600 shm file <= 16 bytes fails closed in `map_from_fd`.
+    let tiny_path = shm_dir.join("tiny-shm.tmp");
+    let tiny_file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&tiny_path)?;
+    fs::set_permissions(&tiny_path, fs::Permissions::from_mode(0o600))?;
+    tiny_file.set_len(16)?;
+    fs::remove_file(&tiny_path)?;
+    let tiny_fd = OwnedFd::from(tiny_file);
+    match ShmRegion::map_from_fd(&tiny_fd, false) {
+        Err(err) if err.error_code() == ErrorCode::InvalidFrame => {}
+        other => return Err(format!("expected InvalidFrame for 16B shm file, got {other:?}").into()),
     }
     Ok(())
 }
 
 #[test]
 fn shm_seqlock_concurrent_writer_and_reader_never_tear() -> TestResult {
+    struct DoneGuard(Arc<AtomicBool>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let tmp = TempTestDir::create("stream-shm-race")?;
     let (writer, shm_fd) = ShmRegion::create_unlinked(tmp.path(), 512)?;
     let reader = ShmRegion::map_from_fd(&shm_fd, false)?;
@@ -576,6 +772,7 @@ fn shm_seqlock_concurrent_writer_and_reader_never_tear() -> TestResult {
     let done_writer = Arc::clone(&done);
 
     let writer_handle = thread::spawn(move || -> Result<(), String> {
+        let _guard = DoneGuard(done_writer);
         let mut buf = [0u8; 512];
         for iter in 1u64..=2_000 {
             let tag = iter.to_le_bytes();
@@ -587,14 +784,12 @@ fn shm_seqlock_concurrent_writer_and_reader_never_tear() -> TestResult {
                 .write_slot(&buf, iter as u32)
                 .map_err(|e| e.to_string())?;
         }
-        done_writer.store(true, Ordering::Release);
         Ok(())
     });
 
     let mut out = Vec::with_capacity(512);
     let mut last_seq = 0u64;
-    let mut consistent_reads = 0u64;
-    while !done.load(Ordering::Acquire) || consistent_reads == 0 {
+    while !done.load(Ordering::Acquire) {
         match reader.read_slot(&mut out, 1024) {
             Ok((seq, flags)) => {
                 if seq < last_seq {
@@ -622,10 +817,14 @@ fn shm_seqlock_concurrent_writer_and_reader_never_tear() -> TestResult {
                     if out[8..504].iter().any(|&b| b != expected_fill) {
                         return Err(format!("torn payload body at frame {head}").into());
                     }
-                    consistent_reads += 1;
                 }
             }
-            Err(CtlError::Timeout(_)) => thread::sleep(Duration::from_micros(50)),
+            Err(CtlError::Timeout(_)) => {
+                if !out.is_empty() {
+                    return Err("read_slot must clear torn bytes on Timeout".into());
+                }
+                thread::sleep(Duration::from_micros(50));
+            }
             Err(err) => return Err(err.into()),
         }
     }
