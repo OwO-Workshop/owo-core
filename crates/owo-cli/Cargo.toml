@@ -6,6 +6,10 @@ license.workspace = true
 description = "Thin owo CLI wrapper over owod.sock (zero direct SQLite dependency)"
 publish = false
 
+[lib]
+name = "owo_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "owo"
 path = "src/main.rs"

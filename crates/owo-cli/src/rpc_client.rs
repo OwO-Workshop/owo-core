@@ -1,0 +1,630 @@
+//! Thin `owod.sock` RPC client wrapper for `owo-cli` (zero `rusqlite` dependency).
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use owo_ctl::{
+    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, FEATURE_RPC_CANCEL, HelloParams,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PeerAuthPolicy, PeerRole, ServiceCallParams, is_valid_service_id, resolve_socket_path,
+    validate_third_party_service_id,
+};
+use serde_json::{Map, Value};
+
+/// Default socket I/O timeout exceeding the `30_000 ms` maximum `ServiceCallParams` budget.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(32);
+
+/// Canonical `owod` config KV key storing the sorted array of explicitly enabled third-party
+/// plugin IDs (`plugins.enabled`, avoiding `ConfigStore` secret-substring rejections on IDs like
+/// `token-counter`).
+pub const PLUGINS_ENABLED_CONFIG_KEY: &str = "plugins.enabled";
+
+/// Legacy per-plugin config key prefix still accepted on read (`plugins.<id>.enabled`).
+const LEGACY_PLUGIN_KEY_PREFIX: &str = "plugins.";
+const LEGACY_PLUGIN_KEY_SUFFIX: &str = ".enabled";
+
+/// Maximum non-response frames tolerated while waiting for a single RPC reply.
+pub const MAX_INTERLEAVED_FRAMES: usize = 64;
+
+/// Maximum buffered async notification method names retained per client session (drop-oldest).
+const MAX_BUFFERED_NOTIFICATIONS: usize = 128;
+
+/// Typed errors returned by `owo-cli` RPC, dynamic dispatch, capture, and MCP layers.
+#[derive(Debug)]
+pub enum RpcError {
+    Ctl(CtlError),
+    ServiceNotFound {
+        service_id: String,
+    },
+    ServiceOffline {
+        service_id: String,
+    },
+    CommandNotFound {
+        service_id: String,
+        action: String,
+        available: Vec<String>,
+    },
+    InvalidArgument(String),
+    Protocol(String),
+}
+
+impl RpcError {
+    /// Formats a 3-part plain-English error (`Error` / `Cause` / `Fix`) per `CHARTER.md` §1.3.
+    #[must_use]
+    pub fn format_three_part(&self) -> String {
+        match self {
+            Self::Ctl(err) => {
+                let fix = match err {
+                    CtlError::Io { .. } => {
+                        "Verify `owod` is running (try `owo daemon status` or `owo doctor --fix`)."
+                    }
+                    CtlError::HandshakeRequired | CtlError::UnsupportedVersion(_) => {
+                        "Restart or upgrade `owod` so it speaks `owo-ctl` v2.0.0."
+                    }
+                    CtlError::PeerAuth(_) => {
+                        "Check socket ownership (`0700` dir, `0600` `owod.sock`) and run `owo doctor --fix`."
+                    }
+                    CtlError::Remote(remote) => match remote.code {
+                        ErrorCode::MethodNotFound => {
+                            "Run `owo <service> --help` or `owo mcp --list-tools` to inspect supported methods."
+                        }
+                        ErrorCode::Unavailable => {
+                            "Start the target service or inspect `owod` logs before retrying."
+                        }
+                        _ => "Check the command arguments and retry.",
+                    },
+                    _ => "Inspect `owod` status or run `owo doctor` for diagnostics.",
+                };
+                format!("Error: RPC call failed.\nCause: {err}\nFix: {fix}")
+            }
+            Self::ServiceNotFound { service_id } => format!(
+                "Error: Service '{service_id}' was not found.\nCause: No registered service with ID '{service_id}' is advertised by `owod`.\nFix: Ensure the service is installed and connected to `owod.sock`."
+            ),
+            Self::ServiceOffline { service_id } => format!(
+                "Error: Service '{service_id}' is offline.\nCause: The service manifest is registered, but no live process is connected to `owod`.\nFix: Start '{service_id}' and retry."
+            ),
+            Self::CommandNotFound {
+                service_id,
+                action,
+                available,
+            } => {
+                let avail_str = if available.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    available.join(", ")
+                };
+                format!(
+                    "Error: Command '{service_id}.{action}' is not advertised.\nCause: Service '{service_id}' does not declare action '{action}' in its AbilityManifest.\nFix: Use one of the advertised actions: {avail_str}."
+                )
+            }
+            Self::InvalidArgument(msg) => format!(
+                "Error: Invalid CLI argument.\nCause: {msg}\nFix: Pass valid arguments and run `owo --help` for usage."
+            ),
+            Self::Protocol(msg) => format!(
+                "Error: Control-plane protocol violation.\nCause: {msg}\nFix: Verify `owod` and service versions match `owo-ctl` v2.0.0."
+            ),
+        }
+    }
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_three_part())
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+impl From<CtlError> for RpcError {
+    fn from(value: CtlError) -> Self {
+        Self::Ctl(value)
+    }
+}
+
+/// Validates a third-party plugin identifier (rejecting invalid slugs, `_`, and reserved
+/// `owo`/`owod`/`owo-*` IDs) before persisting opt-in policy.
+pub fn validate_plugin_id(plugin_id: &str) -> Result<(), RpcError> {
+    validate_third_party_service_id(plugin_id)?;
+    Ok(())
+}
+
+/// Builds canonical `owo-ctl` v2 `HelloParams` for the `owo` CLI client.
+#[must_use]
+pub fn default_hello_params() -> HelloParams {
+    let pid = std::process::id().max(1);
+    HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("owo-cli-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "config.get".into(), "config.set".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    }
+}
+
+/// Thin synchronous RPC client over `owod.sock` wrapping [`owo_ctl::CtlClient`].
+pub struct RpcClient<S> {
+    client: CtlClient<S>,
+    notifications: VecDeque<String>,
+    /// Set on stream timeout/framing errors so late responses can never desync later calls.
+    poisoned: bool,
+}
+
+impl RpcClient<UnixStream> {
+    /// Connects to the default resolved `owod.sock` path and completes the v2 `hello` handshake.
+    pub fn connect_default() -> Result<Self, RpcError> {
+        let path = resolve_socket_path()?;
+        Self::connect(&path, DEFAULT_RPC_TIMEOUT)
+    }
+
+    /// Connects to `path` with default fail-closed peer authentication and completes `hello`.
+    pub fn connect(path: &Path, timeout: Duration) -> Result<Self, RpcError> {
+        let client = CtlClient::connect(path, timeout)?;
+        Self::from_client_with_handshake(client, &default_hello_params())
+    }
+
+    /// Connects to `path` with an explicit [`PeerAuthPolicy`] and completes `hello`.
+    pub fn connect_with_policy(
+        path: &Path,
+        timeout: Duration,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, RpcError> {
+        let client = CtlClient::connect_with_policy(path, timeout, policy)?;
+        Self::from_client_with_handshake(client, &default_hello_params())
+    }
+}
+
+impl<S: Read + Write> RpcClient<S> {
+    /// Executes the mandatory frame #1 `hello` handshake on `client` and wraps it.
+    pub fn from_client_with_handshake(
+        mut client: CtlClient<S>,
+        hello: &HelloParams,
+    ) -> Result<Self, RpcError> {
+        let _ = client.handshake(hello)?;
+        Ok(Self {
+            client,
+            notifications: VecDeque::new(),
+            poisoned: false,
+        })
+    }
+
+    /// Drains notification method names observed while awaiting RPC responses.
+    pub fn drain_notifications(&mut self) -> Vec<String> {
+        self.notifications.drain(..).collect()
+    }
+
+    /// Sends a synchronous RPC request, answering interleaved `Ping` frames and buffering
+    /// valid monotonic `Notify` methods until the matching response arrives.
+    pub fn call_raw(
+        &mut self,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        if self.poisoned {
+            return Err(RpcError::Protocol(
+                "RPC stream was desynchronized by an earlier timeout or framing error; reconnect required"
+                    .to_owned(),
+            ));
+        }
+        let req_id = self.client.send_request(method, params)?;
+        for _ in 0..=MAX_INTERLEAVED_FRAMES {
+            let env = match self.client.recv_envelope() {
+                Ok(env) => env,
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(RpcError::Ctl(err));
+                }
+            };
+            match env {
+                Envelope::ResOk { id, result } if id == req_id => return Ok(result),
+                Envelope::ResErr { id, error } if id == req_id => {
+                    return Err(RpcError::Ctl(CtlError::Remote(error)));
+                }
+                Envelope::Ping { ts_ms } => {
+                    if let Err(err) = self.client.send_pong(ts_ms) {
+                        self.poisoned = true;
+                        return Err(RpcError::Ctl(err));
+                    }
+                }
+                Envelope::Pong { .. } => {}
+                Envelope::Notify { method, seq, .. } => {
+                    let accepted = match (self.client.hub_epoch(), seq) {
+                        (Some(epoch), Some(s)) => self.client.observe_notify_seq(epoch, s),
+                        _ => true,
+                    };
+                    if accepted {
+                        if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
+                            let _ = self.notifications.pop_front();
+                        }
+                        self.notifications.push_back(method);
+                    }
+                }
+                other => {
+                    self.poisoned = true;
+                    return Err(RpcError::Protocol(format!(
+                        "unexpected envelope while awaiting response for id {req_id}: {other:?}"
+                    )));
+                }
+            }
+        }
+        self.poisoned = true;
+        Err(RpcError::Protocol(format!(
+            "exceeded {MAX_INTERLEAVED_FRAMES} interleaved frames awaiting response for id {req_id}"
+        )))
+    }
+
+    /// Calls `service.discover` (falling back once to `abilities.get` only on `METHOD_NOT_FOUND`)
+    /// and validates the returned product abilities records.
+    pub fn service_discover(
+        &mut self,
+        service_id: Option<&str>,
+        include_offline: bool,
+    ) -> Result<AbilitiesGetResult, RpcError> {
+        let req = AbilitiesGetParams {
+            service_id: service_id.map(str::to_owned),
+            include_offline,
+        };
+        req.validate()?;
+        let params = into_json_object(serde_json::to_value(&req), "service.discover")?;
+
+        let raw_map = match self.call_raw("service.discover", params.clone()) {
+            Ok(map) => map,
+            Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                if err.code == ErrorCode::MethodNotFound =>
+            {
+                self.call_raw("abilities.get", params)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        parse_abilities_result(raw_map)
+    }
+
+    /// Validates and executes a `service.call` RPC over `owod.sock`.
+    pub fn service_call(
+        &mut self,
+        params: &ServiceCallParams,
+    ) -> Result<Map<String, Value>, RpcError> {
+        params.validate()?;
+        let map = into_json_object(serde_json::to_value(params), "service.call")?;
+        self.call_raw("service.call", map)
+    }
+
+    /// Dynamically discovers `<service_id>` via `service.discover`, verifies the action is
+    /// advertised in its `AbilityManifest`, and dispatches via `service.call`.
+    pub fn dispatch_dynamic(
+        &mut self,
+        service_id: &str,
+        raw_action: &str,
+        arguments: Map<String, Value>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        if !is_valid_service_id(service_id) {
+            return Err(RpcError::InvalidArgument(format!(
+                "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
+            )));
+        }
+        if raw_action.is_empty() {
+            return Err(RpcError::InvalidArgument(
+                "missing command action name".to_owned(),
+            ));
+        }
+
+        let discovered = self.service_discover(Some(service_id), true)?;
+        let Some(product) = discovered
+            .products
+            .iter()
+            .find(|p| p.service_id == service_id)
+        else {
+            return Err(RpcError::ServiceNotFound {
+                service_id: service_id.to_owned(),
+            });
+        };
+        if !product.online {
+            return Err(RpcError::ServiceOffline {
+                service_id: service_id.to_owned(),
+            });
+        }
+
+        let normalized = raw_action.replace('-', "_");
+        let prefix = format!("{service_id}.");
+        let mut available = Vec::new();
+        let mut resolved_action = None;
+
+        for cmd in &product.abilities.commands {
+            let Some(act) = cmd.name.strip_prefix(&prefix) else {
+                continue;
+            };
+            available.push(act.to_owned());
+            if act == raw_action || act == normalized {
+                resolved_action = Some(act.to_owned());
+            }
+        }
+
+        let Some(action) = resolved_action else {
+            available.sort();
+            return Err(RpcError::CommandNotFound {
+                service_id: service_id.to_owned(),
+                action: raw_action.to_owned(),
+                available,
+            });
+        };
+
+        let call = ServiceCallParams {
+            service_id: service_id.to_owned(),
+            action,
+            arguments,
+            timeout_ms,
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        self.service_call(&call)
+    }
+
+    /// Queries `owod` via `config.get` for explicitly enabled third-party plugins.
+    ///
+    /// Uses v2 KV `{"key": "plugins.enabled"}` first (matching `owod` `ConfigGetWireParams`
+    /// without fetching all of `config_kv`), falling back once to legacy
+    /// `ConfigGetParams { file: "owo.toml" }` if the peer rejects KV params with `INVALID_PARAMS`.
+    pub fn get_enabled_plugins(&mut self) -> Result<BTreeSet<String>, RpcError> {
+        let mut kv_params = Map::new();
+        kv_params.insert(
+            "key".to_owned(),
+            Value::String(PLUGINS_ENABLED_CONFIG_KEY.to_owned()),
+        );
+        let raw = match self.call_raw("config.get", kv_params) {
+            Ok(map) => map,
+            Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                if err.code == ErrorCode::InvalidParams =>
+            {
+                let legacy = ConfigGetParams {
+                    file: "owo.toml".to_owned(),
+                };
+                legacy.validate()?;
+                let legacy_map = into_json_object(serde_json::to_value(&legacy), "config.get")?;
+                self.call_raw("config.get", legacy_map)?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(extract_enabled_plugins(&raw))
+    }
+
+    /// Persists explicit opt-in (`true`) or opt-out (`false`) for a third-party plugin via
+    /// `config.set` over `owod.sock` (`plugins.enabled` sorted `StringArray`, zero `rusqlite`).
+    pub fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<Map<String, Value>, RpcError> {
+        validate_plugin_id(plugin_id)?;
+        let mut current = self.get_enabled_plugins()?;
+        if enabled {
+            current.insert(plugin_id.to_owned());
+        } else {
+            current.remove(plugin_id);
+        }
+        let values: Vec<Value> = current.into_iter().map(Value::String).collect();
+        let params = ConfigSetParams {
+            entries: vec![ConfigSetEntry {
+                key: PLUGINS_ENABLED_CONFIG_KEY.to_owned(),
+                value: Value::Array(values),
+                extra: Map::new(),
+            }],
+            client_id: self.client.client_id().map(str::to_owned),
+            ..Default::default()
+        };
+        params.validate()?;
+        let map = into_json_object(serde_json::to_value(&params), "config.set")?;
+        self.call_raw("config.set", map)
+    }
+}
+
+/// Converts a `serde_json::to_value` result into a JSON object map without requiring direct `serde`.
+pub(crate) fn into_json_object(
+    res: Result<Value, serde_json::Error>,
+    label: &str,
+) -> Result<Map<String, Value>, RpcError> {
+    let json_val = res.map_err(|err| RpcError::Protocol(format!("serialize {label}: {err}")))?;
+    match json_val {
+        Value::Object(map) => Ok(map),
+        _ => Err(RpcError::Protocol(format!(
+            "{label} params did not serialize to a JSON object"
+        ))),
+    }
+}
+
+/// Parses CLI arguments into a JSON object map for `owo <svc> <cmd>`.
+///
+/// Supports `--json '{"k":"v"}'`, `--key value`, `--key=value`, `key=value`, and boolean `--flag`.
+pub fn parse_cli_arguments(args: &[String]) -> Result<Map<String, Value>, RpcError> {
+    let mut out = Map::new();
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            let Some(raw) = args.get(idx + 1) else {
+                return Err(RpcError::InvalidArgument(
+                    "--json requires a JSON object argument".to_owned(),
+                ));
+            };
+            let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                RpcError::InvalidArgument(format!("invalid JSON passed to --json: {err}"))
+            })?;
+            let Value::Object(obj) = parsed else {
+                return Err(RpcError::InvalidArgument(
+                    "--json payload must be a JSON object".to_owned(),
+                ));
+            };
+            for (k, v) in obj {
+                out.insert(k, v);
+            }
+            idx += 2;
+        } else if let Some(rest) = arg.strip_prefix("--") {
+            if rest.is_empty() {
+                return Err(RpcError::InvalidArgument(
+                    "empty '--' flag is not supported".to_owned(),
+                ));
+            }
+            if let Some((raw_key, raw_val)) = rest.split_once('=') {
+                let key = normalize_arg_key(raw_key)?;
+                out.insert(key, parse_scalar_or_json(raw_val));
+                idx += 1;
+            } else {
+                let key = normalize_arg_key(rest)?;
+                match args.get(idx + 1) {
+                    Some(next) if !next.starts_with("--") => {
+                        out.insert(key, parse_scalar_or_json(next));
+                        idx += 2;
+                    }
+                    _ => {
+                        out.insert(key, Value::Bool(true));
+                        idx += 1;
+                    }
+                }
+            }
+        } else if let Some((raw_key, raw_val)) = arg.split_once('=') {
+            let key = normalize_arg_key(raw_key)?;
+            out.insert(key, parse_scalar_or_json(raw_val));
+            idx += 1;
+        } else {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected positional argument '{arg}' (use key=value, --key value, or --json '{{...}}')"
+            )));
+        }
+    }
+
+    Ok(out)
+}
+
+fn normalize_arg_key(raw: &str) -> Result<String, RpcError> {
+    if raw.is_empty() || raw.len() > 64 {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid argument key '{raw}'"
+        )));
+    }
+    let normalized = raw.replace('-', "_");
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid argument key '{raw}'"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn parse_scalar_or_json(raw: &str) -> Value {
+    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+}
+
+fn parse_abilities_result(mut raw_map: Map<String, Value>) -> Result<AbilitiesGetResult, RpcError> {
+    if !raw_map.contains_key("products") {
+        if let Some(services) = raw_map.remove("services") {
+            raw_map.insert("products".to_owned(), services);
+        }
+    }
+    let result: AbilitiesGetResult = serde_json::from_value(Value::Object(raw_map))
+        .map_err(|err| RpcError::Protocol(format!("invalid service.discover result: {err}")))?;
+    result.validate()?;
+    Ok(result)
+}
+
+fn extract_enabled_plugins(raw: &Map<String, Value>) -> BTreeSet<String> {
+    let mut enabled = BTreeSet::new();
+
+    if let Some(val) = raw.get("value") {
+        collect_enabled_plugin_list(val, &mut enabled);
+    }
+    for container_key in ["entries", "config"] {
+        if let Some(container) = raw.get(container_key) {
+            collect_enabled_from_container(container, &mut enabled);
+        }
+    }
+    collect_enabled_from_map(raw, &mut enabled);
+
+    enabled
+}
+
+fn collect_enabled_from_container(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::Object(map) => collect_enabled_from_map(map, out),
+        Value::Array(items) => {
+            for item in items {
+                if let (Some(key), Some(entry_val)) =
+                    (item.get("key").and_then(Value::as_str), item.get("value"))
+                {
+                    collect_enabled_entry(key, entry_val, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_enabled_from_map(map: &Map<String, Value>, out: &mut BTreeSet<String>) {
+    for (key, val) in map {
+        collect_enabled_entry(key, val, out);
+    }
+}
+
+fn collect_enabled_entry(key: &str, val: &Value, out: &mut BTreeSet<String>) {
+    if key == PLUGINS_ENABLED_CONFIG_KEY {
+        collect_enabled_plugin_list(val, out);
+        return;
+    }
+    if key == "plugins" {
+        if let Some(plugins_obj) = val.as_object() {
+            if let Some(list_val) = plugins_obj.get("enabled") {
+                collect_enabled_plugin_list(list_val, out);
+            }
+            for (plugin_id, plugin_cfg) in plugins_obj {
+                if plugin_cfg.get("enabled") == Some(&Value::Bool(true))
+                    && validate_third_party_service_id(plugin_id).is_ok()
+                {
+                    out.insert(plugin_id.clone());
+                }
+            }
+        }
+        return;
+    }
+    if val == &Value::Bool(true) {
+        if let Some(plugin_id) = key
+            .strip_prefix(LEGACY_PLUGIN_KEY_PREFIX)
+            .and_then(|rest| rest.strip_suffix(LEGACY_PLUGIN_KEY_SUFFIX))
+        {
+            if validate_third_party_service_id(plugin_id).is_ok() {
+                out.insert(plugin_id.to_owned());
+            }
+        }
+    }
+}
+
+fn collect_enabled_plugin_list(val: &Value, out: &mut BTreeSet<String>) {
+    if let Some(items) = val.as_array() {
+        for item in items {
+            if let Some(plugin_id) = item.as_str() {
+                if validate_third_party_service_id(plugin_id).is_ok() {
+                    out.insert(plugin_id.to_owned());
+                }
+            }
+        }
+    }
+}
