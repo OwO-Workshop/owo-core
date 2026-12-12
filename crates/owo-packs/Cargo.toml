@@ -1,0 +1,15 @@
+[package]
+name = "owo-packs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zone B1 zero-network unified pack loader, fail-closed validator, and atomic mkdtemp installer"
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

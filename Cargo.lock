@@ -74,6 +74,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-packs"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-ptyd"
 version = "2.0.0"
 dependencies = [

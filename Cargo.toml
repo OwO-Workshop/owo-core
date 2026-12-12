@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/owo-ctl",
+    "crates/owo-packs",
     "crates/owod",
     "crates/owo-cli",
     "crates/owo-ptyd",
