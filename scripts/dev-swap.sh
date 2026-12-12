@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/dev-swap.sh [--no-sign]
+
+Builds the Cargo workspace with --locked, stages all workspace binaries under
+$HOME/.owo/global/releases/<rev>/ with 0700 permissions, signs them with
+${OWO_DEV_CERT:-OwO Dev} (unless --no-sign is passed), and atomically swaps
+$HOME/.owo/global/releases/current.
+EOF
+}
+
+die() {
+  echo "Error: $1" >&2
+  [ -n "${2:-}" ] && echo "Cause: $2" >&2
+  [ -n "${3:-}" ] && echo "Fix: $3" >&2
+  exit 1
+}
+
+no_sign=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-sign)
+      no_sign=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign or --help."
+      ;;
+  esac
+done
+
+[ -n "${HOME:-}" ] || die "HOME is unset or empty" "cannot resolve \$HOME/.owo/global/releases." "export HOME before running scripts/dev-swap.sh."
+command -v cargo >/dev/null 2>&1 || die "cargo not found" "Rust toolchain is not on PATH." "install Rust and ensure cargo is on PATH."
+command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required to parse cargo build artifacts." "ensure python3 is available on PATH."
+
+# Preserve rustup/cargo homes derived from PATH when HOME is overridden (e.g. temp-HOME tests).
+cargo_bin_dir="$(cd "$(dirname "$(command -v cargo)")" && pwd)"
+inferred_cargo_home="$(dirname "$cargo_bin_dir")"
+if [ "$(basename "$inferred_cargo_home")" = ".cargo" ]; then
+  inferred_user_home="$(dirname "$inferred_cargo_home")"
+  if [ -z "${CARGO_HOME:-}" ] && [ ! -d "$HOME/.cargo" ] && [ -d "$inferred_cargo_home" ]; then
+    export CARGO_HOME="$inferred_cargo_home"
+  fi
+  if [ -z "${RUSTUP_HOME:-}" ] && [ ! -d "$HOME/.rustup" ] && [ -d "$inferred_user_home/.rustup" ]; then
+    export RUSTUP_HOME="$inferred_user_home/.rustup"
+  fi
+fi
+
+dev_cert="${OWO_DEV_CERT:-OwO Dev}"
+if [ "$no_sign" -eq 0 ]; then
+  command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
+  [ -n "$dev_cert" ] || die "OWO_DEV_CERT is empty" "cannot codesign binaries with an empty identity." "set OWO_DEV_CERT or pass --no-sign."
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+releases_dir="$HOME/.owo/global/releases"
+current_link="$releases_dir/current"
+
+if [ -e "$current_link" ] && [ ! -L "$current_link" ]; then
+  die "'$current_link' exists and is not a symlink" "refusing to overwrite a non-symlink release pointer." "move or remove '$current_link' manually, then retry."
+fi
+
+build_output="$(cargo build --workspace --locked --bins --message-format=json-render-diagnostics)"
+
+bin_paths=()
+while IFS= read -r bin_path; do
+  [ -n "$bin_path" ] && bin_paths+=("$bin_path")
+done < <(
+  printf '%s\n' "$build_output" | python3 -c '
+import json, os, sys
+seen = []
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    kinds = msg.get("target", {}).get("kind", [])
+    exe = msg.get("executable")
+    if "bin" in kinds and exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        if exe not in seen:
+            seen.append(exe)
+for exe in sorted(seen):
+    print(exe)
+'
+)
+
+[ "${#bin_paths[@]}" -gt 0 ] || die "no workspace binaries built" "cargo build produced zero executable binary targets." "check Cargo.toml binary targets and retry."
+
+git_sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "dev")"
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+base_rev="${git_sha}-${timestamp}"
+rev="$base_rev"
+
+install -d -m 0700 "$HOME/.owo" "$HOME/.owo/global" "$releases_dir"
+
+suffix=1
+while [ -e "$releases_dir/$rev" ]; do
+  rev="${base_rev}-${suffix}"
+  suffix=$((suffix + 1))
+done
+
+staging_dir="$(mktemp -d "$releases_dir/.staging.XXXXXX")"
+tmp_link_dir=""
+cleanup() {
+  local rc=$?
+  if [ -n "${staging_dir:-}" ]; then
+    rm -rf "$staging_dir"
+  fi
+  if [ -n "${tmp_link_dir:-}" ]; then
+    rm -rf "$tmp_link_dir"
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+
+chmod 0700 "$staging_dir"
+
+for bin_path in "${bin_paths[@]}"; do
+  staged_bin="$staging_dir/$(basename "$bin_path")"
+  install -m 0700 "$bin_path" "$staged_bin"
+  if [ "$no_sign" -eq 0 ]; then
+    if ! codesign --force --sign "$dev_cert" "$staged_bin"; then
+      die "codesign failed for '$(basename "$bin_path")'" "signing identity '$dev_cert' could not sign the binary." "create or unlock '$dev_cert' in Keychain, set OWO_DEV_CERT, or pass --no-sign."
+    fi
+    if ! codesign --verify --strict "$staged_bin"; then
+      die "codesign verification failed for '$(basename "$bin_path")'" "binary signature failed strict verification." "re-check signing identity '$dev_cert' and retry."
+    fi
+  fi
+done
+
+rev_dir="$releases_dir/$rev"
+mv "$staging_dir" "$rev_dir"
+staging_dir=""
+
+tmp_link_dir="$(mktemp -d "$releases_dir/.current.XXXXXX")"
+ln -s "$rev" "$tmp_link_dir/current"
+mv -hf "$tmp_link_dir/current" "$current_link"
+rmdir "$tmp_link_dir"
+tmp_link_dir=""
+
+echo "Staged ${#bin_paths[@]} binaries into $rev_dir (0700)"
+if [ "$no_sign" -eq 0 ]; then
+  echo "Codesigned and verified with '$dev_cert'"
+else
+  echo "Skipped codesigning (--no-sign)"
+fi
+echo "Swapped $current_link -> $rev"
