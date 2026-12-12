@@ -18,15 +18,16 @@ pub mod mcp;
 pub mod rpc_client;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::is_valid_service_id;
-use serde_json::{Value, json};
+use owo_ctl::{CtlError, is_valid_service_id};
+use serde_json::{Map, Value, json};
 
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::{McpServer, is_third_party_plugin};
@@ -37,10 +38,12 @@ pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
     "daemon", "doctor", "update", "rollback", "backup", "restore", "mcp",
 ];
 
-/// Platform `O_NOFOLLOW` flag for symlink-safe file opens without a direct `libc` dependency.
+/// Platform `O_NOFOLLOW` flag for symlink-safe opens without a direct `libc` dependency.
 #[cfg(target_os = "macos")]
 pub(crate) const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+pub(crate) const O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
 pub(crate) const O_NOFOLLOW: i32 = 0x20000;
 
 /// Platform `ELOOP` errno indicating `O_NOFOLLOW` encountered a symbolic link.
@@ -364,7 +367,7 @@ pub(crate) fn write_line<W: Write>(writer: &mut W, text: &str) -> Result<(), Rpc
 }
 
 pub(crate) fn io_err(context: impl Into<String>, source: io::Error) -> RpcError {
-    RpcError::Ctl(owo_ctl::CtlError::Io {
+    RpcError::Ctl(CtlError::Io {
         context: context.into(),
         source,
     })
@@ -399,9 +402,18 @@ pub(crate) fn reject_traversal(path: &Path, label: &str) -> Result<(), RpcError>
 
 /// Validates a manifest relative path matching `owo-component.schema.json#/$defs/safeRelPath`.
 pub(crate) fn validate_safe_rel_path(raw: &str, label: &str) -> Result<PathBuf, RpcError> {
-    if raw.is_empty() || raw.len() > 256 {
+    validate_safe_rel_path_max(raw, 256, label)
+}
+
+/// Validates a normalized relative path up to `max_len` bytes with no traversal or special chars.
+pub(crate) fn validate_safe_rel_path_max(
+    raw: &str,
+    max_len: usize,
+    label: &str,
+) -> Result<PathBuf, RpcError> {
+    if raw.is_empty() || raw.len() > max_len {
         return Err(RpcError::InvalidArgument(format!(
-            "{label} '{raw}' must be 1..=256 bytes"
+            "{label} '{raw}' must be 1..={max_len} bytes"
         )));
     }
     if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") || raw.contains('\\') {
@@ -450,9 +462,7 @@ pub(crate) fn check_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, Rpc
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(RpcError::Ctl(owo_ctl::CtlError::SymlinkRefused(
-                    path.to_path_buf(),
-                )));
+                return Err(RpcError::Ctl(CtlError::SymlinkRefused(path.to_path_buf())));
             }
             Ok(Some(meta))
         }
@@ -498,7 +508,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, RpcError> {
         .open(path)
         .map_err(|err| {
             if err.raw_os_error() == Some(ELOOP_ERRNO) {
-                RpcError::Ctl(owo_ctl::CtlError::SymlinkRefused(path.to_path_buf()))
+                RpcError::Ctl(CtlError::SymlinkRefused(path.to_path_buf()))
             } else {
                 io_err(format!("open '{}'", path.display()), err)
             }
@@ -515,8 +525,75 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, RpcError> {
     Ok(file)
 }
 
+/// Reads a bounded JSON object from a regular `O_NOFOLLOW` file.
+pub(crate) fn read_json_object_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Map<String, Value>, RpcError> {
+    reject_traversal(path, label)?;
+    let file = open_regular_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| io_err(format!("read {label} '{}'", path.display()), err))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(RpcError::Protocol(format!(
+            "{label} '{}' exceeds {max_bytes}-byte limit",
+            path.display()
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
+        RpcError::InvalidArgument(format!("invalid JSON in {label} '{}': {err}", path.display()))
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(RpcError::InvalidArgument(format!(
+            "{label} '{}' must be a JSON object",
+            path.display()
+        ))),
+    }
+}
+
+/// Fsyncs a directory via `O_NOFOLLOW` FD after atomic renames or sidecar unlinks.
+pub(crate) fn fsync_dir(dir: &Path) -> Result<(), RpcError> {
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(dir)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(ELOOP_ERRNO) {
+                RpcError::Ctl(CtlError::SymlinkRefused(dir.to_path_buf()))
+            } else {
+                io_err(format!("open dir for fsync '{}'", dir.display()), err)
+            }
+        })?;
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| io_err(format!("fstat dir '{}'", dir.display()), err))?;
+    if !meta.is_dir() {
+        return Err(RpcError::InvalidArgument(format!(
+            "'{}' is not a directory",
+            dir.display()
+        )));
+    }
+    dir_fd
+        .sync_all()
+        .map_err(|err| io_err(format!("fsync dir '{}'", dir.display()), err))
+}
+
 /// Creates `dir` (recursively) at `0700` if missing, refusing symlinks and tightening drifted perms.
 pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), RpcError> {
+    ensure_dir_internal(dir, true)
+}
+
+/// Creates an external directory (`~/Library/LaunchAgents`, `--out`) at `0700` only if absent,
+/// refusing symlinks without `chmod`ing an already-existing system or user directory.
+pub(crate) fn ensure_external_dir(dir: &Path) -> Result<(), RpcError> {
+    ensure_dir_internal(dir, false)
+}
+
+fn ensure_dir_internal(dir: &Path, tighten_existing: bool) -> Result<(), RpcError> {
     reject_traversal(dir, "directory path")?;
     if check_not_symlink(dir)?.is_none() {
         DirBuilder::new()
@@ -537,18 +614,27 @@ pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), RpcError> {
             dir.display()
         )));
     }
-    if (meta.permissions().mode() & 0o777) != 0o700 {
+    if tighten_existing && (meta.permissions().mode() & 0o777) != 0o700 {
         let dir_fd = OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(dir)
             .map_err(|err| {
                 if err.raw_os_error() == Some(ELOOP_ERRNO) {
-                    RpcError::Ctl(owo_ctl::CtlError::SymlinkRefused(dir.to_path_buf()))
+                    RpcError::Ctl(CtlError::SymlinkRefused(dir.to_path_buf()))
                 } else {
                     io_err(format!("open dir '{}'", dir.display()), err)
                 }
             })?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|err| io_err(format!("fstat dir '{}'", dir.display()), err))?;
+        if !fd_meta.is_dir() {
+            return Err(RpcError::InvalidArgument(format!(
+                "'{}' ceased to be a directory before chmod",
+                dir.display()
+            )));
+        }
         dir_fd
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|err| io_err(format!("chmod 0700 '{}'", dir.display()), err))?;
@@ -569,6 +655,11 @@ pub(crate) fn harden_regular_file_0600(path: &Path) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Returns `true` when `socket_path` exists (non-symlink) and accepts a Unix stream connection.
+pub(crate) fn is_socket_actively_listening(socket_path: &Path) -> bool {
+    matches!(check_not_symlink(socket_path), Ok(Some(_))) && UnixStream::connect(socket_path).is_ok()
+}
+
 pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
@@ -580,14 +671,28 @@ pub(crate) fn unique_tmp_path(base: &Path, tag: &str) -> PathBuf {
     append_suffix(base, &format!(".{tag}.{}.{seq}.tmp", std::process::id()))
 }
 
-pub(crate) struct TempFileGuard {
+/// RAII cleanup guard removing an uncommitted temp file or staging directory on error.
+pub(crate) struct TempPathGuard {
     path: PathBuf,
+    is_dir: bool,
     armed: bool,
 }
 
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+impl TempPathGuard {
+    pub(crate) fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: false,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn dir(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: true,
+            armed: true,
+        }
     }
 
     pub(crate) fn disarm(&mut self) {
@@ -599,62 +704,50 @@ impl TempFileGuard {
     }
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            if self.is_dir {
+                let _ = fs::remove_dir_all(&self.path);
+            } else {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
 
-/// Atomically writes `bytes` to `dest` with `0600` permissions via `O_NOFOLLOW` temp file + `rename`.
-pub(crate) fn write_atomic_0600(dest: &Path, bytes: &[u8], tag: &str) -> Result<(), RpcError> {
+/// Shared atomic `0600` file staging, pre-rename hook, `rename`, and parent directory `fsync`.
+pub(crate) fn stage_and_commit_0600<T, W, B>(
+    dest: &Path,
+    tag: &str,
+    enforce_parent_0700: bool,
+    write_fn: W,
+    before_rename: B,
+) -> Result<T, RpcError>
+where
+    W: FnOnce(&mut File) -> Result<T, RpcError>,
+    B: FnOnce(&Path) -> Result<(), RpcError>,
+{
     reject_traversal(dest, "destination file")?;
-    let _ = check_not_symlink(dest)?;
-    let parent = dest.parent().ok_or_else(|| {
-        RpcError::InvalidArgument(format!("'{}' has no parent directory", dest.display()))
-    })?;
-    ensure_dir_0700(parent)?;
-
-    let mut tmp = TempFileGuard::new(unique_tmp_path(dest, tag));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
-            .open(tmp.path())
-            .map_err(|err| io_err(format!("create '{}'", tmp.path().display()), err))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| io_err(format!("chmod 0600 '{}'", tmp.path().display()), err))?;
-        file.write_all(bytes)
-            .map_err(|err| io_err(format!("write '{}'", tmp.path().display()), err))?;
-        file.sync_all()
-            .map_err(|err| io_err(format!("fsync '{}'", tmp.path().display()), err))?;
+    if let Some(meta) = check_not_symlink(dest)? {
+        if meta.is_dir() {
+            return Err(RpcError::InvalidArgument(format!(
+                "refusing to overwrite directory '{}' with a file",
+                dest.display()
+            )));
+        }
     }
-    fs::rename(tmp.path(), dest).map_err(|err| {
-        io_err(
-            format!("rename '{}' -> '{}'", tmp.path().display(), dest.display()),
-            err,
-        )
-    })?;
-    tmp.disarm();
-    Ok(())
-}
-
-/// Atomically copies regular file `src` to `dest` with `0600` permissions (`O_NOFOLLOW` on both).
-pub(crate) fn copy_atomic_0600(src: &Path, dest: &Path, tag: &str) -> Result<u64, RpcError> {
-    reject_traversal(src, "source file")?;
-    reject_traversal(dest, "destination file")?;
-    let mut reader = open_regular_nofollow(src)?;
-    let _ = check_not_symlink(dest)?;
     let parent = dest.parent().ok_or_else(|| {
         RpcError::InvalidArgument(format!("'{}' has no parent directory", dest.display()))
     })?;
-    ensure_dir_0700(parent)?;
+    if enforce_parent_0700 {
+        ensure_dir_0700(parent)?;
+    } else {
+        ensure_external_dir(parent)?;
+    }
 
-    let mut tmp = TempFileGuard::new(unique_tmp_path(dest, tag));
-    let copied = {
+    let mut tmp = TempPathGuard::file(unique_tmp_path(dest, tag));
+    let outcome = {
         let mut writer = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -665,13 +758,15 @@ pub(crate) fn copy_atomic_0600(src: &Path, dest: &Path, tag: &str) -> Result<u64
         writer
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| io_err(format!("chmod 0600 '{}'", tmp.path().display()), err))?;
-        let n = io::copy(&mut reader, &mut writer)
-            .map_err(|err| io_err(format!("copy '{}' -> '{}'", src.display(), dest.display()), err))?;
+        let res = write_fn(&mut writer)?;
         writer
             .sync_all()
             .map_err(|err| io_err(format!("fsync '{}'", tmp.path().display()), err))?;
-        n
+        res
     };
+
+    before_rename(tmp.path())?;
+
     fs::rename(tmp.path(), dest).map_err(|err| {
         io_err(
             format!("rename '{}' -> '{}'", tmp.path().display(), dest.display()),
@@ -679,31 +774,79 @@ pub(crate) fn copy_atomic_0600(src: &Path, dest: &Path, tag: &str) -> Result<u64
         )
     })?;
     tmp.disarm();
-    Ok(copied)
+    fsync_dir(parent)?;
+    Ok(outcome)
+}
+
+/// Atomically writes `bytes` to `dest` with `0600` perms and `0700` parent enforcement.
+pub(crate) fn write_atomic_0600(dest: &Path, bytes: &[u8], tag: &str) -> Result<(), RpcError> {
+    stage_and_commit_0600(
+        dest,
+        tag,
+        true,
+        |file| {
+            file.write_all(bytes)
+                .map_err(|err| io_err(format!("write '{}'", dest.display()), err))
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Atomically writes `bytes` to `dest` at `0600` without mutating an existing external parent's mode.
+pub(crate) fn write_atomic_0600_external(
+    dest: &Path,
+    bytes: &[u8],
+    tag: &str,
+) -> Result<(), RpcError> {
+    stage_and_commit_0600(
+        dest,
+        tag,
+        false,
+        |file| {
+            file.write_all(bytes)
+                .map_err(|err| io_err(format!("write '{}'", dest.display()), err))
+        },
+        |_| Ok(()),
+    )
+}
+
+/// Atomically copies regular file `src` to `dest` with `0600` permissions (`O_NOFOLLOW` on both).
+pub(crate) fn copy_atomic_0600(
+    src: &Path,
+    dest: &Path,
+    tag: &str,
+    enforce_parent_0700: bool,
+) -> Result<u64, RpcError> {
+    reject_traversal(src, "source file")?;
+    let mut reader = open_regular_nofollow(src)?;
+    stage_and_commit_0600(
+        dest,
+        tag,
+        enforce_parent_0700,
+        |writer| {
+            io::copy(&mut reader, writer)
+                .map_err(|err| io_err(format!("copy '{}' -> '{}'", src.display(), dest.display()), err))
+        },
+        |_| Ok(()),
+    )
 }
 
 /// Removes stale SQLite `-wal` and `-shm` sidecar files for `db_path`, refusing symlinks.
-pub(crate) fn remove_sqlite_sidecars(db_path: &Path) -> Result<(), RpcError> {
+/// Returns `true` if any sidecar was removed.
+pub(crate) fn remove_sqlite_sidecars(db_path: &Path) -> Result<bool, RpcError> {
+    let mut removed = false;
     for suffix in ["-wal", "-shm"] {
         let sidecar = append_suffix(db_path, suffix);
         if check_not_symlink(&sidecar)?.is_some() {
             fs::remove_file(&sidecar)
                 .map_err(|err| io_err(format!("remove stale '{}'", sidecar.display()), err))?;
+            removed = true;
         }
     }
-    Ok(())
-}
-
-/// Validates a `service_id` strictly matching `CHARTER.md` §10.1 (`^[a-z0-9][a-z0-9-]{0,31}$`, no `_`).
-pub(crate) fn is_strict_v2_service_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > 32 {
-        return false;
+    if removed {
+        if let Some(parent) = db_path.parent() {
+            fsync_dir(parent)?;
+        }
     }
-    let bytes = id.as_bytes();
-    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    Ok(removed)
 }

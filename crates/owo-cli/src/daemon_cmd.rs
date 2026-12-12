@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::rpc_client::RpcError;
 use crate::{
-    check_not_symlink, ensure_dir_0700, io_err, reject_traversal, resolve_owo_home,
-    write_atomic_0600, write_pretty_json,
+    check_not_symlink, ensure_external_dir, io_err, reject_traversal, resolve_owo_home,
+    write_atomic_0600_external, write_pretty_json,
 };
 
 /// Canonical `launchd` LaunchAgent label for `owod`.
@@ -22,9 +22,6 @@ pub const OWOD_LAUNCHD_LABEL: &str = "dev.owo.owod";
 
 /// Legacy v1 `launchd` LaunchAgent label cleaned up automatically on `owo daemon install`.
 pub const LEGACY_CONTROL_UI_LABEL: &str = "dev.owo.control-ui";
-
-/// LaunchAgent socket stanza name matching `owod` `from_launchd_fd()` socket handoff.
-pub const OWOD_LAUNCHD_SOCKET_NAME: &str = "owod_sock";
 
 /// Parsed subcommand for `owo daemon`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +190,11 @@ pub fn parse_daemon_args(args: &[String]) -> Result<DaemonAction, RpcError> {
     }
 }
 
-/// Renders the canonical macOS LaunchAgent plist XML for `owod` with `0600` socket handoff.
+/// Renders the canonical macOS LaunchAgent plist XML for `owod serve --socket <sock>`.
+///
+/// Emits `ProgramArguments` matching `crates/owod/src/main.rs::parse_args` (`serve --socket`)
+/// and omits a pre-bound `Sockets` stanza because `owod` binds `owod.sock` directly unless an
+/// explicit `--launchd-fd <N>` is passed.
 pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
     validate_label(&env.label)?;
     reject_traversal(&env.owo_home, "OWO_HOME")?;
@@ -215,6 +216,7 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
   <key>ProgramArguments</key>
   <array>
     <string>{bin}</string>
+    <string>serve</string>
     <string>--socket</string>
     <string>{sock}</string>
   </array>
@@ -222,16 +224,6 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
   <dict>
     <key>OWO_HOME</key>
     <string>{owo_home}</string>
-  </dict>
-  <key>Sockets</key>
-  <dict>
-    <key>{OWOD_LAUNCHD_SOCKET_NAME}</key>
-    <dict>
-      <key>SockPathName</key>
-      <string>{sock}</string>
-      <key>SockPathMode</key>
-      <integer>384</integer>
-    </dict>
   </dict>
   <key>KeepAlive</key>
   <true/>
@@ -267,7 +259,9 @@ pub fn execute_daemon(
             let mut legacy_removed = false;
 
             if !dry_run {
-                ensure_dir_0700(&env.plist_dir)?;
+                ensure_external_dir(&env.plist_dir)?;
+                // Write the canonical plist first so a write failure never orphans the legacy one.
+                write_atomic_0600_external(&plist_path, xml.as_bytes(), "plist")?;
                 if legacy_exists {
                     let bootout_args = vec![
                         "bootout".to_owned(),
@@ -282,7 +276,6 @@ pub fn execute_daemon(
                     })?;
                     legacy_removed = true;
                 }
-                write_atomic_0600(&plist_path, xml.as_bytes(), "plist")?;
             }
 
             let plist_installed = check_not_symlink(&plist_path)?.is_some();
@@ -347,12 +340,14 @@ pub fn execute_daemon(
             let out = invoke(runner, &args, &mut commands_run)?;
             let detail = if out.success() {
                 "daemon stopped via launchctl bootout".to_owned()
+            } else if is_launchd_not_loaded(&out) {
+                "daemon was already stopped".to_owned()
             } else {
-                format!(
-                    "daemon already stopped or bootout returned {}: {}",
+                return Err(RpcError::Protocol(format!(
+                    "launchctl bootout failed (exit {}): {}",
                     out.exit_code,
                     out.stderr.trim()
-                )
+                )));
             };
             Ok(DaemonReport {
                 action: "stop".to_owned(),
@@ -451,15 +446,29 @@ fn invoke(
     runner.run(args)
 }
 
+fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
+    out.exit_code == 3
+        || out.stderr.contains("Could not find service")
+        || out.stderr.contains("No such process")
+}
+
+/// Validates a LaunchAgent label matching `owo-component.schema.json` (`^[a-z0-9][a-z0-9.-]{1,63}$`,
+/// no `..`).
 fn validate_label(label: &str) -> Result<(), RpcError> {
-    if label.len() < 2 || label.len() > 64 {
+    let bytes = label.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 64 {
         return Err(RpcError::InvalidArgument(format!(
             "invalid LaunchAgent label '{label}'"
         )));
     }
-    if !label
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) || label.contains("..") {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid LaunchAgent label '{label}'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
     {
         return Err(RpcError::InvalidArgument(format!(
             "LaunchAgent label '{label}' contains disallowed characters"
@@ -513,7 +522,9 @@ fn resolve_current_uid() -> Result<u32, RpcError> {
         .output()
         .map_err(|err| io_err("resolve current UID via /usr/bin/id -u", err))?;
     if !out.status.success() {
-        return Err(RpcError::Protocol("failed to determine current UID".to_owned()));
+        return Err(RpcError::Protocol(
+            "failed to determine current UID".to_owned(),
+        ));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     raw.trim()

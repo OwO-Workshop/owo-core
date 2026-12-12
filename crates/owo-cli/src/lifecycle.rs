@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{Clock, CtlError, ErrorCode, PeerAuthPolicy, UptimeClock, resolve_socket_path};
 use serde_json::{Map, Value, json};
@@ -18,10 +18,11 @@ use serde_json::{Map, Value, json};
 use crate::doctor_backup::discover_component_dbs;
 use crate::rpc_client::{RpcClient, RpcError};
 use crate::{
-    ELOOP_ERRNO, O_NOFOLLOW, TempFileGuard, append_suffix, check_no_symlink_components_under,
-    check_not_symlink, ensure_dir_0700, io_err, now_unix_ms, open_regular_nofollow,
-    reject_traversal, remove_sqlite_sidecars, resolve_owo_home, unique_tmp_path,
-    validate_safe_filename, write_atomic_0600, write_pretty_json,
+    O_NOFOLLOW, TempPathGuard, check_no_symlink_components_under, check_not_symlink,
+    ensure_dir_0700, fsync_dir, io_err, is_socket_actively_listening, now_unix_ms,
+    open_regular_nofollow, read_json_object_bounded, reject_traversal, remove_sqlite_sidecars,
+    resolve_owo_home, stage_and_commit_0600, validate_safe_filename, write_atomic_0600,
+    write_pretty_json,
 };
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
@@ -38,6 +39,9 @@ pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Maximum `db-versions.json` file size accepted (`64 KiB`).
 const MAX_DB_VERSIONS_BYTES: u64 = 64 * 1024;
+
+/// Maximum directory nesting depth allowed when staging `--from-dir`.
+const MAX_RELEASE_TREE_DEPTH: usize = 32;
 
 /// Default and maximum post-update `health.get` verification deadline (`5_000 ms`, `<= 5s`).
 pub const DEFAULT_UPDATE_HEALTH_TIMEOUT_MS: u64 = 5_000;
@@ -108,8 +112,8 @@ impl SocketHealthChecker {
         }
 
         if raw.get("draining").and_then(Value::as_bool) == Some(true) {
-            return HealthProbe::Unhealthy {
-                reason: "owod reported draining=true".to_owned(),
+            return HealthProbe::Pending {
+                reason: "owod is draining during graceful handoff".to_owned(),
             };
         }
         if raw.get("boot_reconciling").and_then(Value::as_bool) == Some(true) {
@@ -131,8 +135,10 @@ impl SocketHealthChecker {
 
 impl HealthChecker for SocketHealthChecker {
     fn check_health(&mut self, remaining_timeout: Duration) -> Result<HealthProbe, RpcError> {
-        let timeout = remaining_timeout.clamp(Duration::from_millis(50), Duration::from_secs(5));
-        let mut rpc = match RpcClient::connect_with_policy(&self.socket_path, timeout, &self.policy)
+        let budget = remaining_timeout.clamp(Duration::from_millis(1), Duration::from_secs(5));
+        let deadline = Instant::now() + budget;
+
+        let mut rpc = match RpcClient::connect_with_policy(&self.socket_path, budget, &self.policy)
         {
             Ok(client) => client,
             Err(RpcError::Ctl(CtlError::Io { source, .. })) => {
@@ -147,13 +153,30 @@ impl HealthChecker for SocketHealthChecker {
             }
         };
 
+        if Instant::now() >= deadline {
+            return Ok(HealthProbe::Pending {
+                reason: "health probe budget expired after handshake".to_owned(),
+            });
+        }
+
         let raw = match rpc.call_raw("health.get", Map::new()) {
             Ok(map) => map,
             Err(RpcError::Ctl(CtlError::Remote(ref err)))
                 if err.code == ErrorCode::MethodNotFound =>
             {
+                if Instant::now() >= deadline {
+                    return Ok(HealthProbe::Pending {
+                        reason: "health probe budget expired before service.health fallback"
+                            .to_owned(),
+                    });
+                }
                 match rpc.call_raw("service.health", Map::new()) {
                     Ok(map) => map,
+                    Err(RpcError::Ctl(CtlError::Io { source, .. })) => {
+                        return Ok(HealthProbe::Pending {
+                            reason: format!("service.health I/O interrupted: {source}"),
+                        });
+                    }
                     Err(e) => {
                         return Ok(HealthProbe::Unhealthy {
                             reason: format!("service.health failed: {e}"),
@@ -240,12 +263,14 @@ impl UpdateReport {
     }
 }
 
-/// Ledger entry persisted in `<db_dir>/db-versions.json` (matching `owod::db_migrations`).
+/// Ledger entry persisted in `<db_dir>/db-versions.json` (matching `owod::db_migrations`,
+/// retaining unknown fields via `extra` per `CHARTER.md` §10.1 forward tolerance).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbVersionRecord {
     pub user_version: u32,
     pub pre_migration_backup: Option<String>,
     pub updated_ts_ms: u64,
+    pub extra: Map<String, Value>,
 }
 
 /// Per-database rollback outcome reported by [`execute_offline_rollback`].
@@ -338,43 +363,18 @@ pub fn read_sqlite_header_user_version(path: &Path) -> Result<u32, RpcError> {
 pub fn read_db_versions_file(
     versions_path: &Path,
 ) -> Result<BTreeMap<String, DbVersionRecord>, RpcError> {
-    reject_traversal(versions_path, "db-versions.json path")?;
-    let file = open_regular_nofollow(versions_path)?;
-    let mut buf = Vec::new();
-    file.take(MAX_DB_VERSIONS_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| io_err(format!("read '{}'", versions_path.display()), err))?;
-    if buf.len() as u64 > MAX_DB_VERSIONS_BYTES {
-        return Err(RpcError::Protocol(format!(
-            "'{}' exceeds {MAX_DB_VERSIONS_BYTES}-byte limit",
-            versions_path.display()
-        )));
-    }
-
-    let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
-        RpcError::Protocol(format!(
-            "invalid JSON in '{}': {err}",
-            versions_path.display()
-        ))
-    })?;
-    let Value::Object(map) = parsed else {
-        return Err(RpcError::Protocol(format!(
-            "'{}' must be a JSON object keyed by database filename",
-            versions_path.display()
-        )));
-    };
-
+    let map = read_json_object_bounded(versions_path, MAX_DB_VERSIONS_BYTES, "db-versions.json")?;
     let mut out = BTreeMap::new();
     for (db_name, val) in map {
         let _ = validate_safe_filename(&db_name, "db-versions.json database key")?;
-        let Value::Object(rec_obj) = val else {
+        let Value::Object(mut rec_obj) = val else {
             return Err(RpcError::Protocol(format!(
                 "db-versions.json entry '{db_name}' must be an object"
             )));
         };
         let user_version_u64 = rec_obj
-            .get("user_version")
-            .and_then(Value::as_u64)
+            .remove("user_version")
+            .and_then(|v| v.as_u64())
             .ok_or_else(|| {
                 RpcError::Protocol(format!(
                     "db-versions.json entry '{db_name}' missing unsigned integer 'user_version'"
@@ -385,11 +385,11 @@ pub fn read_db_versions_file(
                 "db-versions.json entry '{db_name}' user_version {user_version_u64} exceeds u32"
             ))
         })?;
-        let pre_migration_backup = match rec_obj.get("pre_migration_backup") {
+        let pre_migration_backup = match rec_obj.remove("pre_migration_backup") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) => {
-                let _ = validate_safe_filename(name, "pre_migration_backup")?;
-                Some(name.clone())
+                let _ = validate_safe_filename(&name, "pre_migration_backup")?;
+                Some(name)
             }
             Some(_) => {
                 return Err(RpcError::Protocol(format!(
@@ -398,8 +398,8 @@ pub fn read_db_versions_file(
             }
         };
         let updated_ts_ms = rec_obj
-            .get("updated_ts_ms")
-            .and_then(Value::as_u64)
+            .remove("updated_ts_ms")
+            .and_then(|v| v.as_u64())
             .unwrap_or(0);
         out.insert(
             db_name,
@@ -407,6 +407,7 @@ pub fn read_db_versions_file(
                 user_version,
                 pre_migration_backup,
                 updated_ts_ms,
+                extra: rec_obj,
             },
         );
     }
@@ -414,7 +415,7 @@ pub fn read_db_versions_file(
     Ok(out)
 }
 
-/// Atomically writes `<db_dir>/db-versions.json` with `0600` permissions.
+/// Atomically writes `<db_dir>/db-versions.json` with `0600` permissions, preserving `extra`.
 pub fn write_db_versions_file(
     versions_path: &Path,
     records: &BTreeMap<String, DbVersionRecord>,
@@ -422,11 +423,13 @@ pub fn write_db_versions_file(
     let mut root = Map::new();
     for (db_name, rec) in records {
         let _ = validate_safe_filename(db_name, "db-versions.json database key")?;
-        let mut obj = Map::new();
+        let mut obj = rec.extra.clone();
         obj.insert("user_version".to_owned(), Value::from(rec.user_version));
         if let Some(ref bak) = rec.pre_migration_backup {
             let _ = validate_safe_filename(bak, "pre_migration_backup")?;
             obj.insert("pre_migration_backup".to_owned(), Value::String(bak.clone()));
+        } else {
+            obj.remove("pre_migration_backup");
         }
         obj.insert("updated_ts_ms".to_owned(), Value::from(rec.updated_ts_ms));
         root.insert(db_name.clone(), Value::Object(obj));
@@ -456,7 +459,9 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, RpcError> {
             }
             "--timeout-ms" => {
                 let raw = args.get(idx + 1).ok_or_else(|| {
-                    RpcError::InvalidArgument("--timeout-ms requires an integer (1..=5000)".to_owned())
+                    RpcError::InvalidArgument(
+                        "--timeout-ms requires an integer (1..=5000)".to_owned(),
+                    )
                 })?;
                 let parsed = raw.parse::<u64>().map_err(|_| {
                     RpcError::InvalidArgument(format!("invalid --timeout-ms value '{raw}'"))
@@ -473,7 +478,7 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, RpcError> {
                 let raw = args.get(idx + 1).ok_or_else(|| {
                     RpcError::InvalidArgument("--release-id requires a release name".to_owned())
                 })?;
-                let _ = validate_safe_filename(raw, "--release-id")?;
+                validate_release_id(raw, "--release-id")?;
                 release_id = Some(raw.clone());
                 idx += 2;
             }
@@ -501,7 +506,7 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, RpcError> {
 
 /// Atomically stages `opts.from_dir` into `$OWO_HOME/global/releases/<release_id>`, atomically
 /// swaps `releases/current`, verifies `health.get` within `<= 5s`, and automatically rolls back
-/// `releases/current` on failure or timeout.
+/// `releases/current` (and quarantines the failed release dir) on failure or timeout.
 pub fn execute_update_from_dir(
     owo_home: &Path,
     opts: &UpdateOptions,
@@ -538,12 +543,7 @@ pub fn execute_update_from_dir(
 
     let release_id = match &opts.release_id {
         Some(explicit) => {
-            let _ = validate_safe_filename(explicit, "release_id")?;
-            if explicit.starts_with('.') || explicit == "current" {
-                return Err(RpcError::InvalidArgument(format!(
-                    "release_id '{explicit}' is reserved"
-                )));
-            }
+            validate_release_id(explicit, "release_id")?;
             explicit.clone()
         }
         None => {
@@ -562,13 +562,18 @@ pub fn execute_update_from_dir(
     // Stage into a unique hidden 0700 directory inside releases/ before committing.
     let stage_seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let staging_path = releases_dir.join(format!(".staging.{}.{stage_seq}", std::process::id()));
-    let mut staging_guard = TempDirGuard::new(staging_path);
+    let mut staging_guard = TempPathGuard::dir(staging_path);
     DirBuilder::new()
         .mode(0o700)
         .create(staging_guard.path())
-        .map_err(|err| io_err(format!("create staging dir '{}'", staging_guard.path().display()), err))?;
+        .map_err(|err| {
+            io_err(
+                format!("create staging dir '{}'", staging_guard.path().display()),
+                err,
+            )
+        })?;
 
-    let copied_files = copy_dir_tree_hardened(&opts.from_dir, staging_guard.path())?;
+    let copied_files = copy_dir_tree_hardened(&opts.from_dir, staging_guard.path(), 0)?;
     if copied_files == 0 {
         return Err(RpcError::InvalidArgument(format!(
             "--from-dir '{}' contains zero regular files to install",
@@ -587,22 +592,42 @@ pub fn execute_update_from_dir(
         )
     })?;
     staging_guard.disarm();
+    fsync_dir(&releases_dir)?;
 
     // Atomically swap releases/current -> <release_id>.
     atomic_swap_symlink(&releases_dir, &current_link, Path::new(&release_id))?;
 
-    // Verify health.get within <= opts.timeout_ms (<= 5s); auto-rollback on any failure.
+    // Poll health.get strictly within opts.timeout_ms (<= 5s); auto-rollback on any failure.
     let start_ms = clock.now_ms();
     let poll_step = opts.poll_interval_ms.max(1);
     let mut failure_reason: Option<String> = None;
     let mut health_detail: Option<Value> = None;
+    let mut last_pending_reason = "health.get did not become ready".to_owned();
+    let mut first_probe = true;
 
     loop {
         let elapsed = clock.now_ms().saturating_sub(start_ms);
+        if !first_probe && elapsed >= opts.timeout_ms {
+            failure_reason = Some(format!(
+                "health.get timed out after {elapsed}ms (limit {}ms): {last_pending_reason}",
+                opts.timeout_ms
+            ));
+            break;
+        }
+        first_probe = false;
+
         let remaining = opts.timeout_ms.saturating_sub(elapsed).max(1);
         match health.check_health(Duration::from_millis(remaining)) {
             Ok(HealthProbe::Healthy { detail }) => {
-                health_detail = Some(detail);
+                let post_elapsed = clock.now_ms().saturating_sub(start_ms);
+                if post_elapsed > opts.timeout_ms {
+                    failure_reason = Some(format!(
+                        "health.get succeeded after {post_elapsed}ms, exceeding {}ms limit",
+                        opts.timeout_ms
+                    ));
+                } else {
+                    health_detail = Some(detail);
+                }
                 break;
             }
             Ok(HealthProbe::Unhealthy { reason }) => {
@@ -610,10 +635,11 @@ pub fn execute_update_from_dir(
                 break;
             }
             Ok(HealthProbe::Pending { reason }) => {
+                last_pending_reason = reason;
                 let now_elapsed = clock.now_ms().saturating_sub(start_ms);
                 if now_elapsed >= opts.timeout_ms {
                     failure_reason = Some(format!(
-                        "health.get timed out after {now_elapsed}ms (limit {}ms): {reason}",
+                        "health.get timed out after {now_elapsed}ms (limit {}ms): {last_pending_reason}",
                         opts.timeout_ms
                     ));
                     break;
@@ -630,7 +656,7 @@ pub fn execute_update_from_dir(
 
     let elapsed_ms = clock.now_ms().saturating_sub(start_ms);
     if let Some(reason) = failure_reason {
-        // Automatic rollback of releases/current.
+        // Automatic rollback of releases/current + quarantine failed release directory.
         match &previous_target {
             Some(prev) => atomic_swap_symlink(&releases_dir, &current_link, prev)?,
             None => {
@@ -641,9 +667,11 @@ pub fn execute_update_from_dir(
                             err,
                         )
                     })?;
+                    fsync_dir(&releases_dir)?;
                 }
             }
         }
+        quarantine_failed_release(&releases_dir, &final_release_dir, &release_id);
         return Ok(UpdateReport {
             ok: false,
             release_id,
@@ -687,7 +715,7 @@ pub fn parse_rollback_args(args: &[String]) -> Result<RollbackOptions, RpcError>
                 let raw = args.get(idx + 1).ok_or_else(|| {
                     RpcError::InvalidArgument("--to-release requires a release name".to_owned())
                 })?;
-                let _ = validate_safe_filename(raw, "--to-release")?;
+                validate_release_id(raw, "--to-release")?;
                 to_release = Some(raw.clone());
                 idx += 2;
             }
@@ -715,31 +743,71 @@ pub fn parse_rollback_args(args: &[String]) -> Result<RollbackOptions, RpcError>
     })
 }
 
+struct PlannedDbDirRollback {
+    versions_path: PathBuf,
+    records: BTreeMap<String, DbVersionRecord>,
+    steps: Vec<PlannedDbStep>,
+}
+
+struct PlannedDbStep {
+    db_name: String,
+    db_path: PathBuf,
+    live_version: u32,
+    ledger_version: u32,
+    action: PlannedDbAction,
+}
+
+enum PlannedDbAction {
+    SkipNoBackup,
+    Restore {
+        backup_path: PathBuf,
+        backup_version: u32,
+    },
+}
+
 /// Executes offline release and SQLite database rollback with zero `owod.sock` or `rusqlite`
-/// dependency, reconciling SQLite header bytes `[60..64]` against `db-versions.json` and
-/// `.pre-v<N>.bak` snapshots.
+/// dependency, pre-validating every DB and `--to-release` target before mutating disk.
 pub fn execute_offline_rollback(
     owo_home: &Path,
     opts: &RollbackOptions,
 ) -> Result<RollbackReport, RpcError> {
     reject_traversal(owo_home, "OWO_HOME")?;
     let _ = check_not_symlink(owo_home)?;
+    if let Some(ref target) = opts.to_release {
+        validate_release_id(target, "--to-release")?;
+    }
 
+    // 1. Pre-validate release rollback target BEFORE touching any database.
+    let release_plan = plan_release_rollback(owo_home, opts.to_release.as_deref())?;
+
+    // 2. Discover candidate DB directories and respect per-DB `rollback: false` exclusions.
     let mut db_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut excluded_dbs: BTreeSet<PathBuf> = BTreeSet::new();
+
     if let Some(ref explicit_dir) = opts.db_dir {
-        let _ = check_not_symlink(explicit_dir)?;
+        reject_traversal(explicit_dir, "--db-dir")?;
+        if let Some(meta) = check_not_symlink(explicit_dir)? {
+            if !meta.is_dir() {
+                return Err(RpcError::InvalidArgument(format!(
+                    "--db-dir '{}' is not a directory",
+                    explicit_dir.display()
+                )));
+            }
+        }
         db_dirs.insert(explicit_dir.clone());
     } else {
         let global_db_dir = owo_home.join("global").join("db");
+        check_no_symlink_components_under(owo_home, &global_db_dir)?;
         if check_not_symlink(&global_db_dir)?.is_some() {
             db_dirs.insert(global_db_dir);
         }
-        // Discover component DB parent directories dynamically via owo-component.json manifests.
         for db in discover_component_dbs(owo_home)? {
             if !db.rollback {
+                excluded_dbs.insert(db.full_path);
                 continue;
             }
             if let Some(parent) = db.full_path.parent() {
+                check_no_symlink_components_under(owo_home, parent)?;
                 if check_not_symlink(parent)?.is_some() {
                     db_dirs.insert(parent.to_path_buf());
                 }
@@ -747,19 +815,95 @@ pub fn execute_offline_rollback(
         }
     }
 
-    let mut entries = Vec::new();
+    // 3. Pre-validate EVERY DB directory and backup header BEFORE mutating any file on disk.
+    let mut planned_dirs = Vec::new();
     for dir in db_dirs {
-        reconcile_db_dir_offline(&dir, opts.dry_run, &mut entries)?;
+        if let Some(plan) = plan_db_dir_rollback(&dir, &excluded_dbs)? {
+            planned_dirs.push(plan);
+        }
     }
 
-    let (release_previous, release_restored_to) =
-        rollback_release_symlink(owo_home, opts.to_release.as_deref(), opts.dry_run)?;
+    // 4. Execute validated plan (mutating disk only when !dry_run).
+    let mut entries = Vec::new();
+    for mut dir_plan in planned_dirs {
+        for step in dir_plan.steps {
+            match step.action {
+                PlannedDbAction::SkipNoBackup => {
+                    entries.push(DbRollbackEntry {
+                        db_path: step.db_path,
+                        previous_header_version: step.live_version,
+                        ledger_version: step.ledger_version,
+                        restored_version: None,
+                        backup_path: None,
+                        status: "skipped_no_backup".to_owned(),
+                    });
+                }
+                PlannedDbAction::Restore {
+                    backup_path,
+                    backup_version,
+                } => {
+                    if opts.dry_run {
+                        entries.push(DbRollbackEntry {
+                            db_path: step.db_path,
+                            previous_header_version: step.live_version,
+                            ledger_version: step.ledger_version,
+                            restored_version: Some(backup_version),
+                            backup_path: Some(backup_path),
+                            status: "would_restore".to_owned(),
+                        });
+                        continue;
+                    }
+
+                    atomic_restore_db_from_snapshot(
+                        &backup_path,
+                        &step.db_path,
+                        Some(backup_version),
+                    )?;
+
+                    let extra = dir_plan
+                        .records
+                        .get(&step.db_name)
+                        .map(|r| r.extra.clone())
+                        .unwrap_or_default();
+                    dir_plan.records.insert(
+                        step.db_name,
+                        DbVersionRecord {
+                            user_version: backup_version,
+                            pre_migration_backup: None,
+                            updated_ts_ms: now_unix_ms(),
+                            extra,
+                        },
+                    );
+                    // Persist ledger immediately after each restored DB so a later error never
+                    // leaves an already-restored DB out of sync with db-versions.json.
+                    write_db_versions_file(&dir_plan.versions_path, &dir_plan.records)?;
+
+                    entries.push(DbRollbackEntry {
+                        db_path: step.db_path,
+                        previous_header_version: step.live_version,
+                        ledger_version: step.ledger_version,
+                        restored_version: Some(backup_version),
+                        backup_path: Some(backup_path),
+                        status: "restored".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !opts.dry_run {
+        if let (Some(ref rel_dir), Some(ref target)) =
+            (&release_plan.releases_dir, &release_plan.restored_to)
+        {
+            atomic_swap_symlink(rel_dir, &rel_dir.join("current"), target)?;
+        }
+    }
 
     Ok(RollbackReport {
         ok: true,
         dry_run: opts.dry_run,
-        release_previous,
-        release_restored_to,
+        release_previous: release_plan.previous,
+        release_restored_to: release_plan.restored_to,
         databases: entries,
     })
 }
@@ -788,40 +932,41 @@ pub fn run_update_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
 pub fn run_rollback_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), RpcError> {
     let opts = parse_rollback_args(args)?;
     let owo_home = resolve_owo_home()?;
+    if !opts.dry_run {
+        if let Ok(sock) = resolve_socket_path() {
+            if is_socket_actively_listening(&sock) {
+                return Err(RpcError::Protocol(
+                    "refusing offline rollback while owod is running; stop the daemon first (`owo daemon stop`)"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
     let report = execute_offline_rollback(&owo_home, &opts)?;
     write_pretty_json(stdout, &report.to_json_value())
 }
 
-fn reconcile_db_dir_offline(
+fn plan_db_dir_rollback(
     db_dir: &Path,
-    dry_run: bool,
-    out: &mut Vec<DbRollbackEntry>,
-) -> Result<(), RpcError> {
+    excluded_dbs: &BTreeSet<PathBuf>,
+) -> Result<Option<PlannedDbDirRollback>, RpcError> {
     let versions_path = db_dir.join(DB_VERSIONS_FILENAME);
     if check_not_symlink(&versions_path)?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    let mut records = read_db_versions_file(&versions_path)?;
-    let mut ledger_dirty = false;
+    let records = read_db_versions_file(&versions_path)?;
+    let mut steps = Vec::new();
 
-    let keys: Vec<String> = records.keys().cloned().collect();
-    for db_name in keys {
-        let Some(record) = records.get(&db_name).cloned() else {
+    for (db_name, record) in &records {
+        let db_path = db_dir.join(db_name);
+        if excluded_dbs.contains(&db_path) {
             continue;
-        };
-        let db_path = db_dir.join(&db_name);
+        }
         let live_version = read_sqlite_header_user_version(&db_path)?;
 
         let backup_name = match &record.pre_migration_backup {
             Some(explicit) => Some(explicit.clone()),
-            None => {
-                let candidate = format!("{db_name}.pre-v{live_version}.bak");
-                if check_not_symlink(&db_dir.join(&candidate))?.is_some() {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            }
+            None => find_pre_migration_backup_name(db_dir, db_name, live_version, record.user_version)?,
         };
 
         let Some(backup_file) = backup_name else {
@@ -832,13 +977,12 @@ fn reconcile_db_dir_offline(
                     record.user_version
                 )));
             }
-            out.push(DbRollbackEntry {
+            steps.push(PlannedDbStep {
+                db_name: db_name.clone(),
                 db_path,
-                previous_header_version: live_version,
+                live_version,
                 ledger_version: record.user_version,
-                restored_version: None,
-                backup_path: None,
-                status: "skipped_no_backup".to_owned(),
+                action: PlannedDbAction::SkipNoBackup,
             });
             continue;
         };
@@ -853,126 +997,134 @@ fn reconcile_db_dir_offline(
         }
 
         let backup_version = read_sqlite_header_user_version(&backup_path)?;
-        if backup_version >= live_version || backup_version >= record.user_version {
+        // Allow crashed mid-migration recovery where live_version (e.g. 2) > ledger (1) and
+        // pre-v<N>.bak matches ledger (1), while rejecting any backup >= live or > ledger.
+        if backup_version >= live_version || backup_version > record.user_version {
             return Err(RpcError::Protocol(format!(
-                "refusing rollback of '{}': backup '{}' header user_version ({backup_version}) must be strictly < live ({live_version}) and ledger ({})",
+                "refusing rollback of '{}': backup '{}' header user_version ({backup_version}) must be < live ({live_version}) and <= ledger ({})",
                 db_path.display(),
                 backup_path.display(),
                 record.user_version
             )));
         }
 
-        if dry_run {
-            out.push(DbRollbackEntry {
-                db_path,
-                previous_header_version: live_version,
-                ledger_version: record.user_version,
-                restored_version: Some(backup_version),
-                backup_path: Some(backup_path),
-                status: "would_restore".to_owned(),
-            });
-            continue;
-        }
-
-        atomic_restore_db_from_snapshot(&backup_path, &db_path)?;
-        let verified = read_sqlite_header_user_version(&db_path)?;
-        if verified != backup_version {
-            return Err(RpcError::Protocol(format!(
-                "post-rollback header verification mismatch on '{}': got {verified}, expected {backup_version}",
-                db_path.display()
-            )));
-        }
-
-        records.insert(
-            db_name,
-            DbVersionRecord {
-                user_version: backup_version,
-                pre_migration_backup: None,
-                updated_ts_ms: now_unix_ms(),
-            },
-        );
-        ledger_dirty = true;
-
-        out.push(DbRollbackEntry {
+        steps.push(PlannedDbStep {
+            db_name: db_name.clone(),
             db_path,
-            previous_header_version: live_version,
+            live_version,
             ledger_version: record.user_version,
-            restored_version: Some(backup_version),
-            backup_path: Some(backup_path),
-            status: "restored".to_owned(),
+            action: PlannedDbAction::Restore {
+                backup_path,
+                backup_version,
+            },
         });
     }
 
-    if ledger_dirty && !dry_run {
-        write_db_versions_file(&versions_path, &records)?;
-    }
-
-    Ok(())
+    Ok(Some(PlannedDbDirRollback {
+        versions_path,
+        records,
+        steps,
+    }))
 }
 
-/// Stages a verified snapshot into a `0600` temp file, removes stale `-wal`/`-shm` sidecars,
-/// and atomically swaps it over `dest_db`.
+fn find_pre_migration_backup_name(
+    db_dir: &Path,
+    db_name: &str,
+    live_version: u32,
+    ledger_version: u32,
+) -> Result<Option<String>, RpcError> {
+    let exact = format!("{db_name}.pre-v{live_version}.bak");
+    if check_not_symlink(&db_dir.join(&exact))?.is_some() {
+        return Ok(Some(exact));
+    }
+    if live_version <= ledger_version {
+        return Ok(None);
+    }
+    // Interrupted multi-step migration (e.g. v1 -> v3 crashed after committing v2): probe any
+    // `<db>.pre-v<M>.bak` with `M >= live_version`.
+    let prefix = format!("{db_name}.pre-v");
+    let mut best: Option<(u32, String)> = None;
+    for entry_res in
+        fs::read_dir(db_dir).map_err(|err| io_err(format!("read_dir '{}'", db_dir.display()), err))?
+    {
+        let entry =
+            entry_res.map_err(|err| io_err(format!("read_dir entry '{}'", db_dir.display()), err))?;
+        let Some(fname) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let Some(ver_str) = fname
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".bak"))
+        else {
+            continue;
+        };
+        let Ok(target_v) = ver_str.parse::<u32>() else {
+            continue;
+        };
+        if target_v >= live_version
+            && check_not_symlink(&entry.path())?.is_some()
+            && best.as_ref().is_none_or(|(b, _)| target_v < *b)
+        {
+            best = Some((target_v, fname));
+        }
+    }
+    Ok(best.map(|(_, name)| name))
+}
+
+/// Stages a verified snapshot into a `0600` temp file, optionally verifies the staged copy's
+/// SQLite header `[60..64]`, removes stale `-wal`/`-shm` sidecars (`fsync_dir`), and atomically
+/// swaps it over `dest_db` (`fsync_dir`).
 pub(crate) fn atomic_restore_db_from_snapshot(
     snapshot: &Path,
     dest_db: &Path,
+    expected_user_version: Option<u32>,
 ) -> Result<u64, RpcError> {
+    reject_traversal(snapshot, "snapshot path")?;
     let mut reader = open_regular_nofollow(snapshot)?;
-    let _ = check_not_symlink(dest_db)?;
-    let parent = dest_db.parent().ok_or_else(|| {
-        RpcError::InvalidArgument(format!("'{}' has no parent directory", dest_db.display()))
-    })?;
-    ensure_dir_0700(parent)?;
-
-    let mut tmp = TempFileGuard::new(unique_tmp_path(dest_db, "restore"));
-    let copied = {
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
-            .open(tmp.path())
-            .map_err(|err| io_err(format!("create '{}'", tmp.path().display()), err))?;
-        writer
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| io_err(format!("chmod 0600 '{}'", tmp.path().display()), err))?;
-        let n = io::copy(&mut reader, &mut writer).map_err(|err| {
-            io_err(
-                format!(
-                    "copy snapshot '{}' -> '{}'",
-                    snapshot.display(),
-                    dest_db.display()
-                ),
-                err,
-            )
-        })?;
-        writer
-            .sync_all()
-            .map_err(|err| io_err(format!("fsync '{}'", tmp.path().display()), err))?;
-        n
-    };
-
-    remove_sqlite_sidecars(dest_db)?;
-
-    fs::rename(tmp.path(), dest_db).map_err(|err| {
-        io_err(
-            format!(
-                "rename '{}' -> '{}'",
-                tmp.path().display(),
-                dest_db.display()
-            ),
-            err,
-        )
-    })?;
-    tmp.disarm();
-    Ok(copied)
+    stage_and_commit_0600(
+        dest_db,
+        "restore",
+        true,
+        |writer| {
+            io::copy(&mut reader, writer).map_err(|err| {
+                io_err(
+                    format!(
+                        "copy snapshot '{}' -> '{}'",
+                        snapshot.display(),
+                        dest_db.display()
+                    ),
+                    err,
+                )
+            })
+        },
+        |staged_tmp| {
+            let staged_ver = read_sqlite_header_user_version(staged_tmp)?;
+            if let Some(expected) = expected_user_version {
+                if staged_ver != expected {
+                    return Err(RpcError::Protocol(format!(
+                        "staged snapshot '{}' header user_version ({staged_ver}) != expected ({expected})",
+                        staged_tmp.display()
+                    )));
+                }
+            }
+            let _ = remove_sqlite_sidecars(dest_db)?;
+            Ok(())
+        },
+    )
 }
 
-fn rollback_release_symlink(
+struct PlannedReleaseRollback {
+    releases_dir: Option<PathBuf>,
+    previous: Option<PathBuf>,
+    restored_to: Option<PathBuf>,
+}
+
+fn plan_release_rollback(
     owo_home: &Path,
     explicit_target: Option<&str>,
-    dry_run: bool,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), RpcError> {
+) -> Result<PlannedReleaseRollback, RpcError> {
     let releases_dir = owo_home.join("global").join("releases");
+    check_no_symlink_components_under(owo_home, &releases_dir)?;
     if check_not_symlink(&releases_dir)?.is_none() {
         if let Some(target) = explicit_target {
             return Err(RpcError::InvalidArgument(format!(
@@ -980,7 +1132,11 @@ fn rollback_release_symlink(
                 releases_dir.display()
             )));
         }
-        return Ok((None, None));
+        return Ok(PlannedReleaseRollback {
+            releases_dir: None,
+            previous: None,
+            restored_to: None,
+        });
     }
 
     let current_link = releases_dir.join("current");
@@ -988,6 +1144,7 @@ fn rollback_release_symlink(
 
     let chosen_target = match explicit_target {
         Some(name) => {
+            validate_release_id(name, "--to-release")?;
             let candidate = releases_dir.join(name);
             let Some(meta) = check_not_symlink(&candidate)? else {
                 return Err(RpcError::InvalidArgument(format!(
@@ -1021,8 +1178,11 @@ fn rollback_release_symlink(
                 if name == "current" || name.starts_with('.') {
                     continue;
                 }
-                if current_name.as_deref() == Some(name.as_str()) {
-                    continue;
+                // Only roll backward to releases strictly older than current (never roll forward).
+                if let Some(ref cur) = current_name {
+                    if name.as_str() >= cur.as_str() {
+                        continue;
+                    }
                 }
                 let path = entry.path();
                 if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1036,13 +1196,31 @@ fn rollback_release_symlink(
         }
     };
 
-    if let Some(ref target) = chosen_target {
-        if !dry_run {
-            atomic_swap_symlink(&releases_dir, &current_link, target)?;
-        }
-    }
+    Ok(PlannedReleaseRollback {
+        releases_dir: Some(releases_dir),
+        previous,
+        restored_to: chosen_target,
+    })
+}
 
-    Ok((previous, chosen_target))
+fn quarantine_failed_release(releases_dir: &Path, failed_dir: &Path, release_id: &str) {
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let quarantined = releases_dir.join(format!(".failed-{release_id}.{seq}"));
+    if fs::rename(failed_dir, &quarantined).is_ok() {
+        let _ = fsync_dir(releases_dir);
+    } else {
+        let _ = fs::remove_dir_all(failed_dir);
+    }
+}
+
+fn validate_release_id(raw: &str, label: &str) -> Result<(), RpcError> {
+    let _ = validate_safe_filename(raw, label)?;
+    if raw.starts_with('.') || raw == "current" {
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} '{raw}' is reserved"
+        )));
+    }
+    Ok(())
 }
 
 fn read_release_symlink_or_reject_non_symlink(
@@ -1072,7 +1250,7 @@ fn atomic_swap_symlink(
 ) -> Result<(), RpcError> {
     let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_link = releases_dir.join(format!(".current.{}.{seq}.tmp", std::process::id()));
-    let mut guard = TempFileGuard::new(tmp_link);
+    let mut guard = TempPathGuard::file(tmp_link);
     symlink(target, guard.path()).map_err(|err| {
         io_err(
             format!(
@@ -1094,16 +1272,26 @@ fn atomic_swap_symlink(
         )
     })?;
     guard.disarm();
-    Ok(())
+    fsync_dir(releases_dir)
 }
 
-fn copy_dir_tree_hardened(src_dir: &Path, dst_dir: &Path) -> Result<usize, RpcError> {
+fn copy_dir_tree_hardened(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+) -> Result<usize, RpcError> {
+    if depth > MAX_RELEASE_TREE_DEPTH {
+        return Err(RpcError::InvalidArgument(format!(
+            "release directory '{}' exceeds max nesting depth ({MAX_RELEASE_TREE_DEPTH})",
+            src_dir.display()
+        )));
+    }
     let mut count = 0usize;
-    for entry_res in
-        fs::read_dir(src_dir).map_err(|err| io_err(format!("read_dir '{}'", src_dir.display()), err))?
+    for entry_res in fs::read_dir(src_dir)
+        .map_err(|err| io_err(format!("read_dir '{}'", src_dir.display()), err))?
     {
-        let entry =
-            entry_res.map_err(|err| io_err(format!("read_dir entry '{}'", src_dir.display()), err))?;
+        let entry = entry_res
+            .map_err(|err| io_err(format!("read_dir entry '{}'", src_dir.display()), err))?;
         let name = entry.file_name();
         let src_path = entry.path();
         let meta = fs::symlink_metadata(&src_path)
@@ -1118,21 +1306,17 @@ fn copy_dir_tree_hardened(src_dir: &Path, dst_dir: &Path) -> Result<usize, RpcEr
                 .mode(0o700)
                 .create(&dst_path)
                 .map_err(|err| io_err(format!("mkdir 0700 '{}'", dst_path.display()), err))?;
-            count += copy_dir_tree_hardened(&src_path, &dst_path)?;
+            count += copy_dir_tree_hardened(&src_path, &dst_path, depth + 1)?;
         } else if meta.is_file() {
-            let exec = (meta.permissions().mode() & 0o111) != 0;
-            let target_mode = if exec { 0o700 } else { 0o600 };
-            let mut reader = OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOFOLLOW)
-                .open(&src_path)
-                .map_err(|err| {
-                    if err.raw_os_error() == Some(ELOOP_ERRNO) {
-                        RpcError::Ctl(CtlError::SymlinkRefused(src_path.clone()))
-                    } else {
-                        io_err(format!("open '{}'", src_path.display()), err)
-                    }
-                })?;
+            let mut reader = open_regular_nofollow(&src_path)?;
+            let fd_meta = reader
+                .metadata()
+                .map_err(|err| io_err(format!("fstat '{}'", src_path.display()), err))?;
+            let target_mode = if (fd_meta.permissions().mode() & 0o111) != 0 {
+                0o700
+            } else {
+                0o600
+            };
             let mut writer = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1149,40 +1333,12 @@ fn copy_dir_tree_hardened(src_dir: &Path, dst_dir: &Path) -> Result<usize, RpcEr
                 .sync_all()
                 .map_err(|err| io_err(format!("fsync '{}'", dst_path.display()), err))?;
             count += 1;
+        } else {
+            return Err(RpcError::InvalidArgument(format!(
+                "refusing non-regular file '{}' inside release directory",
+                src_path.display()
+            )));
         }
     }
     Ok(count)
-}
-
-struct TempDirGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempDirGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-/// Returns the canonical pre-migration backup path (`<db>.pre-v<target_version>.bak`).
-#[must_use]
-pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf {
-    append_suffix(db_path, &format!(".pre-v{target_version}.bak"))
 }
