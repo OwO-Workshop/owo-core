@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "service_id": "buddy",
+  "version": "2.0.0",
+  "name": "OwO Buddy",
+  "description": "Optional Zone B1 Fun plugin daemon owning sole FSEvents pack_rev watcher, buddy.db, 1-file buddies, declarative prop FSMs, Tamagotchi care, mini-games, and opt-in audio.",
+  "transport": "owod",
+  "launch": {
+    "bin_rel": "libexec/owo-buddyd",
+    "label": "dev.owo.buddyd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": false,
+    "on_demand": true
+  },
+  "storage": {
+    "sqlite_dbs": [
+      {
+        "name": "buddy.db",
+        "rel_path": "buddy.db",
+        "schema_version": 1,
+        "backup": true,
+        "rollback": true
+      }
+    ]
+  },
+  "doctor": {
+    "supports_fix": true,
+    "checks": [
+      {
+        "id": "buddy-bin",
+        "kind": "path_exists",
+        "target_rel": "libexec/owo-buddyd",
+        "fix_hint": "Install or rebuild libexec/owo-buddyd from owo-core-v2."
+      },
+      {
+        "id": "buddy-db-mode",
+        "kind": "mode_check",
+        "target_rel": "buddy.db",
+        "fix_hint": "chmod 0600 buddy.db"
+      }
+    ]
+  },
+  "icon_rel": "assets/buddy-icon.svg",
+  "settings_meta": {
+    "category": "Fun & Companions",
+    "order": 90,
+    "x-owo-scope": "global",
+    "x-owo-widget": "toggle",
+    "properties": {
+      "display.mode": {
+        "type": "string",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "display.biome": {
+        "type": "string",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "buddy.enabled": {
+        "type": "boolean",
+        "x-owo-scope": "global",
+        "x-owo-widget": "toggle"
+      },
+      "buddy.brain": {
+        "type": "string",
+        "x-owo-scope": "product",
+        "x-owo-widget": "select"
+      },
+      "display.audio": {
+        "type": "boolean",
+        "x-owo-scope": "global",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+//! Optional Zone B1 OwO Buddy daemon (`service_id = "buddy"`).
+//!
+//! Owns:
+//! - Sole `FSEvents` pack watcher on `~/.owo/buddy/` (`80 ms + 120 ms` debounce, PNG `IEND` check,
+//!   LKG fallback, monotonic `pack_rev`, BLAKE3 asset index)
+//! - Hardened `~/.owo/buddy/buddy.db` (`0600`, `WAL`, `fullfsync=ON`, pre-migration `.pre-v<N>.bak`,
+//!   `db-versions.json`, `kv_state` / `buddy_profiles` / `ledger`)
+//! - Strictly 1-file `buddy.json` (`voice_prompt <= 280` chars)
+//! - `BuddyBrain` (`code | local_llm | off`) with exhaustive `_ => None`, `reaction_depth == 0`,
+//!   and self-log suppression (`exclude_service = "buddy"`)
+//! - Bounded declarative JSON FSM props (`temple-brazier`), non-punishing soft-floor Tamagotchi
+//!   (`40..=100`, `30..=100`, monotonic `focus_xp`), and `MiniGame` trait (`crabby-jump`)
+//! - Opt-in `AudioCmd` (fail-closed hard-mute on `OwO Speak` `Listening`) & `hw.display_active`-gated
+//!   hardware display pushes (`0%` HW CPU when inactive)
+//! - Boring-mode WAL checkpoint + clean zero-footprint exit
+
+pub mod audio;
+pub mod brain;
+pub mod care;
+pub mod db;
+pub mod error;
+pub mod hash;
+pub mod hw_push;
+pub mod minigame;
+pub mod props;
+pub mod service;
+pub mod watcher;
+
+pub use audio::{AudioController, AudioStatus};
+pub use brain::{
+    BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyBrain, BuddyBrainRuntime, BuddyReaction,
+    CodeBrain, LocalLlmBrain, MAX_VOICE_PROMPT_CHARS, OffBrain, validate_voice_prompt,
+};
+pub use care::{
+    CareAction, CareDelta, DECAY_INTERVAL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN,
+    NAP_RECHARGE_INTERVAL_MS, TamagotchiStats,
+};
+pub use db::{
+    BUDDY_DB_FILENAME, BUDDY_DB_SCHEMA_VERSION, BuddyDb, BuddyMigration, BuddyMigrationOutcome,
+    BuddyProfileRow, DB_VERSIONS_FILENAME, DbVersionRecord, LedgerEntry, NewLedgerEntry,
+    buddy_db_migrations, pre_migration_backup_path, read_sqlite_header_user_version,
+    resolve_default_buddy_root,
+};
+pub use error::BuddyError;
+pub use hash::{blake3_hash, blake3_hex, rgb8_to_rgb565};
+pub use hw_push::{
+    DEFAULT_HW_LEASE_TTL_MS, HW_SERVICE_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE, HwDisplayPusher,
+    HwPushStatus, OutboundHwCall,
+};
+pub use minigame::{
+    CRABBY_JUMP_ID, CrabbyJump, MiniGame, MiniGameFrame, MiniGameInput, MiniGameObstacle,
+    MiniGameStepOutcome, create_minigame,
+};
+pub use props::{PropFsm, PropStateSnapshot, PropTransition, parse_prop_trigger_event};
+pub use service::{
+    AmbientBuddyState, BuddyActionOutcome, BuddyEffects, BuddyService, BuddyServiceConfig,
+    BuddyStatusResult, DaemonExitReason, EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
+    FALLBACK_BUDDY_ID, MiniGameStateProjection, PackIndexSummary, STATE_KEY_AMBIENT,
+    STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest, run_owod_service_loop,
+    should_self_exit,
+};
+pub use watcher::{
+    AssetIndexEntry, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS, FsEventSource,
+    ManualFsEventSource, PackIndexSnapshot, PackValidationNotice, PackWatcher, TwoStageDebouncer,
+    validate_single_file_buddy_dir, verify_png_complete,
+};
