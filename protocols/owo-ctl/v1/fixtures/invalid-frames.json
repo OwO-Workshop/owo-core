@@ -600,24 +600,6 @@
       "expected_error": "SCHEMA_VIOLATION"
     },
     {
-      "id": "schema_error_unknown_field",
-      "kind": "schema",
-      "description": "Security-critical ErrorObject rejects unknown fields via additionalProperties: false and deny_unknown_fields",
-      "payload_schema": "error.schema.json",
-      "payload_field": "error",
-      "envelope": {
-        "type": "res",
-        "id": 1,
-        "ok": false,
-        "error": {
-          "code": "UNSUPPORTED_VERSION",
-          "message": "incompatible",
-          "smuggled_field": "nope"
-        }
-      },
-      "expected_error": "SCHEMA_VIOLATION"
-    },
-    {
       "id": "schema_command_invoke_unknown_field",
       "kind": "schema",
       "description": "Security-critical CommandInvokeParams rejects unknown fields via additionalProperties: false and deny_unknown_fields",

@@ -1023,6 +1023,8 @@ fn centralized_update_models_enforce_validation_boundaries() -> TestResult {
         deadline_ms: 2_000,
         reconnect_after_ms: 150,
         handoff_mode: HubHandoffMode::LaunchdFd,
+        hub_epoch: None,
+        seq: None,
     };
     hub_drain.validate()?;
     let bad_hub_drain = HubDrainingParams {
@@ -1057,6 +1059,8 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
         idempotent: true,
         deprecated: false,
         since_version: Some("2.0.0".into()),
+        reversibility: None,
+        extra: Map::new(),
     };
     let valid_record = ProductAbilitiesRecord {
         service_id: "print".into(),
@@ -1070,8 +1074,7 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
         capabilities: vec!["commands".into()],
         abilities: AbilityManifest {
             commands: vec![valid_cmd.clone()],
-            events: Vec::new(),
-            surfaces: Vec::new(),
+            ..AbilityManifest::default()
         },
     };
     AbilitiesGetResult {
@@ -1085,8 +1088,7 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
     };
     if (AbilityManifest {
         commands: vec![empty_desc],
-        events: Vec::new(),
-        surfaces: Vec::new(),
+        ..AbilityManifest::default()
     })
     .validate()
     .is_ok()
@@ -1100,8 +1102,7 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
     };
     if (AbilityManifest {
         commands: vec![oversized_desc],
-        events: Vec::new(),
-        surfaces: Vec::new(),
+        ..AbilityManifest::default()
     })
     .validate()
     .is_ok()
@@ -1389,6 +1390,7 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         key: "engine.status".into(),
         summary_state: Some(SummaryState::Working),
         payload: exact_payload.clone(),
+        host_id: None,
     };
     ok_publish.validate()?;
 
@@ -1399,6 +1401,7 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         key: "engine.status".into(),
         summary_state: Some(SummaryState::Alert),
         payload: over_payload.clone(),
+        host_id: None,
     };
     match bad_publish.validate() {
         Err(CtlError::FrameTooLarge { len, max })
@@ -1413,6 +1416,9 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         summary_state: Some(SummaryState::Thinking),
         payload: Some(over_payload),
         updated_at_unix_ms: 1_765_225_260_000,
+        host_id: None,
+        hub_epoch: None,
+        seq: None,
     };
     match bad_delta.validate() {
         Err(CtlError::FrameTooLarge { .. }) => {}
@@ -1426,6 +1432,9 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         summary_state: None,
         payload: None,
         updated_at_unix_ms: 1_765_225_261_000,
+        host_id: None,
+        hub_epoch: None,
+        seq: None,
     };
     removed_delta.validate()?;
 
@@ -1435,6 +1444,7 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         summary_state: Some(SummaryState::Sleeping),
         payload: exact_payload,
         updated_at_unix_ms: 1_765_225_262_000,
+        host_id: None,
     };
     entry.validate()?;
 
@@ -1681,7 +1691,8 @@ fn evolving_payloads_tolerate_unknown_fields_while_security_frames_reject_them()
     let parsed_prod: ProductAbilitiesRecord = serde_json::from_value(prod_ab_val)?;
     parsed_prod.validate()?;
 
-    // 2. Security-critical outer Envelope, ErrorObject, and CommandInvokeParams MUST reject unknown fields.
+    // 2. Security-critical outer Envelope and CommandInvokeParams MUST reject unknown fields,
+    //    while v2 ErrorObject preserves unknown fields via #[serde(flatten)] extra.
     if serde_json::from_value::<Envelope>(serde_json::json!({
         "type": "ping",
         "ts_ms": 1,
@@ -1691,14 +1702,14 @@ fn evolving_payloads_tolerate_unknown_fields_while_security_frames_reject_them()
     {
         return Err("Envelope must reject unknown fields".into());
     }
-    if serde_json::from_value::<ErrorObject>(serde_json::json!({
+    let ext_err: ErrorObject = serde_json::from_value(serde_json::json!({
         "code": "UNSUPPORTED_VERSION",
         "message": "bad",
-        "smuggled": true
-    }))
-    .is_ok()
-    {
-        return Err("ErrorObject must reject unknown fields".into());
+        "future_error_hint": true
+    }))?;
+    ext_err.validate()?;
+    if ext_err.extra.get("future_error_hint") != Some(&Value::Bool(true)) {
+        return Err("ErrorObject must preserve unknown fields in extra".into());
     }
     if serde_json::from_value::<CommandInvokeParams>(serde_json::json!({
         "command": "print.slice_model",
@@ -2256,11 +2267,12 @@ fn default_open_policy_peer_auth_and_advisory_requires_approval() -> TestResult 
         idempotent: false,
         deprecated: false,
         since_version: None,
+        reversibility: None,
+        extra: Map::new(),
     };
     let manifest = AbilityManifest {
         commands: vec![spec.clone()],
-        events: Vec::new(),
-        surfaces: Vec::new(),
+        ..AbilityManifest::default()
     };
     manifest.validate()?;
 
@@ -2362,11 +2374,12 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
     let mut patch = Map::new();
     patch.insert("theme".into(), Value::String("nord".into()));
     let cfg_set = ConfigSetParams {
-        file: "pixel.toml".into(),
+        file: Some("pixel.toml".into()),
         patch: Some(patch),
         config: None,
         dry_run: true,
         approval_token: Some("apr_0123456789abcdef".into()),
+        ..ConfigSetParams::default()
     };
     cfg_set.validate()?;
     let cfg_set_rt: ConfigSetParams = serde_json::from_str(&serde_json::to_string(&cfg_set)?)?;
@@ -2379,6 +2392,10 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
         changed_keys: vec!["theme".into()],
         dry_run: true,
         notified_services: vec!["pixel".into()],
+        config_rev: None,
+        batch_id: None,
+        origin_client_id: None,
+        extra: Map::new(),
     };
     cfg_set_res.validate()?;
     let cfg_set_res_rt: ConfigSetResult =
@@ -2413,6 +2430,8 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
         idempotent: false,
         deprecated: false,
         since_version: Some("2.0.0".into()),
+        reversibility: None,
+        extra: Map::new(),
     };
     let manifest = AbilityManifest {
         commands: vec![async_cmd],
@@ -2423,7 +2442,12 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
             title: "Pixel Editor".into(),
             description: "Retro sprite canvas".into(),
             route_params: vec!["layer".into(), "zoom".into()],
+            supports_capture: false,
+            supports_inject: false,
+            extra: Map::new(),
         }],
+        macro_layers: Vec::new(),
+        extra: Map::new(),
     };
     manifest.validate()?;
     assert!(is_valid_job_progress_topic("print.job.progress"));
@@ -2439,6 +2463,9 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
         byte_len: 4096,
         sha256: "b".repeat(64),
         expires_at_unix_ms: Some(1_765_400_000_000),
+        host_id: None,
+        kind: None,
+        extra: Map::new(),
     };
     artifact.validate()?;
     let artifact_rt: ArtifactRef = serde_json::from_str(&serde_json::to_string(&artifact)?)?;
@@ -2580,12 +2607,16 @@ fn v2_parity_end_to_end_af_unix_rpcs() -> TestResult {
                         serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
                     req.validate().map_err(|e| e.to_string())?;
                     let res = ConfigSetResult {
-                        file: req.file,
+                        file: req.file.unwrap_or_else(|| "owo.toml".into()),
                         generation: 2,
                         blake3: "d".repeat(64),
                         changed_keys: vec!["canvas.grid".into()],
                         dry_run: req.dry_run,
                         notified_services: vec!["pixel".into()],
+                        config_rev: None,
+                        batch_id: None,
+                        origin_client_id: None,
+                        extra: Map::new(),
                     };
                     let map = serde_json::to_value(&res)
                         .map_err(|e| e.to_string())?
@@ -2774,11 +2805,12 @@ fn v2_parity_end_to_end_af_unix_rpcs() -> TestResult {
     let res = client.call(
         "config.set",
         serde_json::to_value(ConfigSetParams {
-            file: "pixel.toml".into(),
+            file: Some("pixel.toml".into()),
             patch: Some(patch),
             config: None,
             dry_run: false,
             approval_token: None,
+            ..ConfigSetParams::default()
         })?
         .as_object()
         .cloned()
@@ -2910,6 +2942,9 @@ fn v2_parity_sim_async_job_and_approval_peer_isolation() -> TestResult {
         byte_len: 1_048_576,
         sha256: "e".repeat(64),
         expires_at_unix_ms: Some(1_765_500_000_000),
+        host_id: None,
+        kind: None,
+        extra: Map::new(),
     };
     let transitions = [
         (JobState::Queued, Some(0), None),
@@ -2978,6 +3013,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "a".repeat(64),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
         ArtifactRef {
             artifact_id: "art_0123456789abcdef".into(),
@@ -2986,6 +3024,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "a".repeat(64),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
         ArtifactRef {
             artifact_id: "art_0123456789abcdef".into(),
@@ -2994,6 +3035,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "a".repeat(64),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
         ArtifactRef {
             artifact_id: "art_0123456789abcdef".into(),
@@ -3002,6 +3046,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "a".repeat(64),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
         ArtifactRef {
             artifact_id: "art_0123456789abcdef".into(),
@@ -3010,6 +3057,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "a".repeat(64),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
         ArtifactRef {
             artifact_id: "art_0123456789abcdef".into(),
@@ -3018,6 +3068,9 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
             byte_len: 10,
             sha256: "ZZZZ_not_hex".into(),
             expires_at_unix_ms: None,
+            host_id: None,
+            kind: None,
+            extra: Map::new(),
         },
     ];
     for bad in bad_artifacts {
@@ -3028,20 +3081,22 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
 
     // 2. config.set with BOTH patch and config, NEITHER, and oversized frame (> 256 KiB)
     let both = ConfigSetParams {
-        file: "pixel.toml".into(),
+        file: Some("pixel.toml".into()),
         patch: Some(Map::new()),
         config: Some(Map::new()),
         dry_run: false,
         approval_token: None,
+        ..ConfigSetParams::default()
     };
     assert!(matches!(both.validate(), Err(CtlError::InvalidParams(_))));
 
     let neither = ConfigSetParams {
-        file: "pixel.toml".into(),
+        file: Some("pixel.toml".into()),
         patch: None,
         config: None,
         dry_run: false,
         approval_token: None,
+        ..ConfigSetParams::default()
     };
     assert!(matches!(neither.validate(), Err(CtlError::InvalidParams(_))));
 
@@ -3051,11 +3106,12 @@ fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
         id: 1,
         method: "config.set".into(),
         params: serde_json::to_value(ConfigSetParams {
-            file: "pixel.toml".into(),
+            file: Some("pixel.toml".into()),
             patch: None,
             config: Some(huge_cfg),
             dry_run: false,
             approval_token: None,
+            ..ConfigSetParams::default()
         })?
         .as_object()
         .cloned()

@@ -1,0 +1,907 @@
+//! TDD test suite for `owo-ctl` v2 data models, validators, DTOs, un-gated `Clock`/`UptimeClock`,
+//! and Wave 1 crate-root re-exports (Refs #17).
+
+use std::path::Path;
+use std::time::Duration;
+
+use owo_ctl::{
+    APP_NAP_PING_INTERVAL_MS, AbilityManifest, ArtifactKind, ArtifactRef, AsyncOp, AsyncOpState,
+    AudioCmd, CaptureRequest, CaptureResult, Clock, CommandSpec, ConfigChangedParams,
+    ConfigSetEntry, ConfigSetParams, ConfigSetResult, CtlError, DrawCmd, ErrorCode, ErrorObject,
+    EventEmitParams, EventSpec, EventSubscribeParams, EventSubscribeResult, HelloResult,
+    HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams,
+    InjectEvent, LayoutRect, MacroLayerSpec, MacroLayerTrigger, PROTOCOL_NAME, PROTOCOL_VERSION,
+    RegisterParams, ReplayCursor, Reversibility, RiskTier, RpcCancelParams, RpcCancelResult,
+    StateDeltaParams, StateWatchParams, StateWatchResult, StreamFdKind, StreamOpenParams,
+    StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, ThemePreset, UptimeClock,
+    WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS, is_reserved_host_id, is_reserved_owo_service_id,
+    is_security_error, is_valid_command_name, is_valid_config_key, is_valid_host_id,
+    is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id,
+    is_valid_third_party_service_id, resolve_socket_path_with_home, strip_ansi, validate_host_id,
+    validate_third_party_service_id,
+};
+use serde_json::{Map, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn ability_manifest_v2_roundtrip_extra_macro_layers_reversibility_and_open_enums() -> TestResult {
+    let raw = json!({
+        "commands": [
+            {
+                "name": "synth-pro.set_voice_count",
+                "description": "Update active polyphony voices.",
+                "input_schema": { "type": "object" },
+                "output_schema": { "type": "object" },
+                "risk_tier": "quantum_write",
+                "requires_approval": false,
+                "idempotent": true,
+                "reversibility": "compensatable",
+                "x-owo-scope": "product"
+            },
+            {
+                "name": "synth-pro.purge_bank",
+                "description": "Erase local patch bank.",
+                "input_schema": { "type": "object" },
+                "output_schema": { "type": "object" },
+                "risk_tier": "write",
+                "requires_approval": true,
+                "reversibility": "future_undo_mode"
+            }
+        ],
+        "events": [
+            {
+                "topic": "synth.state.changed",
+                "description": "State updated.",
+                "future_event_hint": 42
+            }
+        ],
+        "surfaces": [
+            {
+                "surface": "synth",
+                "path": "patch-bay",
+                "title": "OwO Synth",
+                "description": "Synthesizer UI surface.",
+                "supports_capture": true,
+                "supports_inject": true,
+                "future_surface_flag": "enabled"
+            }
+        ],
+        "macro_layers": [
+            {
+                "layer_id": "synth.perform",
+                "when_state": {
+                    "service_id": "synth-pro",
+                    "key": "status",
+                    "summary_state": "working",
+                    "future_trigger_hint": true
+                },
+                "ttl_ms": 5000,
+                "priority": 2,
+                "future_layer_meta": "chord"
+            }
+        ],
+        "future_manifest_field": { "schema": 2 }
+    });
+
+    let manifest: AbilityManifest = serde_json::from_value(raw)?;
+    manifest.validate()?;
+
+    assert_eq!(manifest.commands.len(), 2);
+    assert_eq!(
+        manifest.commands[0].risk_tier,
+        RiskTier::Unknown("quantum_write".into())
+    );
+    assert_eq!(
+        manifest.commands[0].reversibility,
+        Some(Reversibility::Compensatable)
+    );
+    assert_eq!(
+        manifest.commands[0].extra.get("x-owo-scope"),
+        Some(&json!("product"))
+    );
+    assert_eq!(
+        manifest.commands[1].reversibility,
+        Some(Reversibility::Unknown("future_undo_mode".into()))
+    );
+    assert_eq!(manifest.macro_layers.len(), 1);
+    assert_eq!(manifest.macro_layers[0].layer_id, "synth.perform");
+    assert_eq!(manifest.macro_layers[0].ttl_ms, Some(5_000));
+    assert_eq!(
+        manifest.surfaces[0].extra.get("future_surface_flag"),
+        Some(&json!("enabled"))
+    );
+    assert!(manifest.surfaces[0].supports_capture);
+    assert!(manifest.surfaces[0].supports_inject);
+    assert_eq!(
+        manifest.extra.get("future_manifest_field"),
+        Some(&json!({ "schema": 2 }))
+    );
+
+    let reencoded = serde_json::to_value(&manifest)?;
+    let roundtrip: AbilityManifest = serde_json::from_value(reencoded)?;
+    assert_eq!(roundtrip, manifest);
+
+    // Non-string open enum payloads must still fail deserialization.
+    assert!(serde_json::from_value::<RiskTier>(json!(123)).is_err());
+    assert!(serde_json::from_value::<Reversibility>(json!(true)).is_err());
+
+    // Macro layer validation boundaries: ttl_ms == 0, invalid service_id with '_', > 32 layers.
+    let mut zero_ttl = manifest.clone();
+    zero_ttl.macro_layers[0].ttl_ms = Some(0);
+    assert!(zero_ttl.validate().is_err());
+
+    let mut bad_svc = manifest.clone();
+    bad_svc.macro_layers[0].when_state.service_id = "bad_svc".into();
+    assert!(bad_svc.validate().is_err());
+
+    let mut too_many = manifest;
+    too_many.macro_layers = (0..33)
+        .map(|i| MacroLayerSpec {
+            layer_id: format!("layer-{i}"),
+            when_state: MacroLayerTrigger {
+                service_id: "synth".into(),
+                key: "status".into(),
+                summary_state: Some(SummaryState::Working),
+                equals: None,
+                extra: Map::new(),
+            },
+            ttl_ms: Some(1_000),
+            priority: None,
+            extra: Map::new(),
+        })
+        .collect();
+    assert!(too_many.validate().is_err());
+
+    Ok(())
+}
+
+#[test]
+fn validators_ban_underscore_and_enforce_reserved_host_id_and_owo_prefix() -> TestResult {
+    // service_id bans '_'
+    for good in ["mux", "hw", "buddy", "synth-pro", "0svc", &"a".repeat(32)] {
+        assert!(is_valid_service_id(good), "expected valid service_id '{good}'");
+    }
+    for bad in [
+        "",
+        "my_service",
+        "owo_mux",
+        "a_b",
+        "_lead",
+        "-lead",
+        "Upper",
+        "../etc",
+        &"a".repeat(33),
+    ] {
+        assert!(!is_valid_service_id(bad), "expected invalid service_id '{bad}'");
+    }
+
+    // command_name rejects '_' in service_id segment while permitting '_' in action segment.
+    assert!(is_valid_command_name("synth-pro.set_voice_count"));
+    assert!(!is_valid_command_name("synth_pro.set_voice_count"));
+
+    // host_id syntax and reserved ("local", "all") rules.
+    assert!(is_valid_host_id("local"));
+    assert!(is_valid_host_id("all"));
+    assert!(is_valid_host_id("mac-studio-01"));
+    assert!(!is_valid_host_id("mac_studio"));
+    assert!(!is_valid_host_id("Local"));
+    assert!(!is_valid_host_id(""));
+
+    assert!(is_reserved_host_id("local"));
+    assert!(is_reserved_host_id("all"));
+    assert!(!is_reserved_host_id("mac-studio-01"));
+
+    assert!(!is_valid_remote_host_id("local"));
+    assert!(!is_valid_remote_host_id("all"));
+    assert!(is_valid_remote_host_id("mac-studio-01"));
+    assert!(!is_valid_remote_host_id("bad_host"));
+
+    validate_host_id("local", true)?;
+    validate_host_id("all", true)?;
+    assert!(validate_host_id("local", false).is_err());
+    assert!(validate_host_id("all", false).is_err());
+    validate_host_id("build-box-1", false)?;
+    assert!(validate_host_id("bad_box", true).is_err());
+
+    // owo-* reservation and prefix validators.
+    assert!(is_reserved_owo_service_id("owo"));
+    assert!(is_reserved_owo_service_id("owod"));
+    assert!(is_reserved_owo_service_id("owo-mux"));
+    assert!(is_reserved_owo_service_id("owo-ptyd"));
+    assert!(!is_reserved_owo_service_id("synth"));
+    assert!(!is_reserved_owo_service_id("owospace"));
+
+    assert!(is_valid_owo_prefixed_name("owo-mux"));
+    assert!(is_valid_owo_prefixed_name("owo-hw-broker"));
+    assert!(is_valid_owo_prefixed_name("owo-0test"));
+    assert!(!is_valid_owo_prefixed_name("owo-"));
+    assert!(!is_valid_owo_prefixed_name("owo--bad"));
+    assert!(!is_valid_owo_prefixed_name("owo_mux"));
+    assert!(!is_valid_owo_prefixed_name("synth"));
+    assert!(!is_valid_owo_prefixed_name(&format!("owo-{}", "a".repeat(29))));
+
+    assert!(is_valid_third_party_service_id("synth"));
+    assert!(is_valid_third_party_service_id("acme-cad"));
+    assert!(!is_valid_third_party_service_id("owo"));
+    assert!(!is_valid_third_party_service_id("owod"));
+    assert!(!is_valid_third_party_service_id("owo-fake"));
+    assert!(!is_valid_third_party_service_id("acme_cad"));
+
+    validate_third_party_service_id("acme-cad")?;
+    assert!(validate_third_party_service_id("owo-fake").is_err());
+    assert!(validate_third_party_service_id("acme_cad").is_err());
+
+    Ok(())
+}
+
+#[test]
+fn hello_ping_interval_zero_app_nap_and_register_forbids_direct_socket_path() -> TestResult {
+    assert_eq!(APP_NAP_PING_INTERVAL_MS, 0);
+
+    let mut res = HelloResult {
+        protocol: PROTOCOL_NAME.into(),
+        negotiated_protocol_version: PROTOCOL_VERSION,
+        server_protocol_version: PROTOCOL_VERSION,
+        server_min_protocol_version: PROTOCOL_VERSION,
+        protocol_compat: None,
+        daemon_version: "2.0.0".into(),
+        session_id: "ses_0123456789abcdef".into(),
+        max_frame_bytes: 262_144,
+        ping_interval_ms: 0,
+        idle_timeout_ms: 45_000,
+        capabilities: vec!["registry".into()],
+        snapshot: HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    };
+    res.validate()?;
+
+    res.ping_interval_ms = 1_000;
+    res.validate()?;
+
+    res.ping_interval_ms = 999;
+    assert!(res.validate().is_err());
+
+    res.ping_interval_ms = 60_001;
+    assert!(res.validate().is_err());
+
+    // RegisterParams has no direct_socket_path field and rejects smuggled direct_socket_path / unix_path.
+    let valid_reg = RegisterParams {
+        service_id: "synth".into(),
+        version: "2.0.0".into(),
+        pid: 4242,
+        host_id: Some("local".into()),
+        capabilities: vec!["commands".into()],
+        abilities: AbilityManifest::default(),
+        extra: Map::new(),
+    };
+    valid_reg.validate()?;
+    let reg_json = serde_json::to_value(&valid_reg)?;
+    assert!(reg_json.get("direct_socket_path").is_none());
+
+    let smuggled_direct: RegisterParams = serde_json::from_value(json!({
+        "service_id": "synth",
+        "version": "2.0.0",
+        "pid": 4242,
+        "direct_socket_path": "/tmp/side.sock",
+        "capabilities": [],
+        "abilities": { "commands": [], "events": [], "surfaces": [] }
+    }))?;
+    assert!(smuggled_direct.validate().is_err());
+
+    let smuggled_unix: RegisterParams = serde_json::from_value(json!({
+        "service_id": "synth",
+        "version": "2.0.0",
+        "pid": 4242,
+        "unix_path": "/tmp/side.sock",
+        "capabilities": [],
+        "abilities": { "commands": [], "events": [], "surfaces": [] }
+    }))?;
+    assert!(smuggled_unix.validate().is_err());
+
+    // Benign future field on RegisterParams is preserved.
+    let future_reg: RegisterParams = serde_json::from_value(json!({
+        "service_id": "synth",
+        "version": "2.0.0",
+        "pid": 4242,
+        "capabilities": [],
+        "abilities": { "commands": [], "events": [], "surfaces": [] },
+        "future_field": "ok"
+    }))?;
+    future_reg.validate()?;
+    assert_eq!(future_reg.extra.get("future_field"), Some(&json!("ok")));
+
+    Ok(())
+}
+
+#[test]
+fn error_object_and_unified_artifact_ref_preserve_extra_and_validate() -> TestResult {
+    let err: ErrorObject = serde_json::from_value(json!({
+        "code": "CONFLICT",
+        "message": "expected_rev mismatch",
+        "retryable": true,
+        "future_hint": "reload config"
+    }))?;
+    err.validate()?;
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.extra.get("future_hint"), Some(&json!("reload config")));
+    let roundtrip: ErrorObject = serde_json::from_value(serde_json::to_value(&err)?)?;
+    assert_eq!(roundtrip, err);
+
+    let art: ArtifactRef = serde_json::from_value(json!({
+        "artifact_id": "art_0123456789abcdef",
+        "path": "/var/owo/captures/mux-01.png",
+        "mime_type": "image/png",
+        "byte_len": 4096,
+        "sha256": "a".repeat(64),
+        "host_id": "local",
+        "kind": "point_cloud",
+        "future_tag": "ci"
+    }))?;
+    art.validate()?;
+    assert_eq!(art.host_id.as_deref(), Some("local"));
+    assert_eq!(art.kind, Some(ArtifactKind::Unknown("point_cloud".into())));
+    assert_eq!(art.extra.get("future_tag"), Some(&json!("ci")));
+
+    let mut bad_host = art.clone();
+    bad_host.host_id = Some("bad_host".into());
+    assert!(bad_host.validate().is_err());
+
+    Ok(())
+}
+
+#[test]
+fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult {
+    // CaptureRequest & CaptureResult
+    let cap_req = CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some("/var/owo/captures/mux.png".into()),
+        width: Some(1440),
+        height: Some(900),
+        scale: Some(2.0),
+        include_layout_rects: true,
+        host_id: Some("local".into()),
+        extra: Map::new(),
+    };
+    cap_req.validate()?;
+    assert_eq!(
+        serde_json::from_value::<CaptureRequest>(serde_json::to_value(&cap_req)?)?,
+        cap_req
+    );
+
+    let mut bad_cap_req = cap_req.clone();
+    bad_cap_req.out_path = Some("/var/owo/../etc/passwd".into());
+    assert!(bad_cap_req.validate().is_err());
+
+    let mut bad_scale = cap_req;
+    bad_scale.scale = Some(0.0);
+    assert!(bad_scale.validate().is_err());
+
+    let cap_res = CaptureResult {
+        png_path: "/var/owo/captures/mux.png".into(),
+        width: 1440,
+        height: 900,
+        scale: 2.0,
+        sha256: "b".repeat(64),
+        skin: "clean-studio".into(),
+        display_mode: "boring".into(),
+        render_ms: 4,
+        layout_rects: Some(vec![LayoutRect {
+            id: "pill-1".into(),
+            x: 12.0,
+            y: 8.0,
+            width: 120.0,
+            height: 26.0,
+            kind: Some("pill".into()),
+            extra: Map::new(),
+        }]),
+        artifact: None,
+        extra: Map::new(),
+    };
+    cap_res.validate()?;
+    assert_eq!(
+        serde_json::from_value::<CaptureResult>(serde_json::to_value(&cap_res)?)?,
+        cap_res
+    );
+
+    // InjectEvent & InjectBatchParams
+    let batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            },
+            InjectEvent::KeyHold {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+                duration_ms: 1_600,
+            },
+            InjectEvent::Text {
+                text: "hello 🐱".into(),
+            },
+            InjectEvent::PointerClick {
+                x: 100.0,
+                y: 200.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("tile-0".into()),
+            },
+            InjectEvent::Scroll {
+                x: 100.0,
+                y: 200.0,
+                dx: 0.0,
+                dy: -24.0,
+            },
+            InjectEvent::DropFiles {
+                x: 200.0,
+                y: 300.0,
+                paths: vec!["/var/owo/tmp/sample.png".into()],
+                target_id: None,
+            },
+            InjectEvent::AudioFixture {
+                path: "/var/owo/fixtures/wake.wav".into(),
+            },
+            InjectEvent::HardwareKey {
+                key_id: "k1".into(),
+                pressed: true,
+            },
+            InjectEvent::AdvanceMs { ms: 300 },
+        ],
+        extra: Map::new(),
+    };
+    batch.validate()?;
+    assert_eq!(
+        serde_json::from_value::<InjectBatchParams>(serde_json::to_value(&batch)?)?,
+        batch
+    );
+
+    let bad_drop = InjectEvent::DropFiles {
+        x: 10.0,
+        y: 10.0,
+        paths: vec!["/var/owo/../../etc/passwd".into()],
+        target_id: None,
+    };
+    assert!(bad_drop.validate().is_err());
+
+    let bad_nan = InjectEvent::PointerMove {
+        x: f64::NAN,
+        y: 0.0,
+    };
+    assert!(bad_nan.validate().is_err());
+
+    // DrawCmd
+    let draw_cmds = vec![
+        DrawCmd::Clear { color_rgb565: 0x0000 },
+        DrawCmd::FillRect {
+            x: 0,
+            y: 0,
+            width: 600,
+            height: 450,
+            color_rgb565: 0xFFFF,
+        },
+        DrawCmd::DrawRect {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 40,
+            color_rgb565: 0x07E0,
+            stroke_px: 2,
+        },
+        DrawCmd::BlitAsset {
+            asset_blake3: "c".repeat(64),
+            x: 24,
+            y: 24,
+            src_x: Some(0),
+            src_y: Some(0),
+            width: Some(64),
+            height: Some(64),
+        },
+        DrawCmd::DrawText {
+            x: 12,
+            y: 12,
+            text: "OwO".into(),
+            color_rgb565: 0xFFFF,
+            scale: Some(2),
+        },
+        DrawCmd::SetBrightness { level: 200 },
+        DrawCmd::Present,
+    ];
+    for cmd in &draw_cmds {
+        cmd.validate()?;
+        let rt: DrawCmd = serde_json::from_value(serde_json::to_value(cmd)?)?;
+        assert_eq!(&rt, cmd);
+    }
+    assert!(
+        DrawCmd::BlitAsset {
+            asset_blake3: "not-hex".into(),
+            x: 0,
+            y: 0,
+            src_x: None,
+            src_y: None,
+            width: None,
+            height: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    // AudioCmd
+    let audio_cmds = vec![
+        AudioCmd::PlayCue {
+            cue_id: "chime.confirm".into(),
+            gain: Some(0.8),
+            pack_id: Some("temple".into()),
+        },
+        AudioCmd::PlayTone {
+            freq_hz: 440,
+            duration_ms: 120,
+            gain: Some(0.5),
+        },
+        AudioCmd::Stop {
+            cue_id: Some("chime.confirm".into()),
+        },
+        AudioCmd::SetMute {
+            muted: true,
+            reason: Some("speak.listening".into()),
+        },
+        AudioCmd::SetVolume { volume: 0.75 },
+    ];
+    for cmd in &audio_cmds {
+        cmd.validate()?;
+        let rt: AudioCmd = serde_json::from_value(serde_json::to_value(cmd)?)?;
+        assert_eq!(&rt, cmd);
+    }
+    assert!(AudioCmd::SetVolume { volume: 1.5 }.validate().is_err());
+    assert!(
+        AudioCmd::PlayTone {
+            freq_hz: 10,
+            duration_ms: 100,
+            gain: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn stream_open_allows_only_fd_shm_inband_and_rejects_unknown_transports() -> TestResult {
+    let req = StreamOpenParams {
+        service_id: "ptyd".into(),
+        purpose: "pty.io".into(),
+        transports: vec![
+            StreamTransport::Fd,
+            StreamTransport::Shm,
+            StreamTransport::Inband,
+        ],
+        fd_kind: Some(StreamFdKind::Socket),
+        max_bytes: Some(1_048_576),
+        host_id: Some("local".into()),
+        extra: Map::new(),
+    };
+    req.validate()?;
+    assert_eq!(
+        serde_json::from_value::<StreamOpenParams>(serde_json::to_value(&req)?)?,
+        req
+    );
+
+    // Reject unknown / legacy transport modes cleanly at deserialization.
+    for bad in ["unix_path", "direct_socket_path", "tcp", "http", "unknown"] {
+        let parsed = serde_json::from_value::<StreamOpenParams>(json!({
+            "service_id": "ptyd",
+            "purpose": "pty.io",
+            "transports": [bad]
+        }));
+        assert!(parsed.is_err(), "StreamOpenParams must reject transport '{bad}'");
+
+        let parsed_res = serde_json::from_value::<StreamOpenResult>(json!({
+            "stream_id": 1,
+            "transport": bad
+        }));
+        assert!(parsed_res.is_err(), "StreamOpenResult must reject transport '{bad}'");
+    }
+
+    // Reject smuggled unix_path/direct_socket_path in extra with UnsupportedTransport.
+    let smuggled: StreamOpenParams = serde_json::from_value(json!({
+        "service_id": "ptyd",
+        "purpose": "pty.io",
+        "transports": ["fd"],
+        "unix_path": "/tmp/evil.sock"
+    }))?;
+    match smuggled.validate() {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::UnsupportedTransport),
+        Ok(()) => return Err("StreamOpenParams with smuggled unix_path must fail".into()),
+    }
+
+    // Inband result cannot declare fd_kind.
+    let bad_inband = StreamOpenResult {
+        stream_id: 7,
+        transport: StreamTransport::Inband,
+        fd_kind: Some(StreamFdKind::Socket),
+        shm_bytes: None,
+        extra: Map::new(),
+    };
+    assert!(bad_inband.validate().is_err());
+
+    let ok_res = StreamOpenResult {
+        stream_id: 7,
+        transport: StreamTransport::Inband,
+        fd_kind: None,
+        shm_bytes: None,
+        extra: Map::new(),
+    };
+    ok_res.validate()?;
+
+    Ok(())
+}
+
+#[test]
+fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
+    // RpcCancel
+    let cancel = RpcCancelParams {
+        target_id: 41,
+        reason: Some("user cancelled".into()),
+        extra: Map::new(),
+    };
+    cancel.validate()?;
+    let cancel_res = RpcCancelResult {
+        target_id: 41,
+        cancelled: true,
+        already_completed: false,
+        extra: Map::new(),
+    };
+    cancel_res.validate()?;
+    assert!(
+        RpcCancelParams {
+            target_id: 0,
+            reason: None,
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
+
+    // Epoch & sequence fields
+    let cursor = ReplayCursor {
+        hub_epoch: 3,
+        seq: Some(120),
+        since_seq: Some(100),
+    };
+    cursor.validate()?;
+    assert!(
+        ReplayCursor {
+            hub_epoch: 0,
+            seq: None,
+            since_seq: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let sub = EventSubscribeParams {
+        topics: vec!["synth.*".into()],
+        hub_epoch: Some(3),
+        since_seq: Some(100),
+        extra: Map::new(),
+    };
+    sub.validate()?;
+    let sub_res = EventSubscribeResult {
+        subscribed: vec!["synth.*".into()],
+        hub_epoch: Some(3),
+        seq: Some(105),
+    };
+    sub_res.validate()?;
+
+    let emit = EventEmitParams {
+        topic: "synth.state.changed".into(),
+        source_service: "synth".into(),
+        payload: Map::new(),
+        hub_epoch: Some(3),
+        seq: Some(106),
+    };
+    emit.validate()?;
+
+    let watch = StateWatchParams {
+        service_id: Some("synth".into()),
+        key: None,
+        host_id: Some("local".into()),
+        hub_epoch: Some(3),
+        since_seq: Some(100),
+    };
+    watch.validate()?;
+    let watch_res = StateWatchResult {
+        subscribed: true,
+        snapshot: Vec::new(),
+        hub_epoch: Some(3),
+        seq: Some(107),
+    };
+    watch_res.validate()?;
+
+    let delta = StateDeltaParams {
+        service_id: "synth".into(),
+        key: "status".into(),
+        removed: false,
+        summary_state: Some(SummaryState::Working),
+        payload: Some(Map::new()),
+        updated_at_unix_ms: 1_765_000_000_000,
+        host_id: Some("local".into()),
+        hub_epoch: Some(3),
+        seq: Some(108),
+    };
+    delta.validate()?;
+
+    let drain = HubDrainingParams {
+        target_version: "2.1.0".into(),
+        reason: HubDrainingReason::SelfUpdate,
+        deadline_ms: 5_000,
+        reconnect_after_ms: 250,
+        handoff_mode: HubHandoffMode::LaunchdFd,
+        hub_epoch: Some(3),
+        seq: Some(109),
+    };
+    drain.validate()?;
+
+    // Echo-free multi-key ConfigSet
+    assert!(is_valid_config_key("display.mode"));
+    assert!(is_valid_config_key("synth.voice_count"));
+    assert!(!is_valid_config_key("display..mode"));
+    assert!(!is_valid_config_key(".leading"));
+
+    let cfg_set = ConfigSetParams {
+        file: None,
+        patch: None,
+        config: None,
+        entries: vec![
+            ConfigSetEntry {
+                key: "display.mode".into(),
+                value: json!("boring"),
+                extra: Map::new(),
+            },
+            ConfigSetEntry {
+                key: "display.audio".into(),
+                value: json!(false),
+                extra: Map::new(),
+            },
+        ],
+        client_id: Some("cli-session-42".into()),
+        expected_rev: Some(12),
+        batch_id: Some("bat_0123456789abcdef".into()),
+        dry_run: false,
+        approval_token: None,
+        extra: Map::new(),
+    };
+    cfg_set.validate()?;
+    assert_eq!(
+        serde_json::from_value::<ConfigSetParams>(serde_json::to_value(&cfg_set)?)?,
+        cfg_set
+    );
+
+    // Duplicate keys in multi-key ConfigSet must fail closed.
+    let mut dup_cfg = cfg_set.clone();
+    dup_cfg.entries.push(ConfigSetEntry {
+        key: "display.mode".into(),
+        value: json!("fun"),
+        extra: Map::new(),
+    });
+    assert!(dup_cfg.validate().is_err());
+
+    // Mixing entries with patch must fail closed.
+    let mut mixed_cfg = cfg_set;
+    mixed_cfg.patch = Some(Map::new());
+    assert!(mixed_cfg.validate().is_err());
+
+    let cfg_res = ConfigSetResult {
+        file: "owo.toml".into(),
+        generation: 13,
+        blake3: "d".repeat(64),
+        changed_keys: vec!["display.mode".into(), "display.audio".into()],
+        dry_run: false,
+        notified_services: vec!["mux".into()],
+        config_rev: Some(13),
+        batch_id: Some("bat_0123456789abcdef".into()),
+        origin_client_id: Some("cli-session-42".into()),
+        extra: Map::new(),
+    };
+    cfg_res.validate()?;
+
+    let cfg_changed = ConfigChangedParams {
+        file: "owo.toml".into(),
+        generation: 13,
+        blake3: "d".repeat(64),
+        changed_keys: vec!["display.mode".into()],
+        config_rev: Some(13),
+        origin_client_id: Some("cli-session-42".into()),
+        batch_id: Some("bat_0123456789abcdef".into()),
+        hub_epoch: Some(3),
+        seq: Some(110),
+    };
+    cfg_changed.validate()?;
+
+    // AsyncOp
+    let op: AsyncOp = serde_json::from_value(json!({
+        "op_id": "op_0123456789abcdef",
+        "service_id": "maker",
+        "state": "paused_external",
+        "progress_pct": 50,
+        "detail": "waiting on filament",
+        "cancellable": true,
+        "hub_epoch": 3,
+        "seq": 111,
+        "future_op_meta": 7
+    }))?;
+    op.validate()?;
+    assert_eq!(op.state, AsyncOpState::Unknown("paused_external".into()));
+    assert_eq!(op.extra.get("future_op_meta"), Some(&json!(7)));
+
+    let mut bad_op = op;
+    bad_op.progress_pct = Some(101);
+    assert!(bad_op.validate().is_err());
+
+    Ok(())
+}
+
+#[test]
+fn ungated_clock_uptime_clock_and_wave1_reexports_work_without_sim_feature() -> TestResult {
+    // Clock & UptimeClock are usable without `--features sim`.
+    let clock = UptimeClock::new();
+    let t0 = UptimeClock::read_ms()?;
+    let c0 = clock.now_ms();
+    assert!(c0 >= t0);
+    clock.sleep(Duration::from_millis(2));
+    let t1 = clock.now_ms();
+    assert!(t1 >= c0);
+
+    // Wave 1 re-exports at crate root.
+    let sock = resolve_socket_path_with_home(
+        None,
+        None,
+        Some(Path::new("/tmp/owo-home")),
+        None,
+        None,
+    )?;
+    assert!(sock.ends_with("global/run/owod.sock"));
+
+    assert!(is_security_error(&CtlError::PeerAuth("bad".into())));
+    assert!(!is_security_error(&CtlError::Timeout("slow".into())));
+    const { assert!(WAKE_JITTER_MIN_MS < WAKE_JITTER_MAX_MS) };
+    assert_eq!(strip_ansi("\x1b[32mok\x1b[0m"), "ok");
+
+    // Ensure CommandSpec and SurfaceSpec defaults / constructors compile cleanly.
+    let _cmd = CommandSpec {
+        name: "synth.ping".into(),
+        description: "Ping synth.".into(),
+        input_schema: Map::new(),
+        output_schema: Map::new(),
+        risk_tier: RiskTier::ReadOnly,
+        requires_approval: false,
+        async_job: false,
+        idempotent: true,
+        deprecated: false,
+        since_version: None,
+        reversibility: Some(Reversibility::Reversible),
+        extra: Map::new(),
+    };
+    let _surf = SurfaceSpec {
+        surface: "synth".into(),
+        path: None,
+        title: "Synth".into(),
+        description: "Synth surface".into(),
+        route_params: Vec::new(),
+        supports_capture: true,
+        supports_inject: false,
+        extra: Map::new(),
+    };
+    let _ev = EventSpec {
+        topic: "synth.ready".into(),
+        description: "Ready.".into(),
+        payload_schema: None,
+        extra: Map::new(),
+    };
+
+    Ok(())
+}
