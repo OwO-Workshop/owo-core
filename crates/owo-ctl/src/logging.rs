@@ -7,7 +7,7 @@
 //! - `OWO_LOG` environment override (`OWO_LOG=debug` or `OWO_LOG=mux=trace,owod=debug`)
 //! - Hardened `0700` directory + `0600` `O_NOFOLLOW` JSONL files at
 //!   `~/Library/Logs/OwO/<service>.jsonl` with size-based rotation
-//! - Built-in `ADR-0002` key and value redaction
+//! - Built-in ANSI/VT escape stripping and `ADR-0002` key/value redaction
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
