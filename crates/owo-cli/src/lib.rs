@@ -17,16 +17,17 @@ use serde_json::{Value, json};
 
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::{McpServer, is_third_party_plugin};
-use crate::rpc_client::{RpcClient, RpcError, parse_cli_arguments, plugin_enabled_key};
+use crate::rpc_client::{RpcClient, RpcError, parse_cli_arguments, validate_plugin_id};
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (`#15` extends with `"rollback"`).
-pub const LOCAL_BOOTSTRAP_COMMANDS: [&str; 4] = ["daemon", "doctor", "update", "mcp"];
+pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &["daemon", "doctor", "update", "mcp"];
 
 /// Top-level CLI route parsed from command-line arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Version,
     Help,
+    Unknown(String),
     LocalBootstrap {
         command: String,
         args: Vec<String>,
@@ -85,7 +86,7 @@ pub fn parse_route(args: &[&str]) -> Route {
             action: (*action).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
-        _ => Route::Help,
+        [single] => Route::Unknown((*single).to_owned()),
     }
 }
 
@@ -112,6 +113,9 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
             write_line(&mut stdout, USAGE_TEXT)?;
             Ok(())
         }
+        Route::Unknown(cmd) => Err(RpcError::InvalidArgument(format!(
+            "unknown or incomplete command '{cmd}' (expected 'owo <service> <action>' or 'owo --help')"
+        ))),
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
         Route::Plugin {
             action,
@@ -183,7 +187,7 @@ fn run_plugin_cmd<W: Write>(
                     "usage: owo plugin {action} <plugin_id>"
                 )));
             };
-            let _ = plugin_enabled_key(id)?;
+            validate_plugin_id(id)?;
             let enabled = action == "enable";
             let mut rpc = RpcClient::connect_default()?;
             let _ = rpc.set_plugin_enabled(id, enabled)?;
@@ -204,7 +208,7 @@ fn run_plugin_cmd<W: Write>(
             }
             let mut rpc = RpcClient::connect_default()?;
             let discovered = rpc.service_discover(None, true)?;
-            let enabled = rpc.get_enabled_plugins().unwrap_or_default();
+            let enabled = rpc.get_enabled_plugins()?;
             let plugins: Vec<Value> = discovered
                 .products
                 .iter()
@@ -277,13 +281,13 @@ fn run_dynamic_service_call<W: Write>(
     Ok(())
 }
 
-fn write_pretty_json<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
+pub(crate) fn write_pretty_json<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
     let encoded = serde_json::to_string_pretty(value)
         .map_err(|err| RpcError::Protocol(format!("serialize CLI JSON output: {err}")))?;
     write_line(writer, &encoded)
 }
 
-fn write_line<W: Write>(writer: &mut W, text: &str) -> Result<(), RpcError> {
+pub(crate) fn write_line<W: Write>(writer: &mut W, text: &str) -> Result<(), RpcError> {
     writer
         .write_all(text.as_bytes())
         .and_then(|()| writer.write_all(b"\n"))

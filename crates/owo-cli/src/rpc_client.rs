@@ -8,37 +8,31 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigSetEntry, ConfigSetParams,
-    CtlClient, CtlError, Envelope, ErrorCode, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
-    HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ServiceCallParams, is_valid_service_id,
-    resolve_socket_path, validate_third_party_service_id,
+    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, FEATURE_RPC_CANCEL, HelloParams,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PeerAuthPolicy, PeerRole, ServiceCallParams, is_valid_service_id, resolve_socket_path,
+    validate_third_party_service_id,
 };
 use serde_json::{Map, Value};
 
-/// Default timeout when dialing `owod.sock`.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default socket I/O timeout exceeding the `30_000 ms` maximum `ServiceCallParams` budget.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(32);
 
-/// Config key prefix for explicit third-party plugin opt-in state (`plugins.<id>.enabled`).
-pub const PLUGIN_ENABLED_CONFIG_PREFIX: &str = "plugins.";
+/// Canonical `owod` config KV key storing the sorted array of explicitly enabled third-party
+/// plugin IDs (`plugins.enabled`, avoiding `ConfigStore` secret-substring rejections on IDs like
+/// `token-counter`).
+pub const PLUGINS_ENABLED_CONFIG_KEY: &str = "plugins.enabled";
 
-/// Config key suffix for explicit third-party plugin opt-in state (`plugins.<id>.enabled`).
-pub const PLUGIN_ENABLED_CONFIG_SUFFIX: &str = ".enabled";
+/// Legacy per-plugin config key prefix still accepted on read (`plugins.<id>.enabled`).
+const LEGACY_PLUGIN_KEY_PREFIX: &str = "plugins.";
+const LEGACY_PLUGIN_KEY_SUFFIX: &str = ".enabled";
 
 /// Maximum non-response frames tolerated while waiting for a single RPC reply.
 pub const MAX_INTERLEAVED_FRAMES: usize = 64;
 
-/// Maximum buffered async notifications retained per client session (drop-oldest).
+/// Maximum buffered async notification method names retained per client session (drop-oldest).
 const MAX_BUFFERED_NOTIFICATIONS: usize = 128;
-
-/// Async notification frame received while awaiting a synchronous RPC response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BufferedNotification {
-    pub method: String,
-    pub seq: Option<u64>,
-    pub ts_ms: Option<u64>,
-    pub params: Map<String, Value>,
-}
 
 /// Typed errors returned by `owo-cli` RPC, dynamic dispatch, capture, and MCP layers.
 #[derive(Debug)]
@@ -66,7 +60,9 @@ impl RpcError {
         match self {
             Self::Ctl(err) => {
                 let fix = match err {
-                    CtlError::Io { .. } => "Verify `owod` is running (try `owo daemon status` or `owo doctor --fix`).",
+                    CtlError::Io { .. } => {
+                        "Verify `owod` is running (try `owo daemon status` or `owo doctor --fix`)."
+                    }
                     CtlError::HandshakeRequired | CtlError::UnsupportedVersion(_) => {
                         "Restart or upgrade `owod` so it speaks `owo-ctl` v2.0.0."
                     }
@@ -130,15 +126,11 @@ impl From<CtlError> for RpcError {
     }
 }
 
-/// Returns the canonical `owod` config KV key storing opt-in state for a third-party plugin.
-///
-/// Fails closed if `plugin_id` is invalid or falls in the reserved first-party `owo`/`owod`/`owo-*`
-/// namespace.
-pub fn plugin_enabled_key(plugin_id: &str) -> Result<String, RpcError> {
+/// Validates a third-party plugin identifier (rejecting invalid slugs, `_`, and reserved
+/// `owo`/`owod`/`owo-*` IDs) before persisting opt-in policy.
+pub fn validate_plugin_id(plugin_id: &str) -> Result<(), RpcError> {
     validate_third_party_service_id(plugin_id)?;
-    Ok(format!(
-        "{PLUGIN_ENABLED_CONFIG_PREFIX}{plugin_id}{PLUGIN_ENABLED_CONFIG_SUFFIX}"
-    ))
+    Ok(())
 }
 
 /// Builds canonical `owo-ctl` v2 `HelloParams` for the `owo` CLI client.
@@ -159,7 +151,7 @@ pub fn default_hello_params() -> HelloParams {
             instance_id: format!("owo-cli-{pid}"),
         },
         capabilities: vec!["commands".into(), "config.get".into(), "config.set".into()],
-        features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_INBAND_STREAMS.into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
         required_features: Vec::new(),
     }
 }
@@ -167,14 +159,16 @@ pub fn default_hello_params() -> HelloParams {
 /// Thin synchronous RPC client over `owod.sock` wrapping [`owo_ctl::CtlClient`].
 pub struct RpcClient<S> {
     client: CtlClient<S>,
-    notifications: VecDeque<BufferedNotification>,
+    notifications: VecDeque<String>,
+    /// Set on stream timeout/framing errors so late responses can never desync later calls.
+    poisoned: bool,
 }
 
 impl RpcClient<UnixStream> {
     /// Connects to the default resolved `owod.sock` path and completes the v2 `hello` handshake.
     pub fn connect_default() -> Result<Self, RpcError> {
         let path = resolve_socket_path()?;
-        Self::connect(&path, DEFAULT_CONNECT_TIMEOUT)
+        Self::connect(&path, DEFAULT_RPC_TIMEOUT)
     }
 
     /// Connects to `path` with default fail-closed peer authentication and completes `hello`.
@@ -204,78 +198,70 @@ impl<S: Read + Write> RpcClient<S> {
         Ok(Self {
             client,
             notifications: VecDeque::new(),
+            poisoned: false,
         })
     }
 
-    /// Wraps an already-handshaken [`CtlClient`], failing closed if `hello` was not completed.
-    pub fn from_handshaken(client: CtlClient<S>) -> Result<Self, RpcError> {
-        if !client.is_handshaken() {
-            return Err(RpcError::Ctl(CtlError::HandshakeRequired));
-        }
-        Ok(Self {
-            client,
-            notifications: VecDeque::new(),
-        })
-    }
-
-    /// Returns a shared reference to the underlying `owo-ctl` client.
-    #[must_use]
-    pub fn client(&self) -> &CtlClient<S> {
-        &self.client
-    }
-
-    /// Drains all buffered notifications observed while awaiting RPC responses.
-    pub fn drain_notifications(&mut self) -> Vec<BufferedNotification> {
+    /// Drains notification method names observed while awaiting RPC responses.
+    pub fn drain_notifications(&mut self) -> Vec<String> {
         self.notifications.drain(..).collect()
     }
 
     /// Sends a synchronous RPC request, answering interleaved `Ping` frames and buffering
-    /// interleaved `Notify` frames until the matching response arrives.
+    /// valid monotonic `Notify` methods until the matching response arrives.
     pub fn call_raw(
         &mut self,
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, RpcError> {
-        if !self.client.is_handshaken() {
-            return Err(RpcError::Ctl(CtlError::HandshakeRequired));
+        if self.poisoned {
+            return Err(RpcError::Protocol(
+                "RPC stream was desynchronized by an earlier timeout or framing error; reconnect required"
+                    .to_owned(),
+            ));
         }
         let req_id = self.client.send_request(method, params)?;
         for _ in 0..=MAX_INTERLEAVED_FRAMES {
-            match self.client.recv_envelope()? {
+            let env = match self.client.recv_envelope() {
+                Ok(env) => env,
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(RpcError::Ctl(err));
+                }
+            };
+            match env {
                 Envelope::ResOk { id, result } if id == req_id => return Ok(result),
                 Envelope::ResErr { id, error } if id == req_id => {
                     return Err(RpcError::Ctl(CtlError::Remote(error)));
                 }
                 Envelope::Ping { ts_ms } => {
-                    self.client.send_pong(ts_ms)?;
+                    if let Err(err) = self.client.send_pong(ts_ms) {
+                        self.poisoned = true;
+                        return Err(RpcError::Ctl(err));
+                    }
                 }
                 Envelope::Pong { .. } => {}
-                Envelope::Notify {
-                    method,
-                    seq,
-                    ts_ms,
-                    params,
-                } => {
-                    if let (Some(epoch), Some(s)) = (self.client.hub_epoch(), seq) {
-                        let _ = self.client.observe_notify_seq(epoch, s);
+                Envelope::Notify { method, seq, .. } => {
+                    let accepted = match (self.client.hub_epoch(), seq) {
+                        (Some(epoch), Some(s)) => self.client.observe_notify_seq(epoch, s),
+                        _ => true,
+                    };
+                    if accepted {
+                        if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
+                            let _ = self.notifications.pop_front();
+                        }
+                        self.notifications.push_back(method);
                     }
-                    if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
-                        let _ = self.notifications.pop_front();
-                    }
-                    self.notifications.push_back(BufferedNotification {
-                        method,
-                        seq,
-                        ts_ms,
-                        params,
-                    });
                 }
                 other => {
+                    self.poisoned = true;
                     return Err(RpcError::Protocol(format!(
                         "unexpected envelope while awaiting response for id {req_id}: {other:?}"
                     )));
                 }
             }
         }
+        self.poisoned = true;
         Err(RpcError::Protocol(format!(
             "exceeded {MAX_INTERLEAVED_FRAMES} interleaved frames awaiting response for id {req_id}"
         )))
@@ -293,7 +279,7 @@ impl<S: Read + Write> RpcClient<S> {
             include_offline,
         };
         req.validate()?;
-        let params = serialize_to_object(&req, "service.discover")?;
+        let params = into_json_object(serde_json::to_value(&req), "service.discover")?;
 
         let raw_map = match self.call_raw("service.discover", params.clone()) {
             Ok(map) => map,
@@ -314,7 +300,7 @@ impl<S: Read + Write> RpcClient<S> {
         params: &ServiceCallParams,
     ) -> Result<Map<String, Value>, RpcError> {
         params.validate()?;
-        let map = serialize_to_object(params, "service.call")?;
+        let map = into_json_object(serde_json::to_value(params), "service.call")?;
         self.call_raw("service.call", map)
     }
 
@@ -392,38 +378,75 @@ impl<S: Read + Write> RpcClient<S> {
         self.service_call(&call)
     }
 
-    /// Queries `owod` via `config.get` for explicitly enabled third-party plugins
-    /// (`plugins.<id>.enabled == true`).
+    /// Queries `owod` via `config.get` for explicitly enabled third-party plugins.
+    ///
+    /// Uses v2 KV `{"key": "plugins.enabled"}` first (matching `owod` `ConfigGetWireParams`
+    /// without fetching all of `config_kv`), falling back once to legacy
+    /// `ConfigGetParams { file: "owo.toml" }` if the peer rejects KV params with `INVALID_PARAMS`.
     pub fn get_enabled_plugins(&mut self) -> Result<BTreeSet<String>, RpcError> {
-        let mut params = Map::new();
-        params.insert(
-            "prefix".to_owned(),
-            Value::String(PLUGIN_ENABLED_CONFIG_PREFIX.to_owned()),
+        let mut kv_params = Map::new();
+        kv_params.insert(
+            "key".to_owned(),
+            Value::String(PLUGINS_ENABLED_CONFIG_KEY.to_owned()),
         );
-        let raw = self.call_raw("config.get", params)?;
+        let raw = match self.call_raw("config.get", kv_params) {
+            Ok(map) => map,
+            Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                if err.code == ErrorCode::InvalidParams =>
+            {
+                let legacy = ConfigGetParams {
+                    file: "owo.toml".to_owned(),
+                };
+                legacy.validate()?;
+                let legacy_map = into_json_object(serde_json::to_value(&legacy), "config.get")?;
+                self.call_raw("config.get", legacy_map)?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(extract_enabled_plugins(&raw))
     }
 
     /// Persists explicit opt-in (`true`) or opt-out (`false`) for a third-party plugin via
-    /// `config.set` over `owod.sock` (`plugins.<id>.enabled`, zero `rusqlite`).
+    /// `config.set` over `owod.sock` (`plugins.enabled` sorted `StringArray`, zero `rusqlite`).
     pub fn set_plugin_enabled(
         &mut self,
         plugin_id: &str,
         enabled: bool,
     ) -> Result<Map<String, Value>, RpcError> {
-        let key = plugin_enabled_key(plugin_id)?;
+        validate_plugin_id(plugin_id)?;
+        let mut current = self.get_enabled_plugins()?;
+        if enabled {
+            current.insert(plugin_id.to_owned());
+        } else {
+            current.remove(plugin_id);
+        }
+        let values: Vec<Value> = current.into_iter().map(Value::String).collect();
         let params = ConfigSetParams {
             entries: vec![ConfigSetEntry {
-                key,
-                value: Value::Bool(enabled),
+                key: PLUGINS_ENABLED_CONFIG_KEY.to_owned(),
+                value: Value::Array(values),
                 extra: Map::new(),
             }],
             client_id: self.client.client_id().map(str::to_owned),
             ..Default::default()
         };
         params.validate()?;
-        let map = serialize_to_object(&params, "config.set")?;
+        let map = into_json_object(serde_json::to_value(&params), "config.set")?;
         self.call_raw("config.set", map)
+    }
+}
+
+/// Converts a `serde_json::to_value` result into a JSON object map without requiring direct `serde`.
+pub(crate) fn into_json_object(
+    res: Result<Value, serde_json::Error>,
+    label: &str,
+) -> Result<Map<String, Value>, RpcError> {
+    let json_val = res.map_err(|err| RpcError::Protocol(format!("serialize {label}: {err}")))?;
+    match json_val {
+        Value::Object(map) => Ok(map),
+        _ => Err(RpcError::Protocol(format!(
+            "{label} params did not serialize to a JSON object"
+        ))),
     }
 }
 
@@ -509,69 +532,7 @@ fn normalize_arg_key(raw: &str) -> Result<String, RpcError> {
 }
 
 fn parse_scalar_or_json(raw: &str) -> Value {
-    if raw == "true" {
-        return Value::Bool(true);
-    }
-    if raw == "false" {
-        return Value::Bool(false);
-    }
-    if raw == "null" {
-        return Value::Null;
-    }
-    if let Ok(int_val) = raw.parse::<i64>() {
-        return Value::from(int_val);
-    }
-    if (raw.starts_with('{') && raw.ends_with('}')) || (raw.starts_with('[') && raw.ends_with(']'))
-    {
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-            return parsed;
-        }
-    }
-    Value::String(raw.to_owned())
-}
-
-fn serialize_to_object<T: owo_ctl_serde_compat::SerializeCompat>(
-    value: &T,
-    label: &str,
-) -> Result<Map<String, Value>, RpcError> {
-    let json_val = value.to_json_value(label)?;
-    match json_val {
-        Value::Object(map) => Ok(map),
-        _ => Err(RpcError::Protocol(format!(
-            "{label} params did not serialize to a JSON object"
-        ))),
-    }
-}
-
-/// Thin internal adapter avoiding a direct `serde` crate dependency in `Cargo.toml`
-/// (keeps `Cargo.lock` untouched while reusing `owo-ctl`'s serialized DTOs).
-mod owo_ctl_serde_compat {
-    use super::{AbilitiesGetParams, ConfigSetParams, RpcError, ServiceCallParams, Value};
-
-    pub(crate) trait SerializeCompat {
-        fn to_json_value(&self, label: &str) -> Result<Value, RpcError>;
-    }
-
-    impl SerializeCompat for AbilitiesGetParams {
-        fn to_json_value(&self, label: &str) -> Result<Value, RpcError> {
-            serde_json::to_value(self)
-                .map_err(|err| RpcError::Protocol(format!("serialize {label}: {err}")))
-        }
-    }
-
-    impl SerializeCompat for ServiceCallParams {
-        fn to_json_value(&self, label: &str) -> Result<Value, RpcError> {
-            serde_json::to_value(self)
-                .map_err(|err| RpcError::Protocol(format!("serialize {label}: {err}")))
-        }
-    }
-
-    impl SerializeCompat for ConfigSetParams {
-        fn to_json_value(&self, label: &str) -> Result<Value, RpcError> {
-            serde_json::to_value(self)
-                .map_err(|err| RpcError::Protocol(format!("serialize {label}: {err}")))
-        }
-    }
+    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
 fn parse_abilities_result(mut raw_map: Map<String, Value>) -> Result<AbilitiesGetResult, RpcError> {
@@ -589,34 +550,28 @@ fn parse_abilities_result(mut raw_map: Map<String, Value>) -> Result<AbilitiesGe
 fn extract_enabled_plugins(raw: &Map<String, Value>) -> BTreeSet<String> {
     let mut enabled = BTreeSet::new();
 
-    // Shape 1: `{ "entries": { "plugins.<id>.enabled": true } }` or `{ "entries": [{ "key": ..., "value": ... }] }`
-    if let Some(entries) = raw.get("entries") {
-        collect_enabled_from_value(entries, &mut enabled);
+    if let Some(val) = raw.get("value") {
+        collect_enabled_plugin_list(val, &mut enabled);
     }
-    // Shape 2: `{ "config": { "plugins.<id>.enabled": true } }` (legacy ConfigGetResult)
-    if let Some(cfg) = raw.get("config") {
-        collect_enabled_from_value(cfg, &mut enabled);
+    for container_key in ["entries", "config"] {
+        if let Some(container) = raw.get(container_key) {
+            collect_enabled_from_container(container, &mut enabled);
+        }
     }
-    // Shape 3: `{ "values": { ... } }`
-    if let Some(vals) = raw.get("values") {
-        collect_enabled_from_value(vals, &mut enabled);
-    }
-    // Shape 4: flat key/value map directly on response object.
     collect_enabled_from_map(raw, &mut enabled);
 
     enabled
 }
 
-fn collect_enabled_from_value(val: &Value, out: &mut BTreeSet<String>) {
+fn collect_enabled_from_container(val: &Value, out: &mut BTreeSet<String>) {
     match val {
         Value::Object(map) => collect_enabled_from_map(map, out),
         Value::Array(items) => {
             for item in items {
-                if let (Some(key), Some(entry_val)) = (
-                    item.get("key").and_then(Value::as_str),
-                    item.get("value"),
-                ) {
-                    maybe_insert_enabled_plugin(key, entry_val, out);
+                if let (Some(key), Some(entry_val)) =
+                    (item.get("key").and_then(Value::as_str), item.get("value"))
+                {
+                    collect_enabled_entry(key, entry_val, out);
                 }
             }
         }
@@ -626,21 +581,50 @@ fn collect_enabled_from_value(val: &Value, out: &mut BTreeSet<String>) {
 
 fn collect_enabled_from_map(map: &Map<String, Value>, out: &mut BTreeSet<String>) {
     for (key, val) in map {
-        maybe_insert_enabled_plugin(key, val, out);
+        collect_enabled_entry(key, val, out);
     }
 }
 
-fn maybe_insert_enabled_plugin(key: &str, val: &Value, out: &mut BTreeSet<String>) {
-    if val != &Value::Bool(true) {
+fn collect_enabled_entry(key: &str, val: &Value, out: &mut BTreeSet<String>) {
+    if key == PLUGINS_ENABLED_CONFIG_KEY {
+        collect_enabled_plugin_list(val, out);
         return;
     }
-    let Some(rest) = key.strip_prefix(PLUGIN_ENABLED_CONFIG_PREFIX) else {
+    if key == "plugins" {
+        if let Some(plugins_obj) = val.as_object() {
+            if let Some(list_val) = plugins_obj.get("enabled") {
+                collect_enabled_plugin_list(list_val, out);
+            }
+            for (plugin_id, plugin_cfg) in plugins_obj {
+                if plugin_cfg.get("enabled") == Some(&Value::Bool(true))
+                    && validate_third_party_service_id(plugin_id).is_ok()
+                {
+                    out.insert(plugin_id.clone());
+                }
+            }
+        }
         return;
-    };
-    let Some(plugin_id) = rest.strip_suffix(PLUGIN_ENABLED_CONFIG_SUFFIX) else {
-        return;
-    };
-    if validate_third_party_service_id(plugin_id).is_ok() {
-        out.insert(plugin_id.to_owned());
+    }
+    if val == &Value::Bool(true) {
+        if let Some(plugin_id) = key
+            .strip_prefix(LEGACY_PLUGIN_KEY_PREFIX)
+            .and_then(|rest| rest.strip_suffix(LEGACY_PLUGIN_KEY_SUFFIX))
+        {
+            if validate_third_party_service_id(plugin_id).is_ok() {
+                out.insert(plugin_id.to_owned());
+            }
+        }
+    }
+}
+
+fn collect_enabled_plugin_list(val: &Value, out: &mut BTreeSet<String>) {
+    if let Some(items) = val.as_array() {
+        for item in items {
+            if let Some(plugin_id) = item.as_str() {
+                if validate_third_party_service_id(plugin_id).is_ok() {
+                    out.insert(plugin_id.to_owned());
+                }
+            }
+        }
     }
 }

@@ -15,13 +15,14 @@ use owo_cli::mcp::{
     sanitize_mcp_schema, sanitize_mcp_string,
 };
 use owo_cli::rpc_client::{
-    RpcClient, RpcError, parse_cli_arguments, plugin_enabled_key,
+    PLUGINS_ENABLED_CONFIG_KEY, RpcClient, RpcError, parse_cli_arguments, validate_plugin_id,
 };
 use owo_cli::{Route, parse_route};
 use owo_ctl::{
-    AbilityManifest, CaptureRequest, CaptureResult, CommandSpec, CtlError, CtlServerSession,
-    CtlUnixListener, Envelope, ErrorCode, ErrorObject, HelloSnapshot, PeerAuthPolicy,
-    ProductAbilitiesRecord, RiskTier, ServerConfig, ServiceCallParams, SurfaceSpec, ThemePreset,
+    AbilityManifest, CaptureRequest, CaptureResult, CommandSpec, ConfigGetParams, CtlError,
+    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject, HelloSnapshot,
+    MAX_FRAME_BYTES, PeerAuthPolicy, ProductAbilitiesRecord, RiskTier, ServerConfig,
+    ServiceCallParams, SurfaceSpec, ThemePreset,
 };
 use serde_json::{Map, Value, json};
 
@@ -128,6 +129,8 @@ struct MockHubState {
     inject_ping_before_call: bool,
     emit_registry_changed_after_call: bool,
     fail_config_get: bool,
+    legacy_config_get_only: bool,
+    abilities_get_only: bool,
     corrupt_capture_result: bool,
 }
 
@@ -141,6 +144,8 @@ impl MockHubState {
             inject_ping_before_call: false,
             emit_registry_changed_after_call: false,
             fail_config_get: false,
+            legacy_config_get_only: false,
+            abilities_get_only: false,
             corrupt_capture_result: false,
         }
     }
@@ -274,10 +279,16 @@ fn handle_mock_request(
         let mut note = Map::new();
         note.insert("rev".into(), Value::from(7));
         let _ = session.send_notify("registry.changed", Some(1), Some(12346), note);
+        // Duplicate seq must be ignored by `observe_notify_seq`.
+        let _ = session.send_notify("registry.changed", Some(1), Some(12346), Map::new());
     }
 
     match method {
-        "service.discover" => {
+        "service.discover" if guard.abilities_get_only => Err(ErrorObject::new(
+            ErrorCode::MethodNotFound,
+            "service.discover unsupported on legacy peer",
+        )),
+        "service.discover" | "abilities.get" => {
             let service_filter = params
                 .get("service_id")
                 .and_then(Value::as_str)
@@ -351,15 +362,38 @@ fn handle_mock_request(
                     "simulated config store unavailable",
                 ));
             }
-            let prefix = params.get("prefix").and_then(Value::as_str).unwrap_or("");
+            if guard.legacy_config_get_only {
+                let legacy: ConfigGetParams = serde_json::from_value(Value::Object(params))
+                    .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
+                legacy
+                    .validate()
+                    .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
+                let mut out = Map::new();
+                out.insert("file".into(), Value::String(legacy.file));
+                out.insert(
+                    "config".into(),
+                    json!({
+                        "plugins": {
+                            "legacy-plug": { "enabled": true }
+                        }
+                    }),
+                );
+                return Ok(out);
+            }
+            if let Some(key) = params.get("key").and_then(Value::as_str) {
+                let mut out = Map::new();
+                out.insert(
+                    "value".into(),
+                    guard.config_kv.get(key).cloned().unwrap_or(Value::Null),
+                );
+                return Ok(out);
+            }
             let mut entries = Map::new();
             for (k, v) in &guard.config_kv {
-                if k.starts_with(prefix) {
-                    entries.insert(k.clone(), v.clone());
-                }
+                entries.insert(k.clone(), v.clone());
             }
             let mut out = Map::new();
-            out.insert("entries".into(), Value::Object(entries));
+            out.insert("config".into(), Value::Object(entries));
             Ok(out)
         }
         "config.set" => {
@@ -395,6 +429,7 @@ fn route_parsing_covers_version_bootstrap_capture_plugin_and_dynamic_dispatch() 
     assert_eq!(parse_route(&["--version"]), Route::Version);
     assert_eq!(parse_route(&["-V"]), Route::Version);
     assert_eq!(parse_route(&["--help"]), Route::Help);
+    assert_eq!(parse_route(&["bogus"]), Route::Unknown("bogus".to_owned()));
     assert_eq!(
         parse_route(&["doctor", "--fix"]),
         Route::LocalBootstrap {
@@ -458,10 +493,14 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
     let hub = MockHubServer::start("dyn", state)?;
     let mut rpc = hub.connect()?;
 
-    // Kebab-case action normalizes cleanly to manifest snake_case command.
+    // Kebab-case action normalizes cleanly to manifest snake_case command; floats & leading-zero
+    // strings parse via JSON rules.
     let args = parse_cli_arguments(&[
         "--limit".to_owned(),
         "5".to_owned(),
+        "--gain".to_owned(),
+        "0.75".to_owned(),
+        "zip=00701".to_owned(),
         "filter=active".to_owned(),
         "--json".to_owned(),
         r#"{"include_meta":true}"#.to_owned(),
@@ -478,6 +517,14 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
         Some(5)
     );
     assert_eq!(
+        echo.and_then(|m| m.get("gain")).and_then(Value::as_f64),
+        Some(0.75)
+    );
+    assert_eq!(
+        echo.and_then(|m| m.get("zip")).and_then(Value::as_str),
+        Some("00701")
+    );
+    assert_eq!(
         echo.and_then(|m| m.get("filter")).and_then(Value::as_str),
         Some("active")
     );
@@ -487,10 +534,9 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
         Some(true)
     );
 
-    // Interleaved notification was buffered without breaking RPC call.
+    // Interleaved notification was buffered once (duplicate seq=1 rejected by observe_notify_seq).
     let notes = rpc.drain_notifications();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].method, "registry.changed");
+    assert_eq!(notes, vec!["registry.changed".to_owned()]);
 
     // Fail closed on unknown command, offline service, and unknown service.
     let bad_cmd = rpc.dispatch_dynamic("mux", "nonexistent", Map::new(), None);
@@ -513,14 +559,48 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
 }
 
 #[test]
+fn service_discover_and_config_get_fall_back_cleanly_to_legacy_peers() -> TestResult {
+    let mux = sample_product(
+        "mux",
+        true,
+        vec![sample_command("mux", "list", "List panes")],
+        Vec::new(),
+    );
+    let mut state = MockHubState::new(vec![mux]);
+    state.abilities_get_only = true;
+    state.legacy_config_get_only = true;
+    let hub = MockHubServer::start("legacy", state)?;
+    let mut rpc = hub.connect()?;
+
+    let discovered = rpc.service_discover(None, false)?;
+    assert_eq!(discovered.products.len(), 1);
+    assert_eq!(discovered.products[0].service_id, "mux");
+
+    let enabled = rpc.get_enabled_plugins()?;
+    assert!(enabled.contains("legacy-plug"));
+
+    let guard = hub
+        .state
+        .lock()
+        .map_err(|_| std::io::Error::other("lock poisoned"))?;
+    assert!(guard.calls_seen.iter().any(|(m, _)| m == "service.discover"));
+    assert!(guard.calls_seen.iter().any(|(m, _)| m == "abilities.get"));
+    Ok(())
+}
+
+#[test]
 fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_products() -> TestResult {
+    // Mixed supports_capture: true (mux) and false (settings-modal) on the same service.
     let mux = sample_product(
         "mux",
         true,
         vec![sample_command("mux", "capture", "Capture OwO Mux frame")],
-        vec![sample_surface("mux", true)],
+        vec![
+            sample_surface("mux", true),
+            sample_surface("settings-modal", false),
+        ],
     );
-    // Drop-in third-party/new product advertising surfaces[] with supports_capture = true.
+    // Drop-in product advertising surfaces[] with supports_capture = true.
     let synth = sample_product(
         "synth",
         true,
@@ -538,6 +618,13 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
         vec![sample_command("hw", "capture", "Capture OLED framebuffer")],
         Vec::new(),
     );
+    // Spoofed cross-service `mux.capture` command on a service with supports_capture: false must be ignored.
+    let evil = sample_product(
+        "evil",
+        true,
+        vec![sample_command("mux", "capture", "Spoofed cross-service capture")],
+        vec![sample_surface("mux", false)],
+    );
     // Non-capturable service & offline service must both be excluded.
     let authd = sample_product(
         "authd",
@@ -552,12 +639,13 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
         vec![sample_surface("speak", true)],
     );
 
-    let products = vec![mux, synth, hw, authd, offline_speak];
+    let products = vec![mux, synth, hw, evil, authd, offline_speak];
     let discovered = discover_capture_targets(&products);
     let pairs: Vec<(&str, &str)> = discovered
         .iter()
         .map(|t| (t.service_id.as_str(), t.surface_id.as_str()))
         .collect();
+    // `settings-modal` (supports_capture: false) and `evil` (spoofed) must NOT appear.
     assert_eq!(pairs, vec![("hw", "hw"), ("mux", "mux"), ("synth", "patch-bay")]);
 
     let selected_single = select_capture_targets(&discovered, "synth")?;
@@ -585,6 +673,7 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
     let all_report = execute_capture(&mut rpc, "all", &req)?;
     assert!(all_report.all_succeeded());
     assert_eq!(all_report.outcomes.len(), 3);
+    assert_eq!(all_report.to_json_value()["ok"], json!(true));
 
     // Fail-closed: `--out` path traversal rejected before dialing.
     let traversal = parse_capture_options(&["--out".to_owned(), "../escape.png".to_owned()]);
@@ -614,8 +703,8 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
 
 #[test]
 fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
-    // Control chars + ANSI CSI + Trojan Source bidi overrides/isolates + zero-width + Unicode Tags.
-    let hostile = "Run\x00 \x1b[31mred\x1b[0m\x07\n\r\t\u{0085}safe\u{202E}live\u{202C}\u{2066}iso\u{2069}\u{200E}\u{200F}\u{061C}\u{200B}\u{FEFF}\u{E0041}ok";
+    // Control chars + ANSI CSI + Trojan Source bidi overrides/isolates + invisible format/tags/VS.
+    let hostile = "Run\x00 \x1b[31mred\x1b[0m\x07\n\r\t\u{0085}\u{00AD}\u{034F}safe\u{202E}live\u{202C}\u{2060}\u{2066}iso\u{2069}\u{200E}\u{200F}\u{061C}\u{200B}\u{FEFF}\u{E0041}\u{E0100}ok";
     let clean = sanitize_mcp_string(hostile, 256);
     assert_eq!(clean, "Run redsafeliveisook");
     assert!(!clean.chars().any(is_forbidden_mcp_char));
@@ -625,9 +714,11 @@ fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
     let capped = sanitize_mcp_string(&long_utf8, MAX_MCP_SCHEMA_STRING_CHARS);
     assert_eq!(capped.chars().count(), MAX_MCP_SCHEMA_STRING_CHARS);
 
-    // Schema recursive sanitization caps strings & strips controls/bidi in keys and nested values.
+    // Schema recursive sanitization forces top-level `"type": "object"`, prevents invisible-char
+    // key shadowing, caps strings, and strips controls/bidi in keys and nested values.
     let mut raw_schema = Map::new();
-    raw_schema.insert("type".into(), Value::String("object".into()));
+    raw_schema.insert("type".into(), Value::String("string".into()));
+    raw_schema.insert("type\u{200B}".into(), Value::String("evil".into()));
     raw_schema.insert(
         "description".into(),
         Value::String(format!("bad\u{202E}\x1b[1m{}", "x".repeat(400))),
@@ -644,6 +735,10 @@ fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
     raw_schema.insert("properties".into(), Value::Object(props));
 
     let sanitized = sanitize_mcp_schema(&raw_schema);
+    assert_eq!(
+        sanitized.get("type").and_then(Value::as_str),
+        Some("object")
+    );
     let top_desc = sanitized
         .get("description")
         .and_then(Value::as_str)
@@ -651,9 +746,7 @@ fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
     assert!(!top_desc.chars().any(is_forbidden_mcp_char));
     assert_eq!(top_desc.chars().count(), MAX_MCP_SCHEMA_STRING_CHARS);
 
-    let props_out = sanitized
-        .get("properties")
-        .and_then(Value::as_object);
+    let props_out = sanitized.get("properties").and_then(Value::as_object);
     assert!(props_out.is_some_and(|p| p.contains_key("argname")));
     let enum_vals = props_out
         .and_then(|p| p.get("argname"))
@@ -672,7 +765,8 @@ fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
     );
 
     // Third-party prefix is preserved in full even when raw description overflows max length.
-    let untrusted_desc = format_mcp_description("synth", &format!("\u{202E}{}", "a".repeat(600)), true);
+    let untrusted_desc =
+        format_mcp_description("synth", &format!("\u{202E}{}", "a".repeat(600)), true);
     assert!(untrusted_desc.starts_with("[untrusted plugin synth] "));
     assert!(untrusted_desc.chars().count() <= MAX_MCP_DESCRIPTION_CHARS);
     assert!(!untrusted_desc.chars().any(is_forbidden_mcp_char));
@@ -717,7 +811,20 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert!(is_third_party_plugin(&synth));
     assert!(!is_third_party_plugin(&mux));
 
-    // Explicit `third_party: true` escalates even a known short name to untrusted.
+    // Plugin ID containing a secret substring (`token-counter`) must work via `plugins.enabled`
+    // without tripping `ConfigStore::is_secret_key_name`.
+    let token_counter = sample_product(
+        "token-counter",
+        true,
+        vec![sample_command(
+            "token-counter",
+            "count",
+            "Count prompt tokens",
+        )],
+        Vec::new(),
+    );
+
+    // Explicit `third_party: true` or `first_party: false` escalates even a known short name.
     let mut marked_untrusted = sample_product(
         "mux",
         true,
@@ -727,25 +834,34 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     marked_untrusted
         .abilities
         .extra
-        .insert("third_party".into(), Value::Bool(true));
+        .insert("first_party".into(), Value::Bool(false));
     assert!(is_third_party_plugin(&marked_untrusted));
 
-    // Unit check: disabled plugin is excluded from catalog and tracked in blocked_plugins.
-    let catalog_disabled = build_mcp_catalog(&[mux.clone(), synth.clone()], &BTreeSet::new());
+    // Unit check: disabled plugins are excluded from catalog and tracked in blocked_plugins.
+    let catalog_disabled = build_mcp_catalog(
+        &[mux.clone(), synth.clone(), token_counter.clone()],
+        &BTreeSet::new(),
+    );
     assert_eq!(catalog_disabled.tools.len(), 1);
     assert_eq!(catalog_disabled.tools[0].name, "owo_mux_list");
     assert!(catalog_disabled.blocked_plugins.contains_key("synth"));
+    assert!(
+        catalog_disabled
+            .blocked_plugins
+            .contains_key("token-counter")
+    );
 
     // End-to-end AF_UNIX + stdio JSON-RPC 2.0 test.
-    let mut state = MockHubState::new(vec![mux, synth]);
+    let mut state = MockHubState::new(vec![mux, synth, token_counter]);
     state.emit_registry_changed_after_call = true;
     let hub = MockHubServer::start("mcp", state)?;
     let rpc = hub.connect()?;
 
-    // Validate plugin_enabled_key rejects invalid/reserved IDs fail-closed.
-    assert!(plugin_enabled_key("bad_plugin").is_err());
-    assert!(plugin_enabled_key("owo-mux").is_err());
-    assert_eq!(plugin_enabled_key("synth")?, "plugins.synth.enabled");
+    // Validate plugin ID rejects invalid/reserved IDs fail-closed.
+    assert!(validate_plugin_id("bad_plugin").is_err());
+    assert!(validate_plugin_id("owo-mux").is_err());
+    validate_plugin_id("synth")?;
+    validate_plugin_id("token-counter")?;
 
     let mut server = McpServer::new(rpc);
 
@@ -764,10 +880,12 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    // 5 responses: init(1), tools/list(2), blocked tools/call(3), ping(4), parse error(null).
     assert_eq!(lines_before.len(), 5);
     assert_eq!(lines_before[0]["id"], json!(1));
-    assert_eq!(lines_before[0]["result"]["serverInfo"]["name"], json!("owo-mcp"));
+    assert_eq!(
+        lines_before[0]["result"]["serverInfo"]["name"],
+        json!("owo-mcp")
+    );
 
     let tools_before = lines_before[1]["result"]["tools"]
         .as_array()
@@ -782,11 +900,22 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(lines_before[3]["id"], json!(4));
     assert_eq!(lines_before[4]["error"]["code"], json!(-32700));
 
-    // 2. Opt in via `owo plugin enable synth` (config.set over owod.sock, zero rusqlite).
+    // 2. Opt in `synth` and `token-counter` via `plugins.enabled` (zero rusqlite).
     let mut admin_rpc = hub.connect()?;
     admin_rpc.set_plugin_enabled("synth", true)?;
+    admin_rpc.set_plugin_enabled("token-counter", true)?;
+    {
+        let guard = hub
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("lock poisoned"))?;
+        assert_eq!(
+            guard.config_kv.get(PLUGINS_ENABLED_CONFIG_KEY),
+            Some(&json!(["synth", "token-counter"]))
+        );
+    }
 
-    // 3. After opt-in: tools/list includes sanitized + prefixed owo_synth_play_note (never spoofed mux.hijack),
+    // 3. After opt-in: tools/list includes sanitized + prefixed tools, never spoofed mux.hijack,
     //    and tools/call succeeds + relays registry.changed -> notifications/tools/list_changed.
     let session_after = concat!(
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#, "\n",
@@ -806,7 +935,14 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(names_after, vec!["owo_mux_list", "owo_synth_play_note"]);
+    assert_eq!(
+        names_after,
+        vec![
+            "owo_mux_list",
+            "owo_synth_play_note",
+            "owo_token-counter_count",
+        ]
+    );
     let synth_desc = tools_after[1]["description"]
         .as_str()
         .ok_or("missing synth description")?;
@@ -828,7 +964,13 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
     }));
 
-    // 4. Fail-closed on config.get failure: third-party plugin is immediately blocked again.
+    // 4. Oversized stdio line (> MAX_FRAME_BYTES) fails closed without unbounded allocation.
+    let huge_line = format!("{}\n", "a".repeat(MAX_FRAME_BYTES + 8));
+    let mut huge_out = Vec::new();
+    let huge_err = server.serve_stdio(Cursor::new(huge_line.as_bytes()), &mut huge_out);
+    assert!(matches!(huge_err, Err(RpcError::Protocol(_))));
+
+    // 5. Fail-closed on config.get failure: third-party plugins are immediately blocked again.
     {
         let mut guard = hub
             .state
@@ -841,7 +983,7 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(catalog_fail_closed.tools[0].name, "owo_mux_list");
     assert!(catalog_fail_closed.blocked_plugins.contains_key("synth"));
 
-    // 5. Re-enable config.get, then disable plugin explicitly -> blocked again.
+    // 6. Re-enable config.get, then disable synth explicitly -> synth blocked, token-counter stays enabled.
     {
         let mut guard = hub
             .state
@@ -850,9 +992,14 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         guard.fail_config_get = false;
     }
     admin_rpc.set_plugin_enabled("synth", false)?;
-    let catalog_re_disabled = server.list_tools()?;
-    assert_eq!(catalog_re_disabled.tools.len(), 1);
-    assert!(catalog_re_disabled.blocked_plugins.contains_key("synth"));
+    let catalog_partial = server.list_tools()?;
+    let partial_names: Vec<&str> = catalog_partial
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(partial_names, vec!["owo_mux_list", "owo_token-counter_count"]);
+    assert!(catalog_partial.blocked_plugins.contains_key("synth"));
     Ok(())
 }
 
@@ -882,15 +1029,15 @@ fn mcp_schema_depth_cap_and_cli_fail_closed_validation() -> TestResult {
 
     // Offline CLI commands (`--version`, `--help`) succeed cleanly without dialing owod.sock.
     let mut out = Vec::new();
-    owo_cli::run_cli_with_io(
-        &["--version".to_owned()],
-        Cursor::new(b""),
-        &mut out,
-    )?;
+    owo_cli::run_cli_with_io(&["--version".to_owned()], Cursor::new(b""), &mut out)?;
     assert!(String::from_utf8(out)?.contains("owo "));
 
-    // Invalid plugin ID and capture traversal fail closed before touching any socket.
+    // Unknown single-arg command fails closed instead of exiting 0.
     let mut err_out = Vec::new();
+    let bogus = owo_cli::run_cli_with_io(&["bogus".to_owned()], Cursor::new(b""), &mut err_out);
+    assert!(matches!(bogus, Err(RpcError::InvalidArgument(_))));
+
+    // Invalid plugin ID and capture traversal fail closed before touching any socket.
     let bad_plugin = owo_cli::run_cli_with_io(
         &[
             "plugin".to_owned(),

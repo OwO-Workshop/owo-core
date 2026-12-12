@@ -1,6 +1,6 @@
 //! Capability-driven headless capture (`owo capture <svc|all>`, Refs `#2`).
 //!
-//! Discovers any online service advertising `surfaces[]` with `supports_capture` or a
+//! Discovers any online service advertising `surfaces[]` with `supports_capture: true` or a
 //! `<service>.capture` command via `service.discover`, then invokes capture uniformly with
 //! zero hardcoded product lists.
 
@@ -11,17 +11,15 @@ use owo_ctl::{
     CaptureRequest, CaptureResult, ProductAbilitiesRecord, ServiceCallParams, is_valid_service_id,
     is_valid_surface_id,
 };
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 
-use crate::rpc_client::{RpcClient, RpcError};
+use crate::rpc_client::{RpcClient, RpcError, into_json_object};
 
 /// Discovered capturable surface exposed by an online OwO service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureTarget {
     pub service_id: String,
     pub surface_id: String,
-    pub title: Option<String>,
-    pub action: String,
 }
 
 /// Outcome of capturing a single discovered surface.
@@ -49,39 +47,29 @@ impl CaptureBatchReport {
     /// Serializes the batch report to a structured JSON value for CLI output.
     #[must_use]
     pub fn to_json_value(&self) -> Value {
-        let mut root = Map::new();
-        root.insert("target".to_owned(), Value::String(self.target.clone()));
-        root.insert("ok".to_owned(), Value::Bool(self.all_succeeded()));
-        let items: Vec<Value> = self
+        let captures: Vec<Value> = self
             .outcomes
             .iter()
-            .map(|outcome| {
-                let mut obj = Map::new();
-                obj.insert(
-                    "service_id".to_owned(),
-                    Value::String(outcome.service_id.clone()),
-                );
-                obj.insert(
-                    "surface_id".to_owned(),
-                    Value::String(outcome.surface_id.clone()),
-                );
-                match &outcome.result {
-                    Ok(cap) => {
-                        obj.insert("ok".to_owned(), Value::Bool(true));
-                        if let Ok(val) = serde_json::to_value(cap) {
-                            obj.insert("capture".to_owned(), val);
-                        }
-                    }
-                    Err(msg) => {
-                        obj.insert("ok".to_owned(), Value::Bool(false));
-                        obj.insert("error".to_owned(), Value::String(msg.clone()));
-                    }
-                }
-                Value::Object(obj)
+            .map(|outcome| match &outcome.result {
+                Ok(cap) => json!({
+                    "service_id": outcome.service_id,
+                    "surface_id": outcome.surface_id,
+                    "ok": true,
+                    "capture": serde_json::to_value(cap).unwrap_or(Value::Null),
+                }),
+                Err(msg) => json!({
+                    "service_id": outcome.service_id,
+                    "surface_id": outcome.surface_id,
+                    "ok": false,
+                    "error": msg,
+                }),
             })
             .collect();
-        root.insert("captures".to_owned(), Value::Array(items));
-        Value::Object(root)
+        json!({
+            "target": self.target,
+            "ok": self.all_succeeded(),
+            "captures": captures,
+        })
     }
 }
 
@@ -100,35 +88,25 @@ pub fn discover_capture_targets(products: &[ProductAbilitiesRecord]) -> Vec<Capt
 
         let mut added_surface_for_service = false;
         for surf in &product.abilities.surfaces {
-            let surf_capture_cmd = format!("{}.capture", surf.surface);
-            let advertises_capture = surf.supports_capture
-                || has_svc_capture_cmd
-                || product
-                    .abilities
-                    .commands
-                    .iter()
-                    .any(|c| c.name == surf_capture_cmd);
-            if advertises_capture {
+            if surf.supports_capture {
                 added_surface_for_service = true;
-                by_key.entry((product.service_id.clone(), surf.surface.clone())).or_insert(
-                    CaptureTarget {
+                by_key
+                    .entry((product.service_id.clone(), surf.surface.clone()))
+                    .or_insert_with(|| CaptureTarget {
                         service_id: product.service_id.clone(),
                         surface_id: surf.surface.clone(),
-                        title: Some(surf.title.clone()),
-                        action: "capture".to_owned(),
-                    },
-                );
+                    });
             }
         }
 
+        // Headless services advertising `<service_id>.capture` without explicit `supports_capture`
+        // surfaces still register a single service-level capture target.
         if has_svc_capture_cmd && !added_surface_for_service {
             by_key
                 .entry((product.service_id.clone(), product.service_id.clone()))
-                .or_insert(CaptureTarget {
+                .or_insert_with(|| CaptureTarget {
                     service_id: product.service_id.clone(),
                     surface_id: product.service_id.clone(),
-                    title: None,
-                    action: "capture".to_owned(),
                 });
         }
     }
@@ -193,67 +171,36 @@ pub fn select_capture_targets(
 /// Parses and validates optional `owo capture <svc|all>` flags into a [`CaptureRequest`].
 pub fn parse_capture_options(args: &[String]) -> Result<CaptureRequest, RpcError> {
     let mut req = CaptureRequest::default();
-    let mut idx = 0usize;
+    let mut iter = args.iter();
 
-    while let Some(arg) = args.get(idx) {
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--out" | "--out-path" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(RpcError::InvalidArgument(format!(
-                        "{arg} requires a file path"
-                    )));
-                };
-                req.out_path = Some(val.clone());
-                idx += 2;
+                req.out_path = Some(next_opt_value(&mut iter, arg, "a file path")?.to_owned());
             }
             "--width" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(RpcError::InvalidArgument(
-                        "--width requires a positive integer".to_owned(),
-                    ));
-                };
-                let parsed = val.parse::<u32>().map_err(|_| {
-                    RpcError::InvalidArgument(format!("invalid --width value '{val}'"))
-                })?;
-                req.width = Some(parsed);
-                idx += 2;
+                let raw = next_opt_value(&mut iter, arg, "a positive integer")?;
+                req.width = Some(raw.parse::<u32>().map_err(|_| {
+                    RpcError::InvalidArgument(format!("invalid --width value '{raw}'"))
+                })?);
             }
             "--height" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(RpcError::InvalidArgument(
-                        "--height requires a positive integer".to_owned(),
-                    ));
-                };
-                let parsed = val.parse::<u32>().map_err(|_| {
-                    RpcError::InvalidArgument(format!("invalid --height value '{val}'"))
-                })?;
-                req.height = Some(parsed);
-                idx += 2;
+                let raw = next_opt_value(&mut iter, arg, "a positive integer")?;
+                req.height = Some(raw.parse::<u32>().map_err(|_| {
+                    RpcError::InvalidArgument(format!("invalid --height value '{raw}'"))
+                })?);
             }
             "--scale" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(RpcError::InvalidArgument(
-                        "--scale requires a positive number".to_owned(),
-                    ));
-                };
-                let parsed = val.parse::<f64>().map_err(|_| {
-                    RpcError::InvalidArgument(format!("invalid --scale value '{val}'"))
-                })?;
-                req.scale = Some(parsed);
-                idx += 2;
+                let raw = next_opt_value(&mut iter, arg, "a positive number")?;
+                req.scale = Some(raw.parse::<f64>().map_err(|_| {
+                    RpcError::InvalidArgument(format!("invalid --scale value '{raw}'"))
+                })?);
             }
             "--layout-rects" | "--include-layout-rects" => {
                 req.include_layout_rects = true;
-                idx += 1;
             }
             "--host" | "--host-id" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err(RpcError::InvalidArgument(format!(
-                        "{arg} requires a host_id"
-                    )));
-                };
-                req.host_id = Some(val.clone());
-                idx += 2;
+                req.host_id = Some(next_opt_value(&mut iter, arg, "a host_id")?.to_owned());
             }
             other => {
                 return Err(RpcError::InvalidArgument(format!(
@@ -265,6 +212,16 @@ pub fn parse_capture_options(args: &[String]) -> Result<CaptureRequest, RpcError
 
     req.validate()?;
     Ok(req)
+}
+
+fn next_opt_value<'a>(
+    iter: &mut std::slice::Iter<'a, String>,
+    flag: &str,
+    expected: &str,
+) -> Result<&'a str, RpcError> {
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| RpcError::InvalidArgument(format!("{flag} requires {expected}")))
 }
 
 /// Discovers capturable surfaces over `owod.sock` and invokes capture uniformly.
@@ -310,17 +267,11 @@ fn invoke_single_capture<S: Read + Write>(
     req: &CaptureRequest,
 ) -> Result<CaptureResult, RpcError> {
     req.validate()?;
-    let req_val = serde_json::to_value(req)
-        .map_err(|err| RpcError::Protocol(format!("serialize CaptureRequest: {err}")))?;
-    let Value::Object(arguments) = req_val else {
-        return Err(RpcError::Protocol(
-            "CaptureRequest did not serialize to a JSON object".to_owned(),
-        ));
-    };
+    let arguments = into_json_object(serde_json::to_value(req), "CaptureRequest")?;
 
     let call = ServiceCallParams {
         service_id: target.service_id.clone(),
-        action: target.action.clone(),
+        action: "capture".to_owned(),
         arguments,
         timeout_ms: Some(15_000),
         call_stack: Vec::new(),

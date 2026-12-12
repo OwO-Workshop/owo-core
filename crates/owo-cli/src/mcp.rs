@@ -3,19 +3,19 @@
 //! Enforces:
 //! - Tool names `owo_<svc>_<act>` (cross-service spoofing rejected fail-closed).
 //! - Stripping ANSI escapes, control characters, bidirectional (bidi) Unicode characters,
-//!   zero-width/line-separator characters, and Unicode Tag smuggling characters from all
-//!   descriptions and recursively across `inputSchema` keys/values.
+//!   invisible format/zero-width/line-separator characters, Unicode Tags, and Variation
+//!   Selectors Supplement from descriptions and recursively across `inputSchema` keys/values.
 //! - Hard char-length caps on descriptions (`512`) and schema strings (`256`), plus depth caps.
 //! - Mandatory `[untrusted plugin <id>] ` prefix on third-party plugin tool descriptions.
 //! - Fail-closed gating of third-party plugins in both `tools/list` and `tools/call` until
-//!   explicitly enabled via `owo plugin enable <id>` (`plugins.<id>.enabled == true`).
+//!   explicitly enabled via `owo plugin enable <id>` (`plugins.enabled`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 
 use owo_ctl::{
     MAX_FRAME_BYTES, ProductAbilitiesRecord, ServiceCallParams, is_reserved_owo_service_id,
-    is_valid_service_id, strip_ansi,
+    is_valid_command_name, is_valid_service_id, strip_ansi,
 };
 use serde_json::{Map, Value, json};
 
@@ -41,11 +41,14 @@ pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
 
 /// Returns `true` when `record` must be treated as an untrusted third-party plugin.
 ///
-/// Explicit `third_party: true` or `trust: "third_party" | "untrusted"` metadata always escalates
-/// a service to third-party; a third-party service ID can NEVER self-downgrade to first-party.
+/// Explicit untrusted flags (`third_party: true`, `first_party: false`, or
+/// `trust: "third_party" | "untrusted"`) always escalate a service to untrusted; a third-party
+/// service ID can NEVER self-downgrade to first-party.
 #[must_use]
 pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
-    if record.abilities.extra.get("third_party") == Some(&Value::Bool(true)) {
+    if record.abilities.extra.get("third_party") == Some(&Value::Bool(true))
+        || record.abilities.extra.get("first_party") == Some(&Value::Bool(false))
+    {
         return true;
     }
     if matches!(
@@ -62,8 +65,9 @@ pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
         || FIRST_PARTY_SERVICE_IDS.contains(&record.service_id.as_str()))
 }
 
-/// Returns `true` for any control, bidirectional (bidi) Unicode, zero-width, line-separator, or
-/// Unicode Tag character that MUST be stripped from MCP tool metadata and schemas.
+/// Returns `true` for any control, bidirectional (bidi) Unicode, invisible format/zero-width,
+/// line-separator, Unicode Tag, or Variation Selectors Supplement character that MUST be stripped
+/// from MCP tool metadata and schemas.
 #[must_use]
 pub fn is_forbidden_mcp_char(c: char) -> bool {
     if c.is_control() {
@@ -71,12 +75,16 @@ pub fn is_forbidden_mcp_char(c: char) -> bool {
     }
     matches!(
         c,
-        '\u{061C}'                   // Arabic Letter Mark (bidi)
+        '\u{00AD}'                   // Soft Hyphen
+        | '\u{034F}'                 // Combining Grapheme Joiner
+        | '\u{061C}'                 // Arabic Letter Mark (bidi)
         | '\u{200B}'..='\u{200F}'    // ZWSP/ZWNJ/ZWJ + LRM/RLM (bidi)
         | '\u{2028}'..='\u{202E}'    // Line/Para separators + LRE/RLE/PDF/LRO/RLO (bidi)
-        | '\u{2066}'..='\u{2069}'    // LRI/RLI/FSI/PDI (bidi isolates)
+        | '\u{2060}'..='\u{2064}'    // Word Joiner + invisible math operators
+        | '\u{2066}'..='\u{206F}'    // LRI/RLI/FSI/PDI (bidi isolates) + deprecated format controls
         | '\u{FEFF}'                 // BOM / ZWNBSP
         | '\u{E0000}'..='\u{E007F}'  // Unicode Tags block
+        | '\u{E0100}'..='\u{E01EF}'  // Variation Selectors Supplement
     )
 }
 
@@ -122,14 +130,12 @@ pub fn format_mcp_description(
 }
 
 /// Recursively sanitizes an MCP tool `inputSchema`, stripping forbidden characters from all keys
-/// and string values, capping string lengths to [`MAX_MCP_SCHEMA_STRING_CHARS`], and bounding
-/// recursion depth to [`MAX_MCP_SCHEMA_DEPTH`].
+/// and string values, capping string lengths to [`MAX_MCP_SCHEMA_STRING_CHARS`], bounding recursion
+/// depth to [`MAX_MCP_SCHEMA_DEPTH`], and enforcing top-level `"type": "object"`.
 #[must_use]
 pub fn sanitize_mcp_schema(schema: &Map<String, Value>) -> Map<String, Value> {
     let mut sanitized = sanitize_schema_map(schema, MAX_MCP_SCHEMA_DEPTH);
-    if !sanitized.contains_key("type") {
-        sanitized.insert("type".to_owned(), Value::String("object".to_owned()));
-    }
+    sanitized.insert("type".to_owned(), Value::String("object".to_owned()));
     sanitized
 }
 
@@ -164,36 +170,25 @@ fn sanitize_schema_map(map: &Map<String, Value>, depth_remaining: usize) -> Map<
         if clean_key.is_empty() {
             continue;
         }
-        out.insert(clean_key, sanitize_schema_value(v, depth_remaining));
+        // Preserve the first key on sanitization collision so invisible-char variants cannot shadow.
+        out.entry(clean_key)
+            .or_insert_with(|| sanitize_schema_value(v, depth_remaining));
     }
     out
 }
 
-/// Derives `(owo_<svc>_<act>, <act>)` when `command_name` belongs to `service_id` and both
-/// identifiers satisfy OwO v2 syntax rules. Rejects cross-service spoofing fail-closed.
+/// Derives `(owo_<svc>_<act>, <act>)` when `command_name` belongs to `service_id` and satisfies
+/// `owo-ctl` v2 naming rules. Rejects cross-service spoofing fail-closed.
 #[must_use]
 pub fn mcp_tool_name(service_id: &str, command_name: &str) -> Option<(String, String)> {
-    if !is_valid_service_id(service_id) {
+    if !is_valid_service_id(service_id) || !is_valid_command_name(command_name) {
         return None;
     }
-    let rest = command_name.strip_prefix(service_id)?.strip_prefix('.')?;
-    if !is_valid_mcp_action(rest) {
+    let (svc, action) = command_name.split_once('.')?;
+    if svc != service_id {
         return None;
     }
-    Some((format!("owo_{service_id}_{rest}"), rest.to_owned()))
-}
-
-fn is_valid_mcp_action(action: &str) -> bool {
-    let bytes = action.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    Some((format!("owo_{service_id}_{action}"), action.to_owned()))
 }
 
 /// Sanitized MCP tool registration entry ready for `tools/list` and `tools/call`.
@@ -292,6 +287,7 @@ pub fn build_mcp_catalog(
                 .commands
                 .iter()
                 .filter_map(|cmd| mcp_tool_name(&product.service_id, &cmd.name).map(|(n, _)| n))
+                .filter(|tool_name| !by_name.contains_key(tool_name))
                 .collect();
             blocked_plugins
                 .entry(product.service_id.clone())
@@ -337,14 +333,9 @@ impl<S: Read + Write> McpServer<S> {
         Self { rpc }
     }
 
-    /// Returns mutable access to the underlying RPC client.
-    pub fn rpc_mut(&mut self) -> &mut RpcClient<S> {
-        &mut self.rpc
-    }
-
-    /// Queries `service.discover` and `config.get` (`plugins.<id>.enabled`) and builds the
-    /// sanitized MCP tool catalog. Fails closed on config lookup errors (zero third-party plugins
-    /// exposed if opt-in state cannot be read).
+    /// Queries `service.discover` and `config.get` (`plugins.enabled`) and builds the sanitized
+    /// MCP tool catalog. Fails closed on config lookup errors (zero third-party plugins exposed
+    /// when opt-in state cannot be read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
         let discovered = self.rpc.service_discover(None, false)?;
         let enabled = self.rpc.get_enabled_plugins().unwrap_or_default();
@@ -435,7 +426,9 @@ impl<S: Read + Write> McpServer<S> {
             Err(err) => return json_rpc_error(req_id, -32000, &err.format_three_part()),
         };
 
-        if let Some(disabled_id) = catalog.disabled_plugin_for_tool(tool_name) {
+        let entry = if let Some(entry) = catalog.find_tool(tool_name) {
+            entry
+        } else if let Some(disabled_id) = catalog.disabled_plugin_for_tool(tool_name) {
             return json_rpc_error(
                 req_id,
                 -32001,
@@ -443,9 +436,7 @@ impl<S: Read + Write> McpServer<S> {
                     "third-party plugin '{disabled_id}' is disabled; run 'owo plugin enable {disabled_id}' to opt in"
                 ),
             );
-        }
-
-        let Some(entry) = catalog.find_tool(tool_name) else {
+        } else {
             return json_rpc_error(
                 req_id,
                 -32602,
@@ -494,13 +485,30 @@ impl<S: Read + Write> McpServer<S> {
         mut reader: R,
         mut writer: W,
     ) -> Result<(), RpcError> {
-        let mut line = String::new();
+        let mut raw_buf = Vec::new();
         loop {
-            line.clear();
-            let bytes_read = read_bounded_line(&mut reader, &mut line, MAX_FRAME_BYTES)?;
+            raw_buf.clear();
+            let bytes_read = reader
+                .by_ref()
+                .take((MAX_FRAME_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw_buf)
+                .map_err(|source| {
+                    RpcError::Ctl(owo_ctl::CtlError::Io {
+                        context: "read MCP stdio input".to_owned(),
+                        source,
+                    })
+                })?;
             if bytes_read == 0 {
                 break;
             }
+            if bytes_read > MAX_FRAME_BYTES {
+                return Err(RpcError::Protocol(format!(
+                    "stdio JSON-RPC line exceeded maximum {MAX_FRAME_BYTES} bytes"
+                )));
+            }
+            let line = std::str::from_utf8(&raw_buf).map_err(|err| {
+                RpcError::Protocol(format!("invalid UTF-8 on MCP stdio input: {err}"))
+            })?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -523,7 +531,7 @@ impl<S: Read + Write> McpServer<S> {
                 .rpc
                 .drain_notifications()
                 .iter()
-                .any(|n| n.method == "registry.changed");
+                .any(|method| method == "registry.changed");
             if saw_registry_change {
                 let notify = json!({
                     "jsonrpc": "2.0",
@@ -534,57 +542,6 @@ impl<S: Read + Write> McpServer<S> {
         }
         Ok(())
     }
-}
-
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    buf: &mut String,
-    max_bytes: usize,
-) -> Result<usize, RpcError> {
-    let mut raw = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|source| {
-                RpcError::Ctl(owo_ctl::CtlError::Io {
-                    context: "read MCP stdio input".to_owned(),
-                    source,
-                })
-            })?;
-        if available.is_empty() {
-            break;
-        }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            let take = nl_pos + 1;
-            if total.saturating_add(take) > max_bytes {
-                return Err(RpcError::Protocol(format!(
-                    "stdio JSON-RPC line exceeded maximum {max_bytes} bytes"
-                )));
-            }
-            raw.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            total += take;
-            break;
-        }
-        let len = available.len();
-        if total.saturating_add(len) > max_bytes {
-            return Err(RpcError::Protocol(format!(
-                "stdio JSON-RPC line exceeded maximum {max_bytes} bytes"
-            )));
-        }
-        raw.extend_from_slice(available);
-        reader.consume(len);
-        total += len;
-    }
-
-    if total == 0 {
-        return Ok(0);
-    }
-    let decoded = String::from_utf8(raw)
-        .map_err(|err| RpcError::Protocol(format!("invalid UTF-8 on MCP stdio input: {err}")))?;
-    buf.push_str(&decoded);
-    Ok(total)
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
