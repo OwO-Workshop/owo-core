@@ -766,6 +766,11 @@ impl CtlUnixListener {
             .listener
             .accept()
             .map_err(|err| CtlError::io(format!("accept {}", self.path.display()), err))?;
+        // On Darwin/BSD, accepted streams inherit O_NONBLOCK from a non-blocking
+        // listener; reset to blocking so framing writes > 8 KiB never hit WouldBlock.
+        stream.set_nonblocking(false).map_err(|err| {
+            CtlError::io(format!("set_nonblocking accepted {}", self.path.display()), err)
+        })?;
         set_nosigpipe(stream.as_raw_fd())?;
         let peer = verify_peer_with_policy(stream.as_raw_fd(), &self.policy)?;
         Ok((stream, peer))
@@ -1086,6 +1091,38 @@ pub(crate) mod tests {
             CtlUnixListener::from_launchd_fd(bad_fd, &bad_mode_sock),
             Err(CtlError::InsecurePermissions { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn accept_verified_resets_inherited_nonblocking_flag() -> TestResult {
+        let dir = ScratchDir::new("accept-blocking")?;
+        let sock_path = dir.path().join("owod.sock");
+        let listener = CtlUnixListener::bind(&sock_path)?;
+        listener.set_nonblocking(true)?;
+
+        let client = UnixStream::connect(&sock_path)?;
+        let (server, _peer) = loop {
+            match listener.accept_verified() {
+                Ok(pair) => break pair,
+                Err(CtlError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(err) => return Err(Box::new(err)),
+            }
+        };
+
+        // SAFETY: `fcntl(F_GETFL)` reads descriptor status flags on a valid open FD.
+        let flags = unsafe { libc::fcntl(server.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "fcntl(F_GETFL) failed");
+        assert_eq!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "accepted stream must clear inherited O_NONBLOCK"
+        );
+        drop(client);
         Ok(())
     }
 }
