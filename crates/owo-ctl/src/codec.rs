@@ -29,6 +29,38 @@ fn is_json_object_raw(raw: &RawValue) -> bool {
     trimmed.starts_with('{') && trimmed.ends_with('}')
 }
 
+/// Zero-allocation string deserializer borrowing unescaped JSON strings as `Cow::Borrowed`
+/// and falling back to `Cow::Owned` only when JSON escape decoding is required.
+struct BorrowedCowStr<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON string")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
 /// Zero-copy borrowed control-plane envelope using `&'a RawValue` for zero-parse forwarding.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -229,19 +261,19 @@ impl<'de> Visitor<'de> for BorrowedRawEnvelopeVisitor {
         let mut id: Option<u64> = None;
         let mut ok: Option<bool> = None;
         let mut method: Option<Cow<'de, str>> = None;
-        let mut seq: Option<u64> = None;
-        let mut ts_ms: Option<u64> = None;
+        let mut seq: Option<Option<u64>> = None;
+        let mut ts_ms: Option<Option<u64>> = None;
         let mut params: Option<&'de RawValue> = None;
         let mut result: Option<&'de RawValue> = None;
         let mut error: Option<&'de RawValue> = None;
 
-        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        while let Some(BorrowedCowStr(key)) = map.next_key::<BorrowedCowStr<'de>>()? {
             match key.as_ref() {
                 "type" => {
                     if kind.is_some() {
                         return Err(de::Error::duplicate_field("type"));
                     }
-                    kind = Some(map.next_value()?);
+                    kind = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
                 }
                 "id" => {
                     if id.is_some() {
@@ -259,7 +291,7 @@ impl<'de> Visitor<'de> for BorrowedRawEnvelopeVisitor {
                     if method.is_some() {
                         return Err(de::Error::duplicate_field("method"));
                     }
-                    method = Some(map.next_value()?);
+                    method = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
                 }
                 "seq" => {
                     if seq.is_some() {
@@ -356,12 +388,12 @@ impl<'de> Visitor<'de> for BorrowedRawEnvelopeVisitor {
                 }
                 BorrowedRawEnvelope::Notify {
                     method: method.ok_or_else(|| de::Error::missing_field("method"))?,
-                    seq,
-                    ts_ms,
+                    seq: seq.flatten(),
+                    ts_ms: ts_ms.flatten(),
                     params: params.ok_or_else(|| de::Error::missing_field("params"))?,
                 }
             }
-            "ping" => {
+            kind @ ("ping" | "pong") => {
                 if id.is_some()
                     || ok.is_some()
                     || method.is_some()
@@ -370,25 +402,17 @@ impl<'de> Visitor<'de> for BorrowedRawEnvelopeVisitor {
                     || result.is_some()
                     || error.is_some()
                 {
-                    return Err(de::Error::custom("unexpected field in ping envelope"));
+                    return Err(de::Error::custom(format!(
+                        "unexpected field in {kind} envelope"
+                    )));
                 }
-                BorrowedRawEnvelope::Ping {
-                    ts_ms: ts_ms.ok_or_else(|| de::Error::missing_field("ts_ms"))?,
-                }
-            }
-            "pong" => {
-                if id.is_some()
-                    || ok.is_some()
-                    || method.is_some()
-                    || seq.is_some()
-                    || params.is_some()
-                    || result.is_some()
-                    || error.is_some()
-                {
-                    return Err(de::Error::custom("unexpected field in pong envelope"));
-                }
-                BorrowedRawEnvelope::Pong {
-                    ts_ms: ts_ms.ok_or_else(|| de::Error::missing_field("ts_ms"))?,
+                let Some(Some(ts)) = ts_ms else {
+                    return Err(de::Error::missing_field("ts_ms"));
+                };
+                if kind == "ping" {
+                    BorrowedRawEnvelope::Ping { ts_ms: ts }
+                } else {
+                    BorrowedRawEnvelope::Pong { ts_ms: ts }
                 }
             }
             other => {
@@ -541,29 +565,24 @@ pub fn check_json_depth(raw: &[u8], max_depth: usize) -> Result<(), CtlError> {
 
 /// Validates a 4-byte `u32 BE` JSON control-plane frame header before allocating payload storage.
 ///
-/// Fails closed on reserved CBOR `bit 30` (`CBOR_RESERVED_BIT`), unexpected `bit 31` inband frames,
-/// zero-length frames, and lengths exceeding `max_frame_bytes.min(MAX_FRAME_BYTES)`.
+/// Checks the `max_frame_bytes` cap first (preserving `FRAME_TOO_LARGE` on legacy NDJSON
+/// crosstalk starting with `0x7B`), then fails closed on reserved CBOR `bit 30`
+/// (`CBOR_RESERVED_BIT`), unexpected `bit 31` inband frames, and zero-length frames.
 pub fn validate_frame_len(declared_len: u32, max_frame_bytes: usize) -> Result<usize, CtlError> {
     let cap = max_frame_bytes.min(MAX_FRAME_BYTES);
     let masked_len = (declared_len & FRAME_LEN_MASK) as usize;
+    if masked_len > cap {
+        return Err(CtlError::FrameTooLarge {
+            len: declared_len as usize,
+            max: cap,
+        });
+    }
     if (declared_len & CBOR_RESERVED_BIT) != 0 {
-        if masked_len > cap {
-            return Err(CtlError::FrameTooLarge {
-                len: declared_len as usize,
-                max: cap,
-            });
-        }
         return Err(CtlError::InvalidFrame(
             "reserved CBOR frame header bit 30 is set".into(),
         ));
     }
     if (declared_len & INBAND_FRAME_BIT) != 0 {
-        if masked_len > cap {
-            return Err(CtlError::FrameTooLarge {
-                len: declared_len as usize,
-                max: cap,
-            });
-        }
         return Err(CtlError::InvalidFrame(
             "unexpected inband binary frame (bit 31 = 1) on JSON control decoder".into(),
         ));
@@ -573,13 +592,24 @@ pub fn validate_frame_len(declared_len: u32, max_frame_bytes: usize) -> Result<u
             "zero-length frame is forbidden".into(),
         ));
     }
+    Ok(masked_len)
+}
+
+/// Parses a multiplexed wire header while preserving `FrameTooLarge` on legacy NDJSON crosstalk
+/// (`0x7B...`, where `masked_len > cap`) and rejecting reserved CBOR `bit 30` with `InvalidFrame`.
+fn parse_multiplexed_header(
+    header_word: u32,
+    max_frame_bytes: usize,
+) -> Result<FrameHeaderKind, CtlError> {
+    let cap = max_frame_bytes.min(MAX_FRAME_BYTES);
+    let masked_len = (header_word & FRAME_LEN_MASK) as usize;
     if masked_len > cap {
         return Err(CtlError::FrameTooLarge {
-            len: masked_len,
+            len: header_word as usize,
             max: cap,
         });
     }
-    Ok(masked_len)
+    parse_wire_header(header_word, cap)
 }
 
 fn frame_json_bytes(payload: Vec<u8>, max_frame_bytes: usize) -> Result<Vec<u8>, CtlError> {
@@ -644,19 +674,6 @@ pub fn encode_wire_frame(frame: &WireFrame, max_frame_bytes: usize) -> Result<Ve
     }
 }
 
-/// Encodes a multiplexed zero-parse [`RawWireFrame`] (`Control` raw JSON or `bit 31` `Inband`).
-pub fn encode_raw_wire_frame(
-    frame: &RawWireFrame,
-    max_frame_bytes: usize,
-) -> Result<Vec<u8>, CtlError> {
-    match frame {
-        RawWireFrame::Control(env) => encode_raw_frame(env, max_frame_bytes),
-        RawWireFrame::Inband(inband) => {
-            encode_inband_frame(inband.stream_id, &inband.payload, max_frame_bytes)
-        }
-    }
-}
-
 fn precheck_json_payload(payload: &[u8]) -> Result<&str, CtlError> {
     if payload.is_empty() {
         return Err(CtlError::InvalidFrame(
@@ -709,25 +726,20 @@ fn decode_inband_body(body: &[u8]) -> Result<InbandFrame, CtlError> {
     })
 }
 
-/// Decodes a complete single `u32 BE` length-prefixed JSON control frame (rejecting bit 30,
-/// bit 31 inband frames, truncated payloads, or trailing bytes).
-pub fn decode_frame(frame_bytes: &[u8], max_frame_bytes: usize) -> Result<Envelope, CtlError> {
+fn split_json_frame(frame_bytes: &[u8], max_frame_bytes: usize) -> Result<&[u8], CtlError> {
     if frame_bytes.len() < FRAME_HEADER_LEN {
         return Err(CtlError::InvalidFrame(format!(
             "frame shorter than 4-byte length prefix ({} B)",
             frame_bytes.len()
         )));
     }
-    let header = [
+    let word = u32::from_be_bytes([
         frame_bytes[0],
         frame_bytes[1],
         frame_bytes[2],
         frame_bytes[3],
-    ];
-    let declared_len = validate_frame_len(
-        u32::from_be_bytes(header),
-        max_frame_bytes.min(MAX_FRAME_BYTES),
-    )?;
+    ]);
+    let declared_len = validate_frame_len(word, max_frame_bytes)?;
     let payload = &frame_bytes[FRAME_HEADER_LEN..];
     if payload.len() != declared_len {
         return Err(CtlError::InvalidFrame(format!(
@@ -735,7 +747,59 @@ pub fn decode_frame(frame_bytes: &[u8], max_frame_bytes: usize) -> Result<Envelo
             payload.len()
         )));
     }
-    decode_payload(payload)
+    Ok(payload)
+}
+
+fn decode_wire_frame_with<T, FJ, FI>(
+    frame_bytes: &[u8],
+    max_frame_bytes: usize,
+    decode_json: FJ,
+    decode_inband: FI,
+) -> Result<T, CtlError>
+where
+    FJ: FnOnce(&[u8]) -> Result<T, CtlError>,
+    FI: FnOnce(&[u8]) -> Result<T, CtlError>,
+{
+    if frame_bytes.len() < FRAME_HEADER_LEN {
+        return Err(CtlError::InvalidFrame(format!(
+            "frame shorter than 4-byte header ({} B)",
+            frame_bytes.len()
+        )));
+    }
+    let word = u32::from_be_bytes([
+        frame_bytes[0],
+        frame_bytes[1],
+        frame_bytes[2],
+        frame_bytes[3],
+    ]);
+    let kind = parse_multiplexed_header(word, max_frame_bytes)?;
+    let body = &frame_bytes[FRAME_HEADER_LEN..];
+    match kind {
+        FrameHeaderKind::Json { payload_len } => {
+            if body.len() != payload_len {
+                return Err(CtlError::InvalidFrame(format!(
+                    "declared length {payload_len} does not match payload length {}",
+                    body.len()
+                )));
+            }
+            decode_json(body)
+        }
+        FrameHeaderKind::Inband { payload_len } => {
+            if body.len() != payload_len {
+                return Err(CtlError::InvalidFrame(format!(
+                    "declared inband length {payload_len} does not match body length {}",
+                    body.len()
+                )));
+            }
+            decode_inband(body)
+        }
+    }
+}
+
+/// Decodes a complete single `u32 BE` length-prefixed JSON control frame (rejecting bit 30,
+/// bit 31 inband frames, truncated payloads, or trailing bytes).
+pub fn decode_frame(frame_bytes: &[u8], max_frame_bytes: usize) -> Result<Envelope, CtlError> {
+    decode_payload(split_json_frame(frame_bytes, max_frame_bytes)?)
 }
 
 /// Decodes a complete single `u32 BE` length-prefixed JSON frame into a zero-parse [`RawEnvelope`].
@@ -743,30 +807,7 @@ pub fn decode_raw_frame(
     frame_bytes: &[u8],
     max_frame_bytes: usize,
 ) -> Result<RawEnvelope, CtlError> {
-    if frame_bytes.len() < FRAME_HEADER_LEN {
-        return Err(CtlError::InvalidFrame(format!(
-            "frame shorter than 4-byte length prefix ({} B)",
-            frame_bytes.len()
-        )));
-    }
-    let header = [
-        frame_bytes[0],
-        frame_bytes[1],
-        frame_bytes[2],
-        frame_bytes[3],
-    ];
-    let declared_len = validate_frame_len(
-        u32::from_be_bytes(header),
-        max_frame_bytes.min(MAX_FRAME_BYTES),
-    )?;
-    let payload = &frame_bytes[FRAME_HEADER_LEN..];
-    if payload.len() != declared_len {
-        return Err(CtlError::InvalidFrame(format!(
-            "declared length {declared_len} does not match payload length {}",
-            payload.len()
-        )));
-    }
-    decode_raw_payload(payload)
+    decode_raw_payload(split_json_frame(frame_bytes, max_frame_bytes)?)
 }
 
 /// Decodes a complete multiplexed `owo-ctl` v2 wire frame (dispatching `bit 31` inband frames
@@ -775,40 +816,12 @@ pub fn decode_wire_frame(
     frame_bytes: &[u8],
     max_frame_bytes: usize,
 ) -> Result<WireFrame, CtlError> {
-    if frame_bytes.len() < FRAME_HEADER_LEN {
-        return Err(CtlError::InvalidFrame(format!(
-            "frame shorter than 4-byte header ({} B)",
-            frame_bytes.len()
-        )));
-    }
-    let word = u32::from_be_bytes([
-        frame_bytes[0],
-        frame_bytes[1],
-        frame_bytes[2],
-        frame_bytes[3],
-    ]);
-    let kind = parse_wire_header(word, max_frame_bytes)?;
-    let body = &frame_bytes[FRAME_HEADER_LEN..];
-    match kind {
-        FrameHeaderKind::Json { payload_len } => {
-            if body.len() != payload_len {
-                return Err(CtlError::InvalidFrame(format!(
-                    "declared length {payload_len} does not match payload length {}",
-                    body.len()
-                )));
-            }
-            decode_payload(body).map(WireFrame::Control)
-        }
-        FrameHeaderKind::Inband { payload_len } => {
-            if body.len() != payload_len {
-                return Err(CtlError::InvalidFrame(format!(
-                    "declared inband length {payload_len} does not match body length {}",
-                    body.len()
-                )));
-            }
-            decode_inband_body(body).map(WireFrame::Inband)
-        }
-    }
+    decode_wire_frame_with(
+        frame_bytes,
+        max_frame_bytes,
+        |b| decode_payload(b).map(WireFrame::Control),
+        |b| decode_inband_body(b).map(WireFrame::Inband),
+    )
 }
 
 /// Decodes a complete multiplexed `owo-ctl` v2 wire frame using zero-parse [`RawEnvelope`] for
@@ -817,47 +830,19 @@ pub fn decode_raw_wire_frame(
     frame_bytes: &[u8],
     max_frame_bytes: usize,
 ) -> Result<RawWireFrame, CtlError> {
-    if frame_bytes.len() < FRAME_HEADER_LEN {
-        return Err(CtlError::InvalidFrame(format!(
-            "frame shorter than 4-byte header ({} B)",
-            frame_bytes.len()
-        )));
-    }
-    let word = u32::from_be_bytes([
-        frame_bytes[0],
-        frame_bytes[1],
-        frame_bytes[2],
-        frame_bytes[3],
-    ]);
-    let kind = parse_wire_header(word, max_frame_bytes)?;
-    let body = &frame_bytes[FRAME_HEADER_LEN..];
-    match kind {
-        FrameHeaderKind::Json { payload_len } => {
-            if body.len() != payload_len {
-                return Err(CtlError::InvalidFrame(format!(
-                    "declared length {payload_len} does not match payload length {}",
-                    body.len()
-                )));
-            }
-            decode_raw_payload(body).map(RawWireFrame::Control)
-        }
-        FrameHeaderKind::Inband { payload_len } => {
-            if body.len() != payload_len {
-                return Err(CtlError::InvalidFrame(format!(
-                    "declared inband length {payload_len} does not match body length {}",
-                    body.len()
-                )));
-            }
-            decode_inband_body(body).map(RawWireFrame::Inband)
-        }
-    }
+    decode_wire_frame_with(
+        frame_bytes,
+        max_frame_bytes,
+        |b| decode_raw_payload(b).map(RawWireFrame::Control),
+        |b| decode_inband_body(b).map(RawWireFrame::Inband),
+    )
 }
 
 /// Incremental sans-IO frame decoder for non-blocking `kqueue` / `poll(2)` loops.
 ///
-/// Validates the 4-byte `u32 BE` header immediately via [`parse_wire_header`] before buffering
-/// a full payload, failing closed on reserved `bit 30` CBOR frames, zero-length frames, short
-/// inband frames, or oversized frames, and poisoning the decoder on any framing error.
+/// Validates the 4-byte `u32 BE` header immediately before buffering a full payload, failing
+/// closed on reserved `bit 30` CBOR frames, zero-length frames, short inband frames, or
+/// oversized frames, and poisoning the decoder on any framing error.
 #[derive(Debug)]
 pub struct FrameDecoder {
     max_frame_bytes: usize,
@@ -887,12 +872,6 @@ impl FrameDecoder {
         self.buf.len()
     }
 
-    /// Returns `true` if this decoder has been permanently poisoned by a prior framing error.
-    #[must_use]
-    pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
-
     /// Appends newly read bytes into the internal buffer while enforcing pre-allocation header
     /// validation (including fail-closed `bit 30` CBOR rejection).
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), CtlError> {
@@ -912,7 +891,9 @@ impl FrameDecoder {
             hdr[..have].copy_from_slice(&self.buf);
             let need = FRAME_HEADER_LEN - have;
             hdr[have..].copy_from_slice(&chunk[..need]);
-            if let Err(err) = parse_wire_header(u32::from_be_bytes(hdr), self.max_frame_bytes) {
+            if let Err(err) =
+                parse_multiplexed_header(u32::from_be_bytes(hdr), self.max_frame_bytes)
+            {
                 self.poisoned = true;
                 self.buf.clear();
                 return Err(err);
@@ -932,10 +913,25 @@ impl FrameDecoder {
 
     /// Attempts to decode the next complete JSON control [`Envelope`] from the buffer.
     ///
-    /// Fails closed (and poisons the decoder) if a `bit 31` `inband` binary frame arrives on a
-    /// JSON-only loop; use [`Self::next_wire_frame`] or [`Self::next_raw_wire_frame`] for
-    /// multiplexed streams.
+    /// Fails closed immediately on header inspection (and poisons the decoder) if a `bit 31`
+    /// `inband` binary frame arrives on a JSON-only loop; use [`Self::next_wire_frame`] or
+    /// [`Self::next_raw_wire_frame`] for multiplexed streams.
     pub fn next_frame(&mut self) -> Result<Option<Envelope>, CtlError> {
+        if self.poisoned {
+            return Err(CtlError::InvalidFrame(
+                "decoder is poisoned after prior framing error".into(),
+            ));
+        }
+        if self.buf.len() >= FRAME_HEADER_LEN {
+            let word = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+            if (word & INBAND_FRAME_BIT) != 0 {
+                self.poisoned = true;
+                self.buf.clear();
+                return Err(CtlError::InvalidFrame(
+                    "unexpected inband binary frame (bit 31 = 1) on JSON control decoder".into(),
+                ));
+            }
+        }
         match self.next_wire_frame()? {
             None => Ok(None),
             Some(WireFrame::Control(env)) => Ok(Some(env)),
@@ -986,7 +982,7 @@ impl FrameDecoder {
             return Ok(None);
         }
         let hdr = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
-        let kind = match parse_wire_header(u32::from_be_bytes(hdr), self.max_frame_bytes) {
+        let kind = match parse_multiplexed_header(u32::from_be_bytes(hdr), self.max_frame_bytes) {
             Ok(kind) => kind,
             Err(err) => {
                 self.poisoned = true;
@@ -1016,18 +1012,46 @@ impl FrameDecoder {
     }
 }
 
+fn read_json_payload<R: Read>(reader: &mut R, max_frame_bytes: usize) -> Result<Vec<u8>, CtlError> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    read_exact_frame(reader, &mut header, "frame header")?;
+    let len = validate_frame_len(u32::from_be_bytes(header), max_frame_bytes)?;
+    let mut payload = vec![0u8; len];
+    read_exact_frame(reader, &mut payload, "frame payload")?;
+    Ok(payload)
+}
+
+fn read_wire_frame_with<R: Read, T, FJ, FI>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+    decode_json: FJ,
+    decode_inband: FI,
+) -> Result<T, CtlError>
+where
+    FJ: FnOnce(&[u8]) -> Result<T, CtlError>,
+    FI: FnOnce(&[u8]) -> Result<T, CtlError>,
+{
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    read_exact_frame(reader, &mut header, "wire frame header")?;
+    let kind = parse_multiplexed_header(u32::from_be_bytes(header), max_frame_bytes)?;
+    match kind {
+        FrameHeaderKind::Json { payload_len } => {
+            let mut payload = vec![0u8; payload_len];
+            read_exact_frame(reader, &mut payload, "frame payload")?;
+            decode_json(&payload)
+        }
+        FrameHeaderKind::Inband { payload_len } => {
+            let mut body = vec![0u8; payload_len];
+            read_exact_frame(reader, &mut body, "inband payload")?;
+            decode_inband(&body)
+        }
+    }
+}
+
 /// Synchronously reads one JSON control frame from `reader`, checking the 4-byte length prefix
 /// (and rejecting `bit 30` / `bit 31`) before allocating the payload buffer.
 pub fn read_frame<R: Read>(reader: &mut R, max_frame_bytes: usize) -> Result<Envelope, CtlError> {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "frame header")?;
-    let len = validate_frame_len(
-        u32::from_be_bytes(header),
-        max_frame_bytes.min(MAX_FRAME_BYTES),
-    )?;
-    let mut payload = vec![0u8; len];
-    read_exact_frame(reader, &mut payload, "frame payload")?;
-    decode_payload(&payload)
+    decode_payload(&read_json_payload(reader, max_frame_bytes)?)
 }
 
 /// Synchronously reads one zero-parse JSON control frame (`RawEnvelope` with `Box<RawValue>`).
@@ -1035,15 +1059,7 @@ pub fn read_raw_frame<R: Read>(
     reader: &mut R,
     max_frame_bytes: usize,
 ) -> Result<RawEnvelope, CtlError> {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "frame header")?;
-    let len = validate_frame_len(
-        u32::from_be_bytes(header),
-        max_frame_bytes.min(MAX_FRAME_BYTES),
-    )?;
-    let mut payload = vec![0u8; len];
-    read_exact_frame(reader, &mut payload, "frame payload")?;
-    decode_raw_payload(&payload)
+    decode_raw_payload(&read_json_payload(reader, max_frame_bytes)?)
 }
 
 /// Synchronously reads one multiplexed `owo-ctl` v2 wire frame (`Control` or `bit 31` `Inband`),
@@ -1052,21 +1068,12 @@ pub fn read_wire_frame<R: Read>(
     reader: &mut R,
     max_frame_bytes: usize,
 ) -> Result<WireFrame, CtlError> {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "wire frame header")?;
-    let kind = parse_wire_header(u32::from_be_bytes(header), max_frame_bytes)?;
-    match kind {
-        FrameHeaderKind::Json { payload_len } => {
-            let mut payload = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut payload, "frame payload")?;
-            decode_payload(&payload).map(WireFrame::Control)
-        }
-        FrameHeaderKind::Inband { payload_len } => {
-            let mut body = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut body, "inband payload")?;
-            decode_inband_body(&body).map(WireFrame::Inband)
-        }
-    }
+    read_wire_frame_with(
+        reader,
+        max_frame_bytes,
+        |b| decode_payload(b).map(WireFrame::Control),
+        |b| decode_inband_body(b).map(WireFrame::Inband),
+    )
 }
 
 /// Synchronously reads one multiplexed zero-parse `owo-ctl` v2 wire frame (`RawEnvelope` or
@@ -1075,21 +1082,12 @@ pub fn read_raw_wire_frame<R: Read>(
     reader: &mut R,
     max_frame_bytes: usize,
 ) -> Result<RawWireFrame, CtlError> {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "wire frame header")?;
-    let kind = parse_wire_header(u32::from_be_bytes(header), max_frame_bytes)?;
-    match kind {
-        FrameHeaderKind::Json { payload_len } => {
-            let mut payload = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut payload, "frame payload")?;
-            decode_raw_payload(&payload).map(RawWireFrame::Control)
-        }
-        FrameHeaderKind::Inband { payload_len } => {
-            let mut body = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut body, "inband payload")?;
-            decode_inband_body(&body).map(RawWireFrame::Inband)
-        }
-    }
+    read_wire_frame_with(
+        reader,
+        max_frame_bytes,
+        |b| decode_raw_payload(b).map(RawWireFrame::Control),
+        |b| decode_inband_body(b).map(RawWireFrame::Inband),
+    )
 }
 
 /// Synchronously encodes and writes one JSON control frame to `writer`, then flushes.
@@ -1120,21 +1118,6 @@ pub fn write_wire_frame<W: Write>(
 ) -> Result<(), CtlError> {
     let bytes = encode_wire_frame(frame, max_frame_bytes)?;
     write_all_and_flush(writer, &bytes, "write_wire_frame", "flush_wire_frame")
-}
-
-/// Synchronously encodes and writes one multiplexed zero-parse [`RawWireFrame`] to `writer`, then flushes.
-pub fn write_raw_wire_frame<W: Write>(
-    writer: &mut W,
-    frame: &RawWireFrame,
-    max_frame_bytes: usize,
-) -> Result<(), CtlError> {
-    let bytes = encode_raw_wire_frame(frame, max_frame_bytes)?;
-    write_all_and_flush(
-        writer,
-        &bytes,
-        "write_raw_wire_frame",
-        "flush_raw_wire_frame",
-    )
 }
 
 fn write_all_and_flush<W: Write>(

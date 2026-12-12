@@ -32,13 +32,7 @@ fn reverify_unix_stream_peer(
     stream: &UnixStream,
     policy: &PeerAuthPolicy,
 ) -> Result<VerifiedPeer, CtlError> {
-    let refreshed = verify_client_peer_with_policy(stream.as_raw_fd(), policy)?;
-    if is_launchd_socket_activation_peer(refreshed.euid, refreshed.pid) {
-        return Err(CtlError::PeerAuth(
-            "cold launchd peer did not transition to user-UID daemon after hello handshake".into(),
-        ));
-    }
-    Ok(refreshed)
+    verify_client_peer_with_policy(stream.as_raw_fd(), policy)
 }
 
 /// Bidirectional `owo-ctl` client using odd request IDs (`1, 3, 5, ...`).
@@ -171,16 +165,19 @@ impl<S: Read + Write> CtlClient<S> {
     /// Validates an incoming `(hub_epoch, seq)` notification stamp against this client's session
     /// epoch and monotonic cursor.
     ///
-    /// Returns `true` and advances `last_seen_seq` when `hub_epoch` matches and `seq` is strictly
-    /// newer; returns `false` on stale/duplicate `seq` or `hub_epoch` mismatch (signalling resync).
+    /// Returns `true` and advances `last_seen_seq` when `hub_epoch >= 1` matches the session
+    /// epoch (latching the first valid epoch if `hello` omitted `hub_epoch`) and `seq` is strictly
+    /// newer; returns `false` on zero epoch/seq, stale/duplicate `seq`, or `hub_epoch` mismatch.
     pub fn observe_notify_seq(&mut self, hub_epoch: u64, seq: u64) -> bool {
-        if seq == 0 {
+        if hub_epoch == 0 || seq == 0 {
             return false;
         }
-        if let Some(expected_epoch) = self.hub_epoch
-            && expected_epoch != hub_epoch
-        {
-            return false;
+        if let Some(expected_epoch) = self.hub_epoch {
+            if expected_epoch != hub_epoch {
+                return false;
+            }
+        } else {
+            self.hub_epoch = Some(hub_epoch);
         }
         if let Some(last) = self.last_seen_seq
             && seq <= last
@@ -231,6 +228,13 @@ impl<S: Read + Write> CtlClient<S> {
             )));
         }
 
+        if res.max_frame_bytes > hello.max_frame_bytes {
+            return Err(CtlError::InvalidFrame(format!(
+                "server raised max_frame_bytes ({}) above client cap ({})",
+                res.max_frame_bytes, hello.max_frame_bytes
+            )));
+        }
+
         // Verify negotiated features[] is a valid subset of requested features and satisfies
         // all client required_features[].
         for feat in &res.features {
@@ -264,6 +268,11 @@ impl<S: Read + Write> CtlClient<S> {
                 return Err(CtlError::PeerAuth(
                     "cold launchd peer did not transition to user-UID daemon after hello handshake"
                         .into(),
+                ));
+            }
+            if self.auth_policy.verify_code_signing && refreshed.code_signing.is_none() {
+                return Err(CtlError::PeerAuth(
+                    "post-handshake re-verification omitted required code-signing identity".into(),
                 ));
             }
             self.peer = refreshed;
@@ -343,7 +352,11 @@ impl<S: Read + Write> CtlClient<S> {
         self.send_notify("rpc.cancel", None, None, params)
     }
 
-    /// Sends an idempotent synchronous `rpc.cancel` request and validates [`RpcCancelResult`].
+    /// Sends a synchronous `rpc.cancel` request and validates [`RpcCancelResult`].
+    ///
+    /// For cancelling an active in-flight request on a single-stream blocking client (where the
+    /// server may emit the target's terminal `CANCELLED` response first), prefer the one-way
+    /// [`Self::send_rpc_cancel`] notification (`v2-master.md` §0a.4).
     pub fn call_rpc_cancel(
         &mut self,
         params: &RpcCancelParams,

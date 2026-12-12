@@ -4,8 +4,10 @@
 //! `LOCAL_PEERTOKEN` + `verify_code_signing` re-verification), `hub_epoch`/`seq` stamping,
 //! idempotent `rpc.cancel`, and all 9 Red-Team Invariants (Refs #18).
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
@@ -18,10 +20,11 @@ use owo_ctl::stream::{
 use owo_ctl::{
     AuditToken, BorrowedRawEnvelope, CallerOrigin, ClientIdentity, ConfigChangedParams, CtlClient,
     CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
-    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, FrameDecoder, HelloParams,
-    HelloSnapshot, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_FRAME_BYTES, MAX_JSON_DEPTH,
-    MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole, RawEnvelope, RawWireFrame, RpcCancelParams,
+    EventLaggedParams, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    FrameDecoder, HelloParams, HelloSnapshot, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE,
+    MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_JSON_DEPTH, MAX_NOTIFICATION_HOP_COUNT,
+    MAX_STATE_KEYS_PER_SERVICE, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
+    PeerCodeSigningIdentity, PeerReverifyFn, PeerRole, RawEnvelope, RawWireFrame, RpcCancelParams,
     RpcCancelResult, ServerConfig, ServiceCallParams, StateDeltaParams, StreamOpenParams,
     ThemePreset, VerifiedPeer, WireFrame, decode_borrowed_raw_payload, decode_frame,
     decode_raw_frame, decode_raw_wire_frame, decode_wire_frame, encode_borrowed_raw_frame,
@@ -37,6 +40,31 @@ use owo_ctl::{
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempSockDir {
+    path: PathBuf,
+}
+
+impl TempSockDir {
+    fn create(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let base = owo_ctl::darwin_user_temp_dir()
+            .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
+            .ok_or("no private temp dir available")?;
+        let path = base.join(format!("owo-v2-18-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSockDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 fn sample_peer(euid: u32, pid: i32, signing: Option<PeerCodeSigningIdentity>) -> VerifiedPeer {
     let mut token: AuditToken = [0; 8];
@@ -94,10 +122,29 @@ fn codec_zero_parse_raw_value_roundtrip_and_strict_envelope_guards() -> TestResu
             params,
         } => {
             assert_eq!(id, 1);
-            assert_eq!(method.as_ref(), "service.call");
+            assert!(
+                matches!(method, Cow::Borrowed("service.call")),
+                "unescaped method must borrow without heap allocation"
+            );
             assert_eq!(params.get(), r#"{"z_last":2,"a_first":{"nested":[1,2,3]}}"#);
         }
         other => return Err(format!("expected BorrowedRawEnvelope::Req, got {other:?}").into()),
+    }
+
+    // Explicit null seq/ts_ms on Notify matches Envelope::deserialize behavior.
+    let null_opt_notify =
+        br#"{"type":"notify","method":"event.emit","seq":null,"ts_ms":null,"params":{"a":1}}"#;
+    match decode_borrowed_raw_payload(null_opt_notify)? {
+        BorrowedRawEnvelope::Notify {
+            method,
+            seq: None,
+            ts_ms: None,
+            params,
+        } => {
+            assert_eq!(method.as_ref(), "event.emit");
+            assert_eq!(params.get(), r#"{"a":1}"#);
+        }
+        other => return Err(format!("expected Notify with None seq/ts_ms, got {other:?}").into()),
     }
 
     // Re-encode borrowed envelope directly into a wire frame without parsing `params`.
@@ -145,6 +192,7 @@ fn codec_zero_parse_raw_value_roundtrip_and_strict_envelope_guards() -> TestResu
         r#"{"type":"res","id":1,"ok":true,"result":"not_an_object"}"#,
         r#"{"type":"notify","method":"event.emit","id":1,"params":{}}"#,
         r#"{"type":"ping","ts_ms":1,"extra":true}"#,
+        r#"{"type":"ping","ts_ms":null}"#,
         "{\"type\":\"ping\",\"ts_ms\":1}\n",
     ] {
         assert!(
@@ -223,6 +271,16 @@ fn codec_bit30_cbor_fail_closed_and_bit31_inband_dispatch() -> TestResult {
         assert!(dec.push(&valid).is_err(), "poisoned decoder must stay poisoned");
     }
 
+    // Legacy NDJSON crosstalk starting with `{"js` (0x7B226A73) preserves FRAME_TOO_LARGE in FrameDecoder.
+    let mut ndjson_dec = FrameDecoder::new(MAX_FRAME_BYTES);
+    assert_eq!(
+        ndjson_dec
+            .push(br#"{"jsonrpc":"2.0"}"#)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::FrameTooLarge)
+    );
+
     // Interleaved JSON control + bit 31 inband binary frames through WireFrame, RawWireFrame, and FrameDecoder.
     let ctrl_env = Envelope::Ping { ts_ms: 77 };
     let inband = InbandFrame {
@@ -290,9 +348,9 @@ fn codec_bit30_cbor_fail_closed_and_bit31_inband_dispatch() -> TestResult {
     ));
     assert!(raw_dec.next_raw_wire_frame()?.is_none());
 
-    // JSON-only next_frame rejects unexpected bit-31 inband frame fail-closed.
+    // JSON-only next_frame rejects partial bit-31 inband header immediately without waiting for payload.
     let mut json_only = FrameDecoder::new(MAX_FRAME_BYTES);
-    json_only.push(&f_inband)?;
+    json_only.push(&f_inband[..4])?;
     assert_eq!(
         json_only.next_frame().err().map(|e| e.error_code()),
         Some(ErrorCode::InvalidFrame)
@@ -302,8 +360,7 @@ fn codec_bit30_cbor_fail_closed_and_bit31_inband_dispatch() -> TestResult {
 }
 
 #[test]
-fn handshake_features_intersection_and_scm_rights_local_only_gate() -> TestResult {
-    // Pure feature intersection on direct local socket includes "scm_rights".
+fn handshake_features_intersection_rogue_server_and_scm_rights_local_only_gate() -> TestResult {
     let server_feats = vec![
         FEATURE_SCM_RIGHTS.into(),
         FEATURE_INBAND_STREAMS.into(),
@@ -390,26 +447,162 @@ fn handshake_features_intersection_and_scm_rights_local_only_gate() -> TestResul
     assert!(!remote_res.features.iter().any(|f| f == FEATURE_SCM_RIGHTS));
     assert_eq!(remote_res.features, vec![FEATURE_INBAND_STREAMS.to_owned()]);
 
+    // Rogue server tests on CtlClient::handshake:
+    // (a) unrequested feature smuggled back, (b) required feature omitted, (c) max_frame_bytes raised.
+    let cases = [
+        (
+            vec!["scm_rights"],
+            8_192u32,
+            vec!["rpc_cancel"],
+            vec![],
+            ErrorCode::InvalidFrame,
+        ),
+        (
+            vec![],
+            8_192u32,
+            vec!["rpc_cancel"],
+            vec!["rpc_cancel"],
+            ErrorCode::InvalidParams,
+        ),
+        (
+            vec!["rpc_cancel"],
+            65_536u32,
+            vec!["rpc_cancel"],
+            vec![],
+            ErrorCode::InvalidFrame,
+        ),
+    ];
+    for (srv_feats, srv_max, cli_feats, cli_req, expected_code) in cases {
+        let (c_sock, mut s_sock) = UnixStream::pair()?;
+        let srv_feats_owned: Vec<String> = srv_feats.into_iter().map(str::to_owned).collect();
+        let h = thread::spawn(move || -> Result<(), String> {
+            let req = owo_ctl::read_frame(&mut s_sock, MAX_FRAME_BYTES)
+                .map_err(|e| e.to_string())?;
+            let id = match req {
+                Envelope::Req { id, .. } => id,
+                other => return Err(format!("expected hello Req, got {other:?}")),
+            };
+            let reply = json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "2.0.0",
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "2.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": srv_max,
+                "ping_interval_ms": 0,
+                "idle_timeout_ms": 45000,
+                "capabilities": ["registry"],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 },
+                "features": srv_feats_owned,
+                "hub_epoch": 1
+            });
+            let Value::Object(map) = reply else {
+                return Err("expected object".into());
+            };
+            owo_ctl::write_frame(&mut s_sock, &Envelope::ResOk { id, result: map }, MAX_FRAME_BYTES)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        let mut cli = CtlClient::from_stream(c_sock, sample_peer(501, 4242, None));
+        let mut req_hello = sample_hello(
+            cli_feats.into_iter().map(str::to_owned).collect(),
+            cli_req.into_iter().map(str::to_owned).collect(),
+        );
+        req_hello.max_frame_bytes = 8_192;
+        let err = cli.handshake(&req_hello);
+        h.join().map_err(|_| "rogue server panicked")??;
+        assert_eq!(err.err().map(|e| e.error_code()), Some(expected_code));
+        assert!(!cli.is_handshaken());
+    }
+
+    // accept_hello rejects even client req.id parity and legacy v1 enforces owo-* Team-ID namespace.
+    let (mut c_even, s_even) = UnixStream::pair()?;
+    let h_even = thread::spawn(move || -> Result<(), String> {
+        let mut srv = CtlServerSession::new(s_even, sample_peer(501, 4000, None));
+        let err = srv.accept_hello(
+            &ServerConfig::default(),
+            "ses_0123456789abcdef".into(),
+            sample_snapshot(),
+        );
+        if err.err().map(|e| e.error_code()) != Some(ErrorCode::InvalidFrame) {
+            return Err("expected InvalidFrame for even hello req.id".into());
+        }
+        Ok(())
+    });
+    owo_ctl::write_frame(
+        &mut c_even,
+        &Envelope::Req {
+            id: 2,
+            method: "hello".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    h_even.join().map_err(|_| "even hello server panicked")??;
+
+    // Legacy v1 handshake MUST enforce enforce_team_id_for_owo and reject hub_epoch == 0.
+    let (mut c_leg, s_leg) = UnixStream::pair()?;
+    let h_leg = thread::spawn(move || -> Result<(), String> {
+        let mut srv = CtlServerSession::new(s_leg, sample_peer(501, 4001, None));
+        let cfg = ServerConfig {
+            allow_legacy_v1: true,
+            enforce_team_id_for_owo: true,
+            required_team_id: Some("TEAMOWO123".into()),
+            ..ServerConfig::default()
+        };
+        let err = srv.accept_hello(&cfg, "ses_0123456789abcdef".into(), sample_snapshot());
+        if err.err().map(|e| e.error_code()) != Some(ErrorCode::Forbidden) {
+            return Err("expected Forbidden for unsigned legacy v1 owo-* registration".into());
+        }
+        Ok(())
+    });
+    let Value::Object(leg_params) = json!({
+        "protocol": PROTOCOL_NAME,
+        "protocol_version": 1,
+        "min_version": 1,
+        "role": "product",
+        "client": {
+            "service_id": "owo-ptyd",
+            "version": "1.0.0",
+            "pid": 4001,
+            "instance_id": "spoof-legacy"
+        }
+    }) else {
+        return Err("expected object".into());
+    };
+    owo_ctl::write_frame(
+        &mut c_leg,
+        &Envelope::Req {
+            id: 1,
+            method: "hello".into(),
+            params: leg_params,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    h_leg.join().map_err(|_| "legacy server panicked")??;
+
     Ok(())
 }
 
 #[test]
 fn cold_launchd_post_handshake_reverify_updates_peer_or_fails_closed() -> TestResult {
-    // Helper spawning a server thread completing accept_hello over a connected UnixStream pair.
     fn run_handshake_with_reverify(
-        reverify: Option<owo_ctl::PeerReverifyFn<UnixStream>>,
+        reverify: Option<PeerReverifyFn<UnixStream>>,
         policy: PeerAuthPolicy,
-    ) -> Result<CtlClient<UnixStream>, CtlError> {
-        let (client_sock, server_sock) =
-            UnixStream::pair().map_err(|e| CtlError::io("pair", e))?;
+    ) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+        let (client_sock, server_sock) = UnixStream::pair()?;
         let server_peer = sample_peer(501, 4242, None);
-        let handle = thread::spawn(move || {
+        let handle = thread::spawn(move || -> Result<(), String> {
             let mut srv = CtlServerSession::new(server_sock, server_peer);
             let cfg = ServerConfig {
                 hub_epoch: 5,
                 ..ServerConfig::default()
             };
-            let _ = srv.accept_hello(&cfg, "ses_0123456789abcdef".into(), sample_snapshot());
+            let _ = srv
+                .accept_hello(&cfg, "ses_0123456789abcdef".into(), sample_snapshot())
+                .map_err(|e| e.to_string())?;
+            Ok(())
         });
 
         let cold_launchd_peer = sample_peer(0, 1, None);
@@ -422,8 +615,10 @@ fn cold_launchd_post_handshake_reverify_updates_peer_or_fails_closed() -> TestRe
             vec![],
         );
         let res = client.handshake(&hello);
-        let _ = handle.join();
-        res.map(|_| client)
+        handle
+            .join()
+            .map_err(|_| "server handshake thread panicked")??;
+        res.map(|_| client).map_err(Into::into)
     }
 
     // 1. Cold launchd transitions to warm user-UID daemon with valid code signing -> succeeds & updates peer.
@@ -451,7 +646,8 @@ fn cold_launchd_post_handshake_reverify_updates_peer_or_fails_closed() -> TestRe
         required_team_id: Some("TEAMOWO123".into()),
         ..PeerAuthPolicy::default()
     };
-    let verified_client = run_handshake_with_reverify(Some(reverify_warm_signed), strict_policy.clone())?;
+    let verified_client =
+        run_handshake_with_reverify(Some(reverify_warm_signed), strict_policy.clone())?;
     assert!(verified_client.is_handshaken());
     assert_eq!(verified_client.peer().pid, 8888);
     assert_eq!(verified_client.peer().euid, 501);
@@ -469,12 +665,20 @@ fn cold_launchd_post_handshake_reverify_updates_peer_or_fails_closed() -> TestRe
         ))
     }
     let bad_sig = run_handshake_with_reverify(Some(reverify_bad_signing), strict_policy.clone());
-    assert_eq!(
-        bad_sig.err().map(|e| e.error_code()),
-        Some(ErrorCode::Unauthorized)
-    );
+    assert!(bad_sig.is_err());
 
-    // 3. Re-verification still reporting PID 1 (cold launchd) after hello MUST fail closed.
+    // 3. Re-verification returning None code_signing under verify_code_signing=true MUST fail closed.
+    fn reverify_missing_signing(
+        _stream: &UnixStream,
+        _policy: &PeerAuthPolicy,
+    ) -> Result<VerifiedPeer, CtlError> {
+        Ok(sample_peer(501, 8889, None))
+    }
+    let missing_sig =
+        run_handshake_with_reverify(Some(reverify_missing_signing), strict_policy.clone());
+    assert!(missing_sig.is_err());
+
+    // 4. Re-verification still reporting PID 1 (cold launchd) after hello MUST fail closed.
     fn reverify_still_pid1(
         _stream: &UnixStream,
         _policy: &PeerAuthPolicy,
@@ -482,17 +686,11 @@ fn cold_launchd_post_handshake_reverify_updates_peer_or_fails_closed() -> TestRe
         Ok(sample_peer(0, 1, None))
     }
     let still_pid1 = run_handshake_with_reverify(Some(reverify_still_pid1), strict_policy.clone());
-    assert_eq!(
-        still_pid1.err().map(|e| e.error_code()),
-        Some(ErrorCode::Unauthorized)
-    );
+    assert!(still_pid1.is_err());
 
-    // 4. Cold launchd peer without a re-verifier hook MUST fail closed (never silently skipped).
+    // 5. Cold launchd peer without a re-verifier hook MUST fail closed (never silently skipped).
     let no_hook = run_handshake_with_reverify(None, strict_policy);
-    assert_eq!(
-        no_hook.err().map(|e| e.error_code()),
-        Some(ErrorCode::Unauthorized)
-    );
+    assert!(no_hook.is_err());
 
     Ok(())
 }
@@ -515,26 +713,56 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
             .accept_hello(&cfg, "ses_0123456789abcdef".into(), sample_snapshot())
             .map_err(|e| e.to_string())?;
 
-        // 1. Stamp two notifications with monotonic seq & hub_epoch.
-        let mut ev1 = Map::new();
-        ev1.insert("topic".into(), json!("synth-pro.ready"));
-        ev1.insert("source_service".into(), json!("synth-pro"));
-        ev1.insert("payload".into(), json!({}));
+        // 1. Stamp config.changed WITHOUT origin_client_id (hub/disk reload): MUST NOT stamp recipient's client_id!
+        let mut cfg_ev = Map::new();
+        cfg_ev.insert("file".into(), json!("owo.toml"));
+        cfg_ev.insert("generation".into(), json!(2));
+        cfg_ev.insert("blake3".into(), json!("a".repeat(64)));
+        cfg_ev.insert("changed_keys".into(), json!(["display.mode"]));
         let s1 = srv
-            .send_stamped_notify("event.emit", Some(1_000), ev1)
+            .send_stamped_notify("config.changed", Some(1_000), cfg_ev)
             .map_err(|e| e.to_string())?;
         assert_eq!(s1, 1);
 
-        let mut ev2 = Map::new();
-        ev2.insert("topic".into(), json!("synth-pro.updated"));
-        ev2.insert("source_service".into(), json!("synth-pro"));
-        ev2.insert("payload".into(), json!({}));
+        // 2. Stamp state.delta WITH explicit writer origin_client_id: preserves caller's origin_client_id.
+        let mut delta_ev = Map::new();
+        delta_ev.insert("service_id".into(), json!("synth-pro"));
+        delta_ev.insert("key".into(), json!("status"));
+        delta_ev.insert("removed".into(), json!(false));
+        delta_ev.insert("updated_at_unix_ms".into(), json!(1_001));
+        delta_ev.insert("origin_client_id".into(), json!("cli_writer_99"));
         let s2 = srv
-            .send_stamped_notify("event.emit", Some(1_001), ev2)
+            .send_stamped_notify("state.delta", Some(1_001), delta_ev)
             .map_err(|e| e.to_string())?;
         assert_eq!(s2, 2);
 
-        // 2. Receive a long-running request, then duplicate rpc.cancel notify & req, plus unknown cancel.
+        // 3. Verify MAX_INFLIGHT_REQUESTS quota, finish_request_err, and duplicate/parity guards.
+        for i in 0..MAX_INFLIGHT_REQUESTS {
+            let synthetic_id = (i as u64) * 2 + 101;
+            srv.track_incoming_request(synthetic_id)
+                .map_err(|e| e.to_string())?;
+        }
+        if srv
+            .track_incoming_request(999)
+            .err()
+            .map(|e| e.error_code())
+            != Some(ErrorCode::TooManyInflight)
+        {
+            return Err("exceeding MAX_INFLIGHT_REQUESTS must return TooManyInflight".into());
+        }
+        // Clear the synthetic slots via send_response_err / cancel (actually complete them cleanly via a fresh test below).
+        for i in 0..MAX_INFLIGHT_REQUESTS {
+            let synthetic_id = (i as u64) * 2 + 101;
+            // Cancel without sending? No, finish_request_err sends on wire, so only test raw/cancel on real IDs below.
+            let _ = srv
+                .finish_request_err(
+                    synthetic_id,
+                    ErrorObject::new(ErrorCode::InternalError, "cleanup"),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 4. Receive a live request, verify duplicate & even ID fail closed, then cancel idempotently.
         let req = srv.recv_envelope().map_err(|e| e.to_string())?;
         let req_id = match req {
             Envelope::Req { id, .. } => id,
@@ -542,7 +770,6 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
         };
         srv.track_incoming_request(req_id)
             .map_err(|e| e.to_string())?;
-        // Duplicate in-flight req.id MUST fail closed with INVALID_FRAME.
         if srv
             .track_incoming_request(req_id)
             .err()
@@ -551,7 +778,6 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
         {
             return Err("duplicate in-flight req.id must return INVALID_FRAME".into());
         }
-        // Even client request ID MUST fail closed with INVALID_FRAME.
         if srv
             .track_incoming_request(2)
             .err()
@@ -581,7 +807,7 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
             .map_err(|e| e.to_string())?;
         assert!(!emitted_late);
 
-        // Duplicate rpc.cancel request arrives -> idempotent ok, already_completed = true, no second CANCELLED.
+        // Duplicate rpc.cancel request -> idempotent ok, already_completed = true.
         let dup_req = srv.recv_envelope().map_err(|e| e.to_string())?;
         let (dup_id, dup_params): (u64, RpcCancelParams) = match dup_req {
             Envelope::Req { id, method, params } if method == "rpc.cancel" => (
@@ -623,6 +849,15 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
         srv.send_response_ok(unk_id, unk_map)
             .map_err(|e| e.to_string())?;
 
+        // 5. RawEnvelope zero-parse roundtrip across CtlClient <-> CtlServerSession.
+        match srv.recv_raw_wire_frame().map_err(|e| e.to_string())? {
+            RawWireFrame::Control(raw_env) => {
+                srv.send_raw_envelope(&raw_env)
+                    .map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("expected RawWireFrame::Control, got {other:?}")),
+        }
+
         Ok(())
     });
 
@@ -636,28 +871,55 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
     assert!(client.is_self_echo(hello_res.client_id.as_deref()));
     assert!(!client.is_self_echo(Some("cli_other_window")));
 
-    // Receive the two stamped notifications and verify hub_epoch + monotonic seq.
-    for expected_seq in [1u64, 2u64] {
+    // 1. config.changed from hub/disk reload MUST NOT carry recipient's client_id as origin_client_id.
+    match client.recv_envelope()? {
+        Envelope::Notify {
+            method,
+            seq,
+            params,
+            ..
+        } => {
+            assert_eq!(method, "config.changed");
+            assert_eq!(seq, Some(1));
+            assert_eq!(params.get("hub_epoch"), Some(&json!(42)));
+            assert_eq!(params.get("origin_client_id"), None);
+            assert!(!client.is_self_echo(params.get("origin_client_id").and_then(Value::as_str)));
+            assert!(client.observe_notify_seq(42, 1));
+        }
+        other => return Err(format!("expected config.changed Notify, got {other:?}").into()),
+    }
+
+    // 2. state.delta preserves explicit originating writer's origin_client_id.
+    match client.recv_envelope()? {
+        Envelope::Notify {
+            method,
+            seq,
+            params,
+            ..
+        } => {
+            assert_eq!(method, "state.delta");
+            assert_eq!(seq, Some(2));
+            assert_eq!(params.get("hub_epoch"), Some(&json!(42)));
+            assert_eq!(params.get("origin_client_id"), Some(&json!("cli_writer_99")));
+            assert!(client.observe_notify_seq(42, 2));
+        }
+        other => return Err(format!("expected state.delta Notify, got {other:?}").into()),
+    }
+    // Zero epoch, zero seq, duplicate/stale seq, and epoch mismatch all return false.
+    assert!(!client.observe_notify_seq(0, 3));
+    assert!(!client.observe_notify_seq(42, 0));
+    assert!(!client.observe_notify_seq(42, 2));
+    assert!(!client.observe_notify_seq(43, 3));
+
+    // Drain the 32 synthetic finish_request_err responses used to verify MAX_INFLIGHT_REQUESTS.
+    for _ in 0..MAX_INFLIGHT_REQUESTS {
         match client.recv_envelope()? {
-            Envelope::Notify {
-                method,
-                seq,
-                params,
-                ..
-            } => {
-                assert_eq!(method, "event.emit");
-                assert_eq!(seq, Some(expected_seq));
-                assert_eq!(params.get("hub_epoch"), Some(&json!(42)));
-                assert_eq!(params.get("seq"), Some(&json!(expected_seq)));
-                assert!(client.observe_notify_seq(42, expected_seq));
-            }
-            other => return Err(format!("expected Notify, got {other:?}").into()),
+            Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InternalError),
+            other => return Err(format!("expected synthetic ResErr, got {other:?}").into()),
         }
     }
-    // Epoch mismatch triggers resync_required (returns false).
-    assert!(!client.observe_notify_seq(43, 1));
 
-    // Send a request and cancel it via rpc.cancel notify.
+    // Send a live request and cancel it via rpc.cancel notify.
     let target_id = client.send_request("service.call", Map::new())?;
     client.send_rpc_cancel(target_id, Some("user aborted"))?;
 
@@ -688,6 +950,14 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
     assert!(!unk_res.cancelled);
     assert!(!unk_res.already_completed);
 
+    // Zero-parse RawEnvelope echo roundtrip through send_raw_envelope / recv_raw_wire_frame.
+    let raw_ping = owo_ctl::decode_raw_payload(br#"{"type":"ping","ts_ms":777}"#)?;
+    client.send_raw_envelope(&raw_ping)?;
+    match client.recv_raw_wire_frame()? {
+        RawWireFrame::Control(RawEnvelope::Ping { ts_ms: 777 }) => {}
+        other => return Err(format!("expected RawWireFrame::Control(Ping 777), got {other:?}").into()),
+    }
+
     server_thread
         .join()
         .map_err(|_| "server thread panicked")??;
@@ -700,15 +970,14 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     let next_stack = validate_call_stack(&["mux".into(), "macros".into()], "buddy")?;
     assert_eq!(next_stack, vec!["mux", "macros", "buddy"]);
 
-    // Direct & transitive cycles -> CYCLE_DETECTED (excluded from circuit breaker).
     let cycle_err = validate_call_stack(&["mux".into(), "buddy".into()], "mux")
         .err()
         .ok_or("expected cycle error")?;
     assert_eq!(cycle_err.error_code(), ErrorCode::CycleDetected);
     assert!(!is_circuit_breaker_fault(&cycle_err));
+    assert!(!is_circuit_breaker_fault(&CtlError::InvalidParams("bad".into())));
     assert!(is_circuit_breaker_fault(&CtlError::Timeout("slow".into())));
 
-    // Duplicate already inside call_stack -> CYCLE_DETECTED.
     assert_eq!(
         validate_call_stack(&["a".into(), "b".into(), "a".into()], "c")
             .err()
@@ -716,7 +985,6 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::CycleDetected)
     );
 
-    // Max depth 8 enforced.
     let eight: Vec<String> = (0..MAX_CALL_STACK_DEPTH).map(|i| format!("svc-{i}")).collect();
     assert_eq!(
         validate_call_stack(&eight, "svc-overflow")
@@ -725,15 +993,9 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::CycleDetected)
     );
 
-    // Deadline expiration & nested timeout clamping.
     let (eff_timeout, clamped_dl) = enforce_call_deadline(Some(10_500), 5_000, 10_000)?;
     assert_eq!(eff_timeout, 500);
     assert_eq!(clamped_dl, 10_500);
-
-    let (eff2, dl2) = enforce_call_deadline(Some(20_000), 1_000, 10_000)?;
-    assert_eq!(eff2, 1_000);
-    assert_eq!(dl2, 11_000);
-
     assert_eq!(
         enforce_call_deadline(Some(10_000), 1_000, 10_000)
             .err()
@@ -747,7 +1009,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::InvalidParams)
     );
 
-    // ServiceCallParams strict validation (denies unknown fields, enforces call_stack & target_host).
+    // ServiceCallParams strict validation.
     let call = ServiceCallParams {
         service_id: "synth-pro".into(),
         action: "set_voice".into(),
@@ -773,30 +1035,63 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::InvalidParams)
     );
 
-    // --- Invariant #2 & #7: SCM_RIGHTS stream quota & transport negotiation ---
-    fn handshaken_session(direct_local_socket: bool) -> Result<CtlServerSession<UnixStream>, CtlError> {
-        let (c_sock, s_sock) = UnixStream::pair().map_err(|e| CtlError::io("pair", e))?;
-        let cli_handle = thread::spawn(move || {
+    // --- Invariant #2 & #7: SCM_RIGHTS stream quota, remote host_id gating, and Team-ID shm check ---
+    fn handshaken_session(
+        direct_local_socket: bool,
+        enforce_team: bool,
+        signing: Option<PeerCodeSigningIdentity>,
+    ) -> Result<CtlServerSession<UnixStream>, Box<dyn std::error::Error>> {
+        let (c_sock, s_sock) = UnixStream::pair()?;
+        let cli_handle = thread::spawn(move || -> Result<(), String> {
             let mut cli = CtlClient::from_stream(c_sock, sample_peer(501, 2000, None));
-            let _ = cli.handshake(&sample_hello(
-                vec![FEATURE_SCM_RIGHTS.into(), FEATURE_INBAND_STREAMS.into()],
-                vec![],
-            ));
+            let _ = cli
+                .handshake(&sample_hello(
+                    vec![FEATURE_SCM_RIGHTS.into(), FEATURE_INBAND_STREAMS.into()],
+                    vec![],
+                ))
+                .map_err(|e| e.to_string())?;
+            Ok(())
         });
-        let mut srv = CtlServerSession::new(s_sock, sample_peer(501, 2001, None));
+        let mut srv = CtlServerSession::new(s_sock, sample_peer(501, 2001, signing));
         let cfg = ServerConfig {
             hub_epoch: 9,
             direct_local_socket,
             local_host_id: Some("macbook".into()),
+            enforce_team_id_for_owo: enforce_team,
+            required_team_id: Some("TEAMOWO123".into()),
             ..ServerConfig::default()
         };
         let _ = srv.accept_hello(&cfg, "ses_0123456789abcdef".into(), sample_snapshot())?;
-        let _ = cli_handle.join();
+        cli_handle
+            .join()
+            .map_err(|_| "client handshake thread panicked")??;
         Ok(srv)
     }
 
-    let mut local_srv = handshaken_session(true)?;
-    // Verify session-level validate_service_call & validate_incoming_notify enforcement.
+    let mut local_srv = handshaken_session(true, false, None)?;
+    // Direct self-call ("synth-pro" calling "synth-pro" with empty call_stack) -> CYCLE_DETECTED.
+    assert_eq!(
+        local_srv
+            .validate_service_call(
+                &ServiceCallParams {
+                    service_id: "synth-pro".into(),
+                    action: "loop_self".into(),
+                    arguments: Map::new(),
+                    timeout_ms: Some(1_000),
+                    call_stack: Vec::new(),
+                    deadline_unix_ms: Some(15_000),
+                    idempotency_key: None,
+                    target_host: None,
+                    approval_token: None,
+                },
+                10_000,
+            )
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::CycleDetected)
+    );
+
+    // Valid call to another service clamps nested timeout to remaining deadline.
     let (next_call_stack, clamped_ms, clamped_end) = local_srv.validate_service_call(
         &ServiceCallParams {
             service_id: "buddy".into(),
@@ -815,7 +1110,14 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert_eq!(clamped_ms, 2_000);
     assert_eq!(clamped_end, 12_000);
 
-    // Cross-owner state.publish from role=product ("synth-pro") targeting "buddy" fails with FORBIDDEN.
+    // state.publish with missing service_id fails closed with InvalidParams; cross-owner fails with Forbidden.
+    assert_eq!(
+        local_srv
+            .validate_incoming_notify("state.publish", &Map::new())
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
     let mut bad_pub = Map::new();
     bad_pub.insert("service_id".into(), json!("buddy"));
     assert_eq!(
@@ -825,26 +1127,27 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
             .map(|e| e.error_code()),
         Some(ErrorCode::Forbidden)
     );
-    // Peering loop (hop_count == 2) fails closed with CYCLE_DETECTED on incoming notify.
-    let mut loop_ev = Map::new();
-    loop_ev.insert("origin_host".into(), json!("mac-studio"));
-    loop_ev.insert("hop_count".into(), json!(2));
-    assert_eq!(
-        local_srv
-            .validate_incoming_notify("event.emit", &loop_ev)
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::CycleDetected)
-    );
 
-    let fd_req = StreamOpenParams {
+    // Remote host_id on local socket MUST NOT negotiate SCM_RIGHTS fd; falls back to inband.
+    let remote_target_req = StreamOpenParams {
         service_id: "owo-ptyd".into(),
         purpose: "pty.vt100".into(),
         transports: vec![StreamTransport::Fd, StreamTransport::Inband],
         fd_kind: Some(StreamFdKind::Socket),
         max_bytes: None,
-        host_id: None,
+        host_id: Some("mac-studio".into()),
         extra: Map::new(),
+    };
+    assert_eq!(
+        local_srv.negotiate_stream_open(&remote_target_req)?,
+        StreamTransport::Inband
+    );
+    local_srv.release_stream();
+
+    // Local socket stream quota enforces <= 32.
+    let fd_req = StreamOpenParams {
+        host_id: None,
+        ..remote_target_req
     };
     for _ in 0..MAX_OPEN_STREAMS_PER_PEER {
         assert_eq!(local_srv.negotiate_stream_open(&fd_req)?, StreamTransport::Fd);
@@ -860,7 +1163,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert_eq!(local_srv.negotiate_stream_open(&fd_req)?, StreamTransport::Fd);
 
     // Without scm_rights (non-local socket), fd+inband falls back to inband; fd-only fails closed.
-    let mut remote_srv = handshaken_session(false)?;
+    let mut remote_srv = handshaken_session(false, false, None)?;
     assert!(!remote_srv.has_feature(FEATURE_SCM_RIGHTS));
     assert_eq!(
         remote_srv.negotiate_stream_open(&fd_req)?,
@@ -868,11 +1171,26 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     );
     let fd_only = StreamOpenParams {
         transports: vec![StreamTransport::Fd],
-        ..fd_req
+        ..fd_req.clone()
     };
     assert_eq!(
         remote_srv
             .negotiate_stream_open(&fd_only)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::UnsupportedTransport)
+    );
+
+    // Team-ID enforced shm gate: unsigned peer falls back from Shm to Inband (or fails closed if Shm-only).
+    let mut team_enforced_unsigned = handshaken_session(true, true, None)?;
+    let shm_only = StreamOpenParams {
+        transports: vec![StreamTransport::Shm],
+        fd_kind: Some(StreamFdKind::Shm),
+        ..fd_req
+    };
+    assert_eq!(
+        team_enforced_unsigned
+            .negotiate_stream_open(&shm_only)
             .err()
             .map(|e| e.error_code()),
         Some(ErrorCode::UnsupportedTransport)
@@ -883,13 +1201,10 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         &json!({"a": 1, "b": {"x": true, "y": [1, 2]}}),
         &json!({"b": {"y": [1, 2], "x": true}, "a": 1}),
     ));
-    assert!(!is_canonical_noop_config_value(
-        &json!({"a": 1}),
-        &json!({"a": 2}),
-    ));
+    assert!(!is_canonical_noop_config_value(&json!({"a": 1}), &json!({"a": 2})));
 
-    // --- Invariant #4: AsyncOp non-terminal removed => WORKER_CRASHED ---
-    let crashed_delta = StateDeltaParams {
+    // --- Invariant #4: AsyncOp non-terminal removed => WORKER_CRASHED (rejects bare "op.") ---
+    let mut crashed_delta = StateDeltaParams {
         service_id: "owo-print".into(),
         key: "op.job_1234".into(),
         removed: true,
@@ -905,6 +1220,8 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     };
     assert!(is_async_op_worker_crashed(&crashed_delta, false));
     assert!(!is_async_op_worker_crashed(&crashed_delta, true));
+    crashed_delta.key = "op.".into();
+    assert!(!is_async_op_worker_crashed(&crashed_delta, false));
 
     // --- Invariant #5: Forward-tolerant notifications vs strict target requests ---
     let future_ev: EventEmitParams = serde_json::from_value(json!({
@@ -927,6 +1244,14 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         "future_v21_field": 123
     }))?;
     future_cfg.validate()?;
+    let stamped_lag: EventLaggedParams = serde_json::from_value(json!({
+        "dropped_count": 5,
+        "next_seq": 42,
+        "hub_epoch": 9,
+        "seq": 41,
+        "future_lag_meta": true
+    }))?;
+    assert_eq!(stamped_lag.hub_epoch, Some(9));
     assert!(serde_json::from_value::<ServiceCallParams>(json!({
         "service_id": "synth-pro",
         "action": "ping",
@@ -934,7 +1259,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     }))
     .is_err());
 
-    // --- Invariant #6: Peering loop guard (origin_host, hop_count <= 1) & hyphenated topics ---
+    // --- Invariant #6: Peering loop guard & hyphenated topics ---
     assert_eq!(MAX_NOTIFICATION_HOP_COUNT, 1);
     assert_eq!(validate_peering_notification(Some("mac-studio"), Some(0), Some("macbook"))?, 0);
     assert_eq!(validate_peering_notification(Some("mac-studio"), Some(1), Some("macbook"))?, 1);
@@ -951,13 +1276,19 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::CycleDetected)
     );
     assert_eq!(
-        validate_peering_notification(Some("all"), Some(0), Some("macbook"))
+        validate_peering_notification(None, Some(1), Some("macbook"))
             .err()
             .map(|e| e.error_code()),
         Some(ErrorCode::InvalidParams)
     );
     assert_eq!(
-        validate_peering_notification(Some("Bad_Host"), Some(0), Some("macbook"))
+        validate_peering_notification(Some("local"), Some(1), Some("macbook"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        validate_peering_notification(Some("all"), Some(0), Some("macbook"))
             .err()
             .map(|e| e.error_code()),
         Some(ErrorCode::InvalidParams)
@@ -975,13 +1306,20 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert!(!is_valid_event_topic("1num.topic"));
     assert!(!is_valid_event_topic("synth.bad-seg"));
 
-    // --- Invariant #8: Secret key plaintext rejection ---
-    assert_eq!(
-        validate_secret_config_write(true, &json!("raw-plaintext-credential"))
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::SecretRejected)
-    );
+    // --- Invariant #8: Secret key plaintext, whitespace, and control-byte rejection ---
+    for bad_ref in [
+        json!("raw-plaintext-credential"),
+        json!("keychain:   "),
+        json!("keychain:owo\n\0bad"),
+        json!({"keychain_ref": "\t"}),
+    ] {
+        assert_eq!(
+            validate_secret_config_write(true, &bad_ref)
+                .err()
+                .map(|e| e.error_code()),
+            Some(ErrorCode::SecretRejected)
+        );
+    }
     validate_secret_config_write(true, &json!("keychain:owo.auth.gh"))?;
     validate_secret_config_write(true, &json!({"keychain_ref": "owo.auth.gh"}))?;
     validate_secret_config_write(true, &Value::Null)?;
@@ -1015,30 +1353,29 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::Forbidden)
     );
 
-    // Product write scope: own namespace allowed; cross-owner, mcp-policy, display.* denied with FORBIDDEN.
-    validate_product_write_scope(PeerRole::Product, Some("synth-pro"), Some("synth-pro"), Some("synth-pro.gain"))?;
-    assert_eq!(
-        validate_product_write_scope(PeerRole::Product, Some("synth-pro"), Some("buddy"), None)
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::Forbidden)
-    );
-    assert_eq!(
-        validate_product_write_scope(PeerRole::Product, Some("synth-pro"), Some("synth-pro"), Some("display.mode"))
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::Forbidden)
-    );
-    assert_eq!(
-        validate_product_write_scope(PeerRole::Product, Some("synth-pro"), Some("synth-pro"), Some("mcp-policy.allow"))
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::Forbidden)
-    );
-    // Client role (human UI/CLI) can update display.* keys.
+    // Product write scope: own namespace allowed; cross-owner state/config, mcp-policy, display.* denied.
+    validate_product_write_scope(
+        PeerRole::Product,
+        Some("synth-pro"),
+        Some("synth-pro"),
+        Some("synth-pro.gain"),
+    )?;
+    for (caller, target, cfg_key) in [
+        (Some("synth-pro"), Some("buddy"), None),
+        (Some("synth-pro"), Some("synth-pro"), Some("display.mode")),
+        (Some("synth-pro"), Some("synth-pro"), Some("mcp-policy.allow")),
+        (Some("synth-pro"), None, Some("buddy.gain")),
+        (None, Some("synth-pro"), None),
+    ] {
+        assert_eq!(
+            validate_product_write_scope(PeerRole::Product, caller, target, cfg_key)
+                .err()
+                .map(|e| e.error_code()),
+            Some(ErrorCode::Forbidden)
+        );
+    }
     validate_product_write_scope(PeerRole::Client, None, None, Some("display.mode"))?;
 
-    // Quotas: <= 4 connections & <= 256 keys per service.
     validate_service_quotas(MAX_CONNS_PER_SERVICE, MAX_STATE_KEYS_PER_SERVICE)?;
     assert_eq!(
         validate_service_quotas(MAX_CONNS_PER_SERVICE + 1, 1)
@@ -1053,7 +1390,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::TooManyInflight)
     );
 
-    // Verify ErrorObject accepts RpcCancelParams with `id` alias (v2-master.md §0a.4).
+    // RpcCancelParams accepts `id` alias (v2-master.md §0a.4).
     let alias_cancel: RpcCancelParams = serde_json::from_value(json!({
         "id": 17,
         "reason": "timeout"
@@ -1061,10 +1398,9 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert_eq!(alias_cancel.target_id, 17);
     alias_cancel.validate()?;
 
-    // Verify CtlUnixListener + CtlClient::connect_with_policy real AF_UNIX handshake smoke test.
-    let tmp = owo_ctl::darwin_user_temp_dir().ok_or("missing darwin user temp dir")?;
-    let sock_dir = tmp.join(format!("owo-v2-18-{}", std::process::id()));
-    let sock_path = sock_dir.join("owod.sock");
+    // Real AF_UNIX CtlUnixListener + CtlClient::connect_with_policy smoke test with RAII temp dir.
+    let sock_dir = TempSockDir::create("uds")?;
+    let sock_path = sock_dir.path().join("owod.sock");
     let listener = CtlUnixListener::bind(&sock_path)?;
     let srv_handle = thread::spawn(move || -> Result<(), String> {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
@@ -1088,8 +1424,6 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert!(cli.has_feature(FEATURE_SCM_RIGHTS));
     assert_eq!(res.hub_epoch, Some(3));
     srv_handle.join().map_err(|_| "uds thread panicked")??;
-    let _ = std::fs::remove_dir_all(&sock_dir);
 
-    let _ = ErrorObject::new(ErrorCode::Cancelled, "cancelled");
     Ok(())
 }

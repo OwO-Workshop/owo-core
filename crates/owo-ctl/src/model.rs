@@ -1494,7 +1494,6 @@ impl CommandInvokeParams {
 
 /// `command.invoke` response result (`command.schema.json#/$defs/commandInvokeResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandInvokeResult {
     pub command: String,
     pub service_id: String,
@@ -1754,7 +1753,6 @@ impl ConfigGetParams {
 
 /// `config.get` response result (`theme-config.schema.json#/$defs/configGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConfigGetResult {
     pub file: String,
     pub generation: u64,
@@ -2404,7 +2402,6 @@ impl UpdateApplyResult {
 
 /// `hub.draining` notification params (`update.schema.json#/$defs/hubDrainingParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HubDrainingParams {
     pub target_version: String,
     pub reason: HubDrainingReason,
@@ -2527,7 +2524,6 @@ impl EventSubscribeParams {
 
 /// `event.subscribe` / `event.unsubscribe` result (`event.schema.json#/$defs/eventSubscribeResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventSubscribeResult {
     pub subscribed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2546,10 +2542,13 @@ impl EventSubscribeResult {
 
 /// `event.lagged` notification params (`event.schema.json#/$defs/eventLaggedParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventLaggedParams {
     pub dropped_count: u64,
     pub next_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// Standardized 6-state product summary badge (`state.schema.json#/$defs/summaryState`).
@@ -2674,7 +2673,6 @@ impl StateGetParams {
 
 /// `state.get` response result (`state.schema.json#/$defs/stateGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StateGetResult {
     pub entries: Vec<StateEntry>,
 }
@@ -2738,7 +2736,6 @@ impl StateWatchParams {
 
 /// `state.watch` response result (`state.schema.json#/$defs/stateWatchResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StateWatchResult {
     pub subscribed: bool,
     pub snapshot: Vec<StateEntry>,
@@ -5202,42 +5199,37 @@ pub fn enforce_call_deadline(
     }
 }
 
-/// Red-Team Invariant #1: returns `true` iff `err` should count toward a per-service circuit
-/// breaker (`CycleDetected` is strictly excluded so caller loops never trip a healthy target).
+/// Red-Team Invariant #1: returns `true` iff `err` represents an availability/transport/timeout
+/// fault that should count toward a per-service circuit breaker (`CycleDetected` and caller/policy
+/// validation errors are excluded so bad callers or loops never trip a healthy target).
 #[must_use]
 pub const fn is_circuit_breaker_fault(err: &CtlError) -> bool {
-    !matches!(err.error_code(), ErrorCode::CycleDetected)
+    matches!(err, CtlError::Timeout(_) | CtlError::Io { .. })
+        || matches!(err.error_code(), ErrorCode::Timeout | ErrorCode::Unavailable)
 }
 
 /// Red-Team Invariant #3: returns `true` iff two JSON config values are canonically equal
 /// (independent of object key order), suppressing no-op `config_rev` bumps and broadcasts.
 #[must_use]
 pub fn is_canonical_noop_config_value(old: &Value, new: &Value) -> bool {
-    match (old, new) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|bv| is_canonical_noop_config_value(v, bv)))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(x, y)| is_canonical_noop_config_value(x, y))
-        }
-        _ => old == new,
-    }
+    old == new
 }
 
 /// Red-Team Invariant #4: returns `true` when a `state.delta` removes an `op.<id>` key whose
 /// last observed state was non-terminal (`WORKER_CRASHED`).
 #[must_use]
 pub fn is_async_op_worker_crashed(delta: &StateDeltaParams, was_terminal: bool) -> bool {
-    !was_terminal && delta.removed && delta.key.starts_with("op.")
+    !was_terminal
+        && delta.removed
+        && delta
+            .key
+            .strip_prefix("op.")
+            .is_some_and(|op_id| !op_id.is_empty())
 }
 
 /// Red-Team Invariant #6: validates peering metadata (`origin_host`, `hop_count <= 1`) on
-/// notifications and rejects peering loops (`hop_count > 1` or relayed bounce back to `local_host_id`).
+/// notifications and rejects peering loops (`hop_count > 1`, missing/`"local"` `origin_host` on
+/// relayed hops, or relayed bounce back to `local_host_id`).
 pub fn validate_peering_notification(
     origin_host: Option<&str>,
     hop_count: Option<u8>,
@@ -5250,33 +5242,46 @@ pub fn validate_peering_notification(
             "notification hop_count {hops} exceeds peering limit {MAX_NOTIFICATION_HOP_COUNT}"
         )));
     }
-    if hops > 0
-        && let (Some(origin), Some(local)) = (origin_host, local_host_id)
-        && origin == local
-    {
-        return Err(CtlError::CycleDetected(format!(
-            "peering notification looped back to origin_host '{origin}'"
-        )));
+    if hops > 0 {
+        let Some(origin) = origin_host else {
+            return Err(CtlError::InvalidParams(
+                "relayed notification (hop_count > 0) requires non-local origin_host".into(),
+            ));
+        };
+        if !is_valid_remote_host_id(origin) {
+            return Err(CtlError::InvalidParams(format!(
+                "relayed notification origin_host '{origin}' must be a concrete remote host_id"
+            )));
+        }
+        if local_host_id == Some(origin) {
+            return Err(CtlError::CycleDetected(format!(
+                "peering notification looped back to origin_host '{origin}'"
+            )));
+        }
     }
     Ok(hops)
 }
 
 /// Red-Team Invariant #8: rejects raw plaintext values written to `secret`-typed config keys
-/// with [`ErrorCode::SecretRejected`], permitting only `null` (clear) or Keychain references.
+/// with [`ErrorCode::SecretRejected`], permitting only `null` (clear) or printable non-empty
+/// Keychain references (`"keychain:<ref>"` or `{"keychain_ref": "<ref>"}`).
 pub fn validate_secret_config_write(is_redacted_key: bool, value: &Value) -> Result<(), CtlError> {
     if !is_redacted_key || value.is_null() {
         return Ok(());
     }
+    let is_valid_ref = |r: &str| {
+        !r.trim().is_empty()
+            && r.len() <= 256
+            && !r.bytes().any(|b| b < 0x20 || b == 0x7F)
+    };
     let allowed_ref = match value {
-        Value::String(s) => s
-            .strip_prefix("keychain:")
-            .is_some_and(|rest| !rest.is_empty() && rest.len() <= 256),
+        Value::String(s) => s.strip_prefix("keychain:").is_some_and(is_valid_ref),
         Value::Object(obj) => {
             obj.len() == 1
                 && obj
                     .get("keychain_ref")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| !r.is_empty() && r.len() <= 256)
+                    .is_some_and(is_valid_ref)
         }
         _ => false,
     };
@@ -5329,7 +5334,8 @@ pub fn validate_service_namespace_registration(
 }
 
 /// Red-Team Invariant #9 & Functional State Ownership (`CHARTER.md` §3): scopes `role="product"`
-/// writes strictly to its own `service_id` and denies writes to `mcp-policy` or `display.*`.
+/// writes strictly to its own `service_id` (both `target_service_id` and `<service_id>.*` config
+/// keys) and denies writes to `mcp-policy` or `display.*`.
 pub fn validate_product_write_scope(
     role: PeerRole,
     caller_service_id: Option<&str>,
@@ -5339,27 +5345,41 @@ pub fn validate_product_write_scope(
     if role != PeerRole::Product {
         return Ok(());
     }
+    let Some(caller) = caller_service_id else {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            "unregistered role='product' peer cannot write state or config",
+        ));
+    };
     if let Some(target) = target_service_id
-        && caller_service_id != Some(target)
+        && caller != target
     {
         return Err(CtlError::stream(
             ErrorCode::Forbidden,
-            format!(
-                "product '{}' cannot write outside its own service_id (target '{target}')",
-                caller_service_id.unwrap_or("<unregistered>")
-            ),
+            format!("product '{caller}' cannot write outside its own service_id (target '{target}')"),
         ));
     }
-    if let Some(key) = config_key
-        && (key == "mcp-policy"
+    if let Some(key) = config_key {
+        if key == "mcp-policy"
             || key.starts_with("mcp-policy.")
             || key == "display"
-            || key.starts_with("display."))
-    {
-        return Err(CtlError::stream(
-            ErrorCode::Forbidden,
-            format!("role='product' is forbidden from writing protected key '{key}'"),
-        ));
+            || key.starts_with("display.")
+        {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!("role='product' is forbidden from writing protected key '{key}'"),
+            ));
+        }
+        let owned = key == caller
+            || key
+                .strip_prefix(caller)
+                .is_some_and(|rest| rest.starts_with('.'));
+        if !owned {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!("product '{caller}' cannot write config key '{key}' outside '{caller}.*'"),
+            ));
+        }
     }
     Ok(())
 }

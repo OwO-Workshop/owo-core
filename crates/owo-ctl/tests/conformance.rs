@@ -3577,10 +3577,20 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
         other => return Err(format!("expected ResErr(Cancelled), got {other:?}").into()),
     }
 
-    // 4. Red-team invariants spot-checks in conformance.rs: call_stack cycle, deadline, peering,
-    //    reserved host_id, non-local scm_rights gate.
+    // 4. All 9 Red-Team Invariants enforced in conformance.rs:
+    // #1: call_stack cycles, depth > 8, deadline expiration, timeout clamping, circuit breaker exclusion.
+    let cycle_err = owo_ctl::validate_call_stack(&["mux".into(), "buddy".into()], "mux")
+        .err()
+        .ok_or("expected cycle error")?;
+    assert_eq!(cycle_err.error_code(), ErrorCode::CycleDetected);
+    assert!(!owo_ctl::is_circuit_breaker_fault(&cycle_err));
+    assert!(!owo_ctl::is_circuit_breaker_fault(&CtlError::InvalidParams("bad".into())));
+    assert!(owo_ctl::is_circuit_breaker_fault(&CtlError::Timeout("slow".into())));
+    let max_stack: Vec<String> = (0..owo_ctl::MAX_CALL_STACK_DEPTH)
+        .map(|i| format!("svc-{i}"))
+        .collect();
     assert_eq!(
-        owo_ctl::validate_call_stack(&["mux".into(), "buddy".into()], "mux")
+        owo_ctl::validate_call_stack(&max_stack, "svc-next")
             .err()
             .map(|e| e.error_code()),
         Some(ErrorCode::CycleDetected)
@@ -3591,6 +3601,63 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
             .map(|e| e.error_code()),
         Some(ErrorCode::Timeout)
     );
+    assert_eq!(owo_ctl::enforce_call_deadline(Some(250), 500, 100)?, (150, 250));
+
+    // #2 & #7: SCM_RIGHTS gated to local sockets, stream quota & fallback to inband.
+    assert!(
+        !owo_ctl::negotiate_features(
+            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
+            &[],
+            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
+            false,
+        )?
+        .iter()
+        .any(|f| f == owo_ctl::FEATURE_SCM_RIGHTS)
+    );
+
+    // #3: Echo-free config canonical no-op & distinct client_id self-echo detection.
+    assert!(owo_ctl::is_canonical_noop_config_value(
+        &serde_json::json!({"a": 1, "b": 2}),
+        &serde_json::json!({"b": 2, "a": 1}),
+    ));
+    assert!(client.is_self_echo(hello_res.client_id.as_deref()));
+    assert!(!client.is_self_echo(Some("cli_other")));
+
+    // #4: Zero-6th-verb AsyncOp non-terminal op.<id> removal => WORKER_CRASHED.
+    let op_removed = StateDeltaParams {
+        service_id: "owo-print".into(),
+        key: "op.slice_01".into(),
+        removed: true,
+        summary_state: None,
+        payload: None,
+        updated_at_unix_ms: 1_765_000_000_000,
+        host_id: None,
+        hub_epoch: Some(11),
+        seq: Some(2),
+        origin_client_id: None,
+        origin_host: None,
+        hop_count: None,
+    };
+    assert!(owo_ctl::is_async_op_worker_crashed(&op_removed, false));
+    assert!(!owo_ctl::is_async_op_worker_crashed(&op_removed, true));
+
+    // #5: Forward-tolerant notifications/results vs strict ServiceCallParams.
+    let lagged: owo_ctl::EventLaggedParams = serde_json::from_value(serde_json::json!({
+        "dropped_count": 3,
+        "next_seq": 10,
+        "hub_epoch": 11,
+        "seq": 9,
+        "future_lag_hint": true
+    }))?;
+    assert_eq!(lagged.dropped_count, 3);
+    assert!(serde_json::from_value::<owo_ctl::ServiceCallParams>(serde_json::json!({
+        "service_id": "synth-pro",
+        "action": "ping",
+        "smuggled": true
+    }))
+    .is_err());
+
+    // #6: Peering loop guard (hop_count <= 1, origin_host, reserved host_id).
     assert_eq!(
         owo_ctl::validate_peering_notification(Some("peer-a"), Some(2), Some("local"))
             .err()
@@ -3603,16 +3670,108 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
             .map(|e| e.error_code()),
         Some(ErrorCode::InvalidParams)
     );
-    assert!(
-        !owo_ctl::negotiate_features(
-            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
-            &[],
-            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
-            false,
-        )?
-        .iter()
-        .any(|f| f == owo_ctl::FEATURE_SCM_RIGHTS)
+    assert_eq!(
+        owo_ctl::validate_peering_notification(Some("local"), Some(1), Some("mac-host"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
     );
+
+    // #8: Secret config write rejects plaintext and allows keychain references.
+    assert_eq!(
+        owo_ctl::validate_secret_config_write(true, &serde_json::json!("plaintext-val"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::SecretRejected)
+    );
+    owo_ctl::validate_secret_config_write(true, &serde_json::json!("keychain:owo.auth.gh"))?;
+
+    // #9: Namespace reservation, product write scope, and service quotas.
+    assert_eq!(
+        owo_ctl::validate_service_namespace_registration("owo-ptyd", None, Some("TEAM123"), true)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        owo_ctl::validate_product_write_scope(
+            PeerRole::Product,
+            Some("synth-pro"),
+            Some("synth-pro"),
+            Some("buddy.gain")
+        )
+        .err()
+        .map(|e| e.error_code()),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        owo_ctl::validate_service_quotas(owo_ctl::MAX_CONNS_PER_SERVICE + 1, 1)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::TooManyInflight)
+    );
+
+    // 5. Wave 1 #27 handoff: cold launchd peer without re-verifier fails closed in handshake.
+    let (cold_c, cold_s) = std::os::unix::net::UnixStream::pair()?;
+    let cold_srv_peer = owo_ctl::VerifiedPeer {
+        euid: 501,
+        egid: 501,
+        pid: 4242,
+        pidversion: 1,
+        audit_token: [0, 501, 501, 0, 0, 4242, 0, 1],
+        code_signing: None,
+        origin: owo_ctl::CallerOrigin::LocalCli,
+    };
+    let cold_srv = thread::spawn(move || -> Result<(), String> {
+        let mut s = CtlServerSession::new(cold_s, cold_srv_peer);
+        let _ = s
+            .accept_hello(
+                &ServerConfig::default(),
+                "ses_1234567890abcdef".into(),
+                HelloSnapshot {
+                    theme_preset: ThemePreset::OwoBrass,
+                    config_rev: 1,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    let cold_peer = owo_ctl::VerifiedPeer {
+        euid: 0,
+        egid: 0,
+        pid: 1,
+        pidversion: 1,
+        audit_token: [0, 0, 0, 0, 0, 1, 0, 1],
+        code_signing: None,
+        origin: owo_ctl::CallerOrigin::LocalCli,
+    };
+    let mut cold_client = CtlClient::from_stream(cold_c, cold_peer);
+    let cold_err = cold_client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.into(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id(),
+            instance_id: "cold-check".into(),
+        },
+        capabilities: Vec::new(),
+        features: Vec::new(),
+        required_features: Vec::new(),
+    });
+    assert_eq!(
+        cold_err.err().map(|e| e.error_code()),
+        Some(ErrorCode::Unauthorized)
+    );
+    assert!(!cold_client.is_handshaken());
+    cold_srv
+        .join()
+        .map_err(|_| "cold_srv thread panicked")?
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     srv_handle
         .join()

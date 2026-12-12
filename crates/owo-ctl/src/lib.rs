@@ -77,9 +77,9 @@ pub use codec::{
     BorrowedRawEnvelope, FRAME_HEADER_LEN, FrameDecoder, RawEnvelope, RawWireFrame, WireFrame,
     check_json_depth, decode_borrowed_raw_payload, decode_frame, decode_payload, decode_raw_frame,
     decode_raw_payload, decode_raw_wire_frame, decode_wire_frame, encode_borrowed_raw_frame,
-    encode_frame, encode_raw_frame, encode_raw_wire_frame, encode_wire_frame, read_frame,
-    read_raw_frame, read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame,
-    write_raw_frame, write_raw_wire_frame, write_wire_frame,
+    encode_frame, encode_raw_frame, encode_wire_frame, read_frame, read_raw_frame,
+    read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
+    write_wire_frame,
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};

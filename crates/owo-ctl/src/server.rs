@@ -18,10 +18,11 @@ use crate::codec::{
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::model::{
     ClientIdentity, Envelope, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    HelloParams, HelloResult, HelloSnapshot, PeerRole, RpcCancelParams, RpcCancelResult,
-    ServiceCallParams, StreamOpenParams, default_max_frame_bytes, enforce_call_deadline,
-    is_valid_feature_name, validate_call_stack, validate_peering_notification,
-    validate_product_write_scope, validate_service_namespace_registration,
+    HelloParams, HelloResult, HelloSnapshot, PeerRole, RESERVED_HOST_LOCAL, RpcCancelParams,
+    RpcCancelResult, ServiceCallParams, StreamOpenParams, default_max_frame_bytes,
+    enforce_call_deadline, is_valid_feature_name, validate_call_stack,
+    validate_peering_notification, validate_product_write_scope,
+    validate_service_namespace_registration,
 };
 use crate::peer::VerifiedPeer;
 use crate::stream::{MAX_OPEN_STREAMS_PER_PEER, StreamTransport, write_inband_frame};
@@ -354,6 +355,8 @@ pub struct CtlServerSession<S> {
     shared_seq: Option<Arc<AtomicU64>>,
     direct_local_socket: bool,
     local_host_id: Option<String>,
+    enforce_team_id_for_owo: bool,
+    required_team_id: Option<String>,
     open_streams: usize,
     inflight: InflightTracker,
 }
@@ -380,6 +383,8 @@ impl<S: Read + Write> CtlServerSession<S> {
             shared_seq: None,
             direct_local_socket: true,
             local_host_id: None,
+            enforce_team_id_for_owo: false,
+            required_team_id: None,
             open_streams: 0,
             inflight: InflightTracker::default(),
         }
@@ -512,7 +517,16 @@ impl<S: Read + Write> CtlServerSession<S> {
     ) -> Result<HelloParams, CtlError> {
         let first = read_frame(&mut self.stream, self.max_frame_bytes)?;
         let (req_id, params) = match first {
-            Envelope::Req { id, method, params } if method == "hello" => (id, params),
+            Envelope::Req { id, method, params } if method == "hello" => {
+                if id.is_multiple_of(2) {
+                    let err = CtlError::InvalidFrame(format!(
+                        "client hello req.id {id} must be odd (1, 3, 5, ...)"
+                    ));
+                    let _ = self.send_response_err(id, err.to_error_object());
+                    return Err(err);
+                }
+                (id, params)
+            }
             Envelope::Req { id, .. } => {
                 let err = CtlError::HandshakeRequired;
                 let _ = self.send_response_err(id, err.to_error_object());
@@ -592,6 +606,8 @@ impl<S: Read + Write> CtlServerSession<S> {
         self.hub_epoch = config.hub_epoch;
         self.direct_local_socket = config.direct_local_socket;
         self.local_host_id = config.local_host_id.clone();
+        self.enforce_team_id_for_owo = config.enforce_team_id_for_owo;
+        self.required_team_id = config.required_team_id.clone();
         self.handshaken = true;
         Ok(hello)
     }
@@ -657,6 +673,24 @@ impl<S: Read + Write> CtlServerSession<S> {
             return Err(err);
         }
 
+        if config.hub_epoch == 0 {
+            let err = CtlError::InvalidParams("server hub_epoch must be >= 1".into());
+            let _ = self.send_response_err(req_id, err.to_error_object());
+            return Err(err);
+        }
+
+        if let Some(ref sid) = synthesized.client.service_id
+            && let Err(err) = validate_service_namespace_registration(
+                sid,
+                self.peer.code_signing.as_ref(),
+                config.required_team_id.as_deref(),
+                config.enforce_team_id_for_owo,
+            )
+        {
+            let _ = self.send_response_err(req_id, err.to_error_object());
+            return Err(err);
+        }
+
         let negotiated_max = synthesized
             .max_frame_bytes
             .min(config.max_frame_bytes)
@@ -677,7 +711,7 @@ impl<S: Read + Write> CtlServerSession<S> {
             snapshot: snapshot.clone(),
             features: Vec::new(),
             client_id: Some(client_id.clone()),
-            hub_epoch: Some(config.hub_epoch.max(1)),
+            hub_epoch: Some(config.hub_epoch),
         };
         if let Err(err) = check_res.validate() {
             let _ = self.send_response_err(req_id, err.to_error_object());
@@ -710,9 +744,11 @@ impl<S: Read + Write> CtlServerSession<S> {
         self.client_id = Some(client_id);
         self.peer_role = Some(synthesized.role);
         self.peer_service_id = synthesized.client.service_id.clone();
-        self.hub_epoch = config.hub_epoch.max(1);
+        self.hub_epoch = config.hub_epoch;
         self.direct_local_socket = config.direct_local_socket;
         self.local_host_id = config.local_host_id.clone();
+        self.enforce_team_id_for_owo = config.enforce_team_id_for_owo;
+        self.required_team_id = config.required_team_id.clone();
         self.handshaken = true;
         Ok(synthesized)
     }
@@ -773,8 +809,9 @@ impl<S: Read + Write> CtlServerSession<S> {
     }
 
     /// Validates a v2 `service.call` against Red-Team Invariants #1, #4, and #6:
-    /// `call_stack` cycle/depth guard (`CycleDetected`), `deadline_unix_ms` expiration (`Timeout`),
-    /// nested timeout clamping, `idempotency_key`, and concrete `target_host`.
+    /// `call_stack` cycle/depth guard (including direct self-call `A -> A` -> `CycleDetected`),
+    /// `deadline_unix_ms` expiration (`Timeout`), nested timeout clamping, `idempotency_key`,
+    /// and concrete `target_host`.
     ///
     /// Returns `(next_call_stack, effective_timeout_ms, clamped_deadline_unix_ms)`.
     pub fn validate_service_call(
@@ -783,6 +820,13 @@ impl<S: Read + Write> CtlServerSession<S> {
         now_unix_ms: u64,
     ) -> Result<(Vec<String>, u64, u64), CtlError> {
         call.validate()?;
+        if let Some(ref caller_svc) = self.peer_service_id
+            && caller_svc == &call.service_id
+        {
+            return Err(CtlError::CycleDetected(format!(
+                "direct self-call cycle detected for service_id '{caller_svc}'"
+            )));
+        }
         let next_stack = validate_call_stack(&call.call_stack, &call.service_id)?;
         let requested_timeout = call.timeout_ms.unwrap_or(DEFAULT_SERVICE_CALL_TIMEOUT_MS);
         let (eff_timeout, clamped_deadline) =
@@ -790,30 +834,47 @@ impl<S: Read + Write> CtlServerSession<S> {
         Ok((next_stack, eff_timeout, clamped_deadline))
     }
 
-    /// Validates an incoming notification against peering loop guards (`origin_host`,
-    /// `hop_count <= 1`) and `role="product"` write-scope isolation on `state.publish`.
+    /// Validates an incoming notification against handshake state, peering loop guards
+    /// (`origin_host`, `hop_count <= 1`), and Functional State Ownership on `state.publish`
+    /// (only the owning `role="product"` service may publish to its namespace).
     pub fn validate_incoming_notify(
         &self,
         method: &str,
         params: &Map<String, Value>,
     ) -> Result<(), CtlError> {
+        if !self.handshaken {
+            return Err(CtlError::HandshakeRequired);
+        }
         validate_peering_map(params, self.local_host_id.as_deref())?;
-        if method == "state.publish"
-            && let Some(role) = self.peer_role
-        {
-            let target_svc = params.get("service_id").and_then(Value::as_str);
-            validate_product_write_scope(role, self.peer_service_id.as_deref(), target_svc, None)?;
+        if method == "state.publish" {
+            let Some(target_svc) = params.get("service_id").and_then(Value::as_str) else {
+                return Err(CtlError::InvalidParams(
+                    "state.publish requires string field 'service_id'".into(),
+                ));
+            };
+            let role = self.peer_role.ok_or(CtlError::HandshakeRequired)?;
+            if role != PeerRole::Product {
+                return Err(CtlError::stream(
+                    ErrorCode::Forbidden,
+                    format!("role '{role:?}' is read-only and cannot publish state for '{target_svc}'"),
+                ));
+            }
+            validate_product_write_scope(role, self.peer_service_id.as_deref(), Some(target_svc), None)?;
         }
         Ok(())
     }
 
     /// Negotiates a `stream.open` transport under Red-Team Invariants #2, #6, and #7:
-    /// enforces `<= MAX_OPEN_STREAMS_PER_PEER` (`32`), strictly gates `fd`/`shm` on negotiated
-    /// `"scm_rights"` over a direct local socket, and falls back to `inband` when offered.
+    /// requires a completed handshake, enforces `<= MAX_OPEN_STREAMS_PER_PEER` (`32`), strictly
+    /// gates `fd`/`shm` on negotiated `"scm_rights"` over a direct local socket targeting the
+    /// local host (plus Team-ID code signing for `shm` when enforced), and falls back to `inband`.
     pub fn negotiate_stream_open(
         &mut self,
         params: &StreamOpenParams,
     ) -> Result<StreamTransport, CtlError> {
+        if !self.handshaken {
+            return Err(CtlError::HandshakeRequired);
+        }
         params.validate()?;
         if self.open_streams >= MAX_OPEN_STREAMS_PER_PEER {
             return Err(CtlError::stream(
@@ -821,9 +882,23 @@ impl<S: Read + Write> CtlServerSession<S> {
                 format!("open stream quota ({MAX_OPEN_STREAMS_PER_PEER}) exhausted for peer"),
             ));
         }
-        let allow_scm = self.direct_local_socket && self.has_feature(FEATURE_SCM_RIGHTS);
+        let is_local_target = params.host_id.as_deref().is_none_or(|h| {
+            h == RESERVED_HOST_LOCAL || self.local_host_id.as_deref() == Some(h)
+        });
+        let allow_scm =
+            self.direct_local_socket && is_local_target && self.has_feature(FEATURE_SCM_RIGHTS);
+        let allow_shm = allow_scm
+            && (!self.enforce_team_id_for_owo
+                || self.peer.code_signing.as_ref().is_some_and(|sig| {
+                    sig.is_valid
+                        && !sig.is_adhoc
+                        && self.required_team_id.as_deref().is_some_and(|req| {
+                            !req.is_empty() && sig.team_identifier.as_deref() == Some(req)
+                        })
+                }));
         let selected = params.transports.iter().copied().find(|t| match t {
-            StreamTransport::Fd | StreamTransport::Shm => allow_scm,
+            StreamTransport::Fd => allow_scm,
+            StreamTransport::Shm => allow_shm,
             StreamTransport::Inband => true,
         });
         let Some(transport) = selected else {
@@ -892,12 +967,14 @@ impl<S: Read + Write> CtlServerSession<S> {
         write_inband_frame(&mut self.stream, stream_id, payload, self.max_frame_bytes)
     }
 
-    /// Sends a successful response (`"ok": true`) correlated by `id`.
+    /// Sends a successful response (`"ok": true`) correlated by `id` (and clears any tracked
+    /// in-flight entry for `id` so a late `rpc.cancel` cannot emit a duplicate terminal frame).
     pub fn send_response_ok(
         &mut self,
         id: u64,
         result: Map<String, Value>,
     ) -> Result<(), CtlError> {
+        let _ = self.inflight.complete(id);
         write_frame(
             &mut self.stream,
             &Envelope::ResOk { id, result },
@@ -905,8 +982,10 @@ impl<S: Read + Write> CtlServerSession<S> {
         )
     }
 
-    /// Sends a failed response (`"ok": false`) correlated by `id`.
+    /// Sends a failed response (`"ok": false`) correlated by `id` (and clears any tracked
+    /// in-flight entry for `id` so a late `rpc.cancel` cannot emit a duplicate terminal frame).
     pub fn send_response_err(&mut self, id: u64, error: ErrorObject) -> Result<(), CtlError> {
+        let _ = self.inflight.complete(id);
         write_frame(
             &mut self.stream,
             &Envelope::ResErr { id, error },
@@ -936,22 +1015,22 @@ impl<S: Read + Write> CtlServerSession<S> {
 
     /// Sends a one-way `notify` frame stamped with authoritative `hub_epoch`, strictly monotonic
     /// `seq >= 1`, and peering validation (`origin_host`, `hop_count <= 1`).
+    ///
+    /// Callers relaying client-originated `config.changed` / `state.delta` mutations place the
+    /// *originating* writer's `origin_client_id` in `params` (never the recipient's `client_id`).
     pub fn send_stamped_notify(
         &mut self,
         method: &str,
         ts_ms: Option<u64>,
         mut params: Map<String, Value>,
     ) -> Result<u64, CtlError> {
+        if !self.handshaken {
+            return Err(CtlError::HandshakeRequired);
+        }
         validate_peering_map(&params, self.local_host_id.as_deref())?;
         let seq = self.next_seq();
         params.insert("hub_epoch".into(), Value::from(self.hub_epoch));
         params.insert("seq".into(), Value::from(seq));
-        if matches!(method, "config.changed" | "state.delta")
-            && !params.contains_key("origin_client_id")
-            && let Some(ref cid) = self.client_id
-        {
-            params.insert("origin_client_id".into(), Value::String(cid.clone()));
-        }
         self.send_notify(method, Some(seq), ts_ms, params)?;
         Ok(seq)
     }
