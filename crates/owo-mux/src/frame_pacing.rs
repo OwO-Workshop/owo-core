@@ -296,16 +296,9 @@ impl FramePacer {
         match demand {
             ActivityDemand::Idle => 0,
             ActivityDemand::DiscreteDirty => self.display_max_hz,
-            ActivityDemand::AmbientAnimation { desired_hz } => {
-                if self.reduce_motion {
-                    0
-                } else if desired_hz < self.display_max_hz {
-                    desired_hz
-                } else {
-                    self.display_max_hz
-                }
-            }
-            ActivityDemand::InteractiveStream { desired_hz } => {
+            ActivityDemand::AmbientAnimation { .. } if self.reduce_motion => 0,
+            ActivityDemand::AmbientAnimation { desired_hz }
+            | ActivityDemand::InteractiveStream { desired_hz } => {
                 if desired_hz < self.display_max_hz {
                     desired_hz
                 } else {

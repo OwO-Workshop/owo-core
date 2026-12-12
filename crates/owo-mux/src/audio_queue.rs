@@ -548,6 +548,24 @@ pub mod core_audio {
             Self { live: None }
         }
 
+        fn set_queue_volume(queue: NonNull<c_void>, volume: f32) -> Result<(), AudioError> {
+            // SAFETY: `queue` is a valid live `AudioQueueRef` owned by `LiveQueue`.
+            let rc = unsafe {
+                AudioQueueSetParameter(
+                    queue.as_ptr(),
+                    K_AUDIO_QUEUE_PARAM_VOLUME,
+                    sanitize_unit(volume),
+                )
+            };
+            if rc != 0 {
+                return Err(AudioError::BackendFailure {
+                    os_status: rc,
+                    context: "AudioQueueSetParameter(Volume)",
+                });
+            }
+            Ok(())
+        }
+
         fn init_queue(volume: f32) -> Result<LiveQueue, AudioError> {
             let bytes_per_frame = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
             let asbd = AudioStreamBasicDescription {
@@ -617,20 +635,7 @@ pub mod core_audio {
                 *slot = buf_nn;
             }
 
-            // SAFETY: Valid live queue handle.
-            let vol_rc = unsafe {
-                AudioQueueSetParameter(
-                    live.queue.as_ptr(),
-                    K_AUDIO_QUEUE_PARAM_VOLUME,
-                    sanitize_unit(volume),
-                )
-            };
-            if vol_rc != 0 {
-                return Err(AudioError::BackendFailure {
-                    os_status: vol_rc,
-                    context: "AudioQueueSetParameter(Volume)",
-                });
-            }
+            Self::set_queue_volume(live.queue, volume)?;
             // SAFETY: Valid live queue handle; `null()` starts immediately.
             let start_rc = unsafe { AudioQueueStart(live.queue.as_ptr(), null()) };
             if start_rc != 0 {
@@ -648,20 +653,7 @@ pub mod core_audio {
         fn ensure_started(&mut self, volume: f32) -> Result<(), AudioError> {
             let safe_vol = sanitize_unit(volume);
             if let Some(live) = self.live.as_mut() {
-                // SAFETY: Valid live queue handle.
-                let vol_rc = unsafe {
-                    AudioQueueSetParameter(
-                        live.queue.as_ptr(),
-                        K_AUDIO_QUEUE_PARAM_VOLUME,
-                        safe_vol,
-                    )
-                };
-                if vol_rc != 0 {
-                    return Err(AudioError::BackendFailure {
-                        os_status: vol_rc,
-                        context: "AudioQueueSetParameter(Volume)",
-                    });
-                }
+                Self::set_queue_volume(live.queue, safe_vol)?;
                 if !live.running {
                     // SAFETY: Restart queue cleanly after `stop_immediate()` so playback resumes.
                     let start_rc = unsafe { AudioQueueStart(live.queue.as_ptr(), null()) };
@@ -744,21 +736,7 @@ pub mod core_audio {
             let Some(live) = self.live.as_ref() else {
                 return Ok(());
             };
-            // SAFETY: Valid live queue handle.
-            let rc = unsafe {
-                AudioQueueSetParameter(
-                    live.queue.as_ptr(),
-                    K_AUDIO_QUEUE_PARAM_VOLUME,
-                    sanitize_unit(volume),
-                )
-            };
-            if rc != 0 {
-                return Err(AudioError::BackendFailure {
-                    os_status: rc,
-                    context: "AudioQueueSetParameter(Volume)",
-                });
-            }
-            Ok(())
+            Self::set_queue_volume(live.queue, volume)
         }
 
         fn stop_immediate(&mut self) -> Result<(), AudioError> {

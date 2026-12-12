@@ -484,7 +484,8 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     assert_eq!(reduced_desc.quads[0].kind, "slot_sprite_frame_0");
 
     // Advancing pack_rev invalidates stale ambient frames from older pack_rev.
-    let _ = canvas.sync_pack_rev(6, None);
+    let sync_6 = canvas.sync_pack_rev(6, None);
+    assert_eq!(sync_6.active_rev, 6);
     assert_eq!(canvas.transport_mode(), SlotTransportMode::Idle);
     assert!(canvas.render(210, DisplayMode::Fun)?.is_none());
 
@@ -551,10 +552,10 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     assert_eq!(engine.backend().volume, 0.0);
 
     // Even an explicit AudioCmd::SetMute { muted: false } MUST NOT bypass Listening hard-mute.
-    let _ = engine.apply_cmd(&AudioCmd::SetMute {
+    assert!(!engine.apply_cmd(&AudioCmd::SetMute {
         muted: false,
         reason: Some("attempted_unmute".into()),
-    })?;
+    })?);
     assert!(engine.is_effectively_muted());
 
     let played_while_listening = engine.apply_cmd(&AudioCmd::PlayCue {
@@ -585,23 +586,23 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     assert_eq!(engine.backend().enqueued_clips.len(), 2);
 
     // owo-buddyd SetMute("speak_listening") / SetMute("speak_idle") sync without explicit_mute drift.
-    let _ = engine.apply_cmd(&AudioCmd::SetMute {
+    assert!(!engine.apply_cmd(&AudioCmd::SetMute {
         muted: true,
         reason: Some("speak_listening".into()),
-    })?;
+    })?);
     assert!(engine.is_effectively_muted());
-    let _ = engine.apply_cmd(&AudioCmd::SetMute {
+    assert!(!engine.apply_cmd(&AudioCmd::SetMute {
         muted: false,
         reason: Some("speak_idle".into()),
-    })?;
+    })?);
     assert!(!engine.is_effectively_muted());
 
     // Backend stop failure while entering Listening fails closed by disposing the queue.
-    let _ = engine.apply_cmd(&AudioCmd::PlayCue {
+    assert!(engine.apply_cmd(&AudioCmd::PlayCue {
         cue_id: "jump".into(),
         gain: Some(0.5),
         pack_id: None,
-    })?;
+    })?);
     assert!(engine.is_queue_alive());
     engine.backend_mut().fail_next_stop = true;
     engine.set_speak_listening(true);
@@ -609,11 +610,11 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     engine.set_speak_listening(false);
 
     // Returning to Boring mode MUST completely dispose the AudioQueue for 0% idle CPU.
-    let _ = engine.apply_cmd(&AudioCmd::PlayCue {
+    assert!(engine.apply_cmd(&AudioCmd::PlayCue {
         cue_id: "jump".into(),
         gain: Some(0.5),
         pack_id: None,
-    })?;
+    })?);
     assert!(engine.is_queue_alive());
     engine.set_display_mode(DisplayMode::Boring);
     assert!(!engine.is_queue_alive());
@@ -687,8 +688,11 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
 
     // Upgrading rate from 30 Hz to 120 Hz must NOT stall waiting for the old 33.3 ms tick.
     let slow_t = 100_000_000;
-    let _ = pacer.poll_frame(slow_t, ActivityDemand::AmbientAnimation { desired_hz: 30 });
-    let _ = pacer.finish_frame(slow_t + 1_000_000);
+    assert!(matches!(
+        pacer.poll_frame(slow_t, ActivityDemand::AmbientAnimation { desired_hz: 30 }),
+        FrameAction::RenderNow { target_hz: 30, .. }
+    ));
+    assert!(pacer.finish_frame(slow_t + 1_000_000));
     let upgrade = pacer.poll_frame(
         slow_t + interval_120,
         ActivityDemand::InteractiveStream { desired_hz: 120 },
@@ -700,7 +704,7 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
             ..
         }
     ));
-    let _ = pacer.finish_frame(slow_t + interval_120 + 1_000_000);
+    assert!(pacer.finish_frame(slow_t + interval_120 + 1_000_000));
 
     // Overrunning a deadline increments missed_deadlines accurately.
     let overrun_start = slow_t + 100_000_000;

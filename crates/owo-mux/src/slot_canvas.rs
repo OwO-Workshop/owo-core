@@ -39,8 +39,10 @@ pub const SHM_SEQLOCK_MAX_RETRIES: usize = 64;
 pub const SHM_BINARY_MAGIC: [u8; 4] = *b"OWOS";
 
 const SHM_BINARY_VERSION: u8 = 1;
-const SHM_BINARY_HEADER_LEN: usize = 28; // magic(4) + ver(1) + pad(3) + frame_seq(8) + pack_rev(8) + hz(2) + quad_count(2)
-const SHM_BINARY_QUAD_LEN: usize = 20; // x,y,w,h (f32x4 = 16) + rgba (4)
+/// `OWOS` v1 header size: `magic(4) + ver(1) + pad(3) + frame_seq(8) + pack_rev(8) + hz(2) + quad_count(2)`.
+const SHM_BINARY_HEADER_LEN: usize = 28;
+/// `OWOS` v1 quad record size: `x, y, w, h (f32x4 = 16) + rgba(4)`.
+const SHM_BINARY_QUAD_LEN: usize = 20;
 
 /// Errors returned by [`SlotCanvas`] parsing, validation, or `shm` attachment.
 #[derive(Debug)]

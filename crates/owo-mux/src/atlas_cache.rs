@@ -226,8 +226,10 @@ pub struct AtlasCache {
     index: HashMap<String, usize>,
     nodes: Vec<Option<LruNode>>,
     free_slots: Vec<usize>,
-    head: Option<usize>, // Most recently used
-    tail: Option<usize>, // Least recently used
+    /// Most recently used slot index.
+    head: Option<usize>,
+    /// Least recently used slot index.
+    tail: Option<usize>,
     evictions: u64,
 }
 

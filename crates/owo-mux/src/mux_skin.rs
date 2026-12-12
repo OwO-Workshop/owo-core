@@ -22,7 +22,7 @@ use crate::{DisplayMode, resolve_display_mode};
 /// Canonical z-index for strictly non-interactive decorative frame ornaments (`CHARTER.md` §5).
 pub const ORNAMENT_Z_INDEX: u16 = 25;
 
-/// Hard upper bound on decorative frame ornaments declared by one skin pack.
+/// Hard upper bound on decorative frame ornaments per skin pack (bounds per-frame scene quad cost).
 pub const MAX_SKIN_ORNAMENTS: usize = 32;
 
 /// Reserved quad kind tag emitted for decorative `z-index: 25` passthrough ornaments.
@@ -274,7 +274,7 @@ impl MuxSkinSpec {
             return Err(SkinError::InvalidJson("skin root must be a JSON object".into()));
         }
 
-        // Enforce ornament count cap before deserializing the array to bound allocation.
+        // Reject oversized ornament arrays before RawSkinJson allocation.
         if let Some(Value::Array(raw_ornaments)) = root.get("ornaments") {
             if raw_ornaments.len() > MAX_SKIN_ORNAMENTS {
                 return Err(SkinError::InvalidOrnament(format!(
