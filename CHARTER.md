@@ -90,11 +90,12 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 ---
 
-## 8. Headless Render & Screenshot Seam (`RenderTarget` + `Clock` + `InputInjector`)
+## 8. Headless Render, UI Input & Screenshot Seam (`RenderTarget` + `Clock` + `InputInjector`)
 
 - **Two-Adapter Render Seam (Zero 6th Kernel Verb, Zero Screen Recording TCC):** Every native visual surface (`OwO Mux`, `OwO Speak`, `OwO Hardware` OLED) renders from the exact same pure state and layout engine behind one internal `RenderTarget` seam:
   - **Adapter A (Live Display):** `NSWindow`/`CAMetalLayer` (`OwO Mux`), floating `NSPanel` (`OwO Speak`), USB CDC `VID 0x303A` AMOLED (`OwO Hardware`).
   - **Adapter B (Headless Offscreen Capture):** `--headless` (`NSApplicationActivationPolicyProhibited`, zero focus steal) offscreen `MTLTexture` → PNG (`OwO Mux`), SwiftUI `ImageRenderer`/offscreen Metal → PNG (`OwO Speak`), software RGB565 `600×450` framebuffer → PNG (`OwO Hardware`).
-- **Standard Control-Plane Abilities (`service.call` + `owo` CLI + `owo mcp`):** `owod` remains 100% display-blind; each visual surface registers `<surface>.capture` (`mux.capture`, `speak.capture`, `hw.capture` + thin `owo capture <mux|speak|hw|all>` CLI route) and `<surface>.inject` + deterministic `Clock` (`advance_ms`).
+- **Standard Control-Plane Abilities (`service.call` + `owo` CLI + `owo mcp`):** `owod` remains 100% display-blind; each visual surface registers `<surface>.capture` (`mux.capture`, `speak.capture`, `hw.capture` + thin `owo capture <mux|speak|hw|all>` CLI route) and strictly **in-process** `<surface>.inject` + deterministic `Clock` (`advance_ms`).
+- **Strictly In-Process UI Input (`InputEvent`, Zero OS-Global Click Synthesis):** `<surface>.inject` dispatches logical viewport coordinates matching `layout_rects` and Figma's `1440×900` blueprint directly through each surface's real hit-tester (`pointer_click(x, y)`, `pointer_down`/`move`/`up`, `pointer_hold(x, y, duration_ms)`, `scroll(x, y, dx, dy)`, `drop_files(x, y, paths[])`, `key`, `text`, plus optional semantic `target_id` resolved through the same hit-tester, WAV fixtures for `Speak`, and synthetic hotkeys for `Macros`). Never posts OS-global `CGEvent` clicks to other macOS apps (zero Accessibility TCC escalation).
 - **Fail-Closed Capture Output & Layout Verification:** `<surface>.capture` writes an atomic `0600` PNG to `~/.owo/run/captures/` (or a validated path rejecting `..` and symlinks) and returns `{ png_path, width, height, scale, sha256, skin, display_mode, render_ms, layout_rects? }` so CI and coding agents mechanically enforce the Strict Layout Invariant (`26px` pills, `62px` tiles, identical hit-targets across `pixel-biome` and `clean-studio`) alongside Figma pixel diffs.
 - **Wave 3 Risk Gate:** Start Wave 3 (`crates/owo-mux`) with a focused GPUI offscreen `MTLTexture` spike verifying zero-window readback on local Apple Silicon and GitHub Actions `macos-15` runners.
