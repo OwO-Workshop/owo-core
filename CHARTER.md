@@ -40,6 +40,7 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 | `log.*` | `emit` (`notify` hot path), `query` (SQLite FTS5), `subscribe` (drop-oldest rings with `log.lagged`) into `owo-log.db`. |
 | `stream.open` | Out-of-band 1-FD binary handoff (`SCM_RIGHTS`: `socket` \| `shm` \| `blob`, plus `unix_path`/`inband`). `owod` brokers auth and exits the data path (`0%` hub CPU). |
 
+- **Functional State Ownership (Read-Only Projections, Actions-Only Mutation):** Each program decides which read-only state projections to publish to `StateTable` (`state.publish`) — exposing any information other programs, UIs, CLI commands, or agents would want to know. Published state is strictly **immutable** to `owod` and every other caller (`state.get` / `state.watch` read-only; cross-owner `state.publish` fails closed with `FORBIDDEN`). The **only** way to change a program's state is invoking an action declared in its `AbilityManifest` via `service.call` (`action(state, input) -> (next_state, effects)`), after which the owning program publishes the new immutable snapshot.
 - **Thin `owo` CLI (`crates/owo-cli`):** Strictly forbidden from importing `rusqlite` or opening `owo.db` directly. Routes 95% of commands over `owod.sock`.
 - **First-Party Services:** `owo-ptyd` (Option A headless PTY host in an independent LaunchAgent domain), `owo-authd` (fleet auth), `owo-buddyd` (optional control-plane Buddy daemon), and `owo-hw-broker` (`VID 0x303A`, `250 ms` USB settle) register via `service.register` + `AbilityManifest`.
 
