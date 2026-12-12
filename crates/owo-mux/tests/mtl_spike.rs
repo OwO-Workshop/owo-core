@@ -6,6 +6,7 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect};
@@ -47,7 +48,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Validates PNG signature, `IHDR` dimensions, and trailing `IEND` chunk.
 fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
     assert!(bytes.len() > 33, "PNG too small: {} bytes", bytes.len());
     assert_eq!(
@@ -67,17 +67,17 @@ fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
     );
 }
 
-/// Test `MuxSlotBridge` that renders an animated bright-orange marker in Fun mode only.
+/// Test `MuxSlotBridge` rendering an animated bright-orange marker in Fun mode only.
 struct TestFunSlotBridge {
     pack_rev: u64,
-    frame_seq: u64,
+    sync_calls: Arc<AtomicU64>,
 }
 
 impl TestFunSlotBridge {
-    const fn new() -> Self {
+    fn new(sync_calls: Arc<AtomicU64>) -> Self {
         Self {
             pack_rev: 1,
-            frame_seq: 0,
+            sync_calls,
         }
     }
 }
@@ -92,10 +92,10 @@ impl MuxSlotBridge for TestFunSlotBridge {
         now_ms: u64,
         display_mode: DisplayMode,
     ) -> Result<Option<SlotDescriptor>, RenderError> {
+        let frame_seq = self.sync_calls.fetch_add(1, Ordering::Relaxed) + 1;
         if display_mode != DisplayMode::Fun {
             return Ok(None);
         }
-        self.frame_seq = self.frame_seq.saturating_add(1);
         let offset_x = 16.0 + ((now_ms / 100) % 4) as f64 * 12.0;
         let bounds = LayoutRect {
             id: "slot_habitat".into(),
@@ -111,7 +111,7 @@ impl MuxSlotBridge for TestFunSlotBridge {
             bounds,
             pack_rev: self.pack_rev,
             display_mode,
-            frame_seq: self.frame_seq,
+            frame_seq,
             quads: vec![SceneQuad::new(
                 "slot_habitat_sprite",
                 "slot_layer",
@@ -151,8 +151,7 @@ fn offscreen_mtl_texture_renders_under_prohibited_policy_with_non_empty_pixels()
     )?;
     assert!(!rects.is_empty());
 
-    let mut target = MetalOffscreenTarget::new()?;
-    let frame = target.render_frame(&scene)?;
+    let frame = host.target_mut().render_frame(&scene)?;
     assert_eq!(frame.width, 2_880);
     assert_eq!(frame.height, 1_800);
     assert_eq!(frame.backend.activation_policy, ActivationPolicy::Prohibited);
@@ -163,16 +162,11 @@ fn offscreen_mtl_texture_renders_under_prohibited_policy_with_non_empty_pixels()
 
     // Sample distinct UI regions in physical pixels (2x scale) to prove real GPU rasterization:
     // 1. Auth pill at logical (120..252, 7..33) -> physical center (372, 40) = rgb(36, 98, 72)
-    let auth_px = frame.pixel_at(372, 40);
-    assert_eq!(auth_px, Some(ColorRgba::rgb(36, 98, 72)));
-
+    assert_eq!(frame.pixel_at(372, 40), Some(ColorRgba::rgb(36, 98, 72)));
     // 2. Terminal pane center at logical (700, 450) -> physical (1400, 900) = rgb(14, 16, 20)
-    let term_px = frame.pixel_at(1_400, 900);
-    assert_eq!(term_px, Some(ColorRgba::rgb(14, 16, 20)));
-
+    assert_eq!(frame.pixel_at(1_400, 900), Some(ColorRgba::rgb(14, 16, 20)));
     // 3. Session tile 0 at logical (140, 170) -> physical (280, 340) = rgb(38, 44, 56)
-    let tile_px = frame.pixel_at(280, 340);
-    assert_eq!(tile_px, Some(ColorRgba::rgb(38, 44, 56)));
+    assert_eq!(frame.pixel_at(280, 340), Some(ColorRgba::rgb(38, 44, 56)));
 
     Ok(())
 }
@@ -181,11 +175,15 @@ fn offscreen_mtl_texture_renders_under_prohibited_policy_with_non_empty_pixels()
 fn mux_capture_writes_atomic_0600_png_under_captures_and_rejects_unsafe_paths()
 -> Result<(), RenderError> {
     let tmp = TempDir::new("capture")?;
+    // Pre-create captures dir with loose 0755 permissions to verify tightening to 0700.
+    let expected_dir = tmp.path().join("global").join("captures");
+    fs::create_dir_all(&expected_dir)?;
+    fs::set_permissions(&expected_dir, fs::Permissions::from_mode(0o755))?;
+
     let target = MetalOffscreenTarget::new()?;
     let clock = ManualClock::new(50_000);
     let mut host = HeadlessMuxHost::new(target, clock).with_owo_home(tmp.path().to_path_buf());
 
-    // 1. Default capture path resolves to <owo_home>/global/captures/ with 0700 dir & 0600 PNG.
     let req = CaptureRequest {
         surface: Some("mux".into()),
         out_path: None,
@@ -203,56 +201,76 @@ fn mux_capture_writes_atomic_0600_png_under_captures_and_rejects_unsafe_paths()
     assert_eq!(res.skin, DEFAULT_BORING_SKIN);
     assert_eq!(res.display_mode, "boring");
 
-    let expected_dir = tmp.path().join("global").join("captures");
     let captured_path = PathBuf::from(&res.png_path);
     assert_eq!(captured_path.parent(), Some(expected_dir.as_path()));
-    assert_eq!(fs::metadata(&expected_dir)?.permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(&captured_path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&expected_dir)?.permissions().mode() & 0o777,
+        0o700,
+        "pre-existing loose captures dir must be tightened to 0700"
+    );
+    assert_eq!(
+        fs::metadata(&captured_path)?.permissions().mode() & 0o777,
+        0o600
+    );
 
     let png_bytes = fs::read(&captured_path)?;
     assert_valid_png(&png_bytes, DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT);
     assert_eq!(sha256_hex(&png_bytes), res.sha256);
 
-    // Optional proof dump hook used by Step 6 Proof Artifact generation (zero impact when unset).
-    if let Ok(proof_out) = std::env::var("OWO_MUX_SPIKE_PROOF_PNG") {
-        if !proof_out.is_empty() {
-            fs::write(&proof_out, &png_bytes)?;
-        }
+    // Fail-closed validation: `..`, `.`, relative paths, target symlinks, and ancestor symlinks.
+    for bad in [
+        format!("{}/../escape.png", expected_dir.display()),
+        format!("{}/./dot.png", expected_dir.display()),
+        "relative/mux.png".to_owned(),
+    ] {
+        let bad_req = CaptureRequest {
+            out_path: Some(bad.clone()),
+            ..req.clone()
+        };
+        assert!(host.capture(&bad_req).is_err(), "must reject '{bad}'");
     }
-
-    // 2. Fail-closed path validation: traversal (`..`), relative paths, and symlink destinations.
-    let traversal = CaptureRequest {
-        out_path: Some(format!("{}/../escape.png", expected_dir.display())),
-        ..req.clone()
-    };
-    assert!(
-        host.capture(&traversal).is_err(),
-        "path traversal '..' must be rejected"
-    );
-
-    let relative = CaptureRequest {
-        out_path: Some("relative/mux.png".into()),
-        ..req.clone()
-    };
-    assert!(
-        host.capture(&relative).is_err(),
-        "relative capture path must be rejected"
-    );
 
     let symlink_target = tmp.path().join("outside.png");
     let symlink_dest = expected_dir.join("evil-link.png");
     symlink(&symlink_target, &symlink_dest)?;
-    let sym_req = CaptureRequest {
-        out_path: Some(symlink_dest.to_string_lossy().into_owned()),
-        ..req
-    };
     assert!(
-        host.capture(&sym_req).is_err(),
-        "symlink capture destination must be rejected fail-closed"
+        host.capture(&CaptureRequest {
+            out_path: Some(symlink_dest.to_string_lossy().into_owned()),
+            ..req.clone()
+        })
+        .is_err(),
+        "symlink destination must be rejected"
     );
+    assert!(!symlink_target.exists());
+
+    // Ancestor symlink two levels up: <captures>/link_dir/sub/out.png
+    let real_outside = tmp.path().join("real_outside");
+    fs::create_dir_all(real_outside.join("sub"))?;
+    let ancestor_link = expected_dir.join("link_dir");
+    symlink(&real_outside, &ancestor_link)?;
     assert!(
-        !symlink_target.exists(),
-        "rejected symlink capture must never create target file"
+        host.capture(&CaptureRequest {
+            out_path: Some(
+                ancestor_link
+                    .join("sub")
+                    .join("escaped.png")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..req.clone()
+        })
+        .is_err(),
+        "ancestor symlink must be rejected fail-closed"
+    );
+
+    // Mismatched surface must fail closed.
+    assert!(
+        host.capture(&CaptureRequest {
+            surface: Some("hw".into()),
+            ..req
+        })
+        .is_err(),
+        "non-mux surface must be rejected"
     );
 
     Ok(())
@@ -309,33 +327,81 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
         Some(RIGHT_PANEL_WIDTH)
     );
 
-    // Fun mode without `owo-buddy` installed stays Boring; with `owo-buddy` installed switches to Fun
-    // while keeping §3.4 layout_rects 100% identical!
+    // Custom Boring palette is preserved when requested_mode == Boring.
+    host.set_display("nord-boring", DisplayMode::Boring, false);
+    assert_eq!(host.capture(&base_req)?.skin, "nord-boring");
+
+    // Fun mode without `owo-buddy` downgrades cleanly to Boring `clean-studio`;
+    // with `owo-buddy` switches to Fun while keeping §3.4 layout_rects 100% identical.
     host.set_display(DEFAULT_FUN_SKIN, DisplayMode::Fun, false);
     assert_eq!(host.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(host.capture(&base_req)?.skin, DEFAULT_BORING_SKIN);
 
     host.set_display(DEFAULT_FUN_SKIN, DisplayMode::Fun, true);
     assert_eq!(host.effective_display_mode(), DisplayMode::Fun);
     let fun_cap = host.capture(&base_req)?;
     assert_eq!(fun_cap.skin, DEFAULT_FUN_SKIN);
     assert_eq!(fun_cap.display_mode, "fun");
-    assert_ne!(
-        fun_cap.sha256, boring_cap.sha256,
-        "Fun and Boring palettes must produce distinct GPU frames"
-    );
+    assert_ne!(fun_cap.sha256, boring_cap.sha256);
     assert_eq!(
         fun_cap.layout_rects.as_ref(),
         Some(boring_rects),
         "§3.4 Strict Layout Invariant: Fun and Boring layout_rects must be identical"
     );
 
-    // Attach `MuxSlotBridge` and verify Fun slot renders onto the Metal texture and animates on Clock advance.
-    host.set_slot_bridge(Box::new(TestFunSlotBridge::new()));
+    // Attach `MuxSlotBridge`: verify Fun slot renders and animates on isolated Clock advance.
+    let sync_calls = Arc::new(AtomicU64::new(0));
+    host.set_slot_bridge(Box::new(TestFunSlotBridge::new(Arc::clone(&sync_calls))));
     host.notify_pack_rev(42);
     let slot_cap_t0 = host.capture(&base_req)?;
     assert_ne!(
         slot_cap_t0.sha256, fun_cap.sha256,
         "MuxSlotBridge quads must visibly render into offscreen MTLTexture in Fun mode"
+    );
+    let syncs_before_clock = sync_calls.load(Ordering::Relaxed);
+    shared_clock.advance_ms(200);
+    let slot_cap_t1 = host.capture(&base_req)?;
+    assert_ne!(
+        slot_cap_t1.sha256, slot_cap_t0.sha256,
+        "isolated Clock advance must animate MuxSlotBridge frame on GPU"
+    );
+    let syncs_before_inject = sync_calls.load(Ordering::Relaxed);
+    assert_eq!(syncs_before_inject, syncs_before_clock + 1);
+
+    // Single-batch mid-batch overlay refresh: Cmd+U opens `auth_popover`, next event clicks it!
+    let mid_batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyTap {
+                key: "u".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            },
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("auth_popover".into()),
+            },
+            InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: vec![],
+                count: 1,
+            },
+        ],
+        extra: serde_json::Map::new(),
+    };
+    let mid_report = host.inject(&mid_batch)?;
+    assert_eq!(
+        mid_report.dispatched[1].hit_target_id.as_deref(),
+        Some("auth_popover")
+    );
+    assert!(!mid_report.auth_popover_open);
+    assert_eq!(
+        sync_calls.load(Ordering::Relaxed),
+        syncs_before_inject,
+        "inject() must not call slot_bridge.sync_frame() as a side effect"
     );
 
     // Inject full keyboard/pointer/hold/text/scroll/drop/clock batch strictly in-process.
@@ -387,19 +453,21 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
     assert_eq!(report.focused_id.as_deref(), Some("session_tile_0"));
     assert_eq!(report.monitor_overlay, MonitorOverlay::WireInspector);
     assert!(report.hold_delete_triggered);
-    assert_eq!(report.end_clock_ms, 2_800);
-    assert_eq!(shared_clock.now_ms(), 2_800);
+    assert_eq!(report.end_clock_ms, 3_000);
+    assert_eq!(shared_clock.now_ms(), 3_000);
     assert_eq!(host.injector().text_buffer, "owo status");
     assert_eq!(host.injector().scroll_offset, (0.0, -24.0));
     assert_eq!(host.injector().dropped_files.len(), 1);
+    // Because `Cmd+M x2` opened `wire_inspector` over `terminal_pane` earlier in the batch,
+    // mid-batch layout refresh ensures a drop at `terminal_pane`'s center hits the topmost overlay.
     assert_eq!(
         host.injector().dropped_files[0].0.as_deref(),
-        Some("terminal_pane")
+        Some("wire_inspector")
     );
 
     let after_inject_cap = host.capture(&base_req)?;
     assert_ne!(
-        after_inject_cap.sha256, slot_cap_t0.sha256,
+        after_inject_cap.sha256, slot_cap_t1.sha256,
         "post-inject WireInspector overlay + focus highlight must visibly change GPU frame"
     );
 

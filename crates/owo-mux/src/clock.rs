@@ -12,15 +12,14 @@ pub use owo_ctl::{Clock, UptimeClock};
 
 /// Lock-free, monotonically non-decreasing manual clock for deterministic headless runs.
 ///
-/// Cloning a [`ManualClock`] shares the same underlying millisecond counter so
-/// `HeadlessMuxHost`, `InputInjector`, and external E2E harnesses stay synchronized.
+/// Cloning shares the same underlying millisecond counter so `HeadlessMuxHost`,
+/// `InputInjector`, and E2E harnesses stay synchronized.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
     now_ms: Arc<AtomicU64>,
 }
 
 impl ManualClock {
-    /// Creates a new deterministic clock initialized at `initial_ms`.
     #[must_use]
     pub fn new(initial_ms: u64) -> Self {
         Self {
@@ -28,8 +27,7 @@ impl ManualClock {
         }
     }
 
-    /// Advances the clock monotonically by `delta_ms` (saturating at `u64::MAX`)
-    /// and returns the new timestamp in milliseconds.
+    /// Advances monotonically by `delta_ms` (saturating at `u64::MAX`) and returns the new value.
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
         let mut current = self.now_ms.load(Ordering::Acquire);
         loop {
@@ -44,28 +42,10 @@ impl ManualClock {
         }
     }
 
-    /// Advances the clock monotonically by `duration` and returns the new timestamp.
+    /// Advances monotonically by `duration` and returns the new timestamp.
     pub fn advance(&self, duration: Duration) -> u64 {
         let delta_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self.advance_ms(delta_ms)
-    }
-
-    /// Advances the clock by `frames` frames at `target_hz` (e.g., `120` Hz).
-    ///
-    /// Returns the new timestamp in milliseconds. If `target_hz == 0`, returns the
-    /// unchanged timestamp without panicking.
-    pub fn advance_frames(&self, frames: u64, target_hz: u32) -> u64 {
-        if target_hz == 0 || frames == 0 {
-            return self.now_ms();
-        }
-        let hz = u128::from(target_hz);
-        // Round up to guarantee each frame step crosses at least one frame boundary.
-        let delta_ms = u128::from(frames)
-            .saturating_mul(1_000)
-            .saturating_add(hz - 1)
-            / hz;
-        let clamped = u64::try_from(delta_ms).unwrap_or(u64::MAX);
-        self.advance_ms(clamped)
     }
 }
 
@@ -85,31 +65,25 @@ impl Clock for ManualClock {
     }
 }
 
-/// Unified clock adapter supporting both production (`CLOCK_UPTIME_RAW`) and
-/// deterministic headless (`ManualClock`) execution behind one concrete type.
+/// Unified clock adapter for runtime selection between live `CLOCK_UPTIME_RAW` and
+/// deterministic headless (`ManualClock`) execution.
 #[derive(Debug, Clone)]
 pub enum MuxClock {
-    /// Live monotonic uptime clock backed by `CLOCK_UPTIME_RAW`.
     Uptime(UptimeClock),
-    /// Deterministic injectable clock advanced via `advance_ms` / `sleep`.
     Manual(ManualClock),
 }
 
 impl MuxClock {
-    /// Creates a live [`MuxClock`] backed by [`UptimeClock`].
     #[must_use]
     pub const fn uptime() -> Self {
         Self::Uptime(UptimeClock::new())
     }
 
-    /// Creates a deterministic [`MuxClock`] starting at `initial_ms`.
     #[must_use]
     pub fn manual(initial_ms: u64) -> Self {
         Self::Manual(ManualClock::new(initial_ms))
     }
 
-    /// Advances by `delta_ms`: steps immediately for [`MuxClock::Manual`], or
-    /// sleeps for [`MuxClock::Uptime`], returning the updated timestamp.
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
         match self {
             Self::Uptime(clock) => {
@@ -139,9 +113,7 @@ impl Clock for MuxClock {
     }
 }
 
-/// Computes the deterministic frame index for `elapsed_ms` at `target_hz`.
-///
-/// Returns `0` when `target_hz == 0`.
+/// Deterministic frame index for `elapsed_ms` at `target_hz` (returns `0` when `target_hz == 0`).
 #[must_use]
 pub fn frame_tick(elapsed_ms: u64, target_hz: u32) -> u64 {
     if target_hz == 0 {
@@ -152,8 +124,6 @@ pub fn frame_tick(elapsed_ms: u64, target_hz: u32) -> u64 {
 }
 
 /// Returns `true` when `now_ms >= since_ms` and `now_ms - since_ms <= window_ms`.
-///
-/// Used for gesture timing windows such as `<= 300ms` double-taps.
 #[must_use]
 pub const fn is_within_window(since_ms: u64, now_ms: u64, window_ms: u64) -> bool {
     match now_ms.checked_sub(since_ms) {
@@ -178,23 +148,14 @@ mod tests {
         clock.sleep(Duration::from_millis(50));
         assert_eq!(shared.now_ms(), 1_300);
 
-        // Saturates cleanly on overflow without wrapping or panicking.
         assert_eq!(clock.advance_ms(u64::MAX), u64::MAX);
         assert_eq!(shared.now_ms(), u64::MAX);
     }
 
     #[test]
-    fn frame_tick_and_advance_frames_stay_deterministic_at_120hz() {
-        let clock = ManualClock::new(0);
-        assert_eq!(frame_tick(clock.now_ms(), 120), 0);
-
-        clock.advance_frames(1, 120);
-        assert!(frame_tick(clock.now_ms(), 120) >= 1);
-
-        let clock_sec = ManualClock::new(0);
-        clock_sec.advance_frames(120, 120);
-        assert_eq!(clock_sec.now_ms(), 1_000);
-        assert_eq!(frame_tick(clock_sec.now_ms(), 120), 120);
+    fn frame_tick_is_deterministic_at_120hz() {
+        assert_eq!(frame_tick(0, 120), 0);
+        assert_eq!(frame_tick(1_000, 120), 120);
         assert_eq!(frame_tick(500, 0), 0);
     }
 

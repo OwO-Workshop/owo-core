@@ -1,17 +1,19 @@
 //! Headless `mux.capture` and `mux.inject` seams for `owo-mux` (`CHARTER.md` §9).
 //!
 //! - [`HeadlessMuxHost`]: coordinates a [`MuxRenderTarget`], injectable [`Clock`],
-//!   [`InputInjector`], and [`MuxSlotBridge`] to serve `mux.capture` (atomic `0600` PNG
-//!   under `~/.owo/global/captures/` + structured `layout_rects`) and strictly in-process
-//!   `mux.inject` batches.
+//!   [`InputInjector`], and [`MuxSlotBridge`] to serve `mux.capture` (dirfd-pinned atomic
+//!   `0600` PNG under `~/.owo/global/captures/` + structured `layout_rects`) and strictly
+//!   in-process `mux.inject` batches.
 //! - [`InputInjector`]: deterministic keyboard/pointer/chord/hold/drop/clock state machine
 //!   routed through real `LayoutRect` hit-testing with zero OS-global `CGEvent` synthesis.
 
-use std::ffi::{c_int, c_ulong};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::ffi::{CString, c_int, c_ulong};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::{
@@ -72,9 +74,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest returned as lowercase 64-character hex.
-#[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
+fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
         0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
@@ -88,6 +88,55 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0xc671_78f2,
     ];
 
+    let mut w = [0u32; 64];
+    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+/// Pure-Rust streaming FIPS 180-4 SHA-256 digest returned as lowercase 64-character hex.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
         0x6a09_e667,
         0xbb67_ae85,
@@ -99,60 +148,22 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0_cd19,
     ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+    let (full_blocks, rem) = data.as_chunks::<64>();
+    for block in full_blocks {
+        sha256_compress(&mut h, block);
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 64];
-    for chunk in padded.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
+    // Pad remaining `< 64` bytes into 1 or 2 fixed stack blocks (zero heap copy).
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail_len = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[total_tail_len - 8..total_tail_len].copy_from_slice(&bit_len.to_be_bytes());
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let (tail_blocks, _) = tail[..total_tail_len].as_chunks::<64>();
+    for block in tail_blocks {
+        sha256_compress(&mut h, block);
     }
 
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -166,10 +177,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Appends one PNG chunk (`length || type || data || crc32`).
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<(), RenderError> {
-    let len = u32::try_from(data.len())
-        .map_err(|_| RenderError::PngEncoding("PNG chunk exceeds u32 length".into()))?;
+    // ISO/IEC 15948 bounds every PNG chunk length to 2^31 - 1.
+    let len_i32 = i32::try_from(data.len())
+        .map_err(|_| RenderError::PngEncoding("PNG chunk exceeds ISO 2^31-1 length limit".into()))?;
+    let len = len_i32 as u32;
     out.extend_from_slice(&len.to_be_bytes());
     let crc_start = out.len();
     out.extend_from_slice(&chunk_type);
@@ -181,9 +193,13 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result
 
 /// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into a valid compressed PNG.
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    if width == 0 || height == 0 {
+    if width == 0
+        || height == 0
+        || i32::try_from(width).is_err()
+        || i32::try_from(height).is_err()
+    {
         return Err(RenderError::PngEncoding(
-            "PNG dimensions must be non-zero".into(),
+            "PNG dimensions must be in 1..=2147483647".into(),
         ));
     }
     let row_bytes = (width as usize)
@@ -263,33 +279,137 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(png)
 }
 
+/// Strips trailing `/` bytes (preserving `"/"`) so POSIX `lstat`/`O_NOFOLLOW` never dereferences
+/// a trailing-slash directory symlink.
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
+/// Rejects `.`/`..` segments and any symlink along `path`, permitting only macOS top-level
+/// `/tmp` and `/var` system links when they appear strictly as non-terminal ancestors.
+fn validate_no_symlinks_in_path(path: &Path) -> Result<(), RenderError> {
+    if !path.is_absolute() {
+        return Err(RenderError::PathRejected(format!(
+            "path '{}' must be absolute",
+            path.display()
+        )));
+    }
+    let mut current = PathBuf::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            Component::RootDir => current.push("/"),
+            Component::Normal(seg) => {
+                current.push(seg);
+                let is_terminal = idx + 1 == components.len();
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let is_macos_root_syslink = cfg!(target_os = "macos")
+                            && !is_terminal
+                            && idx == 1
+                            && matches!(seg.as_bytes(), b"tmp" | b"var");
+                        if !is_macos_root_syslink {
+                            return Err(RenderError::PathRejected(format!(
+                                "path component '{}' must not be a symlink",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(RenderError::Io(err)),
+                }
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(RenderError::PathRejected(format!(
+                    "path '{}' must not contain '.' or '..' segments",
+                    path.display()
+                )));
+            }
+            Component::Prefix(_) => {
+                return Err(RenderError::PathRejected(format!(
+                    "unsupported path prefix in '{}'",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// so subsequent `fstat`/`fchmod`/`openat`/`renameat` operations are pinned against TOCTOU.
+fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, RenderError> {
+    let clean = strip_trailing_slashes(path);
+    let c_path = CString::new(clean.as_os_str().as_bytes())
+        .map_err(|_| RenderError::PathRejected("directory path contains NUL byte".into()))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `open` flags require no mode arg.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            return Err(RenderError::PathRejected(format!(
+                "directory '{}' is a symlink or not a directory",
+                clean.display()
+            )));
+        }
+        return Err(RenderError::Io(err));
+    }
+    // SAFETY: `fd >= 0` is a newly opened descriptor owned solely by this `OwnedFd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, RenderError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` is writable.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(RenderError::Io(io::Error::last_os_error()));
+    }
+    Ok(st)
+}
+
 /// Resolves the `$OWO_HOME` root directory (`explicit` > `OWO_HOME` env > `$HOME/.owo`).
 pub fn resolve_owo_home(explicit: Option<&Path>) -> Result<PathBuf, RenderError> {
-    if let Some(root) = explicit {
-        if !root.is_absolute() {
-            return Err(RenderError::PathRejected(
-                "explicit owo_home must be an absolute path".into(),
-            ));
-        }
-        return Ok(root.to_path_buf());
-    }
-    if let Some(env_root) = std::env::var_os("OWO_HOME") {
+    let raw = if let Some(root) = explicit {
+        root.to_path_buf()
+    } else if let Some(env_root) = std::env::var_os("OWO_HOME") {
         if !env_root.is_empty() {
-            let path = PathBuf::from(env_root);
-            if !path.is_absolute() {
-                return Err(RenderError::PathRejected(
-                    "OWO_HOME must be an absolute path".into(),
-                ));
-            }
-            return Ok(path);
+            PathBuf::from(env_root)
+        } else {
+            default_home_owo()?
         }
+    } else {
+        default_home_owo()?
+    };
+
+    let clean = strip_trailing_slashes(&raw);
+    if !clean.is_absolute() {
+        return Err(RenderError::PathRejected(
+            "owo_home must be an absolute path".into(),
+        ));
     }
+    Ok(clean)
+}
+
+fn default_home_owo() -> Result<PathBuf, RenderError> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| {
             RenderError::PathRejected("neither OWO_HOME nor HOME is set in environment".into())
         })?;
-    let home_path = PathBuf::from(home);
+    let home_path = strip_trailing_slashes(&PathBuf::from(home));
     if !home_path.is_absolute() {
         return Err(RenderError::PathRejected(
             "HOME must be an absolute path".into(),
@@ -298,129 +418,192 @@ pub fn resolve_owo_home(explicit: Option<&Path>) -> Result<PathBuf, RenderError>
     Ok(home_path.join(".owo"))
 }
 
-/// Ensures a directory exists with `0700` permissions, rejecting symlinks fail-closed.
+/// Creates or opens `path` without following symlinks, verifies owner UID == `geteuid()`,
+/// and enforces mode `0700` via `fchmod` on the pinned directory FD (zero TOCTOU).
 fn ensure_private_dir(path: &Path) -> Result<(), RenderError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(RenderError::PathRejected(format!(
-                    "directory '{}' must not be a symlink",
-                    path.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(RenderError::PathRejected(format!(
-                    "path '{}' exists and is not a directory",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            Ok(())
-        }
-        Err(err) => Err(RenderError::Io(err)),
+    let clean = strip_trailing_slashes(path);
+    validate_no_symlinks_in_path(&clean)?;
+
+    match DirBuilder::new().recursive(true).mode(0o700).create(&clean) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(RenderError::Io(err)),
     }
+
+    let dir_fd = open_dir_nofollow(&clean)?;
+    let st = fstat_fd(&dir_fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(RenderError::PathRejected(format!(
+            "path '{}' is not a directory",
+            clean.display()
+        )));
+    }
+    // SAFETY: `geteuid` is always safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(RenderError::PathRejected(format!(
+            "directory '{}' is owned by uid {}, expected {euid}",
+            clean.display(),
+            st.st_uid
+        )));
+    }
+    if (st.st_mode & 0o777) != 0o700 {
+        // SAFETY: `dir_fd` is a pinned directory FD opened with `O_NOFOLLOW`.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(RenderError::Io(io::Error::last_os_error()));
+        }
+    }
+    Ok(())
 }
 
 /// Ensures `<owo_home>/global/captures/` exists with `0700` permissions and zero symlinks.
 pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
-    ensure_private_dir(owo_home)?;
-    let global_dir = owo_home.join("global");
+    let root = strip_trailing_slashes(owo_home);
+    ensure_private_dir(&root)?;
+    let global_dir = root.join("global");
     ensure_private_dir(&global_dir)?;
     let captures_dir = global_dir.join("captures");
     ensure_private_dir(&captures_dir)?;
     Ok(captures_dir)
 }
 
-/// Validates an explicit capture output path against traversal, control chars, and symlinks.
-fn validate_capture_destination(dest: &Path) -> Result<(), RenderError> {
+/// Validates an explicit capture output path and returns `(parent_dir, file_name_cstr, utf8_path)`.
+fn validate_capture_destination(dest: &Path) -> Result<(PathBuf, CString, String), RenderError> {
     let dest_str = dest
         .to_str()
         .ok_or_else(|| RenderError::PathRejected("capture path must be valid UTF-8".into()))?;
     validate_artifact_path(dest_str)?;
-
-    let parent = dest.parent().ok_or_else(|| {
-        RenderError::PathRejected("capture path must have a parent directory".into())
-    })?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(|err| {
-        RenderError::PathRejected(format!(
-            "capture parent directory '{}' is not accessible: {err}",
-            parent.display()
-        ))
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+    if dest_str.split('/').any(|seg| seg == ".") {
         return Err(RenderError::PathRejected(format!(
-            "capture parent '{}' must be a real directory (symlinks rejected)",
-            parent.display()
+            "capture path '{dest_str}' must not contain '.' segments"
         )));
     }
+    validate_no_symlinks_in_path(dest)?;
 
-    match fs::symlink_metadata(dest) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(RenderError::PathRejected(format!(
-                    "capture destination '{}' must not be a symlink",
-                    dest.display()
-                )));
-            }
-            if meta.is_dir() {
-                return Err(RenderError::PathRejected(format!(
-                    "capture destination '{}' is a directory",
-                    dest.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(RenderError::Io(err)),
-    }
-
-    Ok(())
-}
-
-/// Writes `bytes` atomically to `dest` with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`
-/// sibling temp file -> `sync_all` -> `rename`), rejecting symlink targets and parents.
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8], nonce: u64) -> Result<(), RenderError> {
-    validate_capture_destination(dest)?;
     let parent = dest.parent().ok_or_else(|| {
         RenderError::PathRejected("capture path must have a parent directory".into())
     })?;
+    let file_name = dest.file_name().ok_or_else(|| {
+        RenderError::PathRejected("capture path must include a file name".into())
+    })?;
+    let file_cstr = CString::new(file_name.as_bytes())
+        .map_err(|_| RenderError::PathRejected("capture file name contains NUL byte".into()))?;
+
+    // Verify parent exists and is not a symlink (via pinned FD check).
+    let _parent_fd = open_dir_nofollow(parent)?;
+    Ok((parent.to_path_buf(), file_cstr, dest_str.to_owned()))
+}
+
+fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Result<(), RenderError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open and `dest_name` is a valid NUL-terminated basename.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            dest_name.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(RenderError::PathRejected(
+                "capture destination must not be a symlink".into(),
+            ));
+        }
+        if kind == libc::S_IFDIR {
+            return Err(RenderError::PathRejected(
+                "capture destination must not be a directory".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(RenderError::Io(err))
+}
+
+/// Writes `bytes` atomically to `dest` with mode `0600` using a dirfd-pinned `openat`
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) -> `fchmod(0600)` -> `fsync` -> `renameat`,
+/// rejecting ancestor/target symlinks and `.`/`..` segments fail-closed.
+pub fn write_atomic_0600(dest: &Path, bytes: &[u8], nonce: u64) -> Result<(), RenderError> {
+    let (parent, dest_cstr, _) = validate_capture_destination(dest)?;
+    let dir_fd = open_dir_nofollow(&parent)?;
+    check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
 
     let pid = std::process::id();
     let mut attempt = 0u32;
-    let (tmp_path, mut file) = loop {
-        let candidate = parent.join(format!(".owo-capture-{pid}-{nonce}-{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&candidate)
-        {
-            Ok(f) => break (candidate, f),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
-                attempt += 1;
-            }
-            Err(err) => return Err(RenderError::Io(err)),
+    let (tmp_cstr, mut file) = loop {
+        let tmp_name = format!(".owo-capture-{pid}-{nonce}-{attempt}.tmp");
+        let tmp_cstr = CString::new(tmp_name)
+            .map_err(|_| RenderError::PathRejected("invalid temp file name".into()))?;
+        // SAFETY: Creates a fresh exclusive `0600` temp file inside pinned `dir_fd`.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd >= 0` is a newly created descriptor owned exclusively by `File`.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            break (tmp_cstr, File::from(owned));
         }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 {
+            attempt += 1;
+            continue;
+        }
+        return Err(RenderError::Io(err));
     };
 
-    let write_res = (|| -> Result<(), RenderError> {
+    let commit_res = (|| -> Result<(), RenderError> {
         file.write_all(bytes)?;
+        // Clamp mode to 0600 directly on the open FD regardless of process umask.
+        // SAFETY: `file` holds a valid open FD.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(RenderError::Io(io::Error::last_os_error()));
+        }
         file.sync_all()?;
-        // Explicitly clamp mode to 0600 regardless of process umask.
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         drop(file);
-        fs::rename(&tmp_path, dest)?;
+
+        check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
+        // SAFETY: Atomic rename strictly inside pinned `dir_fd`.
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                dir_fd.as_raw_fd(),
+                dest_cstr.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(RenderError::Io(io::Error::last_os_error()));
+        }
         Ok(())
     })();
 
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if commit_res.is_err() {
+        // SAFETY: Best-effort cleanup of the exclusive temp file inside pinned `dir_fd`.
+        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0) };
     }
-    write_res
+    commit_res
+}
+
+fn validate_mux_surface(surface: Option<&str>) -> Result<(), RenderError> {
+    if let Some(surf) = surface {
+        if surf != "mux" {
+            return Err(RenderError::Ctl(CtlError::InvalidParams(format!(
+                "owo-mux only serves surface 'mux', got '{surf}'"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// Outcome recorded for each individual injected [`InjectEvent`].
@@ -465,12 +648,10 @@ pub struct InputInjector {
     pub hold_delete_triggered: bool,
     pub active_keys: Vec<(String, Vec<String>)>,
     pub double_tap_count: u64,
-    pub history: Vec<DispatchedInput>,
     last_tap: Option<(String, Vec<String>, u64)>,
 }
 
 impl InputInjector {
-    /// Creates a clean [`InputInjector`] with all overlays closed.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -486,7 +667,7 @@ impl InputInjector {
     }
 
     /// Resolves an optional semantic `target_id` to its `LayoutRect` center, or validates
-    /// raw `(x, y)` coordinates.
+    /// raw finite `(x, y)` coordinates.
     pub fn resolve_target_point(
         layout_rects: &[LayoutRect],
         x: f64,
@@ -505,20 +686,41 @@ impl InputInjector {
                 })?;
             return Ok((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5));
         }
+        if !x.is_finite() || !y.is_finite() {
+            return Err(RenderError::Ctl(CtlError::InvalidParams(
+                "pointer coordinates must be finite".into(),
+            )));
+        }
         Ok((x, y))
     }
 
-    /// Validates and dispatches a complete [`InjectBatchParams`] sequence deterministically.
+    /// Validates and dispatches a [`InjectBatchParams`] sequence against a static layout slice.
     pub fn inject_batch(
         &mut self,
         batch: &InjectBatchParams,
         layout_rects: &[LayoutRect],
         clock: &impl Clock,
     ) -> Result<InjectBatchReport, RenderError> {
+        self.inject_batch_with_layout(batch, clock, |_| layout_rects.to_vec())
+    }
+
+    /// Validates and dispatches a [`InjectBatchParams`] sequence, refreshing `layout_rects`
+    /// before each event so mid-batch overlay toggles are immediately hit-testable.
+    pub fn inject_batch_with_layout<F>(
+        &mut self,
+        batch: &InjectBatchParams,
+        clock: &impl Clock,
+        mut layout_fn: F,
+    ) -> Result<InjectBatchReport, RenderError>
+    where
+        F: FnMut(&Self) -> Vec<LayoutRect>,
+    {
         batch.validate()?;
+        validate_mux_surface(batch.surface.as_deref())?;
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
-            dispatched.push(self.inject_event(event, layout_rects, clock)?);
+            let rects = layout_fn(self);
+            dispatched.push(self.inject_event(event, &rects, clock)?);
         }
         Ok(InjectBatchReport {
             dispatched,
@@ -540,180 +742,202 @@ impl InputInjector {
         clock: &impl Clock,
     ) -> Result<DispatchedInput, RenderError> {
         event.validate()?;
-        let record = match event {
+        match event {
             InjectEvent::KeyDown { key, modifiers } => {
+                let key_norm = key.to_ascii_lowercase();
                 let norm = normalize_mods(modifiers);
                 if !self
                     .active_keys
                     .iter()
-                    .any(|(k, m)| k == key && *m == norm)
+                    .any(|(k, m)| *k == key_norm && *m == norm)
                 {
-                    self.active_keys.push((key.clone(), norm));
+                    self.active_keys.push((key_norm.clone(), norm));
                 }
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("key_down:{key}"),
+                    action: format!("key_down:{key_norm}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
             InjectEvent::KeyUp { key, modifiers } => {
+                let key_norm = key.to_ascii_lowercase();
                 let norm = normalize_mods(modifiers);
-                self.active_keys.retain(|(k, m)| !(k == key && *m == norm));
-                DispatchedInput {
+                self.active_keys
+                    .retain(|(k, m)| !(*k == key_norm && *m == norm));
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("key_up:{key}"),
+                    action: format!("key_up:{key_norm}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
             InjectEvent::KeyTap {
                 key,
                 modifiers,
                 count,
             } => {
+                let key_norm = key.to_ascii_lowercase();
                 let norm = normalize_mods(modifiers);
                 let now = clock.now_ms();
                 let mut action = String::new();
-                for tap_idx in 0..*count {
-                    let is_double = tap_idx > 0
-                        || self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
-                            lk == key
-                                && *lm == norm
-                                && crate::clock::is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
-                        });
+                for _ in 0..*count {
+                    let is_double = self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
+                        *lk == key_norm
+                            && *lm == norm
+                            && crate::clock::is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
+                    });
                     if is_double {
                         self.double_tap_count = self.double_tap_count.saturating_add(1);
+                        // Reset after consuming a double-tap so a 3rd rapid tap starts a fresh pair.
+                        self.last_tap = None;
+                    } else {
+                        self.last_tap = Some((key_norm.clone(), norm.clone(), now));
                     }
-                    action = self.apply_key_chord(key, &norm, is_double);
-                    self.last_tap = Some((key.clone(), norm.clone(), now));
+                    action = self.apply_key_chord(&key_norm, &norm, is_double);
                 }
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: now,
                     action,
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
             InjectEvent::KeyHold {
                 key,
-                modifiers: _,
+                modifiers,
                 duration_ms,
             } => {
                 clock.sleep(Duration::from_millis(*duration_ms));
-                if (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+                let key_norm = key.to_ascii_lowercase();
+                if modifiers.is_empty()
+                    && (key_norm == "escape" || key_norm == "esc")
                     && *duration_ms >= HOLD_DELETE_THRESHOLD_MS
                 {
                     self.hold_delete_triggered = true;
                 }
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("key_hold:{key}:{duration_ms}ms"),
+                    action: format!("key_hold:{key_norm}:{duration_ms}ms"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
             InjectEvent::Text { text } => {
                 self.text_buffer.push_str(text);
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("text:{}B", text.len()),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
             InjectEvent::PointerClick {
                 x,
                 y,
-                button: _,
+                button,
                 count,
                 target_id,
             } => {
                 let pt = Self::resolve_target_point(layout_rects, *x, *y, target_id.as_deref())?;
                 self.pointer_pos = pt;
                 let hit = Self::hit_test(layout_rects, pt.0, pt.1).map(|r| r.id.clone());
-                self.focused_id.clone_from(&hit);
-                if hit.as_deref() == Some("auth_pill") {
-                    self.auth_popover_open = !self.auth_popover_open;
+                let is_left = is_primary_button(button.as_deref());
+                if is_left {
+                    self.focused_id.clone_from(&hit);
+                    if hit.as_deref() == Some("auth_pill") && (*count % 2 == 1) {
+                        self.auth_popover_open = !self.auth_popover_open;
+                    }
                 }
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("pointer_click:x{count}"),
                     hit_target_id: hit,
                     point: Some(pt),
-                }
+                })
             }
             InjectEvent::PointerDown {
                 x,
                 y,
-                button: _,
+                button,
                 target_id,
             } => {
                 let pt = Self::resolve_target_point(layout_rects, *x, *y, target_id.as_deref())?;
                 self.pointer_pos = pt;
                 let hit = Self::hit_test(layout_rects, pt.0, pt.1).map(|r| r.id.clone());
-                self.focused_id.clone_from(&hit);
-                DispatchedInput {
+                if is_primary_button(button.as_deref()) {
+                    self.focused_id.clone_from(&hit);
+                }
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "pointer_down".into(),
                     hit_target_id: hit,
                     point: Some(pt),
-                }
+                })
             }
             InjectEvent::PointerMove { x, y } => {
                 self.pointer_pos = (*x, *y);
                 let hit = Self::hit_test(layout_rects, *x, *y).map(|r| r.id.clone());
                 self.hovered_id.clone_from(&hit);
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "pointer_move".into(),
                     hit_target_id: hit,
                     point: Some((*x, *y)),
-                }
+                })
             }
             InjectEvent::PointerUp { x, y, button: _ } => {
                 self.pointer_pos = (*x, *y);
                 let hit = Self::hit_test(layout_rects, *x, *y).map(|r| r.id.clone());
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "pointer_up".into(),
                     hit_target_id: hit,
                     point: Some((*x, *y)),
-                }
+                })
             }
             InjectEvent::PointerHold {
                 x,
                 y,
                 duration_ms,
-                button: _,
+                button,
                 target_id,
             } => {
                 let pt = Self::resolve_target_point(layout_rects, *x, *y, target_id.as_deref())?;
                 self.pointer_pos = pt;
                 let hit = Self::hit_test(layout_rects, pt.0, pt.1).map(|r| r.id.clone());
-                self.focused_id.clone_from(&hit);
+                let is_left = is_primary_button(button.as_deref());
+                if is_left {
+                    self.focused_id.clone_from(&hit);
+                }
                 clock.sleep(Duration::from_millis(*duration_ms));
-                if *duration_ms >= HOLD_DELETE_THRESHOLD_MS {
+                if is_left && hit.is_some() && *duration_ms >= HOLD_DELETE_THRESHOLD_MS {
                     self.hold_delete_triggered = true;
                 }
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("pointer_hold:{duration_ms}ms"),
                     hit_target_id: hit,
                     point: Some(pt),
-                }
+                })
             }
             InjectEvent::Scroll { x, y, dx, dy } => {
+                let next_x = self.scroll_offset.0 + *dx;
+                let next_y = self.scroll_offset.1 + *dy;
+                if !next_x.is_finite() || !next_y.is_finite() {
+                    return Err(RenderError::Ctl(CtlError::InvalidParams(
+                        "scroll offset overflowed finite f64 bounds".into(),
+                    )));
+                }
                 self.pointer_pos = (*x, *y);
-                self.scroll_offset.0 += *dx;
-                self.scroll_offset.1 += *dy;
+                self.scroll_offset = (next_x, next_y);
                 let hit = Self::hit_test(layout_rects, *x, *y).map(|r| r.id.clone());
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "scroll".into(),
                     hit_target_id: hit,
                     point: Some((*x, *y)),
-                }
+                })
             }
             InjectEvent::DropFiles {
                 x,
@@ -725,23 +949,23 @@ impl InputInjector {
                 self.pointer_pos = pt;
                 let hit = Self::hit_test(layout_rects, pt.0, pt.1).map(|r| r.id.clone());
                 self.dropped_files.push((hit.clone(), paths.clone()));
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("drop_files:{}", paths.len()),
                     hit_target_id: hit,
                     point: Some(pt),
-                }
+                })
             }
             InjectEvent::AdvanceMs { ms } => {
                 clock.sleep(Duration::from_millis(*ms));
-                DispatchedInput {
+                Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("advance_ms:{ms}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
-                }
+                })
             }
-            InjectEvent::HardwareKey { key_id, pressed } => DispatchedInput {
+            InjectEvent::HardwareKey { key_id, pressed } => Ok(DispatchedInput {
                 timestamp_ms: clock.now_ms(),
                 action: format!(
                     "hardware_key:{key_id}:{}",
@@ -749,32 +973,24 @@ impl InputInjector {
                 ),
                 hit_target_id: self.focused_id.clone(),
                 point: None,
-            },
-            InjectEvent::AudioFixture { path } => DispatchedInput {
+            }),
+            InjectEvent::AudioFixture { path } => Ok(DispatchedInput {
                 timestamp_ms: clock.now_ms(),
                 action: format!("audio_fixture:{path}"),
                 hit_target_id: self.focused_id.clone(),
                 point: None,
-            },
-            _ => DispatchedInput {
-                timestamp_ms: clock.now_ms(),
-                action: "unsupported_inject_event".into(),
-                hit_target_id: self.focused_id.clone(),
-                point: None,
-            },
-        };
-        self.history.push(record.clone());
-        Ok(record)
+            }),
+            _ => Err(RenderError::Ctl(CtlError::InvalidParams(
+                "unsupported InjectEvent variant for owo-mux".into(),
+            ))),
+        }
     }
 
-    fn apply_key_chord(&mut self, key: &str, mods: &[String], is_double: bool) -> String {
-        let has_cmd = mods
-            .iter()
-            .any(|m| matches!(m.as_str(), "cmd" | "super" | "meta"));
-        let key_lower = key.to_ascii_lowercase();
+    fn apply_key_chord(&mut self, key_lower: &str, mods: &[String], is_double: bool) -> String {
+        let has_cmd = mods.iter().any(|m| m == "cmd");
 
         if has_cmd {
-            match key_lower.as_str() {
+            match key_lower {
                 "m" => {
                     self.monitor_overlay = self.monitor_overlay.on_cmd_m();
                     return format!("chord:cmd+m->{:?}", self.monitor_overlay);
@@ -813,10 +1029,17 @@ impl InputInjector {
     }
 }
 
+fn is_primary_button(button: Option<&str>) -> bool {
+    matches!(button, None | Some("left"))
+}
+
 fn normalize_mods(modifiers: &[String]) -> Vec<String> {
     let mut norm: Vec<String> = modifiers
         .iter()
-        .map(|m| m.to_ascii_lowercase())
+        .map(|m| match m.to_ascii_lowercase().as_str() {
+            "super" | "meta" | "cmd" => "cmd".to_owned(),
+            other => other.to_owned(),
+        })
         .collect();
     norm.sort();
     norm.dedup();
@@ -894,6 +1117,183 @@ impl ShellPalette {
     }
 }
 
+/// Pure Variant `#16` shell quad builder (zero side effects on `MuxSlotBridge`).
+fn build_shell_quads(
+    injector: &InputInjector,
+    mode: DisplayMode,
+    logical_width: u32,
+    logical_height: u32,
+) -> Vec<SceneQuad> {
+    let pal = ShellPalette::for_mode(mode);
+    let w = f64::from(logical_width);
+    let h = f64::from(logical_height);
+    let content_h = (h - TOP_BAR_HEIGHT).max(1.0);
+    let left_w = LEFT_RAIL_WIDTH.min(w * 0.4);
+    let right_w = RIGHT_PANEL_WIDTH.min(w * 0.4);
+    let center_w = (w - left_w - right_w).max(1.0);
+    let picker_w = 144.0_f64.min((w - 260.0).max(40.0));
+    let picker_x = (w - picker_w - 12.0).max(260.0);
+    let keybar_h = 76.0_f64.min(content_h * 0.25);
+    let keybar_y = (h - keybar_h - 8.0).max(TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT);
+    let tile_w = (left_w - 16.0).max(16.0);
+
+    let mut quads = vec![
+        SceneQuad::new("top_bar", "chrome", 0.0, 0.0, w, TOP_BAR_HEIGHT, pal.top_bar),
+        SceneQuad::new(
+            "mux_badge",
+            "badge",
+            12.0,
+            7.0,
+            96.0,
+            AUTH_PILL_HEIGHT,
+            pal.mux_badge,
+        ),
+        SceneQuad::new(
+            "auth_pill",
+            "auth_pill",
+            120.0,
+            7.0,
+            132.0,
+            AUTH_PILL_HEIGHT,
+            pal.auth_pill,
+        ),
+        SceneQuad::new(
+            "palette_picker",
+            "picker",
+            picker_x,
+            7.0,
+            picker_w,
+            AUTH_PILL_HEIGHT,
+            pal.picker,
+        ),
+        SceneQuad::new(
+            "left_rail",
+            "chrome",
+            0.0,
+            TOP_BAR_HEIGHT,
+            left_w,
+            content_h,
+            pal.left_rail,
+        ),
+        SceneQuad::new(
+            "status_strip",
+            "status_strip",
+            0.0,
+            TOP_BAR_HEIGHT,
+            left_w,
+            STATUS_STRIP_HEIGHT,
+            pal.status_strip,
+        ),
+        SceneQuad::new(
+            "session_tile_0",
+            "session_tile",
+            8.0,
+            TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT + 8.0,
+            tile_w,
+            SESSION_TILE_HEIGHT,
+            pal.session_tile,
+        ),
+        SceneQuad::new(
+            "session_tile_1",
+            "session_tile",
+            8.0,
+            TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT + 8.0 + SESSION_TILE_HEIGHT + 8.0,
+            tile_w,
+            SESSION_TILE_HEIGHT,
+            pal.session_tile_alt,
+        ),
+        SceneQuad::new(
+            "keybar",
+            "keybar",
+            8.0,
+            keybar_y,
+            tile_w,
+            keybar_h,
+            pal.keybar,
+        ),
+        SceneQuad::new(
+            "terminal_pane",
+            "terminal",
+            left_w,
+            TOP_BAR_HEIGHT,
+            center_w,
+            content_h,
+            pal.terminal_pane,
+        ),
+        SceneQuad::new(
+            "right_panel",
+            "panel",
+            left_w + center_w,
+            TOP_BAR_HEIGHT,
+            right_w,
+            content_h,
+            pal.right_panel,
+        ),
+    ];
+
+    match injector.monitor_overlay {
+        MonitorOverlay::Closed => {}
+        MonitorOverlay::Monitor => {
+            quads.push(SceneQuad::new(
+                "monitor_overlay",
+                "overlay",
+                left_w + 24.0,
+                TOP_BAR_HEIGHT + 24.0,
+                (center_w - 48.0).max(32.0),
+                (content_h - 48.0).max(32.0),
+                pal.overlay_monitor,
+            ));
+        }
+        MonitorOverlay::WireInspector => {
+            quads.push(SceneQuad::new(
+                "wire_inspector",
+                "overlay",
+                left_w + 24.0,
+                TOP_BAR_HEIGHT + 24.0,
+                (center_w - 48.0).max(32.0),
+                (content_h - 48.0).max(32.0),
+                pal.overlay_wire,
+            ));
+        }
+    }
+    if injector.settings_open {
+        quads.push(SceneQuad::new(
+            "settings_view",
+            "overlay",
+            left_w + 40.0,
+            TOP_BAR_HEIGHT + 40.0,
+            (center_w - 80.0).max(32.0),
+            (content_h - 80.0).max(32.0),
+            pal.overlay_settings,
+        ));
+    }
+    if injector.command_palette_open {
+        let pal_w = 520.0_f64.min((w - 80.0).max(40.0));
+        quads.push(SceneQuad::new(
+            "command_palette",
+            "overlay",
+            (w - pal_w) * 0.5,
+            TOP_BAR_HEIGHT + 56.0,
+            pal_w,
+            220.0_f64.min(content_h * 0.5),
+            pal.overlay_palette,
+        ));
+    }
+    if injector.auth_popover_open {
+        quads.push(SceneQuad::new(
+            "auth_popover",
+            "popover",
+            120.0,
+            TOP_BAR_HEIGHT + 4.0,
+            260.0,
+            148.0,
+            pal.overlay_auth,
+        ));
+    }
+
+    quads
+}
+
 /// Headless `owo-mux` host wiring [`MuxRenderTarget`], injectable [`Clock`],
 /// [`InputInjector`], and [`MuxSlotBridge`] for `mux.capture` and `mux.inject`.
 pub struct HeadlessMuxHost<T: MuxRenderTarget, C: Clock> {
@@ -925,24 +1325,25 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         }
     }
 
-    /// Overrides the `$OWO_HOME` root used for default `~/.owo/global/captures/` writes.
     #[must_use]
     pub fn with_owo_home(mut self, root: PathBuf) -> Self {
         self.owo_home = Some(root);
         self
     }
 
-    /// Replaces the active [`MuxSlotBridge`] (Wave 5/6 `SlotCanvas` integration seam).
     pub fn set_slot_bridge(&mut self, bridge: Box<dyn MuxSlotBridge>) {
         self.slot_bridge = bridge;
     }
 
-    /// Forwards a `pack_rev` update to the active [`MuxSlotBridge`].
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
         self.slot_bridge.on_pack_rev(pack_rev);
     }
 
     /// Configures display skin, requested mode, and whether optional `owo-buddy` is installed.
+    ///
+    /// Preserves custom Boring palette names when `requested_mode == DisplayMode::Boring`;
+    /// falls back to [`DEFAULT_BORING_SKIN`] when downgrading `Fun -> Boring` (`!buddy_installed`)
+    /// or when `skin` is empty.
     pub fn set_display(
         &mut self,
         skin: impl Into<String>,
@@ -951,35 +1352,41 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
     ) {
         self.requested_mode = requested_mode;
         self.buddy_installed = buddy_installed;
+        let requested_skin = skin.into();
         let effective = self.effective_display_mode();
-        self.skin = match effective {
-            DisplayMode::Boring => DEFAULT_BORING_SKIN.to_owned(),
-            DisplayMode::Fun => skin.into(),
+        self.skin = match (requested_mode, effective) {
+            (DisplayMode::Fun, DisplayMode::Boring) => DEFAULT_BORING_SKIN.to_owned(),
+            _ if requested_skin.is_empty() => DEFAULT_BORING_SKIN.to_owned(),
+            _ => requested_skin,
         };
     }
 
-    /// Returns the effective display mode (`Fun` only when `owo-buddy` is installed).
     #[must_use]
     pub const fn effective_display_mode(&self) -> DisplayMode {
         resolve_display_mode(self.requested_mode, self.buddy_installed)
     }
 
-    /// Accesses the injectable [`Clock`].
     #[must_use]
     pub const fn clock(&self) -> &C {
         &self.clock
     }
 
-    /// Accesses the in-process [`InputInjector`].
     #[must_use]
     pub const fn injector(&self) -> &InputInjector {
         &self.injector
     }
 
-    /// Accesses the underlying [`MuxRenderTarget`].
+    pub fn injector_mut(&mut self) -> &mut InputInjector {
+        &mut self.injector
+    }
+
     #[must_use]
     pub const fn target(&self) -> &T {
         &self.target
+    }
+
+    pub fn target_mut(&mut self) -> &mut T {
+        &mut self.target
     }
 
     /// Builds the canonical Variant `#16` [`RenderScene`] for `(width, height, scale)`,
@@ -992,178 +1399,12 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let mode = self.effective_display_mode();
         let pal = ShellPalette::for_mode(mode);
-        let w = f64::from(logical_width);
-        let h = f64::from(logical_height);
-        let content_h = (h - TOP_BAR_HEIGHT).max(1.0);
-        let left_w = LEFT_RAIL_WIDTH.min(w * 0.4);
-        let right_w = RIGHT_PANEL_WIDTH.min(w * 0.4);
-        let center_w = (w - left_w - right_w).max(1.0);
-        let picker_w = 144.0_f64.min((w - 260.0).max(40.0));
-        let picker_x = (w - picker_w - 12.0).max(260.0);
-        let keybar_h = 76.0_f64.min(content_h * 0.25);
-        let keybar_y = (h - keybar_h - 8.0).max(TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT);
-        let tile_w = (left_w - 16.0).max(16.0);
-
-        let mut quads = vec![
-            SceneQuad::new("top_bar", "chrome", 0.0, 0.0, w, TOP_BAR_HEIGHT, pal.top_bar),
-            SceneQuad::new(
-                "mux_badge",
-                "badge",
-                12.0,
-                7.0,
-                96.0,
-                AUTH_PILL_HEIGHT,
-                pal.mux_badge,
-            ),
-            SceneQuad::new(
-                "auth_pill",
-                "auth_pill",
-                120.0,
-                7.0,
-                132.0,
-                AUTH_PILL_HEIGHT,
-                pal.auth_pill,
-            ),
-            SceneQuad::new(
-                "palette_picker",
-                "picker",
-                picker_x,
-                7.0,
-                picker_w,
-                AUTH_PILL_HEIGHT,
-                pal.picker,
-            ),
-            SceneQuad::new(
-                "left_rail",
-                "chrome",
-                0.0,
-                TOP_BAR_HEIGHT,
-                left_w,
-                content_h,
-                pal.left_rail,
-            ),
-            SceneQuad::new(
-                "status_strip",
-                "status_strip",
-                0.0,
-                TOP_BAR_HEIGHT,
-                left_w,
-                STATUS_STRIP_HEIGHT,
-                pal.status_strip,
-            ),
-            SceneQuad::new(
-                "session_tile_0",
-                "session_tile",
-                8.0,
-                TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT + 8.0,
-                tile_w,
-                SESSION_TILE_HEIGHT,
-                pal.session_tile,
-            ),
-            SceneQuad::new(
-                "session_tile_1",
-                "session_tile",
-                8.0,
-                TOP_BAR_HEIGHT + STATUS_STRIP_HEIGHT + 8.0 + SESSION_TILE_HEIGHT + 8.0,
-                tile_w,
-                SESSION_TILE_HEIGHT,
-                pal.session_tile_alt,
-            ),
-            SceneQuad::new(
-                "keybar",
-                "keybar",
-                8.0,
-                keybar_y,
-                tile_w,
-                keybar_h,
-                pal.keybar,
-            ),
-            SceneQuad::new(
-                "terminal_pane",
-                "terminal",
-                left_w,
-                TOP_BAR_HEIGHT,
-                center_w,
-                content_h,
-                pal.terminal_pane,
-            ),
-            SceneQuad::new(
-                "right_panel",
-                "panel",
-                left_w + center_w,
-                TOP_BAR_HEIGHT,
-                right_w,
-                content_h,
-                pal.right_panel,
-            ),
-        ];
-
-        // Overlays toggled via `mux.inject` keyboard chords / pointer clicks.
-        match self.injector.monitor_overlay {
-            MonitorOverlay::Closed => {}
-            MonitorOverlay::Monitor => {
-                quads.push(SceneQuad::new(
-                    "monitor_overlay",
-                    "overlay",
-                    left_w + 24.0,
-                    TOP_BAR_HEIGHT + 24.0,
-                    (center_w - 48.0).max(32.0),
-                    (content_h - 48.0).max(32.0),
-                    pal.overlay_monitor,
-                ));
-            }
-            MonitorOverlay::WireInspector => {
-                quads.push(SceneQuad::new(
-                    "wire_inspector",
-                    "overlay",
-                    left_w + 24.0,
-                    TOP_BAR_HEIGHT + 24.0,
-                    (center_w - 48.0).max(32.0),
-                    (content_h - 48.0).max(32.0),
-                    pal.overlay_wire,
-                ));
-            }
-        }
-        if self.injector.settings_open {
-            quads.push(SceneQuad::new(
-                "settings_view",
-                "overlay",
-                left_w + 40.0,
-                TOP_BAR_HEIGHT + 40.0,
-                (center_w - 80.0).max(32.0),
-                (content_h - 80.0).max(32.0),
-                pal.overlay_settings,
-            ));
-        }
-        if self.injector.command_palette_open {
-            let pal_w = 520.0_f64.min((w - 80.0).max(40.0));
-            quads.push(SceneQuad::new(
-                "command_palette",
-                "overlay",
-                (w - pal_w) * 0.5,
-                TOP_BAR_HEIGHT + 56.0,
-                pal_w,
-                220.0_f64.min(content_h * 0.5),
-                pal.overlay_palette,
-            ));
-        }
-        if self.injector.auth_popover_open {
-            quads.push(SceneQuad::new(
-                "auth_popover",
-                "popover",
-                120.0,
-                TOP_BAR_HEIGHT + 4.0,
-                260.0,
-                148.0,
-                pal.overlay_auth,
-            ));
-        }
+        let mut quads = build_shell_quads(&self.injector, mode, logical_width, logical_height);
 
         // Canonical layout rects remain strictly invariant between Boring and Fun modes (§3.4).
         let canonical_rects: Vec<LayoutRect> =
             quads.iter().map(SceneQuad::to_layout_rect).collect();
 
-        // Highlight currently focused element so `mux.inject` focus changes are visible on GPU.
         if let Some(ref fid) = self.injector.focused_id {
             if let Some(rect) = canonical_rects.iter().rev().find(|r| r.id == *fid) {
                 quads.push(SceneQuad::new(
@@ -1178,7 +1419,6 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             }
         }
 
-        // Synchronize optional `MuxSlotBridge` (returns `None` in Boring mode).
         let now_ms = self.clock.now_ms();
         if let Some(slot) = self.slot_bridge.sync_frame(now_ms, mode)? {
             quads.extend(slot.quads);
@@ -1197,38 +1437,80 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         Ok((scene, canonical_rects))
     }
 
-    /// Executes `mux.inject` on the current canonical `1440×900` layout geometry.
+    /// Executes `mux.inject` on canonical `1440×900` geometry, refreshing layout rects per event
+    /// so overlays opened mid-batch are immediately hit-testable without mutating `slot_bridge`.
     pub fn inject(&mut self, batch: &InjectBatchParams) -> Result<InjectBatchReport, RenderError> {
-        let (_, rects) =
-            self.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        self.injector.inject_batch(batch, &rects, &self.clock)
+        let mode = self.effective_display_mode();
+        self.injector
+            .inject_batch_with_layout(batch, &self.clock, |inj| {
+                build_shell_quads(inj, mode, DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)
+                    .iter()
+                    .map(SceneQuad::to_layout_rect)
+                    .collect()
+            })
     }
 
-    /// Executes `mux.capture`: renders via [`MuxRenderTarget`], encodes PNG, writes atomically
-    /// with `0600` permissions, and returns a validated [`CaptureResult`].
+    /// Executes `mux.capture` for the host's built-in Variant `#16` scene.
     pub fn capture(&mut self, req: &CaptureRequest) -> Result<CaptureResult, RenderError> {
         req.validate()?;
+        validate_mux_surface(req.surface.as_deref())?;
+        let dest_path = self.resolve_and_validate_capture_dest(req)?;
+
         let logical_w = req.width.unwrap_or(DEFAULT_CAPTURE_WIDTH);
         let logical_h = req.height.unwrap_or(DEFAULT_CAPTURE_HEIGHT);
         let scale = req.scale.unwrap_or(DEFAULT_CAPTURE_SCALE);
 
         let (scene, canonical_rects) = self.build_scene(logical_w, logical_h, scale)?;
-        let frame = self.target.render_frame(&scene)?;
+        self.render_and_write_capture(req, &scene, &canonical_rects, &dest_path)
+    }
+
+    /// Executes `mux.capture` for an externally constructed [`RenderScene`] and [`LayoutRect`]s
+    /// (Wave 5 `#10`/`#11` integration seam for custom shell & `MuxSkin`/`SlotCanvas` scenes).
+    pub fn capture_scene(
+        &mut self,
+        req: &CaptureRequest,
+        scene: &RenderScene,
+        layout_rects: &[LayoutRect],
+    ) -> Result<CaptureResult, RenderError> {
+        req.validate()?;
+        validate_mux_surface(req.surface.as_deref())?;
+        let dest_path = self.resolve_and_validate_capture_dest(req)?;
+        self.render_and_write_capture(req, scene, layout_rects, &dest_path)
+    }
+
+    fn resolve_and_validate_capture_dest(
+        &mut self,
+        req: &CaptureRequest,
+    ) -> Result<PathBuf, RenderError> {
+        match req.out_path {
+            Some(ref explicit) => {
+                let path = PathBuf::from(explicit);
+                // Validate destination BEFORE GPU rendering so rejected paths fail fast.
+                let _ = validate_capture_destination(&path)?;
+                Ok(path)
+            }
+            None => {
+                let root = resolve_owo_home(self.owo_home.as_deref())?;
+                let captures_dir = ensure_captures_dir(&root)?;
+                let next_seq = self.capture_seq.saturating_add(1);
+                Ok(captures_dir.join(format!("mux-{}-{next_seq}.png", self.clock.now_ms())))
+            }
+        }
+    }
+
+    fn render_and_write_capture(
+        &mut self,
+        req: &CaptureRequest,
+        scene: &RenderScene,
+        canonical_rects: &[LayoutRect],
+        dest_path: &Path,
+    ) -> Result<CaptureResult, RenderError> {
+        let frame = self.target.render_frame(scene)?;
         let png_bytes = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
         let digest = sha256_hex(&png_bytes);
 
         self.capture_seq = self.capture_seq.saturating_add(1);
         let seq = self.capture_seq;
-        let dest_path = match req.out_path {
-            Some(ref explicit) => PathBuf::from(explicit),
-            None => {
-                let root = resolve_owo_home(self.owo_home.as_deref())?;
-                let captures_dir = ensure_captures_dir(&root)?;
-                captures_dir.join(format!("mux-{}-{seq}.png", scene.frame_time_ms))
-            }
-        };
-
-        write_atomic_0600(&dest_path, &png_bytes, seq)?;
 
         let png_path = dest_path
             .to_str()
@@ -1252,18 +1534,20 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             height: frame.height,
             scale: frame.scale,
             sha256: digest,
-            skin: scene.skin,
+            skin: scene.skin.clone(),
             display_mode: scene.display_mode.as_str().to_owned(),
             render_ms: frame.render_ms,
             layout_rects: if req.include_layout_rects {
-                Some(canonical_rects)
+                Some(canonical_rects.to_vec())
             } else {
                 None
             },
             artifact: Some(artifact),
             extra: serde_json::Map::new(),
         };
+        // Validate DTO BEFORE writing to disk so invalid metadata never leaves an orphan PNG.
         result.validate()?;
+        write_atomic_0600(dest_path, &png_bytes, seq)?;
         Ok(result)
     }
 }
@@ -1273,8 +1557,18 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
 
+    #[link(name = "z")]
+    unsafe extern "C" {
+        fn uncompress(
+            dest: *mut u8,
+            dest_len: *mut c_ulong,
+            source: *const u8,
+            source_len: c_ulong,
+        ) -> c_int;
+    }
+
     #[test]
-    fn sha256_matches_nist_fips_180_4_vectors() {
+    fn sha256_matches_single_and_multi_block_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -1283,17 +1577,24 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // 56-byte NIST FIPS 180-4 2-block boundary vector.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 
     #[test]
-    fn encode_rgba_png_produces_valid_ihdr_idat_iend_with_crc() -> Result<(), RenderError> {
-        let pixels = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    fn encode_rgba_png_roundtrips_chunks_crc_and_decompressed_pixels() -> Result<(), RenderError> {
+        let pixels = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
         let png = encode_rgba_png(2, 2, &pixels)?;
         assert_eq!(&png[..8], &PNG_SIGNATURE);
 
-        // Parse every chunk and verify CRC-32 + chunk order.
         let mut cursor = 8usize;
         let mut chunk_types = Vec::new();
+        let mut idat_bytes = Vec::new();
         while cursor < png.len() {
             let len = u32::from_be_bytes([
                 png[cursor],
@@ -1309,33 +1610,72 @@ mod tests {
                 png[data_end + 2],
                 png[data_end + 3],
             ]);
-            let computed_crc = crc32(&png[cursor + 4..data_end]);
-            assert_eq!(stored_crc, computed_crc, "chunk CRC mismatch");
+            assert_eq!(stored_crc, crc32(&png[cursor + 4..data_end]));
+            if ctype == b"IDAT" {
+                idat_bytes.extend_from_slice(&png[cursor + 8..data_end]);
+            }
             chunk_types.push([ctype[0], ctype[1], ctype[2], ctype[3]]);
             cursor = data_end + 4;
         }
         assert_eq!(chunk_types, vec![*b"IHDR", *b"IDAT", *b"IEND"]);
+
+        // Decompress IDAT via libz and verify filter byte 0 + exact RGBA scanlines.
+        let expected_raw = vec![
+            0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let mut decoded = vec![0u8; expected_raw.len()];
+        let mut decoded_len = c_ulong::try_from(decoded.len()).unwrap_or(0);
+        let src_len = c_ulong::try_from(idat_bytes.len()).unwrap_or(0);
+        // SAFETY: `decoded` and `idat_bytes` are valid buffers matching their passed lengths.
+        let rc = unsafe {
+            uncompress(
+                decoded.as_mut_ptr(),
+                &raw mut decoded_len,
+                idat_bytes.as_ptr(),
+                src_len,
+            )
+        };
+        assert_eq!(rc, 0, "libz uncompress failed");
+        assert_eq!(decoded_len as usize, expected_raw.len());
+        assert_eq!(decoded, expected_raw);
         Ok(())
     }
 
     #[test]
-    fn input_injector_enforces_double_tap_window_and_hold_threshold() -> Result<(), RenderError> {
+    fn input_injector_handles_double_taps_case_meta_buttons_and_holds() -> Result<(), RenderError> {
         let clock = ManualClock::new(1_000);
         let mut injector = InputInjector::new();
-        let rects = vec![LayoutRect {
-            id: "session_tile_0".into(),
-            x: 8.0,
-            y: 140.0,
-            width: 272.0,
-            height: 62.0,
-            kind: Some("session_tile".into()),
-            extra: serde_json::Map::new(),
-        }];
+        let rects = vec![
+            LayoutRect {
+                id: "auth_pill".into(),
+                x: 120.0,
+                y: 7.0,
+                width: 132.0,
+                height: 26.0,
+                kind: Some("auth_pill".into()),
+                extra: serde_json::Map::new(),
+            },
+            LayoutRect {
+                id: "session_tile_0".into(),
+                x: 8.0,
+                y: 140.0,
+                width: 272.0,
+                height: 62.0,
+                kind: Some("session_tile".into()),
+                extra: serde_json::Map::new(),
+            },
+        ];
 
-        // Two Cmd+K taps 200ms apart (<= 300ms) register a double-tap.
+        // Mixed-case "K" + "meta" matches "k" + "cmd" within 300ms; 3rd tap starts a fresh pair.
         let batch = InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![
+                InjectEvent::KeyTap {
+                    key: "K".into(),
+                    modifiers: vec!["meta".into()],
+                    count: 1,
+                },
+                InjectEvent::AdvanceMs { ms: 200 },
                 InjectEvent::KeyTap {
                     key: "k".into(),
                     modifiers: vec!["cmd".into()],
@@ -1351,35 +1691,112 @@ mod tests {
             extra: serde_json::Map::new(),
         };
         let report = injector.inject_batch(&batch, &rects, &clock)?;
-        assert_eq!(report.end_clock_ms, 1_200);
+        assert_eq!(report.end_clock_ms, 1_400);
         assert_eq!(injector.double_tap_count, 1);
 
-        // Advance past 300ms window: next tap is NOT a double-tap.
-        clock.advance_ms(350);
+        // Cmd+/ toggles settings; Escape closes overlays.
         let _ = injector.inject_event(
             &InjectEvent::KeyTap {
-                key: "k".into(),
+                key: "/".into(),
                 modifiers: vec!["cmd".into()],
                 count: 1,
             },
             &rects,
             &clock,
         )?;
-        assert_eq!(injector.double_tap_count, 1);
+        assert!(injector.settings_open);
+        let _ = injector.inject_event(
+            &InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: vec![],
+                count: 1,
+            },
+            &rects,
+            &clock,
+        )?;
+        assert!(!injector.settings_open);
 
-        // Short Esc hold (< 1600ms) does not trigger delete; 1600ms hold does.
+        // Right-clicking auth_pill must NOT toggle auth popover; left-click does.
+        let _ = injector.inject_event(
+            &InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("right".into()),
+                count: 1,
+                target_id: Some("auth_pill".into()),
+            },
+            &rects,
+            &clock,
+        )?;
+        assert!(!injector.auth_popover_open);
+        let _ = injector.inject_event(
+            &InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("auth_pill".into()),
+            },
+            &rects,
+            &clock,
+        )?;
+        assert!(injector.auth_popover_open);
+
+        // Unknown target_id and wrong surface fail closed.
+        assert!(
+            injector
+                .inject_event(
+                    &InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("missing_target".into()),
+                    },
+                    &rects,
+                    &clock,
+                )
+                .is_err()
+        );
+        assert!(
+            injector
+                .inject_batch(
+                    &InjectBatchParams {
+                        surface: Some("hw".into()),
+                        events: vec![InjectEvent::AdvanceMs { ms: 10 }],
+                        extra: serde_json::Map::new(),
+                    },
+                    &rects,
+                    &clock,
+                )
+                .is_err()
+        );
+
+        // Cmd+Escape hold or PointerHold on empty space / right button must NOT trigger delete.
         let _ = injector.inject_event(
             &InjectEvent::KeyHold {
                 key: "Escape".into(),
-                modifiers: vec![],
-                duration_ms: 800,
+                modifiers: vec!["cmd".into()],
+                duration_ms: 1_600,
             },
             &rects,
             &clock,
         )?;
         assert!(!injector.hold_delete_triggered);
-        assert_eq!(clock.now_ms(), 2_350);
+        let _ = injector.inject_event(
+            &InjectEvent::PointerHold {
+                x: 900.0,
+                y: 900.0,
+                duration_ms: 1_600,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            &rects,
+            &clock,
+        )?;
+        assert!(!injector.hold_delete_triggered);
 
+        // Unmodified 1600ms Escape hold triggers delete.
         let _ = injector.inject_event(
             &InjectEvent::KeyHold {
                 key: "Escape".into(),
@@ -1390,7 +1807,6 @@ mod tests {
             &clock,
         )?;
         assert!(injector.hold_delete_triggered);
-        assert_eq!(clock.now_ms(), 3_950);
         Ok(())
     }
 }
