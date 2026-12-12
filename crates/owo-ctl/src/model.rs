@@ -1,8 +1,6 @@
-//! Typed `owo-ctl/v1` wire envelopes and protocol message models.
-//!
-//! All types strictly mirror `protocols/owo-ctl/v1/schemas/*.schema.json`.
+//! Typed `owo-ctl` v2 wire envelopes, protocol message models, shared DTOs, and boundary validators.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::de::{self, Deserializer};
 use serde::ser::{SerializeMap, Serializer};
@@ -10,18 +8,79 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
+use crate::stream::{MAX_SHM_BYTES, SHM_HEADER_BYTES, StreamFdKind, StreamTransport};
 use crate::version::{
     ProtocolCompat, ProtocolTransport, ProtocolVersion, is_valid_semver_or_legacy,
 };
-use crate::{
-    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
-    PROTOCOL_NAME,
-};
+use crate::{MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME};
+
+/// Generates forward-tolerant `Serialize` / `Deserialize` impls and a `validate()` method for an
+/// open string enum carrying an `Unknown(String)` catch-all variant. Empty, oversized (`> 64` B),
+/// control-byte, and non-string JSON tokens fail closed.
+macro_rules! open_str_enum {
+    ($ty:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        impl $ty {
+            /// Returns the canonical wire string representation.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                    Self::Unknown(raw) => raw.as_str(),
+                }
+            }
+
+            /// Validates that `Unknown(String)` values are non-empty, `<= 64` bytes, and contain
+            /// no ASCII control characters.
+            pub fn validate(&self) -> Result<(), CtlError> {
+                if let Self::Unknown(raw) = self {
+                    if raw.is_empty() || raw.len() > 64 {
+                        return Err(CtlError::InvalidParams(format!(
+                            "unknown {} value length must be 1..=64 bytes",
+                            stringify!($ty)
+                        )));
+                    }
+                    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                        return Err(CtlError::InvalidParams(format!(
+                            "unknown {} value must not contain control bytes",
+                            stringify!($ty)
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                let parsed = match raw.as_str() {
+                    $($wire => Self::$variant,)+
+                    _ => Self::Unknown(raw),
+                };
+                parsed.validate().map_err(de::Error::custom)?;
+                Ok(parsed)
+            }
+        }
+    };
+}
 
 /// Minimum allowed `max_frame_bytes` during `hello` negotiation.
 pub const MIN_NEGOTIATED_FRAME_BYTES: u32 = 4_096;
 
-/// Validates `^[a-z0-9][a-z0-9_-]{0,31}$` (`abilities.schema.json#/$defs/serviceId`).
+/// Reserved `host_id` referring to the local machine (`CHARTER.md` §10.4).
+pub const RESERVED_HOST_LOCAL: &str = "local";
+
+/// Reserved `host_id` referring to all connected hosts (`CHARTER.md` §10.4).
+pub const RESERVED_HOST_ALL: &str = "all";
+
+/// Validates `^[a-z0-9][a-z0-9-]{0,31}$` (bans `_` to prevent MCP `owo_<service>_<action>`
+/// namespace collisions per `CHARTER.md` §10.1 and `owo-component.schema.json`).
 #[must_use]
 pub fn is_valid_service_id(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -34,7 +93,182 @@ pub fn is_valid_service_id(s: &str) -> bool {
     }
     bytes[1..]
         .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates a host identifier slug (`^[a-z0-9][a-z0-9-]{0,31}$`).
+#[must_use]
+pub fn is_valid_host_id(s: &str) -> bool {
+    is_valid_service_id(s)
+}
+
+/// Returns `true` when `s` is a reserved `host_id` (`"local"` or `"all"`).
+#[must_use]
+pub fn is_reserved_host_id(s: &str) -> bool {
+    matches!(s, RESERVED_HOST_LOCAL | RESERVED_HOST_ALL)
+}
+
+/// Returns `true` when `s` is a valid non-reserved remote `host_id` (rejects `"local"` and `"all"`).
+#[must_use]
+pub fn is_valid_remote_host_id(s: &str) -> bool {
+    is_valid_host_id(s) && !is_reserved_host_id(s)
+}
+
+/// Validates a `host_id`, optionally rejecting reserved identifiers (`"local"`, `"all"`).
+pub fn validate_host_id(host_id: &str, allow_reserved: bool) -> Result<(), CtlError> {
+    if !is_valid_host_id(host_id) {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid host_id '{host_id}'"
+        )));
+    }
+    if !allow_reserved && is_reserved_host_id(host_id) {
+        return Err(CtlError::InvalidParams(format!(
+            "host_id '{host_id}' is reserved"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `s` falls inside the reserved first-party OwO namespace
+/// (`"owo"`, `"owod"`, or `"owo-*"`).
+#[must_use]
+pub fn is_reserved_owo_service_id(s: &str) -> bool {
+    s == "owo" || s == "owod" || s.starts_with("owo-")
+}
+
+/// Validates a first-party `owo-*` component/service identifier (`^owo-[a-z0-9][a-z0-9-]{0,27}$`,
+/// rejecting empty or leading-hyphen suffixes and underscores).
+#[must_use]
+pub fn is_valid_owo_prefixed_name(s: &str) -> bool {
+    is_valid_service_id(s)
+        && s.strip_prefix("owo-").is_some_and(|rest| {
+            let bytes = rest.as_bytes();
+            !bytes.is_empty() && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        })
+}
+
+/// Returns `true` when `s` is a valid third-party `service_id` (valid syntax and outside
+/// the reserved `"owo"` / `"owod"` / `"owo-*"` namespace).
+#[must_use]
+pub fn is_valid_third_party_service_id(s: &str) -> bool {
+    is_valid_service_id(s) && !is_reserved_owo_service_id(s)
+}
+
+/// Validates a third-party `service_id`, failing closed on syntax errors or `owo-*` squatting.
+pub fn validate_third_party_service_id(s: &str) -> Result<(), CtlError> {
+    if !is_valid_service_id(s) {
+        return Err(CtlError::InvalidParams(format!("invalid service_id '{s}'")));
+    }
+    if is_reserved_owo_service_id(s) {
+        return Err(CtlError::InvalidParams(format!(
+            "service_id '{s}' is reserved for first-party owo-* components"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a dotted `config_kv` key (`1..=128` bytes, `^[a-z0-9][a-z0-9_.-]{0,127}$`,
+/// no empty `..` segments and no trailing `.`).
+#[must_use]
+pub fn is_valid_config_key(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) || bytes[bytes.len() - 1] == b'.' {
+        return false;
+    }
+    if s.contains("..") {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.' || b == b'-'
+    })
+}
+
+fn is_valid_slug_with_underscore(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validates a concrete single-host `host_id` (allows `"local"` and named remote hosts;
+/// rejects wildcard `"all"`).
+fn validate_optional_concrete_host_id(host_id: Option<&str>) -> Result<(), CtlError> {
+    if let Some(host) = host_id {
+        if host == RESERVED_HOST_ALL {
+            return Err(CtlError::InvalidParams(
+                "host_id 'all' is only valid for query/watch filters".into(),
+            ));
+        }
+        validate_host_id(host, true)?;
+    }
+    Ok(())
+}
+
+/// Validates a query/filter `host_id` (allows `"local"`, `"all"`, and named remote hosts).
+fn validate_optional_query_host_id(host_id: Option<&str>) -> Result<(), CtlError> {
+    if let Some(host) = host_id {
+        validate_host_id(host, true)?;
+    }
+    Ok(())
+}
+
+/// Validates an audio pack ID (`^[a-z0-9][a-z0-9_-]{1,31}$`, matching `spec/schemas/v2/audio-pack.schema.json`).
+fn is_valid_audio_pack_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (2..=32).contains(&bytes.len()) && is_valid_slug_with_underscore(s)
+}
+
+/// Rejects legacy side-socket keys (`direct_socket_path`, `unix_path`) smuggled into `extra`.
+fn reject_legacy_side_socket_keys(
+    extra: &Map<String, Value>,
+    context: &str,
+) -> Result<(), CtlError> {
+    if extra.contains_key("direct_socket_path") || extra.contains_key("unix_path") {
+        return Err(CtlError::stream(
+            ErrorCode::UnsupportedTransport,
+            format!("{context} forbids legacy direct_socket_path/unix_path side sockets"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_printable_field(value: &str, field: &str, max_len: usize) -> Result<(), CtlError> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(CtlError::InvalidParams(format!(
+            "{field} length must be 1..={max_len} bytes"
+        )));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(CtlError::InvalidParams(format!(
+            "{field} must not contain control bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_hub_epoch(hub_epoch: Option<u64>) -> Result<(), CtlError> {
+    if hub_epoch == Some(0) {
+        return Err(CtlError::InvalidParams("hub_epoch must be >= 1".into()));
+    }
+    Ok(())
+}
+
+fn validate_optional_client_id(client_id: Option<&str>, field: &str) -> Result<(), CtlError> {
+    if let Some(cid) = client_id {
+        validate_printable_field(cid, field, 128)?;
+    }
+    Ok(())
 }
 
 /// Validates `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$` with length `2..=64`.
@@ -53,7 +287,7 @@ pub fn is_valid_method_name(s: &str) -> bool {
     })
 }
 
-/// Validates `^[a-z0-9][a-z0-9_-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
+/// Validates `^[a-z0-9][a-z0-9-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
 #[must_use]
 pub fn is_valid_command_name(s: &str) -> bool {
     let Some((svc, action)) = s.split_once('.') else {
@@ -135,13 +369,14 @@ pub fn is_valid_event_topic(s: &str) -> bool {
 /// Validates an open-world `~/.config/owo/<name>.toml` filename (`^[a-z0-9][a-z0-9_-]{0,31}\.toml$`).
 #[must_use]
 pub fn is_valid_config_file(s: &str) -> bool {
-    s.strip_suffix(".toml").is_some_and(is_valid_service_id)
+    s.strip_suffix(".toml")
+        .is_some_and(is_valid_slug_with_underscore)
 }
 
 /// Validates an open-world UI surface identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
 #[must_use]
 pub fn is_valid_surface_id(s: &str) -> bool {
-    is_valid_service_id(s)
+    is_valid_slug_with_underscore(s)
 }
 
 /// Validates a retained `StateTable` key (`^[a-z0-9][a-z0-9_.-]{0,63}$`).
@@ -642,9 +877,9 @@ impl HelloResult {
                 self.max_frame_bytes
             )));
         }
-        if !(1_000..=60_000).contains(&self.ping_interval_ms) {
+        if self.ping_interval_ms != 0 && !(1_000..=60_000).contains(&self.ping_interval_ms) {
             return Err(CtlError::InvalidParams(format!(
-                "ping_interval_ms {} outside 1000..=60000",
+                "ping_interval_ms {} must be 0 (App Nap) or 1000..=60000",
                 self.ping_interval_ms
             )));
         }
@@ -663,16 +898,41 @@ impl HelloResult {
     }
 }
 
-/// Risk tier for an advertised product command (`abilities.schema.json#/$defs/riskTier`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Open risk tier for an advertised product command (`abilities.schema.json#/$defs/riskTier`).
+///
+/// Unknown future tiers deserialize into [`RiskTier::Unknown`] for v2 forward tolerance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RiskTier {
     ReadOnly,
     Write,
     Privileged,
     Physical,
+    Unknown(String),
 }
+
+open_str_enum!(RiskTier {
+    ReadOnly => "read_only",
+    Write => "write",
+    Privileged => "privileged",
+    Physical => "physical",
+});
+
+/// Open reversibility classification for an advertised product command (`CHARTER.md` §1, §10).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reversibility {
+    Reversible,
+    Compensatable,
+    Irreversible,
+    Unknown(String),
+}
+
+open_str_enum!(Reversibility {
+    Reversible => "reversible",
+    Compensatable => "compensatable",
+    Irreversible => "irreversible",
+});
 
 /// Specification of a single command in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,6 +957,12 @@ pub struct CommandSpec {
     /// Optional SemVer version in which this command was introduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_version: Option<String>,
+    /// Optional v2 reversibility classification for undo/confirmation UX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<Reversibility>,
+    /// Forward-tolerant unknown fields preserved across round-trips.
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 const fn is_false(v: &bool) -> bool {
@@ -710,6 +976,8 @@ pub struct EventSpec {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_schema: Option<Map<String, Value>>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Specification of a UI surface in a product's `AbilityManifest`.
@@ -722,14 +990,89 @@ pub struct SurfaceSpec {
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_params: Vec<String>,
+    /// True when the surface implements `<surface>.capture` for headless PNG + layout verification.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_capture: bool,
+    /// True when the surface implements in-process `<surface>.inject` input parity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_inject: bool,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
-/// Live Ability Manifest advertised by each OwO product (`abilities.schema.json`).
+/// `StateTable` trigger condition activating a declarative `macro_layers[]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroLayerTrigger {
+    pub service_id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_state: Option<SummaryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<Value>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Declarative `OwO Macros` context layer advertised inside `AbilityManifest` v2 (`CHARTER.md` §10.1, §10.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroLayerSpec {
+    pub layer_id: String,
+    pub when_state: MacroLayerTrigger,
+    /// Renewable lease TTL in milliseconds (`1..=3_600_000`) preventing wedged layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl MacroLayerSpec {
+    /// Validates a macro layer specification.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_state_key(&self.layer_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid macro layer_id '{}'",
+                self.layer_id
+            )));
+        }
+        if !is_valid_service_id(&self.when_state.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "macro layer '{}' has invalid when_state.service_id '{}'",
+                self.layer_id, self.when_state.service_id
+            )));
+        }
+        if !is_valid_state_key(&self.when_state.key) {
+            return Err(CtlError::InvalidParams(format!(
+                "macro layer '{}' has invalid when_state.key '{}'",
+                self.layer_id, self.when_state.key
+            )));
+        }
+        if let Some(ttl) = self.ttl_ms
+            && !(1..=3_600_000).contains(&ttl)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "macro layer '{}' ttl_ms {ttl} outside 1..=3600000",
+                self.layer_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Live Ability Manifest v2 advertised by each OwO product (`CHARTER.md` §10.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbilityManifest {
+    #[serde(default)]
     pub commands: Vec<CommandSpec>,
+    #[serde(default)]
     pub events: Vec<EventSpec>,
+    #[serde(default)]
     pub surfaces: Vec<SurfaceSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macro_layers: Vec<MacroLayerSpec>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl AbilityManifest {
@@ -771,6 +1114,10 @@ impl AbilityManifest {
                     "command '{}' has invalid since_version '{since}'",
                     cmd.name
                 )));
+            }
+            cmd.risk_tier.validate()?;
+            if let Some(ref rev) = cmd.reversibility {
+                rev.validate()?;
             }
         }
         for ev in &self.events {
@@ -831,27 +1178,40 @@ impl AbilityManifest {
                 }
             }
         }
+        if self.macro_layers.len() > 32 {
+            return Err(CtlError::InvalidParams(
+                "abilities.macro_layers exceeds maxItems 32".into(),
+            ));
+        }
+        for layer in &self.macro_layers {
+            layer.validate()?;
+        }
         Ok(())
     }
 }
 
 /// Product `register` request params (`hello.schema.json#/$defs/registerParams`).
+///
+/// Legacy `direct_socket_path` / `unix_path` side-socket fields are removed in v2
+/// (`CHARTER.md` §10.2) and rejected fail-closed during [`RegisterParams::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterParams {
     pub service_id: String,
     pub version: String,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direct_socket_path: Option<String>,
+    pub host_id: Option<String>,
     pub capabilities: Vec<String>,
     pub abilities: AbilityManifest,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Alias matching the issue/spec short name `Register`.
 pub type Register = RegisterParams;
 
 impl RegisterParams {
-    /// Validates `register` params against `hello.schema.json`.
+    /// Validates `register` params against v2 protocol rules.
     pub fn validate(&self) -> Result<(), CtlError> {
         if !is_valid_service_id(&self.service_id) {
             return Err(CtlError::InvalidParams(format!(
@@ -862,13 +1222,8 @@ impl RegisterParams {
         if self.pid == 0 {
             return Err(CtlError::InvalidParams("register.pid must be >= 1".into()));
         }
-        if let Some(ref sock) = self.direct_socket_path
-            && (sock.is_empty() || sock.len() > MAX_SUN_PATH_BYTES)
-        {
-            return Err(CtlError::InvalidParams(format!(
-                "direct_socket_path length must be 1..={MAX_SUN_PATH_BYTES}"
-            )));
-        }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
+        reject_legacy_side_socket_keys(&self.extra, "register")?;
         self.abilities.validate()
     }
 }
@@ -1336,6 +1691,16 @@ pub struct ConfigChangedParams {
     pub generation: u64,
     pub blake3: String,
     pub changed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// Alias matching the issue/spec short name `ConfigChanged`.
@@ -1364,6 +1729,13 @@ impl ConfigChangedParams {
                 "changed_keys exceeds maxItems 128".into(),
             ));
         }
+        validate_optional_client_id(self.origin_client_id.as_deref(), "origin_client_id")?;
+        if let Some(ref bid) = self.batch_id
+            && !is_valid_job_id(bid)
+        {
+            return Err(CtlError::InvalidParams(format!("invalid batch_id '{bid}'")));
+        }
+        validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
 }
@@ -1937,6 +2309,10 @@ pub struct HubDrainingParams {
     pub deadline_ms: u64,
     pub reconnect_after_ms: u64,
     pub handoff_mode: HubHandoffMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// Alias matching the issue/spec short name `HubDraining`.
@@ -1962,6 +2338,7 @@ impl HubDrainingParams {
                 self.reconnect_after_ms
             )));
         }
+        validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
 }
@@ -1973,6 +2350,10 @@ pub struct EventEmitParams {
     pub topic: String,
     pub source_service: String,
     pub payload: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// Alias matching the issue/spec short name `EventEmit`.
@@ -1993,22 +2374,28 @@ impl EventEmitParams {
                 self.source_service
             )));
         }
+        validate_optional_hub_epoch(self.hub_epoch)?;
         validate_payload_size(&self.payload, MAX_EVENT_PAYLOAD_BYTES)
     }
 }
 
 /// `event.subscribe` / `event.unsubscribe` params (`event.schema.json#/$defs/eventSubscribeParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventSubscribeParams {
     pub topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Alias matching the issue/spec short name `EventSubscribe`.
 pub type EventSubscribe = EventSubscribeParams;
 
 impl EventSubscribeParams {
-    /// Validates topic count, uniqueness, and allowlisted pattern syntax.
+    /// Validates topic count, uniqueness, allowlisted pattern syntax, and optional replay epoch.
     pub fn validate(&self) -> Result<(), CtlError> {
         if self.topics.is_empty() || self.topics.len() > 32 {
             return Err(CtlError::InvalidParams(
@@ -2027,6 +2414,7 @@ impl EventSubscribeParams {
                 )));
             }
         }
+        validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
 }
@@ -2036,6 +2424,18 @@ impl EventSubscribeParams {
 #[serde(deny_unknown_fields)]
 pub struct EventSubscribeResult {
     pub subscribed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+impl EventSubscribeResult {
+    /// Validates `event.subscribe` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_optional_hub_epoch(self.hub_epoch)?;
+        Ok(())
+    }
 }
 
 /// `event.lagged` notification params (`event.schema.json#/$defs/eventLaggedParams`).
@@ -2069,6 +2469,8 @@ pub struct StateEntry {
     pub summary_state: Option<SummaryState>,
     pub payload: Map<String, Value>,
     pub updated_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 impl StateEntry {
@@ -2086,6 +2488,7 @@ impl StateEntry {
                 self.key
             )));
         }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
     }
 }
@@ -2099,6 +2502,8 @@ pub struct StatePublishParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_state: Option<SummaryState>,
     pub payload: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// Alias matching the issue/spec short name `StatePublish`.
@@ -2119,6 +2524,7 @@ impl StatePublishParams {
                 self.key
             )));
         }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
     }
 }
@@ -2131,6 +2537,8 @@ pub struct StateGetParams {
     pub service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// Alias matching the issue/spec short name `StateGet`.
@@ -2153,6 +2561,7 @@ impl StateGetParams {
                 "invalid state key '{key}'"
             )));
         }
+        validate_optional_query_host_id(self.host_id.as_deref())?;
         Ok(())
     }
 }
@@ -2187,13 +2596,19 @@ pub struct StateWatchParams {
     pub service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
 }
 
 /// Alias matching the issue/spec short name `StateWatch`.
 pub type StateWatch = StateWatchParams;
 
 impl StateWatchParams {
-    /// Validates optional `state.watch` filter fields.
+    /// Validates optional `state.watch` filter and replay cursor fields.
     pub fn validate(&self) -> Result<(), CtlError> {
         if let Some(ref svc) = self.service_id
             && !is_valid_service_id(svc)
@@ -2209,6 +2624,8 @@ impl StateWatchParams {
                 "invalid state key '{key}'"
             )));
         }
+        validate_optional_query_host_id(self.host_id.as_deref())?;
+        validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
 }
@@ -2219,6 +2636,10 @@ impl StateWatchParams {
 pub struct StateWatchResult {
     pub subscribed: bool,
     pub snapshot: Vec<StateEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 impl StateWatchResult {
@@ -2229,6 +2650,7 @@ impl StateWatchResult {
                 "state.watch snapshot exceeds maxItems 256".into(),
             ));
         }
+        validate_optional_hub_epoch(self.hub_epoch)?;
         for entry in &self.snapshot {
             entry.validate()?;
         }
@@ -2248,6 +2670,12 @@ pub struct StateDeltaParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Map<String, Value>>,
     pub updated_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// Alias matching the issue/spec short name `StateDelta`.
@@ -2268,6 +2696,8 @@ impl StateDeltaParams {
                 self.key
             )));
         }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
+        validate_optional_hub_epoch(self.hub_epoch)?;
         if let Some(ref payload) = self.payload {
             validate_payload_size(payload, MAX_STATE_PAYLOAD_BYTES)?;
         }
@@ -2320,16 +2750,17 @@ pub fn is_valid_mime_type(s: &str) -> bool {
 }
 
 /// Validates an `ArtifactRef.path`: non-empty, `2..=1024` bytes, absolute (`/`-prefixed,
-/// never bare `"/"`), zero NUL/control/DEL bytes, and zero `..` path traversal segments.
+/// never bare `"/"`, `"//"`, or trailing-slash directory path), zero NUL/control/DEL bytes,
+/// and zero `..` path traversal segments.
 pub fn validate_artifact_path(path: &str) -> Result<(), CtlError> {
     if path.len() < 2 || path.len() > 1024 {
         return Err(CtlError::InvalidParams(
             "artifact_ref.path length must be 2..=1024 bytes".into(),
         ));
     }
-    if !path.starts_with('/') {
+    if !path.starts_with('/') || path.ends_with('/') {
         return Err(CtlError::InvalidParams(format!(
-            "artifact_ref.path '{path}' must be an absolute path"
+            "artifact_ref.path '{path}' must be an absolute file path"
         )));
     }
     if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -2385,13 +2816,32 @@ pub fn verify_approval_peer_scope(
 }
 
 // ---------------------------------------------------------------------------
-// G5: ArtifactRef (`artifact.schema.json#/$defs/artifactRef`)
+// G5: Unified ArtifactRef (`artifact.schema.json#/$defs/artifactRef`)
 // ---------------------------------------------------------------------------
 
-/// Typed control-plane metadata handle pointing to a local `0600`/`0700` artifact file
-/// (`artifact.schema.json#/$defs/artifactRef`).
+/// Open artifact classification for unified v2 [`ArtifactRef`] handles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ArtifactKind {
+    Screenshot,
+    Audio,
+    Model,
+    Log,
+    Blob,
+    Unknown(String),
+}
+
+open_str_enum!(ArtifactKind {
+    Screenshot => "screenshot",
+    Audio => "audio",
+    Model => "model",
+    Log => "log",
+    Blob => "blob",
+});
+
+/// Unified control-plane metadata handle pointing to a local `0600`/`0700` artifact file
+/// (`artifact.schema.json#/$defs/artifactRef` + v2 `host_id`/`kind`/`extra`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ArtifactRef {
     pub artifact_id: String,
     pub path: String,
@@ -2400,11 +2850,17 @@ pub struct ArtifactRef {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ArtifactKind>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ArtifactRef {
     /// Validates `ArtifactRef` invariants (non-empty absolute path without `..`, valid sha256 hex,
-    /// valid artifact_id and mime_type).
+    /// valid artifact_id, mime_type, and optional `host_id`).
     pub fn validate(&self) -> Result<(), CtlError> {
         if !is_valid_artifact_id(&self.artifact_id) {
             return Err(CtlError::InvalidParams(format!(
@@ -2425,54 +2881,122 @@ impl ArtifactRef {
                 self.sha256
             )));
         }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
+        if let Some(ref kind) = self.kind {
+            kind.validate()?;
+        }
         Ok(())
     }
 }
 
 // ---------------------------------------------------------------------------
-// G1: config.set & config.validate (`theme-config.schema.json`)
+// G1: config.set & config.validate (`theme-config.schema.json` + v2 multi-key KV)
 // ---------------------------------------------------------------------------
 
-/// `config.set` request params (`theme-config.schema.json#/$defs/configSetParams`).
+/// Single key/value write inside an atomic multi-key v2 `config.set` batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+pub struct ConfigSetEntry {
+    pub key: String,
+    pub value: Value,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ConfigSetEntry {
+    /// Validates the dotted config key syntax.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_key(&self.key) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config key '{}'",
+                self.key
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `config.set` request params supporting both v2 echo-free multi-key KV writes
+/// (`entries[]`, `client_id`, `expected_rev`, `batch_id`) and legacy file-based `patch`/`config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSetParams {
-    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ConfigSetEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_token: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Alias matching the spec short name `ConfigSet`.
 pub type ConfigSet = ConfigSetParams;
 
 impl ConfigSetParams {
-    /// Validates `config.set` params: valid `file`, mutually exclusive `patch` vs `config`,
-    /// and valid optional `approval_token`.
+    /// Validates `config.set` params: mutually exclusive `entries` vs `patch` vs `config`,
+    /// valid `file` when required/present, unique valid entry keys, `client_id`, `batch_id`,
+    /// and optional `approval_token`.
     pub fn validate(&self) -> Result<(), CtlError> {
-        if !is_valid_config_file(&self.file) {
+        if let Some(ref f) = self.file
+            && !is_valid_config_file(f)
+        {
             return Err(CtlError::InvalidParams(format!(
-                "invalid config file '{}'",
-                self.file
+                "invalid config file '{f}'"
             )));
         }
-        match (&self.patch, &self.config) {
-            (Some(_), Some(_)) => {
+        let has_entries = !self.entries.is_empty();
+        let mode_count = usize::from(self.patch.is_some())
+            + usize::from(self.config.is_some())
+            + usize::from(has_entries);
+        if mode_count == 0 {
+            return Err(CtlError::InvalidParams(
+                "config.set requires exactly one of 'entries', 'patch', or 'config'".into(),
+            ));
+        }
+        if mode_count > 1 {
+            return Err(CtlError::InvalidParams(
+                "config.set must supply only one of 'entries', 'patch', or 'config'".into(),
+            ));
+        }
+        if (self.patch.is_some() || self.config.is_some()) && self.file.is_none() {
+            return Err(CtlError::InvalidParams(
+                "config.set with 'patch' or 'config' requires 'file'".into(),
+            ));
+        }
+        if has_entries {
+            if self.entries.len() > 128 {
                 return Err(CtlError::InvalidParams(
-                    "config.set must not supply both 'patch' and 'config'".into(),
+                    "config.set entries exceeds maxItems 128".into(),
                 ));
             }
-            (None, None) => {
-                return Err(CtlError::InvalidParams(
-                    "config.set requires exactly one of 'patch' or 'config'".into(),
-                ));
+            let mut seen = HashSet::with_capacity(self.entries.len());
+            for entry in &self.entries {
+                entry.validate()?;
+                if !seen.insert(entry.key.as_str()) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "duplicate config.set entry key '{}'",
+                        entry.key
+                    )));
+                }
             }
-            _ => {}
+        }
+        validate_optional_client_id(self.client_id.as_deref(), "client_id")?;
+        if let Some(ref bid) = self.batch_id
+            && !is_valid_job_id(bid)
+        {
+            return Err(CtlError::InvalidParams(format!("invalid batch_id '{bid}'")));
         }
         if let Some(ref token) = self.approval_token
             && !is_valid_approval_id(token)
@@ -2485,7 +3009,7 @@ impl ConfigSetParams {
     }
 }
 
-/// `config.set` response result (`theme-config.schema.json#/$defs/configSetResult`).
+/// `config.set` response result (`theme-config.schema.json#/$defs/configSetResult` + v2 rev/echo fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSetResult {
     pub file: String,
@@ -2495,6 +3019,14 @@ pub struct ConfigSetResult {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notified_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ConfigSetResult {
@@ -2536,6 +3068,12 @@ impl ConfigSetResult {
                 )));
             }
         }
+        if let Some(ref bid) = self.batch_id
+            && !is_valid_job_id(bid)
+        {
+            return Err(CtlError::InvalidParams(format!("invalid batch_id '{bid}'")));
+        }
+        validate_optional_client_id(self.origin_client_id.as_deref(), "origin_client_id")?;
         Ok(())
     }
 }
@@ -3432,5 +3970,964 @@ impl ApprovalCancelResult {
             )));
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v2 Shared DTOs: ReplayCursor, Capture, Inject, Draw, Audio, StreamOpen, RpcCancel, AsyncOp
+// ---------------------------------------------------------------------------
+
+const fn default_one_u8() -> u8 {
+    1
+}
+
+/// Deterministic replay / resync cursor carrying `hub_epoch`, `seq`, and `since_seq`
+/// (`CHARTER.md` §3, §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayCursor {
+    pub hub_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+}
+
+impl ReplayCursor {
+    /// Validates `hub_epoch >= 1`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.hub_epoch == 0 {
+            return Err(CtlError::InvalidParams("hub_epoch must be >= 1".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Bounding rectangle returned by `<surface>.capture` for mechanical layout-invariant checks
+/// (`CHARTER.md` §9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutRect {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl LayoutRect {
+    /// Validates finite geometry, non-negative dimensions, and printable `id`/`kind`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_printable_field(&self.id, "layout_rect.id", 128)?;
+        if let Some(ref kind) = self.kind {
+            validate_printable_field(kind, "layout_rect.kind", 64)?;
+        }
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "layout_rect '{}' coordinates must be finite",
+                self.id
+            )));
+        }
+        if self.width < 0.0 || self.height < 0.0 {
+            return Err(CtlError::InvalidParams(format!(
+                "layout_rect '{}' width/height must be >= 0",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shared request DTO for `<surface>.capture` (`CHARTER.md` §9).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_layout_rects: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CaptureRequest {
+    /// Validates surface identifier, output path safety, pixel bounds, scale, and `host_id`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref surf) = self.surface
+            && !is_valid_surface_id(surf)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface id '{surf}'"
+            )));
+        }
+        if let Some(ref path) = self.out_path {
+            validate_artifact_path(path)?;
+        }
+        if let Some(w) = self.width
+            && !(1..=16_384).contains(&w)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "capture width {w} outside 1..=16384"
+            )));
+        }
+        if let Some(h) = self.height
+            && !(1..=16_384).contains(&h)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "capture height {h} outside 1..=16384"
+            )));
+        }
+        if let Some(sc) = self.scale
+            && (!sc.is_finite() || sc <= 0.0 || sc > 8.0)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "capture scale {sc} must be finite and in (0.0, 8.0]"
+            )));
+        }
+        validate_optional_concrete_host_id(self.host_id.as_deref())
+    }
+}
+
+/// Shared result DTO returned by `<surface>.capture` (`CHARTER.md` §9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureResult {
+    pub png_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub sha256: String,
+    pub skin: String,
+    pub display_mode: String,
+    pub render_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_rects: Option<Vec<LayoutRect>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactRef>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CaptureResult {
+    /// Validates `png_path` safety, dimensions, scale, sha256, skin/mode strings, layout rects,
+    /// and optional unified [`ArtifactRef`].
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_artifact_path(&self.png_path)?;
+        if !(1..=16_384).contains(&self.width) || !(1..=16_384).contains(&self.height) {
+            return Err(CtlError::InvalidParams(format!(
+                "capture dimensions {}x{} outside 1..=16384",
+                self.width, self.height
+            )));
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 8.0 {
+            return Err(CtlError::InvalidParams(format!(
+                "capture scale {} must be finite and in (0.0, 8.0]",
+                self.scale
+            )));
+        }
+        if !is_valid_sha256_hex(&self.sha256) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid capture sha256 '{}'",
+                self.sha256
+            )));
+        }
+        validate_printable_field(&self.skin, "capture skin", 64)?;
+        validate_printable_field(&self.display_mode, "capture display_mode", 32)?;
+        if let Some(ref rects) = self.layout_rects {
+            if rects.len() > 2_048 {
+                return Err(CtlError::InvalidParams(
+                    "capture layout_rects exceeds maxItems 2048".into(),
+                ));
+            }
+            for rect in rects {
+                rect.validate()?;
+            }
+        }
+        if let Some(ref art) = self.artifact {
+            art.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_point(x: f64, y: f64) -> Result<(), CtlError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(CtlError::InvalidParams(
+            "pointer coordinates must be finite".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_key_input(key: &str, modifiers: &[String]) -> Result<(), CtlError> {
+    validate_printable_field(key, "key", 64)?;
+    if modifiers.len() > 8 {
+        return Err(CtlError::InvalidParams(
+            "key modifiers exceeds maxItems 8".into(),
+        ));
+    }
+    for m in modifiers {
+        validate_printable_field(m, "key modifier", 32)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_pointer_button(button: Option<&str>) -> Result<(), CtlError> {
+    if let Some(btn) = button
+        && !matches!(btn, "left" | "right" | "middle")
+    {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid pointer button '{btn}' (allowed: left, right, middle)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_target_id(target_id: Option<&str>) -> Result<(), CtlError> {
+    if let Some(tid) = target_id {
+        validate_printable_field(tid, "target_id", 128)?;
+    }
+    Ok(())
+}
+
+/// Strictly in-process UI/hardware input event accepted by `<surface>.inject` (`CHARTER.md` §9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InjectEvent {
+    KeyDown {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+    },
+    KeyUp {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+    },
+    KeyTap {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+        #[serde(default = "default_one_u8")]
+        count: u8,
+    },
+    KeyHold {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+        duration_ms: u64,
+    },
+    Text {
+        text: String,
+    },
+    PointerClick {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default = "default_one_u8")]
+        count: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    PointerDown {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    PointerMove {
+        x: f64,
+        y: f64,
+    },
+    PointerUp {
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+    },
+    PointerHold {
+        x: f64,
+        y: f64,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
+    DropFiles {
+        x: f64,
+        y: f64,
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    AudioFixture {
+        path: String,
+    },
+    HardwareKey {
+        key_id: String,
+        pressed: bool,
+    },
+    AdvanceMs {
+        ms: u64,
+    },
+}
+
+impl InjectEvent {
+    /// Validates event bounds, finite coordinates, and safe artifact/fixture paths.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        match self {
+            Self::KeyDown { key, modifiers } | Self::KeyUp { key, modifiers } => {
+                validate_key_input(key, modifiers)
+            }
+            Self::KeyTap {
+                key,
+                modifiers,
+                count,
+            } => {
+                if *count == 0 || *count > 16 {
+                    return Err(CtlError::InvalidParams("key_tap count must be 1..=16".into()));
+                }
+                validate_key_input(key, modifiers)
+            }
+            Self::KeyHold {
+                key,
+                modifiers,
+                duration_ms,
+            } => {
+                if *duration_ms == 0 || *duration_ms > 60_000 {
+                    return Err(CtlError::InvalidParams(
+                        "key_hold duration_ms must be 1..=60000".into(),
+                    ));
+                }
+                validate_key_input(key, modifiers)
+            }
+            Self::Text { text } => {
+                if text.is_empty() || text.len() > 4_096 {
+                    return Err(CtlError::InvalidParams(
+                        "inject text length must be 1..=4096 bytes".into(),
+                    ));
+                }
+                if text.as_bytes().contains(&0) {
+                    return Err(CtlError::InvalidParams(
+                        "inject text must not contain NUL bytes".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::PointerClick {
+                x,
+                y,
+                button,
+                count,
+                target_id,
+            } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())?;
+                if *count == 0 || *count > 16 {
+                    return Err(CtlError::InvalidParams(
+                        "pointer_click count must be 1..=16".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::PointerDown {
+                x,
+                y,
+                button,
+                target_id,
+            } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())
+            }
+            Self::PointerMove { x, y } => validate_point(*x, *y),
+            Self::PointerUp { x, y, button } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())
+            }
+            Self::PointerHold {
+                x,
+                y,
+                duration_ms,
+                button,
+                target_id,
+            } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())?;
+                if *duration_ms == 0 || *duration_ms > 60_000 {
+                    return Err(CtlError::InvalidParams(
+                        "pointer_hold duration_ms must be 1..=60000".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Scroll { x, y, dx, dy } => {
+                validate_point(*x, *y)?;
+                validate_point(*dx, *dy)
+            }
+            Self::DropFiles {
+                x,
+                y,
+                paths,
+                target_id,
+            } => {
+                validate_point(*x, *y)?;
+                validate_optional_target_id(target_id.as_deref())?;
+                if paths.is_empty() || paths.len() > 64 {
+                    return Err(CtlError::InvalidParams(
+                        "drop_files paths length must be 1..=64".into(),
+                    ));
+                }
+                for p in paths {
+                    validate_artifact_path(p)?;
+                }
+                Ok(())
+            }
+            Self::AudioFixture { path } => validate_artifact_path(path),
+            Self::HardwareKey { key_id, pressed: _ } => {
+                if !is_valid_state_key(key_id) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid hardware key_id '{key_id}'"
+                    )));
+                }
+                Ok(())
+            }
+            Self::AdvanceMs { ms } => {
+                if *ms == 0 || *ms > 3_600_000 {
+                    return Err(CtlError::InvalidParams(
+                        "advance_ms must be 1..=3600000".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Batchable request wrapper for `<surface>.inject` (`CHARTER.md` §9).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InjectBatchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    pub events: Vec<InjectEvent>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl InjectBatchParams {
+    /// Validates optional surface ID and every event in the batch (`1..=256`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref surf) = self.surface
+            && !is_valid_surface_id(surf)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface id '{surf}'"
+            )));
+        }
+        if self.events.is_empty() || self.events.len() > 256 {
+            return Err(CtlError::InvalidParams(
+                "inject events length must be 1..=256".into(),
+            ));
+        }
+        for ev in &self.events {
+            ev.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Shared hardware display draw command for `OwO Terminal` (`600×450` RGB565, `CHARTER.md` §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DrawCmd {
+    Clear {
+        color_rgb565: u16,
+    },
+    FillRect {
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        color_rgb565: u16,
+    },
+    DrawRect {
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        color_rgb565: u16,
+        #[serde(default = "default_one_u8")]
+        stroke_px: u8,
+    },
+    BlitAsset {
+        asset_blake3: String,
+        x: i16,
+        y: i16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_x: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_y: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u16>,
+    },
+    DrawText {
+        x: i16,
+        y: i16,
+        text: String,
+        color_rgb565: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<u8>,
+    },
+    SetBrightness {
+        level: u8,
+    },
+    Present,
+}
+
+impl DrawCmd {
+    /// Validates `DrawCmd` invariants (BLAKE3 digest, non-empty text, stroke/scale >= 1).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        match self {
+            Self::DrawRect { stroke_px, .. } => {
+                if *stroke_px == 0 {
+                    return Err(CtlError::InvalidParams(
+                        "draw_rect stroke_px must be >= 1".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::BlitAsset { asset_blake3, .. } => {
+                if !is_valid_blake3_hex(asset_blake3) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid blit asset_blake3 '{asset_blake3}'"
+                    )));
+                }
+                Ok(())
+            }
+            Self::DrawText { text, scale, .. } => {
+                if text.is_empty() || text.len() > 256 {
+                    return Err(CtlError::InvalidParams(
+                        "draw_text length must be 1..=256 bytes".into(),
+                    ));
+                }
+                if text.as_bytes().contains(&0) {
+                    return Err(CtlError::InvalidParams(
+                        "draw_text must not contain NUL bytes".into(),
+                    ));
+                }
+                if *scale == Some(0) {
+                    return Err(CtlError::InvalidParams(
+                        "draw_text scale must be >= 1".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Clear { .. }
+            | Self::FillRect { .. }
+            | Self::SetBrightness { .. }
+            | Self::Present => Ok(()),
+        }
+    }
+}
+
+/// Shared cross-surface audio command DTO (`CHARTER.md` §5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AudioCmd {
+    PlayCue {
+        cue_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gain: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pack_id: Option<String>,
+    },
+    PlayTone {
+        freq_hz: u16,
+        duration_ms: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gain: Option<f32>,
+    },
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_id: Option<String>,
+    },
+    SetMute {
+        muted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    SetVolume {
+        volume: f32,
+    },
+}
+
+fn validate_unit_gain(value: f32, field: &str) -> Result<(), CtlError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(CtlError::InvalidParams(format!(
+            "audio {field} {value} must be finite and in 0.0..=1.0"
+        )));
+    }
+    Ok(())
+}
+
+impl AudioCmd {
+    /// Validates `AudioCmd` ranges (audible frequency, positive duration, normalized gain/volume).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        match self {
+            Self::PlayCue {
+                cue_id,
+                gain,
+                pack_id,
+            } => {
+                if !is_valid_state_key(cue_id) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid audio cue_id '{cue_id}'"
+                    )));
+                }
+                if let Some(g) = *gain {
+                    validate_unit_gain(g, "gain")?;
+                }
+                if let Some(ref pack) = *pack_id
+                    && !is_valid_audio_pack_id(pack)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid audio pack_id '{pack}'"
+                    )));
+                }
+                Ok(())
+            }
+            Self::PlayTone {
+                freq_hz,
+                duration_ms,
+                gain,
+            } => {
+                if !(20..=20_000).contains(freq_hz) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "audio play_tone freq_hz {freq_hz} outside 20..=20000"
+                    )));
+                }
+                if !(1..=10_000).contains(duration_ms) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "audio play_tone duration_ms {duration_ms} outside 1..=10000"
+                    )));
+                }
+                if let Some(g) = *gain {
+                    validate_unit_gain(g, "gain")?;
+                }
+                Ok(())
+            }
+            Self::Stop { cue_id } => {
+                if let Some(ref cue) = *cue_id
+                    && !is_valid_state_key(cue)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid audio cue_id '{cue}'"
+                    )));
+                }
+                Ok(())
+            }
+            Self::SetMute { reason, .. } => {
+                if let Some(ref r) = *reason {
+                    validate_printable_field(r, "audio set_mute reason", 128)?;
+                }
+                Ok(())
+            }
+            Self::SetVolume { volume } => validate_unit_gain(*volume, "volume"),
+        }
+    }
+}
+
+/// `stream.open` request params negotiating strictly `fd | shm | inband` (`CHARTER.md` §3, §10.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpenParams {
+    pub service_id: String,
+    pub purpose: String,
+    pub transports: Vec<StreamTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_kind: Option<StreamFdKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Alias matching the spec short name `StreamOpen`.
+pub type StreamOpen = StreamOpenParams;
+
+impl StreamOpenParams {
+    /// Validates `stream.open` params, failing closed on smuggled legacy side-socket keys.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        reject_legacy_side_socket_keys(&self.extra, "stream.open")?;
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_state_key(&self.purpose) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid stream purpose '{}'",
+                self.purpose
+            )));
+        }
+        if self.transports.is_empty() || self.transports.len() > 3 {
+            return Err(CtlError::InvalidParams(
+                "stream.open transports length must be 1..=3".into(),
+            ));
+        }
+        for (idx, t) in self.transports.iter().enumerate() {
+            if self.transports[idx + 1..].contains(t) {
+                return Err(CtlError::InvalidParams(format!(
+                    "duplicate stream transport '{}'",
+                    t.as_str()
+                )));
+            }
+        }
+        if self.fd_kind.is_some()
+            && !self
+                .transports
+                .iter()
+                .any(|t| matches!(t, StreamTransport::Fd | StreamTransport::Shm))
+        {
+            return Err(CtlError::InvalidParams(
+                "stream.open fd_kind requires 'fd' or 'shm' in transports".into(),
+            ));
+        }
+        if let Some(bytes) = self.max_bytes
+            && (bytes == 0 || bytes > MAX_SHM_BYTES as u64)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "stream.open max_bytes {bytes} outside 1..={MAX_SHM_BYTES}"
+            )));
+        }
+        validate_optional_concrete_host_id(self.host_id.as_deref())
+    }
+}
+
+/// `stream.open` response result negotiating strictly `fd | shm | inband`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpenResult {
+    pub stream_id: u32,
+    pub transport: StreamTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_kind: Option<StreamFdKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_bytes: Option<u64>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl StreamOpenResult {
+    /// Validates `stream.open` result invariants (`stream_id >= 1`, no legacy side-socket keys,
+    /// consistent `transport`/`fd_kind`/`shm_bytes`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        reject_legacy_side_socket_keys(&self.extra, "stream.open result")?;
+        if self.stream_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "stream.open stream_id must be >= 1".into(),
+            ));
+        }
+        match self.transport {
+            StreamTransport::Inband => {
+                if self.fd_kind.is_some() {
+                    return Err(CtlError::InvalidParams(
+                        "inband stream must not declare fd_kind".into(),
+                    ));
+                }
+                if self.shm_bytes.is_some() {
+                    return Err(CtlError::InvalidParams(
+                        "inband stream must not declare shm_bytes".into(),
+                    ));
+                }
+            }
+            StreamTransport::Shm => {
+                if let Some(kind) = self.fd_kind
+                    && kind != StreamFdKind::Shm
+                {
+                    return Err(CtlError::InvalidParams(
+                        "shm stream fd_kind must be 'shm'".into(),
+                    ));
+                }
+                if let Some(bytes) = self.shm_bytes
+                    && (bytes <= SHM_HEADER_BYTES as u64 || bytes > MAX_SHM_BYTES as u64)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "stream.open shm_bytes {bytes} outside {}..={MAX_SHM_BYTES}",
+                        SHM_HEADER_BYTES + 1
+                    )));
+                }
+            }
+            StreamTransport::Fd => {
+                if self.shm_bytes.is_some() && self.fd_kind != Some(StreamFdKind::Shm) {
+                    return Err(CtlError::InvalidParams(
+                        "fd stream shm_bytes requires fd_kind == 'shm'".into(),
+                    ));
+                }
+                if let Some(bytes) = self.shm_bytes
+                    && (bytes <= SHM_HEADER_BYTES as u64 || bytes > MAX_SHM_BYTES as u64)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "stream.open shm_bytes {bytes} outside {}..={MAX_SHM_BYTES}",
+                        SHM_HEADER_BYTES + 1
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `rpc.cancel` request params for idempotent in-flight request cancellation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcCancelParams {
+    pub target_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Alias matching the spec short name `RpcCancel`.
+pub type RpcCancel = RpcCancelParams;
+
+impl RpcCancelParams {
+    /// Validates `rpc.cancel` params (`target_id >= 1`, bounded printable optional reason).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.target_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "rpc.cancel target_id must be >= 1".into(),
+            ));
+        }
+        if let Some(ref r) = self.reason {
+            validate_printable_field(r, "rpc.cancel reason", 256)?;
+        }
+        Ok(())
+    }
+}
+
+/// `rpc.cancel` response result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcCancelResult {
+    pub target_id: u64,
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_completed: bool,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl RpcCancelResult {
+    /// Validates `rpc.cancel` result (`target_id >= 1`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.target_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "rpc.cancel result target_id must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Open lifecycle state of a v2 [`AsyncOp`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AsyncOpState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Unknown(String),
+}
+
+open_str_enum!(AsyncOpState {
+    Pending => "pending",
+    Running => "running",
+    Succeeded => "succeeded",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+/// Unified v2 asynchronous operation handle with progress, cancellation, artifact result,
+/// and deterministic `(hub_epoch, seq)` ordering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncOp {
+    pub op_id: String,
+    pub service_id: String,
+    pub state: AsyncOpState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancellable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_unix_ms: Option<u64>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl AsyncOp {
+    /// Validates `AsyncOp` identifiers, state, progress percentage, detail length, nested
+    /// artifact/error, and optional `hub_epoch`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        self.state.validate()?;
+        validate_job_progress_fields(
+            &self.op_id,
+            self.progress_pct,
+            self.detail.as_deref(),
+            self.result_ref.as_ref(),
+            self.error.as_ref(),
+        )?;
+        validate_optional_hub_epoch(self.hub_epoch)
     }
 }

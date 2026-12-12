@@ -1,4 +1,4 @@
-//! Canonical `owo-ctl/v1` error codes, wire error objects, and crate error types.
+//! Canonical `owo-ctl` v2 error codes, forward-tolerant wire error objects, and crate error types.
 
 use std::fmt;
 use std::io;
@@ -81,9 +81,8 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Wire error payload returned in failed (`"ok": false`) `owo-ctl/v1` responses.
+/// Wire error payload returned in failed (`"ok": false`) `owo-ctl` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ErrorObject {
     pub code: ErrorCode,
     pub message: String,
@@ -93,6 +92,8 @@ pub struct ErrorObject {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Map<String, Value>>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ErrorObject {
@@ -105,6 +106,7 @@ impl ErrorObject {
             retryable: false,
             approval_id: None,
             data: None,
+            extra: Map::new(),
         }
     }
 
