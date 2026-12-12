@@ -1,0 +1,699 @@
+//! End-to-end integration tests for `owo-ptyd`:
+//! - Independent LaunchAgent host surviving live `owod::hub::HubServer` restarts & `Mux`
+//!   viewer disconnects while preserving active macOS POSIX PTYs & scrollback rings.
+//! - `stream.open` VT100 `SCM_RIGHTS` `socketpair` bidirectional byte stream handoff via `owod`.
+//! - Multi-box SSH/SSM `link_state` with `3s` `CLOCK_UPTIME_RAW` wake grace boundary.
+//! - `ArtifactRef` remote pull via `ssh -O check` ControlMaster probe + `(host_id, sha256)` cache.
+//! - Tier 1 instant and Tier 2/3 Markdown auth handoff hook integration.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use owo_ctl::{
+    ArtifactKind, ArtifactRef, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode,
+    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams,
+    HubDrainingReason, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, StreamFdKind,
+    StreamOpenResult, StreamTransport, connect_verified, read_frame, recv_stream_fd, write_frame,
+};
+use owo_ptyd::{
+    AuthRotationHook, AuthSwitchTier, BoxLinkTracker, CommandOutput, CommandRunner,
+    CreateSessionParams, LinkState, MultiBoxError, PtydConfig, PtydDaemon, PtydService, SERVICE_ID,
+    TransportKind, WAKE_GRACE_WINDOW_MS, build_ssh_session_args, build_ssm_session_args,
+    sha256_bytes,
+};
+use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use serde_json::{Map, Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::AcqRel);
+        let path = std::env::temp_dir().join(format!("op-{tag}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(start_ms),
+        }
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::Acquire)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.advance(u64::try_from(duration.as_millis()).unwrap_or(0));
+    }
+}
+
+fn to_map(val: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+    match val {
+        Value::Object(m) => Ok(m),
+        _ => Err("expected JSON object".into()),
+    }
+}
+
+fn connect_mux_client(sock_path: &Path, name: &str) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+    let (stream, peer) = connect_verified(sock_path, Duration::from_secs(2))?;
+    let mut client = CtlClient::from_stream(stream, peer);
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            instance_id: name.to_owned(),
+            version: "2.0.0".to_owned(),
+            pid: std::process::id(),
+            service_id: None,
+        },
+        capabilities: vec!["streams".to_owned()],
+        features: vec![
+            FEATURE_SCM_RIGHTS.to_owned(),
+            FEATURE_INBAND_STREAMS.to_owned(),
+            FEATURE_RPC_CANCEL.to_owned(),
+        ],
+        required_features: Vec::new(),
+    };
+    let _ = client.handshake(&hello)?;
+    Ok(client)
+}
+
+fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    cond()
+}
+
+fn read_until_contains(stream: &mut UnixStream, needle: &[u8], timeout: Duration) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 4096];
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                collected.extend_from_slice(&buf[..n]);
+                if collected.windows(needle.len()).any(|w| w == needle) {
+                    return Ok(collected);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(format!(
+        "timed out waiting for '{}' in '{}'",
+        String::from_utf8_lossy(needle),
+        String::from_utf8_lossy(&collected)
+    )
+    .into())
+}
+
+fn open_pty_socketpair(
+    client: CtlClient<UnixStream>,
+    session_id: &str,
+) -> Result<(UnixStream, UnixStream, StreamOpenResult), Box<dyn std::error::Error>> {
+    let mut ctl_io = client.into_inner();
+    let req = Envelope::Req {
+        id: 3,
+        method: "stream.open".into(),
+        params: to_map(json!({
+            "service_id": SERVICE_ID,
+            "purpose": format!("pty.{session_id}"),
+            "transports": ["fd"],
+            "fd_kind": "socket"
+        }))?,
+    };
+    write_frame(&mut ctl_io, &req, MAX_FRAME_BYTES)?;
+
+    let res_env = read_frame(&mut ctl_io, MAX_FRAME_BYTES)?;
+    let Envelope::ResOk { result, .. } = res_env else {
+        return Err(format!("expected ResOk for stream.open, got {res_env:?}").into());
+    };
+    let opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(opened.transport, StreamTransport::Fd);
+    assert_eq!(opened.fd_kind, Some(StreamFdKind::Socket));
+
+    let mut tag = [0u8; 4];
+    let (n, fd) = recv_stream_fd(ctl_io.as_raw_fd(), &mut tag, StreamFdKind::Socket)?;
+    assert_eq!(n, 4);
+    assert_eq!(u32::from_be_bytes(tag), opened.stream_id);
+    Ok((ctl_io, UnixStream::from(fd), opened))
+}
+
+#[test]
+fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair() -> TestResult {
+    let dir = ScratchDir::new("live-host")?;
+    let sock_path = dir.path().join("owod.sock");
+    let hub1_dir = dir.path().join("hub1");
+    let hub2_dir = dir.path().join("hub2");
+    let ptyd_dir = dir.path().join("ptyd");
+    fs::create_dir_all(&hub1_dir)?;
+    fs::create_dir_all(&hub2_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+
+    // 1. Start Hub #1 (`owod`) and independent `owo-ptyd` host daemon.
+    let hub1 = MicrokernelHub::open(HubConfig::in_dir(&hub1_dir))?;
+    let mut server1 = HubServer::bind(&sock_path, hub1)?;
+
+    let service = PtydService::open(PtydConfig::in_dir(&ptyd_dir))?;
+    let mut daemon = PtydDaemon::start(sock_path.clone(), service)?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected() && daemon.registration_count() >= 1),
+        "owo-ptyd failed to connect and register with owod #1"
+    );
+
+    // 2. Simulated Mux #1 creates a folder and a real POSIX PTY session inside that folder.
+    let mut mux1 = connect_mux_client(&sock_path, "owo-mux-1")?;
+    let _folder = mux1.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "folder_create",
+            "arguments": { "folder_id": "proj-a", "name": "Project A" }
+        }))?,
+    )?;
+    let created = mux1.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "s-live-1",
+                "title": "shell",
+                "folder_id": "proj-a",
+                "program": "/bin/cat",
+                "cols": 100,
+                "rows": 30
+            }
+        }))?,
+    )?;
+    let original_pid = created
+        .get("child_pid")
+        .and_then(Value::as_u64)
+        .ok_or("missing child_pid")?;
+    assert_eq!(created.get("live"), Some(&Value::Bool(true)));
+
+    // 3. Mux #1 opens a direct VT100 `socketpair` via `owod` `stream.open` and exchanges bytes.
+    let (_mux1_ctl, mut pty_sock_1, _) = open_pty_socketpair(mux1, "s-live-1")?;
+    pty_sock_1.write_all(b"before-restart-ping\n")?;
+    let echoed1 = read_until_contains(&mut pty_sock_1, b"before-restart-ping", Duration::from_secs(3))?;
+    assert!(!echoed1.is_empty());
+
+    // 4. Safe-ungroup folder delete over live `service.call` MUST keep live PTY intact.
+    let mut mux_ops = connect_mux_client(&sock_path, "owo-mux-ops")?;
+    let del_res = mux_ops.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "folder_delete",
+            "arguments": { "folder_id": "proj-a" }
+        }))?,
+    )?;
+    assert_eq!(del_res.get("deleted"), Some(&Value::Bool(true)));
+    assert_eq!(del_res.get("ungrouped_session_ids"), Some(&json!(["s-live-1"])));
+    drop(mux_ops);
+
+    // 5. Drop Mux #1 viewer socket AND gracefully drain + stop Hub #1 (`owod` restart!).
+    drop(pty_sock_1);
+    drop(_mux1_ctl);
+    let _ = server1.drain_and_stop(
+        "2.0.1".into(),
+        HubDrainingReason::SelfUpdate,
+        2_000,
+        50,
+    )?;
+    drop(server1);
+    let _ = fs::remove_file(&sock_path);
+
+    // 6. Start a brand new Hub #2 (`owod`) on `owod.sock`; `owo-ptyd` MUST auto-reconnect!
+    let hub2 = MicrokernelHub::open(HubConfig::in_dir(&hub2_dir))?;
+    let mut server2 = HubServer::bind(&sock_path, hub2)?;
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            daemon.is_connected() && daemon.registration_count() >= 2
+        }),
+        "owo-ptyd failed to reconnect and re-register after owod restart"
+    );
+
+    // 7. Simulated Mux #2 verifies the SAME live PTY child PID survived and re-attaches via `stream.open`.
+    let mut mux2 = connect_mux_client(&sock_path, "owo-mux-2")?;
+    let list_res = mux2.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_list",
+            "arguments": {}
+        }))?,
+    )?;
+    let sessions = list_res
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or("missing sessions array")?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].get("child_pid").and_then(Value::as_u64), Some(original_pid));
+    assert_eq!(sessions[0].get("live"), Some(&Value::Bool(true)));
+    assert_eq!(sessions[0].pointer("/session/folder_id"), None);
+
+    let (_mux2_ctl, mut pty_sock_2, _) = open_pty_socketpair(mux2, "s-live-1")?;
+    // Re-attach replays retained scrollback from before the owod/Mux restart!
+    let replayed = read_until_contains(&mut pty_sock_2, b"before-restart-ping", Duration::from_secs(3))?;
+    assert!(!replayed.is_empty());
+
+    // Live bidirectional VT100 I/O continues on the surviving PTY!
+    pty_sock_2.write_all(b"after-restart-pong\n")?;
+    let echoed2 = read_until_contains(&mut pty_sock_2, b"after-restart-pong", Duration::from_secs(3))?;
+    assert!(!echoed2.is_empty());
+
+    drop(pty_sock_2);
+    drop(_mux2_ctl);
+    daemon.stop();
+    server2.stop();
+    Ok(())
+}
+
+#[test]
+fn multibox_link_state_enforces_3s_clock_uptime_raw_wake_grace() -> TestResult {
+    assert_eq!(WAKE_GRACE_WINDOW_MS, 3_000);
+    let clock = Arc::new(ManualClock::new(50_000));
+    let mut tracker = BoxLinkTracker::new(Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>);
+
+    let ssh_box = tracker.register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
+    let ssm_box = tracker.register_box("cloud-box", TransportKind::Ssm, Some("i-0abc123".into()))?;
+    assert_eq!(ssh_box.link_state, LinkState::Connected);
+    assert_eq!(ssm_box.link_state, LinkState::Connected);
+
+    // Arm 3s wake grace on system resume (`t = 50_000ms`, grace until `53_000ms`).
+    let woken = tracker.on_system_wake();
+    assert_eq!(woken.len(), 2);
+    for b in &woken {
+        assert!(b.in_wake_grace);
+        assert_eq!(b.wake_grace_remaining_ms, 3_000);
+        assert_eq!(b.link_state, LinkState::Reconnecting);
+    }
+
+    // Transient probe failure at +1,000ms and +2,999ms MUST stay grace-protected (NOT disconnected/offline).
+    clock.advance(1_000);
+    let fail_1s = tracker.record_probe_failure("mini", "ControlMaster socket ECONNREFUSED", false)?;
+    assert_eq!(fail_1s.link_state, LinkState::Reconnecting);
+    assert!(fail_1s.in_wake_grace);
+    assert_eq!(fail_1s.wake_grace_remaining_ms, 2_000);
+
+    clock.advance(1_999);
+    let fail_2999 = tracker.get("mini").ok_or("missing mini box")?;
+    assert_eq!(fail_2999.link_state, LinkState::Reconnecting);
+    assert!(fail_2999.in_wake_grace);
+    assert_eq!(fail_2999.wake_grace_remaining_ms, 1);
+
+    // At +3,000ms: wake grace expires and pending failure promotes cleanly to `disconnected`.
+    clock.advance(1);
+    let expired = tracker.get("mini").ok_or("missing mini box")?;
+    assert!(!expired.in_wake_grace);
+    assert_eq!(expired.wake_grace_remaining_ms, 0);
+    assert_eq!(expired.link_state, LinkState::Disconnected);
+
+    // Repeated post-grace failures promote to `offline`; 1-click reconnect + success recovers.
+    let _ = tracker.record_probe_failure("mini", "timeout 2", false)?;
+    let offline = tracker.record_probe_failure("mini", "timeout 3", false)?;
+    assert_eq!(offline.link_state, LinkState::Offline);
+
+    let reconnecting = tracker.begin_reconnect("mini")?;
+    assert_eq!(reconnecting.link_state, LinkState::Reconnecting);
+    let recovered = tracker.record_probe_success("mini")?;
+    assert_eq!(recovered.link_state, LinkState::Connected);
+    assert_eq!(recovered.reconnect_attempts, 0);
+    assert!(recovered.last_error.is_none());
+
+    // Verify hardened SSH/SSM command builders reject option injection.
+    let ssh_args = build_ssh_session_args("dev@mini", Path::new("/tmp/cp/%C"), None)?;
+    assert!(ssh_args.iter().any(|a| a == "BatchMode=yes"));
+    assert!(ssh_args.iter().any(|a| a == "ForwardAgent=no"));
+    assert!(build_ssh_session_args("-oProxyCommand=evil", Path::new("/tmp/cp"), None).is_err());
+
+    let ssm_args = build_ssm_session_args("i-0abc123456")?;
+    assert_eq!(ssm_args, vec!["ssm", "start-session", "--target", "i-0abc123456"]);
+    assert!(build_ssm_session_args("--target=evil").is_err());
+
+    Ok(())
+}
+
+struct MockRunner {
+    check_ok: Mutex<bool>,
+    scp_payload: Mutex<Vec<u8>>,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl MockRunner {
+    fn new(check_ok: bool, scp_payload: Vec<u8>) -> Self {
+        Self {
+            check_ok: Mutex::new(check_ok),
+            scp_payload: Mutex::new(scp_payload),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_check_ok(&self, ok: bool) {
+        if let Ok(mut g) = self.check_ok.lock() {
+            *g = ok;
+        }
+    }
+
+    fn set_payload(&self, bytes: Vec<u8>) {
+        if let Ok(mut g) = self.scp_payload.lock() {
+            *g = bytes;
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().map_or(0, |g| g.len())
+    }
+
+    fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+}
+
+impl CommandRunner for MockRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError> {
+        if let Ok(mut g) = self.calls.lock() {
+            g.push((program.to_owned(), args.to_vec()));
+        }
+        if program == "ssh" {
+            let ok = self.check_ok.lock().is_ok_and(|g| *g);
+            return Ok(CommandOutput {
+                status_code: if ok { 0 } else { 255 },
+                stdout: Vec::new(),
+                stderr: if ok {
+                    b"Master running\n".to_vec()
+                } else {
+                    b"Control socket connect failed\n".to_vec()
+                },
+            });
+        }
+        if program == "scp" {
+            let dest = args
+                .last()
+                .ok_or_else(|| MultiBoxError::InvalidInput("missing scp dest".into()))?;
+            let payload = self
+                .scp_payload
+                .lock()
+                .map_or_else(|_| Vec::new(), |g| g.clone());
+            fs::write(dest, &payload).map_err(|source| MultiBoxError::Io {
+                context: "mock scp write".into(),
+                source,
+            })?;
+            return Ok(CommandOutput {
+                status_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        Err(MultiBoxError::InvalidInput(format!(
+            "unexpected program '{program}'"
+        )))
+    }
+}
+
+#[test]
+fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() -> TestResult {
+    let dir = ScratchDir::new("artifact-pull")?;
+    let payload = b"# Build Report\nAll checks green.\n".to_vec();
+    let expected_sha = sha256_bytes(&payload);
+    // Sanity-check pure-Rust FIPS 180-4 SHA-256 against NIST empty-string & "abc" vectors.
+    assert_eq!(
+        sha256_bytes(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_bytes(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    let runner = Arc::new(MockRunner::new(false, payload.clone()));
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    let mut svc = PtydService::open(cfg)?;
+    let _ = svc
+        .boxes_mut()
+        .register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
+
+    let art = ArtifactRef {
+        artifact_id: "art_report_1".into(),
+        path: "/var/tmp/report.md".into(),
+        mime_type: "text/markdown".into(),
+        byte_len: payload.len() as u64,
+        sha256: expected_sha.clone(),
+        expires_at_unix_ms: None,
+        host_id: Some("mini".into()),
+        kind: Some(ArtifactKind::Blob),
+        extra: Map::new(),
+    };
+
+    // 1. ControlMaster check fails -> fails closed (Unavailable), zero `scp` calls.
+    let err_down = svc
+        .pull_artifact(&art, None)
+        .err()
+        .ok_or("expected ControlMasterUnavailable when ssh -O check fails")?;
+    assert_eq!(err_down.error_code(), ErrorCode::Unavailable);
+    let calls_after_fail = runner.recorded_calls();
+    assert_eq!(calls_after_fail.len(), 1);
+    assert_eq!(calls_after_fail[0].0, "ssh");
+    assert!(calls_after_fail[0].1.windows(2).any(|w| w == ["-O", "check"]));
+
+    // 2. ControlMaster succeeds, but remote bytes are tampered -> SHA-256 mismatch rejected, nothing cached.
+    runner.set_check_ok(true);
+    runner.set_payload(b"tampered-bytes".to_vec());
+    let err_tamper = svc
+        .pull_artifact(&art, None)
+        .err()
+        .ok_or("expected ChecksumMismatch on tampered scp output")?;
+    assert_eq!(err_tamper.error_code(), ErrorCode::InvalidFrame);
+    assert!(svc.store().get_cached_artifact("mini", &expected_sha)?.is_none());
+
+    // 3. Valid remote pull succeeds, writes 0600 cached file, records `(host_id, sha256)` in ptyd.db.
+    runner.set_payload(payload.clone());
+    let pulled = svc.pull_artifact(&art, None)?;
+    assert!(!pulled.cache_hit);
+    assert!(pulled.control_master_checked);
+    assert_eq!(fs::read(&pulled.local_path)?, payload);
+    let mode = fs::symlink_metadata(&pulled.local_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "cached artifact file must be 0600");
+    let calls_before_cache_hit = runner.call_count();
+
+    // 4. Second pull of the same `(host_id, sha256)` serves directly from cache with ZERO ssh/scp calls.
+    let cached = svc.pull_artifact(&art, None)?;
+    assert!(cached.cache_hit);
+    assert!(!cached.control_master_checked);
+    assert_eq!(cached.local_path, pulled.local_path);
+    assert_eq!(
+        runner.call_count(),
+        calls_before_cache_hit,
+        "cache hit must NOT invoke ssh or scp"
+    );
+
+    // 5. Path traversal `ArtifactRef` fails closed before invoking any subprocess.
+    let mut evil = art;
+    evil.path = "/var/tmp/../etc/passwd".into();
+    let err_trav = svc
+        .pull_artifact(&evil, None)
+        .err()
+        .ok_or("expected InvalidParams on path traversal")?;
+    assert_eq!(err_trav.error_code(), ErrorCode::InvalidParams);
+    assert_eq!(runner.call_count(), calls_before_cache_hit);
+
+    Ok(())
+}
+
+type RotationRecord = (String, String, AuthSwitchTier, Vec<PathBuf>);
+
+struct RecordingAuthHook {
+    rotations: Mutex<Vec<RotationRecord>>,
+}
+
+impl RecordingAuthHook {
+    fn new() -> Self {
+        Self {
+            rotations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshots(&self) -> Vec<RotationRecord> {
+        self.rotations
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+}
+
+impl AuthRotationHook for RecordingAuthHook {
+    fn rotate_auth(
+        &self,
+        provider: &str,
+        target_profile: &str,
+        tier: AuthSwitchTier,
+        handoff_files: &[PathBuf],
+    ) -> Result<(), MultiBoxError> {
+        if let Ok(mut g) = self.rotations.lock() {
+            g.push((
+                provider.to_owned(),
+                target_profile.to_owned(),
+                tier,
+                handoff_files.to_vec(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -> TestResult {
+    let dir = ScratchDir::new("auth-handoff")?;
+    let hook = Arc::new(RecordingAuthHook::new());
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.auth_hook = Arc::clone(&hook) as Arc<dyn AuthRotationHook>;
+    let mut svc = PtydService::open(cfg)?;
+
+    // Spawn a Tier 1 (`gh`) session and a Tier 2 (`claude`) session inside a folder.
+    let _ = svc.create_folder("agents", "Agents", 0)?;
+    let gh_view = svc.create_session(CreateSessionParams {
+        session_id: Some("s-gh".into()),
+        title: "gh-session".into(),
+        folder_id: Some("agents".into()),
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: Some("gh".into()),
+        auth_profile: Some("personal".into()),
+        spawn_pty: true,
+    })?;
+    let claude_view = svc.create_session(CreateSessionParams {
+        session_id: Some("s-claude".into()),
+        title: "claude-session".into(),
+        folder_id: Some("agents".into()),
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: Some("claude".into()),
+        auth_profile: Some("personal".into()),
+        spawn_pty: true,
+    })?;
+
+    // Seed scrollback in `s-claude` before handoff.
+    let _ = svc.send_input("s-claude", b"pre-handoff-context\n")?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        svc.read_scrollback("s-claude", None)
+            .is_ok_and(|b| b.windows(19).any(|w| w == b"pre-handoff-context"))
+    }));
+
+    // 1. Tier 1 (`gh`): instant zero-restart switch preserves exact child PID.
+    let t1 = svc.execute_auth_handoff("gh", "work", None)?;
+    assert_eq!(t1.tier, AuthSwitchTier::Tier1Instant);
+    assert_eq!(t1.affected_sessions, vec!["s-gh"]);
+    assert!(t1.restarted_sessions.is_empty());
+    assert!(t1.handoff_files.is_empty());
+    let gh_after = svc.session_view("s-gh")?;
+    assert_eq!(gh_after.child_pid, gh_view.child_pid);
+    assert_eq!(gh_after.session.auth_profile.as_deref(), Some("work"));
+
+    // 2. Tier 2 (`claude`): prompts handoff Markdown, invokes rotation hook, respawns under new
+    // profile, preserves folder + scrollback, and injects resume prompt.
+    let t2 = svc.execute_auth_handoff("claude", "work", None)?;
+    assert_eq!(t2.tier, AuthSwitchTier::Tier2Handoff);
+    assert_eq!(t2.affected_sessions, vec!["s-claude"]);
+    assert_eq!(t2.restarted_sessions, vec!["s-claude"]);
+    assert_eq!(t2.handoff_files.len(), 1);
+    assert!(t2.handoff_files[0].ends_with("handoff-s-claude.md"));
+
+    let claude_after = svc.session_view("s-claude")?;
+    assert!(claude_after.live);
+    assert_ne!(claude_after.child_pid, claude_view.child_pid);
+    assert_eq!(claude_after.session.auth_profile.as_deref(), Some("work"));
+    assert_eq!(claude_after.session.folder_id.as_deref(), Some("agents"));
+
+    // Verify both preserved scrollback and post-respawn resume prompt appear in scrollback.
+    assert!(wait_until(Duration::from_secs(2), || {
+        svc.read_scrollback("s-claude", None).is_ok_and(|b| {
+            let s = String::from_utf8_lossy(&b);
+            s.contains("pre-handoff-context") && s.contains("Auth profile switched to 'work'")
+        })
+    }));
+
+    // Verify Tier 3 override invokes the hook with Tier3Handoff.
+    let t3 = svc.execute_auth_handoff("claude", "enterprise", Some(AuthSwitchTier::Tier3Handoff))?;
+    assert_eq!(t3.tier, AuthSwitchTier::Tier3Handoff);
+
+    let recorded = hook.snapshots();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].2, AuthSwitchTier::Tier1Instant);
+    assert_eq!(recorded[1].2, AuthSwitchTier::Tier2Handoff);
+    assert_eq!(recorded[2].2, AuthSwitchTier::Tier3Handoff);
+
+    Ok(())
+}

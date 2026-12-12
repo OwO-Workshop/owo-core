@@ -1,0 +1,707 @@
+//! Real macOS POSIX PTY host (`posix_openpt` + `TIOCPTYGNAME` + `setsid` + `TIOCSCTTY`),
+//! per-session bounded `4 MiB` / `5,000`-line [`ScrollbackRing`], and bidirectional
+//! `stream.open` VT100 `socketpair` viewer fan-out that survives `OwO Mux` and `owod` restarts.
+
+use std::ffi::CStr;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use owo_ctl::{ErrorCode, PollInterest, set_fd_cloexec, set_nosigpipe, wait_ready};
+
+use crate::ring::{DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, ScrollbackRing};
+
+/// Bounded per-viewer outbound chunk queue so a stalled viewer never blocks PTY output.
+const VIEWER_QUEUE_CAPACITY: usize = 256;
+
+/// PTY master read buffer size (`16 KiB`).
+const PTY_READ_BUF_BYTES: usize = 16 * 1024;
+
+/// PTY error type mapping cleanly to `owo-ctl` [`ErrorCode`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PtyError {
+    InvalidParams(String),
+    Io { context: String, source: io::Error },
+    Exited(String),
+    LockPoisoned,
+}
+
+impl PtyError {
+    /// Maps this error to a canonical `owo-ctl` [`ErrorCode`].
+    #[must_use]
+    pub const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidParams(_) => ErrorCode::InvalidParams,
+            Self::Exited(_) => ErrorCode::Unavailable,
+            Self::Io { .. } | Self::LockPoisoned => ErrorCode::InternalError,
+        }
+    }
+
+    fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for PtyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidParams(msg) => write!(f, "invalid PTY params: {msg}"),
+            Self::Io { context, source } => write!(f, "PTY I/O error ({context}): {source}"),
+            Self::Exited(msg) => write!(f, "PTY session exited: {msg}"),
+            Self::LockPoisoned => write!(f, "PTY internal lock poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for PtyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for spawning a live POSIX PTY child process.
+#[derive(Debug, Clone)]
+pub struct PtySpawnConfig {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub cols: u16,
+    pub rows: u16,
+    pub max_ring_bytes: usize,
+    pub max_ring_lines: usize,
+    pub initial_scrollback: Vec<u8>,
+}
+
+impl Default for PtySpawnConfig {
+    fn default() -> Self {
+        Self {
+            program: "/bin/sh".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            max_ring_bytes: DEFAULT_MAX_RING_BYTES,
+            max_ring_lines: DEFAULT_MAX_RING_LINES,
+            initial_scrollback: Vec::new(),
+        }
+    }
+}
+
+/// Snapshot of live PTY metrics (scrollback bounds & attached viewers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtyMetrics {
+    pub child_pid: u32,
+    pub alive: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub ring_bytes: usize,
+    pub ring_lines: usize,
+    pub evicted_bytes: u64,
+    pub evicted_lines: u64,
+    pub attached_viewers: usize,
+}
+
+struct ViewerChannel {
+    id: u64,
+    tx: SyncSender<Vec<u8>>,
+}
+
+struct OutputState {
+    ring: ScrollbackRing,
+    viewers: Vec<ViewerChannel>,
+}
+
+struct ViewerPumpHandles {
+    id: u64,
+    out_thread: JoinHandle<()>,
+    in_thread: JoinHandle<()>,
+}
+
+/// Live POSIX PTY session owning a detached child process (`setsid`), bounded scrollback ring,
+/// and zero or more attached `stream.open` `socketpair` viewers.
+pub struct LivePtySession {
+    session_id: String,
+    child_pid: u32,
+    child: Mutex<Child>,
+    master_writer: Arc<Mutex<OwnedFd>>,
+    output: Arc<Mutex<OutputState>>,
+    alive: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    size: Mutex<(u16, u16)>,
+    next_viewer_id: AtomicU64,
+    viewer_threads: Mutex<Vec<ViewerPumpHandles>>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
+impl LivePtySession {
+    /// Spawns a new real POSIX PTY child process in its own session (`setsid`) with
+    /// `FD_CLOEXEC` master/slave descriptors and a background reader feeding [`ScrollbackRing`].
+    pub fn spawn(session_id: impl Into<String>, config: &PtySpawnConfig) -> Result<Self, PtyError> {
+        let session_id = session_id.into();
+        if config.program.trim().is_empty() {
+            return Err(PtyError::InvalidParams(
+                "PTY program must not be empty".into(),
+            ));
+        }
+        let cols = config.cols.max(1);
+        let rows = config.rows.max(1);
+
+        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+        let master_read_fd = dup_fd_cloexec(master_fd.as_raw_fd())?;
+
+        let mut cmd = Command::new(&config.program);
+        cmd.args(&config.args);
+        if let Some(ref cwd) = config.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let slave_raw = slave_fd.as_raw_fd();
+        // SAFETY: `pre_exec` executes only async-signal-safe POSIX syscalls (`setsid`, `ioctl`,
+        // `dup2`, `close`) between `fork` and `exec` to attach the child to its controlling PTY.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0 as libc::c_int) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for target_fd in 0..=2 {
+                    if libc::dup2(slave_raw, target_fd) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if slave_raw > 2 {
+                    let _ = libc::close(slave_raw);
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|err| PtyError::io(format!("spawn PTY '{}'", config.program), err))?;
+        let child_pid = child.id();
+
+        // Close parent's copy of the slave PTY so child exit produces prompt EOF on master.
+        drop(slave_fd);
+
+        let mut ring = ScrollbackRing::new(config.max_ring_bytes, config.max_ring_lines);
+        if !config.initial_scrollback.is_empty() {
+            ring.push(&config.initial_scrollback);
+        }
+
+        let master_writer = Arc::new(Mutex::new(master_fd));
+        let output = Arc::new(Mutex::new(OutputState {
+            ring,
+            viewers: Vec::new(),
+        }));
+        let alive = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let output_clone = Arc::clone(&output);
+        let alive_clone = Arc::clone(&alive);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let reader_name = format!("ptyd-read-{child_pid}");
+        let reader_thread = thread::Builder::new()
+            .name(reader_name)
+            .spawn(move || {
+                pty_reader_loop(master_read_fd, output_clone, alive_clone, shutdown_clone);
+            })
+            .map_err(|err| PtyError::io("spawn PTY reader thread", err))?;
+
+        Ok(Self {
+            session_id,
+            child_pid,
+            child: Mutex::new(child),
+            master_writer,
+            output,
+            alive,
+            shutdown,
+            size: Mutex::new((cols, rows)),
+            next_viewer_id: AtomicU64::new(1),
+            viewer_threads: Mutex::new(Vec::new()),
+            reader_thread: Some(reader_thread),
+        })
+    }
+
+    /// Session identifier owning this PTY.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// OS PID of the spawned child process.
+    #[must_use]
+    pub const fn child_pid(&self) -> u32 {
+        self.child_pid
+    }
+
+    /// Returns `true` if the child process has not yet exited and the master PTY is open.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut child) = self.child.lock() {
+            if let Ok(Some(_status)) = child.try_wait() {
+                self.alive.store(false, Ordering::Release);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Writes raw input bytes directly to the PTY master descriptor.
+    pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if !self.is_alive() {
+            return Err(PtyError::Exited(self.session_id.clone()));
+        }
+        let guard = self
+            .master_writer
+            .lock()
+            .map_err(|_| PtyError::LockPoisoned)?;
+        write_all_fd(guard.as_raw_fd(), bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Updates the PTY terminal window size via `ioctl(TIOCSWINSZ)`.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let guard = self
+            .master_writer
+            .lock()
+            .map_err(|_| PtyError::LockPoisoned)?;
+        apply_winsize(guard.as_raw_fd(), cols, rows)?;
+        if let Ok(mut sz) = self.size.lock() {
+            *sz = (cols, rows);
+        }
+        Ok(())
+    }
+
+    /// Returns a contiguous snapshot of the bounded scrollback ring.
+    pub fn scrollback_snapshot(&self) -> Result<Vec<u8>, PtyError> {
+        let guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
+        Ok(guard.ring.snapshot_bytes())
+    }
+
+    /// Returns the trailing `max_lines` logical lines of scrollback.
+    pub fn scrollback_tail(&self, max_lines: usize) -> Result<Vec<u8>, PtyError> {
+        let guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
+        Ok(guard.ring.tail_lines(max_lines))
+    }
+
+    /// Returns current PTY metrics (scrollback usage, evictions, attached viewers, liveness).
+    pub fn metrics(&self) -> Result<PtyMetrics, PtyError> {
+        let (cols, rows) = self.size.lock().map_or((80, 24), |g| *g);
+        let out = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
+        Ok(PtyMetrics {
+            child_pid: self.child_pid,
+            alive: self.is_alive(),
+            cols,
+            rows,
+            ring_bytes: out.ring.len_bytes(),
+            ring_lines: out.ring.len_lines(),
+            evicted_bytes: out.ring.evicted_bytes(),
+            evicted_lines: out.ring.evicted_lines(),
+            attached_viewers: out.viewers.len(),
+        })
+    }
+
+    /// Attaches a `stream.open` `socketpair` FD directly to this live PTY for bidirectional
+    /// raw VT100 I/O, optionally replaying the retained scrollback ring first.
+    ///
+    /// Disconnecting the viewer closes only this `socketpair` and leaves the PTY + scrollback
+    /// ring completely intact.
+    pub fn attach_stream(&self, stream_fd: OwnedFd, replay_scrollback: bool) -> Result<u64, PtyError> {
+        set_fd_cloexec(stream_fd.as_raw_fd())
+            .map_err(|err| PtyError::InvalidParams(format!("set FD_CLOEXEC on stream: {err}")))?;
+        let _ = set_nosigpipe(stream_fd.as_raw_fd());
+
+        let viewer_reader = UnixStream::from(stream_fd);
+        let mut viewer_writer = viewer_reader
+            .try_clone()
+            .map_err(|err| PtyError::io("clone stream socketpair fd", err))?;
+        let _ = viewer_writer.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE_CAPACITY);
+
+        let initial_snapshot = {
+            let mut guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
+            let snap = if replay_scrollback {
+                guard.ring.snapshot_bytes()
+            } else {
+                Vec::new()
+            };
+            guard.viewers.push(ViewerChannel { id: viewer_id, tx });
+            snap
+        };
+
+        let output_for_out = Arc::clone(&self.output);
+        let out_thread = thread::Builder::new()
+            .name(format!("ptyd-vout-{viewer_id}"))
+            .spawn(move || {
+                if !initial_snapshot.is_empty() && viewer_writer.write_all(&initial_snapshot).is_err() {
+                    remove_viewer(&output_for_out, viewer_id);
+                    return;
+                }
+                while let Ok(chunk) = rx.recv() {
+                    if viewer_writer.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+                remove_viewer(&output_for_out, viewer_id);
+            })
+            .map_err(|err| PtyError::io("spawn viewer outbound thread", err))?;
+
+        let master_for_in = Arc::clone(&self.master_writer);
+        let shutdown_for_in = Arc::clone(&self.shutdown);
+        let alive_for_in = Arc::clone(&self.alive);
+        let output_for_in = Arc::clone(&self.output);
+        let in_thread = thread::Builder::new()
+            .name(format!("ptyd-vin-{viewer_id}"))
+            .spawn(move || {
+                viewer_input_loop(
+                    viewer_reader,
+                    master_for_in,
+                    shutdown_for_in,
+                    alive_for_in,
+                );
+                remove_viewer(&output_for_in, viewer_id);
+            })
+            .map_err(|err| PtyError::io("spawn viewer inbound thread", err))?;
+
+        if let Ok(mut list) = self.viewer_threads.lock() {
+            list.retain(|h| !h.out_thread.is_finished() || !h.in_thread.is_finished());
+            list.push(ViewerPumpHandles {
+                id: viewer_id,
+                out_thread,
+                in_thread,
+            });
+        }
+
+        Ok(viewer_id)
+    }
+
+    /// Cleanly terminates the PTY child process and joins I/O threads.
+    pub fn terminate(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+
+        // Drop all viewer outbound channels so outbound writer threads exit immediately.
+        if let Ok(mut guard) = self.output.lock() {
+            guard.viewers.clear();
+        }
+
+        if let Ok(mut child) = self.child.lock() {
+            if matches!(child.try_wait(), Ok(None)) {
+                if let Ok(pid_i32) = i32::try_from(child.id()) {
+                    // SAFETY: `pid_i32` is our live child process group leader from `setsid()`.
+                    unsafe {
+                        let _ = libc::kill(-pid_i32, libc::SIGTERM);
+                        let _ = libc::kill(pid_i32, libc::SIGTERM);
+                    }
+                }
+                for _ in 0..10 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+
+        let handles: Vec<ViewerPumpHandles> = self
+            .viewer_threads
+            .lock()
+            .map(|mut list| list.drain(..).collect())
+            .unwrap_or_default();
+        for h in handles {
+            let _ = h.id;
+            let _ = h.out_thread.join();
+            let _ = h.in_thread.join();
+        }
+    }
+}
+
+impl Drop for LivePtySession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn remove_viewer(output: &Arc<Mutex<OutputState>>, viewer_id: u64) {
+    if let Ok(mut guard) = output.lock() {
+        guard.viewers.retain(|v| v.id != viewer_id);
+    }
+}
+
+fn pty_reader_loop(
+    master_read_fd: OwnedFd,
+    output: Arc<Mutex<OutputState>>,
+    alive: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut buf = [0u8; PTY_READ_BUF_BYTES];
+    let raw_fd = master_read_fd.as_raw_fd();
+
+    while !shutdown.load(Ordering::Acquire) {
+        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
+            Ok(ready) if ready.readable || ready.hangup => {}
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+
+        // SAFETY: `raw_fd` is owned by `master_read_fd` and `buf` is valid writable memory.
+        let n = unsafe {
+            libc::read(
+                raw_fd,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n > 0 {
+            let chunk = &buf[..(n as usize)];
+            if let Ok(mut guard) = output.lock() {
+                guard.ring.push(chunk);
+                guard.viewers.retain(|viewer| {
+                    match viewer.tx.try_send(chunk.to_vec()) {
+                        Ok(()) => true,
+                        Err(TrySendError::Full(_)) => true,
+                        Err(TrySendError::Disconnected(_)) => false,
+                    }
+                });
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                continue;
+            }
+            // Darwin & Linux return `EIO` when the slave side of a PTY closes.
+            break;
+        }
+    }
+
+    alive.store(false, Ordering::Release);
+    if let Ok(mut guard) = output.lock() {
+        guard.viewers.clear();
+    }
+}
+
+fn viewer_input_loop(
+    mut viewer_reader: UnixStream,
+    master_writer: Arc<Mutex<OwnedFd>>,
+    shutdown: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut buf = [0u8; 4096];
+    let raw_fd = viewer_reader.as_raw_fd();
+
+    while !shutdown.load(Ordering::Acquire) && alive.load(Ordering::Acquire) {
+        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
+            Ok(ready) if ready.readable || ready.hangup => {}
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+
+        match viewer_reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Ok(guard) = master_writer.lock() else {
+                    break;
+                };
+                if write_all_fd(guard.as_raw_fd(), &buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn write_all_fd(fd: RawFd, mut data: &[u8]) -> Result<(), PtyError> {
+    while !data.is_empty() {
+        // SAFETY: `fd` is a valid open PTY master descriptor and `data` is readable for `data.len()`.
+        let written = unsafe {
+            libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len())
+        };
+        if written > 0 {
+            data = &data[(written as usize)..];
+        } else if written == 0 {
+            return Err(PtyError::io(
+                "write PTY master",
+                io::Error::new(io::ErrorKind::WriteZero, "zero-byte write to PTY master"),
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PtyError::io("write PTY master", err));
+        }
+    }
+    Ok(())
+}
+
+fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, PtyError> {
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open descriptor with `FD_CLOEXEC` atomically.
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(PtyError::io(
+            "fcntl(F_DUPFD_CLOEXEC)",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `raw` is a fresh non-negative descriptor owned by the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn apply_winsize(master_fd: RawFd, cols: u16, rows: u16) -> Result<(), PtyError> {
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `ws` is a valid initialized `libc::winsize` passed to `TIOCSWINSZ`.
+    let rc = unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws) };
+    if rc != 0 {
+        return Err(PtyError::io(
+            "ioctl(TIOCSWINSZ)",
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Allocates a POSIX PTY `(master, slave)` pair with `FD_CLOEXEC` and initial window size.
+fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), PtyError> {
+    // SAFETY: `posix_openpt` opens a fresh pseudoterminal master device.
+    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    if master_raw < 0 {
+        return Err(PtyError::io("posix_openpt", io::Error::last_os_error()));
+    }
+    // SAFETY: `master_raw` is a freshly opened valid descriptor.
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    set_fd_cloexec(master.as_raw_fd())
+        .map_err(|err| PtyError::InvalidParams(format!("master FD_CLOEXEC: {err}")))?;
+
+    // SAFETY: `master` is a valid PTY master descriptor.
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
+        return Err(PtyError::io("grantpt", io::Error::last_os_error()));
+    }
+    // SAFETY: `master` is a valid PTY master descriptor.
+    if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
+        return Err(PtyError::io("unlockpt", io::Error::last_os_error()));
+    }
+
+    let slave = open_pty_slave(&master)?;
+    apply_winsize(master.as_raw_fd(), cols, rows)?;
+    Ok((master, slave))
+}
+
+#[cfg(target_os = "macos")]
+fn open_pty_slave(master: &OwnedFd) -> Result<OwnedFd, PtyError> {
+    // macOS `TIOCPTYGNAME` writes a NUL-terminated slave device path into a 128-byte buffer
+    // without using the non-thread-safe static buffer of `ptsname(3)`.
+    let mut name_buf = [0 as libc::c_char; 128];
+    // SAFETY: `TIOCPTYGNAME` expects a 128-byte char buffer on Darwin.
+    let rc = unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::c_ulong::from(libc::TIOCPTYGNAME),
+            name_buf.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(PtyError::io(
+            "ioctl(TIOCPTYGNAME)",
+            io::Error::last_os_error(),
+        ));
+    }
+    name_buf[name_buf.len() - 1] = 0;
+    // SAFETY: `name_buf` is guaranteed NUL-terminated above.
+    let slave_cstr = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+    // SAFETY: `slave_cstr` is a valid NUL-terminated device path returned by the kernel.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_cstr.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(PtyError::io("open PTY slave", io::Error::last_os_error()));
+    }
+    // SAFETY: `slave_raw` is a fresh valid descriptor returned by `open(2)`.
+    Ok(unsafe { OwnedFd::from_raw_fd(slave_raw) })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_pty_slave(master: &OwnedFd) -> Result<OwnedFd, PtyError> {
+    let mut name_buf = [0 as libc::c_char; 128];
+    // SAFETY: `ptsname_r` writes a NUL-terminated slave path into `name_buf`.
+    let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+    if rc != 0 {
+        return Err(PtyError::io("ptsname_r", io::Error::from_raw_os_error(rc)));
+    }
+    name_buf[name_buf.len() - 1] = 0;
+    // SAFETY: `name_buf` is guaranteed NUL-terminated above.
+    let slave_cstr = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
+    // SAFETY: `slave_cstr` is a valid NUL-terminated device path returned by `ptsname_r`.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_cstr.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(PtyError::io("open PTY slave", io::Error::last_os_error()));
+    }
+    // SAFETY: `slave_raw` is a fresh valid descriptor returned by `open(2)`.
+    Ok(unsafe { OwnedFd::from_raw_fd(slave_raw) })
+}

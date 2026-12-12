@@ -1,0 +1,1095 @@
+//! Multi-box SSH/SSM transport state (`link_state` + `3s` `CLOCK_UPTIME_RAW` wake grace),
+//! `ArtifactRef` remote pull via `ssh -O check` ControlMaster probe + `(host_id, sha256)` cache,
+//! and Tier 1/2/3 auth handoff hook integration (`CHARTER.md` §10.4–10.5; `v2-master.md` §8, §10).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use owo_ctl::{
+    ArtifactRef, Clock, ErrorCode, RESERVED_HOST_LOCAL, UptimeClock, is_valid_host_id,
+    is_valid_sha256_hex,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{
+    CachedArtifactRecord, DbError, PtydStore, ensure_hardened_dir, harden_regular_file_0600,
+    now_unix_ms,
+};
+
+/// Mandatory macOS sleep/wake resume grace window (`3,000 ms` on `CLOCK_UPTIME_RAW`).
+pub const WAKE_GRACE_WINDOW_MS: u64 = 3_000;
+
+/// Consecutive post-grace failures before transitioning from `disconnected` to `offline`.
+pub const OFFLINE_FAILURE_THRESHOLD: u32 = 3;
+
+static PULL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Orthogonal per-box connection link state published by `owo-ptyd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    Connected,
+    Degraded,
+    Reconnecting,
+    Disconnected,
+    Offline,
+}
+
+/// Transport kind backing a session or host box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    Local,
+    Ssh,
+    Ssm,
+}
+
+impl TransportKind {
+    /// Canonical lowercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ssh => "ssh",
+            Self::Ssm => "ssm",
+        }
+    }
+
+    /// Parses a transport kind string fail-closed.
+    pub fn parse(raw: &str) -> Result<Self, MultiBoxError> {
+        match raw {
+            "local" => Ok(Self::Local),
+            "ssh" => Ok(Self::Ssh),
+            "ssm" => Ok(Self::Ssm),
+            other => Err(MultiBoxError::InvalidInput(format!(
+                "unsupported transport '{other}' (expected local, ssh, or ssm)"
+            ))),
+        }
+    }
+}
+
+/// Error type for multi-box link tracking, `ArtifactRef` remote pull, and auth handoff.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MultiBoxError {
+    InvalidInput(String),
+    NotFound(String),
+    ControlMasterUnavailable {
+        host_id: String,
+        details: String,
+    },
+    TransferFailed {
+        host_id: String,
+        details: String,
+    },
+    ChecksumMismatch {
+        host_id: String,
+        expected: String,
+        actual: String,
+    },
+    AuthHandoffFailed(String),
+    Storage(DbError),
+    Io {
+        context: String,
+        source: io::Error,
+    },
+}
+
+impl MultiBoxError {
+    /// Maps this error to a canonical `owo-ctl` [`ErrorCode`].
+    #[must_use]
+    pub const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidInput(_) | Self::NotFound(_) => ErrorCode::InvalidParams,
+            Self::ControlMasterUnavailable { .. } | Self::TransferFailed { .. } => {
+                ErrorCode::Unavailable
+            }
+            Self::ChecksumMismatch { .. } => ErrorCode::InvalidFrame,
+            Self::AuthHandoffFailed(_) | Self::Io { .. } => ErrorCode::InternalError,
+            Self::Storage(db) => db.error_code(),
+        }
+    }
+
+    fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+impl From<DbError> for MultiBoxError {
+    fn from(value: DbError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+impl fmt::Display for MultiBoxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid multi-box input: {msg}"),
+            Self::NotFound(msg) => write!(f, "multi-box resource not found: {msg}"),
+            Self::ControlMasterUnavailable { host_id, details } => write!(
+                f,
+                "SSH ControlMaster unavailable for host '{host_id}': {details}"
+            ),
+            Self::TransferFailed { host_id, details } => {
+                write!(f, "remote artifact transfer failed for '{host_id}': {details}")
+            }
+            Self::ChecksumMismatch {
+                host_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "artifact SHA-256 mismatch from host '{host_id}': expected {expected}, got {actual}"
+            ),
+            Self::AuthHandoffFailed(msg) => write!(f, "auth handoff failed: {msg}"),
+            Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
+        }
+    }
+}
+
+impl std::error::Error for MultiBoxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(err) => Some(err),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Public snapshot of a tracked host box's link state and wake-grace status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxLinkSnapshot {
+    pub host_id: String,
+    pub transport: TransportKind,
+    pub link_state: LinkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    pub in_wake_grace: bool,
+    pub wake_grace_remaining_ms: u64,
+    pub reconnect_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BoxLinkEntry {
+    host_id: String,
+    transport: TransportKind,
+    link_state: LinkState,
+    ssh_target: Option<String>,
+    last_ok_mono_ms: Option<u64>,
+    grace_until_mono_ms: Option<u64>,
+    pending_grace_failure: Option<(String, bool)>,
+    reconnect_attempts: u32,
+    last_error: Option<String>,
+}
+
+/// Tracks orthogonal per-box `link_state` using monotonic `CLOCK_UPTIME_RAW` ([`Clock`])
+/// with a `3s` sleep/wake resume grace window.
+pub struct BoxLinkTracker {
+    clock: Arc<dyn Clock + Send + Sync>,
+    wake_grace_ms: u64,
+    boxes: BTreeMap<String, BoxLinkEntry>,
+}
+
+impl Default for BoxLinkTracker {
+    fn default() -> Self {
+        Self::new(Arc::new(UptimeClock::new()))
+    }
+}
+
+impl BoxLinkTracker {
+    /// Creates a [`BoxLinkTracker`] with the canonical `3s` (`3,000 ms`) wake grace window.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        Self::with_grace_ms(clock, WAKE_GRACE_WINDOW_MS)
+    }
+
+    /// Creates a [`BoxLinkTracker`] with a configurable wake grace window.
+    #[must_use]
+    pub fn with_grace_ms(clock: Arc<dyn Clock + Send + Sync>, wake_grace_ms: u64) -> Self {
+        let mut tracker = Self {
+            clock,
+            wake_grace_ms,
+            boxes: BTreeMap::new(),
+        };
+        let now = tracker.clock.now_ms();
+        tracker.boxes.insert(
+            RESERVED_HOST_LOCAL.to_owned(),
+            BoxLinkEntry {
+                host_id: RESERVED_HOST_LOCAL.to_owned(),
+                transport: TransportKind::Local,
+                link_state: LinkState::Connected,
+                ssh_target: None,
+                last_ok_mono_ms: Some(now),
+                grace_until_mono_ms: None,
+                pending_grace_failure: None,
+                reconnect_attempts: 0,
+                last_error: None,
+            },
+        );
+        tracker
+    }
+
+    /// Registers or updates a host box with its transport and optional SSH target.
+    pub fn register_box(
+        &mut self,
+        host_id: &str,
+        transport: TransportKind,
+        ssh_target: Option<String>,
+    ) -> Result<BoxLinkSnapshot, MultiBoxError> {
+        validate_box_host_id(host_id)?;
+        if let Some(ref target) = ssh_target {
+            validate_ssh_target(target)?;
+        }
+        let now = self.clock.now_ms();
+        let entry = self
+            .boxes
+            .entry(host_id.to_owned())
+            .or_insert_with(|| BoxLinkEntry {
+                host_id: host_id.to_owned(),
+                transport,
+                link_state: LinkState::Connected,
+                ssh_target: ssh_target.clone(),
+                last_ok_mono_ms: Some(now),
+                grace_until_mono_ms: None,
+                pending_grace_failure: None,
+                reconnect_attempts: 0,
+                last_error: None,
+            });
+        entry.transport = transport;
+        if ssh_target.is_some() {
+            entry.ssh_target = ssh_target;
+        }
+        Ok(snapshot_entry(entry, now))
+    }
+
+    /// Arms the `3s` wake grace window on `CLOCK_UPTIME_RAW` for all remote (`ssh`/`ssm`) boxes.
+    pub fn on_system_wake(&mut self) -> Vec<BoxLinkSnapshot> {
+        let now = self.clock.now_ms();
+        let grace_until = now.saturating_add(self.wake_grace_ms);
+        let mut updated = Vec::new();
+        for entry in self.boxes.values_mut() {
+            if entry.transport == TransportKind::Local {
+                continue;
+            }
+            entry.grace_until_mono_ms = Some(grace_until);
+            if matches!(entry.link_state, LinkState::Connected | LinkState::Degraded) {
+                entry.link_state = LinkState::Reconnecting;
+            }
+            updated.push(snapshot_entry(entry, now));
+        }
+        updated
+    }
+
+    /// Marks a successful probe/heartbeat on `host_id`, transitioning to `connected` and clearing grace/errors.
+    pub fn record_probe_success(&mut self, host_id: &str) -> Result<BoxLinkSnapshot, MultiBoxError> {
+        let now = self.clock.now_ms();
+        let entry = self
+            .boxes
+            .get_mut(host_id)
+            .ok_or_else(|| MultiBoxError::NotFound(format!("host '{host_id}' not registered")))?;
+        entry.link_state = LinkState::Connected;
+        entry.last_ok_mono_ms = Some(now);
+        entry.grace_until_mono_ms = None;
+        entry.pending_grace_failure = None;
+        entry.reconnect_attempts = 0;
+        entry.last_error = None;
+        Ok(snapshot_entry(entry, now))
+    }
+
+    /// Records a probe/link failure for `host_id`.
+    ///
+    /// While `CLOCK_UPTIME_RAW` is strictly inside the `3s` wake grace window, remote boxes
+    /// remain in `reconnecting` (or `degraded`) instead of flapping straight to `disconnected`
+    /// or `offline`. Once the `3s` grace window expires, failures transition cleanly to
+    /// `disconnected` (or `offline` on hard offline / repeated failures).
+    pub fn record_probe_failure(
+        &mut self,
+        host_id: &str,
+        reason: impl Into<String>,
+        hard_offline: bool,
+    ) -> Result<BoxLinkSnapshot, MultiBoxError> {
+        let now = self.clock.now_ms();
+        let reason = reason.into();
+        let entry = self
+            .boxes
+            .get_mut(host_id)
+            .ok_or_else(|| MultiBoxError::NotFound(format!("host '{host_id}' not registered")))?;
+
+        if entry.transport == TransportKind::Local {
+            return Ok(snapshot_entry(entry, now));
+        }
+
+        entry.last_error = Some(reason.clone());
+        let in_grace = entry
+            .grace_until_mono_ms
+            .is_some_and(|until| now < until);
+
+        if in_grace {
+            entry.pending_grace_failure = Some((reason, hard_offline));
+            entry.link_state = if entry.link_state == LinkState::Connected && !hard_offline {
+                LinkState::Degraded
+            } else {
+                LinkState::Reconnecting
+            };
+        } else {
+            entry.grace_until_mono_ms = None;
+            entry.pending_grace_failure = None;
+            entry.reconnect_attempts = entry.reconnect_attempts.saturating_add(1);
+            entry.link_state =
+                if hard_offline || entry.reconnect_attempts >= OFFLINE_FAILURE_THRESHOLD {
+                    LinkState::Offline
+                } else {
+                    LinkState::Disconnected
+                };
+        }
+        Ok(snapshot_entry(entry, now))
+    }
+
+    /// Evaluates elapsed `CLOCK_UPTIME_RAW` time and promotes any expired wake-grace failures
+    /// to `disconnected` / `offline`.
+    pub fn tick(&mut self) -> Vec<BoxLinkSnapshot> {
+        let now = self.clock.now_ms();
+        let mut transitioned = Vec::new();
+        for entry in self.boxes.values_mut() {
+            let Some(until) = entry.grace_until_mono_ms else {
+                continue;
+            };
+            if now < until {
+                continue;
+            }
+            entry.grace_until_mono_ms = None;
+            if let Some((reason, hard_offline)) = entry.pending_grace_failure.take() {
+                entry.last_error = Some(reason);
+                entry.reconnect_attempts = entry.reconnect_attempts.saturating_add(1);
+                entry.link_state =
+                    if hard_offline || entry.reconnect_attempts >= OFFLINE_FAILURE_THRESHOLD {
+                        LinkState::Offline
+                    } else {
+                        LinkState::Disconnected
+                    };
+                transitioned.push(snapshot_entry(entry, now));
+            }
+        }
+        transitioned
+    }
+
+    /// Marks `host_id` as `reconnecting` when an operator triggers 1-click `ptyd.reconnect`.
+    pub fn begin_reconnect(&mut self, host_id: &str) -> Result<BoxLinkSnapshot, MultiBoxError> {
+        let now = self.clock.now_ms();
+        let entry = self
+            .boxes
+            .get_mut(host_id)
+            .ok_or_else(|| MultiBoxError::NotFound(format!("host '{host_id}' not registered")))?;
+        if entry.transport != TransportKind::Local {
+            entry.link_state = LinkState::Reconnecting;
+        }
+        Ok(snapshot_entry(entry, now))
+    }
+
+    /// Returns the snapshot for a single box (evaluating expired grace lazily on read).
+    pub fn get(&mut self, host_id: &str) -> Option<BoxLinkSnapshot> {
+        let _ = self.tick();
+        let now = self.clock.now_ms();
+        self.boxes.get(host_id).map(|e| snapshot_entry(e, now))
+    }
+
+    /// Returns snapshots for all tracked boxes.
+    pub fn list(&mut self) -> Vec<BoxLinkSnapshot> {
+        let _ = self.tick();
+        let now = self.clock.now_ms();
+        self.boxes
+            .values()
+            .map(|e| snapshot_entry(e, now))
+            .collect()
+    }
+}
+
+fn snapshot_entry(entry: &BoxLinkEntry, now_mono_ms: u64) -> BoxLinkSnapshot {
+    let remaining = entry
+        .grace_until_mono_ms
+        .map_or(0, |until| until.saturating_sub(now_mono_ms));
+    BoxLinkSnapshot {
+        host_id: entry.host_id.clone(),
+        transport: entry.transport,
+        link_state: entry.link_state,
+        ssh_target: entry.ssh_target.clone(),
+        in_wake_grace: remaining > 0,
+        wake_grace_remaining_ms: remaining,
+        reconnect_attempts: entry.reconnect_attempts,
+        last_error: entry.last_error.clone(),
+    }
+}
+
+fn validate_box_host_id(host_id: &str) -> Result<(), MultiBoxError> {
+    if host_id == RESERVED_HOST_LOCAL || is_valid_host_id(host_id) {
+        Ok(())
+    } else {
+        Err(MultiBoxError::InvalidInput(format!(
+            "invalid host_id '{host_id}'"
+        )))
+    }
+}
+
+fn validate_ssh_target(target: &str) -> Result<(), MultiBoxError> {
+    if target.is_empty()
+        || target.len() > 256
+        || target.starts_with('-')
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe ssh target '{target}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds hardened OpenSSH ControlMaster argv (`BatchMode=yes`, `ConnectTimeout=5`,
+/// `ServerAliveInterval=10`, `ServerAliveCountMax=3`, `ForwardAgent=no`).
+pub fn build_ssh_session_args(
+    ssh_target: &str,
+    control_path: &Path,
+    remote_cmd: Option<&str>,
+) -> Result<Vec<String>, MultiBoxError> {
+    validate_ssh_target(ssh_target)?;
+    let cp = control_path.to_str().ok_or_else(|| {
+        MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into())
+    })?;
+    let mut args = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=5".into(),
+        "-o".into(),
+        "ServerAliveInterval=10".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "ForwardAgent=no".into(),
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        "ControlPersist=5m".into(),
+        "-o".into(),
+        format!("ControlPath={cp}"),
+        "--".into(),
+        ssh_target.to_owned(),
+    ];
+    if let Some(cmd) = remote_cmd {
+        args.push(cmd.to_owned());
+    }
+    Ok(args)
+}
+
+/// Builds hardened AWS SSM `start-session` argv (rejecting flag injection).
+pub fn build_ssm_session_args(target_instance_id: &str) -> Result<Vec<String>, MultiBoxError> {
+    if target_instance_id.is_empty()
+        || target_instance_id.len() > 128
+        || target_instance_id.starts_with('-')
+        || !target_instance_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe SSM target '{target_instance_id}'"
+        )));
+    }
+    Ok(vec![
+        "ssm".into(),
+        "start-session".into(),
+        "--target".into(),
+        target_instance_id.to_owned(),
+    ])
+}
+
+/// Output captured from a subprocess invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl CommandOutput {
+    /// Returns `true` when the command exited with code `0`.
+    #[must_use]
+    pub const fn success(&self) -> bool {
+        self.status_code == 0
+    }
+}
+
+/// Injectable command runner seam enabling deterministic tests for `ssh -O check` ControlMaster
+/// probes and `scp` artifact transfers without real network/SSH sockets.
+pub trait CommandRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError>;
+}
+
+/// Production [`CommandRunner`] backed by `std::process::Command`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError> {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|err| MultiBoxError::io(format!("spawn '{program}'"), err))?;
+        Ok(CommandOutput {
+            status_code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+}
+
+/// Result of pulling or resolving an [`ArtifactRef`] via [`ArtifactPuller`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPullOutcome {
+    pub artifact: ArtifactRef,
+    pub local_path: PathBuf,
+    pub cache_hit: bool,
+    pub control_master_checked: bool,
+}
+
+/// Pulls remote [`ArtifactRef`] files over an active OpenSSH ControlMaster (`ssh -O check` probe)
+/// and caches verified `0600` artifacts locally under `(host_id, sha256)`.
+pub struct ArtifactPuller {
+    cache_root: PathBuf,
+    control_dir: PathBuf,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl ArtifactPuller {
+    /// Creates an [`ArtifactPuller`] storing cached files in `cache_root` and probing
+    /// OpenSSH ControlMaster sockets in `control_dir`.
+    #[must_use]
+    pub fn new(
+        cache_root: PathBuf,
+        control_dir: PathBuf,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Self {
+        Self {
+            cache_root,
+            control_dir,
+            runner,
+        }
+    }
+
+    /// Resolves `artifact` locally or pulls it from its remote `host_id` after verifying
+    /// `ssh -O check` ControlMaster liveness and SHA-256 integrity, caching under `(host_id, sha256)`.
+    pub fn pull(
+        &self,
+        store: &PtydStore,
+        tracker: &mut BoxLinkTracker,
+        artifact: &ArtifactRef,
+        ssh_target_override: Option<&str>,
+    ) -> Result<ArtifactPullOutcome, MultiBoxError> {
+        artifact
+            .validate()
+            .map_err(|err| MultiBoxError::InvalidInput(format!("invalid ArtifactRef: {err}")))?;
+
+        let host_id = artifact
+            .host_id
+            .as_deref()
+            .unwrap_or(RESERVED_HOST_LOCAL);
+        let expected_sha = artifact.sha256.to_ascii_lowercase();
+        if !is_valid_sha256_hex(&expected_sha) {
+            return Err(MultiBoxError::InvalidInput(format!(
+                "invalid sha256 '{}'",
+                artifact.sha256
+            )));
+        }
+
+        // Local host: verify regular file + SHA-256 directly without SSH.
+        if host_id == RESERVED_HOST_LOCAL {
+            let local_path = PathBuf::from(&artifact.path);
+            let actual = verify_regular_file_sha256(&local_path, host_id, &expected_sha)?;
+            let _ = actual;
+            return Ok(ArtifactPullOutcome {
+                artifact: artifact.clone(),
+                local_path,
+                cache_hit: false,
+                control_master_checked: false,
+            });
+        }
+
+        // 1. Check `(host_id, sha256)` cache in `ptyd.db` + verify on-disk integrity before returning.
+        if let Some(cached) = store.get_cached_artifact(host_id, &expected_sha)? {
+            let cached_path = PathBuf::from(&cached.local_path);
+            if verify_regular_file_sha256(&cached_path, host_id, &expected_sha).is_ok() {
+                harden_regular_file_0600(&cached_path)?;
+                let mut resolved = artifact.clone();
+                resolved.path = cached.local_path;
+                resolved.byte_len = cached.byte_len;
+                return Ok(ArtifactPullOutcome {
+                    artifact: resolved,
+                    local_path: cached_path,
+                    cache_hit: true,
+                    control_master_checked: false,
+                });
+            }
+        }
+
+        // 2. Resolve SSH target and probe active ControlMaster with `ssh -O check`.
+        let ssh_target = match ssh_target_override {
+            Some(t) => t.to_owned(),
+            None => tracker
+                .get(host_id)
+                .and_then(|s| s.ssh_target)
+                .unwrap_or_else(|| host_id.to_owned()),
+        };
+        validate_ssh_target(&ssh_target)?;
+        if artifact.path.starts_with('-') || artifact.path.contains('\0') {
+            return Err(MultiBoxError::InvalidInput(format!(
+                "unsafe remote artifact path '{}'",
+                artifact.path
+            )));
+        }
+
+        let control_path = self.control_dir.join("%C");
+        let cp_str = control_path.to_str().ok_or_else(|| {
+            MultiBoxError::InvalidInput("control_dir must be valid UTF-8".into())
+        })?;
+
+        let check_args = vec![
+            "-O".into(),
+            "check".into(),
+            "-S".into(),
+            cp_str.to_owned(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "--".into(),
+            ssh_target.clone(),
+        ];
+        let check_out = self.runner.run("ssh", &check_args)?;
+        if !check_out.success() {
+            let stderr = String::from_utf8_lossy(&check_out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("ssh -O check exited with status {}", check_out.status_code)
+            } else {
+                stderr
+            };
+            let _ = tracker.record_probe_failure(host_id, detail.clone(), false);
+            return Err(MultiBoxError::ControlMasterUnavailable {
+                host_id: host_id.to_owned(),
+                details: detail,
+            });
+        }
+        let _ = tracker.record_probe_success(host_id);
+
+        // 3. Pull into a `0700` host cache dir staging file via `scp` using the live ControlMaster.
+        let host_cache_dir = ensure_hardened_dir(&self.cache_root.join(host_id))?;
+        let final_path = host_cache_dir.join(&expected_sha);
+        let tmp_seq = PULL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_path = host_cache_dir.join(format!(
+            ".pull-{}.{}.{tmp_seq}.tmp",
+            expected_sha,
+            std::process::id()
+        ));
+        let staging_str = staging_path.to_str().ok_or_else(|| {
+            MultiBoxError::InvalidInput("staging path must be valid UTF-8".into())
+        })?;
+
+        let remote_spec = format!("{ssh_target}:{}", artifact.path);
+        let scp_args = vec![
+            "-o".into(),
+            format!("ControlPath={cp_str}"),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "--".into(),
+            remote_spec,
+            staging_str.to_owned(),
+        ];
+        let scp_out = self.runner.run("scp", &scp_args)?;
+        if !scp_out.success() {
+            let _ = fs::remove_file(&staging_path);
+            let stderr = String::from_utf8_lossy(&scp_out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("scp exited with status {}", scp_out.status_code)
+            } else {
+                stderr
+            };
+            return Err(MultiBoxError::TransferFailed {
+                host_id: host_id.to_owned(),
+                details: detail,
+            });
+        }
+
+        // 4. Verify SHA-256 integrity fail-closed before promoting to `(host_id, sha256)` cache.
+        let verified_len = match verify_regular_file_sha256(&staging_path, host_id, &expected_sha) {
+            Ok(len) => len,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = harden_regular_file_0600(&staging_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err.into());
+        }
+        fs::rename(&staging_path, &final_path).map_err(|err| {
+            let _ = fs::remove_file(&staging_path);
+            MultiBoxError::io(
+                format!(
+                    "promote cached artifact '{}' -> '{}'",
+                    staging_path.display(),
+                    final_path.display()
+                ),
+                err,
+            )
+        })?;
+        harden_regular_file_0600(&final_path)?;
+
+        let final_str = final_path.to_str().ok_or_else(|| {
+            MultiBoxError::InvalidInput("cached artifact path must be valid UTF-8".into())
+        })?;
+        store.put_cached_artifact(&CachedArtifactRecord {
+            host_id: host_id.to_owned(),
+            sha256: expected_sha,
+            artifact_id: artifact.artifact_id.clone(),
+            remote_path: artifact.path.clone(),
+            local_path: final_str.to_owned(),
+            mime_type: artifact.mime_type.clone(),
+            byte_len: verified_len,
+            cached_ts_ms: now_unix_ms(),
+        })?;
+
+        let mut resolved = artifact.clone();
+        resolved.path = final_str.to_owned();
+        resolved.byte_len = verified_len;
+        Ok(ArtifactPullOutcome {
+            artifact: resolved,
+            local_path: final_path,
+            cache_hit: false,
+            control_master_checked: true,
+        })
+    }
+}
+
+/// Auth switch tier per `v2-master.md` §8 (`Tier 1` zero-restart vs `Tier 2/3` handoff flow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthSwitchTier {
+    Tier1Instant,
+    Tier2Handoff,
+    Tier3Handoff,
+}
+
+impl AuthSwitchTier {
+    /// Returns the default switch tier for a known OwO fleet auth provider.
+    #[must_use]
+    pub fn default_for_provider(provider: &str) -> Self {
+        match provider {
+            "gh" | "aws" | "tailscale" => Self::Tier1Instant,
+            "agy" | "gemini" | "claude" | "codex" => Self::Tier2Handoff,
+            _ => Self::Tier3Handoff,
+        }
+    }
+}
+
+/// Injectable auth rotation hook invoked between stopping Tier 2/3 sessions and respawning
+/// them under the rotated account/profile (wired to `owo-authd` in production).
+pub trait AuthRotationHook: Send + Sync {
+    fn rotate_auth(
+        &self,
+        provider: &str,
+        target_profile: &str,
+        tier: AuthSwitchTier,
+        handoff_files: &[PathBuf],
+    ) -> Result<(), MultiBoxError>;
+}
+
+/// Default no-op auth rotation hook used when `owo-authd` has already rotated credentials
+/// or in standalone local runs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAuthRotationHook;
+
+impl AuthRotationHook for NoopAuthRotationHook {
+    fn rotate_auth(
+        &self,
+        _provider: &str,
+        _target_profile: &str,
+        _tier: AuthSwitchTier,
+        _handoff_files: &[PathBuf],
+    ) -> Result<(), MultiBoxError> {
+        Ok(())
+    }
+}
+
+/// Summary of an executed Tier 1 / Tier 2 / Tier 3 auth handoff flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthHandoffReport {
+    pub provider: String,
+    pub target_profile: String,
+    pub tier: AuthSwitchTier,
+    pub affected_sessions: Vec<String>,
+    pub handoff_files: Vec<String>,
+    pub restarted_sessions: Vec<String>,
+}
+
+/// Generates the deterministic handoff Markdown file path (`<scratch_dir>/handoff-<session_id>.md`)
+/// after hardening `scratch_dir` to `0700` and rejecting unsafe session IDs.
+pub fn prepare_handoff_markdown_path(
+    scratch_dir: &Path,
+    session_id: &str,
+) -> Result<PathBuf, MultiBoxError> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || session_id
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        || session_id.contains("..")
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe session_id '{session_id}' for handoff markdown path"
+        )));
+    }
+    let dir = ensure_hardened_dir(scratch_dir)?;
+    Ok(dir.join(format!("handoff-{session_id}.md")))
+}
+
+/// Builds the concise agent handoff write prompt sent via `session.send` prior to Tier 2/3 stop.
+#[must_use]
+pub fn build_handoff_write_prompt(handoff_path: &Path, target_profile: &str) -> String {
+    format!(
+        "Write a concise Markdown handoff summary of current progress and next steps to {} before switching to profile '{}'.\n",
+        handoff_path.display(),
+        target_profile
+    )
+}
+
+/// Builds the concise agent resume prompt sent via `session.send` after Tier 2/3 respawn.
+#[must_use]
+pub fn build_handoff_resume_prompt(handoff_path: &Path, target_profile: &str) -> String {
+    format!(
+        "Auth profile switched to '{}'. Read {} and continue seamlessly.\n",
+        target_profile,
+        handoff_path.display()
+    )
+}
+
+fn verify_regular_file_sha256(
+    path: &Path,
+    host_id: &str,
+    expected_sha256_lower: &str,
+) -> Result<u64, MultiBoxError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                MultiBoxError::Storage(DbError::SymlinkRefused(path.to_path_buf()))
+            } else {
+                MultiBoxError::io(format!("open artifact '{}'", path.display()), err)
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| MultiBoxError::io(format!("fstat artifact '{}'", path.display()), err))?;
+    if !meta.is_file() {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "artifact '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let (actual, byte_len) = sha256_reader(&mut file)?;
+    if actual != expected_sha256_lower {
+        return Err(MultiBoxError::ChecksumMismatch {
+            host_id: host_id.to_owned(),
+            expected: expected_sha256_lower.to_owned(),
+            actual,
+        });
+    }
+    Ok(byte_len)
+}
+
+/// Computes lowercase hex FIPS 180-4 SHA-256 of an in-memory byte slice (zero external deps).
+#[must_use]
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Computes lowercase hex FIPS 180-4 SHA-256 and byte length of an open file.
+pub fn sha256_file(path: &Path) -> Result<(String, u64), MultiBoxError> {
+    let mut file = File::open(path)
+        .map_err(|err| MultiBoxError::io(format!("open '{}' for sha256", path.display()), err))?;
+    sha256_reader(&mut file)
+}
+
+fn sha256_reader<R: Read>(reader: &mut R) -> Result<(String, u64), MultiBoxError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| MultiBoxError::io("read bytes for sha256", err))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hasher.finalize_hex(), total))
+}
+
+/// Minimal pure-Rust FIPS 180-4 SHA-256 implementation (keeps Zone B1 dependency tree minimal).
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
+                0x1f83_d9ab, 0x5be0_cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            let take = need.min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let blk = self.block;
+                self.compress(&blk);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[..64]);
+            self.compress(&blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            for b in &mut self.block[self.block_len..64] {
+                *b = 0;
+            }
+            let blk = self.block;
+            self.compress(&blk);
+            self.block_len = 0;
+        }
+        for b in &mut self.block[self.block_len..56] {
+            *b = 0;
+        }
+        self.block[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let blk = self.block;
+        self.compress(&blk);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            for byte in word.to_be_bytes() {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        hex
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        let (words, _) = block.as_chunks::<4>();
+        for (slot, &chunk) in w.iter_mut().take(16).zip(words.iter()) {
+            *slot = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// Ensures a file mode is strictly `0600` (helper exposed for cache tests).
+pub fn file_mode_octal(path: &Path) -> Result<u32, MultiBoxError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| MultiBoxError::io(format!("stat '{}'", path.display()), err))?;
+    Ok(meta.permissions().mode() & 0o777)
+}
