@@ -78,9 +78,11 @@ impl TamagotchiStats {
         let prev_e = self.energy;
         let prev_xp = self.focus_xp;
 
-        let next_h = (i32::from(self.happiness) + delta_happiness)
+        let next_h = i32::from(self.happiness)
+            .saturating_add(delta_happiness)
             .clamp(i32::from(HAPPINESS_MIN), i32::from(HAPPINESS_MAX)) as u8;
-        let next_e = (i32::from(self.energy) + delta_energy)
+        let next_e = i32::from(self.energy)
+            .saturating_add(delta_energy)
             .clamp(i32::from(ENERGY_MIN), i32::from(ENERGY_MAX)) as u8;
         let next_xp = self.focus_xp.saturating_add(xp_gain);
 

@@ -151,28 +151,4 @@ impl AudioController {
         self.emitted_cmds = self.emitted_cmds.saturating_add(1);
         Some(cmd)
     }
-
-    /// Emits a validated `AudioCmd::PlayTone` iff audio is opted-in and not muted.
-    pub fn play_tone(
-        &mut self,
-        freq_hz: u16,
-        duration_ms: u16,
-        gain: Option<f32>,
-    ) -> Option<AudioCmd> {
-        if self.is_effectively_muted() {
-            self.suppressed_cmds = self.suppressed_cmds.saturating_add(1);
-            return None;
-        }
-        let cmd = AudioCmd::PlayTone {
-            freq_hz,
-            duration_ms,
-            gain: gain.map(|g| g.clamp(0.0, 1.0)),
-        };
-        if cmd.validate().is_err() {
-            self.suppressed_cmds = self.suppressed_cmds.saturating_add(1);
-            return None;
-        }
-        self.emitted_cmds = self.emitted_cmds.saturating_add(1);
-        Some(cmd)
-    }
 }

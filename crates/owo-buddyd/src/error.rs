@@ -15,7 +15,6 @@ pub enum BuddyError {
     InvalidParams(String),
     NotFound(String),
     Conflict(String),
-    Forbidden(String),
     CycleDetected(String),
     SymlinkRefused(PathBuf),
     InsecurePermissions {
@@ -64,7 +63,6 @@ impl BuddyError {
                 ErrorCode::InvalidParams
             }
             Self::Conflict(_) => ErrorCode::Conflict,
-            Self::Forbidden(_) => ErrorCode::Forbidden,
             Self::CycleDetected(_) => ErrorCode::CycleDetected,
             Self::SymlinkRefused(_) | Self::InsecurePermissions { .. } => ErrorCode::Unauthorized,
             Self::SchemaDowngrade { .. } => ErrorCode::UnsupportedVersion,
@@ -124,7 +122,6 @@ impl fmt::Display for BuddyError {
             Self::InvalidParams(msg) => write!(f, "INVALID_PARAMS: {msg}"),
             Self::NotFound(msg) => write!(f, "NOT_FOUND: {msg}"),
             Self::Conflict(msg) => write!(f, "CONFLICT: {msg}"),
-            Self::Forbidden(msg) => write!(f, "FORBIDDEN: {msg}"),
             Self::CycleDetected(msg) => write!(f, "CYCLE_DETECTED: {msg}"),
             Self::SymlinkRefused(path) => {
                 write!(f, "UNAUTHORIZED: refused symlink at '{}'", path.display())

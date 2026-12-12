@@ -240,11 +240,6 @@ impl LocalLlmBrain {
                 .as_ref()
                 .is_some_and(|p| p.is_file())
     }
-
-    #[must_use]
-    pub fn voice_prompt(&self) -> Option<&str> {
-        self.voice_prompt.as_deref()
-    }
 }
 
 impl BuddyBrain for LocalLlmBrain {
@@ -288,9 +283,7 @@ impl BuddyBrain for OffBrain {
 #[derive(Debug)]
 pub struct BuddyBrainRuntime {
     kind: BrainKind,
-    code: CodeBrain,
     local_llm: LocalLlmBrain,
-    off: OffBrain,
     suppressed_self_logs: u64,
     rejected_cycles: u64,
 }
@@ -306,9 +299,7 @@ impl BuddyBrainRuntime {
     pub fn new(kind: BrainKind) -> Self {
         Self {
             kind,
-            code: CodeBrain,
             local_llm: LocalLlmBrain::default(),
-            off: OffBrain,
             suppressed_self_logs: 0,
             rejected_cycles: 0,
         }
@@ -357,11 +348,11 @@ impl BuddyBrainRuntime {
             self.suppressed_self_logs = self.suppressed_self_logs.saturating_add(1);
             return Ok(None);
         }
-        let brain: &dyn BuddyBrain = match self.kind {
-            BrainKind::Code => &self.code,
-            BrainKind::LocalLlm => &self.local_llm,
-            BrainKind::Off => &self.off,
+        let reaction = match self.kind {
+            BrainKind::Code => CodeBrain.react(event),
+            BrainKind::LocalLlm => self.local_llm.react(event),
+            BrainKind::Off => OffBrain.react(event),
         };
-        Ok(brain.react(event))
+        Ok(reaction)
     }
 }

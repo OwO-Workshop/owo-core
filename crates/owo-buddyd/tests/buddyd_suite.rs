@@ -15,10 +15,10 @@ use owo_buddyd::{
     BuddyDb, BuddyError, BuddyMigration, BuddyProfileRow, BuddyService, BuddyServiceConfig,
     CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
     DEBOUNCE_STAGE2_MS, DaemonExitReason, DbVersionRecord, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN,
-    LocalLlmBrain, MiniGameFrame, MiniGameInput, NewLedgerEntry, OffBrain, PackWatcher,
-    PropFsm, TamagotchiStats, blake3_hex, buddy_db_migrations, create_minigame,
-    pre_migration_backup_path, read_sqlite_header_user_version, run_owod_service_loop,
-    should_self_exit, validate_single_file_buddy_dir, verify_png_complete,
+    LocalLlmBrain, MiniGameFrame, MiniGameInput, NewLedgerEntry, OffBrain, PackWatcher, PropFsm,
+    TamagotchiStats, blake3_hex, buddy_db_migrations, compute_hw_asset_blake3, create_minigame,
+    is_pack_watch_path, pre_migration_backup_path, read_sqlite_header_user_version,
+    run_owod_service_loop, should_self_exit, validate_single_file_buddy_dir, verify_png_complete,
 };
 use owo_ctl::{
     AudioCmd, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_RPC_CANCEL,
@@ -172,9 +172,11 @@ fn component_manifest_matches_schema_v2_and_adr_0002() -> Result<(), Box<dyn std
         json!("buddy.db")
     );
     assert_eq!(val["storage"]["sqlite_dbs"][0]["schema_version"], json!(1));
-    assert!(!text.contains("/Users/"));
-    assert!(!text.contains("/Volumes/"));
-    assert!(!text.contains("/opt/homebrew"));
+    assert_eq!(val["doctor"]["checks"][0]["kind"], json!("sqlite_header"));
+    assert_eq!(val["doctor"]["checks"][1]["kind"], json!("mode_check"));
+    assert!(!text.contains(concat!("/", "Users", "/")));
+    assert!(!text.contains(concat!("/", "Volumes", "/")));
+    assert!(!text.contains(concat!("/", "opt", "/homebrew")));
     Ok(())
 }
 
@@ -656,20 +658,34 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
         Some(AudioCmd::SetMute { muted: false, .. })
     ));
 
-    // Activate `hw.display_active == true` -> emits `hw.lease_acquire`, deduplicated `hw.asset_upload`, and `hw.draw`!
+    // Activate `hw.display_active == true` -> emits `hw.lease_acquire` ONLY (never draws with fake lease_id!).
     let hw_on = svc.set_hw_display_active(true, false);
     assert_eq!(hw_on.hw_calls.len(), 1);
     assert_eq!(hw_on.hw_calls[0].action, "lease_acquire");
-    svc.record_hw_lease_acquired(1, "lease_t1_000001".to_owned());
 
+    // Before lease is confirmed, observe_log emits asset_upload (cached) and ZERO fake-lease draw!
+    let (_, pre_lease_push) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert_eq!(pre_lease_push.hw_calls.len(), 1);
+    assert_eq!(pre_lease_push.hw_calls[0].action, "asset_upload");
+    assert_eq!(svc.hw_status().upload_calls, 1);
+    assert_eq!(svc.hw_status().draw_calls, 0);
+
+    // Confirm Tier 1 lease -> subsequent ambient draws reuse the cached BLAKE3 asset AND keep BlitAsset!
+    svc.record_hw_lease_acquired(1, "lease_t1_000001".to_owned());
+    let expected_badge_hash =
+        compute_hw_asset_blake3(16, 16, &[owo_buddyd::rgb8_to_rgb565(255, 106, 92); 256]);
     let (_, hw_push1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    assert_eq!(hw_push1.hw_calls.len(), 2);
-    assert_eq!(hw_push1.hw_calls[0].action, "asset_upload");
-    assert_eq!(hw_push1.hw_calls[1].action, "draw");
+    assert_eq!(hw_push1.hw_calls.len(), 1);
+    assert_eq!(hw_push1.hw_calls[0].action, "draw");
+    let cmds_json = serde_json::to_string(&hw_push1.hw_calls[0].arguments["commands"])?;
+    assert!(
+        cmds_json.contains(&expected_badge_hash),
+        "ambient draw must include BlitAsset with width||height||pixels BLAKE3 digest on draw #2+"
+    );
     assert_eq!(svc.hw_status().upload_calls, 1);
     assert_eq!(svc.hw_status().draw_calls, 1);
 
-    // Second draw reuses cached BLAKE3 asset (0 duplicate uploads!).
+    // Next draw also reuses cached BLAKE3 asset (0 duplicate uploads!).
     let (_, hw_push2) = svc.observe_log_event(&BrainEvent::new("macros", "macro.fired"))?;
     assert_eq!(hw_push2.hw_calls.len(), 1);
     assert_eq!(hw_push2.hw_calls[0].action, "draw");
@@ -902,5 +918,139 @@ fn macos_live_fsevents_watcher_starts_and_stops_cleanly() -> Result<(), Box<dyn 
     assert_eq!(svc.pack_rev(), 1);
     assert!(svc.pack_snapshot().buddies.contains_key("pincer"));
     drop(svc);
+    Ok(())
+}
+
+#[test]
+fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("regressions");
+    let buddy_root = tmp.path().join("buddy");
+    let _ = write_pincer_buddy(&buddy_root, 31)?;
+
+    // Pre-seed equipped_gear in buddy.db and prove BuddyService preserves it across care/events.
+    {
+        let db = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
+        let mut gear = std::collections::BTreeMap::new();
+        gear.insert("hat".to_owned(), "scuba".to_owned());
+        db.upsert_profile(&BuddyProfileRow {
+            buddy_id: "pincer".to_owned(),
+            label: "Pincer".to_owned(),
+            stats: TamagotchiStats {
+                happiness: 80,
+                energy: 80,
+                focus_xp: 10,
+            },
+            equipped_gear: gear,
+            updated_ts_ms: 1,
+        })?;
+        assert!(db.checkpoint_and_close()?);
+    }
+
+    let clock = FakeClock::new(1_000);
+    let (mut svc, source) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root.clone()),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    assert_eq!(svc.equipped_gear().get("hat").map(String::as_str), Some("scuba"));
+
+    // 1. Watcher ignores `buddy.db*` and `db-versions.json` writes (zero FSEvents self-trigger).
+    assert!(!is_pack_watch_path(&buddy_root, &buddy_root.join("buddy.db-wal")));
+    assert!(!is_pack_watch_path(&buddy_root, &buddy_root.join("db-versions.json")));
+    assert!(is_pack_watch_path(
+        &buddy_root,
+        &buddy_root.join("global/buddies/pincer/sheet.png")
+    ));
+    source.push_event(buddy_root.join("buddy.db-wal"));
+    let _ = svc.tick()?;
+    clock.advance(500);
+    let tick_after_db = svc.tick()?;
+    assert!(!tick_after_db.pack_updated);
+
+    // 2. Awake decay ticks cleanly after 10 × 30 s = 300 s (5 minutes).
+    for _ in 0..10 {
+        clock.advance(30_000);
+        let _ = svc.tick()?;
+    }
+    assert_eq!(svc.stats().happiness, 79);
+    assert_eq!(svc.stats().energy, 79);
+
+    // 3. `buddy.care` preserves `equipped_gear` in memory and in `buddy.db`.
+    let mut care_args = Map::new();
+    care_args.insert("action".into(), json!("pet"));
+    let _ = svc.dispatch_action("care", &care_args)?;
+    assert_eq!(svc.equipped_gear().get("hat").map(String::as_str), Some("scuba"));
+
+    // 4. `buddy.animate` unknown slug falls back cleanly without error.
+    let mut anim_args = Map::new();
+    anim_args.insert("animation".into(), json!("nonexistent_pose"));
+    let anim_out = svc.dispatch_action("animate", &anim_args)?;
+    assert_eq!(anim_out.result["requested"], json!("nonexistent_pose"));
+    assert_ne!(anim_out.result["resolved"], json!("nonexistent_pose"));
+
+    // 5. `handle_notify` routes `events.emit` for `config.changed` and `speak.*`, rejects spoofed
+    //    `state.delta`, fails closed on `reaction_depth: 256` / `"bad"`, and handles `hub.draining`.
+    let mut cfg_ev = Map::new();
+    cfg_ev.insert("topic".into(), json!("config.changed"));
+    cfg_ev.insert("payload".into(), json!({"changed_keys": ["display.mode"]}));
+    let cfg_eff = svc.handle_notify("events.emit", &cfg_ev)?;
+    assert!(cfg_eff.refresh_config);
+
+    let mut audio_on = Map::new();
+    audio_on.insert("display.audio".into(), json!(true));
+    let _ = svc.apply_config_map(&audio_on)?;
+    let mut speak_ev = Map::new();
+    speak_ev.insert("topic".into(), json!("speak.state"));
+    speak_ev.insert("payload".into(), json!({"state": "Listening"}));
+    let speak_eff = svc.handle_notify("events.emit", &speak_ev)?;
+    assert!(matches!(
+        speak_eff.audio_cmds.first(),
+        Some(AudioCmd::SetMute { muted: true, .. })
+    ));
+
+    // Spoofed `hw.display_active` from wrong `service_id` must be ignored.
+    let mut spoof = Map::new();
+    spoof.insert("service_id".into(), json!("rogue"));
+    spoof.insert("key".into(), json!("hw.display_active"));
+    spoof.insert("payload".into(), json!({"active": true}));
+    let _ = svc.handle_notify("state.delta", &spoof)?;
+    assert!(!svc.hw_status().hw_display_active);
+
+    // Oversize `reaction_depth: 256` and non-integer `"bad"` fail closed (zero reaction, rejected_cycles increments).
+    let before_cycles = svc.status().rejected_cycles;
+    let mut bad_depth_256 = Map::new();
+    bad_depth_256.insert("service".into(), json!("owod"));
+    bad_depth_256.insert("kind".into(), json!("error"));
+    bad_depth_256.insert("payload".into(), json!({"reaction_depth": 256}));
+    let eff256 = svc.handle_notify("log.record", &bad_depth_256)?;
+    assert!(!eff256.state_dirty);
+    assert_eq!(svc.status().rejected_cycles, before_cycles + 1);
+
+    let mut bad_depth_str = Map::new();
+    bad_depth_str.insert("service".into(), json!("owod"));
+    bad_depth_str.insert("kind".into(), json!("error"));
+    bad_depth_str.insert("payload".into(), json!({"reaction_depth": "one"}));
+    let eff_str = svc.handle_notify("log.record", &bad_depth_str)?;
+    assert!(!eff_str.state_dirty);
+    assert_eq!(svc.status().rejected_cycles, before_cycles + 2);
+
+    // `hub.draining` sets `hub_draining = true`.
+    let drain_eff = svc.handle_notify("hub.draining", &Map::new())?;
+    assert!(drain_eff.hub_draining);
+
+    // 6. `CrabbyJump` `dt_ms == 0` is a pure no-op and `pack_index_state_map` stays `< 4 KiB`.
+    let mut game = create_minigame(CRABBY_JUMP_ID)?;
+    game.reset(7);
+    let zero_step = game.tick(0, 100);
+    assert_eq!(zero_step.frame.tick, 0);
+    let idx_bytes = serde_json::to_vec(&svc.pack_index_state_map()?)?;
+    assert!(idx_bytes.len() < MAX_STATE_PAYLOAD_BYTES);
+
+    // Verify `equipped_gear` persisted intact in `buddy.db` after clean shutdown.
+    let (checkpointed, _) = svc.shutdown_for_boring_mode()?;
+    assert!(checkpointed);
+    let reopen = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
+    let row = reopen.get_profile("pincer")?.ok_or("missing pincer row")?;
+    assert_eq!(row.equipped_gear.get("hat").map(String::as_str), Some("scuba"));
     Ok(())
 }

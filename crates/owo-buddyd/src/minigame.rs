@@ -45,6 +45,8 @@ pub struct MiniGameObstacle {
     pub y: i16,
     pub width: u16,
     pub height: u16,
+    #[serde(default)]
+    pub scored: bool,
 }
 
 /// Compact interactive frame streamed at 30–60 Hz over `stream.open` `shm` (seqlock) and
@@ -135,7 +137,6 @@ pub struct MiniGameStepOutcome {
 /// Tier 2 compiled Rust `MiniGame` trait seam (`CHARTER.md` §5, zero Lua/JS).
 pub trait MiniGame: Send + Sync {
     fn id(&self) -> &'static str;
-    fn title(&self) -> &'static str;
     fn reset(&mut self, seed: u64);
     fn on_input(&mut self, input: MiniGameInput, now_ms: u64) -> MiniGameStepOutcome;
     fn tick(&mut self, dt_ms: u64, now_ms: u64) -> MiniGameStepOutcome;
@@ -214,11 +215,12 @@ impl CrabbyJump {
             self.player_vy = 0;
         }
 
-        // Advance obstacles and score cleared ones.
+        // Advance obstacles and score each cleared obstacle strictly once.
         let mut passed = 0u64;
         for obs in &mut self.obstacles {
             obs.x = obs.x.saturating_sub(OBSTACLE_SPEED_PX);
-            if obs.x + (obs.width as i16) < self.player_x && obs.x + (obs.width as i16) >= self.player_x - OBSTACLE_SPEED_PX {
+            if !obs.scored && obs.x + (obs.width as i16) < self.player_x {
+                obs.scored = true;
                 passed = passed.saturating_add(1);
             }
         }
@@ -235,6 +237,7 @@ impl CrabbyJump {
                 y: 360 - (height as i16),
                 width: 22,
                 height,
+                scored: false,
             });
         }
 
@@ -271,10 +274,6 @@ impl MiniGame for CrabbyJump {
         CRABBY_JUMP_ID
     }
 
-    fn title(&self) -> &'static str {
-        "Crabby Jump"
-    }
-
     fn reset(&mut self, seed: u64) {
         self.tick = 0;
         self.running = true;
@@ -293,11 +292,13 @@ impl MiniGame for CrabbyJump {
         let mut ended = false;
         let mut xp_awarded = 0;
 
+        let mut jumped = false;
         match input {
             MiniGameInput::Jump | MiniGameInput::Action => {
                 if self.running && !self.game_over && self.player_y >= GROUND_Y {
                     self.player_vy = JUMP_IMPULSE;
                     audio_cue = Some("minigame.jump".to_owned());
+                    jumped = true;
                 }
             }
             MiniGameInput::Left => {
@@ -322,7 +323,7 @@ impl MiniGame for CrabbyJump {
             }
         }
 
-        if self.running && !self.game_over && matches!(input, MiniGameInput::Jump | MiniGameInput::Action) {
+        if jumped {
             let (step_cue, step_ended, step_xp) = self.step_physics();
             if audio_cue.is_none() {
                 audio_cue = step_cue;
@@ -340,6 +341,14 @@ impl MiniGame for CrabbyJump {
     }
 
     fn tick(&mut self, dt_ms: u64, _now_ms: u64) -> MiniGameStepOutcome {
+        if dt_ms == 0 || !self.running || self.game_over {
+            return MiniGameStepOutcome {
+                frame: self.render_frame(),
+                audio_cue: None,
+                ended: false,
+                xp_awarded: 0,
+            };
+        }
         // Fixed 33 ms step (~30 Hz), capped to <= 8 steps per call to keep simulation bounded.
         let steps = (dt_ms / 33).clamp(1, 8);
         let mut audio_cue = None;

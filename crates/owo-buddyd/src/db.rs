@@ -279,18 +279,25 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, BuddyError> {
             .map_err(|err| BuddyError::io(format!("mkdir 0700 '{}'", parent.display()), err))?;
     }
 
-    let Some(meta) = ensure_not_symlink(parent)? else {
-        return Err(BuddyError::InvalidParams(format!(
-            "database parent '{}' vanished after creation",
-            parent.display()
-        )));
+    let dir_fd = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(parent)
+    {
+        Ok(f) => f,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(BuddyError::SymlinkRefused(parent.to_path_buf()));
+        }
+        Err(err) => {
+            return Err(BuddyError::io(
+                format!("open dir '{}'", parent.display()),
+                err,
+            ));
+        }
     };
-    if !meta.is_dir() {
-        return Err(BuddyError::InvalidParams(format!(
-            "database parent '{}' is not a directory",
-            parent.display()
-        )));
-    }
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| BuddyError::io(format!("fstat dir '{}'", parent.display()), err))?;
     let expected_uid = current_euid();
     if meta.uid() != expected_uid {
         return Err(BuddyError::InsecurePermissions {
@@ -302,11 +309,6 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, BuddyError> {
         });
     }
     if (meta.mode() & 0o077) != 0 {
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(parent)
-            .map_err(|err| BuddyError::io(format!("open dir '{}'", parent.display()), err))?;
         dir_fd
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|err| BuddyError::io(format!("fchmod 0700 '{}'", parent.display()), err))?;
@@ -498,8 +500,17 @@ fn fsync_file(path: &Path) -> Result<(), BuddyError> {
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), BuddyError> {
-    let file = File::open(dir)
-        .map_err(|err| BuddyError::io(format!("open dir for fsync '{}'", dir.display()), err))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                BuddyError::SymlinkRefused(dir.to_path_buf())
+            } else {
+                BuddyError::io(format!("open dir for fsync '{}'", dir.display()), err)
+            }
+        })?;
     file.sync_all()
         .map_err(|err| BuddyError::io(format!("fsync dir '{}'", dir.display()), err))
 }
@@ -613,7 +624,19 @@ fn update_db_versions_json(
     let versions_path = parent.join(DB_VERSIONS_FILENAME);
     let mut records: BTreeMap<String, DbVersionRecord> =
         if ensure_not_symlink(&versions_path)?.is_some() {
-            let content = fs::read_to_string(&versions_path)
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&versions_path)
+                .map_err(|err| {
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        BuddyError::SymlinkRefused(versions_path.clone())
+                    } else {
+                        BuddyError::io(format!("open '{}'", versions_path.display()), err)
+                    }
+                })?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)
                 .map_err(|err| BuddyError::io(format!("read '{}'", versions_path.display()), err))?;
             serde_json::from_str(&content)
                 .map_err(|err| BuddyError::json(format!("parse '{}'", versions_path.display()), err))?
@@ -625,6 +648,10 @@ fn update_db_versions_json(
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(ToOwned::to_owned);
+    let preserved_extra = records
+        .get(&db_name)
+        .map(|existing| existing.extra.clone())
+        .unwrap_or_default();
 
     records.insert(
         db_name,
@@ -632,7 +659,7 @@ fn update_db_versions_json(
             user_version,
             pre_migration_backup: backup_name,
             updated_ts_ms: now_unix_ms(),
-            extra: Map::new(),
+            extra: preserved_extra,
         },
     );
 
@@ -743,7 +770,24 @@ fn apply_migrations(
     let pre_migration_backup = if current_version > 0 {
         verify_quick_check(conn, db_path)?;
         let bak_path = pre_migration_backup_path(db_path, target_version);
-        if ensure_not_symlink(&bak_path)?.is_none() {
+        let existing_valid = match ensure_not_symlink(&bak_path)? {
+            Some(meta) if meta.is_file() => {
+                harden_regular_file_0600(&bak_path).is_ok()
+                    && read_sqlite_header_user_version(&bak_path)
+                        .is_ok_and(|v| v == current_version)
+                    && open_readonly_connection(&bak_path)
+                        .and_then(|c| verify_quick_check(&c, &bak_path))
+                        .is_ok()
+            }
+            Some(_) => {
+                return Err(BuddyError::InvalidParams(format!(
+                    "pre-migration backup path '{}' is not a regular file",
+                    bak_path.display()
+                )));
+            }
+            None => false,
+        };
+        if !existing_valid {
             atomic_vacuum_into(conn, &bak_path, current_version)?;
         }
         Some(bak_path)
@@ -821,6 +865,22 @@ impl BuddyDb {
         db_path: &Path,
         migrations: &[BuddyMigration],
     ) -> Result<Self, BuddyError> {
+        // Check on-disk SQLite header BEFORE opening RW / setting WAL so newer-schema DBs
+        // are refused fail-closed without mutating bytes on disk.
+        if let Some(target_version) = migrations.iter().map(|m| m.version).max() {
+            if let Some(meta) = ensure_not_symlink(db_path)? {
+                if meta.is_file() && meta.len() >= SQLITE_HEADER_MIN_LEN as u64 {
+                    let header_ver = read_sqlite_header_user_version(db_path)?;
+                    if header_ver > target_version {
+                        return Err(BuddyError::SchemaDowngrade {
+                            db_path: db_path.to_path_buf(),
+                            current_version: header_ver,
+                            supported_version: target_version,
+                        });
+                    }
+                }
+            }
+        }
         let mut conn = open_hardened_connection(db_path)?;
         let migration_outcome = apply_migrations(&mut conn, db_path, migrations)?;
         Ok(Self {
@@ -831,20 +891,8 @@ impl BuddyDb {
     }
 
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
     pub const fn migration_outcome(&self) -> &BuddyMigrationOutcome {
         &self.migration_outcome
-    }
-
-    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` cleanly (used on Boring-mode self-exit).
-    pub fn checkpoint_wal_truncate(&self) -> Result<bool, BuddyError> {
-        let ok = wal_checkpoint_truncate(&self.conn)?;
-        harden_db_and_sidecars(&self.path)?;
-        Ok(ok)
     }
 
     /// Checkpoints WAL (`TRUNCATE`) and closes the SQLite connection cleanly for Boring-mode exit.

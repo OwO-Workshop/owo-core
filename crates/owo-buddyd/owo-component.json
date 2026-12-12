@@ -30,10 +30,10 @@
     "supports_fix": true,
     "checks": [
       {
-        "id": "buddy-bin",
-        "kind": "path_exists",
-        "target_rel": "libexec/owo-buddyd",
-        "fix_hint": "Install or rebuild libexec/owo-buddyd from owo-core-v2."
+        "id": "buddy-db-header",
+        "kind": "sqlite_header",
+        "target_rel": "buddy.db",
+        "fix_hint": "Run owo doctor --fix or owo rollback to repair buddy.db."
       },
       {
         "id": "buddy-db-mode",

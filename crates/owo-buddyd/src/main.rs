@@ -154,9 +154,13 @@ fn run() -> Result<(), BuddyError> {
     }
 
     if should_self_exit(&cli.display_mode) {
-        let clock = Arc::new(UptimeClock::new());
-        let (mut svc, _) = BuddyService::new_manual(cfg, clock)?;
-        let _ = svc.shutdown_for_boring_mode()?;
+        // Keep clean Boring installs at zero disk footprint: only open & checkpoint `buddy.db`
+        // if an existing database is already present on disk.
+        let db_path = cfg.buddy_root.join(owo_buddyd::BUDDY_DB_FILENAME);
+        if db_path.exists() {
+            let db = owo_buddyd::BuddyDb::open(&db_path)?;
+            let _ = db.checkpoint_and_close()?;
+        }
         return Ok(());
     }
 

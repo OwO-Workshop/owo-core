@@ -70,8 +70,8 @@ impl PropFsm {
     }
 
     #[must_use]
-    pub fn id(&self) -> &str {
-        &self.pack.id
+    pub const fn pack(&self) -> &PropPack {
+        &self.pack
     }
 
     #[must_use]

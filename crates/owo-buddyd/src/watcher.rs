@@ -14,12 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use owo_ctl::Clock;
 use owo_packs::{
-    AudioPack, BiomePack, BuddyPersonality, GearPack, PackKind, PackManifest, PropPack, load_pack,
-    validate_png_bytes,
+    AudioPack, BiomePack, BuddyPersonality, GearPack, PackKind, PackManifest, PropPack, PropRef,
+    load_pack, parse_manifest_str, validate_png_bytes,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::brain::validate_voice_prompt;
 use crate::error::BuddyError;
 use crate::hash::blake3_hex;
 
@@ -32,13 +31,11 @@ pub const DEBOUNCE_STAGE2_MS: u64 = 120;
 /// Minimum total debounce window (`80 ms + 120 ms = 200 ms`).
 pub const DEBOUNCE_TOTAL_MS: u64 = DEBOUNCE_STAGE1_MS + DEBOUNCE_STAGE2_MS;
 
-/// Exact 12-byte terminating PNG `IEND` chunk (length=0, type="IEND", CRC32=0xAE426082).
-const PNG_IEND_TRAILER: [u8; 12] = [
-    0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-];
-
 /// Maximum asset file size hashed into the BLAKE3 index (16 MiB).
 const MAX_INDEXED_ASSET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum JSON prop file size when resolving biome `rooms.props` file references (1 MiB).
+const MAX_PROP_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Single validated file entry in the BLAKE3 asset index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +66,10 @@ pub struct PackIndexSnapshot {
     pub audio_packs: BTreeMap<String, AudioPack>,
     pub assets: BTreeMap<String, AssetIndexEntry>,
     pub notices: Vec<PackValidationNotice>,
+    /// Maps relative pack directory -> `(PackKind, pack_id)` for exact LKG lookup.
+    pub dir_to_pack: BTreeMap<String, (PackKind, String)>,
+    /// Maps biome ID -> prop IDs contributed by that biome so biome LKG fallback restores them.
+    pub biome_props: BTreeMap<String, Vec<PropPack>>,
 }
 
 impl Default for PackIndexSnapshot {
@@ -83,6 +84,8 @@ impl Default for PackIndexSnapshot {
             audio_packs: BTreeMap::new(),
             assets: BTreeMap::new(),
             notices: Vec::new(),
+            dir_to_pack: BTreeMap::new(),
+            biome_props: BTreeMap::new(),
         }
     }
 }
@@ -126,14 +129,14 @@ impl FsEventSource for ManualFsEventSource {
 /// Production macOS `CoreServices` `FSEvents` stream watcher (`80 ms` kernel coalescing latency).
 #[cfg(target_os = "macos")]
 pub struct MacOsFsEventsSource {
-    stream: *mut std::ffi::c_void,
-    queue: *mut std::ffi::c_void,
-    channel: Box<FsEventChannel>,
+    stream: std::ptr::NonNull<std::ffi::c_void>,
+    queue: std::ptr::NonNull<std::ffi::c_void>,
+    channel: Arc<FsEventChannel>,
 }
 
 #[cfg(target_os = "macos")]
-// SAFETY: `FSEventStream` is pinned to its serial GCD queue and only stopped/released on `Drop`,
-// while `channel` uses `Mutex<Vec<PathBuf>>`.
+// SAFETY: `FSEventStream` is pinned to its serial GCD queue and stopped/invalidated + barriered
+// via `dispatch_sync_f` on `Drop`; `channel` is shared via `Arc<FsEventChannel>` with `Mutex`.
 unsafe impl Send for MacOsFsEventsSource {}
 
 #[cfg(target_os = "macos")]
@@ -181,6 +184,8 @@ mod fsevents_ffi {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        pub static kCFTypeArrayCallBacks: c_void;
+
         pub fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -220,9 +225,34 @@ mod fsevents_ffi {
             label: *const c_char,
             attr: *const c_void,
         ) -> DispatchQueueRef;
+        pub fn dispatch_sync_f(
+            queue: DispatchQueueRef,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
         pub fn dispatch_release(object: DispatchQueueRef);
     }
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn channel_retain(info: *const std::ffi::c_void) -> *const std::ffi::c_void {
+    if !info.is_null() {
+        // SAFETY: `info` was created by `Arc::into_raw` for `FsEventChannel`.
+        unsafe { Arc::increment_strong_count(info.cast::<FsEventChannel>()) };
+    }
+    info
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn channel_release(info: *const std::ffi::c_void) {
+    if !info.is_null() {
+        // SAFETY: Matches `Arc::into_raw` / `channel_retain` strong count balance.
+        let _ = unsafe { Arc::from_raw(info.cast::<FsEventChannel>()) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn noop_dispatch_barrier(_ctx: *mut std::ffi::c_void) {}
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn fsevents_callback(
@@ -236,8 +266,8 @@ unsafe extern "C" fn fsevents_callback(
     let Some(info_nn) = std::ptr::NonNull::new(client_callback_info.cast::<FsEventChannel>()) else {
         return;
     };
-    // SAFETY: `info_nn` points to the heap-allocated `FsEventChannel` kept alive until after
-    // `FSEventStreamInvalidate` completes in `Drop`.
+    // SAFETY: `FSEventStream` retains an `Arc<FsEventChannel>` via `channel_retain`/`channel_release`
+    // for the entire callback lifetime.
     let channel = unsafe { info_nn.as_ref() };
     let Ok(mut guard) = channel.events.lock() else {
         return;
@@ -273,11 +303,10 @@ impl MacOsFsEventsSource {
                 buddy_root.display()
             ))
         })?;
-        let mut channel = Box::new(FsEventChannel {
+        let channel = Arc::new(FsEventChannel {
             root: buddy_root.to_path_buf(),
             events: Mutex::new(Vec::new()),
         });
-        let info_ptr: *mut std::ffi::c_void = (&raw mut *channel).cast();
 
         let label = CString::new("dev.owo.buddyd.fsevents")
             .map_err(|_| BuddyError::InvalidParams("invalid dispatch queue label".into()))?;
@@ -310,8 +339,15 @@ impl MacOsFsEventsSource {
         }
 
         let values = [cf_str];
-        // SAFETY: `values` holds 1 valid `CFStringRef`.
-        let cf_arr = unsafe { fsevents_ffi::CFArrayCreate(null(), values.as_ptr(), 1, null()) };
+        // SAFETY: `values` holds 1 valid `CFStringRef`; `&kCFTypeArrayCallBacks` retains/releases CF objects.
+        let cf_arr = unsafe {
+            fsevents_ffi::CFArrayCreate(
+                null(),
+                values.as_ptr(),
+                1,
+                &raw const fsevents_ffi::kCFTypeArrayCallBacks,
+            )
+        };
         if cf_arr.is_null() {
             // SAFETY: Cleaning up `cf_str` and `queue_nn` on error path.
             unsafe {
@@ -324,15 +360,20 @@ impl MacOsFsEventsSource {
             });
         }
 
+        // Transfer one `Arc` strong reference into `FSEventStreamContext.info`; `FSEventStreamCreate`
+        // calls `channel_retain` (+1) if it succeeds, so we always balance the seed reference right
+        // after `FSEventStreamCreate`.
+        let info_ptr = Arc::into_raw(Arc::clone(&channel)).cast_mut().cast();
         let mut ctx = fsevents_ffi::FSEventStreamContext {
             version: 0,
             info: info_ptr,
-            retain: None,
-            release: None,
+            retain: Some(channel_retain),
+            release: Some(channel_release),
             copy_description: None,
         };
         let latency_secs = (DEBOUNCE_STAGE1_MS as f64) / 1000.0;
-        // SAFETY: `ctx`, `cf_arr`, and `fsevents_callback` are valid; `FSEventStreamCreate` copies `ctx`.
+        // SAFETY: `ctx`, `cf_arr`, and `fsevents_callback` are valid; `FSEventStreamCreate` copies
+        // `ctx` and invokes `channel_retain` when returning a non-null stream.
         let stream_raw = unsafe {
             fsevents_ffi::FSEventStreamCreate(
                 null(),
@@ -344,8 +385,10 @@ impl MacOsFsEventsSource {
                 fsevents_ffi::FS_EVENT_FLAG_FILE_EVENTS,
             )
         };
-        // SAFETY: `FSEventStreamCreate` retains its own copy of paths; release temporary CF objects.
+        // SAFETY: Drop the seed strong reference we passed via `Arc::into_raw`; the stream owns
+        // its own retained reference (released by `channel_release` on `FSEventStreamRelease`).
         unsafe {
+            let _ = Arc::from_raw(info_ptr.cast::<FsEventChannel>());
             fsevents_ffi::CFRelease(cf_arr);
             fsevents_ffi::CFRelease(cf_str);
         }
@@ -374,8 +417,8 @@ impl MacOsFsEventsSource {
         }
 
         Ok(Self {
-            stream: stream_nn.as_ptr(),
-            queue: queue_nn.as_ptr(),
+            stream: stream_nn,
+            queue: queue_nn,
             channel,
         })
     }
@@ -395,13 +438,18 @@ impl FsEventSource for MacOsFsEventsSource {
 #[cfg(target_os = "macos")]
 impl Drop for MacOsFsEventsSource {
     fn drop(&mut self) {
-        // SAFETY: Stop, invalidate (synchronized with dispatch queue), and release stream BEFORE
-        // `self.channel` drops so `fsevents_callback` can never observe freed memory.
+        // SAFETY: Stop and invalidate stream, barrier on the serial GCD queue so any already-
+        // dequeued callback finishes cleanly, then release the stream and queue.
         unsafe {
-            fsevents_ffi::FSEventStreamStop(self.stream);
-            fsevents_ffi::FSEventStreamInvalidate(self.stream);
-            fsevents_ffi::FSEventStreamRelease(self.stream);
-            fsevents_ffi::dispatch_release(self.queue);
+            fsevents_ffi::FSEventStreamStop(self.stream.as_ptr());
+            fsevents_ffi::FSEventStreamInvalidate(self.stream.as_ptr());
+            fsevents_ffi::dispatch_sync_f(
+                self.queue.as_ptr(),
+                std::ptr::null_mut(),
+                noop_dispatch_barrier,
+            );
+            fsevents_ffi::FSEventStreamRelease(self.stream.as_ptr());
+            fsevents_ffi::dispatch_release(self.queue.as_ptr());
         }
     }
 }
@@ -476,21 +524,6 @@ impl PackWatcher {
         Ok(watcher)
     }
 
-    /// Starts the production macOS `FSEvents` watcher on `buddy_root`.
-    #[cfg(target_os = "macos")]
-    pub fn new_live(
-        buddy_root: PathBuf,
-        clock: Arc<dyn Clock + Send + Sync>,
-    ) -> Result<Self, BuddyError> {
-        let source = MacOsFsEventsSource::start(&buddy_root)?;
-        Self::with_source(buddy_root, clock, Box::new(source))
-    }
-
-    #[must_use]
-    pub fn buddy_root(&self) -> &Path {
-        &self.buddy_root
-    }
-
     #[must_use]
     pub const fn snapshot(&self) -> &PackIndexSnapshot {
         &self.lkg
@@ -511,13 +544,13 @@ impl PackWatcher {
         self.debouncer.is_pending()
     }
 
-    /// Drains pending filesystem events and triggers an atomic rescan once the `80 ms + 120 ms`
-    /// debounce window completes. Returns `Ok(Some(new_pack_rev))` iff a valid update incremented
-    /// `pack_rev`.
+    /// Drains pending filesystem events (ignoring `buddy.db*`, `db-versions.json`, `*.tmp`, and
+    /// `*.bak` so SQLite writes never self-trigger rescans) and runs an atomic rescan once the
+    /// `80 ms + 120 ms` debounce window completes.
     pub fn poll(&mut self) -> Result<Option<u64>, BuddyError> {
         let now_ms = self.clock.now_ms();
         let events = self.source.drain_events();
-        if !events.is_empty() {
+        if events.iter().any(|p| is_pack_watch_path(&self.buddy_root, p)) {
             self.debouncer.record_event(now_ms);
         }
         if self.debouncer.poll_ready(now_ms) {
@@ -532,8 +565,7 @@ impl PackWatcher {
     /// content changes.
     pub fn force_rescan(&mut self) -> Result<Option<u64>, BuddyError> {
         let scan = scan_buddy_root(&self.buddy_root, &self.lkg)?;
-        let had_fallbacks = scan.lkg_fallbacks > 0;
-        if had_fallbacks {
+        if scan.lkg_fallbacks > 0 {
             self.lkg_fallback_count = self.lkg_fallback_count.saturating_add(scan.lkg_fallbacks);
         }
 
@@ -557,14 +589,37 @@ impl PackWatcher {
                 audio_packs: scan.audio_packs,
                 assets: scan.assets,
                 notices: scan.notices,
+                dir_to_pack: scan.dir_to_pack,
+                biome_props: scan.biome_props,
             };
             Ok(Some(next_rev))
         } else {
-            // Update notices (e.g. an invalid edit fell back cleanly to LKG without bumping pack_rev).
             self.lkg.notices = scan.notices;
             Ok(None)
         }
     }
+}
+
+/// Returns `true` iff `path` targets a pack subtree (`global/` or `products/`) and is not a
+/// SQLite database, WAL/SHM sidecar, version ledger, backup, or atomic temp file.
+#[must_use]
+pub fn is_pack_watch_path(buddy_root: &Path, path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name == "buddy.db"
+            || name.starts_with("buddy.db-")
+            || name.starts_with("buddy.db.")
+            || name == "db-versions.json"
+            || name.ends_with(".tmp")
+            || name.ends_with(".bak")
+        {
+            return false;
+        }
+    }
+    if let Ok(rel) = path.strip_prefix(buddy_root) {
+        let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
+        return matches!(first, Some("global" | "products") | None);
+    }
+    true
 }
 
 struct ScanAccumulator {
@@ -575,30 +630,35 @@ struct ScanAccumulator {
     audio_packs: BTreeMap<String, AudioPack>,
     assets: BTreeMap<String, AssetIndexEntry>,
     notices: Vec<PackValidationNotice>,
+    dir_to_pack: BTreeMap<String, (PackKind, String)>,
+    biome_props: BTreeMap<String, Vec<PropPack>>,
     lkg_fallbacks: u64,
     index_blake3: String,
 }
 
-/// Checks raw PNG bytes for complete `IEND` termination AND full `owo-packs` PNG integrity.
+/// Validates PNG bytes fail-closed (signature, CRC32, `IHDR`, `IDAT`, terminating `IEND`, and
+/// `<= 16 MiB` decoded RGBA) via `owo-packs`.
 pub fn verify_png_complete(bytes: &[u8]) -> Result<(), BuddyError> {
-    if bytes.len() < 8 + PNG_IEND_TRAILER.len()
-        || !bytes.ends_with(&PNG_IEND_TRAILER)
-    {
-        return Err(BuddyError::PackValidation(
-            "truncated or incomplete PNG missing terminating IEND chunk".into(),
-        ));
-    }
     let _ = validate_png_bytes(bytes)?;
     Ok(())
 }
 
 /// Enforces strictly 1-file `buddy.json` isolation inside `<buddy_id>/`:
-/// - `buddy.json` must be the ONLY `.json` manifest in the directory
-/// - Zero subdirectories (no overlay folders!)
-/// - Zero cross-buddy references or symlinks
-/// - `voice_prompt <= 280` chars enforced explicitly
-/// - `sheet_path` PNG verified for `IEND` completeness and exact grid dimensions
+/// - `buddy.json` must be the ONLY `.json` manifest in the directory (case-insensitive on APFS)
+/// - Zero subdirectories (no overlay folders)
+/// - Zero non-UTF-8 filenames, zero symlinks, zero cross-buddy references
+/// - `buddy.id` matches directory basename and `voice_prompt <= 280` chars via `owo-packs`
 pub fn validate_single_file_buddy_dir(dir: &Path) -> Result<BuddyPersonality, BuddyError> {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            BuddyError::PackValidation(format!(
+                "buddy directory '{}' has non-UTF-8 name",
+                dir.display()
+            ))
+        })?;
+
     let entries = fs::read_dir(dir)
         .map_err(|err| BuddyError::io(format!("read buddy dir '{}'", dir.display()), err))?;
 
@@ -619,14 +679,14 @@ pub fn validate_single_file_buddy_dir(dir: &Path) -> Result<BuddyPersonality, Bu
                 entry.file_name().to_string_lossy()
             )));
         }
-        if let Some(name) = entry.file_name().to_str() {
-            if name.ends_with(".json") {
-                json_files.push(name.to_owned());
-            }
-            if name.ends_with(".png") {
-                let bytes = read_file_nofollow(&path, MAX_INDEXED_ASSET_BYTES)?;
-                verify_png_complete(&bytes)?;
-            }
+        let name = entry.file_name().into_string().map_err(|_| {
+            BuddyError::PackValidation(format!(
+                "buddy directory '{}' contains non-UTF-8 filename",
+                dir.display()
+            ))
+        })?;
+        if has_ext_ignore_ascii_case(&path, "json") {
+            json_files.push(name);
         }
     }
 
@@ -645,8 +705,11 @@ pub fn validate_single_file_buddy_dir(dir: &Path) -> Result<BuddyPersonality, Bu
             dir.display()
         )));
     };
-    if let Some(ref vp) = buddy.voice_prompt {
-        validate_voice_prompt(vp)?;
+    if buddy.id != dir_name {
+        return Err(BuddyError::PackValidation(format!(
+            "buddy id '{}' must match directory name '{dir_name}'",
+            buddy.id
+        )));
     }
     if buddy.sprite.sheet_path.contains('/') || buddy.sprite.sheet_path.contains("..") {
         return Err(BuddyError::PackValidation(format!(
@@ -666,6 +729,8 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
         audio_packs: BTreeMap::new(),
         assets: BTreeMap::new(),
         notices: Vec::new(),
+        dir_to_pack: BTreeMap::new(),
+        biome_props: BTreeMap::new(),
         lkg_fallbacks: 0,
         index_blake3: String::new(),
     };
@@ -676,123 +741,111 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     }
 
     // 1. `~/.owo/buddy/global/buddies/<id>/` (strictly 1-file buddy.json + local PNG)
-    for dir in list_pack_dirs(&root.join("global").join("buddies")) {
+    for dir in list_pack_dirs(&root.join("global").join("buddies"))? {
         let rel = rel_display(root, &dir);
-        let dir_id = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match validate_single_file_buddy_dir(&dir) {
-            Ok(buddy) => {
+        let result = validate_single_file_buddy_dir(&dir).and_then(|buddy| {
+            let staged = stage_pack_dir_assets(root, &dir, &buddy.id, PackKind::Buddy)?;
+            Ok((buddy, staged))
+        });
+        match result {
+            Ok((buddy, staged)) => {
                 let id = buddy.id.clone();
-                if let Err(err) = index_pack_dir_assets(root, &dir, &id, PackKind::Buddy, &mut acc.assets) {
-                    apply_buddy_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-                } else {
-                    acc.buddies.insert(id, buddy);
-                }
+                acc.assets.extend(staged);
+                acc.dir_to_pack.insert(rel, (PackKind::Buddy, id.clone()));
+                acc.buddies.insert(id, buddy);
             }
-            Err(err) => {
-                apply_buddy_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-            }
+            Err(err) => apply_lkg_fallback(&rel, PackKind::Buddy, err.to_string(), prev_lkg, &mut acc),
         }
     }
 
-    // 2. `~/.owo/buddy/global/props/<id>/` (standalone declarative prop FSM packs)
-    for dir in list_pack_dirs(&root.join("global").join("props")) {
+    // 2. `~/.owo/buddy/global/props/<id>/`
+    for dir in list_pack_dirs(&root.join("global").join("props"))? {
         let rel = rel_display(root, &dir);
-        let dir_id = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match validate_generic_pack_dir(&dir, PackKind::Prop) {
-            Ok(PackManifest::Prop(prop)) => {
+        let result = validate_generic_pack_dir(&dir, PackKind::Prop).and_then(|manifest| {
+            let PackManifest::Prop(prop) = manifest else {
+                return Err(BuddyError::PackValidation("expected owo.prop-pack.v1".into()));
+            };
+            let staged = stage_pack_dir_assets(root, &dir, &prop.id, PackKind::Prop)?;
+            Ok((*prop, staged))
+        });
+        match result {
+            Ok((prop, staged)) => {
                 let id = prop.id.clone();
-                if let Err(err) = index_pack_dir_assets(root, &dir, &id, PackKind::Prop, &mut acc.assets) {
-                    apply_prop_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-                } else {
-                    acc.props.insert(id, *prop);
-                }
+                acc.assets.extend(staged);
+                acc.dir_to_pack.insert(rel, (PackKind::Prop, id.clone()));
+                acc.props.insert(id, prop);
             }
-            Ok(_) => apply_prop_lkg(&dir_id, &rel, "expected owo.prop-pack.v1".into(), prev_lkg, &mut acc),
-            Err(err) => apply_prop_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc),
+            Err(err) => apply_lkg_fallback(&rel, PackKind::Prop, err.to_string(), prev_lkg, &mut acc),
         }
     }
 
-    // 3. `~/.owo/buddy/global/gear/` (supports `<id>/` or `<slot>/<id>/`)
-    for dir in list_nested_pack_dirs(&root.join("global").join("gear"), 2) {
+    // 3. `~/.owo/buddy/global/gear/` (`<id>/` or `<slot>/<id>/`)
+    for dir in list_nested_pack_dirs(&root.join("global").join("gear"), 2)? {
         let rel = rel_display(root, &dir);
-        let dir_id = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match validate_generic_pack_dir(&dir, PackKind::Gear) {
-            Ok(PackManifest::Gear(gear)) => {
+        let result = validate_generic_pack_dir(&dir, PackKind::Gear).and_then(|manifest| {
+            let PackManifest::Gear(gear) = manifest else {
+                return Err(BuddyError::PackValidation("expected owo.gear-pack.v1".into()));
+            };
+            let staged = stage_pack_dir_assets(root, &dir, &gear.id, PackKind::Gear)?;
+            Ok((*gear, staged))
+        });
+        match result {
+            Ok((gear, staged)) => {
                 let id = gear.id.clone();
-                if let Err(err) = index_pack_dir_assets(root, &dir, &id, PackKind::Gear, &mut acc.assets) {
-                    apply_gear_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-                } else {
-                    acc.gear.insert(id, *gear);
-                }
+                acc.assets.extend(staged);
+                acc.dir_to_pack.insert(rel, (PackKind::Gear, id.clone()));
+                acc.gear.insert(id, gear);
             }
-            Ok(_) => apply_gear_lkg(&dir_id, &rel, "expected owo.gear-pack.v1".into(), prev_lkg, &mut acc),
-            Err(err) => apply_gear_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc),
+            Err(err) => apply_lkg_fallback(&rel, PackKind::Gear, err.to_string(), prev_lkg, &mut acc),
         }
     }
 
     // 4. `~/.owo/buddy/global/audio/<id>/`
-    for dir in list_pack_dirs(&root.join("global").join("audio")) {
+    for dir in list_pack_dirs(&root.join("global").join("audio"))? {
         let rel = rel_display(root, &dir);
-        let dir_id = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match validate_generic_pack_dir(&dir, PackKind::Audio) {
-            Ok(PackManifest::Audio(audio)) => {
+        let result = validate_generic_pack_dir(&dir, PackKind::Audio).and_then(|manifest| {
+            let PackManifest::Audio(audio) = manifest else {
+                return Err(BuddyError::PackValidation("expected owo.audio-pack.v1".into()));
+            };
+            let staged = stage_pack_dir_assets(root, &dir, &audio.id, PackKind::Audio)?;
+            Ok((*audio, staged))
+        });
+        match result {
+            Ok((audio, staged)) => {
                 let id = audio.id.clone();
-                if let Err(err) = index_pack_dir_assets(root, &dir, &id, PackKind::Audio, &mut acc.assets) {
-                    apply_audio_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-                } else {
-                    acc.audio_packs.insert(id, *audio);
-                }
+                acc.assets.extend(staged);
+                acc.dir_to_pack.insert(rel, (PackKind::Audio, id.clone()));
+                acc.audio_packs.insert(id, audio);
             }
-            Ok(_) => apply_audio_lkg(&dir_id, &rel, "expected owo.audio-pack.v1".into(), prev_lkg, &mut acc),
-            Err(err) => apply_audio_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc),
+            Err(err) => apply_lkg_fallback(&rel, PackKind::Audio, err.to_string(), prev_lkg, &mut acc),
         }
     }
 
     // 5. `~/.owo/buddy/products/mux/` (biomes under `products/mux/biomes/<id>/` or `products/mux/<id>/`)
-    for dir in list_nested_pack_dirs(&root.join("products").join("mux"), 2) {
+    for dir in list_nested_pack_dirs(&root.join("products").join("mux"), 2)? {
         let rel = rel_display(root, &dir);
-        let dir_id = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match validate_generic_pack_dir(&dir, PackKind::Biome) {
-            Ok(PackManifest::Biome(biome)) => {
+        let result = validate_generic_pack_dir(&dir, PackKind::Biome).and_then(|manifest| {
+            let PackManifest::Biome(biome) = manifest else {
+                return Err(BuddyError::PackValidation("expected owo.biome-pack.v1".into()));
+            };
+            let staged = stage_pack_dir_assets(root, &dir, &biome.id, PackKind::Biome)?;
+            let loaded_props = extract_biome_props(&dir, &biome)?;
+            Ok((*biome, staged, loaded_props))
+        });
+        match result {
+            Ok((biome, staged, loaded_props)) => {
                 let id = biome.id.clone();
-                if let Err(err) = index_pack_dir_assets(root, &dir, &id, PackKind::Biome, &mut acc.assets) {
-                    apply_biome_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc);
-                } else {
-                    // Register any inline props declared in biome.rooms.props as live prop FSMs.
-                    if let Some(ref rooms) = biome.rooms {
-                        if let Some(ref prop_refs) = rooms.props {
-                            for pref in prop_refs {
-                                if let owo_packs::PropRef::Inline(p) = pref {
-                                    acc.props.entry(p.id.clone()).or_insert_with(|| (**p).clone());
-                                }
-                            }
-                        }
-                    }
-                    acc.biomes.insert(id, *biome);
+                acc.assets.extend(staged);
+                for p in &loaded_props {
+                    acc.props.entry(p.id.clone()).or_insert_with(|| p.clone());
                 }
+                if !loaded_props.is_empty() {
+                    acc.biome_props.insert(id.clone(), loaded_props);
+                }
+                acc.dir_to_pack.insert(rel, (PackKind::Biome, id.clone()));
+                acc.biomes.insert(id, biome);
             }
-            Ok(_) => apply_biome_lkg(&dir_id, &rel, "expected owo.biome-pack.v1".into(), prev_lkg, &mut acc),
-            Err(err) => apply_biome_lkg(&dir_id, &rel, err.to_string(), prev_lkg, &mut acc),
+            Err(err) => apply_lkg_fallback(&rel, PackKind::Biome, err.to_string(), prev_lkg, &mut acc),
         }
     }
 
@@ -801,7 +854,6 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
 }
 
 fn validate_generic_pack_dir(dir: &Path, expected_kind: PackKind) -> Result<PackManifest, BuddyError> {
-    verify_all_pngs_in_dir(dir)?;
     let validated = load_pack(dir)?;
     if validated.kind != expected_kind {
         return Err(BuddyError::PackValidation(format!(
@@ -814,143 +866,116 @@ fn validate_generic_pack_dir(dir: &Path, expected_kind: PackKind) -> Result<Pack
     Ok(validated.manifest)
 }
 
-fn verify_all_pngs_in_dir(dir: &Path) -> Result<(), BuddyError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| BuddyError::io(format!("read pack dir '{}'", dir.display()), err))?;
-    for entry_res in entries {
-        let entry = entry_res
-            .map_err(|err| BuddyError::io(format!("iterate pack dir '{}'", dir.display()), err))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| BuddyError::io(format!("lstat '{}'", path.display()), err))?;
-        if meta.file_type().is_symlink() {
-            return Err(BuddyError::SymlinkRefused(path));
+fn extract_biome_props(dir: &Path, biome: &BiomePack) -> Result<Vec<PropPack>, BuddyError> {
+    let mut out = Vec::new();
+    let Some(ref rooms) = biome.rooms else {
+        return Ok(out);
+    };
+    let Some(ref prop_refs) = rooms.props else {
+        return Ok(out);
+    };
+    for pref in prop_refs {
+        match pref {
+            PropRef::Inline(p) => out.push((**p).clone()),
+            PropRef::Path(rel) => {
+                let bytes = read_file_nofollow(&dir.join(rel), MAX_PROP_MANIFEST_BYTES)?;
+                let text = String::from_utf8(bytes).map_err(|err| {
+                    BuddyError::PackValidation(format!("prop '{rel}' is not valid UTF-8: {err}"))
+                })?;
+                if let PackManifest::Prop(p) = parse_manifest_str(&text, false)? {
+                    out.push(*p);
+                }
+            }
         }
-        if meta.is_dir() {
-            verify_all_pngs_in_dir(&path)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("png") {
-            let bytes = read_file_nofollow(&path, MAX_INDEXED_ASSET_BYTES)?;
-            verify_png_complete(&bytes)?;
-        }
     }
-    Ok(())
+    Ok(out)
 }
 
-fn apply_buddy_lkg(
-    dir_id: &str,
-    rel: &str,
+/// Restores the last-known-good pack, its BLAKE3 assets, and (for biomes) its embedded props
+/// whenever an on-disk pack edit fails fail-closed validation.
+fn apply_lkg_fallback(
+    rel_dir: &str,
+    expected_kind: PackKind,
     reason: String,
     prev_lkg: &PackIndexSnapshot,
     acc: &mut ScanAccumulator,
 ) {
     acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel.to_owned(),
+        pack_rel_dir: rel_dir.to_owned(),
         reason,
     });
-    if let Some(prev) = prev_lkg.buddies.get(dir_id) {
-        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
-        acc.buddies.insert(prev.id.clone(), prev.clone());
-        copy_prev_assets(&prev.id, PackKind::Buddy, prev_lkg, &mut acc.assets);
+    let Some((prev_kind, pack_id)) = prev_lkg.dir_to_pack.get(rel_dir) else {
+        return;
+    };
+    if *prev_kind != expected_kind {
+        return;
     }
-}
 
-fn apply_prop_lkg(
-    dir_id: &str,
-    rel: &str,
-    reason: String,
-    prev_lkg: &PackIndexSnapshot,
-    acc: &mut ScanAccumulator,
-) {
-    acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel.to_owned(),
-        reason,
-    });
-    if let Some(prev) = prev_lkg.props.get(dir_id) {
+    let restored = match expected_kind {
+        PackKind::Buddy => prev_lkg.buddies.get(pack_id).map(|v| {
+            acc.buddies.insert(v.id.clone(), v.clone());
+        }),
+        PackKind::Prop => prev_lkg.props.get(pack_id).map(|v| {
+            acc.props.insert(v.id.clone(), v.clone());
+        }),
+        PackKind::Gear => prev_lkg.gear.get(pack_id).map(|v| {
+            acc.gear.insert(v.id.clone(), v.clone());
+        }),
+        PackKind::Audio => prev_lkg.audio_packs.get(pack_id).map(|v| {
+            acc.audio_packs.insert(v.id.clone(), v.clone());
+        }),
+        PackKind::Biome => prev_lkg.biomes.get(pack_id).map(|v| {
+            acc.biomes.insert(v.id.clone(), v.clone());
+            if let Some(bprops) = prev_lkg.biome_props.get(pack_id) {
+                for p in bprops {
+                    acc.props.entry(p.id.clone()).or_insert_with(|| p.clone());
+                }
+                acc.biome_props.insert(pack_id.clone(), bprops.clone());
+            }
+        }),
+        PackKind::Sprite => None,
+    };
+
+    if restored.is_some() {
         acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
-        acc.props.insert(prev.id.clone(), prev.clone());
-        copy_prev_assets(&prev.id, PackKind::Prop, prev_lkg, &mut acc.assets);
-    }
-}
-
-fn apply_gear_lkg(
-    dir_id: &str,
-    rel: &str,
-    reason: String,
-    prev_lkg: &PackIndexSnapshot,
-    acc: &mut ScanAccumulator,
-) {
-    acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel.to_owned(),
-        reason,
-    });
-    if let Some(prev) = prev_lkg.gear.get(dir_id) {
-        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
-        acc.gear.insert(prev.id.clone(), prev.clone());
-        copy_prev_assets(&prev.id, PackKind::Gear, prev_lkg, &mut acc.assets);
-    }
-}
-
-fn apply_audio_lkg(
-    dir_id: &str,
-    rel: &str,
-    reason: String,
-    prev_lkg: &PackIndexSnapshot,
-    acc: &mut ScanAccumulator,
-) {
-    acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel.to_owned(),
-        reason,
-    });
-    if let Some(prev) = prev_lkg.audio_packs.get(dir_id) {
-        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
-        acc.audio_packs.insert(prev.id.clone(), prev.clone());
-        copy_prev_assets(&prev.id, PackKind::Audio, prev_lkg, &mut acc.assets);
-    }
-}
-
-fn apply_biome_lkg(
-    dir_id: &str,
-    rel: &str,
-    reason: String,
-    prev_lkg: &PackIndexSnapshot,
-    acc: &mut ScanAccumulator,
-) {
-    acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel.to_owned(),
-        reason,
-    });
-    if let Some(prev) = prev_lkg.biomes.get(dir_id) {
-        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
-        acc.biomes.insert(prev.id.clone(), prev.clone());
-        copy_prev_assets(&prev.id, PackKind::Biome, prev_lkg, &mut acc.assets);
-    }
-}
-
-fn copy_prev_assets(
-    pack_id: &str,
-    kind: PackKind,
-    prev_lkg: &PackIndexSnapshot,
-    dst: &mut BTreeMap<String, AssetIndexEntry>,
-) {
-    for (k, entry) in &prev_lkg.assets {
-        if entry.pack_id == pack_id && entry.pack_kind == kind {
-            dst.insert(k.clone(), entry.clone());
+        acc.dir_to_pack
+            .insert(rel_dir.to_owned(), (expected_kind, pack_id.clone()));
+        for (k, entry) in &prev_lkg.assets {
+            if entry.pack_id == *pack_id && entry.pack_kind == expected_kind {
+                acc.assets.insert(k.clone(), entry.clone());
+            }
         }
     }
 }
 
-fn index_pack_dir_assets(
+/// Validates every PNG (including unreferenced ones, case-insensitively) and computes BLAKE3
+/// digests in a single atomic staging pass. Never mutates `acc.assets` on error.
+fn stage_pack_dir_assets(
     buddy_root: &Path,
     dir: &Path,
     pack_id: &str,
     pack_kind: PackKind,
-    assets: &mut BTreeMap<String, AssetIndexEntry>,
+) -> Result<BTreeMap<String, AssetIndexEntry>, BuddyError> {
+    let mut staged = BTreeMap::new();
+    stage_pack_dir_assets_rec(buddy_root, dir, pack_id, pack_kind, &mut staged)?;
+    Ok(staged)
+}
+
+fn stage_pack_dir_assets_rec(
+    buddy_root: &Path,
+    dir: &Path,
+    pack_id: &str,
+    pack_kind: PackKind,
+    staged: &mut BTreeMap<String, AssetIndexEntry>,
 ) -> Result<(), BuddyError> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+    let mut entries = Vec::new();
+    for entry_res in fs::read_dir(dir)
         .map_err(|err| BuddyError::io(format!("read dir '{}'", dir.display()), err))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
+    {
+        let entry = entry_res
+            .map_err(|err| BuddyError::io(format!("iterate dir '{}'", dir.display()), err))?;
+        entries.push(entry.path());
+    }
     entries.sort();
 
     for path in entries {
@@ -960,12 +985,15 @@ fn index_pack_dir_assets(
             return Err(BuddyError::SymlinkRefused(path));
         }
         if meta.is_dir() {
-            index_pack_dir_assets(buddy_root, &path, pack_id, pack_kind, assets)?;
+            stage_pack_dir_assets_rec(buddy_root, &path, pack_id, pack_kind, staged)?;
         } else if meta.is_file() {
             let bytes = read_file_nofollow(&path, MAX_INDEXED_ASSET_BYTES)?;
+            if has_ext_ignore_ascii_case(&path, "png") {
+                verify_png_complete(&bytes)?;
+            }
             let rel_path = rel_display(buddy_root, &path);
             let digest = blake3_hex(&bytes);
-            assets.insert(
+            staged.insert(
                 rel_path.clone(),
                 AssetIndexEntry {
                     rel_path,
@@ -992,7 +1020,7 @@ fn compute_index_digest(assets: &BTreeMap<String, AssetIndexEntry>) -> String {
 }
 
 fn read_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BuddyError> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
@@ -1012,54 +1040,71 @@ fn read_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BuddyErr
             path.display()
         )));
     }
-    let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if len > max_bytes {
+    let meta_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if meta_len > max_bytes {
         return Err(BuddyError::PackValidation(format!(
             "'{}' exceeds maximum indexed asset size {max_bytes}",
             path.display()
         )));
     }
-    let mut buf = Vec::with_capacity(len);
-    file.read_to_end(&mut buf)
+    // Bound reads strictly to `max_bytes + 1` to defend against TOCTOU concurrent file growth.
+    let mut buf = Vec::with_capacity(meta_len);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|err| BuddyError::io(format!("read '{}'", path.display()), err))?;
+    if buf.len() > max_bytes {
+        return Err(BuddyError::PackValidation(format!(
+            "'{}' grew past maximum indexed asset size {max_bytes}",
+            path.display()
+        )));
+    }
     Ok(buf)
 }
 
-fn list_pack_dirs(parent: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(parent) else {
-        return Vec::new();
+fn list_pack_dirs(parent: &Path) -> Result<Vec<PathBuf>, BuddyError> {
+    let rd = match fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(BuddyError::io(format!("read dir '{}'", parent.display()), err)),
     };
-    let mut dirs: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false)
-        })
-        .collect();
-    dirs.sort();
-    dirs
-}
-
-fn list_nested_pack_dirs(parent: &Path, max_depth: usize) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect_nested_pack_dirs(parent, max_depth, &mut out);
-    out.sort();
-    out
-}
-
-fn collect_nested_pack_dirs(parent: &Path, remaining_depth: usize, out: &mut Vec<PathBuf>) {
-    if remaining_depth == 0 {
-        return;
+    let mut dirs = Vec::new();
+    for entry_res in rd {
+        let entry = entry_res
+            .map_err(|err| BuddyError::io(format!("iterate dir '{}'", parent.display()), err))?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|err| BuddyError::io(format!("lstat '{}'", p.display()), err))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            dirs.push(p);
+        }
     }
-    for dir in list_pack_dirs(parent) {
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn list_nested_pack_dirs(parent: &Path, max_depth: usize) -> Result<Vec<PathBuf>, BuddyError> {
+    let mut out = Vec::new();
+    collect_nested_pack_dirs(parent, max_depth, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn collect_nested_pack_dirs(
+    parent: &Path,
+    remaining_depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), BuddyError> {
+    if remaining_depth == 0 {
+        return Ok(());
+    }
+    for dir in list_pack_dirs(parent)? {
         if has_manifest_file(&dir) {
             out.push(dir);
         } else {
-            collect_nested_pack_dirs(&dir, remaining_depth - 1, out);
+            collect_nested_pack_dirs(&dir, remaining_depth - 1, out)?;
         }
     }
+    Ok(())
 }
 
 fn has_manifest_file(dir: &Path) -> bool {
@@ -1072,6 +1117,12 @@ fn has_manifest_file(dir: &Path) -> bool {
         "pack.json",
     ];
     CANDIDATES.iter().any(|name| dir.join(name).is_file())
+}
+
+fn has_ext_ignore_ascii_case(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
 fn rel_display(root: &Path, path: &Path) -> String {

@@ -44,8 +44,8 @@ pub use db::{
 pub use error::BuddyError;
 pub use hash::{blake3_hash, blake3_hex, rgb8_to_rgb565};
 pub use hw_push::{
-    DEFAULT_HW_LEASE_TTL_MS, HW_SERVICE_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE, HwDisplayPusher,
-    HwPushStatus, OutboundHwCall,
+    DEFAULT_HW_LEASE_TTL_MS, HW_LEASE_RENEW_AFTER_MS, HW_SERVICE_ID, HW_TIER_AMBIENT,
+    HW_TIER_INTERACTIVE, HwDisplayPusher, HwPushStatus, OutboundHwCall, compute_hw_asset_blake3,
 };
 pub use minigame::{
     CRABBY_JUMP_ID, CrabbyJump, MiniGame, MiniGameFrame, MiniGameInput, MiniGameObstacle,
@@ -55,12 +55,12 @@ pub use props::{PropFsm, PropStateSnapshot, PropTransition, parse_prop_trigger_e
 pub use service::{
     AmbientBuddyState, BuddyActionOutcome, BuddyEffects, BuddyService, BuddyServiceConfig,
     BuddyStatusResult, DaemonExitReason, EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
-    FALLBACK_BUDDY_ID, MiniGameStateProjection, PackIndexSummary, STATE_KEY_AMBIENT,
-    STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest, run_owod_service_loop,
-    should_self_exit,
+    FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
+    STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
+    run_owod_service_loop, should_self_exit,
 };
 pub use watcher::{
     AssetIndexEntry, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS, FsEventSource,
     ManualFsEventSource, PackIndexSnapshot, PackValidationNotice, PackWatcher, TwoStageDebouncer,
-    validate_single_file_buddy_dir, verify_png_complete,
+    is_pack_watch_path, validate_single_file_buddy_dir, verify_png_complete,
 };

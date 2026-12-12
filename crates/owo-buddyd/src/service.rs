@@ -2,7 +2,7 @@
 //! `< 4 KiB` bounded `StateTable` projections, `stream.open` `shm` mini-game frame streaming,
 //! Boring-mode zero-footprint WAL checkpoint exit, and outbound-only `owod.sock` runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -23,10 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::audio::{AudioController, AudioStatus};
-use crate::brain::{
-    BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction,
+use crate::brain::{BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction};
+use crate::care::{
+    CareAction, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS, TamagotchiStats,
 };
-use crate::care::{CareAction, TamagotchiStats};
 use crate::db::{BUDDY_DB_FILENAME, BuddyDb, BuddyProfileRow, NewLedgerEntry};
 use crate::error::BuddyError;
 use crate::hash::rgb8_to_rgb565;
@@ -57,6 +57,12 @@ pub const EVENT_TOPIC_PACK_UPDATED: &str = "buddy.pack.updated";
 /// Default fallback buddy ID used when `~/.owo/buddy/global/buddies/` has no loaded buddies.
 pub const FALLBACK_BUDDY_ID: &str = "owo_bot";
 
+/// Upper bound on concurrently attached `stream.open` `shm` viewer mappings.
+pub const MAX_SHM_STREAMS: usize = 16;
+
+/// Fixed 30 Hz mini-game simulation step interval (`33 ms`).
+const MINIGAME_STEP_MS: u64 = 33;
+
 /// Pure display-only gate: `owo-buddyd` self-exits cleanly to `0 MB` RAM in Boring mode.
 #[must_use]
 pub fn should_self_exit(display_mode: &str) -> bool {
@@ -68,6 +74,7 @@ pub fn should_self_exit(display_mode: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum DaemonExitReason {
     BoringMode,
+    HubDraining,
     ShutdownSignal,
     HubDisconnected,
 }
@@ -184,8 +191,9 @@ pub struct BuddyEffects {
     pub pack_updated: bool,
     pub audio_cmds: Vec<AudioCmd>,
     pub hw_calls: Vec<OutboundHwCall>,
-    pub shm_frame: Option<MiniGameFrame>,
     pub boring_exit: bool,
+    pub hub_draining: bool,
+    pub refresh_config: bool,
 }
 
 /// Combined response + side effects returned by [`BuddyService::dispatch_action`].
@@ -333,6 +341,7 @@ pub struct BuddyService {
     boring_exit_requested: bool,
     active_buddy_id: String,
     active_buddy_label: String,
+    equipped_gear: BTreeMap<String, String>,
     pose: String,
     animation: String,
     marker: Option<String>,
@@ -342,6 +351,7 @@ pub struct BuddyService {
     last_care_tick_ms: u64,
     props: BTreeMap<String, PropFsm>,
     active_minigame: Option<Box<dyn MiniGame>>,
+    last_minigame_tick_ms: u64,
     minigame_high_score: u64,
     shm_streams: BTreeMap<u32, ShmRegion>,
     last_shm_seq: u64,
@@ -359,7 +369,8 @@ impl BuddyService {
         let now_ms = clock.now_ms();
         let db_path = config.buddy_root.join(BUDDY_DB_FILENAME);
         let db = BuddyDb::open(&db_path)?;
-        let watcher = PackWatcher::with_source(config.buddy_root.clone(), Arc::clone(&clock), source)?;
+        let watcher =
+            PackWatcher::with_source(config.buddy_root.clone(), Arc::clone(&clock), source)?;
 
         let mut audio = AudioController::default();
         let _ = audio.set_display_audio_enabled(config.display_audio);
@@ -384,6 +395,7 @@ impl BuddyService {
                 .active_buddy_id
                 .unwrap_or_else(|| FALLBACK_BUDDY_ID.to_owned()),
             active_buddy_label: "OwO Bot".to_owned(),
+            equipped_gear: BTreeMap::new(),
             pose: "cozy".to_owned(),
             animation: "idle".to_owned(),
             marker: None,
@@ -393,6 +405,7 @@ impl BuddyService {
             last_care_tick_ms: now_ms,
             props: BTreeMap::new(),
             active_minigame: None,
+            last_minigame_tick_ms: now_ms,
             minigame_high_score: 0,
             shm_streams: BTreeMap::new(),
             last_shm_seq: 0,
@@ -450,8 +463,8 @@ impl BuddyService {
     }
 
     #[must_use]
-    pub fn audio_status(&self) -> AudioStatus {
-        self.audio.status()
+    pub fn equipped_gear(&self) -> &BTreeMap<String, String> {
+        &self.equipped_gear
     }
 
     #[must_use]
@@ -460,13 +473,19 @@ impl BuddyService {
     }
 
     #[must_use]
-    pub fn db(&self) -> Option<&BuddyDb> {
-        self.db.as_ref()
+    pub fn shm_stream_count(&self) -> usize {
+        self.shm_streams.len()
     }
 
     /// Registers a validated `stream.open` `shm` [`ShmRegion`] to receive 30–60 Hz interactive
-    /// mini-game frames.
+    /// mini-game frames. Fails cleanly without mutating state if the stream cap is reached or the
+    /// mapping is undersized.
     pub fn attach_shm_stream(&mut self, stream_id: u32, region: ShmRegion) -> Result<(), BuddyError> {
+        if !self.shm_streams.contains_key(&stream_id) && self.shm_streams.len() >= MAX_SHM_STREAMS {
+            return Err(BuddyError::Conflict(format!(
+                "max concurrent shm streams ({MAX_SHM_STREAMS}) reached"
+            )));
+        }
         if let Some(ref game) = self.active_minigame {
             let bytes = game.render_frame().encode_shm_bytes()?;
             let seq = region.write_slot(&bytes, 1)?;
@@ -476,19 +495,9 @@ impl BuddyService {
         Ok(())
     }
 
-    /// Removes a closed `shm` stream.
+    /// Removes a closed or failing `shm` stream mapping.
     pub fn detach_shm_stream(&mut self, stream_id: u32) {
         let _ = self.shm_streams.remove(&stream_id);
-    }
-
-    /// Registers a validated [`owo_packs::PropPack`] directly into the runtime prop map (also
-    /// populated automatically from `~/.owo/buddy/global/props/` and biome `rooms.props`).
-    pub fn register_prop(&mut self, pack: owo_packs::PropPack) -> Result<(), BuddyError> {
-        let now_ms = self.clock.now_ms();
-        let id = pack.id.clone();
-        let fsm = PropFsm::new(pack, now_ms)?;
-        self.props.insert(id, fsm);
-        Ok(())
     }
 
     /// Updates observed `hw.display_active` state from `owod`.
@@ -503,9 +512,10 @@ impl BuddyService {
             } else {
                 HW_TIER_AMBIENT
             };
+            let now_ms = self.clock.now_ms();
             if let Some(call) =
                 self.hw
-                    .plan_lease_acquire(tier, self.owner_pid, self.owner_pidversion)
+                    .plan_lease_acquire(tier, self.owner_pid, self.owner_pidversion, now_ms)
             {
                 effects.hw_calls.push(call);
             }
@@ -524,9 +534,21 @@ impl BuddyService {
         effects
     }
 
-    /// Records the `lease_id` granted by `hw.lease_acquire` so subsequent `hw.draw` calls target it.
+    /// Records the confirmed `lease_id` granted by `hw.lease_acquire` so subsequent `hw.draw`
+    /// calls target it.
     pub fn record_hw_lease_acquired(&mut self, tier: u8, lease_id: String) {
-        self.hw.record_lease_acquired(tier, lease_id);
+        let now_ms = self.clock.now_ms();
+        self.hw.record_lease_acquired(tier, lease_id, now_ms);
+    }
+
+    /// Clears cached HW lease state (e.g. after `ResErr` on `hw.draw` or `hw.lease_acquire`).
+    pub fn clear_hw_lease(&mut self) {
+        self.hw.clear_lease();
+    }
+
+    /// Rolls back a failed `hw.asset_upload` hash from the dedup cache so it will be retried.
+    pub fn rollback_hw_asset_upload(&mut self, digest: &str) {
+        self.hw.rollback_asset_upload(digest);
     }
 
     /// Cleanly checkpoints `buddy.db` WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), closes the DB,
@@ -551,7 +573,7 @@ impl BuddyService {
     }
 
     /// Advances periodic daemon timers (sole FSEvents `80 ms + 120 ms` debounce, prop `auto_next`,
-    /// soft-floor Tamagotchi decay/recharge, and active mini-game frame ticks).
+    /// soft-floor Tamagotchi decay/recharge, HW lease TTL renewal, and 30 Hz mini-game ticks).
     pub fn tick(&mut self) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
         if self.boring_exit_requested {
@@ -583,26 +605,50 @@ impl BuddyService {
             }
         }
 
-        // 3. Soft-floor Tamagotchi decay / nap recharge (paused when disabled or boring).
-        let elapsed_care = now_ms.saturating_sub(self.last_care_tick_ms);
-        if elapsed_care >= 30_000 {
-            let delta = self.stats.tick_elapsed(
-                elapsed_care,
-                !self.buddy_enabled || self.boring_exit_requested,
-                self.sleeping,
-            );
+        // 3. Soft-floor Tamagotchi decay (5m awake) / nap recharge (30s sleeping).
+        // Paused/disabled resets the watermark so paused time never bursts on resume.
+        let paused_or_boring = !self.buddy_enabled || self.boring_exit_requested;
+        if paused_or_boring {
             self.last_care_tick_ms = now_ms;
-            if delta.delta_happiness != 0 || delta.delta_energy != 0 {
-                self.persist_profile()?;
-                effects.state_dirty = true;
+        } else {
+            let interval = if self.sleeping {
+                NAP_RECHARGE_INTERVAL_MS
+            } else {
+                DECAY_INTERVAL_MS
+            };
+            let elapsed_care = now_ms.saturating_sub(self.last_care_tick_ms);
+            if elapsed_care >= interval {
+                let whole_steps = elapsed_care / interval;
+                let consumed_ms = whole_steps.saturating_mul(interval);
+                let delta = self.stats.tick_elapsed(consumed_ms, false, self.sleeping);
+                self.last_care_tick_ms = self.last_care_tick_ms.saturating_add(consumed_ms);
+                if delta.delta_happiness != 0 || delta.delta_energy != 0 {
+                    self.persist_profile()?;
+                    effects.state_dirty = true;
+                }
             }
         }
 
-        // 4. Active mini-game 30 Hz step -> `shm` seqlock write + HW Tier 2 draw (if display active).
-        if let Some(ref mut game) = self.active_minigame {
-            if game.is_running() {
-                let step = game.tick(33, now_ms);
-                self.apply_minigame_step(&step, &mut effects)?;
+        // 4. Renew active HW lease before 30 s TTL expiry (only when `hw.display_active == true`).
+        if self.hw.needs_lease_renewal(now_ms) && self.buddy_enabled {
+            let tier = self.hw.active_tier().unwrap_or(HW_TIER_AMBIENT);
+            if let Some(call) =
+                self.hw
+                    .plan_lease_acquire(tier, self.owner_pid, self.owner_pidversion, now_ms)
+            {
+                effects.hw_calls.push(call);
+            }
+        }
+
+        // 5. Active mini-game fixed 30 Hz step -> `shm` seqlock write + HW Tier 2 draw.
+        let dt_mg = now_ms.saturating_sub(self.last_minigame_tick_ms);
+        if dt_mg >= MINIGAME_STEP_MS {
+            if let Some(ref mut game) = self.active_minigame {
+                if game.is_running() {
+                    let step = game.tick(dt_mg, now_ms);
+                    self.last_minigame_tick_ms = now_ms;
+                    self.apply_minigame_step(&step, &mut effects)?;
+                }
             }
         }
 
@@ -610,12 +656,15 @@ impl BuddyService {
     }
 
     /// Evaluates an observed log event through [`BuddyBrainRuntime`] (enforcing self-log
-    /// suppression, `reaction_depth == 0`, and `_ => None` wildcard).
+    /// suppression, `reaction_depth == 0`, `_ => None` wildcard, and `buddy.enabled` gating).
     pub fn observe_log_event(
         &mut self,
         event: &BrainEvent,
     ) -> Result<(Option<BuddyReaction>, BuddyEffects), BuddyError> {
         let mut effects = BuddyEffects::default();
+        if !self.buddy_enabled || self.boring_exit_requested {
+            return Ok((None, effects));
+        }
         let reaction = self.brain.evaluate(event)?;
         let Some(react) = reaction else {
             return Ok((None, effects));
@@ -693,7 +742,7 @@ impl BuddyService {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
             display_mode: self.display_mode.clone(),
-            display_biome: self.display_biome.clone(),
+            display_biome: self.display_biome.chars().take(64).collect(),
             buddy_enabled: self.buddy_enabled,
             active_buddy_id: self.active_buddy_id.clone(),
             active_buddy_label: self.active_buddy_label.clone(),
@@ -711,25 +760,24 @@ impl BuddyService {
         }
     }
 
-    /// Serializes `buddy.ambient` into a JSON object map verified to stay strictly `< 4 KiB`.
+    /// Serializes `buddy.ambient` into a JSON object map guaranteed `< 4 KiB`.
     pub fn ambient_state_map(&self) -> Result<Map<String, Value>, BuddyError> {
         let mut state = self.ambient_state();
-        let mut encoded = serde_json::to_vec(&state)
-            .map_err(|err| BuddyError::json("serialize buddy.ambient", err))?;
-        if encoded.len() >= MAX_STATE_PAYLOAD_BYTES {
-            // Trim optional props/quip cleanly if needed so `StateTable` NEVER violates `< 4 KiB`.
-            state.prop_states.truncate(4);
-            state.quip = state.quip.map(|q| q.chars().take(32).collect());
-            encoded = serde_json::to_vec(&state)
-                .map_err(|err| BuddyError::json("serialize trimmed buddy.ambient", err))?;
+        loop {
+            let encoded = serde_json::to_vec(&state)
+                .map_err(|err| BuddyError::json("serialize buddy.ambient", err))?;
+            if encoded.len() < MAX_STATE_PAYLOAD_BYTES {
+                return to_json_map(&state);
+            }
+            if !state.prop_states.is_empty() {
+                state.prop_states.pop();
+            } else if state.quip.is_some() {
+                state.quip = None;
+            } else {
+                state.display_biome.truncate(32);
+                return to_json_map(&state);
+            }
         }
-        if encoded.len() >= MAX_STATE_PAYLOAD_BYTES {
-            return Err(BuddyError::InvalidParams(format!(
-                "buddy.ambient payload ({} B) exceeds {MAX_STATE_PAYLOAD_BYTES} B limit",
-                encoded.len()
-            )));
-        }
-        to_json_map(&state)
     }
 
     /// Builds the bounded `< 4 KiB` pack index summary (`buddy.pack_index`).
@@ -747,6 +795,27 @@ impl BuddyService {
             asset_count: snap.assets.len(),
             lkg_fallback_count: self.watcher.lkg_fallback_count(),
             notice_count: snap.notices.len(),
+        }
+    }
+
+    /// Serializes `buddy.pack_index` into a JSON object map guaranteed `< 4 KiB`.
+    pub fn pack_index_state_map(&self) -> Result<Map<String, Value>, BuddyError> {
+        let mut summary = self.pack_index_summary();
+        loop {
+            let encoded = serde_json::to_vec(&summary)
+                .map_err(|err| BuddyError::json("serialize buddy.pack_index", err))?;
+            if encoded.len() < MAX_STATE_PAYLOAD_BYTES {
+                return to_json_map(&summary);
+            }
+            if !summary.biome_ids.is_empty() {
+                summary.biome_ids.pop();
+            } else if !summary.prop_ids.is_empty() {
+                summary.prop_ids.pop();
+            } else if !summary.buddy_ids.is_empty() {
+                summary.buddy_ids.pop();
+            } else {
+                return to_json_map(&summary);
+            }
         }
     }
 
@@ -895,18 +964,28 @@ impl BuddyService {
                 ))
             })?;
 
+        let now_ms = self.clock.now_ms();
         match care_action {
             CareAction::Nap => {
+                if !self.sleeping {
+                    self.last_care_tick_ms = now_ms;
+                }
                 self.sleeping = true;
                 self.pose = "snoozing".to_owned();
                 self.animation = self.resolve_animation_slug("snoozing");
             }
             CareAction::Wake => {
+                if self.sleeping {
+                    self.last_care_tick_ms = now_ms;
+                }
                 self.sleeping = false;
                 self.pose = "cozy".to_owned();
                 self.animation = self.resolve_animation_slug("waving");
             }
             _ => {
+                if self.sleeping {
+                    self.last_care_tick_ms = now_ms;
+                }
                 self.sleeping = false;
                 self.pose = "reacting".to_owned();
                 self.animation = self.resolve_animation_slug("waving");
@@ -1005,10 +1084,11 @@ impl BuddyService {
             .get("game_id")
             .and_then(Value::as_str)
             .unwrap_or(CRABBY_JUMP_ID);
+        let now_ms = self.clock.now_ms();
         let seed = args
             .get("seed")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| self.clock.now_ms().max(1));
+            .unwrap_or_else(|| now_ms.max(1));
 
         let mut game = create_minigame(game_id)?;
         game.reset(seed);
@@ -1026,10 +1106,12 @@ impl BuddyService {
             HW_TIER_INTERACTIVE,
             self.owner_pid,
             self.owner_pidversion,
+            now_ms,
         ) {
             effects.hw_calls.push(call);
         }
         self.publish_minigame_frame(&frame, &mut effects)?;
+        self.last_minigame_tick_ms = now_ms;
         self.active_minigame = Some(game);
 
         Ok(BuddyActionOutcome {
@@ -1156,12 +1238,25 @@ impl BuddyService {
 
     /// Applies generic `config_kv` keys (`display.mode`, `display.biome`, `buddy.enabled`,
     /// `buddy.brain`, `display.audio`, `buddy.active`).
-    pub fn apply_config_map(&mut self, cfg: &Map<String, Value>) -> Result<BuddyEffects, BuddyError> {
+    pub fn apply_config_map(
+        &mut self,
+        cfg: &Map<String, Value>,
+    ) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
+        let mut mode_changed = false;
+        let mut brain_changed = false;
 
         if let Some(mode) = cfg.get("display.mode").and_then(Value::as_str) {
-            self.display_mode = mode.to_owned();
-            effects.state_dirty = true;
+            if !matches!(mode, "fun" | "boring") {
+                return Err(BuddyError::InvalidParams(format!(
+                    "invalid display.mode '{mode}' (expected fun | boring)"
+                )));
+            }
+            if self.display_mode != mode {
+                self.display_mode = mode.to_owned();
+                mode_changed = true;
+                effects.state_dirty = true;
+            }
             if should_self_exit(mode) {
                 self.boring_exit_requested = true;
                 effects.boring_exit = true;
@@ -1169,15 +1264,27 @@ impl BuddyService {
                 if let Some(rel) = self.hw.plan_lease_release() {
                     effects.hw_calls.push(rel);
                 }
+            } else {
+                self.boring_exit_requested = false;
             }
         }
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
-            self.display_biome = biome.to_owned();
-            effects.state_dirty = true;
+            let len = biome.chars().count();
+            if len == 0 || len > 64 {
+                return Err(BuddyError::InvalidParams(
+                    "display.biome length must be 1..=64".into(),
+                ));
+            }
+            if self.display_biome != biome {
+                self.display_biome = biome.to_owned();
+                effects.state_dirty = true;
+            }
         }
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
-            self.buddy_enabled = enabled;
-            effects.state_dirty = true;
+            if self.buddy_enabled != enabled {
+                self.buddy_enabled = enabled;
+                effects.state_dirty = true;
+            }
             if !enabled {
                 if let Some(rel) = self.hw.plan_lease_release() {
                     effects.hw_calls.push(rel);
@@ -1185,17 +1292,23 @@ impl BuddyService {
             }
         }
         if let Some(brain_str) = cfg.get("buddy.brain").and_then(Value::as_str) {
-            self.brain.set_kind(BrainKind::parse(brain_str)?);
-            effects.state_dirty = true;
+            let parsed = BrainKind::parse(brain_str)?;
+            if self.brain.kind() != parsed {
+                self.brain.set_kind(parsed);
+                brain_changed = true;
+                effects.state_dirty = true;
+            }
         }
         if let Some(audio_on) = cfg.get("display.audio").and_then(Value::as_bool) {
-            effects
-                .audio_cmds
-                .extend(self.audio.set_display_audio_enabled(audio_on));
+            let cmds = self.audio.set_display_audio_enabled(audio_on);
+            if !cmds.is_empty() {
+                effects.audio_cmds.extend(cmds);
+            }
             effects.state_dirty = true;
         }
         if let Some(active) = cfg.get("buddy.active").and_then(Value::as_str) {
-            if self.watcher.snapshot().buddies.contains_key(active) {
+            if self.active_buddy_id != active && self.watcher.snapshot().buddies.contains_key(active)
+            {
                 self.active_buddy_id = active.to_owned();
                 let now_ms = self.clock.now_ms();
                 self.sync_from_pack_snapshot(now_ms)?;
@@ -1205,8 +1318,15 @@ impl BuddyService {
         }
 
         if let Some(ref db) = self.db {
-            db.kv_set("display.mode", &Value::String(self.display_mode.clone()))?;
-            db.kv_set("buddy.brain", &Value::String(self.brain.kind().as_str().to_owned()))?;
+            if mode_changed {
+                db.kv_set("display.mode", &Value::String(self.display_mode.clone()))?;
+            }
+            if brain_changed {
+                db.kv_set(
+                    "buddy.brain",
+                    &Value::String(self.brain.kind().as_str().to_owned()),
+                )?;
+            }
         }
 
         Ok(effects)
@@ -1245,15 +1365,21 @@ impl BuddyService {
     ) -> Result<(), BuddyError> {
         if !self.shm_streams.is_empty() {
             let encoded = frame.encode_shm_bytes()?;
-            for region in self.shm_streams.values() {
-                let seq = region.write_slot(&encoded, 1)?;
-                self.last_shm_seq = seq;
+            let mut failed_ids = Vec::new();
+            for (&stream_id, region) in &self.shm_streams {
+                match region.write_slot(&encoded, 1) {
+                    Ok(seq) => self.last_shm_seq = seq,
+                    Err(_) => failed_ids.push(stream_id),
+                }
+            }
+            // Drop any undersized or broken viewer stream without crashing the daemon.
+            for id in failed_ids {
+                let _ = self.shm_streams.remove(&id);
             }
         }
         if let Some(draw_call) = self.hw.plan_interactive_draw(frame)? {
             effects.hw_calls.push(draw_call);
         }
-        effects.shm_frame = Some(frame.clone());
         Ok(())
     }
 
@@ -1264,9 +1390,11 @@ impl BuddyService {
         let accent = rgb8_to_rgb565(255, 106, 92);
         let badge = [accent; 16 * 16];
         let mut badge_hash = None;
-        if let Some((digest, upload_call)) = self.hw.plan_asset_upload(16, 16, &badge)? {
+        if let Some((digest, upload_opt)) = self.hw.plan_asset_upload(16, 16, &badge)? {
             badge_hash = Some(digest);
-            effects.hw_calls.push(upload_call);
+            if let Some(upload_call) = upload_opt {
+                effects.hw_calls.push(upload_call);
+            }
         }
         if let Some(draw_call) = self.hw.plan_ambient_draw(
             &self.active_buddy_label,
@@ -1306,7 +1434,6 @@ impl BuddyService {
     fn sync_from_pack_snapshot(&mut self, now_ms: u64) -> Result<(), BuddyError> {
         let snap = self.watcher.snapshot().clone();
 
-        // Sync active buddy metadata & validated voice_prompt into LocalLlmBrain.
         if let Some(buddy) = snap
             .buddies
             .get(&self.active_buddy_id)
@@ -1321,14 +1448,16 @@ impl BuddyService {
             self.brain.set_voice_prompt(None)?;
         }
 
-        // Refresh loaded prop FSMs while preserving state for unchanged props.
+        // Rebuild PropFsm when a prop pack is new or its definition changed; preserve state otherwise.
         let mut next_props = BTreeMap::new();
         for (prop_id, prop_pack) in &snap.props {
             if let Some(existing) = self.props.remove(prop_id) {
-                next_props.insert(prop_id.clone(), existing);
-            } else {
-                next_props.insert(prop_id.clone(), PropFsm::new(prop_pack.clone(), now_ms)?);
+                if existing.pack() == prop_pack {
+                    next_props.insert(prop_id.clone(), existing);
+                    continue;
+                }
             }
+            next_props.insert(prop_id.clone(), PropFsm::new(prop_pack.clone(), now_ms)?);
         }
         self.props = next_props;
         Ok(())
@@ -1340,16 +1469,6 @@ impl BuddyService {
         };
         if buddy.sprite.animations.contains_key(requested) {
             return requested.to_owned();
-        }
-        if let Some(fallback) = buddy
-            .sprite
-            .animations
-            .values()
-            .find_map(|a| a.fallback.as_deref())
-        {
-            if buddy.sprite.animations.contains_key(fallback) {
-                return fallback.to_owned();
-            }
         }
         if buddy.sprite.animations.contains_key("idle") {
             return "idle".to_owned();
@@ -1369,7 +1488,9 @@ impl BuddyService {
         };
         if let Some(row) = db.get_profile(&self.active_buddy_id)? {
             self.stats = row.stats.clamped();
+            self.equipped_gear = row.equipped_gear;
         } else {
+            self.equipped_gear.clear();
             self.persist_profile()?;
         }
         Ok(())
@@ -1383,19 +1504,175 @@ impl BuddyService {
             buddy_id: self.active_buddy_id.clone(),
             label: self.active_buddy_label.clone(),
             stats: self.stats.clamped(),
-            equipped_gear: BTreeMap::new(),
+            equipped_gear: self.equipped_gear.clone(),
             updated_ts_ms: crate::db::now_unix_ms(),
         })
     }
+
+    /// Processes an incoming `owod` notification envelope (`config.changed`, `events.event`,
+    /// `event.emit`, `events.emit`, `state.delta`, `log.record`, `stream.close`, `hub.draining`).
+    pub fn handle_notify(&mut self, method: &str, params: &Map<String, Value>) -> Result<BuddyEffects, BuddyError> {
+        match method {
+            "hub.draining" => Ok(BuddyEffects {
+                hub_draining: true,
+                ..BuddyEffects::default()
+            }),
+            "stream.close" => {
+                if let Some(id) = params
+                    .get("stream_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    self.detach_shm_stream(id);
+                }
+                Ok(BuddyEffects::default())
+            }
+            "config.changed" => {
+                if let Some(Value::Object(patch)) =
+                    params.get("config").or_else(|| params.get("patch"))
+                {
+                    return self.apply_config_map(patch);
+                }
+                Ok(BuddyEffects {
+                    refresh_config: true,
+                    ..BuddyEffects::default()
+                })
+            }
+            "state.delta" => {
+                let svc_id = params.get("service_id").and_then(Value::as_str);
+                let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
+                let payload = params.get("payload").and_then(Value::as_object);
+                Ok(self.apply_watched_state_entry(svc_id, key, payload))
+            }
+            "events.event" | "event.emit" | "events.emit" => {
+                let topic = params
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if topic == "config.changed" {
+                    if let Some(Value::Object(patch)) = params
+                        .get("payload")
+                        .and_then(Value::as_object)
+                        .and_then(|p| p.get("config").or_else(|| p.get("patch")))
+                    {
+                        return self.apply_config_map(patch);
+                    }
+                    return Ok(BuddyEffects {
+                        refresh_config: true,
+                        ..BuddyEffects::default()
+                    });
+                }
+                if topic.starts_with("speak.") {
+                    let listening = extract_speak_listening(
+                        params.get("payload").and_then(Value::as_object),
+                    );
+                    return Ok(self.set_speak_listening(listening));
+                }
+                Ok(BuddyEffects::default())
+            }
+            "log.record" => {
+                let service_name = params
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let raw_kind = params
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let payload_obj = params.get("payload").and_then(Value::as_object);
+                // When `owod` emits `LogKind::Event` ("event"), extract semantic event slug from
+                // `payload.event` (e.g. `"macro.fired"`, `"build_green"`, `"build_fail"`).
+                let effective_kind = if raw_kind == "event" {
+                    payload_obj
+                        .and_then(|p| p.get("event").or_else(|| p.get("topic")))
+                        .and_then(Value::as_str)
+                        .unwrap_or(raw_kind)
+                } else {
+                    raw_kind
+                };
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let depth = parse_reaction_depth_fail_closed(params, payload_obj);
+                let event = BrainEvent::new(service_name, effective_kind)
+                    .with_message(message)
+                    .with_reaction_depth(depth);
+                match self.observe_log_event(&event) {
+                    Ok((_, effects)) => Ok(effects),
+                    Err(BuddyError::CycleDetected(_)) => Ok(BuddyEffects::default()),
+                    Err(err) => Err(err),
+                }
+            }
+            _ => Ok(BuddyEffects::default()),
+        }
+    }
+
+    fn apply_watched_state_entry(
+        &mut self,
+        service_id: Option<&str>,
+        key: &str,
+        payload: Option<&Map<String, Value>>,
+    ) -> BuddyEffects {
+        if key == "hw.display_active" && matches!(service_id, None | Some("hw")) {
+            let active = payload
+                .and_then(|p| p.get("active"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let muted = payload
+                .and_then(|p| p.get("audio_muted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return self.set_hw_display_active(active, muted);
+        }
+        if key.starts_with("speak.") && matches!(service_id, None | Some("speak")) {
+            let listening = extract_speak_listening(payload);
+            return self.set_speak_listening(listening);
+        }
+        BuddyEffects::default()
+    }
+}
+
+fn extract_speak_listening(payload: Option<&Map<String, Value>>) -> bool {
+    payload
+        .and_then(|p| p.get("state").or_else(|| p.get("status")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("listening"))
+}
+
+/// Fail-closed `reaction_depth` extractor: saturates `u64` (`>= 255 -> 255`), checks both
+/// top-level and `payload.reaction_depth`, and returns `u8::MAX` if present with a non-integer type.
+fn parse_reaction_depth_fail_closed(
+    params: &Map<String, Value>,
+    payload: Option<&Map<String, Value>>,
+) -> u8 {
+    let raw = params
+        .get("reaction_depth")
+        .or_else(|| payload.and_then(|p| p.get("reaction_depth")));
+    match raw {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(num)) => match num.as_u64() {
+            Some(v) => v.min(u64::from(u8::MAX)) as u8,
+            None => u8::MAX,
+        },
+        Some(_) => u8::MAX,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PendingOutboundReq {
+    ConfigGet,
+    HwLeaseAcquire { tier: u8 },
+    HwAssetUpload { digest: String },
+    HwDraw,
+    HwOther,
 }
 
 /// Runs the outbound-only `owo-buddyd` (`service_id = "buddy"`) service loop over `owod.sock`.
 ///
-/// - Registers `service_id = "buddy"` with `AbilityManifest`
-/// - Subscribes to `log.subscribe` with explicit `exclude_service: "buddy"` (Guardrail #2)
-/// - Watches `hw.display_active` and `speak.state` + `events.subscribe` for `config.changed`
-/// - Accepts `stream.open` `shm` FD handoffs for 30–60 Hz interactive mini-game streaming
-/// - On `display.mode == "boring"`, checkpoints `buddy.db` WAL (`TRUNCATE`) and exits cleanly
+/// Startup sequence registers `service_id = "buddy"` **last** (after `config.get`,
+/// `log.subscribe`, `events.subscribe`, and `state.watch`) so incoming `service.call` frames
+/// cannot race with startup `CtlClient::call` exchanges.
 pub fn run_owod_service_loop(
     socket_path: &Path,
     service: Arc<Mutex<BuddyService>>,
@@ -1427,7 +1704,64 @@ pub fn run_owod_service_loop(
     })?;
     let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
 
-    // 1. Register `service_id = "buddy"` + `AbilityManifest`.
+    // 1. Fetch initial config fail-closed BEFORE registering — self-exit immediately on Boring!
+    let cfg_res = client.call("config.get", Map::new())?;
+    if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
+        let effects = {
+            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+            guard.apply_config_map(cfg_map)?
+        };
+        if effects.boring_exit {
+            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+            let _ = guard.shutdown_for_boring_mode()?;
+            return Ok(DaemonExitReason::BoringMode);
+        }
+    }
+
+    // 2. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
+    let mut log_sub = Map::new();
+    log_sub.insert(
+        "exclude_service".into(),
+        Value::String(BUDDY_SERVICE_ID.to_owned()),
+    );
+    let _ = client.call("log.subscribe", log_sub)?;
+
+    // 3. Subscribe to `config.changed` and `speak.*` events.
+    let ev_sub = EventSubscribeParams {
+        topics: vec!["config.changed".to_owned(), "speak.*".to_owned()],
+        hub_epoch: None,
+        since_seq: None,
+        extra: Map::new(),
+    };
+    let _ = client.call("events.subscribe", to_json_map(&ev_sub)?)?;
+
+    // 4. Issue ONE wildcard `state.watch` (avoiding per-subscriber overwrite in `owod`) and apply
+    // any pre-existing `hw.display_active` or `speak.*` entries from the initial snapshot.
+    let watch = StateWatchParams {
+        service_id: None,
+        key: None,
+        host_id: None,
+        hub_epoch: None,
+        since_seq: None,
+    };
+    let watch_res = client.call("state.watch", to_json_map(&watch)?)?;
+    let mut startup_hw_effects = BuddyEffects::default();
+    if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
+        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+        for entry in entries {
+            if let Some(obj) = entry.as_object() {
+                let svc_id = obj.get("service_id").and_then(Value::as_str);
+                let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
+                let payload = obj.get("payload").and_then(Value::as_object);
+                let eff = guard.apply_watched_state_entry(svc_id, key, payload);
+                startup_hw_effects.hw_calls.extend(eff.hw_calls);
+                startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
+            }
+        }
+    }
+
+    // 5. Register `service_id = "buddy"` + `AbilityManifest` LAST so `service.call` cannot race
+    // with the startup `client.call(...)` exchanges above.
     let reg = RegisterParams {
         service_id: BUDDY_SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1439,64 +1773,23 @@ pub fn run_owod_service_loop(
     };
     let _ = client.call("service.register", to_json_map(&reg)?)?;
 
-    // 2. Fetch initial config from `owod` — self-exit immediately on Boring mode!
-    if let Ok(cfg_res) = client.call("config.get", Map::new()) {
-        if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
-            let effects = {
-                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                guard.apply_config_map(cfg_map)?
-            };
-            if effects.boring_exit {
-                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                let _ = guard.shutdown_for_boring_mode()?;
-                return Ok(DaemonExitReason::BoringMode);
-            }
-        }
-    }
-
-    // 3. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
-    let mut log_sub = Map::new();
-    log_sub.insert(
-        "exclude_service".into(),
-        Value::String(BUDDY_SERVICE_ID.to_owned()),
-    );
-    let _ = client.call("log.subscribe", log_sub)?;
-
-    // 4. Subscribe to `config.changed` and `speak.*` events + watch `hw` / `speak` state.
-    let ev_sub = EventSubscribeParams {
-        topics: vec!["config.changed".to_owned(), "speak.*".to_owned()],
-        hub_epoch: None,
-        since_seq: None,
-        extra: Map::new(),
-    };
-    let _ = client.call("events.subscribe", to_json_map(&ev_sub)?)?;
-
-    let hw_watch = StateWatchParams {
-        service_id: Some("hw".to_owned()),
-        key: Some("hw.display_active".to_owned()),
-        host_id: None,
-        hub_epoch: None,
-        since_seq: None,
-    };
-    let _ = client.call("state.watch", to_json_map(&hw_watch)?)?;
-
-    let speak_watch = StateWatchParams {
-        service_id: Some("speak".to_owned()),
-        key: None,
-        host_id: None,
-        hub_epoch: None,
-        since_seq: None,
-    };
-    let _ = client.call("state.watch", to_json_map(&speak_watch)?)?;
-
     let mut stream = client.into_inner();
     let mut next_req_id: u64 = 10_001;
+    let mut pending_reqs: HashMap<u64, PendingOutboundReq> = HashMap::new();
 
-    // Publish initial bounded `< 4 KiB` state projections.
+    // Publish initial bounded `< 4 KiB` state projections and any startup HW lease acquire.
     {
         let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
         publish_all_states(&mut stream, &guard, max_frame_bytes)?;
     }
+    flush_effects(
+        &mut stream,
+        &service,
+        &startup_hw_effects,
+        &mut next_req_id,
+        &mut pending_reqs,
+        max_frame_bytes,
+    )?;
 
     while !shutdown.load(Ordering::Acquire) {
         let tick_effects = {
@@ -1508,10 +1801,24 @@ pub fn run_owod_service_loop(
                 let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                 guard.shutdown_for_boring_mode()?
             };
-            flush_effects(&mut stream, &service, &shut_effects, &mut next_req_id, max_frame_bytes)?;
+            flush_effects(
+                &mut stream,
+                &service,
+                &shut_effects,
+                &mut next_req_id,
+                &mut pending_reqs,
+                max_frame_bytes,
+            )?;
             return Ok(DaemonExitReason::BoringMode);
         }
-        flush_effects(&mut stream, &service, &tick_effects, &mut next_req_id, max_frame_bytes)?;
+        flush_effects(
+            &mut stream,
+            &service,
+            &tick_effects,
+            &mut next_req_id,
+            &mut pending_reqs,
+            max_frame_bytes,
+        )?;
 
         let poll_timeout = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
@@ -1524,7 +1831,11 @@ pub fn run_owod_service_loop(
 
         match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
             Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => return Ok(DaemonExitReason::HubDisconnected),
+            Ok(ready) if ready.hangup => {
+                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                let _ = guard.shutdown_for_boring_mode()?;
+                return Ok(DaemonExitReason::HubDisconnected);
+            }
             Ok(_) => continue,
             Err(err) => return Err(BuddyError::Ctl(err)),
         }
@@ -1539,6 +1850,8 @@ pub fn run_owod_service_loop(
                         | io::ErrorKind::BrokenPipe
                 ) =>
             {
+                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                let _ = guard.shutdown_for_boring_mode()?;
                 return Ok(DaemonExitReason::HubDisconnected);
             }
             Err(err) => return Err(BuddyError::Ctl(err)),
@@ -1553,7 +1866,25 @@ pub fn run_owod_service_loop(
                 if method == "stream.open" {
                     handle_incoming_stream_open(&mut stream, &params, &service)?;
                 } else {
-                    let effects = handle_incoming_notify(&method, &params, &service)?;
+                    let effects = {
+                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                        guard.handle_notify(&method, &params)?
+                    };
+                    if effects.hub_draining {
+                        let (_, shut_effects) = {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            guard.shutdown_for_boring_mode()?
+                        };
+                        flush_effects(
+                            &mut stream,
+                            &service,
+                            &shut_effects,
+                            &mut next_req_id,
+                            &mut pending_reqs,
+                            max_frame_bytes,
+                        )?;
+                        return Ok(DaemonExitReason::HubDraining);
+                    }
                     if effects.boring_exit {
                         let (_, shut_effects) = {
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
@@ -1564,6 +1895,7 @@ pub fn run_owod_service_loop(
                             &service,
                             &shut_effects,
                             &mut next_req_id,
+                            &mut pending_reqs,
                             max_frame_bytes,
                         )?;
                         return Ok(DaemonExitReason::BoringMode);
@@ -1573,6 +1905,7 @@ pub fn run_owod_service_loop(
                         &service,
                         &effects,
                         &mut next_req_id,
+                        &mut pending_reqs,
                         max_frame_bytes,
                     )?;
                 }
@@ -1629,6 +1962,7 @@ pub fn run_owod_service_loop(
                                     &service,
                                     &shut_effects,
                                     &mut next_req_id,
+                                    &mut pending_reqs,
                                     max_frame_bytes,
                                 )?;
                                 return Ok(DaemonExitReason::BoringMode);
@@ -1638,6 +1972,7 @@ pub fn run_owod_service_loop(
                                 &service,
                                 &outcome.effects,
                                 &mut next_req_id,
+                                &mut pending_reqs,
                                 max_frame_bytes,
                             )?;
                         }
@@ -1666,18 +2001,67 @@ pub fn run_owod_service_loop(
                     )?;
                 }
             }
-            Envelope::ResOk { result, .. } => {
-                // Capture `lease_id` when a background `hw.lease_acquire` response returns.
-                if let (Some(lease_id), Some(tier)) = (
-                    result.get("lease_id").and_then(Value::as_str),
-                    result.get("tier").and_then(Value::as_u64),
-                ) {
-                    if let Ok(mut guard) = service.lock() {
-                        guard.record_hw_lease_acquired(tier as u8, lease_id.to_owned());
+            Envelope::ResOk { id, result } => {
+                match pending_reqs.remove(&id) {
+                    Some(PendingOutboundReq::ConfigGet) => {
+                        if let Some(Value::Object(cfg_map)) = result.get("config") {
+                            let effects = {
+                                let mut guard =
+                                    service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                                guard.apply_config_map(cfg_map)?
+                            };
+                            if effects.boring_exit {
+                                let (_, shut_effects) = {
+                                    let mut guard =
+                                        service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                                    guard.shutdown_for_boring_mode()?
+                                };
+                                flush_effects(
+                                    &mut stream,
+                                    &service,
+                                    &shut_effects,
+                                    &mut next_req_id,
+                                    &mut pending_reqs,
+                                    max_frame_bytes,
+                                )?;
+                                return Ok(DaemonExitReason::BoringMode);
+                            }
+                            flush_effects(
+                                &mut stream,
+                                &service,
+                                &effects,
+                                &mut next_req_id,
+                                &mut pending_reqs,
+                                max_frame_bytes,
+                            )?;
+                        }
                     }
+                    Some(PendingOutboundReq::HwLeaseAcquire { tier }) => {
+                        if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
+                            let resolved_tier = result
+                                .get("tier")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u8::try_from(v).ok())
+                                .unwrap_or(tier);
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            guard.record_hw_lease_acquired(resolved_tier, lease_id.to_owned());
+                        }
+                    }
+                    Some(PendingOutboundReq::HwAssetUpload { .. } | PendingOutboundReq::HwDraw | PendingOutboundReq::HwOther)
+                    | None => {}
                 }
             }
-            Envelope::ResErr { .. } => {}
+            Envelope::ResErr { id, .. } => match pending_reqs.remove(&id) {
+                Some(PendingOutboundReq::HwAssetUpload { digest }) => {
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    guard.rollback_hw_asset_upload(&digest);
+                }
+                Some(PendingOutboundReq::HwLeaseAcquire { .. } | PendingOutboundReq::HwDraw) => {
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    guard.clear_hw_lease();
+                }
+                Some(PendingOutboundReq::ConfigGet | PendingOutboundReq::HwOther) | None => {}
+            },
             _ => {}
         }
     }
@@ -1697,100 +2081,35 @@ fn handle_incoming_stream_open(
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| BuddyError::InvalidParams("stream.open notify missing stream_id".into()))?;
-    let fd_kind = params
+    let fd_kind_str = params
         .get("fd_kind")
         .and_then(Value::as_str)
         .unwrap_or("shm");
-    if fd_kind != "shm" {
+    let expected_kind = match fd_kind_str {
+        "shm" => StreamFdKind::Shm,
+        "socket" => StreamFdKind::Socket,
+        "blob" => StreamFdKind::Blob,
+        _ => return Ok(()),
+    };
+
+    // Always drain the 4-byte stream tag + 1 FD via `SCM_RIGHTS` so non-`shm` handoffs never
+    // desync subsequent `read_frame()` boundaries.
+    let mut tag = [0u8; 4];
+    let (n, fd) = recv_stream_fd(stream.as_raw_fd(), &mut tag, expected_kind)?;
+    if n != 4 || u32::from_be_bytes(tag) != stream_id {
         return Ok(());
     }
-    let mut tag = [0u8; 4];
-    let (_n, fd) = recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)?;
-    let region = ShmRegion::map_from_fd(&fd, true)?;
-    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-    guard.attach_shm_stream(stream_id, region)?;
-    Ok(())
-}
-
-fn handle_incoming_notify(
-    method: &str,
-    params: &Map<String, Value>,
-    service: &Arc<Mutex<BuddyService>>,
-) -> Result<BuddyEffects, BuddyError> {
-    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-    match method {
-        "config.changed" => {
-            if let Some(Value::Object(patch)) = params.get("config").or_else(|| params.get("patch")) {
-                return guard.apply_config_map(patch);
-            }
-            Ok(BuddyEffects::default())
-        }
-        "state.delta" => {
-            let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
-            if key == "hw.display_active" {
-                let payload = params.get("payload").and_then(Value::as_object);
-                let active = payload
-                    .and_then(|p| p.get("active"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let muted = payload
-                    .and_then(|p| p.get("audio_muted"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                return Ok(guard.set_hw_display_active(active, muted));
-            }
-            if key.starts_with("speak.") {
-                let listening = params
-                    .get("payload")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("state").or_else(|| p.get("status")))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("listening"));
-                return Ok(guard.set_speak_listening(listening));
-            }
-            Ok(BuddyEffects::default())
-        }
-        "events.event" => {
-            let topic = params.get("topic").and_then(Value::as_str).unwrap_or_default();
-            if topic.starts_with("speak.") {
-                let listening = params
-                    .get("payload")
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("state").or_else(|| p.get("status")))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("listening"));
-                return Ok(guard.set_speak_listening(listening));
-            }
-            Ok(BuddyEffects::default())
-        }
-        "log.record" => {
-            let service_name = params
-                .get("service")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let kind = params.get("kind").and_then(Value::as_str).unwrap_or_default();
-            let message = params
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let depth = params
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("reaction_depth"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(0);
-            let event = BrainEvent::new(service_name, kind)
-                .with_message(message)
-                .with_reaction_depth(depth);
-            match guard.observe_log_event(&event) {
-                Ok((_, effects)) => Ok(effects),
-                Err(BuddyError::CycleDetected(_)) => Ok(BuddyEffects::default()),
-                Err(err) => Err(err),
-            }
-        }
-        _ => Ok(BuddyEffects::default()),
+    if expected_kind != StreamFdKind::Shm {
+        drop(fd);
+        return Ok(());
     }
+
+    // Reject undersized or over-cap `shm` regions cleanly without crashing the daemon.
+    if let Ok(region) = ShmRegion::map_from_fd(&fd, true) {
+        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+        let _ = guard.attach_shm_stream(stream_id, region);
+    }
+    Ok(())
 }
 
 fn flush_effects<W: io::Write>(
@@ -1798,6 +2117,7 @@ fn flush_effects<W: io::Write>(
     service: &Arc<Mutex<BuddyService>>,
     effects: &BuddyEffects,
     next_req_id: &mut u64,
+    pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
     max_frame_bytes: usize,
 ) -> Result<(), BuddyError> {
     if effects.state_dirty {
@@ -1805,14 +2125,14 @@ fn flush_effects<W: io::Write>(
         publish_all_states(stream, &guard, max_frame_bytes)?;
     }
     if effects.pack_updated {
-        let summary = {
+        let summary_map = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            guard.pack_index_summary()
+            guard.pack_index_state_map()?
         };
         let emit = EventEmitParams {
             topic: EVENT_TOPIC_PACK_UPDATED.to_owned(),
             source_service: BUDDY_SERVICE_ID.to_owned(),
-            payload: to_json_map(&summary)?,
+            payload: summary_map,
             hub_epoch: None,
             seq: None,
             origin_host: None,
@@ -1825,6 +2145,20 @@ fn flush_effects<W: io::Write>(
                 seq: None,
                 ts_ms: None,
                 params: to_json_map(&emit)?,
+            },
+            max_frame_bytes,
+        )?;
+    }
+    if effects.refresh_config {
+        let req_id = *next_req_id;
+        *next_req_id = next_req_id.saturating_add(2);
+        pending_reqs.insert(req_id, PendingOutboundReq::ConfigGet);
+        write_frame(
+            stream,
+            &Envelope::Req {
+                id: req_id,
+                method: "config.get".to_owned(),
+                params: Map::new(),
             },
             max_frame_bytes,
         )?;
@@ -1853,6 +2187,22 @@ fn flush_effects<W: io::Write>(
     for hw_call in &effects.hw_calls {
         let req_id = *next_req_id;
         *next_req_id = next_req_id.saturating_add(2);
+        let kind = match hw_call.action.as_str() {
+            "lease_acquire" => PendingOutboundReq::HwLeaseAcquire {
+                tier: hw_call
+                    .arguments
+                    .get("tier")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(HW_TIER_AMBIENT),
+            },
+            "asset_upload" => PendingOutboundReq::HwAssetUpload {
+                digest: hw_call.asset_digest.clone().unwrap_or_default(),
+            },
+            "draw" => PendingOutboundReq::HwDraw,
+            _ => PendingOutboundReq::HwOther,
+        };
+        pending_reqs.insert(req_id, kind);
         let call = ServiceCallParams {
             service_id: hw_call.service_id.clone(),
             action: hw_call.action.clone(),
@@ -1909,7 +2259,7 @@ fn publish_all_states<W: io::Write>(
         service_id: BUDDY_SERVICE_ID.to_owned(),
         key: STATE_KEY_PACK_INDEX.to_owned(),
         summary_state: Some(SummaryState::Idle),
-        payload: to_json_map(&service.pack_index_summary())?,
+        payload: service.pack_index_state_map()?,
         host_id: None,
     };
     write_frame(
