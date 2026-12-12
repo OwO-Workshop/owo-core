@@ -1,0 +1,15 @@
+[package]
+name = "owo-ptyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Option A headless PTY host daemon in an independent LaunchAgent domain"
+publish = false
+
+[dependencies]
+owo-ctl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

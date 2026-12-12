@@ -1,0 +1,15 @@
+[package]
+name = "owo-authd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fleet-wide local auth metadata daemon (Keychain-backed)"
+publish = false
+
+[dependencies]
+owo-ctl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

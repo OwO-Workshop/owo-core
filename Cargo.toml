@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/owo-ctl",
+    "crates/owod",
+    "crates/owo-cli",
+    "crates/owo-ptyd",
+    "crates/owo-authd",
+    "crates/owo-buddyd",
+    "crates/owo-hw-broker",
+    "crates/owo-mux",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-core-v2"
+
+[workspace.dependencies]
+libc = "0.2"
+owo-ctl = { path = "crates/owo-ctl" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

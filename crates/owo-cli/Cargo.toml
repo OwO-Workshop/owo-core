@@ -1,0 +1,18 @@
+[package]
+name = "owo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin owo CLI wrapper over owod.sock (zero direct SQLite dependency)"
+publish = false
+
+[[bin]]
+name = "owo"
+path = "src/main.rs"
+
+[dependencies]
+owo-ctl.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
