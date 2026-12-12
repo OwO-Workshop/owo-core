@@ -1,0 +1,14 @@
+{
+  "schema": "owo.audio-pack.v1",
+  "id": "oversized-wav",
+  "name": "Oversized WAV",
+  "sfx": {
+    "boom": {
+      "path": "sfx/boom.wav",
+      "byte_len": 131073,
+      "sample_rate_hz": 22050,
+      "channels": 1,
+      "bit_depth": 16
+    }
+  }
+}

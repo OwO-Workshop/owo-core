@@ -1,0 +1,81 @@
+{
+  "schema": "owo.biome-pack.v1",
+  "id": "moss-observatory",
+  "name": "Moss Observatory",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b1215",
+    "surface": "#132026",
+    "chrome": "#080e11",
+    "border": "#2a444e",
+    "accent": "#84cc16",
+    "glow": "rgba(132, 204, 22, 0.38)",
+    "text": "#ecfdf5",
+    "muted": "#7da0a8",
+    "accent2": "#38bdf8",
+    "panel2": "#192b33",
+    "ok": "#4ade80",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#64748b",
+    "drag": "#38bdf8",
+    "shadow": "4px 4px 0 rgba(0, 0, 0, 0.60)",
+    "scrollbar_track": "transparent",
+    "scrollbar_thumb": "#2a444e"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0,
+    "pattern": "ornaments/frame-tile.svg"
+  },
+  "icons": {
+    "status_lamp": "icons/status_lamp.svg",
+    "folder_closed": "icons/folder_closed.svg",
+    "folder_open": "icons/folder_open.svg",
+    "terminal": {
+      "schema": "owo.sprite.v1",
+      "sheet_path": "icons/terminal-sheet.png",
+      "frame_w": 16,
+      "frame_h": 16,
+      "animations": {
+        "idle": {
+          "row": 0,
+          "frames": 2,
+          "fps": 2.0,
+          "loop": true
+        }
+      }
+    }
+  },
+  "corner_ornaments": {
+    "tl": "ornaments/corner-tl.svg",
+    "tr": "ornaments/corner-tr.svg",
+    "bl": "ornaments/corner-bl.svg",
+    "br": "ornaments/corner-br.svg"
+  },
+  "edge_decor": {
+    "top": "ornaments/edge-top.svg",
+    "bottom": "ornaments/edge-bottom.svg"
+  },
+  "rooms": {
+    "habitat": "rooms/alcove.svg",
+    "hallway": "rooms/hallway.svg",
+    "dressing_room": "rooms/dressing-room.svg",
+    "props": [
+      "rooms/props/moss-lantern.json"
+    ]
+  },
+  "backdrop_fx": {
+    "preset": "fireflies",
+    "density": 14,
+    "color": "#a3e635",
+    "speed": 1.0
+  },
+  "delete_fx": {
+    "preset": "moss-dissolve",
+    "hold_ms": 1600,
+    "easing": "ease-out-quart"
+  },
+  "biome_auto_hat": "crown",
+  "speak_pill_skin": "pixel"
+}

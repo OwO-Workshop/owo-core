@@ -1,0 +1,27 @@
+{
+  "schema": "owo.gear-pack.v1",
+  "id": "crown",
+  "label": "Golden Crown",
+  "slot": "hat",
+  "socket": "hat",
+  "z_order": 5,
+  "silhouette_tint": false,
+  "offset": {
+    "dx": 0,
+    "dy": -1
+  },
+  "sprite": {
+    "schema": "owo.sprite.v1",
+    "sheet_path": "sheet.png",
+    "frame_w": 32,
+    "frame_h": 32,
+    "animations": {
+      "idle": {
+        "row": 0,
+        "frames": 4,
+        "fps": 4.0,
+        "loop": true
+      }
+    }
+  }
+}

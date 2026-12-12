@@ -1,0 +1,425 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/biome-pack.schema.json",
+  "title": "OwO Biome Pack (owo.biome-pack.v1)",
+  "description": "Declarative Fun skin and Boring palette manifest contract (owo.biome-pack.v1) with zero layout mutation, zero external URLs, and optional rooms, ornaments, backdrop_fx, delete_fx, and audio.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "name",
+    "mode",
+    "palette"
+  ],
+  "if": {
+    "properties": {
+      "mode": {
+        "const": "pixel"
+      },
+      "frame_style": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "mode",
+      "frame_style"
+    ]
+  },
+  "then": {
+    "properties": {
+      "frame_style": {
+        "properties": {
+          "border_radius": {
+            "const": 0
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema": {
+      "const": "owo.biome-pack.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "boring",
+        "pixel"
+      ]
+    },
+    "palette": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bg",
+        "surface",
+        "chrome",
+        "border",
+        "accent",
+        "glow",
+        "text",
+        "muted"
+      ],
+      "properties": {
+        "bg": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "surface": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "chrome": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "border": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "accent": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "glow": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "text": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "muted": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "accent2": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "panel2": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "ok": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "warn": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "err": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "idle": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "drag": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "shadow": {
+          "$ref": "#/$defs/shadowValue"
+        },
+        "scrollbar_track": {
+          "oneOf": [
+            {
+              "const": "transparent"
+            },
+            {
+              "$ref": "#/$defs/colorValue"
+            }
+          ]
+        },
+        "scrollbar_thumb": {
+          "$ref": "#/$defs/colorValue"
+        }
+      }
+    },
+    "frame_style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "border_width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "border_radius": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "pattern": {
+          "$ref": "#/$defs/safeVisualAssetPath"
+        }
+      }
+    },
+    "icons": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status_lamp": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "status_lamp_ok": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "status_lamp_warn": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "status_lamp_err": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "status_lamp_idle": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "folder_closed": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "folder_open": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "terminal": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "tickets": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "speak": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "files": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "settings": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "close": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "dpad": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "product_mux": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "product_speak": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "product_hardware": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "product_macros": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "product_control": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        }
+      }
+    },
+    "corner_ornaments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tl": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "tr": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "bl": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "br": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        }
+      }
+    },
+    "edge_decor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "top": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "bottom": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "left": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "right": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        }
+      }
+    },
+    "rooms": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "habitat": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "alcove": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "hallway": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "dressing_room": {
+          "$ref": "#/$defs/visualSlotOrSprite"
+        },
+        "props": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/safeJsonRelPath"
+              },
+              {
+                "$ref": "prop-pack.schema.json"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "backdrop_fx": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preset"
+      ],
+      "description": "Pure visual FX only (z-index: 0, pointer-events: none; zero audio fields).",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": [
+            "embers",
+            "stars",
+            "snow",
+            "bubbles",
+            "petals",
+            "fireflies",
+            "bats",
+            "spores",
+            "none",
+            "custom"
+          ]
+        },
+        "density": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "color": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 5.0
+        }
+      }
+    },
+    "delete_fx": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/safeJsonRelPath"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hold_ms"
+          ],
+          "properties": {
+            "preset": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "hold_ms": {
+              "type": "integer",
+              "minimum": 800,
+              "maximum": 10000,
+              "description": "Governance destructive hold floor (>= 800 ms)."
+            },
+            "easing": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            }
+          }
+        }
+      ]
+    },
+    "audio": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/safeJsonRelPath"
+        },
+        {
+          "$ref": "audio-pack.schema.json"
+        }
+      ]
+    },
+    "biome_auto_hat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "speak_pill_skin": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pixel",
+            "enterprise",
+            "minimal"
+          ]
+        },
+        {
+          "$ref": "#/$defs/safeJsonRelPath"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "colorValue": {
+      "type": "string",
+      "pattern": "^(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|rgba?\\(\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\\s*,\\s*(1(\\.0+)?|0(\\.[0-9]+)?|\\.[0-9]+))?\\s*\\))$"
+    },
+    "shadowValue": {
+      "type": "string",
+      "pattern": "^(-?[0-9]+px\\s+-?[0-9]+px\\s+[0-9]+(px)?\\s+(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|rgba?\\(\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\\s*,\\s*(1(\\.0+)?|0(\\.[0-9]+)?|\\.[0-9]+))?\\s*\\))|none)$"
+    },
+    "safeVisualAssetPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.(svg|png|json)$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "safeJsonRelPath": {
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.json$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "visualSlotOrSprite": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/safeVisualAssetPath"
+        },
+        {
+          "$ref": "sprite.schema.json"
+        }
+      ]
+    }
+  }
+}

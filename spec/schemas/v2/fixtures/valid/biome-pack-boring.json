@@ -1,0 +1,16 @@
+{
+  "schema": "owo.biome-pack.v1",
+  "id": "slate-enterprise",
+  "name": "Slate Enterprise",
+  "mode": "boring",
+  "palette": {
+    "bg": "#0f172a",
+    "surface": "#1e293b",
+    "chrome": "#0b1120",
+    "border": "#334155",
+    "accent": "#38bdf8",
+    "glow": "rgba(56, 189, 248, 0.30)",
+    "text": "#f1f5f9",
+    "muted": "#94a3b8"
+  }
+}

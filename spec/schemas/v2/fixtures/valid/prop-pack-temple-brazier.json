@@ -1,0 +1,78 @@
+{
+  "schema": "owo.prop-pack.v1",
+  "id": "temple-brazier",
+  "name": "Ancient Temple Brazier",
+  "slot": "left",
+  "initial_state": "smoldering",
+  "max_transitions_per_sec": 4,
+  "sprite": {
+    "schema": "owo.sprite.v1",
+    "sheet_path": "temple-brazier.png",
+    "frame_w": 24,
+    "frame_h": 24,
+    "animations": {
+      "smolder": {
+        "row": 0,
+        "frames": 4,
+        "fps": 4.0,
+        "loop": true
+      },
+      "flare": {
+        "row": 1,
+        "frames": 6,
+        "fps": 8.0,
+        "loop": true
+      },
+      "embers": {
+        "row": 2,
+        "frames": 4,
+        "fps": 3.0,
+        "loop": true
+      }
+    }
+  },
+  "states": {
+    "smoldering": {
+      "animation": "smolder",
+      "quip": "warm sandstone embers..."
+    },
+    "flaring": {
+      "animation": "flare",
+      "quip": "torchlight roars!",
+      "audio_cue": "brazier.ignite",
+      "auto_next": {
+        "to": "embers",
+        "after_ms": 4000
+      }
+    },
+    "embers": {
+      "animation": "embers",
+      "quip": "soft golden glow",
+      "auto_next": {
+        "to": "smoldering",
+        "after_ms": 8000
+      }
+    }
+  },
+  "triggers": [
+    {
+      "from": "smoldering",
+      "event": "double_tap",
+      "to": "flaring",
+      "audio_cue": "brazier.ignite",
+      "cooldown_ms": 500
+    },
+    {
+      "from": "embers",
+      "event": "tap",
+      "to": "flaring",
+      "cooldown_ms": 500
+    },
+    {
+      "from": "*",
+      "event": "build_green",
+      "to": "flaring",
+      "cooldown_ms": 1000
+    }
+  ]
+}

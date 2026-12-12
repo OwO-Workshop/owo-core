@@ -1,0 +1,29 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "pincer",
+  "label": "Pincer",
+  "trait": "Snappy Guard",
+  "bio": "Claw-first guardian who keeps your diffs clean.",
+  "voice_prompt": "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567891",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0
+      }
+    }
+  },
+  "pace": {
+    "speed": 1.0,
+    "nap_chance": 0.2
+  },
+  "quips": {
+    "idle": ["claws ready"],
+    "work": ["pinching bugs"],
+    "react": ["snap!"]
+  }
+}
