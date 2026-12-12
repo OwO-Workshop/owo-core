@@ -1,0 +1,381 @@
+//! Outbound-only `owod.sock` daemon loop for `owo-authd` (`service_id = "auth"`).
+//!
+//! - Connects strictly outbound to `~/.owo/global/run/owod.sock` (zero side sockets).
+//! - Syncs `auth.enabled_providers` / `auth.switch_confirm` and subscribes to `config.changed`
+//!   BEFORE calling `service.register` so early `service.call`s never race handshake RPCs.
+//! - Restores fail-closed defaults (`ALL_PROVIDERS`, `switch_confirm = true`) if config keys
+//!   are deleted (`found: false`).
+//! - Publishes immutable read-only projections to `owod` `StateTable` (`state.publish`) without
+//!   ever dropping an RPC reply on transient state-publish failures.
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use owo_ctl::{
+    ClientIdentity, CtlClient, Envelope, EventSubscribeParams, FEATURE_RPC_CANCEL, HelloParams,
+    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest, RESERVED_HOST_LOCAL,
+    RegisterParams, read_frame, wait_ready, write_frame,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::error::AuthError;
+use crate::keychain::KeychainBackend;
+use crate::model::{AUTH_SERVICE_ID, AuthConfig};
+use crate::service::{AuthService, auth_ability_manifest, to_json_map};
+
+#[derive(Debug, Deserialize)]
+struct IncomingServiceCallParams {
+    service_id: String,
+    action: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSyncKey {
+    EnabledProviders,
+    SwitchConfirm,
+}
+
+/// Live `owod`-connected daemon handle wrapping [`AuthService`].
+pub struct AuthDaemon<K: KeychainBackend> {
+    service: AuthService<K>,
+    stream: UnixStream,
+    max_frame_bytes: usize,
+    next_odd_id: u64,
+    pending_config_gets: HashMap<u64, ConfigSyncKey>,
+}
+
+impl<K: KeychainBackend> AuthDaemon<K> {
+    /// Connects to `owod.sock`, completes `hello`, syncs `auth.*` config, subscribes to
+    /// `config.changed`, registers `service_id = "auth"`, and publishes initial `StateTable`
+    /// snapshots.
+    pub fn connect(
+        socket_path: &Path,
+        timeout: Duration,
+        mut service: AuthService<K>,
+    ) -> Result<Self, AuthError> {
+        let mut client = CtlClient::connect(socket_path, timeout)?;
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                instance_id: format!("owo-authd-{}", std::process::id()),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                service_id: Some(AUTH_SERVICE_ID.to_owned()),
+            },
+            capabilities: vec!["state".to_owned()],
+            features: vec![FEATURE_RPC_CANCEL.to_owned()],
+            required_features: Vec::new(),
+        };
+        let _hello_res = client.handshake(&hello)?;
+
+        // Sync config and subscribe BEFORE `service.register` so no incoming `service.call`
+        // can race with blocking `client.call` replies during startup.
+        sync_config_from_hub(&mut client, &mut service)?;
+
+        let sub = EventSubscribeParams {
+            topics: vec!["config.changed".to_owned()],
+            since_seq: None,
+            hub_epoch: None,
+            extra: Map::new(),
+        };
+        let _ = client.call("events.subscribe", to_json_map(&sub)?)?;
+
+        let reg = RegisterParams {
+            service_id: AUTH_SERVICE_ID.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+            capabilities: vec!["state".to_owned()],
+            abilities: auth_ability_manifest()?,
+            extra: Map::new(),
+        };
+        let _ = client.call("service.register", to_json_map(&reg)?)?;
+
+        let max_frame_bytes = client.max_frame_bytes();
+        let next_odd_id = client.next_request_id();
+        let stream = client.into_inner();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let mut daemon = Self {
+            service,
+            stream,
+            max_frame_bytes,
+            next_odd_id,
+            pending_config_gets: HashMap::new(),
+        };
+        // Publish initial snapshots via one-way `Notify` after registration.
+        daemon.publish_state_snapshots()?;
+        Ok(daemon)
+    }
+
+    /// Publishes fresh read-only `StateTable` snapshots to `owod` using one-way `notify`
+    /// frames so in-flight responses never interleave with request replies.
+    pub fn publish_state_snapshots(&mut self) -> Result<(), AuthError> {
+        for params in self.service.build_state_publications()? {
+            let map = to_json_map(&params)?;
+            let env = Envelope::Notify {
+                method: "state.publish".to_owned(),
+                seq: None,
+                ts_ms: None,
+                params: map,
+            };
+            write_frame(&mut self.stream, &env, self.max_frame_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the idle-safe (`0.0%` CPU `wait_ready`) event loop until `shutdown` is raised,
+    /// `hub.draining` arrives, or the control-plane connection closes.
+    pub fn run_until(&mut self, shutdown: &Arc<AtomicBool>) -> Result<(), AuthError> {
+        while !shutdown.load(Ordering::Acquire) {
+            let ready = wait_ready(
+                self.stream.as_raw_fd(),
+                PollInterest::Readable,
+                Duration::from_millis(100),
+            )?;
+            if !(ready.readable || ready.hangup) {
+                continue;
+            }
+            let envelope = match read_frame(&mut self.stream, self.max_frame_bytes) {
+                Ok(env) => env,
+                Err(_) => break,
+            };
+            if !self.handle_envelope(envelope)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn alloc_odd_id(&mut self) -> u64 {
+        let id = self.next_odd_id;
+        self.next_odd_id = self.next_odd_id.saturating_add(2);
+        id
+    }
+
+    fn request_config_refresh(&mut self, target: ConfigSyncKey) -> Result<(), AuthError> {
+        let key_name = match target {
+            ConfigSyncKey::EnabledProviders => "auth.enabled_providers",
+            ConfigSyncKey::SwitchConfirm => "auth.switch_confirm",
+        };
+        let id = self.alloc_odd_id();
+        let mut params = Map::new();
+        params.insert("key".to_owned(), Value::String(key_name.to_owned()));
+        self.pending_config_gets.insert(id, target);
+        write_frame(
+            &mut self.stream,
+            &Envelope::Req {
+                id,
+                method: "config.get".to_owned(),
+                params,
+            },
+            self.max_frame_bytes,
+        )?;
+        Ok(())
+    }
+
+    /// Handles a single incoming frame. Returns `Ok(false)` on graceful `hub.draining`.
+    fn handle_envelope(&mut self, envelope: Envelope) -> Result<bool, AuthError> {
+        match envelope {
+            Envelope::Ping { ts_ms } => {
+                write_frame(
+                    &mut self.stream,
+                    &Envelope::Pong { ts_ms },
+                    self.max_frame_bytes,
+                )?;
+            }
+            Envelope::Pong { .. } => {}
+            Envelope::ResOk { id, result } => {
+                if let Some(target) = self.pending_config_gets.remove(&id) {
+                    let found = result.get("found").and_then(Value::as_bool) == Some(true);
+                    let updated = if found {
+                        if let Some(val) = result.get("value") {
+                            match target {
+                                ConfigSyncKey::EnabledProviders => {
+                                    self.service.apply_enabled_providers_value(val).is_ok()
+                                }
+                                ConfigSyncKey::SwitchConfirm => {
+                                    self.service.apply_switch_confirm_value(val).is_ok()
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        // Key was deleted/reset in `owod`: restore fail-closed defaults!
+                        let defaults = AuthConfig::default();
+                        match target {
+                            ConfigSyncKey::EnabledProviders => {
+                                self.service.reset_enabled_providers(defaults.enabled_providers);
+                            }
+                            ConfigSyncKey::SwitchConfirm => {
+                                self.service.reset_switch_confirm(defaults.switch_confirm);
+                            }
+                        }
+                        true
+                    };
+                    if updated {
+                        let _ = self.publish_state_snapshots();
+                    }
+                }
+            }
+            Envelope::ResErr { id, .. } => {
+                let _ = self.pending_config_gets.remove(&id);
+            }
+            Envelope::Notify { method, params, .. } => {
+                if method == "hub.draining" {
+                    return Ok(false);
+                }
+                if method == "config.changed" {
+                    self.handle_config_changed(&params)?;
+                } else if matches!(method.as_str(), "event.emit" | "events.emit")
+                    && params.get("topic").and_then(Value::as_str) == Some("config.changed")
+                {
+                    if let Some(payload) = params.get("payload").and_then(Value::as_object) {
+                        self.handle_config_changed(payload)?;
+                    }
+                }
+            }
+            Envelope::Req { id, method, params } => {
+                if method != "service.call" {
+                    let err = AuthError::InvalidParams(format!(
+                        "owo-authd does not handle request method '{method}'"
+                    ));
+                    write_frame(
+                        &mut self.stream,
+                        &Envelope::ResErr {
+                            id,
+                            error: err.to_error_object(),
+                        },
+                        self.max_frame_bytes,
+                    )?;
+                    return Ok(true);
+                }
+
+                let (reply, should_publish) = match serde_json::from_value::<
+                    IncomingServiceCallParams,
+                >(Value::Object(params))
+                {
+                    Ok(call) if call.service_id == AUTH_SERVICE_ID => {
+                        let args = if call.arguments.is_null() {
+                            Value::Object(Map::new())
+                        } else {
+                            call.arguments
+                        };
+                        match self.service.dispatch_action(&call.action, args) {
+                            Ok((result, mutated)) => (Envelope::ResOk { id, result }, mutated),
+                            Err(err) => {
+                                // `ConfirmationRequired` persisted a pending handoff in SQLite,
+                                // so still refresh `StateTable` projections!
+                                let persisted =
+                                    matches!(err, AuthError::ConfirmationRequired { .. });
+                                (
+                                    Envelope::ResErr {
+                                        id,
+                                        error: err.to_error_object(),
+                                    },
+                                    persisted,
+                                )
+                            }
+                        }
+                    }
+                    Ok(call) => (
+                        Envelope::ResErr {
+                            id,
+                            error: AuthError::InvalidParams(format!(
+                                "unexpected target service_id '{}', expected '{AUTH_SERVICE_ID}'",
+                                call.service_id
+                            ))
+                            .to_error_object(),
+                        },
+                        false,
+                    ),
+                    Err(err) => (
+                        Envelope::ResErr {
+                            id,
+                            error: AuthError::InvalidParams(format!(
+                                "invalid service.call params: {err}"
+                            ))
+                            .to_error_object(),
+                        },
+                        false,
+                    ),
+                };
+
+                // Always publish updated state best-effort without ever dropping the RPC reply.
+                if should_publish {
+                    let _ = self.publish_state_snapshots();
+                }
+                write_frame(&mut self.stream, &reply, self.max_frame_bytes)?;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn handle_config_changed(&mut self, params: &Map<String, Value>) -> Result<(), AuthError> {
+        let mut refresh_enabled = false;
+        let mut refresh_confirm = false;
+        if let Some(keys) = params.get("changed_keys").and_then(Value::as_array) {
+            for key in keys.iter().filter_map(Value::as_str) {
+                if key == "auth.enabled_providers" {
+                    refresh_enabled = true;
+                } else if key == "auth.switch_confirm" {
+                    refresh_confirm = true;
+                }
+            }
+        }
+        if refresh_enabled {
+            self.request_config_refresh(ConfigSyncKey::EnabledProviders)?;
+        }
+        if refresh_confirm {
+            self.request_config_refresh(ConfigSyncKey::SwitchConfirm)?;
+        }
+        Ok(())
+    }
+}
+
+fn sync_config_from_hub<K: KeychainBackend>(
+    client: &mut CtlClient<UnixStream>,
+    service: &mut AuthService<K>,
+) -> Result<(), AuthError> {
+    let mut enabled_params = Map::new();
+    enabled_params.insert(
+        "key".to_owned(),
+        Value::String("auth.enabled_providers".to_owned()),
+    );
+    let enabled_res = client.call("config.get", enabled_params)?;
+    if enabled_res.get("found").and_then(Value::as_bool) == Some(true) {
+        if let Some(val) = enabled_res.get("value") {
+            service.apply_enabled_providers_value(val)?;
+        }
+    }
+
+    let mut confirm_params = Map::new();
+    confirm_params.insert(
+        "key".to_owned(),
+        Value::String("auth.switch_confirm".to_owned()),
+    );
+    let confirm_res = client.call("config.get", confirm_params)?;
+    if confirm_res.get("found").and_then(Value::as_bool) == Some(true) {
+        if let Some(val) = confirm_res.get("value") {
+            service.apply_switch_confirm_value(val)?;
+        }
+    }
+
+    Ok(())
+}
