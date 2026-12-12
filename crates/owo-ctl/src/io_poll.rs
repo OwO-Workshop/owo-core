@@ -445,38 +445,22 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn split_tolerates_enotconn_and_drains_buffered_bytes() -> TestResult {
-        let (local, mut peer) = UnixStream::pair()?;
-        peer.write_all(b"buffered")?;
-        drop(peer);
+    fn split_tolerates_peer_closed_errnos_and_drains_buffered_bytes() -> TestResult {
+        for errno in [libc::ENOTCONN, libc::EINVAL] {
+            let (local, mut peer) = UnixStream::pair()?;
+            peer.write_all(b"buffered")?;
+            drop(peer);
 
-        let mut split = SplitStream::split_with(local, |_| {
-            Err(CtlError::io(
-                "setsockopt(SO_NOSIGPIPE)",
-                std::io::Error::from_raw_os_error(libc::ENOTCONN),
-            ))
-        })?;
-        let mut buf = [0u8; 8];
-        split.reader.read_exact(&mut buf)?;
-        assert_eq!(&buf, b"buffered");
-        Ok(())
-    }
-
-    #[test]
-    fn split_tolerates_einval_and_drains_buffered_bytes() -> TestResult {
-        let (local, mut peer) = UnixStream::pair()?;
-        peer.write_all(b"buffered")?;
-        drop(peer);
-
-        let mut split = SplitStream::split_with(local, |_| {
-            Err(CtlError::io(
-                "setsockopt(SO_NOSIGPIPE)",
-                std::io::Error::from_raw_os_error(libc::EINVAL),
-            ))
-        })?;
-        let mut buf = [0u8; 8];
-        split.reader.read_exact(&mut buf)?;
-        assert_eq!(&buf, b"buffered");
+            let mut split = SplitStream::split_with(local, |_| {
+                Err(CtlError::io(
+                    "setsockopt(SO_NOSIGPIPE)",
+                    std::io::Error::from_raw_os_error(errno),
+                ))
+            })?;
+            let mut buf = [0u8; 8];
+            split.reader.read_exact(&mut buf)?;
+            assert_eq!(&buf, b"buffered");
+        }
         Ok(())
     }
 
