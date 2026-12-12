@@ -3,10 +3,11 @@ name = "owo-mux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure 120Hz GPUI display viewer for The OwO Line v2 (Wave 0 stub)"
+description = "Pure 120Hz GPUI display viewer for The OwO Line v2"
 publish = false
 
 [dependencies]
+libc.workspace = true
 owo-ctl.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,36 @@
+name: Mux Offscreen MTLTexture Spike
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mtl-spike:
+    name: Apple Silicon Offscreen MTLTexture Spike
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run owo-mux offscreen MTLTexture spike
+        run: cargo test -p owo-mux --locked --test mtl_spike -- --nocapture
+
+      - name: Clippy owo-mux strict lints
+        run: cargo clippy -p owo-mux --locked --all-targets --all-features -- -D warnings

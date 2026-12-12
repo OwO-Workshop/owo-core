@@ -1,0 +1,90 @@
+//! Pure 120Hz Apple Silicon display viewer core and headless seams for The OwO Line v2.
+
+pub mod clock;
+pub mod headless;
+pub mod render_target;
+
+use serde::{Deserialize, Serialize};
+
+/// Canonical ProMotion display target refresh rate in Hz.
+pub const TARGET_REFRESH_HZ: u32 = 120;
+
+/// Pure display-layer presentation mode (`CHARTER.md` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    Boring,
+    Fun,
+}
+
+impl DisplayMode {
+    /// Returns the canonical wire string (`"boring"` or `"fun"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Boring => "boring",
+            Self::Fun => "fun",
+        }
+    }
+}
+
+/// `⌘M` opens Monitor; `⌘M ×2` promotes to the live Wire Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorOverlay {
+    #[default]
+    Closed,
+    Monitor,
+    WireInspector,
+}
+
+impl MonitorOverlay {
+    /// Cycles `Closed -> Monitor -> WireInspector -> Closed` on `⌘M`.
+    #[must_use]
+    pub const fn on_cmd_m(self) -> Self {
+        match self {
+            Self::Closed => Self::Monitor,
+            Self::Monitor => Self::WireInspector,
+            Self::WireInspector => Self::Closed,
+        }
+    }
+}
+
+/// Pure display-only Fun gate: `Fun` is available only when `owo-buddy` is installed.
+#[must_use]
+pub const fn resolve_display_mode(requested: DisplayMode, buddy_installed: bool) -> DisplayMode {
+    match (requested, buddy_installed) {
+        (DisplayMode::Fun, true) => DisplayMode::Fun,
+        _ => DisplayMode::Boring,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_m_cycles_monitor_and_wire_inspector() {
+        let s = MonitorOverlay::Closed.on_cmd_m();
+        assert_eq!(s, MonitorOverlay::Monitor);
+        let s = s.on_cmd_m();
+        assert_eq!(s, MonitorOverlay::WireInspector);
+        let s = s.on_cmd_m();
+        assert_eq!(s, MonitorOverlay::Closed);
+    }
+
+    #[test]
+    fn fun_mode_requires_owo_buddy_component() {
+        assert_eq!(
+            resolve_display_mode(DisplayMode::Fun, false),
+            DisplayMode::Boring
+        );
+        assert_eq!(
+            resolve_display_mode(DisplayMode::Fun, true),
+            DisplayMode::Fun
+        );
+        assert_eq!(
+            resolve_display_mode(DisplayMode::Boring, true),
+            DisplayMode::Boring
+        );
+    }
+}
