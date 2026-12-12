@@ -24,27 +24,38 @@ pub const DEFAULT_REPLAY_RING_CAPACITY: usize = 512;
 /// Default per-subscriber drop-oldest ring buffer capacity (`v2-master.md` §2.1).
 pub const DEFAULT_SUBSCRIBER_RING_CAPACITY: usize = 256;
 
-/// Maximum lease TTL permitted (`60s` for overlay leases per `CHARTER.md` §6, extendable by callers).
+/// Maximum lease TTL for Tiers `0..=2` (`5 min`).
 pub const MAX_LEASE_TTL_MS: u64 = 300_000;
 
-/// Authoritative retained `StateTable` record stamped with `(owner_pid, pidversion)` and optional
-/// monotonic `CLOCK_UPTIME_RAW` TTL deadline.
+/// Strict TTL cap for Tier `3` (`overlay`) leases (`60s`, `CHARTER.md` §6).
+pub const MAX_OVERLAY_LEASE_TTL_MS: u64 = 60_000;
+
+/// Maximum valid priority tier (`3: overlay > 2: interactive > 1: ambient > 0: fallback`).
+pub const MAX_LEASE_TIER: u8 = 3;
+
+/// Maximum concurrent active leases per `(owner_pid, pidversion)` to prevent memory exhaustion.
+pub const MAX_LEASES_PER_OWNER: usize = 64;
+
+/// Authoritative retained `StateTable` record stamped with `(owner_pid, pidversion)`, `session_id`,
+/// and optional monotonic `CLOCK_UPTIME_RAW` TTL deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedStateRecord {
     pub entry: StateEntry,
     pub owner: OwnerIdentity,
+    pub session_id: String,
     pub origin_client_id: Option<String>,
     pub seq: u64,
     pub ttl_expires_mono_ms: Option<u64>,
 }
 
-/// Renewable lease/layer record stamped with `(owner_pid, pidversion)` and monotonic
-/// `CLOCK_UPTIME_RAW` expiration deadline (`CHARTER.md` §10.5).
+/// Renewable lease/layer record stamped with `(owner_pid, pidversion)`, `session_id`, and monotonic
+/// `CLOCK_UPTIME_RAW` expiration deadline (`CHARTER.md` §§6, 10.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {
     pub namespace: String,
     pub key: String,
     pub owner: OwnerIdentity,
+    pub session_id: String,
     pub tier: u8,
     pub acquired_mono_ms: u64,
     pub expires_mono_ms: u64,
@@ -81,80 +92,77 @@ pub struct EventSubscribeOutcome {
     pub resync_required: bool,
 }
 
-/// Summary returned when cleaning up a dead/evicted `(owner_pid, pidversion)`.
+/// Summary returned when cleaning up a dead/evicted `(owner_pid, pidversion)` or session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupSummary {
     pub removed_state_deltas: Vec<StateDeltaParams>,
     pub released_leases: usize,
 }
 
-struct StateWatcherRing {
-    filter: StateWatchParams,
+/// Shared bounded drop-oldest ring emitting a monotonic `EventLaggedParams` watermark ahead of
+/// retained items whenever a slow subscriber overflows (`v2-master.md` §2.1).
+struct DropOldestRing<T> {
     capacity: usize,
-    queue: VecDeque<StateDeltaParams>,
+    queue: VecDeque<T>,
     dropped_count: u64,
-    next_seq_hint: u64,
+    last_dropped_seq: u64,
 }
 
-impl StateWatcherRing {
-    fn matches(&self, delta: &StateDeltaParams) -> bool {
-        if let Some(ref svc) = self.filter.service_id {
-            if svc != &delta.service_id {
-                return false;
-            }
+impl<T> DropOldestRing<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            queue: VecDeque::new(),
+            dropped_count: 0,
+            last_dropped_seq: 0,
         }
-        if let Some(ref key) = self.filter.key {
-            if key != &delta.key {
-                return false;
-            }
-        }
-        if let Some(ref host) = self.filter.host_id {
-            if host != RESERVED_HOST_ALL {
-                let entry_host = delta.host_id.as_deref().unwrap_or(RESERVED_HOST_LOCAL);
-                if host != entry_host {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
-    fn push(&mut self, delta: StateDeltaParams) {
-        if !self.matches(&delta) {
-            return;
-        }
+    fn push(&mut self, item: T, seq_of: impl Fn(&T) -> Option<u64>) {
         if self.queue.len() >= self.capacity {
             if let Some(evicted) = self.queue.pop_front() {
                 self.dropped_count = self.dropped_count.saturating_add(1);
-                self.next_seq_hint = evicted.seq.unwrap_or(0).saturating_add(1);
+                self.last_dropped_seq = seq_of(&evicted).unwrap_or(self.last_dropped_seq);
             }
         }
-        self.queue.push_back(delta);
+        self.queue.push_back(item);
     }
 
-    fn drain(&mut self, hub_epoch: u64, seq_gen: &AtomicU64) -> Vec<StateDelivery> {
-        let mut out = Vec::new();
+    fn drain<D>(
+        &mut self,
+        hub_epoch: u64,
+        seq_of: impl Fn(&T) -> Option<u64>,
+        wrap_lagged: impl Fn(EventLaggedParams) -> D,
+        wrap_item: impl Fn(T) -> D,
+    ) -> Vec<D> {
+        let mut out = Vec::with_capacity(self.queue.len() + usize::from(self.dropped_count > 0));
         if self.dropped_count > 0 {
             let next_seq = self
                 .queue
                 .front()
-                .and_then(|d| d.seq)
-                .unwrap_or(self.next_seq_hint);
-            let lag_seq = next_monotonic_seq(seq_gen);
-            out.push(StateDelivery::Lagged(EventLaggedParams {
+                .and_then(&seq_of)
+                .unwrap_or_else(|| self.last_dropped_seq.saturating_add(1));
+            // Stamp `seq` with the evicted watermark so delivery order stays strictly monotonic
+            // (`lag.seq < front.seq`), never allocating a future sequence ahead of queued items.
+            out.push(wrap_lagged(EventLaggedParams {
                 dropped_count: self.dropped_count,
                 next_seq,
                 hub_epoch: Some(hub_epoch),
-                seq: Some(lag_seq),
+                seq: Some(self.last_dropped_seq),
             }));
             self.dropped_count = 0;
-            self.next_seq_hint = 0;
+            self.last_dropped_seq = 0;
         }
-        while let Some(delta) = self.queue.pop_front() {
-            out.push(StateDelivery::Delta(delta));
+        while let Some(item) = self.queue.pop_front() {
+            out.push(wrap_item(item));
         }
         out
     }
+}
+
+struct StateWatcher {
+    filter: StateWatchParams,
+    ring: DropOldestRing<StateDeltaParams>,
 }
 
 /// Functional State Ownership table (`state.publish` / `state.get` / `state.watch`) plus
@@ -166,7 +174,7 @@ pub struct StateTable {
     leases: BTreeMap<(String, String), LeaseRecord>,
     replay_ring: VecDeque<StateDeltaParams>,
     replay_capacity: usize,
-    watchers: HashMap<u64, StateWatcherRing>,
+    watchers: HashMap<u64, StateWatcher>,
 }
 
 impl StateTable {
@@ -219,6 +227,7 @@ impl StateTable {
         caller_role: PeerRole,
         caller_service_id: Option<&str>,
         owner: OwnerIdentity,
+        session_id: String,
         origin_client_id: Option<String>,
         params: StatePublishParams,
         ttl_ms: Option<u64>,
@@ -233,15 +242,6 @@ impl StateTable {
                 format!(
                     "role '{caller_role:?}' is read-only and cannot publish state for '{}'",
                     params.service_id
-                ),
-            ));
-        }
-        if caller_service_id != Some(params.service_id.as_str()) {
-            return Err(CtlError::stream(
-                ErrorCode::Forbidden,
-                format!(
-                    "cross-owner state.publish denied: caller {:?} cannot write namespace '{}'",
-                    caller_service_id, params.service_id
                 ),
             ));
         }
@@ -326,6 +326,7 @@ impl StateTable {
             OwnedStateRecord {
                 entry,
                 owner,
+                session_id,
                 origin_client_id,
                 seq,
                 ttl_expires_mono_ms,
@@ -355,20 +356,6 @@ impl StateTable {
         Ok(result)
     }
 
-    /// Returns the internal [`OwnedStateRecord`] (including `(owner_pid, pidversion)` stamp)
-    /// for inspection/diagnostics if live and unexpired.
-    #[must_use]
-    pub fn inspect_record(
-        &self,
-        service_id: &str,
-        key: &str,
-        now_mono_ms: u64,
-    ) -> Option<&OwnedStateRecord> {
-        self.entries
-            .get(&(service_id.to_owned(), key.to_owned()))
-            .filter(|rec| !rec.ttl_expires_mono_ms.is_some_and(|exp| now_mono_ms >= exp))
-    }
-
     /// Registers a read-only `state.watch` subscriber with optional `{ hub_epoch, since_seq }`
     /// incremental replay or snapshot resync.
     pub fn watch(
@@ -380,29 +367,15 @@ impl StateTable {
     ) -> Result<StateWatchOutcome, CtlError> {
         params.validate()?;
         let current_seq = self.latest_seq();
-        let (replayed_deltas, resync_required) = match (params.hub_epoch, params.since_seq) {
-            (Some(epoch), Some(since_seq)) if epoch == self.hub_epoch => {
-                let oldest_seq = self.replay_ring.front().and_then(|d| d.seq);
-                let in_window = match oldest_seq {
-                    Some(oldest) => since_seq.saturating_add(1) >= oldest,
-                    None => since_seq == current_seq,
-                };
-                if in_window && since_seq <= current_seq {
-                    let replayed = self
-                        .replay_ring
-                        .iter()
-                        .filter(|d| d.seq.is_some_and(|s| s > since_seq))
-                        .filter(|d| state_delta_matches(&params, d))
-                        .cloned()
-                        .collect();
-                    (replayed, false)
-                } else {
-                    (Vec::new(), true)
-                }
-            }
-            (Some(_), _) => (Vec::new(), true),
-            (None, _) => (Vec::new(), false),
-        };
+        let (replayed_deltas, resync_required) = replay_from_ring(
+            &self.replay_ring,
+            self.hub_epoch,
+            current_seq,
+            params.hub_epoch,
+            params.since_seq,
+            |d| d.seq,
+            |d| state_delta_matches(&params, d),
+        );
 
         let snapshot = self.snapshot_matching(
             params.service_id.as_deref(),
@@ -420,12 +393,9 @@ impl StateTable {
 
         self.watchers.insert(
             subscriber_id,
-            StateWatcherRing {
+            StateWatcher {
                 filter: params,
-                capacity: ring_capacity.max(1),
-                queue: VecDeque::new(),
-                dropped_count: 0,
-                next_seq_hint: 0,
+                ring: DropOldestRing::new(ring_capacity),
             },
         );
 
@@ -441,27 +411,44 @@ impl StateTable {
         self.watchers.remove(&subscriber_id);
     }
 
-    /// Drains queued deltas (and any `event.lagged`-shaped lag notices) for `subscriber_id`.
+    /// Drains queued deltas (and any `event.lagged` watermark) for `subscriber_id`.
     pub fn drain_watcher(&mut self, subscriber_id: u64) -> Vec<StateDelivery> {
-        let Some(ring) = self.watchers.get_mut(&subscriber_id) else {
+        let Some(watcher) = self.watchers.get_mut(&subscriber_id) else {
             return Vec::new();
         };
-        ring.drain(self.hub_epoch, &self.seq)
+        watcher.ring.drain(
+            self.hub_epoch,
+            |d| d.seq,
+            StateDelivery::Lagged,
+            StateDelivery::Delta,
+        )
     }
 
     /// Acquires or renews a `(owner_pid, pidversion)`-stamped lease/layer with a `CLOCK_UPTIME_RAW` TTL.
     ///
-    /// Fails closed with [`ErrorCode::Conflict`] when an unexpired lease at equal or higher `tier`
-    /// is held by a different `(owner_pid, pidversion)` (defeating PID-reuse aliasing).
+    /// - Requires `PeerRole::Product` (read-only clients cannot hold/preempt surface leases).
+    /// - Caps `tier <= 3` (`CHARTER.md` §6) and Tier `3` (`overlay`) TTL at `<= 60_000 ms`.
+    /// - Enforces `<= MAX_LEASES_PER_OWNER` (`64`) active leases per `(owner_pid, pidversion)`.
+    /// - Fails closed with [`ErrorCode::Conflict`] when an unexpired lease at equal or higher `tier`
+    ///   is held by a different `(owner_pid, pidversion)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_or_renew_lease(
         &mut self,
+        caller_role: PeerRole,
         namespace: &str,
         key: &str,
         owner: OwnerIdentity,
+        session_id: String,
         tier: u8,
         ttl_ms: u64,
         now_mono_ms: u64,
     ) -> Result<LeaseRecord, CtlError> {
+        if caller_role != PeerRole::Product {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!("role '{caller_role:?}' cannot acquire lease '{namespace}.{key}'"),
+            ));
+        }
         if !is_valid_service_id(namespace) {
             return Err(CtlError::InvalidParams(format!(
                 "invalid lease namespace '{namespace}'"
@@ -470,13 +457,27 @@ impl StateTable {
         if !is_valid_state_key(key) {
             return Err(CtlError::InvalidParams(format!("invalid lease key '{key}'")));
         }
-        if ttl_ms == 0 || ttl_ms > MAX_LEASE_TTL_MS {
+        if tier > MAX_LEASE_TIER {
             return Err(CtlError::InvalidParams(format!(
-                "lease ttl_ms {ttl_ms} outside 1..={MAX_LEASE_TTL_MS}"
+                "lease tier {tier} exceeds max tier {MAX_LEASE_TIER}"
+            )));
+        }
+        let max_ttl = if tier == MAX_LEASE_TIER {
+            MAX_OVERLAY_LEASE_TTL_MS
+        } else {
+            MAX_LEASE_TTL_MS
+        };
+        if ttl_ms == 0 || ttl_ms > max_ttl {
+            return Err(CtlError::InvalidParams(format!(
+                "lease ttl_ms {ttl_ms} outside 1..={max_ttl} for tier {tier}"
             )));
         }
 
         let composite = (namespace.to_owned(), key.to_owned());
+        let is_renewal_or_replace = self.leases.get(&composite).is_some_and(|existing| {
+            now_mono_ms < existing.expires_mono_ms && existing.owner == owner
+        });
+
         if let Some(existing) = self.leases.get(&composite) {
             if now_mono_ms < existing.expires_mono_ms
                 && existing.owner != owner
@@ -492,10 +493,28 @@ impl StateTable {
             }
         }
 
+        if !is_renewal_or_replace {
+            let owned_active = self
+                .leases
+                .values()
+                .filter(|l| l.owner == owner && now_mono_ms < l.expires_mono_ms)
+                .count();
+            if owned_active >= MAX_LEASES_PER_OWNER {
+                return Err(CtlError::stream(
+                    ErrorCode::TooManyInflight,
+                    format!(
+                        "owner ({}, {}) exceeded max active leases ({MAX_LEASES_PER_OWNER})",
+                        owner.pid, owner.pidversion
+                    ),
+                ));
+            }
+        }
+
         let record = LeaseRecord {
             namespace: namespace.to_owned(),
             key: key.to_owned(),
             owner,
+            session_id,
             tier,
             acquired_mono_ms: now_mono_ms,
             expires_mono_ms: now_mono_ms.saturating_add(ttl_ms),
@@ -549,22 +568,11 @@ impl StateTable {
         let expired_state_keys: Vec<(String, String)> = self
             .entries
             .iter()
-            .filter_map(|(k, rec)| {
-                rec.ttl_expires_mono_ms
-                    .filter(|&exp| now_mono_ms >= exp)
-                    .map(|_| k.clone())
-            })
+            .filter(|(_, rec)| rec.ttl_expires_mono_ms.is_some_and(|exp| now_mono_ms >= exp))
+            .map(|(k, _)| k.clone())
             .collect();
 
-        let mut removed_state_deltas = Vec::with_capacity(expired_state_keys.len());
-        for key in expired_state_keys {
-            if let Some(removed) = self.entries.remove(&key) {
-                let delta = self.build_removal_delta(&removed, now_unix_ms);
-                self.record_and_fanout_delta(delta.clone());
-                removed_state_deltas.push(delta);
-            }
-        }
-
+        let removed_state_deltas = self.remove_state_keys(expired_state_keys, now_unix_ms);
         let before_leases = self.leases.len();
         self.leases
             .retain(|_, lease| now_mono_ms < lease.expires_mono_ms);
@@ -586,15 +594,7 @@ impl StateTable {
             .map(|(k, _)| k.clone())
             .collect();
 
-        let mut removed_state_deltas = Vec::with_capacity(matching_keys.len());
-        for key in matching_keys {
-            if let Some(removed) = self.entries.remove(&key) {
-                let delta = self.build_removal_delta(&removed, now_unix_ms);
-                self.record_and_fanout_delta(delta.clone());
-                removed_state_deltas.push(delta);
-            }
-        }
-
+        let removed_state_deltas = self.remove_state_keys(matching_keys, now_unix_ms);
         let before_leases = self.leases.len();
         self.leases.retain(|_, lease| lease.owner != owner);
         let released_leases = before_leases.saturating_sub(self.leases.len());
@@ -603,6 +603,44 @@ impl StateTable {
             removed_state_deltas,
             released_leases,
         }
+    }
+
+    /// Removes all state entries and leases bound to `session_id` without disturbing any other
+    /// session owned by the same process.
+    pub fn cleanup_session(&mut self, session_id: &str, now_unix_ms: u64) -> CleanupSummary {
+        let matching_keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|&(_, rec)| rec.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let removed_state_deltas = self.remove_state_keys(matching_keys, now_unix_ms);
+        let before_leases = self.leases.len();
+        self.leases
+            .retain(|_, lease| lease.session_id != session_id);
+        let released_leases = before_leases.saturating_sub(self.leases.len());
+
+        CleanupSummary {
+            removed_state_deltas,
+            released_leases,
+        }
+    }
+
+    fn remove_state_keys(
+        &mut self,
+        keys: Vec<(String, String)>,
+        now_unix_ms: u64,
+    ) -> Vec<StateDeltaParams> {
+        let mut removed_deltas = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                let delta = self.build_removal_delta(&removed, now_unix_ms);
+                self.record_and_fanout_delta(delta.clone());
+                removed_deltas.push(delta);
+            }
+        }
+        removed_deltas
     }
 
     fn build_removal_delta(
@@ -633,7 +671,9 @@ impl StateTable {
         }
         self.replay_ring.push_back(delta.clone());
         for watcher in self.watchers.values_mut() {
-            watcher.push(delta.clone());
+            if state_delta_matches(&watcher.filter, &delta) {
+                watcher.ring.push(delta.clone(), |d| d.seq);
+            }
         }
     }
 
@@ -676,55 +716,9 @@ impl StateTable {
     }
 }
 
-struct EventSubscriberRing {
+struct EventSubscriber {
     topics: Vec<String>,
-    capacity: usize,
-    queue: VecDeque<EventEmitParams>,
-    dropped_count: u64,
-    next_seq_hint: u64,
-}
-
-impl EventSubscriberRing {
-    fn matches(&self, topic: &str) -> bool {
-        self.topics.iter().any(|pat| topic_matches(pat, topic))
-    }
-
-    fn push(&mut self, event: EventEmitParams) {
-        if !self.matches(&event.topic) {
-            return;
-        }
-        if self.queue.len() >= self.capacity {
-            if let Some(evicted) = self.queue.pop_front() {
-                self.dropped_count = self.dropped_count.saturating_add(1);
-                self.next_seq_hint = evicted.seq.unwrap_or(0).saturating_add(1);
-            }
-        }
-        self.queue.push_back(event);
-    }
-
-    fn drain(&mut self, hub_epoch: u64, seq_gen: &AtomicU64) -> Vec<EventDelivery> {
-        let mut out = Vec::new();
-        if self.dropped_count > 0 {
-            let next_seq = self
-                .queue
-                .front()
-                .and_then(|e| e.seq)
-                .unwrap_or(self.next_seq_hint);
-            let lag_seq = next_monotonic_seq(seq_gen);
-            out.push(EventDelivery::Lagged(EventLaggedParams {
-                dropped_count: self.dropped_count,
-                next_seq,
-                hub_epoch: Some(hub_epoch),
-                seq: Some(lag_seq),
-            }));
-            self.dropped_count = 0;
-            self.next_seq_hint = 0;
-        }
-        while let Some(ev) = self.queue.pop_front() {
-            out.push(EventDelivery::Event(ev));
-        }
-        out
-    }
+    ring: DropOldestRing<EventEmitParams>,
 }
 
 /// Epoch-scoped `EventBus` (`events.emit` / `events.subscribe` / `events.unsubscribe`) with
@@ -735,7 +729,7 @@ pub struct EventBus {
     seq: Arc<AtomicU64>,
     replay_ring: VecDeque<EventEmitParams>,
     replay_capacity: usize,
-    subscribers: HashMap<u64, EventSubscriberRing>,
+    subscribers: HashMap<u64, EventSubscriber>,
 }
 
 impl EventBus {
@@ -769,41 +763,63 @@ impl EventBus {
         self.seq.load(Ordering::Acquire).saturating_sub(1)
     }
 
-    /// Validates, stamps (`hub_epoch`, `seq`), buffers, and fans out an event.
-    ///
-    /// Enforces topic namespace ownership (`event_topic_matches_service`) and peering loop guards.
-    pub fn emit(
+    /// Emits a hub-originated internal system event (e.g. `config.changed` from `owod`).
+    pub fn emit_internal(&mut self, params: EventEmitParams) -> Result<EventEmitParams, CtlError> {
+        self.emit_checked(params)
+    }
+
+    /// Validates and emits a peer-originated event, failing closed with [`ErrorCode::Forbidden`]
+    /// unless `caller_role == PeerRole::Product` and `caller_service_id` matches `source_service`
+    /// and `topic`'s namespace (`event_topic_matches_service`).
+    pub fn emit_from_peer(
         &mut self,
+        caller_role: PeerRole,
         caller_service_id: Option<&str>,
-        mut params: EventEmitParams,
+        params: EventEmitParams,
     ) -> Result<EventEmitParams, CtlError> {
+        if caller_role != PeerRole::Product {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!(
+                    "role '{caller_role:?}' cannot emit events on topic '{}'",
+                    params.topic
+                ),
+            ));
+        }
+        let Some(caller_svc) = caller_service_id else {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                "unregistered peer cannot emit events",
+            ));
+        };
+        if caller_svc != params.source_service {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!(
+                    "caller service '{caller_svc}' cannot emit events as '{}'",
+                    params.source_service
+                ),
+            ));
+        }
+        if !event_topic_matches_service(&params.topic, caller_svc) {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!(
+                    "service '{caller_svc}' cannot emit event on topic '{}'",
+                    params.topic
+                ),
+            ));
+        }
+        self.emit_checked(params)
+    }
+
+    fn emit_checked(&mut self, mut params: EventEmitParams) -> Result<EventEmitParams, CtlError> {
         params.validate()?;
         validate_peering_notification(
             params.origin_host.as_deref(),
             params.hop_count,
             self.local_host_id.as_deref(),
         )?;
-
-        if let Some(caller_svc) = caller_service_id {
-            if caller_svc != params.source_service {
-                return Err(CtlError::stream(
-                    ErrorCode::Forbidden,
-                    format!(
-                        "caller service '{caller_svc}' cannot emit events as '{}'",
-                        params.source_service
-                    ),
-                ));
-            }
-            if !event_topic_matches_service(&params.topic, caller_svc) {
-                return Err(CtlError::stream(
-                    ErrorCode::Forbidden,
-                    format!(
-                        "service '{caller_svc}' cannot emit event on topic '{}'",
-                        params.topic
-                    ),
-                ));
-            }
-        }
 
         let seq = next_monotonic_seq(&self.seq);
         params.hub_epoch = Some(self.hub_epoch);
@@ -815,7 +831,9 @@ impl EventBus {
         self.replay_ring.push_back(params.clone());
 
         for sub in self.subscribers.values_mut() {
-            sub.push(params.clone());
+            if sub.topics.iter().any(|pat| topic_matches(pat, &params.topic)) {
+                sub.ring.push(params.clone(), |e| e.seq);
+            }
         }
         Ok(params)
     }
@@ -830,39 +848,22 @@ impl EventBus {
     ) -> Result<EventSubscribeOutcome, CtlError> {
         params.validate()?;
         let current_seq = self.latest_seq();
-        let (replayed_events, resync_required) = match (params.hub_epoch, params.since_seq) {
-            (Some(epoch), Some(since_seq)) if epoch == self.hub_epoch => {
-                let oldest_seq = self.replay_ring.front().and_then(|e| e.seq);
-                let in_window = match oldest_seq {
-                    Some(oldest) => since_seq.saturating_add(1) >= oldest,
-                    None => since_seq == current_seq,
-                };
-                if in_window && since_seq <= current_seq {
-                    let replayed = self
-                        .replay_ring
-                        .iter()
-                        .filter(|e| e.seq.is_some_and(|s| s > since_seq))
-                        .filter(|e| params.topics.iter().any(|p| topic_matches(p, &e.topic)))
-                        .cloned()
-                        .collect();
-                    (replayed, false)
-                } else {
-                    (Vec::new(), true)
-                }
-            }
-            (Some(_), _) => (Vec::new(), true),
-            (None, _) => (Vec::new(), false),
-        };
+        let (replayed_events, resync_required) = replay_from_ring(
+            &self.replay_ring,
+            self.hub_epoch,
+            current_seq,
+            params.hub_epoch,
+            params.since_seq,
+            |e| e.seq,
+            |e| params.topics.iter().any(|p| topic_matches(p, &e.topic)),
+        );
 
         let subscribed = params.topics.clone();
         self.subscribers.insert(
             subscriber_id,
-            EventSubscriberRing {
+            EventSubscriber {
                 topics: params.topics,
-                capacity: ring_capacity.max(1),
-                queue: VecDeque::new(),
-                dropped_count: 0,
-                next_seq_hint: 0,
+                ring: DropOldestRing::new(ring_capacity),
             },
         );
 
@@ -910,12 +911,51 @@ impl EventBus {
         self.subscribers.remove(&subscriber_id);
     }
 
-    /// Drains queued events (and any `event.lagged` notices ahead of retained records) for `subscriber_id`.
+    /// Drains queued events (and any `event.lagged` watermark ahead of retained records).
     pub fn drain_subscriber(&mut self, subscriber_id: u64) -> Vec<EventDelivery> {
         let Some(sub) = self.subscribers.get_mut(&subscriber_id) else {
             return Vec::new();
         };
-        sub.drain(self.hub_epoch, &self.seq)
+        sub.ring.drain(
+            self.hub_epoch,
+            |e| e.seq,
+            EventDelivery::Lagged,
+            EventDelivery::Event,
+        )
+    }
+}
+
+/// Shared `(hub_epoch, since_seq)` replay-window resolver for `StateTable` and `EventBus`.
+fn replay_from_ring<T: Clone>(
+    ring: &VecDeque<T>,
+    hub_epoch: u64,
+    current_seq: u64,
+    req_epoch: Option<u64>,
+    req_since_seq: Option<u64>,
+    seq_of: impl Fn(&T) -> Option<u64>,
+    matches: impl Fn(&T) -> bool,
+) -> (Vec<T>, bool) {
+    match (req_epoch, req_since_seq) {
+        (Some(epoch), Some(since_seq)) if epoch == hub_epoch => {
+            let oldest_seq = ring.front().and_then(&seq_of);
+            let in_window = match oldest_seq {
+                Some(oldest) => since_seq.saturating_add(1) >= oldest,
+                None => since_seq == current_seq,
+            };
+            if in_window && since_seq <= current_seq {
+                let replayed = ring
+                    .iter()
+                    .filter(|item| seq_of(item).is_some_and(|s| s > since_seq))
+                    .filter(|item| matches(item))
+                    .cloned()
+                    .collect();
+                (replayed, false)
+            } else {
+                (Vec::new(), true)
+            }
+        }
+        (Some(_), _) => (Vec::new(), true),
+        (None, _) => (Vec::new(), false),
     }
 }
 

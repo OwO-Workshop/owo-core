@@ -3,9 +3,9 @@
 //! `2s` on-demand hung-daemon eviction, prefix-relative `owo-component.json` rescan,
 //! and macOS `kqueue` `EVFILT_PROC` `NOTE_EXIT` process watcher (`CHARTER.md` §§3, 10.5).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -15,10 +15,9 @@ use owo_ctl::{
     AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ComponentInfo, ComponentListResult,
     ComponentState, CtlError, ErrorCode, ErrorObject, MAX_CONNS_PER_SERVICE,
     PeerCodeSigningIdentity, ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport,
-    RegisterParams, RegisterResult, ServiceCallParams, ServiceHealthStatus, VerifiedPeer,
-    enforce_call_deadline, is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id,
-    is_valid_service_id, set_fd_cloexec, validate_call_stack,
-    validate_service_namespace_registration,
+    RegisterParams, RegisterResult, ServiceHealthStatus, VerifiedPeer, enforce_call_deadline,
+    is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id, is_valid_service_id,
+    set_fd_cloexec, validate_call_stack, validate_service_namespace_registration,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -126,8 +125,15 @@ impl CircuitState {
     }
 
     fn record_error(&mut self, code: ErrorCode, now_mono_ms: u64) {
-        // Red-Team Invariant #1: `CYCLE_DETECTED` and client errors must never trip the breaker.
+        // Red-Team Invariant #1: `CYCLE_DETECTED` and caller validation errors must never trip
+        // the breaker; if received during a `HalfOpen` probe, release the probe lock so the
+        // service cannot wedge permanently.
         if !is_circuit_breaker_fault(&CtlError::stream(code, "")) {
+            if matches!(*self, Self::HalfOpen { .. }) {
+                *self = Self::HalfOpen {
+                    probe_in_flight: false,
+                };
+            }
             return;
         }
         match *self {
@@ -151,12 +157,6 @@ impl CircuitState {
                 };
             }
         }
-    }
-
-    fn reset(&mut self) {
-        *self = Self::Closed {
-            consecutive_faults: 0,
-        };
     }
 }
 
@@ -362,22 +362,17 @@ impl ServiceRegistry {
             }
         }
 
-        let prev_crashes = self
+        let mut crash_timestamps_ms = self
             .services
             .get(&params.service_id)
             .map(|svc| svc.crash_timestamps_ms.clone())
             .unwrap_or_default();
-
-        let mut crash_timestamps_ms = prev_crashes;
         prune_old_crashes(&mut crash_timestamps_ms, now_mono_ms);
         let health_status = if crash_timestamps_ms.len() >= CRASH_LOOP_THRESHOLD {
             ServiceHealthStatus::Degraded
         } else {
             ServiceHealthStatus::Healthy
         };
-
-        let mut circuit = CircuitState::default();
-        circuit.reset();
 
         self.registry_rev = self.registry_rev.saturating_add(1);
         let service_id = params.service_id.clone();
@@ -399,7 +394,7 @@ impl ServiceRegistry {
             last_seen_ms: now_mono_ms,
             health_status,
             last_error: None,
-            circuit,
+            circuit: CircuitState::default(),
             crash_timestamps_ms,
             pending_probe_since_ms: None,
         };
@@ -416,6 +411,14 @@ impl ServiceRegistry {
     #[must_use]
     pub fn get(&self, service_id: &str) -> Option<&RegisteredService> {
         self.services.get(service_id)
+    }
+
+    /// Returns `true` iff `service_id` is currently registered online by `(owner, session_id)`.
+    #[must_use]
+    pub fn is_live_owner(&self, service_id: &str, owner: OwnerIdentity, session_id: &str) -> bool {
+        self.services
+            .get(service_id)
+            .is_some_and(|svc| svc.online && svc.owner == owner && svc.session_id == session_id)
     }
 
     /// Implements `service.discover` / `abilities.get` returning validated `ProductAbilitiesRecord`s.
@@ -450,35 +453,11 @@ impl ServiceRegistry {
         Ok(result)
     }
 
-    /// Validates a typed [`ServiceCallParams`] and resolves its live target session.
-    pub fn validate_and_route_call(
-        &mut self,
-        caller_service_id: Option<&str>,
-        params: &ServiceCallParams,
-        now_unix_ms: u64,
-        now_mono_ms: u64,
-    ) -> Result<ValidatedCall, CtlError> {
-        params.validate()?;
-        self.validate_and_route_raw_call(
-            caller_service_id,
-            &params.service_id,
-            &params.action,
-            &params.call_stack,
-            params.timeout_ms,
-            params.deadline_unix_ms,
-            params.idempotency_key.as_deref(),
-            params.target_host.as_deref(),
-            params.approval_token.as_deref(),
-            now_unix_ms,
-            now_mono_ms,
-        )
-    }
-
     /// Zero-parse `service.call` validation & routing helper used by the `&RawValue` hot path.
     ///
-    /// Enforces `call_stack` cycle detection (`CycleDetected` on direct self-call `A -> A`,
-    /// indirect cycles `A -> B -> A`, or depth > 8), `deadline_unix_ms` clamping, and the
-    /// per-service circuit breaker without touching or parsing `arguments`.
+    /// Enforces `call_stack` cycle detection (including seeding the initiating `caller_service_id`
+    /// so `A -> B -> A` re-entrant loops always fail closed with `CycleDetected`), `deadline_unix_ms`
+    /// clamping, and the per-service circuit breaker without touching or parsing `arguments`.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_and_route_raw_call(
         &mut self,
@@ -544,13 +523,25 @@ impl ServiceRegistry {
             }
         }
 
-        // Cycle protection (Red-Team Invariant #1): reject direct self-calls and re-entrant loops.
+        // Cycle protection (Red-Team Invariant #1): reject direct self-calls (`A -> A`) and seed
+        // initiating `caller_service_id` into `call_stack` so `A -> B -> A` always fails closed.
         if caller_service_id == Some(service_id) {
             return Err(CtlError::CycleDetected(format!(
                 "direct self-call cycle detected for service_id '{service_id}'"
             )));
         }
-        let next_call_stack = validate_call_stack(call_stack, service_id)?;
+        let next_call_stack = if let Some(caller) = caller_service_id {
+            if call_stack.iter().any(|s| s == caller) {
+                validate_call_stack(call_stack, service_id)?
+            } else {
+                let mut seeded = Vec::with_capacity(call_stack.len().saturating_add(1));
+                seeded.extend_from_slice(call_stack);
+                seeded.push(caller.to_owned());
+                validate_call_stack(&seeded, service_id)?
+            }
+        } else {
+            validate_call_stack(call_stack, service_id)?
+        };
 
         let requested_timeout = timeout_ms.unwrap_or(DEFAULT_SERVICE_CALL_TIMEOUT_MS);
         let (effective_timeout_ms, clamped_deadline_unix_ms) =
@@ -613,6 +604,18 @@ impl ServiceRegistry {
         })
     }
 
+    /// Releases an in-flight `HalfOpen` probe slot if pre-dispatch framing/transport failed
+    /// before the request reached the target service.
+    pub fn release_half_open_probe(&mut self, service_id: &str) {
+        if let Some(svc) = self.services.get_mut(service_id) {
+            if matches!(svc.circuit, CircuitState::HalfOpen { .. }) {
+                svc.circuit = CircuitState::HalfOpen {
+                    probe_in_flight: false,
+                };
+            }
+        }
+    }
+
     /// Records a successful forwarded `service.call` outcome (closes/resets the circuit breaker).
     pub fn record_call_success(&mut self, service_id: &str, now_mono_ms: u64) {
         if let Some(svc) = self.services.get_mut(service_id) {
@@ -634,7 +637,11 @@ impl ServiceRegistry {
 
     /// Marks an on-demand liveness probe as in-flight for `service_id` at `now_mono_ms`
     /// (`CLOCK_UPTIME_RAW`), starting the `2s` hung-daemon eviction timer if not already running.
-    pub fn begin_health_probe(&mut self, service_id: &str, now_mono_ms: u64) -> Result<(), CtlError> {
+    pub fn begin_health_probe(
+        &mut self,
+        service_id: &str,
+        now_mono_ms: u64,
+    ) -> Result<(), CtlError> {
         let Some(svc) = self.services.get_mut(service_id) else {
             return Err(unavailable_service_error(service_id, "offline", None, false));
         };
@@ -785,18 +792,23 @@ impl ServiceRegistry {
 
     /// Scans component manifest directories (`component.rescan`), validating each
     /// `owo-component.json` fail-closed (`O_NOFOLLOW`, same-UID, non-group/world-writable,
-    /// zero `..` segments, zero `ADR-0002` absolute prefixes, strict `service_id`).
+    /// bounded read from the opened FD to eliminate TOCTOU, zero `..` segments, strict `service_id`).
     pub fn rescan_components(&mut self, dirs: &[PathBuf]) -> Result<ComponentListResult, CtlError> {
         let mut discovered: BTreeMap<String, ComponentInfo> = BTreeMap::new();
         // SAFETY: `geteuid()` is thread-safe and infallible.
         let expected_uid = unsafe { libc::geteuid() };
 
         for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            let dir_meta = fs::symlink_metadata(dir)
-                .map_err(|err| CtlError::io(format!("stat component dir {}", dir.display()), err))?;
+            let dir_meta = match fs::symlink_metadata(dir) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CtlError::io(
+                        format!("stat component dir {}", dir.display()),
+                        err,
+                    ));
+                }
+            };
             if dir_meta.file_type().is_symlink() {
                 return Err(CtlError::SymlinkRefused(dir.clone()));
             }
@@ -823,17 +835,6 @@ impl ServiceRegistry {
                 let info = load_verified_component_manifest(&path, expected_uid)?;
                 let service_id = info.service_id.clone();
                 discovered.entry(service_id).or_insert(info);
-            }
-        }
-
-        // Overlay live service state onto discovered component manifests.
-        for (service_id, info) in &mut discovered {
-            if let Some(svc) = self.services.get(service_id) {
-                if svc.online {
-                    info.state = ComponentState::Running;
-                    info.version = Some(svc.version.clone());
-                    info.pid = u32::try_from(svc.owner.pid).ok().filter(|&p| p > 0);
-                }
             }
         }
 
@@ -946,8 +947,19 @@ fn load_verified_component_manifest(
         )));
     }
 
-    let raw = fs::read_to_string(path)
+    // Read directly from the already-opened `O_NOFOLLOW` descriptor with a hard byte bound
+    // so swapping `path` after `fstat` cannot bypass symlink, permission, or size checks.
+    let mut raw = String::new();
+    file.take(MAX_COMPONENT_MANIFEST_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
         .map_err(|err| CtlError::io(format!("read component manifest {}", path.display()), err))?;
+    if (raw.len() as u64) > MAX_COMPONENT_MANIFEST_BYTES {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' exceeds {MAX_COMPONENT_MANIFEST_BYTES} bytes",
+            path.display()
+        )));
+    }
+
     let parsed: DiskComponentManifest = serde_json::from_str(&raw).map_err(|err| {
         CtlError::InvalidParams(format!(
             "invalid component manifest '{}': {err}",
@@ -1012,13 +1024,13 @@ fn validate_relative_manifest_path(rel: &str) -> Result<(), CtlError> {
 
 /// Real macOS `kqueue` `EVFILT_PROC` (`NOTE_EXIT`) process exit watcher (`CHARTER.md` §3, §10.5).
 ///
-/// Replaces polling `kill(pid, 0)` with zero-CPU kernel exit notifications bound to each
-/// process's `(owner_pid, pidversion)` identity.
+/// Stamps `owner.pidversion` into `kevent.udata` so queued `NOTE_EXIT` notifications from an
+/// exited process can never alias a newer process that reused the same PID.
 #[derive(Debug)]
 pub struct ProcExitWatcher {
     #[cfg(target_os = "macos")]
     kq_fd: OwnedFd,
-    watched: HashMap<i32, OwnerIdentity>,
+    watched: HashSet<OwnerIdentity>,
 }
 
 impl ProcExitWatcher {
@@ -1036,13 +1048,13 @@ impl ProcExitWatcher {
             set_fd_cloexec(kq_fd.as_raw_fd())?;
             Ok(Self {
                 kq_fd,
-                watched: HashMap::new(),
+                watched: HashSet::new(),
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
-                watched: HashMap::new(),
+                watched: HashSet::new(),
             })
         }
     }
@@ -1060,14 +1072,15 @@ impl ProcExitWatcher {
         }
         #[cfg(target_os = "macos")]
         {
-            let change = libc::kevent {
-                ident: owner.pid as libc::uintptr_t,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-                fflags: libc::NOTE_EXIT,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
+            // SAFETY: `libc::kevent` is a plain C POD struct where zero initialization is valid.
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = owner.pid as libc::uintptr_t;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
+            change.fflags = libc::NOTE_EXIT;
+            // Encode `pidversion` as an opaque integer cookie (never dereferenced).
+            change.udata = (owner.pidversion as u32 as usize) as *mut libc::c_void;
+
             let changes = [change];
             let mut empty_out: [libc::kevent; 0] = [];
             let zero_ts = libc::timespec {
@@ -1092,29 +1105,26 @@ impl ProcExitWatcher {
                 }
                 return Err(CtlError::io("kevent(EVFILT_PROC watch)", err));
             }
-            self.watched.insert(owner.pid, owner);
+            self.watched.insert(owner);
             Ok(true)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.watched.insert(owner.pid, owner);
+            self.watched.insert(owner);
             Ok(true)
         }
     }
 
-    /// Removes a watched PID when a peer disconnects cleanly prior to process exit.
-    pub fn unwatch(&mut self, pid: i32) {
-        self.watched.remove(&pid);
+    /// Removes a watched owner when a peer disconnects cleanly prior to process exit.
+    pub fn unwatch(&mut self, owner: OwnerIdentity) {
+        self.watched.remove(&owner);
         #[cfg(target_os = "macos")]
-        if pid > 0 {
-            let change = libc::kevent {
-                ident: pid as libc::uintptr_t,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_DELETE,
-                fflags: 0,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
+        if owner.pid > 0 && !self.watched.iter().any(|w| w.pid == owner.pid) {
+            // SAFETY: `libc::kevent` is a plain C POD struct.
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = owner.pid as libc::uintptr_t;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_DELETE;
             let changes = [change];
             let mut empty_out: [libc::kevent; 0] = [];
             let zero_ts = libc::timespec {
@@ -1135,21 +1145,17 @@ impl ProcExitWatcher {
         }
     }
 
-    /// Polls for exited processes up to `timeout`, returning their stamped [`OwnerIdentity`]s.
+    /// Polls for exited processes up to `timeout`, returning their exact stamped [`OwnerIdentity`]s.
     pub fn poll_exited(&mut self, timeout: Duration) -> Result<Vec<OwnerIdentity>, CtlError> {
         #[cfg(target_os = "macos")]
         {
             let empty_in: [libc::kevent; 0] = [];
-            let mut events = [libc::kevent {
-                ident: 0,
-                filter: 0,
-                flags: 0,
-                fflags: 0,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            }; 32];
+            // SAFETY: `libc::kevent` is a plain C POD struct.
+            let zero_ev: libc::kevent = unsafe { std::mem::zeroed() };
+            let mut events = [zero_ev; 32];
+            let clamped_secs = timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t;
             let ts = libc::timespec {
-                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_sec: clamped_secs,
                 tv_nsec: i64::from(timeout.subsec_nanos()) as libc::c_long,
             };
             loop {
@@ -1176,7 +1182,9 @@ impl ProcExitWatcher {
                 for ev in &events[..count] {
                     if ev.filter == libc::EVFILT_PROC && (ev.fflags & libc::NOTE_EXIT) != 0 {
                         if let Ok(pid) = i32::try_from(ev.ident) {
-                            if let Some(owner) = self.watched.remove(&pid) {
+                            let pidversion = (ev.udata as usize as u32) as i32;
+                            let owner = OwnerIdentity::new(pid, pidversion);
+                            if self.watched.remove(&owner) {
                                 exited.push(owner);
                             }
                         }
@@ -1190,11 +1198,5 @@ impl ProcExitWatcher {
             let _ = timeout;
             Ok(Vec::new())
         }
-    }
-
-    /// Returns the number of currently watched live PIDs.
-    #[must_use]
-    pub fn watched_count(&self) -> usize {
-        self.watched.len()
     }
 }

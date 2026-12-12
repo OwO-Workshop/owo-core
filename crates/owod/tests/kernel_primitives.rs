@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,20 +17,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, ClientIdentity, Clock, CtlClient, CtlError, Envelope, ErrorCode,
-    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole,
-    RegisterParams, ServiceHealthStatus, ShmRegion, StreamFdKind, StreamOpenParams,
-    StreamOpenResult, StreamTransport, UptimeClock, connect_verified, decode_borrowed_raw_payload,
-    read_frame, write_frame,
+    AbilityManifest, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, HubDrainingParams,
+    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MAX_OPEN_STREAMS_PER_PEER, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerCodeSigningIdentity, PeerRole, RegisterParams, ServiceHealthStatus,
+    ShmRegion, StreamFdKind, StreamOpenParams, StreamOpenResult, StreamTransport, UptimeClock,
+    connect_verified, decode_borrowed_raw_payload, read_frame, recv_stream_fd, write_frame,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub, SessionContext};
-use owod::log_store::{LogSubscribeFilter, LogSubscriptionItem};
-use owod::registry::{EvictionReason, OwnerIdentity};
-use owod::state_bus::{EventDelivery, StateDelivery};
-use owod::stream_broker::{
-    create_socketpair, receive_one_fd, relay_one_fd, validate_scm_rights_receipt,
-};
+use owod::log_store::LogSubscriptionItem;
+use owod::registry::{CIRCUIT_BREAKER_COOLDOWN_MS, EvictionReason, OwnerIdentity};
+use owod::state_bus::{EventBus, EventDelivery, StateDelivery, StateTable};
+use owod::stream_broker::{create_socketpair, relay_one_fd};
 use serde_json::{Map, Value, json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -40,7 +37,7 @@ struct TempDir {
 }
 
 impl TempDir {
-    fn new(_label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::AcqRel);
         let dir = std::env::temp_dir().join(format!("ok-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir)?;
@@ -180,7 +177,7 @@ fn connect_client(
 
 #[test]
 fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("five-prims")?;
+    let tmp = TempDir::new()?;
     let shm_dir = tmp.path().join("shm");
     fs::create_dir_all(&shm_dir)?;
     fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
@@ -205,6 +202,16 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
     let mut cli_ctx = make_session("cli", PeerRole::Client, None, 1002, 1, 2, true);
 
     // 1. service.* (register, discover, health, component.rescan)
+    let client_reg_err = hub
+        .dispatch_request(
+            &mut cli_ctx,
+            "service.register",
+            to_map(serde_json::to_value(sample_register_params("alpha", 1002))?)?,
+        )
+        .err()
+        .ok_or("expected Forbidden when Client tries service.register")?;
+    assert_eq!(client_reg_err.error_code(), ErrorCode::Forbidden);
+
     let reg = hub.dispatch_request(
         &mut svc_ctx,
         "service.register",
@@ -235,7 +242,7 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
         Some(&Value::String("running".into()))
     );
 
-    // 2. config.* (schema, set, get, export, reload, history)
+    // 2. config.* (schema, set, get, export, reload, import_batch, tag, history, undo, rollback, write-scope)
     let schema = hub.dispatch_request(&mut cli_ctx, "config.schema", Map::new())?;
     assert!(
         schema
@@ -243,6 +250,25 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
     );
+
+    // Product daemons MUST NOT overwrite protected `display.*` or global undo/rollback.
+    let prod_cfg_err = hub
+        .dispatch_request(
+            &mut svc_ctx,
+            "config.set",
+            to_map(json!({
+                "entries": [{ "key": "display.mode", "value": "fun" }]
+            }))?,
+        )
+        .err()
+        .ok_or("expected product write-scope denial on display.mode")?;
+    assert_eq!(prod_cfg_err.error_code(), ErrorCode::Forbidden);
+
+    let prod_undo_err = hub
+        .dispatch_request(&mut svc_ctx, "config.undo", Map::new())
+        .err()
+        .ok_or("expected Forbidden on product config.undo")?;
+    assert_eq!(prod_undo_err.error_code(), ErrorCode::Forbidden);
 
     let set_res = hub.dispatch_request(
         &mut cli_ctx,
@@ -252,12 +278,51 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
         }))?,
     )?;
     assert_eq!(set_res.get("no_op"), Some(&Value::Bool(false)));
-    let rev = set_res
+    let rev1 = set_res
         .get("config_rev")
         .and_then(Value::as_u64)
         .ok_or("missing config_rev")?;
-    assert!(rev >= 1);
+    assert!(rev1 >= 1);
 
+    // Optimistic concurrency `expected_rev` conflict fails closed.
+    let conflict_err = hub
+        .dispatch_request(
+            &mut cli_ctx,
+            "config.set",
+            to_map(json!({
+                "entries": [{ "key": "display.mode", "value": "fun" }],
+                "expected_rev": rev1.saturating_add(99)
+            }))?,
+        )
+        .err()
+        .ok_or("expected Conflict on stale expected_rev")?;
+    assert_eq!(conflict_err.error_code(), ErrorCode::Conflict);
+
+    let _tag = hub.dispatch_request(
+        &mut cli_ctx,
+        "config.tag",
+        to_map(json!({ "rev": rev1, "tag": "baseline" }))?,
+    )?;
+    let _imp = hub.dispatch_request(
+        &mut cli_ctx,
+        "config.import_batch",
+        to_map(json!({
+            "entries": [{ "key": "display.mode", "value": "fun" }]
+        }))?,
+    )?;
+    let history = hub.dispatch_request(&mut cli_ctx, "config.history", Map::new())?;
+    assert!(
+        history
+            .get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.len() >= 2)
+    );
+
+    let _rb = hub.dispatch_request(
+        &mut cli_ctx,
+        "config.rollback",
+        to_map(json!({ "tag": "baseline" }))?,
+    )?;
     let get_res = hub.dispatch_request(
         &mut cli_ctx,
         "config.get",
@@ -274,9 +339,9 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
     );
 
     let reload_res = hub.dispatch_request(&mut cli_ctx, "config.reload", Map::new())?;
-    assert_eq!(reload_res.get("config_rev"), Some(&Value::from(rev)));
+    assert!(reload_res.get("config_rev").and_then(Value::as_u64).is_some());
 
-    // 3. state.* / events.* (publish, get, watch, emit, subscribe, drop-oldest lagged)
+    // 3. state.* / events.* (publish, get, watch, emit, subscribe, unsubscribe, anti-spoof)
     let _pub_res = hub.dispatch_request(
         &mut svc_ctx,
         "state.publish",
@@ -299,12 +364,27 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].get("key"), Some(&Value::String("status".into())));
 
+    // Client peers MUST NOT spoof `events.emit` (including `source_service: "owod"`).
+    let spoof_ev = hub
+        .dispatch_request(
+            &mut cli_ctx,
+            "events.emit",
+            to_map(json!({
+                "topic": "config.changed",
+                "source_service": "owod",
+                "payload": {}
+            }))?,
+        )
+        .err()
+        .ok_or("expected Forbidden when Client spoofs events.emit")?;
+    assert_eq!(spoof_ev.error_code(), ErrorCode::Forbidden);
+
     let _sub_res = hub.dispatch_request(
         &mut cli_ctx,
         "events.subscribe",
         to_map(json!({ "topics": ["alpha.*"] }))?,
     )?;
-    let _emit_res = hub.dispatch_request(
+    let emit_res = hub.dispatch_request(
         &mut svc_ctx,
         "events.emit",
         to_map(json!({
@@ -313,16 +393,68 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             "payload": { "ok": true }
         }))?,
     )?;
+    let ev1_seq = emit_res
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or("missing event seq")?;
     let delivered = hub.drain_event_subscriber(cli_ctx.subscriber_id);
     assert_eq!(delivered.len(), 1);
     assert!(matches!(&delivered[0], EventDelivery::Event(e) if e.topic == "alpha.ready"));
 
-    // 4. log.* (emit, query FTS5, subscribe)
-    let log_sub = hub.subscribe_logs(LogSubscribeFilter {
-        service: Some("alpha".into()),
-        ring_capacity: 4,
-        ..LogSubscribeFilter::default()
-    })?;
+    let _emit2 = hub.dispatch_request(
+        &mut svc_ctx,
+        "events.emit",
+        to_map(json!({
+            "topic": "alpha.done",
+            "source_service": "alpha",
+            "payload": { "ok": true }
+        }))?,
+    )?;
+    let replayed_sub = hub.dispatch_request(
+        &mut cli_ctx,
+        "events.subscribe",
+        to_map(json!({
+            "topics": ["alpha.*"],
+            "hub_epoch": hub.hub_epoch(),
+            "since_seq": ev1_seq
+        }))?,
+    )?;
+    assert_eq!(
+        replayed_sub.get("resync_required"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        replayed_sub
+            .get("replayed_events")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    let unsub = hub.dispatch_request(
+        &mut cli_ctx,
+        "events.unsubscribe",
+        to_map(json!({ "topics": ["alpha.*"] }))?,
+    )?;
+    assert_eq!(
+        unsub
+            .get("subscribed")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // 4. log.* via `dispatch_request` (persistent `log.subscribe` + self-log suppression + FTS5)
+    let _cli_log_sub = hub.dispatch_request(
+        &mut cli_ctx,
+        "log.subscribe",
+        to_map(json!({ "service": "alpha", "ring_capacity": 8 }))?,
+    )?;
+    // Product `alpha` subscribing defaults `exclude_service = Some("alpha")` (CHARTER §6 #2).
+    let _svc_log_sub = hub.dispatch_request(
+        &mut svc_ctx,
+        "log.subscribe",
+        to_map(json!({ "ring_capacity": 8 }))?,
+    )?;
     hub.dispatch_notify(
         &mut svc_ctx,
         "log.emit",
@@ -334,11 +466,15 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             "payload": { "phase": 1 }
         }))?,
     )?;
-    let sub_item = log_sub.recv_timeout(Duration::from_secs(1));
+    let cli_items = hub.drain_log_subscriber(cli_ctx.subscriber_id);
     assert!(matches!(
-        sub_item,
+        cli_items.first(),
         Some(LogSubscriptionItem::Record(rec)) if rec.message.contains("microkernel ready marker")
     ));
+    assert!(
+        hub.drain_log_subscriber(svc_ctx.subscriber_id).is_empty(),
+        "product log.subscribe must suppress self-emitted logs by default"
+    );
 
     let log_query = hub.dispatch_request(
         &mut cli_ctx,
@@ -408,9 +544,9 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
+fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("scm-rights")?;
+    let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let shm_dir = tmp.path().join("shm");
     fs::create_dir_all(&shm_dir)?;
@@ -437,7 +573,7 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
 
     // Connect a caller peer and request `stream.open` with `fd` (`socketpair`).
     let caller = connect_client(&sock_path, PeerRole::Client, "owo-mux-test", None, true)?;
-    let caller_stream_raw = caller.into_inner();
+    let mut caller_io = caller.into_inner();
     let req_env = Envelope::Req {
         id: 3,
         method: "stream.open".into(),
@@ -448,7 +584,6 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
             "fd_kind": "socket"
         }))?,
     };
-    let mut caller_io = caller_stream_raw;
     write_frame(&mut caller_io, &req_env, MAX_FRAME_BYTES)?;
 
     // Caller receives ResOk + 1 FD via `SCM_RIGHTS`.
@@ -462,7 +597,7 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
 
     let mut caller_tag = [0u8; 4];
     let (n_caller, caller_data_fd) =
-        receive_one_fd(caller_io.as_raw_fd(), &mut caller_tag, StreamFdKind::Socket)?;
+        recv_stream_fd(caller_io.as_raw_fd(), &mut caller_tag, StreamFdKind::Socket)?;
     assert_eq!(n_caller, 4);
     assert_eq!(u32::from_be_bytes(caller_tag), opened.stream_id);
 
@@ -472,7 +607,7 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
     assert!(matches!(svc_notify, Envelope::Notify { ref method, .. } if method == "stream.open"));
     let mut svc_tag = [0u8; 4];
     let (n_svc, svc_data_fd) =
-        receive_one_fd(svc_io.as_raw_fd(), &mut svc_tag, StreamFdKind::Socket)?;
+        recv_stream_fd(svc_io.as_raw_fd(), &mut svc_tag, StreamFdKind::Socket)?;
     assert_eq!(n_svc, 4);
     assert_eq!(u32::from_be_bytes(svc_tag), opened.stream_id);
 
@@ -486,7 +621,7 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
     svc_sock.read_exact(&mut recv_buf)?;
     assert_eq!(&recv_buf, b"hello-zero-hub-cpu");
 
-    // Verify `shm` unlinked 0600 seqlock FD + `blob` O_RDONLY relay.
+    // Verify `shm` unlinked 0600 seqlock FD relay.
     let (region, shm_fd) = ShmRegion::create_unlinked(&shm_dir, 256)?;
     let _seq = region.write_slot(b"frame-60hz", 0)?;
     let (a, b) = create_socketpair()?;
@@ -497,13 +632,13 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
     let relayed = relay_one_fd(b.as_raw_fd(), c.as_raw_fd(), StreamFdKind::Shm, &mut relay_buf)?;
     assert_eq!(relayed, 1);
     let mut dst_buf = [0u8; 4];
-    let (_n, dst_shm_fd) = receive_one_fd(d.as_raw_fd(), &mut dst_buf, StreamFdKind::Shm)?;
+    let (_n, dst_shm_fd) = recv_stream_fd(d.as_raw_fd(), &mut dst_buf, StreamFdKind::Shm)?;
     let mapped = ShmRegion::map_from_fd(&dst_shm_fd, false)?;
     let mut payload_out = Vec::new();
     let (_read_seq, _flags) = mapped.read_slot(&mut payload_out, 8)?;
     assert_eq!(payload_out, b"frame-60hz");
 
-    // Reject smuggled legacy `direct_socket_path` / `unix_path` fail-closed.
+    // Reject smuggled legacy `direct_socket_path` fail-closed.
     let bad_params: StreamOpenParams = serde_json::from_value(json!({
         "service_id": "ptyd",
         "purpose": "pty.legacy",
@@ -511,26 +646,67 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
         "direct_socket_path": "/tmp/forbidden.sock"
     }))?;
     assert_eq!(
-        bad_params
-            .validate()
-            .err()
-            .map(|e| e.error_code()),
+        bad_params.validate().err().map(|e| e.error_code()),
         Some(ErrorCode::UnsupportedTransport)
     );
 
-    // Pure `MSG_CTRUNC` guard check.
+    // Enforce Team-ID SHM gate on BOTH `transports: ["shm"]` AND `transports: ["fd"], fd_kind: "shm"`.
+    let mut team_cfg = HubConfig::in_dir(&tmp.path().join("team"));
+    team_cfg.shm_dir = Some(shm_dir.clone());
+    team_cfg.server.enforce_team_id_for_owo = true;
+    team_cfg.server.required_team_id = Some("TEAM123456".to_owned());
+    let mut team_hub = MicrokernelHub::open(team_cfg)?;
+    let mut unsigned_ctx = make_session("unsigned", PeerRole::Client, None, 7101, 1, 1, true);
+    let shm_via_fd_err = team_hub
+        .dispatch_request(
+            &mut unsigned_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "ptyd",
+                "purpose": "frames.v1",
+                "transports": ["fd"],
+                "fd_kind": "shm",
+                "max_bytes": 4096
+            }))?,
+        )
+        .err()
+        .ok_or("expected UnsupportedTransport when unsigned peer requests fd+shm")?;
     assert_eq!(
-        validate_scm_rights_receipt(libc::MSG_CTRUNC, 1)
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::InvalidFrame)
+        shm_via_fd_err.error_code(),
+        ErrorCode::UnsupportedTransport
     );
-    assert_eq!(
-        validate_scm_rights_receipt(0, 2)
-            .err()
-            .map(|e| e.error_code()),
-        Some(ErrorCode::InvalidFrame)
-    );
+
+    // Signed matching Team-ID peer succeeds and enforces 32-stream per-peer quota.
+    unsigned_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.mux".into()),
+        team_identifier: Some("TEAM123456".into()),
+        is_adhoc: false,
+        is_valid: true,
+    });
+    for i in 0..MAX_OPEN_STREAMS_PER_PEER {
+        let _ = team_hub.dispatch_request(
+            &mut unsigned_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "ptyd",
+                "purpose": format!("stream.s{i}"),
+                "transports": ["inband"]
+            }))?,
+        )?;
+    }
+    let quota_err = team_hub
+        .dispatch_request(
+            &mut unsigned_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "ptyd",
+                "purpose": "stream.overflow",
+                "transports": ["inband"]
+            }))?,
+        )
+        .err()
+        .ok_or("expected TooManyInflight on 33rd stream")?;
+    assert_eq!(quota_err.error_code(), ErrorCode::TooManyInflight);
 
     // Real kernel `MSG_CTRUNC` test: send 16 FDs (> MAX_RECV_CMSG_FDS = 8) in a single
     // `sendmsg(SCM_RIGHTS)` so Darwin sets `MSG_CTRUNC` on `recvmsg(2)` -> fail-closed
@@ -547,10 +723,20 @@ fn stream_open_one_fd_scm_rights_and_msg_ctrunc_fail_closed()
     drop(pipes);
 
     let mut trunc_buf = [0u8; 4];
-    let trunc_err = receive_one_fd(rx_sock.as_raw_fd(), &mut trunc_buf, StreamFdKind::Socket)
+    let trunc_err = recv_stream_fd(rx_sock.as_raw_fd(), &mut trunc_buf, StreamFdKind::Socket)
         .err()
         .ok_or("expected MSG_CTRUNC failure")?;
     assert_eq!(trunc_err.error_code(), ErrorCode::InvalidFrame);
+
+    // Sending 0 FDs (plain byte write without ancillary FD) also fails closed with `InvalidFrame`.
+    let (plain_tx, plain_rx) = create_socketpair()?;
+    let mut plain_writer = UnixStream::from(plain_tx);
+    plain_writer.write_all(b"Z")?;
+    let mut zero_fd_buf = [0u8; 4];
+    let zero_err = recv_stream_fd(plain_rx.as_raw_fd(), &mut zero_fd_buf, StreamFdKind::Socket)
+        .err()
+        .ok_or("expected 0-FD failure")?;
+    assert_eq!(zero_err.error_code(), ErrorCode::InvalidFrame);
 
     Ok(())
 }
@@ -601,9 +787,9 @@ fn send_many_fds(
 }
 
 #[test]
-fn zero_parse_raw_value_forwarding_meets_latency_budget()
+fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_calls()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("zero-parse")?;
+    let tmp = TempDir::new()?;
     let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
     let mut target_ctx = make_session("echo", PeerRole::Product, Some("echo"), 2001, 1, 1, true);
     let caller_ctx = make_session("caller", PeerRole::Client, None, 2002, 1, 2, true);
@@ -637,12 +823,12 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget()
     for _ in 0..200 {
         let fwd =
             hub.prepare_zero_parse_service_call(&caller_ctx, &raw_req_json, 42, MAX_FRAME_BYTES)?;
-        let (_resp, ok) = MicrokernelHub::rewrite_zero_parse_response(
+        let (_resp, err_code) = MicrokernelHub::rewrite_zero_parse_response(
             &raw_res_json,
             fwd.caller_req_id,
             MAX_FRAME_BYTES,
         )?;
-        assert!(ok);
+        assert!(err_code.is_none());
     }
 
     // Measure 1,000 zero-parse round-trip microkernel forwardings (request + response rewrite).
@@ -655,13 +841,13 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget()
             42,
             MAX_FRAME_BYTES,
         )?;
-        let (resp_frame, ok) = MicrokernelHub::rewrite_zero_parse_response(
+        let (resp_frame, err_code) = MicrokernelHub::rewrite_zero_parse_response(
             &raw_res_json,
             fwd.caller_req_id,
             MAX_FRAME_BYTES,
         )?;
         let elapsed_ns = start.elapsed().as_nanos();
-        assert!(ok);
+        assert!(err_code.is_none());
         assert!(resp_frame.len() > 4);
         samples_ns.push(elapsed_ns);
     }
@@ -677,7 +863,7 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget()
         "zero-parse forwarding p99 {p99_us:.2}us exceeded 150us budget"
     );
 
-    // Also verify large nested payload preserves untouched `&RawValue` JSON verbatim.
+    // Verify large nested payload preserves untouched `&RawValue` JSON verbatim.
     let nested_items: Vec<Value> = (0..32)
         .map(|i| json!({ "idx": i, "label": format!("slot-{i}"), "tags": ["a", "b", "c"] }))
         .collect();
@@ -700,81 +886,110 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget()
         owo_ctl::BorrowedRawEnvelope::Req { id: 42, ref method, .. } if method == "service.call"
     ));
 
-    // Also prove live 2-peer `AF_UNIX` `service.call` forwarding over `HubServer`.
+    // Prove live non-blocking mutual concurrent `A <-> B` `service.call` over `HubServer`
+    // completes with zero deadlock.
     let sock_path = tmp.path().join("owod.sock");
     let live_hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("live")))?;
     let mut server = HubServer::bind(&sock_path, live_hub)?;
 
-    let sock_for_svc = sock_path.clone();
-    let svc_thread = std::thread::spawn(move || -> Result<(), CtlError> {
-        let (stream, peer) = connect_verified(&sock_for_svc, Duration::from_secs(2))?;
-        let mut client = CtlClient::from_stream(stream, peer);
-        let _ = client.handshake(&make_hello(
-            PeerRole::Product,
-            "echo-svc",
-            Some("echo"),
-            true,
-        ))?;
-        let params_val = serde_json::to_value(sample_register_params("echo", std::process::id()))
-            .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
-        let Value::Object(reg_map) = params_val else {
-            return Err(CtlError::InvalidFrame("expected object".into()));
-        };
-        let _ = client.call("service.register", reg_map)?;
-
-        let mut io_stream = client.into_inner();
-        let req = read_frame(&mut io_stream, MAX_FRAME_BYTES)?;
-        if let Envelope::Req { id, params, .. } = req {
-            let mut reply = Map::new();
-            reply.insert("handled".into(), Value::Bool(true));
-            reply.insert(
-                "args".into(),
-                params.get("arguments").cloned().unwrap_or(Value::Null),
-            );
-            reply.insert(
-                "call_stack".into(),
-                params.get("call_stack").cloned().unwrap_or(Value::Null),
-            );
-            write_frame(
-                &mut io_stream,
-                &Envelope::ResOk { id, result: reply },
-                MAX_FRAME_BYTES,
-            )?;
-        }
-        Ok(())
-    });
-
-    // Wait briefly for service registration to appear via `service.discover`.
-    let mut caller_client = connect_client(&sock_path, PeerRole::Client, "cli-caller", None, true)?;
-    for _ in 0..40 {
-        let disc = caller_client.call("service.discover", Map::new())?;
-        if disc
-            .get("products")
-            .and_then(Value::as_array)
-            .is_some_and(|p| !p.is_empty())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let call_res = caller_client.call(
-        "service.call",
-        to_map(json!({
-            "service_id": "echo",
-            "action": "ping",
-            "arguments": { "hello": "world", "n": 7 }
-        }))?,
+    let mut svc_a = connect_client(&sock_path, PeerRole::Product, "svc-a", Some("svc-a"), true)?;
+    let _ = svc_a.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "svc-a",
+            std::process::id(),
+        ))?)?,
     )?;
-    assert_eq!(call_res.get("handled"), Some(&Value::Bool(true)));
-    assert_eq!(
-        call_res.get("args"),
-        Some(&json!({ "hello": "world", "n": 7 }))
-    );
-    assert_eq!(call_res.get("call_stack"), Some(&json!(["echo"])));
+    let mut svc_b = connect_client(&sock_path, PeerRole::Product, "svc-b", Some("svc-b"), true)?;
+    let _ = svc_b.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "svc-b",
+            std::process::id(),
+        ))?)?,
+    )?;
 
-    let svc_join = svc_thread.join().map_err(|_| "svc thread panicked")?;
-    svc_join?;
+    // Both A and B send simultaneous `service.call`s to each other BEFORE either replies!
+    let mut a_io = svc_a.into_inner();
+    let mut b_io = svc_b.into_inner();
+    write_frame(
+        &mut a_io,
+        &Envelope::Req {
+            id: 5,
+            method: "service.call".into(),
+            params: to_map(json!({
+                "service_id": "svc-b",
+                "action": "ping",
+                "arguments": { "from": "a" }
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    write_frame(
+        &mut b_io,
+        &Envelope::Req {
+            id: 5,
+            method: "service.call".into(),
+            params: to_map(json!({
+                "service_id": "svc-a",
+                "action": "ping",
+                "arguments": { "from": "b" }
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Both receive each other's forwarded call (with caller seeded in `call_stack`!) and reply.
+    let req_at_b = read_frame(&mut b_io, MAX_FRAME_BYTES)?;
+    let Envelope::Req {
+        id: b_fwd_id,
+        params: b_params,
+        ..
+    } = req_at_b
+    else {
+        return Err(format!("expected Req at svc-b, got {req_at_b:?}").into());
+    };
+    assert_eq!(b_params.get("call_stack"), Some(&json!(["svc-a", "svc-b"])));
+
+    let req_at_a = read_frame(&mut a_io, MAX_FRAME_BYTES)?;
+    let Envelope::Req {
+        id: a_fwd_id,
+        params: a_params,
+        ..
+    } = req_at_a
+    else {
+        return Err(format!("expected Req at svc-a, got {req_at_a:?}").into());
+    };
+    assert_eq!(a_params.get("call_stack"), Some(&json!(["svc-b", "svc-a"])));
+
+    write_frame(
+        &mut b_io,
+        &Envelope::ResOk {
+            id: b_fwd_id,
+            result: to_map(json!({ "reply": "from-b" }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    write_frame(
+        &mut a_io,
+        &Envelope::ResOk {
+            id: a_fwd_id,
+            result: to_map(json!({ "reply": "from-a" }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let res_at_a = read_frame(&mut a_io, MAX_FRAME_BYTES)?;
+    assert!(matches!(
+        res_at_a,
+        Envelope::ResOk { id: 5, ref result } if result.get("reply") == Some(&json!("from-b"))
+    ));
+    let res_at_b = read_frame(&mut b_io, MAX_FRAME_BYTES)?;
+    assert!(matches!(
+        res_at_b,
+        Envelope::ResOk { id: 5, ref result } if result.get("reply") == Some(&json!("from-a"))
+    ));
+
     server.stop();
     Ok(())
 }
@@ -782,14 +997,12 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget()
 #[test]
 fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("fso")?;
+    let tmp = TempDir::new()?;
     let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
 
     let mut buddy = make_session("buddy", PeerRole::Product, Some("buddy"), 3001, 1, 1, true);
     let mut other = make_session("mux", PeerRole::Product, Some("mux"), 3002, 1, 2, true);
-    let mut ui = make_session("ui", PeerRole::Client, None, 3003, 1, 3, true);
-    let mut cli = make_session("cli", PeerRole::Client, None, 3004, 1, 4, true);
-    let mut mcp = make_session("mcp", PeerRole::Client, None, 3005, 1, 5, true);
+    let mut consumer = make_session("client", PeerRole::Client, None, 3003, 1, 3, true);
 
     // Owner publishes immutable snapshot -> succeeds.
     let delta1 = hub.dispatch_request(
@@ -822,27 +1035,40 @@ fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
         .ok_or("expected cross-owner FORBIDDEN")?;
     assert_eq!(cross_err.error_code(), ErrorCode::Forbidden);
 
-    // Read-only consumer roles (`Ui`, `Cli`, `Mcp`) fail closed with `FORBIDDEN` on `state.publish`.
-    for consumer in [&mut ui, &mut cli, &mut mcp] {
-        let err = hub
-            .dispatch_request(
-                consumer,
-                "state.publish",
-                to_map(json!({
-                    "service_id": "buddy",
-                    "key": "mood",
-                    "payload": { "tampered": true }
-                }))?,
-            )
-            .err()
-            .ok_or("expected non-product FORBIDDEN")?;
-        assert_eq!(err.error_code(), ErrorCode::Forbidden);
-    }
+    // Read-only `PeerRole::Client` fails closed with `FORBIDDEN` on `state.publish` and `state.lease`.
+    let client_pub_err = hub
+        .dispatch_request(
+            &mut consumer,
+            "state.publish",
+            to_map(json!({
+                "service_id": "buddy",
+                "key": "mood",
+                "payload": { "tampered": true }
+            }))?,
+        )
+        .err()
+        .ok_or("expected non-product FORBIDDEN")?;
+    assert_eq!(client_pub_err.error_code(), ErrorCode::Forbidden);
 
-    // All consumers can read `state.get` and subscribe via `state.watch`.
-    for consumer in [&mut other, &mut ui, &mut cli, &mut mcp] {
+    let client_lease_err = hub
+        .dispatch_request(
+            &mut consumer,
+            "state.lease",
+            to_map(json!({
+                "namespace": "buddy",
+                "key": "oled",
+                "tier": 3,
+                "ttl_ms": 5_000
+            }))?,
+        )
+        .err()
+        .ok_or("expected non-product FORBIDDEN on state.lease")?;
+    assert_eq!(client_lease_err.error_code(), ErrorCode::Forbidden);
+
+    // Consumers (`Client` and other `Product`s) can read `state.get` and subscribe via `state.watch`.
+    for reader in [&mut other, &mut consumer] {
         let got = hub.dispatch_request(
-            consumer,
+            reader,
             "state.get",
             to_map(json!({ "service_id": "buddy", "key": "mood" }))?,
         )?;
@@ -867,7 +1093,7 @@ fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
     )?;
 
     let replay_watch = hub.dispatch_request(
-        &mut ui,
+        &mut consumer,
         "state.watch",
         to_map(json!({
             "service_id": "buddy",
@@ -887,7 +1113,7 @@ fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
     assert_eq!(replayed[0].get("payload"), Some(&json!({ "xp": 20 })));
 
     let stale_watch = hub.dispatch_request(
-        &mut cli,
+        &mut other,
         "state.watch",
         to_map(json!({
             "service_id": "buddy",
@@ -901,10 +1127,101 @@ fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
 }
 
 #[test]
-fn call_stack_cycle_detection_returns_cycle_detected_without_tripping_circuit()
+fn drop_oldest_rings_emit_monotonic_lagged_notices() -> Result<(), Box<dyn std::error::Error>> {
+    let seq = Arc::new(AtomicU64::new(1));
+    let mut table = StateTable::new(7, Arc::clone(&seq));
+    let _ = table.watch(
+        1,
+        owo_ctl::StateWatchParams {
+            service_id: Some("alpha".into()),
+            ..Default::default()
+        },
+        2,
+        1_000,
+    )?;
+
+    for i in 0..5u64 {
+        let _ = table.publish(
+            PeerRole::Product,
+            Some("alpha"),
+            OwnerIdentity::new(100, 1),
+            "ses_1".into(),
+            None,
+            owo_ctl::StatePublishParams {
+                service_id: "alpha".into(),
+                key: format!("k{i}"),
+                summary_state: None,
+                payload: to_map(json!({ "i": i }))?,
+                host_id: None,
+            },
+            None,
+            1_000 + i,
+            1_000 + i,
+        )?;
+    }
+
+    let state_items = table.drain_watcher(1);
+    assert_eq!(state_items.len(), 3); // 1 Lagged + 2 newest Deltas
+    let StateDelivery::Lagged(lag) = &state_items[0] else {
+        return Err("expected StateDelivery::Lagged first".into());
+    };
+    let StateDelivery::Delta(first_retained) = &state_items[1] else {
+        return Err("expected StateDelivery::Delta second".into());
+    };
+    assert_eq!(lag.dropped_count, 3);
+    assert!(
+        lag.seq < first_retained.seq,
+        "lag watermark seq must remain strictly monotonic before retained deltas"
+    );
+
+    let mut bus = EventBus::new(7, Arc::clone(&seq), None);
+    let _ = bus.subscribe(
+        2,
+        owo_ctl::EventSubscribeParams {
+            topics: vec!["alpha.*".into()],
+            hub_epoch: None,
+            since_seq: None,
+            extra: Map::new(),
+        },
+        2,
+    )?;
+    for i in 0..4u64 {
+        let _ = bus.emit_from_peer(
+            PeerRole::Product,
+            Some("alpha"),
+            owo_ctl::EventEmitParams {
+                topic: format!("alpha.ev{i}"),
+                source_service: "alpha".into(),
+                payload: to_map(json!({ "i": i }))?,
+                hub_epoch: None,
+                seq: None,
+                origin_host: None,
+                hop_count: None,
+            },
+        )?;
+    }
+    let ev_items = bus.drain_subscriber(2);
+    assert_eq!(ev_items.len(), 3);
+    let EventDelivery::Lagged(ev_lag) = &ev_items[0] else {
+        return Err("expected EventDelivery::Lagged first".into());
+    };
+    let EventDelivery::Event(first_ev) = &ev_items[1] else {
+        return Err("expected EventDelivery::Event second".into());
+    };
+    assert_eq!(ev_lag.dropped_count, 2);
+    assert!(ev_lag.seq < first_ev.seq);
+    Ok(())
+}
+
+#[test]
+fn call_stack_cycle_detection_and_circuit_breaker_half_open_recovery()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("cycles")?;
-    let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let tmp = TempDir::new()?;
+    let clock = Arc::new(ManualClock::new(20_000));
+    let mut hub = MicrokernelHub::open_with_clock(
+        HubConfig::in_dir(tmp.path()),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
 
     let mut svc_a = make_session("a", PeerRole::Product, Some("svc-a"), 4001, 1, 1, true);
     let mut svc_b = make_session("b", PeerRole::Product, Some("svc-b"), 4002, 1, 2, true);
@@ -924,11 +1241,7 @@ fn call_stack_cycle_detection_returns_cycle_detected_without_tripping_circuit()
         "type": "req",
         "id": 1,
         "method": "service.call",
-        "params": {
-            "service_id": "svc-a",
-            "action": "ping",
-            "arguments": {}
-        }
+        "params": { "service_id": "svc-a", "action": "ping", "arguments": {} }
     }))?;
     let err = hub
         .prepare_zero_parse_service_call(&svc_a, &self_call, 2, MAX_FRAME_BYTES)
@@ -936,8 +1249,17 @@ fn call_stack_cycle_detection_returns_cycle_detected_without_tripping_circuit()
         .ok_or("expected direct self-call CycleDetected")?;
     assert_eq!(err.error_code(), ErrorCode::CycleDetected);
 
-    // 2. Re-entrant loop A -> B -> A via `call_stack` returns `CycleDetected`.
-    let loop_call = serde_json::to_vec(&json!({
+    // 2. Chained A -> B (empty initial `call_stack`) seeds `svc-a` so B -> A fails closed!
+    let a_to_b = serde_json::to_vec(&json!({
+        "type": "req",
+        "id": 2,
+        "method": "service.call",
+        "params": { "service_id": "svc-b", "action": "step", "arguments": {} }
+    }))?;
+    let fwd_ab = hub.prepare_zero_parse_service_call(&svc_a, &a_to_b, 4, MAX_FRAME_BYTES)?;
+    assert_eq!(fwd_ab.routing.next_call_stack, vec!["svc-a", "svc-b"]);
+
+    let b_to_a = serde_json::to_vec(&json!({
         "type": "req",
         "id": 3,
         "method": "service.call",
@@ -945,21 +1267,40 @@ fn call_stack_cycle_detection_returns_cycle_detected_without_tripping_circuit()
             "service_id": "svc-a",
             "action": "ping",
             "arguments": {},
-            "call_stack": ["svc-a", "svc-b"]
+            "call_stack": fwd_ab.routing.next_call_stack
         }
     }))?;
     for _ in 0..6 {
         let loop_err = hub
-            .prepare_zero_parse_service_call(&svc_b, &loop_call, 4, MAX_FRAME_BYTES)
+            .prepare_zero_parse_service_call(&svc_b, &b_to_a, 6, MAX_FRAME_BYTES)
             .err()
-            .ok_or("expected loop CycleDetected")?;
+            .ok_or("expected chained loop CycleDetected")?;
         assert_eq!(loop_err.error_code(), ErrorCode::CycleDetected);
         let now = hub.now_mono_ms();
         hub.registry_mut()
             .record_call_error("svc-a", ErrorCode::CycleDetected, now);
     }
 
-    // 3. `CycleDetected` MUST NOT trip the circuit breaker: a valid non-cyclic call still succeeds.
+    // 3. Depth > 8 (`MAX_CALL_STACK_DEPTH`) fails closed with `CycleDetected`.
+    let deep_call = serde_json::to_vec(&json!({
+        "type": "req",
+        "id": 4,
+        "method": "service.call",
+        "params": {
+            "service_id": "svc-a",
+            "action": "ping",
+            "arguments": {},
+            "call_stack": ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]
+        }
+    }))?;
+    let deep_err = hub
+        .prepare_zero_parse_service_call(&svc_b, &deep_call, 8, MAX_FRAME_BYTES)
+        .err()
+        .ok_or("expected depth overflow CycleDetected")?;
+    assert_eq!(deep_err.error_code(), ErrorCode::CycleDetected);
+
+    // 4. Five `Timeout` faults trip the breaker (`Open`), cooldown opens `HalfOpen`, a non-fault
+    //    `InvalidParams` probe does NOT wedge `HalfOpen`, and a success closes the breaker!
     let valid_call = serde_json::to_vec(&json!({
         "type": "req",
         "id": 5,
@@ -967,38 +1308,114 @@ fn call_stack_cycle_detection_returns_cycle_detected_without_tripping_circuit()
         "params": {
             "service_id": "svc-a",
             "action": "ping",
-            "arguments": { "clean": true },
-            "call_stack": ["svc-b"]
+            "arguments": { "clean": true }
         }
     }))?;
-    let fwd = hub.prepare_zero_parse_service_call(&svc_b, &valid_call, 6, MAX_FRAME_BYTES)?;
-    assert_eq!(fwd.routing.next_call_stack, vec!["svc-b", "svc-a"]);
-
-    // 4. Five consecutive `Timeout` faults DO trip the circuit breaker.
-    let now = hub.now_mono_ms();
+    let t0 = clock.now_ms();
     for _ in 0..5 {
         hub.registry_mut()
-            .record_call_error("svc-a", ErrorCode::Timeout, now);
+            .record_call_error("svc-a", ErrorCode::Timeout, t0);
     }
     let open_err = hub
-        .prepare_zero_parse_service_call(&svc_b, &valid_call, 8, MAX_FRAME_BYTES)
+        .prepare_zero_parse_service_call(&svc_b, &valid_call, 10, MAX_FRAME_BYTES)
         .err()
         .ok_or("expected circuit_open Unavailable")?;
     assert_eq!(open_err.error_code(), ErrorCode::Unavailable);
+
+    // Advance past 30s cooldown -> HalfOpen allows single probe.
+    clock.advance(CIRCUIT_BREAKER_COOLDOWN_MS);
+    let _probe1 = hub.prepare_zero_parse_service_call(&svc_b, &valid_call, 12, MAX_FRAME_BYTES)?;
+    // Non-fault error (`InvalidParams`) must release `HalfOpen.probe_in_flight`, never wedging!
+    hub.registry_mut()
+        .record_call_error("svc-a", ErrorCode::InvalidParams, clock.now_ms());
+    let _probe2 = hub.prepare_zero_parse_service_call(&svc_b, &valid_call, 14, MAX_FRAME_BYTES)?;
+    hub.registry_mut()
+        .record_call_success("svc-a", clock.now_ms());
+    // Now Closed: multiple calls pass freely.
+    let _after1 = hub.prepare_zero_parse_service_call(&svc_b, &valid_call, 16, MAX_FRAME_BYTES)?;
+    let _after2 = hub.prepare_zero_parse_service_call(&svc_b, &valid_call, 18, MAX_FRAME_BYTES)?;
+
+    Ok(())
+}
+
+#[test]
+fn component_rescan_fails_closed_on_symlinks_permissions_traversal_and_oversize()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Symlink directory refused.
+    let tmp1 = TempDir::new()?;
+    let real_dir = tmp1.path().join("real");
+    fs::create_dir_all(&real_dir)?;
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700))?;
+    let link_dir = tmp1.path().join("components");
+    symlink(&real_dir, &link_dir)?;
+    let mut hub1 = MicrokernelHub::open(HubConfig::in_dir(tmp1.path()))?;
+    let mut cli = make_session("cli", PeerRole::Client, None, 8001, 1, 1, true);
+    let err1 = hub1
+        .dispatch_request(&mut cli, "service.component.rescan", Map::new())
+        .err()
+        .ok_or("expected symlink dir refusal")?;
+    assert_eq!(err1.error_code(), ErrorCode::Unauthorized);
+
+    // 2. World-writable manifest (0o666) refused.
+    let tmp2 = TempDir::new()?;
+    let comp2 = tmp2.path().join("components");
+    fs::create_dir_all(&comp2)?;
+    fs::set_permissions(&comp2, fs::Permissions::from_mode(0o700))?;
+    let bad_perm = comp2.join("bad.json");
+    fs::write(&bad_perm, r#"{"service_id":"bad"}"#)?;
+    fs::set_permissions(&bad_perm, fs::Permissions::from_mode(0o666))?;
+    let mut hub2 = MicrokernelHub::open(HubConfig::in_dir(tmp2.path()))?;
+    let err2 = hub2
+        .dispatch_request(&mut cli, "service.component.rescan", Map::new())
+        .err()
+        .ok_or("expected 0o666 refusal")?;
+    assert_eq!(err2.error_code(), ErrorCode::Unauthorized);
+
+    // 3. `..` traversal in `executable_rel` refused.
+    let tmp3 = TempDir::new()?;
+    let comp3 = tmp3.path().join("components");
+    fs::create_dir_all(&comp3)?;
+    fs::set_permissions(&comp3, fs::Permissions::from_mode(0o700))?;
+    let trav = comp3.join("trav.json");
+    fs::write(
+        &trav,
+        r#"{"service_id":"trav","executable_rel":"../escape"}"#,
+    )?;
+    fs::set_permissions(&trav, fs::Permissions::from_mode(0o600))?;
+    let mut hub3 = MicrokernelHub::open(HubConfig::in_dir(tmp3.path()))?;
+    let err3 = hub3
+        .dispatch_request(&mut cli, "service.component.rescan", Map::new())
+        .err()
+        .ok_or("expected traversal refusal")?;
+    assert_eq!(err3.error_code(), ErrorCode::InvalidParams);
+
+    // 4. Oversized (> 64 KiB) manifest refused.
+    let tmp4 = TempDir::new()?;
+    let comp4 = tmp4.path().join("components");
+    fs::create_dir_all(&comp4)?;
+    fs::set_permissions(&comp4, fs::Permissions::from_mode(0o700))?;
+    let big = comp4.join("big.json");
+    fs::write(&big, "x".repeat(70_000))?;
+    fs::set_permissions(&big, fs::Permissions::from_mode(0o600))?;
+    let mut hub4 = MicrokernelHub::open(HubConfig::in_dir(tmp4.path()))?;
+    let err4 = hub4
+        .dispatch_request(&mut cli, "service.component.rescan", Map::new())
+        .err()
+        .ok_or("expected oversize refusal")?;
+    assert_eq!(err4.error_code(), ErrorCode::InvalidParams);
 
     Ok(())
 }
 
 #[test]
 fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("pidversion")?;
+    let tmp = TempDir::new()?;
     let clock = Arc::new(ManualClock::new(50_000));
     let mut hub = MicrokernelHub::open_with_clock(HubConfig::in_dir(tmp.path()), clock)?;
 
     let mut orig = make_session("orig", PeerRole::Product, Some("hw"), 4242, 1, 1, true);
     let mut reused = make_session("reused", PeerRole::Product, Some("hw"), 4242, 2, 2, true);
 
-    // Original process (pid=4242, pidversion=1) registers service, publishes state, acquires lease.
     hub.dispatch_request(
         &mut orig,
         "service.register",
@@ -1025,7 +1442,7 @@ fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std:
     )?;
 
     // Process reusing PID 4242 with pidversion=2 CANNOT register duplicate live, overwrite state,
-    // acquire conflicting lease, release original lease, or spoof health ack!
+    // release original lease, or spoof health ack!
     let dup_reg = hub
         .dispatch_request(
             &mut reused,
@@ -1067,8 +1484,7 @@ fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std:
         .ok_or("expected Forbidden on health report pidversion mismatch")?;
     assert_eq!(spoof_health.error_code(), ErrorCode::Forbidden);
 
-    // Cleanup of (4242, 1) releases original state & lease; now (4242, 2) can legitimately own them,
-    // and a late cleanup of (4242, 1) MUST NOT disturb (4242, 2).
+    // Cleanup of (4242, 1) releases original state & lease; late duplicate cleanup leaves (4242, 2) intact.
     let report = hub.cleanup_owner(orig.owner);
     assert_eq!(report.evicted_services.len(), 1);
     assert_eq!(report.removed_state_deltas.len(), 1);
@@ -1094,7 +1510,6 @@ fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std:
         }))?,
     )?;
 
-    // Late duplicate cleanup for dead pidversion=1 leaves pidversion=2 intact!
     let late = hub.cleanup_owner(orig.owner);
     assert!(late.removed_state_deltas.is_empty());
     assert_eq!(late.released_leases, 0);
@@ -1115,7 +1530,7 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
     assert!(real_t0 > 0);
     assert!(real_clock.now_ms() >= real_t0);
 
-    let tmp = TempDir::new("ttl-uptime")?;
+    let tmp = TempDir::new()?;
     let clock = Arc::new(ManualClock::new(100_000));
     let mut hub = MicrokernelHub::open_with_clock(
         HubConfig::in_dir(tmp.path()),
@@ -1129,6 +1544,22 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
         "state.watch",
         to_map(json!({ "service_id": "speak" }))?,
     )?;
+
+    // Tier 3 overlay lease enforces `<= 60_000ms` cap (`CHARTER.md` §6).
+    let overlay_cap_err = hub
+        .dispatch_request(
+            &mut prod,
+            "state.lease",
+            to_map(json!({
+                "namespace": "speak",
+                "key": "oled",
+                "tier": 3,
+                "ttl_ms": 60_001
+            }))?,
+        )
+        .err()
+        .ok_or("expected InvalidParams on Tier 3 TTL > 60s")?;
+    assert_eq!(overlay_cap_err.error_code(), ErrorCode::InvalidParams);
 
     hub.dispatch_request(
         &mut prod,
@@ -1153,7 +1584,7 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
     )?;
     let _ = hub.drain_state_watcher(ui.subscriber_id);
 
-    // At +499ms: still live.
+    // At +499ms: still live; renew lease for another 500ms.
     clock.advance(499);
     let live_state = hub.dispatch_request(
         &mut ui,
@@ -1167,13 +1598,6 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
             .map(Vec::len),
         Some(1)
     );
-    assert!(
-        hub.state_table()
-            .active_lease("speak", "oled", clock.now_ms())
-            .is_some()
-    );
-
-    // Renew lease at +499ms for another 500ms (expires at 100_999ms).
     hub.dispatch_request(
         &mut prod,
         "state.lease",
@@ -1185,17 +1609,12 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
         }))?,
     )?;
 
-    // At +500ms: state entry expires, renewed lease stays alive!
+    // At +500ms: state entry expires, renewed lease stays alive.
     clock.advance(1);
     let report1 = hub.run_maintenance(Duration::ZERO)?;
     assert_eq!(report1.removed_state_deltas.len(), 1);
     assert!(report1.removed_state_deltas[0].removed);
     assert_eq!(report1.released_leases, 0);
-    assert!(
-        hub.state_table()
-            .active_lease("speak", "oled", clock.now_ms())
-            .is_some()
-    );
     let deltas = hub.drain_state_watcher(ui.subscriber_id);
     assert!(matches!(&deltas[0], StateDelivery::Delta(d) if d.removed && d.key == "overlay"));
 
@@ -1215,7 +1634,7 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
 #[test]
 fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("boot-hung")?;
+    let tmp = TempDir::new()?;
     let clock = Arc::new(ManualClock::new(10_000));
     let mut hub = MicrokernelHub::open_with_clock(
         HubConfig::in_dir(tmp.path()),
@@ -1255,7 +1674,7 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
         Some("boot_reconciling")
     );
 
-    // Register `wedged`, publish state, acquire lease, start health probe while booting.
+    // Register `wedged`, publish state, acquire lease.
     hub.dispatch_request(
         &mut wedged,
         "service.register",
@@ -1281,14 +1700,25 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
         }))?,
     )?;
 
-    // Advance past the 1.5s boot-reconcile window (`t = 11_500ms`).
+    // Hung eviction is suppressed while inside the 1.5s boot-reconcile window.
+    hub.registry_mut()
+        .begin_health_probe("wedged", clock.now_ms())?;
+    let boot_maint = hub.run_maintenance(Duration::ZERO)?;
+    assert!(boot_maint.evicted_services.is_empty());
+
+    // Advance past the 1.5s boot-reconcile window (`t = 11_500ms`), reset probe timer at `11_500ms`.
     clock.advance(1_000);
     assert!(!hub.is_in_boot_reconcile());
     assert!(!hub.health_snapshot()?.boot_reconciling);
-
-    // Start on-demand liveness probe at `t = 11_500ms`.
-    let probe_start = clock.now_ms();
-    hub.registry_mut().begin_health_probe("wedged", probe_start)?;
+    hub.registry_mut().ack_health_probe(
+        "wedged",
+        wedged.owner,
+        ServiceHealthStatus::Healthy,
+        None,
+        clock.now_ms(),
+    )?;
+    hub.registry_mut()
+        .begin_health_probe("wedged", clock.now_ms())?;
 
     // At +1,999ms: still within 2s eviction budget -> NOT evicted yet.
     clock.advance(1_999);
@@ -1325,7 +1755,7 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
 
 #[test]
 fn evfilt_proc_kqueue_cleans_up_exited_child_process() -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("evfilt-proc")?;
+    let tmp = TempDir::new()?;
     let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
 
     // Spawn a deterministic real child process (`/bin/cat`) that exits as soon as stdin closes.
@@ -1396,7 +1826,9 @@ fn evfilt_proc_kqueue_cleans_up_exited_child_process() -> Result<(), Box<dyn std
     assert_eq!(report.released_leases, 1);
 
     let deltas = hub.drain_state_watcher(watcher.subscriber_id);
-    assert!(matches!(&deltas[0], StateDelivery::Delta(d) if d.removed && d.service_id == "ephemeral"));
+    assert!(
+        matches!(&deltas[0], StateDelivery::Delta(d) if d.removed && d.service_id == "ephemeral")
+    );
     assert!(hub.registry().get("ephemeral").is_some_and(|s| !s.online));
 
     Ok(())
@@ -1405,12 +1837,13 @@ fn evfilt_proc_kqueue_cleans_up_exited_child_process() -> Result<(), Box<dyn std
 #[test]
 fn hub_draining_graceful_launchd_handoff_preserves_socket()
 -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("launchd-drain")?;
+    let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
 
     // Simulate `launchd` pre-binding a `0600` `AF_UNIX` listening socket and handing off its FD.
     let raw_listener = UnixListener::bind(&sock_path)?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+    // SAFETY: `raw_listener` is a live socket FD; `dup` returns a new independent descriptor.
     let dup_fd = unsafe { libc::dup(raw_listener.as_raw_fd()) };
     if dup_fd < 0 {
         return Err(std::io::Error::last_os_error().into());

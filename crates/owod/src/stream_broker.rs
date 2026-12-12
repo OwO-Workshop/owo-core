@@ -2,6 +2,7 @@
 //! - Negotiates strictly `fd` (`SCM_RIGHTS`: `socket` | `shm` | `blob`) or `inband` (zero
 //!   `direct_socket_path` / `unix_path`).
 //! - Enforces `<= MAX_OPEN_STREAMS_PER_PEER` (`32`) per session, local-only `"scm_rights"` gating,
+//!   Team-ID code-signing gating on all `shm` descriptors (both `shm` and `fd` + `fd_kind=shm`),
 //!   and `(owner_pid, pidversion)` stream ownership tracking.
 //! - Passes exactly 1 POSIX FD via `SCM_RIGHTS`, fails closed on `MSG_CTRUNC` / `0` / `> 1` FDs
 //!   without leaking descriptors, and immediately drops the hub's copy so `owod` stays at `0%`
@@ -59,8 +60,8 @@ pub struct BrokeredStream {
     /// When `transport == StreamTransport::Fd` and `fd_kind == Some(StreamFdKind::Socket)`,
     /// holds `(caller_fd, service_fd)` ready for immediate 1-FD `SCM_RIGHTS` handoff + drop.
     pub socketpair: Option<(OwnedFd, OwnedFd)>,
-    /// When `transport == StreamTransport::Shm`, holds the unlinked `0600` seqlock FD ready
-    /// for 1-FD `SCM_RIGHTS` handoff + drop (plus the mapped region if caller needs it).
+    /// When `shm` is negotiated, holds the unlinked `0600` seqlock FD ready for 1-FD `SCM_RIGHTS`
+    /// handoff + drop.
     pub shm_handoff: Option<(ShmRegion, OwnedFd)>,
 }
 
@@ -96,15 +97,9 @@ impl StreamBroker {
         self.session_counts.get(session_id).copied().unwrap_or(0)
     }
 
-    /// Returns metadata for an active stream by `stream_id`.
-    #[must_use]
-    pub fn get(&self, stream_id: u32) -> Option<&ActiveStream> {
-        self.streams.get(&stream_id)
-    }
-
     /// Negotiates a `stream.open` transport under Red-Team Invariants #2, #6, and #7,
-    /// allocates a `stream_id >= 1`, and (when `transport` is `fd`/`socket` or `shm` with a
-    /// `shm_dir`) creates the ephemeral OS descriptor pair/file ready for immediate 1-FD handoff.
+    /// allocates a `stream_id >= 1`, and creates any ephemeral OS descriptor pair/file ready
+    /// for immediate 1-FD handoff.
     pub fn open_stream(
         &mut self,
         ctx: &StreamPeerContext<'_>,
@@ -127,7 +122,7 @@ impl StreamBroker {
         let allow_scm = ctx.direct_local_socket && is_local_target && ctx.negotiated_scm_rights;
         let allow_shm = allow_scm
             && (!ctx.enforce_team_id_for_owo
-                || ctx.peer_code_signing.is_some_and(|sig| {
+                || ctx.peer_code_signing.as_ref().is_some_and(|sig| {
                     sig.is_valid
                         && !sig.is_adhoc
                         && ctx.required_team_id.is_some_and(|req| {
@@ -135,8 +130,16 @@ impl StreamBroker {
                         })
                 }));
 
+        // Enforce `allow_shm` on BOTH `transport: "shm"` and `transport: "fd", fd_kind: "shm"`
+        // so unsigned/ad-hoc peers can never bypass Team-ID SHM gating.
         let selected = params.transports.iter().copied().find(|t| match t {
-            StreamTransport::Fd => allow_scm,
+            StreamTransport::Fd => {
+                if params.fd_kind == Some(StreamFdKind::Shm) {
+                    allow_shm
+                } else {
+                    allow_scm
+                }
+            }
             StreamTransport::Shm => allow_shm,
             StreamTransport::Inband => true,
         });
@@ -144,7 +147,7 @@ impl StreamBroker {
             return Err(CtlError::stream(
                 ErrorCode::UnsupportedTransport,
                 format!(
-                    "requested stream transport requires negotiated '{FEATURE_SCM_RIGHTS}' on a direct local socket"
+                    "requested stream transport requires negotiated '{FEATURE_SCM_RIGHTS}' on a direct local socket (and Team-ID signing for shm)"
                 ),
             ));
         };
@@ -159,7 +162,8 @@ impl StreamBroker {
                         (Some(StreamFdKind::Socket), None, Some(pair), None)
                     }
                     StreamFdKind::Shm => {
-                        let (region, fd, total_bytes) = create_broker_shm(shm_dir, params.max_bytes)?;
+                        let (region, fd, total_bytes) =
+                            create_broker_shm(shm_dir, params.max_bytes)?;
                         (
                             Some(StreamFdKind::Shm),
                             Some(total_bytes),
@@ -167,10 +171,7 @@ impl StreamBroker {
                             Some((region, fd)),
                         )
                     }
-                    StreamFdKind::Blob => {
-                        // Producer supplies the O_RDONLY regular file FD via `relay_one_fd`.
-                        (Some(StreamFdKind::Blob), None, None, None)
-                    }
+                    StreamFdKind::Blob => (Some(StreamFdKind::Blob), None, None, None),
                 }
             }
             StreamTransport::Shm => {
@@ -303,6 +304,20 @@ fn create_broker_shm(
     Ok((region, fd, total_bytes))
 }
 
+/// Duplicates `fd` atomically with `FD_CLOEXEC` set (`F_DUPFD_CLOEXEC`).
+pub fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, CtlError> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes a single `c_int` minimum fd argument (0).
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(CtlError::io(
+            "fcntl(F_DUPFD_CLOEXEC)",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `raw` is a fresh non-negative descriptor returned by `F_DUPFD_CLOEXEC`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 /// Creates a connected `AF_UNIX` `SOCK_STREAM` socket pair with `FD_CLOEXEC` and `SO_NOSIGPIPE`
 /// applied immediately on both ends (zero leaked descriptors on any error path).
 pub fn create_socketpair() -> Result<(OwnedFd, OwnedFd), CtlError> {
@@ -334,18 +349,6 @@ pub fn handoff_one_fd(sock_fd: RawFd, payload: &[u8], fd: OwnedFd) -> Result<usi
     Ok(sent)
 }
 
-/// Receives `payload` (`>= 1` B) and exactly 1 verified FD over `sock_fd` via `SCM_RIGHTS`.
-///
-/// Fails closed with [`ErrorCode::InvalidFrame`] on `MSG_CTRUNC`, `0` FDs, `> 1` FDs, or
-/// `fstat(2)` kind mismatch without leaking any kernel-installed file descriptors.
-pub fn receive_one_fd(
-    sock_fd: RawFd,
-    buf: &mut [u8],
-    expected_kind: StreamFdKind,
-) -> Result<(usize, OwnedFd), CtlError> {
-    recv_stream_fd(sock_fd, buf, expected_kind)
-}
-
 /// Relays exactly 1 `SCM_RIGHTS` FD from `from_sock` to `to_sock`, enforcing `MSG_CTRUNC`,
 /// `FD_CLOEXEC`, and `fstat(2)` `expected_kind` verification, then immediately closing the hub's
 /// copy of the FD.
@@ -355,25 +358,6 @@ pub fn relay_one_fd(
     expected_kind: StreamFdKind,
     buf: &mut [u8],
 ) -> Result<usize, CtlError> {
-    let (n, fd) = receive_one_fd(from_sock, buf, expected_kind)?;
+    let (n, fd) = recv_stream_fd(from_sock, buf, expected_kind)?;
     handoff_one_fd(to_sock, &buf[..n], fd)
-}
-
-/// Pure validation guard asserting `SCM_RIGHTS` receipt had zero `MSG_CTRUNC` truncation and
-/// carried strictly 1 file descriptor.
-pub fn validate_scm_rights_receipt(
-    msg_flags: libc::c_int,
-    received_fd_count: usize,
-) -> Result<(), CtlError> {
-    if (msg_flags & libc::MSG_CTRUNC) != 0 {
-        return Err(CtlError::InvalidFrame(
-            "SCM_RIGHTS control message truncated (MSG_CTRUNC)".into(),
-        ));
-    }
-    if received_fd_count != 1 {
-        return Err(CtlError::InvalidFrame(format!(
-            "expected exactly 1 FD via SCM_RIGHTS, received {received_fd_count}"
-        )));
-    }
-    Ok(())
 }

@@ -1,13 +1,22 @@
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use owo_ctl::resolve_socket_path;
+use owo_ctl::{
+    CtlUnixListener, HubDrainingReason, PeerAuthPolicy, resolve_socket_path,
+};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde::{Deserialize, Serialize};
 
 /// Frozen 5-primitive microkernel verb families for `owod` v2.
 pub const KERNEL_PRIMITIVES: [&str; 5] = owod::hub::KERNEL_PRIMITIVES;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
@@ -101,6 +110,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     }
 }
 
+fn install_signal_handlers() {
+    // SAFETY: `handle_termination_signal` only performs a single lock-free `AtomicBool::store`,
+    // which is async-signal-safe.
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
 fn run_serve(
     socket_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -110,35 +134,56 @@ fn run_serve(
         Some(p) => p,
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,
     };
+
+    // Adopt and verify any inherited `--launchd-fd` BEFORE opening SQLite/kqueue descriptors
+    // so an invalid CLI fd can never alias and close a newly opened hub descriptor.
+    let listener = match launchd_fd {
+        Some(raw_fd) => {
+            // SAFETY: Caller explicitly passed an inherited launchd listening descriptor (`>= 3`),
+            // validated fail-closed by `CtlUnixListener::from_launchd_fd_with_policy` before any
+            // other descriptors are opened by this process.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            CtlUnixListener::from_launchd_fd_with_policy(owned, &sock, PeerAuthPolicy::default())
+                .map_err(|err| format!("adopt launchd fd {raw_fd}: {err}"))?
+        }
+        None => CtlUnixListener::bind_with_policy(&sock, PeerAuthPolicy::default())
+            .map_err(|err| format!("bind owod socket {}: {err}", sock.display()))?,
+    };
+
     let cfg = match data_dir {
         Some(dir) => HubConfig::in_dir(&dir),
         None => {
             let db_path = owod::db_migrations::default_owo_db_path()
                 .map_err(|err| format!("resolve default owo.db path: {err}"))?;
-            let root = db_path
+            // `default_owo_db_path()` resolves to `$OWO_HOME/global/db/owo.db`; walk up to `global/`
+            // so `components/` and `run/shm/` match `CHARTER.md` §4.
+            let global_root = db_path
                 .parent()
+                .and_then(|db_dir| db_dir.parent())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            HubConfig::in_dir(&root)
+            HubConfig::in_global_root(&global_root)
         }
     };
 
     let hub = MicrokernelHub::open(cfg).map_err(|err| format!("open microkernel hub: {err}"))?;
-    let _server = match launchd_fd {
-        Some(raw_fd) => {
-            // SAFETY: Caller explicitly passed an inherited launchd listening descriptor (`>= 3`),
-            // and `HubServer::from_launchd_fd` validates `S_IFSOCK` + listening state fail-closed.
-            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            HubServer::from_launchd_fd(owned, &sock, hub)
-                .map_err(|err| format!("adopt launchd fd {raw_fd}: {err}"))?
-        }
-        None => HubServer::bind(&sock, hub)
-            .map_err(|err| format!("bind owod socket {}: {err}", sock.display()))?,
-    };
+    let mut server = HubServer::start_with_listener(listener, hub)
+        .map_err(|err| format!("start owod server: {err}"))?;
 
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
+
+    while !STOP_REQUESTED.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(100));
     }
+
+    let _ = server.drain_and_stop(
+        env!("CARGO_PKG_VERSION").to_owned(),
+        HubDrainingReason::Shutdown,
+        2_000,
+        250,
+    );
+    Ok(())
 }
 
 fn main() {
