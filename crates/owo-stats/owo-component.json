@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "service_id": "stats",
+  "version": "2.0.0",
+  "name": "OwO Stats Card",
+  "description": "Tiny (< 1 MB RSS) Zone B1 daemon owning the Tier 0 fallback Boring stats card surface, gated strictly on hw.display_active.",
+  "transport": "owod",
+  "executable_rel": "libexec/owo-stats",
+  "launch": {
+    "bin_rel": "libexec/owo-stats",
+    "label": "dev.owo.stats",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": false,
+    "on_demand": true
+  },
+  "doctor": {
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "stats-bin",
+        "kind": "path_exists",
+        "target_rel": "libexec/owo-stats",
+        "fix_hint": "Install or rebuild libexec/owo-stats from owo-core-v2."
+      }
+    ]
+  },
+  "settings_meta": {
+    "category": "Hardware",
+    "order": 45,
+    "x-owo-scope": "product",
+    "x-owo-widget": "toggle",
+    "properties": {
+      "stats.cadence_ms": {
+        "type": "integer",
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      }
+    }
+  }
+}

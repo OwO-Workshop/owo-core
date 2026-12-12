@@ -1,0 +1,308 @@
+//! Boring-mode Tier 0 (`fallback`) `600x450` RGB565 stats card renderer (`CHARTER.md` §§1, 6).
+//!
+//! Produces a compact `Vec<DrawCmd>` displaying `CPU%`, `RAM%`, `CTX%`, `5H`, `7D`, and active
+//! sessions that encodes cleanly well inside `owo-hw-broker`'s strict `< 2 KB` COBS single-packet
+//! budget.
+
+use owo_ctl::DrawCmd;
+use serde::{Deserialize, Serialize};
+
+use crate::metrics::StatsSnapshot;
+
+/// Hardware display dimensions (`OwO Terminal` 600x450 RGB565).
+pub const CARD_WIDTH: u16 = 600;
+pub const CARD_HEIGHT: u16 = 450;
+
+/// Tier 0 (`fallback`) lease constants matching `owo-hw-broker`.
+pub const FALLBACK_TIER: u8 = 0;
+pub const FALLBACK_TIER_NAME: &str = "fallback";
+
+/// Encodes 8-bit RGB channels into little-endian RGB565 (`5-6-5`).
+#[must_use]
+pub const fn rgb8_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    let r5 = (r as u16) >> 3;
+    let g6 = (g as u16) >> 2;
+    let b5 = (b as u16) >> 3;
+    (r5 << 11) | (g6 << 5) | b5
+}
+
+// Clean Boring graphite/slate palette (high contrast, zero Fun ornaments).
+const COLOR_BG: u16 = rgb8_to_rgb565(15, 18, 24);
+const COLOR_SURFACE: u16 = rgb8_to_rgb565(24, 29, 39);
+const COLOR_BORDER: u16 = rgb8_to_rgb565(56, 68, 88);
+const COLOR_ACCENT: u16 = rgb8_to_rgb565(94, 234, 212);
+const COLOR_WARN: u16 = rgb8_to_rgb565(251, 191, 36);
+const COLOR_ALERT: u16 = rgb8_to_rgb565(248, 113, 113);
+const COLOR_TEXT_HI: u16 = rgb8_to_rgb565(241, 245, 249);
+const COLOR_TEXT_DIM: u16 = rgb8_to_rgb565(148, 163, 184);
+const COLOR_BAR_BG: u16 = rgb8_to_rgb565(36, 44, 58);
+
+/// Complete rendered Tier 0 `fallback` stats card frame ready for `hw.show_card` / `hw.draw`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsCardFrame {
+    pub tier: u8,
+    pub tier_name: String,
+    pub frame_seq: u64,
+    pub metrics: StatsSnapshot,
+    pub draw_commands: Vec<DrawCmd>,
+}
+
+impl StatsCardFrame {
+    /// Builds a Boring Tier 0 `fallback` [`StatsCardFrame`] from `snapshot`.
+    #[must_use]
+    pub fn from_snapshot(frame_seq: u64, snapshot: StatsSnapshot) -> Self {
+        let draw_commands = build_boring_card_draw_cmds(&snapshot);
+        Self {
+            tier: FALLBACK_TIER,
+            tier_name: FALLBACK_TIER_NAME.to_owned(),
+            frame_seq,
+            metrics: snapshot,
+            draw_commands,
+        }
+    }
+}
+
+/// Formats an integer percentage (`0..=100%`) or `--%` when unavailable.
+#[must_use]
+pub fn format_pct_opt(pct: Option<f32>) -> String {
+    match pct {
+        Some(v) if v.is_finite() => format!("{:3.0}%", v.clamp(0.0, 100.0)),
+        _ => " --%".to_owned(),
+    }
+}
+
+fn bar_color(pct: Option<f32>) -> u16 {
+    match pct {
+        Some(v) if v >= 85.0 => COLOR_ALERT,
+        Some(v) if v >= 65.0 => COLOR_WARN,
+        Some(_) => COLOR_ACCENT,
+        None => COLOR_BORDER,
+    }
+}
+
+fn bar_fill_width(pct: Option<f32>, max_width: u16) -> u16 {
+    let Some(v) = pct else {
+        return 0;
+    };
+    if !v.is_finite() {
+        return 0;
+    }
+    let clamped = v.clamp(0.0, 100.0);
+    ((f32::from(max_width) * clamped / 100.0).round() as u16).min(max_width)
+}
+
+fn push_metric_tile(
+    cmds: &mut Vec<DrawCmd>,
+    pos: (i16, i16),
+    size: (u16, u16),
+    label: &str,
+    value_text: String,
+    pct: Option<f32>,
+) {
+    let (x, y) = pos;
+    let (width, height) = size;
+    let accent = bar_color(pct);
+    cmds.push(DrawCmd::FillRect {
+        x,
+        y,
+        width,
+        height,
+        color_rgb565: COLOR_SURFACE,
+    });
+    cmds.push(DrawCmd::DrawRect {
+        x,
+        y,
+        width,
+        height,
+        color_rgb565: COLOR_BORDER,
+        stroke_px: 1,
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: x + 14,
+        y: y + 14,
+        text: label.to_owned(),
+        color_rgb565: COLOR_TEXT_DIM,
+        scale: Some(1),
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: x + 14,
+        y: y + 40,
+        text: value_text,
+        color_rgb565: COLOR_TEXT_HI,
+        scale: Some(2),
+    });
+
+    let bar_w = width.saturating_sub(28);
+    let bar_x = x + 14;
+    let bar_y = y + (height as i16) - 24;
+    cmds.push(DrawCmd::FillRect {
+        x: bar_x,
+        y: bar_y,
+        width: bar_w,
+        height: 10,
+        color_rgb565: COLOR_BAR_BG,
+    });
+    let fill_w = bar_fill_width(pct, bar_w);
+    if fill_w > 0 {
+        cmds.push(DrawCmd::FillRect {
+            x: bar_x,
+            y: bar_y,
+            width: fill_w,
+            height: 10,
+            color_rgb565: accent,
+        });
+    }
+}
+
+/// Renders `snapshot` into a crisp, zero-ornament Boring `600x450` RGB565 `Vec<DrawCmd>`
+/// displaying `CPU%`, `RAM%`, `CTX%`, `5H`, `7D`, and active sessions.
+#[must_use]
+pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
+    let mut cmds = Vec::with_capacity(42);
+
+    // 1. Background + Header strip
+    cmds.push(DrawCmd::Clear {
+        color_rgb565: COLOR_BG,
+    });
+    cmds.push(DrawCmd::FillRect {
+        x: 16,
+        y: 16,
+        width: CARD_WIDTH - 32,
+        height: 52,
+        color_rgb565: COLOR_SURFACE,
+    });
+    cmds.push(DrawCmd::DrawRect {
+        x: 16,
+        y: 16,
+        width: CARD_WIDTH - 32,
+        height: 52,
+        color_rgb565: COLOR_ACCENT,
+        stroke_px: 1,
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: 30,
+        y: 34,
+        text: "OWO STATS | BORING TIER 0".to_owned(),
+        color_rgb565: COLOR_TEXT_HI,
+        scale: Some(2),
+    });
+
+    // 2. Six metric tiles (2 rows x 3 columns): CPU%, RAM%, CTX% / 5H, 7D, SESSIONS
+    let tile_w: u16 = 178;
+    let tile_h: u16 = 128;
+    let col_x = [16i16, 211i16, 406i16];
+    let row_y = [84i16, 228i16];
+
+    push_metric_tile(
+        &mut cmds,
+        (col_x[0], row_y[0]),
+        (tile_w, tile_h),
+        "CPU%",
+        format_pct_opt(Some(snapshot.cpu_pct)),
+        Some(snapshot.cpu_pct),
+    );
+    push_metric_tile(
+        &mut cmds,
+        (col_x[1], row_y[0]),
+        (tile_w, tile_h),
+        "RAM%",
+        format_pct_opt(Some(snapshot.ram_pct)),
+        Some(snapshot.ram_pct),
+    );
+    push_metric_tile(
+        &mut cmds,
+        (col_x[2], row_y[0]),
+        (tile_w, tile_h),
+        "CTX%",
+        format_pct_opt(snapshot.ctx_pct),
+        snapshot.ctx_pct,
+    );
+
+    push_metric_tile(
+        &mut cmds,
+        (col_x[0], row_y[1]),
+        (tile_w, tile_h),
+        "5H",
+        format_pct_opt(snapshot.window_5h_pct),
+        snapshot.window_5h_pct,
+    );
+    push_metric_tile(
+        &mut cmds,
+        (col_x[1], row_y[1]),
+        (tile_w, tile_h),
+        "7D",
+        format_pct_opt(snapshot.window_7d_pct),
+        snapshot.window_7d_pct,
+    );
+
+    // Tile 6: Active sessions count
+    let sess_x = col_x[2];
+    let sess_y = row_y[1];
+    cmds.push(DrawCmd::FillRect {
+        x: sess_x,
+        y: sess_y,
+        width: tile_w,
+        height: tile_h,
+        color_rgb565: COLOR_SURFACE,
+    });
+    cmds.push(DrawCmd::DrawRect {
+        x: sess_x,
+        y: sess_y,
+        width: tile_w,
+        height: tile_h,
+        color_rgb565: COLOR_BORDER,
+        stroke_px: 1,
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: sess_x + 14,
+        y: sess_y + 14,
+        text: "SESSIONS".to_owned(),
+        color_rgb565: COLOR_TEXT_DIM,
+        scale: Some(1),
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: sess_x + 14,
+        y: sess_y + 40,
+        text: format!("{} LIVE", snapshot.active_sessions),
+        color_rgb565: if snapshot.active_sessions > 0 {
+            COLOR_ACCENT
+        } else {
+            COLOR_TEXT_HI
+        },
+        scale: Some(2),
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: sess_x + 14,
+        y: sess_y + 92,
+        text: format!("{} TOTAL", snapshot.total_sessions),
+        color_rgb565: COLOR_TEXT_DIM,
+        scale: Some(1),
+    });
+
+    // 3. Footer bar with active sessions summary
+    cmds.push(DrawCmd::FillRect {
+        x: 16,
+        y: 372,
+        width: CARD_WIDTH - 32,
+        height: 62,
+        color_rgb565: COLOR_SURFACE,
+    });
+    cmds.push(DrawCmd::DrawRect {
+        x: 16,
+        y: 372,
+        width: CARD_WIDTH - 32,
+        height: 62,
+        color_rgb565: COLOR_BORDER,
+        stroke_px: 1,
+    });
+    cmds.push(DrawCmd::DrawText {
+        x: 30,
+        y: 396,
+        text: snapshot.session_summary.clone(),
+        color_rgb565: COLOR_TEXT_HI,
+        scale: Some(1),
+    });
+
+    cmds.push(DrawCmd::Present);
+    cmds
+}

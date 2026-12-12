@@ -1,0 +1,28 @@
+[package]
+name = "owo-stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiny (< 1 MB RSS) Zone B1 Tier 0 fallback Boring stats card daemon gated strictly on hw.display_active"
+publish = false
+
+[lib]
+name = "owo_stats"
+path = "src/lib.rs"
+
+[[bin]]
+name = "owo-stats"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+owo-ctl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+owo-hw-broker = { path = "../owo-hw-broker" }
+owod = { path = "../owod" }
+
+[lints]
+workspace = true

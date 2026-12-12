@@ -22,7 +22,7 @@ if grep -Eq '\brusqlite\b' crates/owo-cli/Cargo.toml; then
 fi
 
 echo "==> [4/5] Boundary check: zero HTTP/network crates or std::net:: in Zone B1 crates"
-for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-mux owo-authd owo-ptyd; do
+for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo-authd owo-ptyd; do
   PKG_TREE="$(cargo tree -p "$pkg" --locked --all-features --prefix none)"
   if printf '%s\n' "$PKG_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
     echo "ERROR: Zone B1 crate '$pkg' MUST NOT depend on HTTP/network crates (reqwest/hyper/ureq/surf/isahc/awc)" >&2

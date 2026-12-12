@@ -9,6 +9,7 @@ members = [
     "crates/owo-authd",
     "crates/owo-buddyd",
     "crates/owo-hw-broker",
+    "crates/owo-stats",
     "crates/owo-mux",
 ]
 
