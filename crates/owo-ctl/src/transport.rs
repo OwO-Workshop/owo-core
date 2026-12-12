@@ -23,6 +23,18 @@ pub const DEFAULT_SOCKET_NAME: &str = "owod.sock";
 /// Canonical `owod` exclusive bind lock filename.
 pub const DEFAULT_LOCK_NAME: &str = ".owod.lock";
 
+/// Default `$HOME`-relative OwO root directory name (`~/.owo`).
+const DEFAULT_OWO_HOME_DIR: &str = ".owo";
+
+/// Global state subdirectory under `$OWO_HOME` (`$OWO_HOME/global`).
+const DEFAULT_GLOBAL_DIR: &str = "global";
+
+/// Runtime socket subdirectory under `$OWO_HOME/global` (`$OWO_HOME/global/run`).
+const DEFAULT_RUN_DIR: &str = "run";
+
+/// Environment variable overriding the OwO root directory (`$OWO_HOME`).
+const ENV_OWO_HOME: &str = "OWO_HOME";
+
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 fn current_euid() -> u32 {
@@ -66,27 +78,47 @@ pub fn validate_socket_path(path: &Path) -> Result<(), CtlError> {
     Ok(())
 }
 
-/// Deterministic `owod.sock` path resolution per `SPEC.md` §2.1:
+/// Deterministic `owod.sock` path resolution:
 /// 1. `$OWO_CTL_SOCK` (validated, must be `<= 103` B).
-/// 2. `$OWO_RUNTIME_DIR/owod.sock` (default `~/Library/Application Support/owo/owod.sock`) if `<= 103` B.
-/// 3. `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/owod.sock` fallback on macOS.
+/// 2. `$OWO_RUNTIME_DIR/owod.sock` if set and `<= 103` B.
+/// 3. `$OWO_HOME/global/run/owod.sock` (default `~/.owo/global/run/owod.sock`) if `<= 103` B.
+/// 4. `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/owod.sock` fallback on macOS.
 pub fn resolve_socket_path() -> Result<PathBuf, CtlError> {
     let env_sock = std::env::var_os("OWO_CTL_SOCK").map(PathBuf::from);
     let env_runtime = std::env::var_os("OWO_RUNTIME_DIR").map(PathBuf::from);
+    let env_owo_home = std::env::var_os(ENV_OWO_HOME).map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let darwin_tmp = darwin_user_temp_dir();
-    resolve_socket_path_with(
+    resolve_socket_path_with_home(
         env_sock.as_deref(),
         env_runtime.as_deref(),
+        env_owo_home.as_deref(),
         home.as_deref(),
         darwin_tmp.as_deref(),
     )
 }
 
-/// Pure, testable socket path resolver backing [`resolve_socket_path`].
+/// Pure, testable socket path resolver backing [`resolve_socket_path`] (without `$OWO_HOME` override).
 pub fn resolve_socket_path_with(
     env_ctl_sock: Option<&Path>,
     env_runtime_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    darwin_user_temp_dir: Option<&Path>,
+) -> Result<PathBuf, CtlError> {
+    resolve_socket_path_with_home(
+        env_ctl_sock,
+        env_runtime_dir,
+        None,
+        home_dir,
+        darwin_user_temp_dir,
+    )
+}
+
+/// Pure, testable socket path resolver supporting `$OWO_HOME/global/run/owod.sock`.
+pub fn resolve_socket_path_with_home(
+    env_ctl_sock: Option<&Path>,
+    env_runtime_dir: Option<&Path>,
+    env_owo_home: Option<&Path>,
     home_dir: Option<&Path>,
     darwin_user_temp_dir: Option<&Path>,
 ) -> Result<PathBuf, CtlError> {
@@ -102,10 +134,17 @@ pub fn resolve_socket_path_with(
     {
         Some(rt.join(DEFAULT_SOCKET_NAME))
     } else {
-        home_dir.map(|h| {
-            h.join("Library")
-                .join("Application Support")
-                .join("owo")
+        let owo_home = env_owo_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                home_dir
+                    .filter(|h| !h.as_os_str().is_empty())
+                    .map(|h| h.join(DEFAULT_OWO_HOME_DIR))
+            });
+        owo_home.map(|root| {
+            root.join(DEFAULT_GLOBAL_DIR)
+                .join(DEFAULT_RUN_DIR)
                 .join(DEFAULT_SOCKET_NAME)
         })
     };
@@ -405,12 +444,179 @@ fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
     Ok(file)
 }
 
-/// Hardened `0700`/`0600` `AF_UNIX` server listener holding an exclusive `flock` lockfile.
+/// Sets `FD_CLOEXEC` on `fd` while preserving any existing descriptor flags.
+fn set_cloexec(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
+    // SAFETY: `F_GETFD` queries descriptor flags on a valid open FD.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(CtlError::io(
+            "fcntl(F_GETFD)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `F_SETFD` preserves existing flags and sets `FD_CLOEXEC`.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(CtlError::io(
+            "fcntl(F_SETFD, FD_CLOEXEC)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies that `listener` is a listening `AF_UNIX`/`SOCK_STREAM` socket bound to the same
+/// `(dev, ino)` socket file as `path`, and not an already-connected stream.
+fn validate_listening_unix_fd(listener: &UnixListener, path: &Path) -> Result<(), CtlError> {
+    let fd = listener.as_raw_fd();
+
+    let mut sock_type: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sock_type` and `opt_len` match `SO_TYPE` (`c_int`).
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut opt_len,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOTSOCK) {
+            return Err(CtlError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "handed-off launchd descriptor is not a socket".into(),
+            });
+        }
+        return Err(CtlError::io(
+            format!("getsockopt(SO_TYPE) launchd fd {}", path.display()),
+            err,
+        ));
+    }
+    if sock_type != libc::SOCK_STREAM {
+        return Err(CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "handed-off launchd descriptor is not a SOCK_STREAM socket".into(),
+        });
+    }
+
+    let local_addr = listener.local_addr().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidInput {
+            CtlError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "handed-off launchd descriptor is not an AF_UNIX socket".into(),
+            }
+        } else {
+            CtlError::io(format!("getsockname launchd fd {}", path.display()), err)
+        }
+    })?;
+    let Some(bound_path) = local_addr.as_pathname() else {
+        return Err(CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "handed-off launchd descriptor is not bound to a Unix socket path".into(),
+        });
+    };
+
+    let bound_meta = fs::symlink_metadata(bound_path).map_err(|err| {
+        CtlError::io(
+            format!("lstat launchd bound socket {}", bound_path.display()),
+            err,
+        )
+    })?;
+    let expected_meta = fs::symlink_metadata(path)
+        .map_err(|err| CtlError::io(format!("lstat {}", path.display()), err))?;
+    if bound_meta.dev() != expected_meta.dev() || bound_meta.ino() != expected_meta.ino() {
+        return Err(CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "handed-off launchd descriptor is bound to a different socket path".into(),
+        });
+    }
+
+    // Reject already-connected streams.
+    // SAFETY: `libc::sockaddr_storage` is a plain C POD struct where all-zeros is valid.
+    let mut peer_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `peer_addr` and `peer_len` point to writable storage for `getpeername`.
+    let peer_rc = unsafe {
+        libc::getpeername(
+            fd,
+            (&mut peer_addr as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+            &mut peer_len,
+        )
+    };
+    if peer_rc == 0 {
+        return Err(CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "handed-off launchd descriptor is a connected stream, not a listener".into(),
+        });
+    }
+
+    // Verify the socket is not a hung-up/unconnected stream (macOS XNU returns ENOPROTOOPT from
+    // `getsockopt(SO_ACCEPTCONN)` on AF_UNIX, while a listening socket never reports POLLHUP/POLLERR).
+    #[cfg(target_os = "macos")]
+    {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 valid `pollfd` struct with non-blocking timeout `0`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return Err(CtlError::io(
+                format!("poll launchd fd {}", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(CtlError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "handed-off launchd descriptor is not in listening state".into(),
+            });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut accepting: libc::c_int = 0;
+        let mut acc_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `accepting` and `acc_len` match `SO_ACCEPTCONN` (`c_int`).
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                (&mut accepting as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut acc_len,
+            )
+        } != 0
+        {
+            return Err(CtlError::io(
+                format!("getsockopt(SO_ACCEPTCONN) launchd fd {}", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if accepting == 0 {
+            return Err(CtlError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "handed-off launchd descriptor is not in listening state".into(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Hardened `0700`/`0600` `AF_UNIX` server listener holding an exclusive `flock` lockfile
+/// (or adopting a `launchd`-managed bound listening FD without unlinking on drop).
 pub struct CtlUnixListener {
     listener: UnixListener,
     path: PathBuf,
-    _lock_file: File,
+    _lock_file: Option<File>,
     policy: PeerAuthPolicy,
+    /// `true` for locally bound listeners (unlinks `path` on `Drop`); `false` for `launchd`-managed FDs.
+    owns_socket_file: bool,
 }
 
 impl CtlUnixListener {
@@ -443,7 +649,8 @@ impl CtlUnixListener {
                         reason: "refusing to overwrite non-socket file".into(),
                     });
                 }
-                // Only unlink if the socket is genuinely stale (no live listener).
+                // Only unlink if the socket is genuinely stale (ECONNREFUSED; never unlink on
+                // transient EAGAIN/EMFILE/EACCES that can occur against a live launchd socket).
                 match UnixStream::connect(path) {
                     Ok(_) => {
                         return Err(CtlError::InvalidPath {
@@ -451,10 +658,19 @@ impl CtlUnixListener {
                             reason: "socket is already in use by an active listener".into(),
                         });
                     }
-                    Err(_) => {
-                        fs::remove_file(path).map_err(|err| {
-                            CtlError::io(format!("unlink stale socket {}", path.display()), err)
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(path).map_err(|unlink_err| {
+                            CtlError::io(
+                                format!("unlink stale socket {}", path.display()),
+                                unlink_err,
+                            )
                         })?;
+                    }
+                    Err(err) => {
+                        return Err(CtlError::io(
+                            format!("probe existing socket {}", path.display()),
+                            err,
+                        ));
                     }
                 }
             }
@@ -481,9 +697,47 @@ impl CtlUnixListener {
         Ok(Self {
             listener,
             path: path.to_path_buf(),
-            _lock_file: lock_file,
+            _lock_file: Some(lock_file),
             policy,
+            owns_socket_file: true,
         })
+    }
+
+    /// Adopts a `launchd`-handed-off listening `AF_UNIX` descriptor with default peer auth.
+    ///
+    /// Fails closed unless `path` passes [`verify_socket_file`] and `fd` is a listening
+    /// `AF_UNIX`/`SOCK_STREAM` socket; sets `FD_CLOEXEC` and skips `unlink` in [`Drop`] so
+    /// `launchd` retains ownership of the socket path across restarts and graceful quits.
+    pub fn from_launchd_fd(fd: OwnedFd, path: &Path) -> Result<Self, CtlError> {
+        Self::from_launchd_fd_with_policy(fd, path, PeerAuthPolicy::default())
+    }
+
+    /// Adopts a `launchd`-handed-off listening `AF_UNIX` descriptor with an explicit
+    /// [`PeerAuthPolicy`], skipping `unlink` in [`Drop`].
+    pub fn from_launchd_fd_with_policy(
+        fd: OwnedFd,
+        path: &Path,
+        policy: PeerAuthPolicy,
+    ) -> Result<Self, CtlError> {
+        // Set FD_CLOEXEC immediately to narrow any concurrent fork+exec inheritance window.
+        set_cloexec(fd.as_raw_fd())?;
+        verify_socket_file(path)?;
+        let listener = UnixListener::from(fd);
+        validate_listening_unix_fd(&listener, path)?;
+        Ok(Self {
+            listener,
+            path: path.to_path_buf(),
+            _lock_file: None,
+            policy,
+            owns_socket_file: false,
+        })
+    }
+
+    /// Returns `true` when this listener wraps a `launchd`-handed-off FD (so `Drop` preserves
+    /// the socket file on disk).
+    #[must_use]
+    pub const fn is_launchd_managed(&self) -> bool {
+        !self.owns_socket_file
     }
 
     /// Returns the bound socket path.
@@ -520,6 +774,9 @@ impl CtlUnixListener {
 
 impl Drop for CtlUnixListener {
     fn drop(&mut self) {
+        if !self.owns_socket_file {
+            return;
+        }
         if let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
             && !meta.file_type().is_symlink()
@@ -541,8 +798,9 @@ pub fn connect_verified(
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket with an explicit [`PeerAuthPolicy`],
-/// permitting macOS `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`) on the
-/// client side only when `!policy.verify_code_signing`.
+/// permitting macOS `launchd` socket activation (cold `pid == 1` and warm user-UID handoff) on
+/// the client side only. Callers enforcing `verify_code_signing` that receive a cold `launchd`
+/// peer (`peer.pid == 1`) should re-verify `LOCAL_PEERTOKEN` once the spawned daemon accepts.
 pub fn connect_verified_with_policy(
     path: &Path,
     timeout: Duration,
@@ -560,4 +818,274 @@ pub fn connect_verified_with_policy(
         .map_err(|err| CtlError::io("set_write_timeout", err))?;
     let peer = verify_client_peer_with_policy(stream.as_raw_fd(), policy)?;
     Ok((stream, peer))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        pub(crate) fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            let base = std::env::var_os("OWO_TEST_TMPDIR")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(darwin_user_temp_dir)
+                .or_else(|| {
+                    std::env::var_os("TMPDIR")
+                        .map(PathBuf::from)
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .ok_or("no private temp dir available for unit tests")?;
+            let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("owo-ctl-tx-{tag}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            Ok(Self { path: dir })
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn default_socket_path_uses_owo_home_and_home_dot_owo_with_darwin_fallback() -> TestResult {
+        // Explicit OWO_HOME resolves to $OWO_HOME/global/run/owod.sock.
+        let via_owo_home = resolve_socket_path_with_home(
+            None,
+            None,
+            Some(Path::new("/var/owo")),
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(via_owo_home, Path::new("/var/owo/global/run/owod.sock"));
+
+        // Default (no OWO_HOME) resolves to $HOME/.owo/global/run/owod.sock.
+        let via_home = resolve_socket_path_with(
+            None,
+            None,
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(
+            via_home,
+            Path::new("/home/alice/.owo/global/run/owod.sock")
+        );
+
+        // Empty OWO_HOME falls through to $HOME/.owo/global/run/owod.sock.
+        let empty_owo_home = resolve_socket_path_with_home(
+            None,
+            None,
+            Some(Path::new("")),
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(
+            empty_owo_home,
+            Path::new("/home/alice/.owo/global/run/owod.sock")
+        );
+
+        // Explicit OWO_RUNTIME_DIR still takes precedence over OWO_HOME.
+        let via_runtime = resolve_socket_path_with_home(
+            None,
+            Some(Path::new("/var/run/owo")),
+            Some(Path::new("/var/owo")),
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(via_runtime, Path::new("/var/run/owo/owod.sock"));
+
+        // Exact 103-byte $OWO_HOME/global/run/owod.sock fits; 104-byte falls back to Darwin temp dir.
+        let suffix_len = "/global/run/owod.sock".len();
+        let exact_home = format!("/{}", "x".repeat(MAX_SUN_PATH_BYTES - suffix_len - 1));
+        let resolved_exact = resolve_socket_path_with_home(
+            None,
+            None,
+            Some(Path::new(&exact_home)),
+            None,
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(resolved_exact.as_os_str().as_bytes().len(), MAX_SUN_PATH_BYTES);
+        assert_eq!(
+            resolved_exact,
+            Path::new(&exact_home)
+                .join("global")
+                .join("run")
+                .join(DEFAULT_SOCKET_NAME)
+        );
+
+        let over_home = format!("/{}", "x".repeat(MAX_SUN_PATH_BYTES - suffix_len));
+        let fallback = resolve_socket_path_with_home(
+            None,
+            None,
+            Some(Path::new(&over_home)),
+            None,
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(fallback, Path::new("/var/folders/ab/cd/T/owo/owod.sock"));
+
+        // Empty HOME falls back to Darwin temp dir instead of emitting a relative path.
+        let empty_home = resolve_socket_path_with(
+            None,
+            None,
+            Some(Path::new("")),
+            Some(Path::new("/var/folders/ab/cd/T")),
+        )?;
+        assert_eq!(empty_home, Path::new("/var/folders/ab/cd/T/owo/owod.sock"));
+        Ok(())
+    }
+
+    #[test]
+    fn from_launchd_fd_accepts_verified_and_skips_unlink_on_drop() -> TestResult {
+        let dir = ScratchDir::new("launchd")?;
+        let sock_path = dir.path().join("owod.sock");
+
+        let raw_listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        let owned_fd: OwnedFd = raw_listener.into();
+
+        // Clear FD_CLOEXEC beforehand so the assertion proves `from_launchd_fd` sets it.
+        // SAFETY: `F_SETFD` clears descriptor flags on a valid open FD.
+        let clear_rc = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_SETFD, 0) };
+        assert_eq!(clear_rc, 0);
+
+        let listener = CtlUnixListener::from_launchd_fd(owned_fd, &sock_path)?;
+        assert!(listener.is_launchd_managed());
+        assert_eq!(listener.path(), sock_path.as_path());
+
+        // Verify FD_CLOEXEC was applied on the adopted FD.
+        // SAFETY: `F_GETFD` queries descriptor flags on a valid open FD.
+        let fd_flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+
+        let accept_handle = thread::spawn(move || {
+            let (_stream, peer) = listener.accept_verified()?;
+            Ok::<VerifiedPeer, CtlError>(peer)
+        });
+
+        let (_client_stream, client_peer) = connect_verified(&sock_path, Duration::from_secs(2))?;
+        let accepted_peer = accept_handle
+            .join()
+            .map_err(|_| "accept thread panicked")??;
+        assert_eq!(client_peer.euid, current_euid());
+        assert_eq!(accepted_peer.euid, current_euid());
+
+        // `listener` has now been dropped inside `accept_handle`; launchd socket MUST remain on disk.
+        assert!(
+            fs::symlink_metadata(&sock_path).is_ok(),
+            "from_launchd_fd Drop MUST NOT unlink launchd-owned socket"
+        );
+
+        // Contrast: `bind()` owns the socket file and MUST unlink on Drop.
+        let owned_sock = dir.path().join("owned.sock");
+        {
+            let owned_listener = CtlUnixListener::bind(&owned_sock)?;
+            assert!(!owned_listener.is_launchd_managed());
+            assert!(fs::symlink_metadata(&owned_sock).is_ok());
+        }
+        assert!(
+            fs::symlink_metadata(&owned_sock).is_err(),
+            "bind() Drop MUST unlink listener-owned socket"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_launchd_fd_fails_closed_on_invalid_fd_or_insecure_socket() -> TestResult {
+        let dir = ScratchDir::new("launchd-bad")?;
+        let sock_path = dir.path().join("owod.sock");
+
+        // Regular file FD is rejected.
+        let reg_path = dir.path().join("not-a-socket");
+        let reg_file = File::create(&reg_path)?;
+        let reg_fd: OwnedFd = reg_file.into();
+        let setup_listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(reg_fd, &sock_path),
+            Err(CtlError::InvalidPath { ref reason, .. }) if reason.contains("not a socket")
+        ));
+        drop(setup_listener);
+        fs::remove_file(&sock_path)?;
+
+        // Unbound AF_UNIX socketpair FD is rejected.
+        let (stream_a, _stream_b) = UnixStream::pair()?;
+        let stream_fd: OwnedFd = stream_a.into();
+        let valid_listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(stream_fd, &sock_path),
+            Err(CtlError::InvalidPath { ref reason, .. }) if reason.contains("not bound")
+        ));
+
+        // Connected server-side AF_UNIX stream sharing `sock_path` is rejected via `getpeername`.
+        let client_conn = UnixStream::connect(&sock_path)?;
+        let (accepted_stream, _) = valid_listener.accept()?;
+        let accepted_fd: OwnedFd = accepted_stream.into();
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(accepted_fd, &sock_path),
+            Err(CtlError::InvalidPath { ref reason, .. }) if reason.contains("connected stream")
+        ));
+
+        // Disconnected accepted AF_UNIX stream (peer closed -> ENOTCONN) is rejected as non-listening.
+        let peer_closing = UnixStream::connect(&sock_path)?;
+        let (closed_peer_stream, _) = valid_listener.accept()?;
+        drop(peer_closing);
+        drop(client_conn);
+        let closed_peer_fd: OwnedFd = closed_peer_stream.into();
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(closed_peer_fd, &sock_path),
+            Err(CtlError::InvalidPath { ref reason, .. }) if reason.contains("listening")
+        ));
+        drop(valid_listener);
+
+        // Bound listener FD for a different socket path is rejected.
+        let other_sock = dir.path().join("other.sock");
+        let other_listener = UnixListener::bind(&other_sock)?;
+        fs::set_permissions(&other_sock, fs::Permissions::from_mode(0o600))?;
+        let other_fd: OwnedFd = other_listener.into();
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(other_fd, &sock_path),
+            Err(CtlError::InvalidPath { .. })
+        ));
+
+        // Symlink socket path is rejected.
+        let link_path = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&sock_path, &link_path)?;
+        let fresh_sock = dir.path().join("fresh.sock");
+        let fresh_listener = UnixListener::bind(&fresh_sock)?;
+        fs::set_permissions(&fresh_sock, fs::Permissions::from_mode(0o600))?;
+        let fresh_fd: OwnedFd = fresh_listener.into();
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(fresh_fd, &link_path),
+            Err(CtlError::SymlinkRefused(_))
+        ));
+
+        // World/group-readable 0644 socket path is rejected.
+        let bad_mode_sock = dir.path().join("bad-mode.sock");
+        let bad_listener = UnixListener::bind(&bad_mode_sock)?;
+        fs::set_permissions(&bad_mode_sock, fs::Permissions::from_mode(0o644))?;
+        let bad_fd: OwnedFd = bad_listener.into();
+        assert!(matches!(
+            CtlUnixListener::from_launchd_fd(bad_fd, &bad_mode_sock),
+            Err(CtlError::InsecurePermissions { .. })
+        ));
+        Ok(())
+    }
 }
