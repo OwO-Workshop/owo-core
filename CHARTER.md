@@ -38,42 +38,83 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 | `config.*` | `schema`, `get`, `set`, `reload`, `export`, `import_batch`. Single writer for `owo.db` `config_kv` + `config_history`, persisted `config_rev: u64`, `origin_client_id` echo suppression. |
 | `state.*` / `events.*` | Retained `StateTable` (`publish`/`get`/`watch`) + `EventBus` (`emit`/`subscribe`) with `EVFILT_PROC` auto-cleanup, `hub_epoch`, and monotonic `seq: u64` replay. |
 | `log.*` | `emit` (`notify` hot path), `query` (SQLite FTS5), `subscribe` (drop-oldest rings with `log.lagged`) into `owo-log.db`. |
-| `stream.open` | Out-of-band 1-FD binary handoff (`SCM_RIGHTS`: `socket` \| `shm` \| `blob`, plus `unix_path`/`inband`). `owod` brokers auth and exits the data path (`0%` hub CPU). |
+| `stream.open` | Out-of-band 1-FD binary handoff (`fd` via `SCM_RIGHTS`: `socket` \| `shm` \| `blob`) or `inband` only (**zero** `direct_socket_path` / `unix_path`). `owod` brokers auth and exits the data path (`0%` hub CPU). |
 
+- **Functional State Ownership (Read-Only Projections, Actions-Only Mutation):** Each program decides which read-only state projections to publish to `StateTable` (`state.publish`) — exposing any information other programs, UIs, CLI commands, or agents would want to know. Published state is strictly **immutable** to `owod` and every other caller (`state.get` / `state.watch` read-only; cross-owner `state.publish` fails closed with `FORBIDDEN`). The **only** way to change a program's state is invoking an action declared in its `AbilityManifest` via `service.call` (`action(state, input) -> (next_state, effects)`), after which the owning program publishes the new immutable snapshot.
 - **Thin `owo` CLI (`crates/owo-cli`):** Strictly forbidden from importing `rusqlite` or opening `owo.db` directly. Routes 95% of commands over `owod.sock`.
-- **First-Party Services:** `owo-ptyd` (Option A headless PTY host in an independent LaunchAgent domain), `owo-authd` (fleet auth), `owo-buddyd` (optional control-plane Buddy daemon), and `owo-hw-broker` (`VID 0x303A`, `250 ms` USB settle) register via `service.register` + `AbilityManifest`.
+- **First-Party Services:** `owo-ptyd` (Option A headless PTY host in an independent LaunchAgent domain), `owo-authd` (fleet auth), `owo-buddyd` (`service_id = "buddy"`, optional Fun plugin daemon), and `owo-hw-broker` (`service_id = "hw"`, `VID 0x1209` / `VID 0x303A`) register via `service.register` + `AbilityManifest`.
 
 ---
 
-## 4. Single Master `~/.owo/` Root (`0700`)
+## 4. Single-Root Data Layout (`~/.owo/`, `0700`)
 
-All OwO Line user data, databases, packs, plugins, sockets, and harness state live under one root (`~/.owo/` / `$OWO_HOME`, mode `0700`):
+All OwO Line user data, databases, packs, plugins, sockets, and harness state live under one root (`~/.owo/` / `$OWO_HOME`, mode `0700`) partitioned strictly into **Global**, optional **Buddy**, and **Products**:
 
 ```text
-~/.owo/
-├── db/
-│   ├── owo.db        (0600 — config_kv, config_history, components, hosts, workspaces; fullfsync=ON)
-│   └── owo-log.db    (0600 — unified FTS5 log bus & deterministic wire replay; 64 MiB cap)
-├── services/         (per-service 0600 private SQLite/data: owo-ptyd, owo-authd, etc.)
-├── palettes/         (Boring color palettes — parsed only by UI skins)
-├── biomes/           (Fun Biome Packs — parsed only by UI skins)
-├── buddies/          (Per-buddy folders: <id>/{sheet.png, buddy.json, extras/})
-├── components/       (Drop-in prefix-relative owo-component.json manifests)
-├── run/              (0700 — owod.sock & control.sock; DARWIN_USER_TEMP_DIR fallback if >103B)
-└── harness/          (OwO Harness skills & state)
+~/.owo/                                 (0700 — single master root / $OWO_HOME)
+├── global/                             (core control plane & shared Boring UI data)
+│   ├── db/
+│   │   ├── owo.db                      (0600 — config_kv, config_history, components, hosts, workspaces; fullfsync=ON)
+│   │   └── owo-log.db                  (0600 — unified FTS5 log bus & deterministic wire replay; 64 MiB cap)
+│   ├── palettes/                       (Boring color palettes — parsed only by UI skins)
+│   ├── components/                     (Drop-in prefix-relative owo-component.json manifests)
+│   ├── captures/                       (0700 — atomic 0600 headless PNG screenshots; kept outside volatile run/)
+│   ├── run/                            (0700 — owod.sock only, zero side sockets; DARWIN_USER_TEMP_DIR fallback if >103B)
+│   └── releases/                       (Verify-before-touch atomic upgrade staging & rollback roots)
+├── buddy/                              (single optional Fun root — absent in 100% Boring installs)
+│   ├── buddy.db                        (0600 WAL — buddy state, soft-floor Tamagotchi care, unlocks, mini-game scores)
+│   ├── models/                         (Optional local LLM weights for LocalLlm BuddyBrain)
+│   ├── global/
+│   │   ├── buddies/                    (Per-buddy folders: <id>/buddy.json + owo.sprite.v1 strips)
+│   │   ├── gear/                       (Open-slug equippable gear packs)
+│   │   ├── audio/                      (Opt-in WAV/Opus OGG cues & tones.json)
+│   │   └── minigames/                  (Declarative JSON FSM & post-v2 wasmi mini-game packs)
+│   └── products/
+│       ├── mux/                        (Fun biome packs & ornaments for OwO Mux)
+│       ├── speak/                      (Fun skin packs for OwO Speak)
+│       └── hardware/                   (Fun sprite/biome packs for OwO Hardware)
+└── products/                           (per-product 0600/0700 private state & data)
+    ├── ptyd/
+    ├── authd/
+    ├── mux/
+    ├── speak/
+    ├── hardware/
+    ├── macros/
+    └── harness/
 ```
 
 ---
 
-## 5. Pure Display-Only Fun/Boring & `owo-buddy` Gate
+## 5. Pure Display-Only Fun/Boring, Option A `owo-buddy` Plugin & Unified Packs
 
-- `owod` and `owo-ctl` have **zero** visual tables (`global_visual`, `boring_palettes`, `fun_biomes`) and **zero** `theme.set` / `visual.*` RPCs.
-- Display preferences are generic `config_kv` keys (`display.mode` = `boring` \| `fun`, `display.palette`, `display.biome`).
-- `owo-buddyd` is an optional `owo-component.json` plugin with a `BuddyBrain` trait (`Code` \| `LocalLlm` \| `Off`). When `owo-buddy` is absent, `Fun` mode is hidden; when `display.mode == "boring"`, `owo-buddyd` self-exits to `0 MB` RAM.
+- **Display-Blind Control Plane:** `owod` and `owo-ctl` have **zero** visual tables (`global_visual`, `boring_palettes`, `fun_biomes`) and **zero** `theme.set` / `visual.*` RPCs. Display preferences are generic `config_kv` keys (`display.mode` = `boring` \| `fun`, `display.palette`, `display.biome`, `buddy.enabled`, `display.audio`).
+- **100% Boring Base & Option A `owo-buddy` Plugin:** Base OwO (`OwO Mux`, `OwO Speak`, `OwO Hardware`) ships 100% Boring with **`0` Fun sprites, biomes, or audio on disk**. `owo-buddy` (`service_id = "buddy"`, optional `owo-component.json` plugin with a `BuddyBrain` trait: `Code` \| `LocalLlm` \| `Off`) is the single optional Fun plugin owning all Fun logic and packs under `~/.owo/buddy/`. World (`display.biome`) and Actor (`buddy.enabled`) remain independently composable. When `owo-buddy` is absent, `Fun` mode is hidden; when `display.mode == "boring"`, `owo-buddyd` self-exits to `0 MB` RAM.
+- **Strict 1-Manifest Buddy Isolation:** Strictly **1 `buddy.json` per buddy** (with optional `voice_prompt` for `LocalLlm`); zero cross-buddy borrowing and zero overlay folders.
+- **Unified `owo.sprite.v1` Asset Contract, Props, Care & Tiered Mini-Games:**
+  - All animated packs follow the unified **`owo.sprite.v1`** contract (PNG-32 sprite strips + JSON metadata, open slugs retiring closed 8-item gear enums and the 2-color cap), with debounced `FSEvents` Last-Known-Good (LKG) hot-reload.
+  - Declarative JSON FSM props drive world motion (`z-index: 25` frame ornaments remain strictly `pointer-events: none`), paired with a non-punishing soft-floor Tamagotchi care seam.
+  - Mini-games follow a strict 3-tier ladder: declarative **JSON FSM** -> compiled Rust **`MiniGame` trait** -> post-v2 pure-Rust no-IO **`wasmi`** (`0` WASI imports + Closed Output Firewall). Strictly **no Lua or JS** runtimes.
+- **Opt-In Cross-Surface Audio:** `display.audio = false` by default; supports 16-bit mono 22.05 kHz WAV + Opus OGG + `tones.json` through a ~180 LOC CoreAudio `AudioQueue` engine that is disposed in Boring mode for `0%` idle CPU. Fail-closed **`OwO Speak` `Listening` hard-mute** silences audio across both `OwO Mux` and `OwO Hardware`.
 
 ---
 
-## 6. Versioned Configs, HFT Hot Path & `⌘M` Wire Inspector
+## 6. Dumb Hardware (`owo-hw-broker`), `OwO Macros` & Zero-Cycle Control Plane
+
+- **100% Through `owod` (`owo-control`):** Every hardware, macro, and Buddy interaction routes strictly through `owod` — **zero direct daemon-to-daemon side channels**.
+- **Dumb, Display-Blind `owo-hw-broker` (`service_id = "hw"`):** Completely buddy-blind and `display.mode`-blind, running independent USB actors:
+  - **`OwO Pad`:** RP2040 QMK/Vial HID (`VID 0x1209`), works standalone with `0` Terminals attached, and falls back automatically to standard USB HID keyboard mode whenever the `owo-hw-broker` heartbeat is absent.
+  - **`OwO Terminal`:** ESP32-S3 CDC (`VID 0x303A`, `250 ms` USB settle) with a BLAKE3 PSRAM asset cache and `< 2 KB` COBS `DrawCmd` frames sustaining `30–60 fps`.
+- **Generic 4-Tier Priority Surface Lease Stack:** `3: overlay` (`TTL <= 60 s` + `Mute`) > `2: interactive` > `1: ambient` > `0: fallback` (`< 1 MB` `owo-stats`), with shadow-buffer `0-RTT` resume on release and `EVFILT_PROC` auto-release on owner exit.
+- **`OwO Macros` Input Pipeline:** Intercepts all `hw.input.key` events plus `CGEventTap` host hotkeys with a per-key capability mask (`3-key chord <= 60 ms`, `double-tap <= 280 ms`, `hold >= 600 ms`) and an auto-activated `minigame` context layer (`0 ms` down lag, `EVFILT_PROC` auto-pop when the active mini-game exits).
+- **Observation vs. Control Split & 4 Infinite-Loop Guardrails:** Split passive **Observation** (`log.emit("macro.fired")` -> `log.subscribe` for passive Buddy cheers/XP) from active **Control** (`service.call("buddy", ...)` within `< 150 µs` p99 for `minigame_start` / `minigame_input`), enforced by 4 fail-closed loop guardrails:
+  1. `hw.draw` never emits `hw.input`;
+  2. Self-log suppression on `log.subscribe`;
+  3. `CodeBrain` wildcard match returns `None`;
+  4. `reaction_depth == 0` with `ErrorCode::CycleDetected` rejection.
+
+---
+
+## 7. Versioned Configs, HFT Hot Path & `⌘M` Wire Inspector
 
 - **Versioned Configs from Genesis (`config_history`):** Every `config.set` / `config.import_batch` atomically increments `config_rev` and records `(rev, key, old_val, new_val, actor_id, batch_id, tag, ts)` — powering `owo config history`, `owo config tag`, `owo config undo`, `owo config rollback`, and `owo undo --agent <id>`.
 - **HFT `&RawValue` + `notify` `log.emit`:** Hot-path RPC dispatch uses zero-copy `serde_json::value::RawValue` framing and non-blocking `notify` `log.emit` into a bounded lock-free MPSC ring (`50 ms` batched SQLite WAL flush). Apple Silicon latency budgets: `< 50 µs` p50 / `< 150 µs` p99 cached control RPC, `< 20 µs` p99 `log.emit`, `< 300 µs` p99 `stream.open` data plane, `0.0%` idle `owod` CPU.
@@ -82,8 +123,36 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 ---
 
-## 7. Figma-First UI Governance
+## 8. Figma-First UI Governance & Variant #16 North Star
 
+- **Visual & UX North Star:** Interactive Prototype Variant `#16` (`?variant=16`) is the locked visual and UX North Star; keep referring back to Variant `#16` alongside the canonical Figma model so Figma and implementation never drift from it.
 - **Canonical Figma Master File:** `bf6tRtZXkCbFK4kNMfH9gc` (`OwO Line v2` Master Design System).
-- Every UI token, layout, chrome change, and buddy/icon asset is designed and verified in Figma `bf6tRtZXkCbFK4kNMfH9gc` first before implementation in `crates/owo-mux` or `spec/`.
+- Every UI token, layout, chrome change, and buddy/icon asset is verified against Variant `#16` and Figma `bf6tRtZXkCbFK4kNMfH9gc` before implementation in `crates/owo-mux` or `spec/`.
 - All bundled typography (`spec/fonts/0xProto-*.ttf`, `OFL-1.1`) and buddy assets (`spec/buddies/manifest.json`) are 100% self-hosted with zero external URLs.
+
+---
+
+## 9. Headless Render, UI Input, Screenshot & Virtual Hardware Simulator Seam (`RenderTarget` + `Clock` + `InputInjector`)
+
+- **Three-Adapter Render Seam (Zero 6th Kernel Verb, Zero Screen Recording TCC):** Every native visual surface (`OwO Mux`, `OwO Speak`, `OwO Hardware` OLED) renders from the exact same pure state and layout engine behind one internal `RenderTarget` seam:
+  - **Adapter A (Live Display):** `NSWindow`/`CAMetalLayer` (`OwO Mux`), floating `NSPanel` (`OwO Speak`), USB CDC `VID 0x303A` AMOLED (`OwO Hardware`).
+  - **Adapter B (Headless Offscreen Capture):** `--headless` (`NSApplicationActivationPolicyProhibited`, zero focus steal) offscreen `MTLTexture` → PNG (`OwO Mux`), SwiftUI `ImageRenderer`/offscreen Metal → PNG (`OwO Speak`), software RGB565 `600×450` framebuffer → PNG (`OwO Hardware` headless CI via `--virtual-pad --virtual-terminal`).
+  - **Adapter C (Live Interactive Virtual Hardware Simulator Window — `owo hw sim`):** Renders the exact `600×450` RGB565 screen plus 3 clickable `OwO Pad` keys (`k1`, `k2`, `k3`) wired strictly through `owod`, sharing the exact software RGB565 rasterizer and `hw.inject`/`hw.capture` parity with headless CI (`--virtual-pad --virtual-terminal`) so humans, CLI, and agents can drive and watch hardware interactively before physical hardware arrives.
+- **Standard Control-Plane Abilities (`service.call` + `owo` CLI + `owo mcp`):** `owod` remains 100% display-blind; each visual surface registers `<surface>.capture` (`mux.capture`, `speak.capture`, `hw.capture` + thin `owo capture <mux|speak|hw|all>` CLI route) and strictly **in-process** `<surface>.inject` + deterministic `Clock` (`advance_ms`).
+- **Full "Agent = Human" In-Process UI Input (`InputEvent[]`, Zero OS-Global Click Synthesis):** `<surface>.inject` accepts batchable `InputEvent` sequences routed directly through each surface's real hit-tester and keyboard/gesture state machine in logical `1440×900` coordinates matching `layout_rects`: full keyboard parity (`key_down`/`key_up`, `key_tap` single & double-tap chords such as `⌘K`, `⌘K ×2`, `⌘M ×2`, `⌘← ×2`, `key_hold` for 1.6s hold-`Esc`, UTF-8/IME `text`), full pointer/drop parity (`pointer_click(x, y)`, `pointer_down`/`move`/`up`, `pointer_hold(x, y, duration_ms)`, `scroll(x, y, dx, dy)`, `drop_files(x, y, paths[])`, optional semantic `target_id` resolved through the same hit-tester), WAV fixtures (`Speak`), synthetic hotkeys (`Macros`), and `advance_ms` clock steps (`<=300ms` double-taps, `1.6s` hold-to-delete). Never posts OS-global `CGEvent` clicks or keystrokes to other macOS apps (zero Accessibility TCC escalation).
+- **Fail-Closed Capture Output & Layout Verification:** `<surface>.capture` writes an atomic `0600` PNG to `~/.owo/global/captures/` (kept outside volatile `run/`, or a validated path rejecting `..` and symlinks) and returns `{ png_path, width, height, scale, sha256, skin, display_mode, render_ms, layout_rects? }` so CI and coding agents mechanically enforce the Strict Layout Invariant (`26px` pills, `62px` tiles, identical hit-targets across `pixel-biome` and `clean-studio`) alongside Figma pixel diffs.
+- **Wave 3 Risk Gate:** Start Wave 3 (`crates/owo-mux`) with a focused GPUI offscreen `MTLTexture` spike verifying zero-window readback on local Apple Silicon and GitHub Actions `macos-15` runners.
+
+---
+
+## 10. 10-Agent System Hardening & Zero-Core-Edit New-Product Base
+
+1. **Zero-Core-Edit New Products (`owo-component.json` + `AbilityManifest`):** Adding any parked or third-party product requires zero edits to core (`owod`, `owo` CLI, `owo-mux`, `owo-macros`). `owo-component.json` declares prefix-relative `launch`, `storage.sqlite_dbs[]`, `doctor`, and `icon_rel`. `AbilityManifest` declares `StateTable`-triggered `macro_layers[]`, dynamic `surfaces[]` (auto-wiring `owo capture`), `x-owo-scope` / `x-owo-widget` settings hints, and `#[serde(flatten)] extra` forward-tolerance across schemas, while banning `_` in `service_id` to prevent MCP namespace collisions.
+2. **Strict `owod`-Only Routing:** All daemons connect outbound-only to `~/.owo/global/run/owod.sock` with **zero side sockets**. `stream.open` negotiates `fd` (`SCM_RIGHTS`) or `inband` only (zero `direct_socket_path` / `unix_path`). `owo-buddyd` is the sole `FSEvents` pack watcher (publishing monotonic `pack_rev`), and offline `owo rollback` lives in `owo-cli` bootstrap so recovery works even if `owod` cannot boot.
+3. **Zero-Bricking Multi-DB Rollback:** Before any schema migration, each DB owner creates an atomic `VACUUM INTO <db>.pre-v<N>.bak` snapshot and updates `db-versions.json`. Offline `rusqlite`-free `owo rollback` validates SQLite header bytes `[60..64]` (`user_version`) directly before atomically restoring pre-migration snapshots.
+4. **Future Remote Products:** Reserve optional `host_id` across service, state, and artifact routing schemas (defaulting to local host) and isolate remote transport behind a signed Zone B2 `libexec/owo-ssh-bridge`.
+5. **Sleep/Wake & Hung-Daemon Resilience:** Store screenshots in `~/.owo/global/captures/` outside volatile `run/`. Drive timers from monotonic `CLOCK_UPTIME_RAW` with a `3s` wake grace window, `1.5s` boot-reconcile window, and `launchd` socket handoff via `from_launchd_fd()`. Enforce renewable `ttl_ms` leases on Tiers `1..3` and `macro_layers`, on-demand `2s` hung-daemon eviction, and `(owner_pid, pidversion)` ownership stamping to defeat PID reuse.
+6. **Security, Atomic Undo & 30-Day Battery Ceilings:**
+   - **Atomic Config & Secrets:** Multi-key atomic `config.set` (`batch_id`), conflict-safe `owo config undo`, and fail-closed rejection of raw secret values on `secret`-typed keys.
+   - **Plugin & Peer Hardening:** Sanitize third-party `AbilityManifest` tools/descriptions in `owo mcp`, require explicit `owo plugin enable` activation, stage hot-reloaded packs in `mkdtemp` before atomic swap, and handle cold `launchd` `pid == 1` activation cleanly in `peer.rs`.
+   - **30-Day Resource & Battery Ceilings:** Cap `owo-log.db` at `64 MiB` with incremental vacuum, per-session PTY scrollback ring at `4 MiB`, and `OwO Mux` `AtlasCache` LRU at `64 MiB`; gate `owo-stats` sampling on `hw.display_active`; default `ping_interval_ms = 0` for macOS App Nap compatibility.
