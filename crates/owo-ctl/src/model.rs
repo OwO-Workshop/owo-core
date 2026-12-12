@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
-use crate::stream::{MAX_SHM_BYTES, StreamFdKind, StreamTransport};
+use crate::stream::{MAX_SHM_BYTES, SHM_HEADER_BYTES, StreamFdKind, StreamTransport};
 use crate::version::{
     ProtocolCompat, ProtocolTransport, ProtocolVersion, is_valid_semver_or_legacy,
 };
 use crate::{MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME};
 
-/// Generates forward-tolerant `Serialize` / `Deserialize` impls for an open string enum
-/// carrying an `Unknown(String)` catch-all variant. Non-string JSON tokens still fail closed.
+/// Generates forward-tolerant `Serialize` / `Deserialize` impls and a `validate()` method for an
+/// open string enum carrying an `Unknown(String)` catch-all variant. Empty, oversized (`> 64` B),
+/// control-byte, and non-string JSON tokens fail closed.
 macro_rules! open_str_enum {
     ($ty:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         impl $ty {
@@ -26,6 +27,26 @@ macro_rules! open_str_enum {
                     $(Self::$variant => $wire,)+
                     Self::Unknown(raw) => raw.as_str(),
                 }
+            }
+
+            /// Validates that `Unknown(String)` values are non-empty, `<= 64` bytes, and contain
+            /// no ASCII control characters.
+            pub fn validate(&self) -> Result<(), CtlError> {
+                if let Self::Unknown(raw) = self {
+                    if raw.is_empty() || raw.len() > 64 {
+                        return Err(CtlError::InvalidParams(format!(
+                            "unknown {} value length must be 1..=64 bytes",
+                            stringify!($ty)
+                        )));
+                    }
+                    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                        return Err(CtlError::InvalidParams(format!(
+                            "unknown {} value must not contain control bytes",
+                            stringify!($ty)
+                        )));
+                    }
+                }
+                Ok(())
             }
         }
 
@@ -38,10 +59,12 @@ macro_rules! open_str_enum {
         impl<'de> Deserialize<'de> for $ty {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let raw = String::deserialize(deserializer)?;
-                Ok(match raw.as_str() {
+                let parsed = match raw.as_str() {
                     $($wire => Self::$variant,)+
                     _ => Self::Unknown(raw),
-                })
+                };
+                parsed.validate().map_err(de::Error::custom)?;
+                Ok(parsed)
             }
         }
     };
@@ -178,9 +201,58 @@ fn is_valid_slug_with_underscore(s: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-fn validate_optional_host_id(host_id: Option<&str>) -> Result<(), CtlError> {
+/// Validates a concrete single-host `host_id` (allows `"local"` and named remote hosts;
+/// rejects wildcard `"all"`).
+fn validate_optional_concrete_host_id(host_id: Option<&str>) -> Result<(), CtlError> {
+    if let Some(host) = host_id {
+        if host == RESERVED_HOST_ALL {
+            return Err(CtlError::InvalidParams(
+                "host_id 'all' is only valid for query/watch filters".into(),
+            ));
+        }
+        validate_host_id(host, true)?;
+    }
+    Ok(())
+}
+
+/// Validates a query/filter `host_id` (allows `"local"`, `"all"`, and named remote hosts).
+fn validate_optional_query_host_id(host_id: Option<&str>) -> Result<(), CtlError> {
     if let Some(host) = host_id {
         validate_host_id(host, true)?;
+    }
+    Ok(())
+}
+
+/// Validates an audio pack ID (`^[a-z0-9][a-z0-9_-]{1,31}$`, matching `spec/schemas/v2/audio-pack.schema.json`).
+fn is_valid_audio_pack_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (2..=32).contains(&bytes.len()) && is_valid_slug_with_underscore(s)
+}
+
+/// Rejects legacy side-socket keys (`direct_socket_path`, `unix_path`) smuggled into `extra`.
+fn reject_legacy_side_socket_keys(
+    extra: &Map<String, Value>,
+    context: &str,
+) -> Result<(), CtlError> {
+    if extra.contains_key("direct_socket_path") || extra.contains_key("unix_path") {
+        return Err(CtlError::stream(
+            ErrorCode::UnsupportedTransport,
+            format!("{context} forbids legacy direct_socket_path/unix_path side sockets"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_printable_field(value: &str, field: &str, max_len: usize) -> Result<(), CtlError> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(CtlError::InvalidParams(format!(
+            "{field} length must be 1..={max_len} bytes"
+        )));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(CtlError::InvalidParams(format!(
+            "{field} must not contain control bytes"
+        )));
     }
     Ok(())
 }
@@ -194,16 +266,7 @@ fn validate_optional_hub_epoch(hub_epoch: Option<u64>) -> Result<(), CtlError> {
 
 fn validate_optional_client_id(client_id: Option<&str>, field: &str) -> Result<(), CtlError> {
     if let Some(cid) = client_id {
-        if cid.is_empty() || cid.len() > 128 {
-            return Err(CtlError::InvalidParams(format!(
-                "{field} length must be 1..=128 bytes"
-            )));
-        }
-        if cid.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(CtlError::InvalidParams(format!(
-                "{field} must not contain control bytes"
-            )));
-        }
+        validate_printable_field(cid, field, 128)?;
     }
     Ok(())
 }
@@ -224,7 +287,7 @@ pub fn is_valid_method_name(s: &str) -> bool {
     })
 }
 
-/// Validates `^[a-z0-9][a-z0-9_-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
+/// Validates `^[a-z0-9][a-z0-9-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
 #[must_use]
 pub fn is_valid_command_name(s: &str) -> bool {
     let Some((svc, action)) = s.split_once('.') else {
@@ -1052,6 +1115,10 @@ impl AbilityManifest {
                     cmd.name
                 )));
             }
+            cmd.risk_tier.validate()?;
+            if let Some(ref rev) = cmd.reversibility {
+                rev.validate()?;
+            }
         }
         for ev in &self.events {
             if !is_valid_event_topic(&ev.topic) {
@@ -1155,13 +1222,8 @@ impl RegisterParams {
         if self.pid == 0 {
             return Err(CtlError::InvalidParams("register.pid must be >= 1".into()));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
-        if self.extra.contains_key("direct_socket_path") || self.extra.contains_key("unix_path") {
-            return Err(CtlError::stream(
-                ErrorCode::UnsupportedTransport,
-                "register forbids legacy direct_socket_path/unix_path side sockets",
-            ));
-        }
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
+        reject_legacy_side_socket_keys(&self.extra, "register")?;
         self.abilities.validate()
     }
 }
@@ -2426,7 +2488,7 @@ impl StateEntry {
                 self.key
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
     }
 }
@@ -2462,7 +2524,7 @@ impl StatePublishParams {
                 self.key
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_payload_size(&self.payload, MAX_STATE_PAYLOAD_BYTES)
     }
 }
@@ -2499,7 +2561,7 @@ impl StateGetParams {
                 "invalid state key '{key}'"
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_query_host_id(self.host_id.as_deref())?;
         Ok(())
     }
 }
@@ -2562,7 +2624,7 @@ impl StateWatchParams {
                 "invalid state key '{key}'"
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_query_host_id(self.host_id.as_deref())?;
         validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
@@ -2634,7 +2696,7 @@ impl StateDeltaParams {
                 self.key
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_optional_hub_epoch(self.hub_epoch)?;
         if let Some(ref payload) = self.payload {
             validate_payload_size(payload, MAX_STATE_PAYLOAD_BYTES)?;
@@ -2688,16 +2750,17 @@ pub fn is_valid_mime_type(s: &str) -> bool {
 }
 
 /// Validates an `ArtifactRef.path`: non-empty, `2..=1024` bytes, absolute (`/`-prefixed,
-/// never bare `"/"`), zero NUL/control/DEL bytes, and zero `..` path traversal segments.
+/// never bare `"/"`, `"//"`, or trailing-slash directory path), zero NUL/control/DEL bytes,
+/// and zero `..` path traversal segments.
 pub fn validate_artifact_path(path: &str) -> Result<(), CtlError> {
     if path.len() < 2 || path.len() > 1024 {
         return Err(CtlError::InvalidParams(
             "artifact_ref.path length must be 2..=1024 bytes".into(),
         ));
     }
-    if !path.starts_with('/') {
+    if !path.starts_with('/') || path.ends_with('/') {
         return Err(CtlError::InvalidParams(format!(
-            "artifact_ref.path '{path}' must be an absolute path"
+            "artifact_ref.path '{path}' must be an absolute file path"
         )));
     }
     if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -2818,7 +2881,10 @@ impl ArtifactRef {
                 self.sha256
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())?;
+        validate_optional_concrete_host_id(self.host_id.as_deref())?;
+        if let Some(ref kind) = self.kind {
+            kind.validate()?;
+        }
         Ok(())
     }
 }
@@ -3952,12 +4018,11 @@ pub struct LayoutRect {
 }
 
 impl LayoutRect {
-    /// Validates finite geometry and non-negative dimensions.
+    /// Validates finite geometry, non-negative dimensions, and printable `id`/`kind`.
     pub fn validate(&self) -> Result<(), CtlError> {
-        if self.id.is_empty() || self.id.len() > 128 {
-            return Err(CtlError::InvalidParams(
-                "layout_rect.id length must be 1..=128".into(),
-            ));
+        validate_printable_field(&self.id, "layout_rect.id", 128)?;
+        if let Some(ref kind) = self.kind {
+            validate_printable_field(kind, "layout_rect.kind", 64)?;
         }
         if !self.x.is_finite()
             || !self.y.is_finite()
@@ -4034,7 +4099,7 @@ impl CaptureRequest {
                 "capture scale {sc} must be finite and in (0.0, 8.0]"
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())
+        validate_optional_concrete_host_id(self.host_id.as_deref())
     }
 }
 
@@ -4080,16 +4145,8 @@ impl CaptureResult {
                 self.sha256
             )));
         }
-        if self.skin.is_empty() || self.skin.len() > 64 {
-            return Err(CtlError::InvalidParams(
-                "capture skin length must be 1..=64".into(),
-            ));
-        }
-        if self.display_mode.is_empty() || self.display_mode.len() > 32 {
-            return Err(CtlError::InvalidParams(
-                "capture display_mode length must be 1..=32".into(),
-            ));
-        }
+        validate_printable_field(&self.skin, "capture skin", 64)?;
+        validate_printable_field(&self.display_mode, "capture display_mode", 32)?;
         if let Some(ref rects) = self.layout_rects {
             if rects.len() > 2_048 {
                 return Err(CtlError::InvalidParams(
@@ -4116,18 +4173,33 @@ fn validate_point(x: f64, y: f64) -> Result<(), CtlError> {
     Ok(())
 }
 
-fn validate_modifiers(modifiers: &[String]) -> Result<(), CtlError> {
+fn validate_key_input(key: &str, modifiers: &[String]) -> Result<(), CtlError> {
+    validate_printable_field(key, "key", 64)?;
     if modifiers.len() > 8 {
         return Err(CtlError::InvalidParams(
             "key modifiers exceeds maxItems 8".into(),
         ));
     }
     for m in modifiers {
-        if m.is_empty() || m.len() > 32 {
-            return Err(CtlError::InvalidParams(format!(
-                "invalid key modifier '{m}'"
-            )));
-        }
+        validate_printable_field(m, "key modifier", 32)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_pointer_button(button: Option<&str>) -> Result<(), CtlError> {
+    if let Some(btn) = button
+        && !matches!(btn, "left" | "right" | "middle")
+    {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid pointer button '{btn}' (allowed: left, right, middle)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_target_id(target_id: Option<&str>) -> Result<(), CtlError> {
+    if let Some(tid) = target_id {
+        validate_printable_field(tid, "target_id", 128)?;
     }
     Ok(())
 }
@@ -4230,38 +4302,29 @@ impl InjectEvent {
     pub fn validate(&self) -> Result<(), CtlError> {
         match self {
             Self::KeyDown { key, modifiers } | Self::KeyUp { key, modifiers } => {
-                if key.is_empty() || key.len() > 64 {
-                    return Err(CtlError::InvalidParams("key length must be 1..=64".into()));
-                }
-                validate_modifiers(modifiers)
+                validate_key_input(key, modifiers)
             }
             Self::KeyTap {
                 key,
                 modifiers,
                 count,
             } => {
-                if key.is_empty() || key.len() > 64 {
-                    return Err(CtlError::InvalidParams("key length must be 1..=64".into()));
-                }
                 if *count == 0 || *count > 16 {
                     return Err(CtlError::InvalidParams("key_tap count must be 1..=16".into()));
                 }
-                validate_modifiers(modifiers)
+                validate_key_input(key, modifiers)
             }
             Self::KeyHold {
                 key,
                 modifiers,
                 duration_ms,
             } => {
-                if key.is_empty() || key.len() > 64 {
-                    return Err(CtlError::InvalidParams("key length must be 1..=64".into()));
-                }
                 if *duration_ms == 0 || *duration_ms > 60_000 {
                     return Err(CtlError::InvalidParams(
                         "key_hold duration_ms must be 1..=60000".into(),
                     ));
                 }
-                validate_modifiers(modifiers)
+                validate_key_input(key, modifiers)
             }
             Self::Text { text } => {
                 if text.is_empty() || text.len() > 4_096 {
@@ -4269,10 +4332,23 @@ impl InjectEvent {
                         "inject text length must be 1..=4096 bytes".into(),
                     ));
                 }
+                if text.as_bytes().contains(&0) {
+                    return Err(CtlError::InvalidParams(
+                        "inject text must not contain NUL bytes".into(),
+                    ));
+                }
                 Ok(())
             }
-            Self::PointerClick { x, y, count, .. } => {
+            Self::PointerClick {
+                x,
+                y,
+                button,
+                count,
+                target_id,
+            } => {
                 validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())?;
                 if *count == 0 || *count > 16 {
                     return Err(CtlError::InvalidParams(
                         "pointer_click count must be 1..=16".into(),
@@ -4280,16 +4356,31 @@ impl InjectEvent {
                 }
                 Ok(())
             }
-            Self::PointerDown { x, y, .. }
-            | Self::PointerMove { x, y }
-            | Self::PointerUp { x, y, .. } => validate_point(*x, *y),
+            Self::PointerDown {
+                x,
+                y,
+                button,
+                target_id,
+            } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())
+            }
+            Self::PointerMove { x, y } => validate_point(*x, *y),
+            Self::PointerUp { x, y, button } => {
+                validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())
+            }
             Self::PointerHold {
                 x,
                 y,
                 duration_ms,
-                ..
+                button,
+                target_id,
             } => {
                 validate_point(*x, *y)?;
+                validate_optional_pointer_button(button.as_deref())?;
+                validate_optional_target_id(target_id.as_deref())?;
                 if *duration_ms == 0 || *duration_ms > 60_000 {
                     return Err(CtlError::InvalidParams(
                         "pointer_hold duration_ms must be 1..=60000".into(),
@@ -4301,8 +4392,14 @@ impl InjectEvent {
                 validate_point(*x, *y)?;
                 validate_point(*dx, *dy)
             }
-            Self::DropFiles { x, y, paths, .. } => {
+            Self::DropFiles {
+                x,
+                y,
+                paths,
+                target_id,
+            } => {
                 validate_point(*x, *y)?;
+                validate_optional_target_id(target_id.as_deref())?;
                 if paths.is_empty() || paths.len() > 64 {
                     return Err(CtlError::InvalidParams(
                         "drop_files paths length must be 1..=64".into(),
@@ -4314,7 +4411,7 @@ impl InjectEvent {
                 Ok(())
             }
             Self::AudioFixture { path } => validate_artifact_path(path),
-            Self::HardwareKey { key_id, .. } => {
+            Self::HardwareKey { key_id, pressed: _ } => {
                 if !is_valid_state_key(key_id) {
                     return Err(CtlError::InvalidParams(format!(
                         "invalid hardware key_id '{key_id}'"
@@ -4322,7 +4419,14 @@ impl InjectEvent {
                 }
                 Ok(())
             }
-            Self::AdvanceMs { .. } => Ok(()),
+            Self::AdvanceMs { ms } => {
+                if *ms == 0 || *ms > 3_600_000 {
+                    return Err(CtlError::InvalidParams(
+                        "advance_ms must be 1..=3600000".into(),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -4436,6 +4540,11 @@ impl DrawCmd {
                         "draw_text length must be 1..=256 bytes".into(),
                     ));
                 }
+                if text.as_bytes().contains(&0) {
+                    return Err(CtlError::InvalidParams(
+                        "draw_text must not contain NUL bytes".into(),
+                    ));
+                }
                 if *scale == Some(0) {
                     return Err(CtlError::InvalidParams(
                         "draw_text scale must be >= 1".into(),
@@ -4510,7 +4619,7 @@ impl AudioCmd {
                     validate_unit_gain(g, "gain")?;
                 }
                 if let Some(ref pack) = *pack_id
-                    && !is_valid_service_id(pack)
+                    && !is_valid_audio_pack_id(pack)
                 {
                     return Err(CtlError::InvalidParams(format!(
                         "invalid audio pack_id '{pack}'"
@@ -4549,12 +4658,8 @@ impl AudioCmd {
                 Ok(())
             }
             Self::SetMute { reason, .. } => {
-                if let Some(ref r) = *reason
-                    && (r.is_empty() || r.len() > 128)
-                {
-                    return Err(CtlError::InvalidParams(
-                        "audio set_mute reason length must be 1..=128".into(),
-                    ));
+                if let Some(ref r) = *reason {
+                    validate_printable_field(r, "audio set_mute reason", 128)?;
                 }
                 Ok(())
             }
@@ -4585,12 +4690,7 @@ pub type StreamOpen = StreamOpenParams;
 impl StreamOpenParams {
     /// Validates `stream.open` params, failing closed on smuggled legacy side-socket keys.
     pub fn validate(&self) -> Result<(), CtlError> {
-        if self.extra.contains_key("unix_path") || self.extra.contains_key("direct_socket_path") {
-            return Err(CtlError::stream(
-                ErrorCode::UnsupportedTransport,
-                "stream.open forbids legacy unix_path/direct_socket_path side sockets",
-            ));
-        }
+        reject_legacy_side_socket_keys(&self.extra, "stream.open")?;
         if !is_valid_service_id(&self.service_id) {
             return Err(CtlError::InvalidParams(format!(
                 "invalid service_id '{}'",
@@ -4616,6 +4716,16 @@ impl StreamOpenParams {
                 )));
             }
         }
+        if self.fd_kind.is_some()
+            && !self
+                .transports
+                .iter()
+                .any(|t| matches!(t, StreamTransport::Fd | StreamTransport::Shm))
+        {
+            return Err(CtlError::InvalidParams(
+                "stream.open fd_kind requires 'fd' or 'shm' in transports".into(),
+            ));
+        }
         if let Some(bytes) = self.max_bytes
             && (bytes == 0 || bytes > MAX_SHM_BYTES as u64)
         {
@@ -4623,7 +4733,7 @@ impl StreamOpenParams {
                 "stream.open max_bytes {bytes} outside 1..={MAX_SHM_BYTES}"
             )));
         }
-        validate_optional_host_id(self.host_id.as_deref())
+        validate_optional_concrete_host_id(self.host_id.as_deref())
     }
 }
 
@@ -4644,12 +4754,7 @@ impl StreamOpenResult {
     /// Validates `stream.open` result invariants (`stream_id >= 1`, no legacy side-socket keys,
     /// consistent `transport`/`fd_kind`/`shm_bytes`).
     pub fn validate(&self) -> Result<(), CtlError> {
-        if self.extra.contains_key("unix_path") || self.extra.contains_key("direct_socket_path") {
-            return Err(CtlError::stream(
-                ErrorCode::UnsupportedTransport,
-                "stream.open result forbids legacy unix_path/direct_socket_path",
-            ));
-        }
+        reject_legacy_side_socket_keys(&self.extra, "stream.open result")?;
         if self.stream_id == 0 {
             return Err(CtlError::InvalidParams(
                 "stream.open stream_id must be >= 1".into(),
@@ -4662,6 +4767,11 @@ impl StreamOpenResult {
                         "inband stream must not declare fd_kind".into(),
                     ));
                 }
+                if self.shm_bytes.is_some() {
+                    return Err(CtlError::InvalidParams(
+                        "inband stream must not declare shm_bytes".into(),
+                    ));
+                }
             }
             StreamTransport::Shm => {
                 if let Some(kind) = self.fd_kind
@@ -4671,15 +4781,30 @@ impl StreamOpenResult {
                         "shm stream fd_kind must be 'shm'".into(),
                     ));
                 }
+                if let Some(bytes) = self.shm_bytes
+                    && (bytes <= SHM_HEADER_BYTES as u64 || bytes > MAX_SHM_BYTES as u64)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "stream.open shm_bytes {bytes} outside {}..={MAX_SHM_BYTES}",
+                        SHM_HEADER_BYTES + 1
+                    )));
+                }
             }
-            StreamTransport::Fd => {}
-        }
-        if let Some(bytes) = self.shm_bytes
-            && (bytes == 0 || bytes > MAX_SHM_BYTES as u64)
-        {
-            return Err(CtlError::InvalidParams(format!(
-                "stream.open shm_bytes {bytes} outside 1..={MAX_SHM_BYTES}"
-            )));
+            StreamTransport::Fd => {
+                if self.shm_bytes.is_some() && self.fd_kind != Some(StreamFdKind::Shm) {
+                    return Err(CtlError::InvalidParams(
+                        "fd stream shm_bytes requires fd_kind == 'shm'".into(),
+                    ));
+                }
+                if let Some(bytes) = self.shm_bytes
+                    && (bytes <= SHM_HEADER_BYTES as u64 || bytes > MAX_SHM_BYTES as u64)
+                {
+                    return Err(CtlError::InvalidParams(format!(
+                        "stream.open shm_bytes {bytes} outside {}..={MAX_SHM_BYTES}",
+                        SHM_HEADER_BYTES + 1
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -4699,19 +4824,15 @@ pub struct RpcCancelParams {
 pub type RpcCancel = RpcCancelParams;
 
 impl RpcCancelParams {
-    /// Validates `rpc.cancel` params (`target_id >= 1`, bounded optional reason).
+    /// Validates `rpc.cancel` params (`target_id >= 1`, bounded printable optional reason).
     pub fn validate(&self) -> Result<(), CtlError> {
         if self.target_id == 0 {
             return Err(CtlError::InvalidParams(
                 "rpc.cancel target_id must be >= 1".into(),
             ));
         }
-        if let Some(ref r) = self.reason
-            && (r.is_empty() || r.len() > 256)
-        {
-            return Err(CtlError::InvalidParams(
-                "rpc.cancel reason length must be 1..=256".into(),
-            ));
+        if let Some(ref r) = self.reason {
+            validate_printable_field(r, "rpc.cancel reason", 256)?;
         }
         Ok(())
     }
@@ -4790,8 +4911,8 @@ pub struct AsyncOp {
 }
 
 impl AsyncOp {
-    /// Validates `AsyncOp` identifiers, progress percentage, detail length, nested artifact/error,
-    /// and optional `hub_epoch`.
+    /// Validates `AsyncOp` identifiers, state, progress percentage, detail length, nested
+    /// artifact/error, and optional `hub_epoch`.
     pub fn validate(&self) -> Result<(), CtlError> {
         if !is_valid_service_id(&self.service_id) {
             return Err(CtlError::InvalidParams(format!(
@@ -4799,6 +4920,7 @@ impl AsyncOp {
                 self.service_id
             )));
         }
+        self.state.validate()?;
         validate_job_progress_fields(
             &self.op_id,
             self.progress_pct,

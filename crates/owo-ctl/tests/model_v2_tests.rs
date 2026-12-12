@@ -122,9 +122,16 @@ fn ability_manifest_v2_roundtrip_extra_macro_layers_reversibility_and_open_enums
     let roundtrip: AbilityManifest = serde_json::from_value(reencoded)?;
     assert_eq!(roundtrip, manifest);
 
-    // Non-string open enum payloads must still fail deserialization.
+    // Non-string, empty, oversized, or control-byte open enum payloads must fail closed.
     assert!(serde_json::from_value::<RiskTier>(json!(123)).is_err());
     assert!(serde_json::from_value::<Reversibility>(json!(true)).is_err());
+    assert!(serde_json::from_value::<RiskTier>(json!("")).is_err());
+    assert!(serde_json::from_value::<RiskTier>(json!("x".repeat(65))).is_err());
+    assert!(serde_json::from_value::<Reversibility>(json!("bad\x1b[31m")).is_err());
+    assert!(serde_json::from_value::<ArtifactKind>(json!("")).is_err());
+    assert!(serde_json::from_value::<AsyncOpState>(json!("bad\0state")).is_err());
+    assert!(RiskTier::Unknown(String::new()).validate().is_err());
+    assert!(AsyncOpState::Unknown("\x7f".into()).validate().is_err());
 
     // Macro layer validation boundaries: ttl_ms == 0, invalid service_id with '_', > 32 layers.
     let mut zero_ttl = manifest.clone();
@@ -278,6 +285,9 @@ fn hello_ping_interval_zero_app_nap_and_register_forbids_direct_socket_path() ->
         extra: Map::new(),
     };
     valid_reg.validate()?;
+    let mut wildcard_reg = valid_reg.clone();
+    wildcard_reg.host_id = Some("all".into());
+    assert!(wildcard_reg.validate().is_err());
     let reg_json = serde_json::to_value(&valid_reg)?;
     assert!(reg_json.get("direct_socket_path").is_none());
 
@@ -349,6 +359,15 @@ fn error_object_and_unified_artifact_ref_preserve_extra_and_validate() -> TestRe
     bad_host.host_id = Some("bad_host".into());
     assert!(bad_host.validate().is_err());
 
+    // Concrete single-host DTOs must reject wildcard host_id = "all" (only query filters allow it).
+    let mut wildcard_art = art.clone();
+    wildcard_art.host_id = Some("all".into());
+    assert!(wildcard_art.validate().is_err());
+
+    // Trailing slash / "//" artifact paths must fail closed.
+    assert!(owo_ctl::validate_artifact_path("//").is_err());
+    assert!(owo_ctl::validate_artifact_path("/var/owo/captures/").is_err());
+
     Ok(())
 }
 
@@ -379,6 +398,12 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
     bad_scale.scale = Some(0.0);
     assert!(bad_scale.validate().is_err());
 
+    let wildcard_cap = CaptureRequest {
+        host_id: Some("all".into()),
+        ..CaptureRequest::default()
+    };
+    assert!(wildcard_cap.validate().is_err());
+
     let cap_res = CaptureResult {
         png_path: "/var/owo/captures/mux.png".into(),
         width: 1440,
@@ -405,6 +430,30 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
         serde_json::from_value::<CaptureResult>(serde_json::to_value(&cap_res)?)?,
         cap_res
     );
+    let mut bad_png = cap_res.clone();
+    bad_png.png_path = "/var/owo/../bad.png".into();
+    assert!(bad_png.validate().is_err());
+
+    let bad_rect = LayoutRect {
+        id: "pill-1".into(),
+        x: 0.0,
+        y: 0.0,
+        width: -1.0,
+        height: 26.0,
+        kind: None,
+        extra: Map::new(),
+    };
+    assert!(bad_rect.validate().is_err());
+    let bad_rect_kind = LayoutRect {
+        id: "pill-1".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 26.0,
+        kind: Some(String::new()),
+        extra: Map::new(),
+    };
+    assert!(bad_rect_kind.validate().is_err());
 
     // InjectEvent & InjectBatchParams
     let batch = InjectBatchParams {
@@ -472,6 +521,54 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
         y: 0.0,
     };
     assert!(bad_nan.validate().is_err());
+    assert!(
+        InjectEvent::PointerClick {
+            x: 10.0,
+            y: 10.0,
+            button: Some("bogus".into()),
+            count: 1,
+            target_id: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        InjectEvent::PointerClick {
+            x: 10.0,
+            y: 10.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(String::new()),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(InjectEvent::AdvanceMs { ms: 0 }.validate().is_err());
+    assert!(InjectEvent::AdvanceMs { ms: u64::MAX }.validate().is_err());
+    assert!(
+        InjectEvent::AudioFixture {
+            path: "/var/owo/../secret.wav".into(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        InjectEvent::KeyDown {
+            key: "a\0b".into(),
+            modifiers: Vec::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        InjectBatchParams {
+            surface: Some("mux".into()),
+            events: Vec::new(),
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
 
     // DrawCmd
     let draw_cmds = vec![
@@ -528,13 +625,36 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
         .validate()
         .is_err()
     );
+    assert!(
+        DrawCmd::DrawRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            color_rgb565: 0,
+            stroke_px: 0,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        DrawCmd::DrawText {
+            x: 0,
+            y: 0,
+            text: "hi".into(),
+            color_rgb565: 0,
+            scale: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
 
-    // AudioCmd
+    // AudioCmd (including underscore pack_id matching spec/schemas/v2/audio-pack.schema.json)
     let audio_cmds = vec![
         AudioCmd::PlayCue {
             cue_id: "chime.confirm".into(),
             gain: Some(0.8),
-            pack_id: Some("temple".into()),
+            pack_id: Some("temple_v2".into()),
         },
         AudioCmd::PlayTone {
             freq_hz: 440,
@@ -555,6 +675,15 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
         let rt: AudioCmd = serde_json::from_value(serde_json::to_value(cmd)?)?;
         assert_eq!(&rt, cmd);
     }
+    assert!(
+        AudioCmd::PlayCue {
+            cue_id: "chime.confirm".into(),
+            gain: None,
+            pack_id: Some("a".into()), // audio-pack.schema.json requires min len 2
+        }
+        .validate()
+        .is_err()
+    );
     assert!(AudioCmd::SetVolume { volume: 1.5 }.validate().is_err());
     assert!(
         AudioCmd::PlayTone {
@@ -618,7 +747,7 @@ fn stream_open_allows_only_fd_shm_inband_and_rejects_unknown_transports() -> Tes
         Ok(()) => return Err("StreamOpenParams with smuggled unix_path must fail".into()),
     }
 
-    // Inband result cannot declare fd_kind.
+    // Inband result cannot declare fd_kind or shm_bytes; Shm requires shm_bytes > SHM_HEADER_BYTES.
     let bad_inband = StreamOpenResult {
         stream_id: 7,
         transport: StreamTransport::Inband,
@@ -627,6 +756,106 @@ fn stream_open_allows_only_fd_shm_inband_and_rejects_unknown_transports() -> Tes
         extra: Map::new(),
     };
     assert!(bad_inband.validate().is_err());
+
+    let bad_inband_shm = StreamOpenResult {
+        stream_id: 7,
+        transport: StreamTransport::Inband,
+        fd_kind: None,
+        shm_bytes: Some(4096),
+        extra: Map::new(),
+    };
+    assert!(bad_inband_shm.validate().is_err());
+
+    let bad_shm_too_small = StreamOpenResult {
+        stream_id: 7,
+        transport: StreamTransport::Shm,
+        fd_kind: Some(StreamFdKind::Shm),
+        shm_bytes: Some(16),
+        extra: Map::new(),
+    };
+    assert!(bad_shm_too_small.validate().is_err());
+
+    let bad_shm_kind = StreamOpenResult {
+        stream_id: 7,
+        transport: StreamTransport::Shm,
+        fd_kind: Some(StreamFdKind::Socket),
+        shm_bytes: Some(4096),
+        extra: Map::new(),
+    };
+    assert!(bad_shm_kind.validate().is_err());
+
+    let bad_zero_id = StreamOpenResult {
+        stream_id: 0,
+        transport: StreamTransport::Inband,
+        fd_kind: None,
+        shm_bytes: None,
+        extra: Map::new(),
+    };
+    assert!(bad_zero_id.validate().is_err());
+
+    let smuggled_res: StreamOpenResult = serde_json::from_value(json!({
+        "stream_id": 7,
+        "transport": "fd",
+        "direct_socket_path": "/tmp/evil.sock"
+    }))?;
+    match smuggled_res.validate() {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::UnsupportedTransport),
+        Ok(()) => return Err("StreamOpenResult with smuggled direct_socket_path must fail".into()),
+    }
+
+    // StreamOpenParams negative checks: duplicate transports, max_bytes == 0, fd_kind on inband-only, wildcard host_id.
+    assert!(
+        StreamOpenParams {
+            service_id: "ptyd".into(),
+            purpose: "pty.io".into(),
+            transports: vec![StreamTransport::Fd, StreamTransport::Fd],
+            fd_kind: None,
+            max_bytes: None,
+            host_id: None,
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        StreamOpenParams {
+            service_id: "ptyd".into(),
+            purpose: "pty.io".into(),
+            transports: vec![StreamTransport::Inband],
+            fd_kind: Some(StreamFdKind::Socket),
+            max_bytes: None,
+            host_id: None,
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        StreamOpenParams {
+            service_id: "ptyd".into(),
+            purpose: "pty.io".into(),
+            transports: vec![StreamTransport::Shm],
+            fd_kind: Some(StreamFdKind::Shm),
+            max_bytes: Some(0),
+            host_id: None,
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        StreamOpenParams {
+            service_id: "ptyd".into(),
+            purpose: "pty.io".into(),
+            transports: vec![StreamTransport::Fd],
+            fd_kind: None,
+            max_bytes: None,
+            host_id: Some("all".into()),
+            extra: Map::new(),
+        }
+        .validate()
+        .is_err()
+    );
 
     let ok_res = StreamOpenResult {
         stream_id: 7,
@@ -709,11 +938,14 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
     let watch = StateWatchParams {
         service_id: Some("synth".into()),
         key: None,
-        host_id: Some("local".into()),
+        host_id: Some("all".into()), // query/watch filters permit wildcard "all"
         hub_epoch: Some(3),
         since_seq: Some(100),
     };
     watch.validate()?;
+    let mut bad_epoch_watch = watch;
+    bad_epoch_watch.hub_epoch = Some(0);
+    assert!(bad_epoch_watch.validate().is_err());
     let watch_res = StateWatchResult {
         subscribed: true,
         snapshot: Vec::new(),
@@ -791,9 +1023,34 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
     assert!(dup_cfg.validate().is_err());
 
     // Mixing entries with patch must fail closed.
-    let mut mixed_cfg = cfg_set;
+    let mut mixed_cfg = cfg_set.clone();
     mixed_cfg.patch = Some(Map::new());
     assert!(mixed_cfg.validate().is_err());
+
+    // Invalid client_id (empty, > 128, control bytes) and missing file with patch must fail closed.
+    for bad_cid in [String::new(), "c".repeat(129), "bad\0id".into(), "bad\nid".into()] {
+        let mut bad = cfg_set.clone();
+        bad.client_id = Some(bad_cid);
+        assert!(bad.validate().is_err());
+    }
+    assert!(
+        ConfigSetParams {
+            file: None,
+            patch: Some(Map::new()),
+            ..ConfigSetParams::default()
+        }
+        .validate()
+        .is_err()
+    );
+    let mut too_many_entries = cfg_set;
+    too_many_entries.entries = (0..129)
+        .map(|i| ConfigSetEntry {
+            key: format!("k.n{i}"),
+            value: json!(i),
+            extra: Map::new(),
+        })
+        .collect();
+    assert!(too_many_entries.validate().is_err());
 
     let cfg_res = ConfigSetResult {
         file: "owo.toml".into(),
