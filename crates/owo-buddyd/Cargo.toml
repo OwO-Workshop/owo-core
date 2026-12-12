@@ -1,0 +1,15 @@
+[package]
+name = "owo-buddyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional control-plane OwO Buddy daemon (Zone B1 zero-network)"
+publish = false
+
+[dependencies]
+owo-ctl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

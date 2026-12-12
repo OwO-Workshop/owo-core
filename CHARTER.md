@@ -1,0 +1,89 @@
+# The OwO Line v2 — Master Charter ("Playfully Powerful")
+
+This charter is the single enforceable specification for **`OwO-Workshop/owo-core-v2`** and **The OwO Line v2**. If a local doc or shortcut conflicts with this charter, this charter wins.
+
+> **Headline:** **Playfully Powerful** — serious Apple Silicon engineering underneath, zero-friction delight on top.
+
+---
+
+## 1. Six Core Tenets
+
+1. **One Control Plane, One Interface (Control = Agent = User Parity):** Every capability routes through `owod` (`owo-ctl` over `0600` `AF_UNIX`) and is equally reachable by UI (`OwO Mux`), CLI (`owo`), and coding agents (`owo mcp`).
+2. **Playfully Powerful (Pure Display-Only Fun vs. Boring):** Core daemons are 100% display-blind. `Fun` (biomes + optional `owo-buddyd`) and `Boring` (clean palettes + `stats.card`) are strictly display-layer skins driven by standard `config.*` keys.
+3. **Zero-Friction, Self-Healing Local Software:** Every product "Just Works" out of the box with prefix-relative `owo-component.json` manifests, transparent cold-start, and 3-part plain-English errors (`Error` / `Cause` / `Fix`).
+4. **Fail-Closed Host Security, 100% Permissive v2.0 Owner Control:** Host boundaries (Zone B1 zero-network, `0600`/`0700` permissions, `LOCAL_PEERTOKEN` Mach `audit_token_t`) fail closed; the verified local machine owner has unrestricted control by default in v2.0.
+5. **Reversible by Default:** Every config write is versioned from Genesis (`config_history`), and every control-plane action is recorded for `< 1 ms` deterministic replay (`⌘M` Wire Inspector).
+6. **HFT-Grade Apple Silicon Craft:** Engineered for `aarch64-apple-darwin` with zero-allocation steady-state hot paths, zero-copy binary streams, and `0.0%` idle daemon CPU.
+
+---
+
+## 2. The Six Non-Negotiable Pillars
+
+1. **Pillar 1 — Free & Open Source Forever:** Zero telemetry, zero analytics, zero phone-home, zero SaaS/account walls, OSI-approved licenses (`Apache-2.0` / `MIT`), no CLA, zero vendor or coding-agent lock-in.
+2. **Pillar 2 — Security-Focused to a Fault (Zone B1 Zero-Network):** Core binaries (`owod`, `owo-ctl`, `owo-buddyd`, `owo-hw-broker`, `owo-mux`) MUST carry **zero** HTTP/network client or server crates (`reqwest`, `hyper`, `ureq`) and zero network entitlements. All local IPC uses `0600` `AF_UNIX` with fail-closed `getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN` (`audit_token_t`) verification. Zero personal or machine paths (`ADR-0002`) in tracked or generated files.
+3. **Pillar 3 — Apple Silicon M-Series Only (`aarch64-apple-darwin`) + Max Performance:** Native Metal/GPUI, Unified Memory zero-copy, CoreML/ANE, and benchmark-gated `aarch64` NEON / `core::arch::asm!` backed by safe Rust reference implementations and equivalence tests.
+4. **Pillar 4 — Dogfooding via `OwO Harness`:** Test-first development (Unit -> Integration -> Sim/Soak -> Agent Fuzzing), clean-slate discipline, and evidence-backed completion.
+5. **Pillar 5 — Mandatory MCP & 100% Agent-User Action Parity:** Every product exposes an `AbilityManifest` over `owod` -> `owo mcp` (`owo_<service>_<action>`). Zero GUI-only backdoors.
+6. **Pillar 6 — UX First & "Just Works":** Figma-First governance, zero manual setup tax, self-healing `owo doctor --fix`, and zero dead-end errors.
+
+---
+
+## 3. Frozen 5-Primitive Microkernel (`owod`)
+
+`owod` is strictly frozen at **5 kernel verb families** (zero 6th kernel verb; zero HTTP/WebView proxy; `owod.sock` only):
+
+| Namespace | Kernel Responsibility |
+|---|---|
+| `service.*` | `register`, `discover` (`AbilityManifest`), `call` (with `call_stack` cycle guard & `deadline_unix_ms`), lifecycle, `component.rescan`. |
+| `config.*` | `schema`, `get`, `set`, `reload`, `export`, `import_batch`. Single writer for `owo.db` `config_kv` + `config_history`, persisted `config_rev: u64`, `origin_client_id` echo suppression. |
+| `state.*` / `events.*` | Retained `StateTable` (`publish`/`get`/`watch`) + `EventBus` (`emit`/`subscribe`) with `EVFILT_PROC` auto-cleanup, `hub_epoch`, and monotonic `seq: u64` replay. |
+| `log.*` | `emit` (`notify` hot path), `query` (SQLite FTS5), `subscribe` (drop-oldest rings with `log.lagged`) into `owo-log.db`. |
+| `stream.open` | Out-of-band 1-FD binary handoff (`SCM_RIGHTS`: `socket` \| `shm` \| `blob`, plus `unix_path`/`inband`). `owod` brokers auth and exits the data path (`0%` hub CPU). |
+
+- **Thin `owo` CLI (`crates/owo-cli`):** Strictly forbidden from importing `rusqlite` or opening `owo.db` directly. Routes 95% of commands over `owod.sock`.
+- **First-Party Services:** `owo-ptyd` (Option A headless PTY host in an independent LaunchAgent domain), `owo-authd` (fleet auth), `owo-buddyd` (optional control-plane Buddy daemon), and `owo-hw-broker` (`VID 0x303A`, `250 ms` USB settle) register via `service.register` + `AbilityManifest`.
+
+---
+
+## 4. Single Master `~/.owo/` Root (`0700`)
+
+All OwO Line user data, databases, packs, plugins, sockets, and harness state live under one root (`~/.owo/` / `$OWO_HOME`, mode `0700`):
+
+```text
+~/.owo/
+├── db/
+│   ├── owo.db        (0600 — config_kv, config_history, components, hosts, workspaces; fullfsync=ON)
+│   └── owo-log.db    (0600 — unified FTS5 log bus & deterministic wire replay; 64 MiB cap)
+├── services/         (per-service 0600 private SQLite/data: owo-ptyd, owo-authd, etc.)
+├── palettes/         (Boring color palettes — parsed only by UI skins)
+├── biomes/           (Fun Biome Packs — parsed only by UI skins)
+├── buddies/          (Per-buddy folders: <id>/{sheet.png, buddy.json, extras/})
+├── components/       (Drop-in prefix-relative owo-component.json manifests)
+├── run/              (0700 — owod.sock & control.sock; DARWIN_USER_TEMP_DIR fallback if >103B)
+└── harness/          (OwO Harness skills & state)
+```
+
+---
+
+## 5. Pure Display-Only Fun/Boring & `owo-buddy` Gate
+
+- `owod` and `owo-ctl` have **zero** visual tables (`global_visual`, `boring_palettes`, `fun_biomes`) and **zero** `theme.set` / `visual.*` RPCs.
+- Display preferences are generic `config_kv` keys (`display.mode` = `boring` \| `fun`, `display.palette`, `display.biome`).
+- `owo-buddyd` is an optional `owo-component.json` plugin with a `BuddyBrain` trait (`Code` \| `LocalLlm` \| `Off`). When `owo-buddy` is absent, `Fun` mode is hidden; when `display.mode == "boring"`, `owo-buddyd` self-exits to `0 MB` RAM.
+
+---
+
+## 6. Versioned Configs, HFT Hot Path & `⌘M` Wire Inspector
+
+- **Versioned Configs from Genesis (`config_history`):** Every `config.set` / `config.import_batch` atomically increments `config_rev` and records `(rev, key, old_val, new_val, actor_id, batch_id, tag, ts)` — powering `owo config history`, `owo config tag`, `owo config undo`, `owo config rollback`, and `owo undo --agent <id>`.
+- **HFT `&RawValue` + `notify` `log.emit`:** Hot-path RPC dispatch uses zero-copy `serde_json::value::RawValue` framing and non-blocking `notify` `log.emit` into a bounded lock-free MPSC ring (`50 ms` batched SQLite WAL flush). Apple Silicon latency budgets: `< 50 µs` p50 / `< 150 µs` p99 cached control RPC, `< 20 µs` p99 `log.emit`, `< 300 µs` p99 `stream.open` data plane, `0.0%` idle `owod` CPU.
+- **Deterministic Wire Replay & `⌘M` / `⌘M ×2`:** `⌘M` opens the Monitor overlay; `⌘M ×2` opens the live Wire Inspector backed by the same pure `step(state, event)` reducer as `owo replay`.
+- **First-Class Atomic Upgrades & Backup/Restore:** `owo backup` / `owo restore` and verify-before-touch atomic upgrades broadcast `hub.draining` with `launchd` bound-FD handoff and `{ hub_epoch, since_seq }` resync so live `owo-ptyd` PTYs and `stream.open` streams never drop.
+
+---
+
+## 7. Figma-First UI Governance
+
+- **Canonical Figma Master File:** `bf6tRtZXkCbFK4kNMfH9gc` (`OwO Line v2` Master Design System).
+- Every UI token, layout, chrome change, and buddy/icon asset is designed and verified in Figma `bf6tRtZXkCbFK4kNMfH9gc` first before implementation in `crates/owo-mux` or `spec/`.
+- All bundled typography (`spec/fonts/0xProto-*.ttf`, `OFL-1.1`) and buddy assets (`spec/buddies/manifest.json`) are 100% self-hosted with zero external URLs.

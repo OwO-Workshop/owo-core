@@ -1,0 +1,24 @@
+# Agent Guide — `OwO-Workshop/owo-core-v2`
+
+This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Playfully Powerful")**.
+
+## Before Making Any Change
+
+1. Read [`CHARTER.md`](CHARTER.md) (Tenets, Six Pillars, 5-Primitive Microkernel, `~/.owo/` layout, HFT budgets, and pure display-only Fun/Boring isolation).
+2. **Figma-First Rule:** Consult Figma Master File `bf6tRtZXkCbFK4kNMfH9gc` before changing any UI token, chrome, layout, icon, or buddy asset in `crates/owo-mux` or `spec/`.
+3. **Zero Personal/Machine Paths (`ADR-0002`):** Never commit personal usernames, home directory paths, volume paths, or hardcoded package-manager prefixes into any tracked file.
+4. **Hard Architecture Boundaries:**
+   - `crates/owo-cli` MUST have **zero `rusqlite` dependency** (thin RPC wrapper over `owod.sock`).
+   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-buddyd`, `crates/owo-hw-broker`) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`).
+   - Keep `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` clean across the workspace.
+
+## Verification
+
+Run the full local gate before opening or merging any PR:
+
+```bash
+cargo test --workspace
+bash scripts/ci.sh
+```
+
+`scripts/ci.sh` runs workspace tests, `cargo clippy --workspace --all-targets -- -D warnings`, the `owo-cli` zero-`rusqlite` boundary check, the Zone B1 zero-network crate check, and the `ADR-0002` path leak check.
