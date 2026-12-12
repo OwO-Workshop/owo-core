@@ -17,7 +17,6 @@ use owo_ctl::{AudioCmd, CtlError};
 use crate::DisplayMode;
 
 /// Canonical opt-in WAV sample rate (`22.05 kHz`, `CHARTER.md` §5).
-pub const AUDIO_SAMPLE_RATE_HZ: f64 = 22_050.0;
 pub const AUDIO_SAMPLE_RATE_U32: u32 = 22_050;
 
 /// Canonical channel count (`1` = mono).
@@ -29,8 +28,31 @@ pub const AUDIO_BITS_PER_SAMPLE: u32 = 16;
 /// Hard upper bound on a single opt-in WAV cue file (`128 KiB`, `v2-master.md` §4.4).
 pub const MAX_WAV_BYTES: usize = 128 * 1024;
 
-/// Hard upper bound on synthesized tone duration in milliseconds.
+/// Hard upper bound on synthesized tone duration in milliseconds (`<= 88.2 KiB` PCM at 22.05 kHz).
 pub const MAX_TONE_DURATION_MS: u16 = 2_000;
+
+/// Sub-Nyquist upper frequency bound for 22.05 kHz tone synthesis (`10 kHz`).
+pub const MAX_TONE_FREQ_HZ: u16 = 10_000;
+
+const EXPECTED_BLOCK_ALIGN: u16 = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as u16;
+const EXPECTED_BYTE_RATE: u32 = AUDIO_SAMPLE_RATE_U32 * (EXPECTED_BLOCK_ALIGN as u32);
+
+/// Clamps finite unit values to `0.0..=1.0`, failing closed to `0.0` (silence) on `NaN`/`Inf`.
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn scale_i16(sample: i16, gain: f32) -> i16 {
+    (f32::from(sample) * sanitize_unit(gain))
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
 
 /// Errors returned by WAV validation, tone synthesis, or CoreAudio `AudioQueue` operations.
 #[derive(Debug)]
@@ -83,19 +105,6 @@ pub struct PcmAudioClip {
     pub samples: Arc<[i16]>,
 }
 
-impl PcmAudioClip {
-    #[must_use]
-    pub fn pcm_byte_len(&self) -> usize {
-        self.samples.len().saturating_mul(2)
-    }
-
-    #[must_use]
-    pub fn duration_ms(&self) -> u64 {
-        let len = u64::try_from(self.samples.len()).unwrap_or(u64::MAX);
-        len.saturating_mul(1_000) / u64::from(AUDIO_SAMPLE_RATE_U32)
-    }
-}
-
 /// Parses and validates a 16-bit mono 22.05 kHz PCM RIFF/WAVE cue fail-closed (`<= 128 KiB`).
 pub fn parse_wav_pcm16_mono_22050(bytes: &[u8]) -> Result<PcmAudioClip, AudioError> {
     if bytes.len() > MAX_WAV_BYTES {
@@ -141,6 +150,8 @@ pub fn parse_wav_pcm16_mono_22050(bytes: &[u8]) -> Result<PcmAudioClip, AudioErr
             let audio_format = u16::from_le_bytes([chunk[0], chunk[1]]);
             let channels = u16::from_le_bytes([chunk[2], chunk[3]]);
             let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let byte_rate = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let block_align = u16::from_le_bytes([chunk[12], chunk[13]]);
             let bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
             if audio_format != 1 {
                 return Err(AudioError::InvalidWav(format!(
@@ -155,6 +166,11 @@ pub fn parse_wav_pcm16_mono_22050(bytes: &[u8]) -> Result<PcmAudioClip, AudioErr
             if sample_rate != AUDIO_SAMPLE_RATE_U32 {
                 return Err(AudioError::InvalidWav(format!(
                     "expected {AUDIO_SAMPLE_RATE_U32} Hz, got {sample_rate} Hz"
+                )));
+            }
+            if byte_rate != EXPECTED_BYTE_RATE || block_align != EXPECTED_BLOCK_ALIGN {
+                return Err(AudioError::InvalidWav(format!(
+                    "expected byte_rate={EXPECTED_BYTE_RATE}/block_align={EXPECTED_BLOCK_ALIGN}, got {byte_rate}/{block_align}"
                 )));
             }
             if u32::from(bits_per_sample) != AUDIO_BITS_PER_SAMPLE {
@@ -192,8 +208,13 @@ pub fn parse_wav_pcm16_mono_22050(bytes: &[u8]) -> Result<PcmAudioClip, AudioErr
     })
 }
 
-/// Encodes 16-bit mono 22.05 kHz PCM samples into a canonical RIFF/WAVE buffer (`<= 128 KiB`).
+/// Encodes non-empty 16-bit mono 22.05 kHz PCM samples into a canonical RIFF/WAVE buffer (`<= 128 KiB`).
 pub fn encode_wav_pcm16_mono_22050(samples: &[i16]) -> Result<Vec<u8>, AudioError> {
+    if samples.is_empty() {
+        return Err(AudioError::InvalidWav(
+            "cannot encode empty PCM sample slice".into(),
+        ));
+    }
     let data_bytes = samples
         .len()
         .checked_mul(2)
@@ -208,8 +229,6 @@ pub fn encode_wav_pcm16_mono_22050(samples: &[i16]) -> Result<Vec<u8>, AudioErro
         });
     }
     let riff_size = (total_bytes - 8) as u32;
-    let byte_rate = AUDIO_SAMPLE_RATE_U32 * AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
-    let block_align = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as u16;
 
     let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(b"RIFF");
@@ -217,11 +236,11 @@ pub fn encode_wav_pcm16_mono_22050(samples: &[i16]) -> Result<Vec<u8>, AudioErro
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // Linear PCM
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&(AUDIO_CHANNELS as u16).to_le_bytes());
     out.extend_from_slice(&AUDIO_SAMPLE_RATE_U32.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&EXPECTED_BYTE_RATE.to_le_bytes());
+    out.extend_from_slice(&EXPECTED_BLOCK_ALIGN.to_le_bytes());
     out.extend_from_slice(&(AUDIO_BITS_PER_SAMPLE as u16).to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
@@ -231,15 +250,16 @@ pub fn encode_wav_pcm16_mono_22050(samples: &[i16]) -> Result<Vec<u8>, AudioErro
     Ok(out)
 }
 
-/// Synthesizes a smooth-envelope 16-bit mono 22.05 kHz sine tone clip for `AudioCmd::PlayTone`.
+/// Synthesizes a smooth-envelope 16-bit mono 22.05 kHz sine tone clip for `AudioCmd::PlayTone`
+/// (`20..=10_000 Hz` sub-Nyquist, `1..=2_000 ms` `<= 88.2 KiB`).
 pub fn synthesize_tone_pcm16(
     freq_hz: u16,
     duration_ms: u16,
     gain: f32,
 ) -> Result<PcmAudioClip, AudioError> {
-    if !(20..=10_000).contains(&freq_hz) {
+    if !(20..=MAX_TONE_FREQ_HZ).contains(&freq_hz) {
         return Err(AudioError::InvalidTone(format!(
-            "tone freq_hz {freq_hz} must be in 20..=10000 Hz"
+            "tone freq_hz {freq_hz} must be in 20..={MAX_TONE_FREQ_HZ} Hz"
         )));
     }
     if duration_ms == 0 || duration_ms > MAX_TONE_DURATION_MS {
@@ -253,19 +273,11 @@ pub fn synthesize_tone_pcm16(
         )));
     }
 
-    let sample_count = ((u64::from(AUDIO_SAMPLE_RATE_U32) * u64::from(duration_ms)) / 1_000).max(1);
-    let count = usize::try_from(sample_count)
-        .map_err(|_| AudioError::InvalidTone("tone sample count overflow".into()))?;
-    if count.saturating_mul(2) > MAX_WAV_BYTES {
-        return Err(AudioError::WavTooLarge {
-            len: count.saturating_mul(2),
-            max: MAX_WAV_BYTES,
-        });
-    }
-
+    let count =
+        (((u64::from(AUDIO_SAMPLE_RATE_U32) * u64::from(duration_ms)) / 1_000).max(1)) as usize;
     let mut samples = Vec::with_capacity(count);
     let freq = f32::from(freq_hz);
-    let rate = AUDIO_SAMPLE_RATE_HZ as f32;
+    let rate = AUDIO_SAMPLE_RATE_U32 as f32;
     let amp = f32::from(i16::MAX) * gain;
     let fade_samples = (count / 10).clamp(1, 64);
 
@@ -279,8 +291,7 @@ pub fn synthesize_tone_pcm16(
         };
         let phase = TAU * freq * (i as f32) / rate;
         let val = (phase.sin() * amp * env).round();
-        let clamped = val.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        samples.push(clamped);
+        samples.push(val.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16);
     }
 
     Ok(PcmAudioClip {
@@ -298,14 +309,16 @@ pub trait AudioOutputBackend: Send {
     fn is_alive(&self) -> bool;
 }
 
-/// Deterministic in-memory backend for headless CI and unit/integration verification.
-#[derive(Debug, Default, Clone)]
+/// Deterministic in-memory backend mirroring real CoreAudio `alive` + `running` states.
+#[derive(Debug, Clone)]
 pub struct MockAudioBackend {
     pub alive: bool,
+    pub running: bool,
     pub start_calls: u64,
     pub stop_calls: u64,
     pub dispose_calls: u64,
     pub volume: f32,
+    pub fail_next_stop: bool,
     pub enqueued_clips: Vec<Vec<i16>>,
 }
 
@@ -314,41 +327,63 @@ impl MockAudioBackend {
     pub fn new() -> Self {
         Self {
             alive: false,
+            running: false,
             start_calls: 0,
             stop_calls: 0,
             dispose_calls: 0,
             volume: 1.0,
+            fail_next_stop: false,
             enqueued_clips: Vec::new(),
         }
     }
 }
 
+impl Default for MockAudioBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AudioOutputBackend for MockAudioBackend {
     fn ensure_started(&mut self, volume: f32) -> Result<(), AudioError> {
-        if !self.alive {
+        if !self.alive || !self.running {
             self.alive = true;
+            self.running = true;
             self.start_calls = self.start_calls.saturating_add(1);
         }
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = sanitize_unit(volume);
         Ok(())
     }
 
     fn enqueue_pcm16(&mut self, samples: &[i16], gain: f32) -> Result<(), AudioError> {
-        let g = gain.clamp(0.0, 1.0);
-        let scaled = samples
-            .iter()
-            .map(|&s| (f32::from(s) * g).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16)
-            .collect();
+        if samples.is_empty() {
+            return Err(AudioError::InvalidWav("empty PCM clip".into()));
+        }
+        if !self.alive || !self.running {
+            return Err(AudioError::BackendFailure {
+                os_status: -1,
+                context: "enqueue_pcm16(stopped)",
+            });
+        }
+        let scaled = samples.iter().map(|&s| scale_i16(s, gain)).collect();
         self.enqueued_clips.push(scaled);
         Ok(())
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<(), AudioError> {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = sanitize_unit(volume);
         Ok(())
     }
 
     fn stop_immediate(&mut self) -> Result<(), AudioError> {
+        if self.fail_next_stop {
+            self.fail_next_stop = false;
+            return Err(AudioError::BackendFailure {
+                os_status: -50,
+                context: "AudioQueueStop(mock)",
+            });
+        }
+        self.running = false;
         self.stop_calls = self.stop_calls.saturating_add(1);
         Ok(())
     }
@@ -356,6 +391,7 @@ impl AudioOutputBackend for MockAudioBackend {
     fn dispose(&mut self) {
         if self.alive {
             self.alive = false;
+            self.running = false;
             self.dispose_calls = self.dispose_calls.saturating_add(1);
         }
     }
@@ -365,7 +401,7 @@ impl AudioOutputBackend for MockAudioBackend {
     }
 }
 
-/// Real macOS CoreAudio `AudioQueue` (`AudioToolbox.framework`) engine (~170 LOC).
+/// Real macOS CoreAudio `AudioQueue` (`AudioToolbox.framework`) engine.
 ///
 /// Allocates zero OS audio threads when constructed or disposed (`0%` idle CPU in Boring mode).
 #[cfg(target_os = "macos")]
@@ -376,8 +412,8 @@ pub mod core_audio {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::{
-        AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_HZ, AudioError,
-        AudioOutputBackend, MAX_WAV_BYTES,
+        AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_U32, AudioError,
+        AudioOutputBackend, MAX_WAV_BYTES, sanitize_unit, scale_i16,
     };
 
     const BUFFER_RING_LEN: usize = 4;
@@ -389,8 +425,11 @@ pub mod core_audio {
 
     type OSStatus = i32;
     type AudioQueueRef = *mut c_void;
-    type AudioQueueOutputCallback =
-        unsafe extern "C" fn(in_user_data: *mut c_void, in_aq: AudioQueueRef, in_buf: *mut AudioQueueBuffer);
+    type AudioQueueOutputCallback = unsafe extern "C" fn(
+        in_user_data: *mut c_void,
+        in_aq: AudioQueueRef,
+        in_buf: *mut AudioQueueBuffer,
+    );
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -473,6 +512,7 @@ pub mod core_audio {
         buffers: [NonNull<AudioQueueBuffer>; BUFFER_RING_LEN],
         free_mask: Arc<AtomicU32>,
         callback_user_data: *mut AtomicU32,
+        running: bool,
     }
 
     impl Drop for LiveQueue {
@@ -511,7 +551,7 @@ pub mod core_audio {
         fn init_queue(volume: f32) -> Result<LiveQueue, AudioError> {
             let bytes_per_frame = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
             let asbd = AudioStreamBasicDescription {
-                sample_rate: AUDIO_SAMPLE_RATE_HZ,
+                sample_rate: f64::from(AUDIO_SAMPLE_RATE_U32),
                 format_id: K_AUDIO_FORMAT_LINEAR_PCM,
                 format_flags: K_LINEAR_PCM_FLAG_IS_SIGNED_INT | K_LINEAR_PCM_FLAG_IS_PACKED,
                 bytes_per_packet: bytes_per_frame,
@@ -546,19 +586,27 @@ pub mod core_audio {
                 });
             };
 
-            let mut bufs: [Option<NonNull<AudioQueueBuffer>>; BUFFER_RING_LEN] = [None; BUFFER_RING_LEN];
-            for (idx, slot) in bufs.iter_mut().enumerate() {
+            // Wrap immediately in RAII `LiveQueue` so any subsequent allocation/start failure
+            // disposes `queue` and reclaims `user_data_ptr` through `LiveQueue::drop`.
+            let mut live = LiveQueue {
+                queue,
+                buffers: [NonNull::dangling(); BUFFER_RING_LEN],
+                free_mask,
+                callback_user_data: user_data_ptr,
+                running: false,
+            };
+
+            for (idx, slot) in live.buffers.iter_mut().enumerate() {
                 let mut raw_buf: *mut AudioQueueBuffer = null_mut();
-                // SAFETY: `queue` is valid; buffer capacity matches `MAX_WAV_BYTES`.
+                // SAFETY: `live.queue` is valid; buffer capacity matches `MAX_WAV_BYTES`.
                 let rc = unsafe {
-                    AudioQueueAllocateBuffer(queue.as_ptr(), MAX_WAV_BYTES as u32, &raw mut raw_buf)
+                    AudioQueueAllocateBuffer(
+                        live.queue.as_ptr(),
+                        MAX_WAV_BYTES as u32,
+                        &raw mut raw_buf,
+                    )
                 };
                 let Some(buf_nn) = NonNull::new(raw_buf).filter(|_| rc == 0) else {
-                    // SAFETY: Synchronous dispose frees any buffers allocated so far before dropping `Arc`.
-                    unsafe {
-                        let _ = AudioQueueDispose(queue.as_ptr(), 1);
-                        let _ = Arc::from_raw(user_data_ptr);
-                    }
                     return Err(AudioError::BackendFailure {
                         os_status: rc,
                         context: "AudioQueueAllocateBuffer",
@@ -566,29 +614,15 @@ pub mod core_audio {
                 };
                 // SAFETY: Exclusive initialization prior to enqueueing `buf_nn`.
                 unsafe { (*buf_nn.as_ptr()).user_data = idx as *mut c_void };
-                *slot = Some(buf_nn);
+                *slot = buf_nn;
             }
 
-            // SAFETY: All 4 slots were populated in the loop above.
-            let buffers = [
-                bufs[0].ok_or(AudioError::QueueSaturated)?,
-                bufs[1].ok_or(AudioError::QueueSaturated)?,
-                bufs[2].ok_or(AudioError::QueueSaturated)?,
-                bufs[3].ok_or(AudioError::QueueSaturated)?,
-            ];
-
-            let live = LiveQueue {
-                queue,
-                buffers,
-                free_mask,
-                callback_user_data: user_data_ptr,
-            };
             // SAFETY: Valid live queue handle.
             let vol_rc = unsafe {
                 AudioQueueSetParameter(
                     live.queue.as_ptr(),
                     K_AUDIO_QUEUE_PARAM_VOLUME,
-                    volume.clamp(0.0, 1.0),
+                    sanitize_unit(volume),
                 )
             };
             if vol_rc != 0 {
@@ -605,32 +639,61 @@ pub mod core_audio {
                     context: "AudioQueueStart",
                 });
             }
+            live.running = true;
             Ok(live)
         }
     }
 
     impl AudioOutputBackend for CoreAudioBackend {
         fn ensure_started(&mut self, volume: f32) -> Result<(), AudioError> {
-            if self.live.is_none() {
-                self.live = Some(Self::init_queue(volume)?);
+            let safe_vol = sanitize_unit(volume);
+            if let Some(live) = self.live.as_mut() {
+                // SAFETY: Valid live queue handle.
+                let vol_rc = unsafe {
+                    AudioQueueSetParameter(
+                        live.queue.as_ptr(),
+                        K_AUDIO_QUEUE_PARAM_VOLUME,
+                        safe_vol,
+                    )
+                };
+                if vol_rc != 0 {
+                    return Err(AudioError::BackendFailure {
+                        os_status: vol_rc,
+                        context: "AudioQueueSetParameter(Volume)",
+                    });
+                }
+                if !live.running {
+                    // SAFETY: Restart queue cleanly after `stop_immediate()` so playback resumes.
+                    let start_rc = unsafe { AudioQueueStart(live.queue.as_ptr(), null()) };
+                    if start_rc != 0 {
+                        return Err(AudioError::BackendFailure {
+                            os_status: start_rc,
+                            context: "AudioQueueStart(restart)",
+                        });
+                    }
+                    live.running = true;
+                }
             } else {
-                self.set_volume(volume)?;
+                self.live = Some(Self::init_queue(safe_vol)?);
             }
             Ok(())
         }
 
         fn enqueue_pcm16(&mut self, samples: &[i16], gain: f32) -> Result<(), AudioError> {
+            if samples.is_empty() {
+                return Err(AudioError::InvalidWav("empty PCM clip".into()));
+            }
             let byte_len = samples.len().saturating_mul(2);
-            if byte_len == 0 || byte_len > MAX_WAV_BYTES {
+            if byte_len > MAX_WAV_BYTES {
                 return Err(AudioError::WavTooLarge {
                     len: byte_len,
                     max: MAX_WAV_BYTES,
                 });
             }
-            let Some(live) = self.live.as_ref() else {
+            let Some(live) = self.live.as_ref().filter(|q| q.running) else {
                 return Err(AudioError::BackendFailure {
                     os_status: -1,
-                    context: "enqueue_pcm16(disposed)",
+                    context: "enqueue_pcm16(stopped)",
                 });
             };
 
@@ -648,7 +711,6 @@ pub mod core_audio {
             };
 
             let buf_ptr = live.buffers[idx].as_ptr();
-            let g = gain.clamp(0.0, 1.0);
             // SAFETY: Buffer `idx` is exclusively owned by us until `AudioQueueEnqueueBuffer` succeeds.
             unsafe {
                 let cap = (*buf_ptr).audio_data_bytes_capacity as usize;
@@ -659,13 +721,11 @@ pub mod core_audio {
                         max: cap,
                     });
                 }
-                let dst = std::slice::from_raw_parts_mut((*buf_ptr).audio_data.cast::<u8>(), byte_len);
-                for (dst_pair, &sample) in dst.as_chunks_mut::<2>().0.iter_mut().zip(samples.iter()) {
-                    let scaled = (f32::from(sample) * g)
-                        .round()
-                        .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                        as i16;
-                    *dst_pair = scaled.to_le_bytes();
+                let dst =
+                    std::slice::from_raw_parts_mut((*buf_ptr).audio_data.cast::<u8>(), byte_len);
+                for (dst_pair, &sample) in dst.as_chunks_mut::<2>().0.iter_mut().zip(samples.iter())
+                {
+                    *dst_pair = scale_i16(sample, gain).to_le_bytes();
                 }
                 (*buf_ptr).audio_data_byte_size = byte_len as u32;
                 let rc = AudioQueueEnqueueBuffer(live.queue.as_ptr(), buf_ptr, 0, null());
@@ -689,7 +749,7 @@ pub mod core_audio {
                 AudioQueueSetParameter(
                     live.queue.as_ptr(),
                     K_AUDIO_QUEUE_PARAM_VOLUME,
-                    volume.clamp(0.0, 1.0),
+                    sanitize_unit(volume),
                 )
             };
             if rc != 0 {
@@ -702,10 +762,10 @@ pub mod core_audio {
         }
 
         fn stop_immediate(&mut self) -> Result<(), AudioError> {
-            let Some(live) = self.live.as_ref() else {
+            let Some(live) = self.live.as_mut() else {
                 return Ok(());
             };
-            // SAFETY: Immediate stop flushes queued buffers synchronously and returns them via callback.
+            // SAFETY: Immediate stop flushes queued buffers synchronously and joins pending callbacks.
             let rc = unsafe { AudioQueueStop(live.queue.as_ptr(), 1) };
             if rc != 0 {
                 return Err(AudioError::BackendFailure {
@@ -713,7 +773,7 @@ pub mod core_audio {
                     context: "AudioQueueStop",
                 });
             }
-            // Restart paused queue silently only when next cue arrives; mark all buffers available.
+            live.running = false;
             live.free_mask.store(ALL_BUFFERS_FREE_MASK, Ordering::Release);
             Ok(())
         }
@@ -740,10 +800,8 @@ pub struct MuxAudioEngine<B: AudioOutputBackend> {
     speak_listening: bool,
     explicit_mute: bool,
     volume: f32,
-    cues: HashMap<String, PcmAudioClip>,
+    cues: HashMap<(Option<String>, String), PcmAudioClip>,
     backend: B,
-    played_count: u64,
-    suppressed_count: u64,
 }
 
 impl<B: AudioOutputBackend> MuxAudioEngine<B> {
@@ -759,25 +817,28 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
             volume: 1.0,
             cues: HashMap::new(),
             backend,
-            played_count: 0,
-            suppressed_count: 0,
         }
     }
 
-    /// Registers a validated 16-bit mono 22.05 kHz WAV (`<= 128 KiB`) cue.
+    /// Registers a validated 16-bit mono 22.05 kHz WAV (`<= 128 KiB`) cue under the global namespace.
     pub fn register_wav_cue(
         &mut self,
         cue_id: impl Into<String>,
         wav_bytes: &[u8],
     ) -> Result<(), AudioError> {
-        let clip = parse_wav_pcm16_mono_22050(wav_bytes)?;
-        self.cues.insert(cue_id.into(), clip);
-        Ok(())
+        self.register_pack_wav_cue(None, cue_id, wav_bytes)
     }
 
-    /// Registers an already-decoded [`PcmAudioClip`].
-    pub fn register_pcm_cue(&mut self, cue_id: impl Into<String>, clip: PcmAudioClip) {
-        self.cues.insert(cue_id.into(), clip);
+    /// Registers a validated 16-bit mono 22.05 kHz WAV (`<= 128 KiB`) cue scoped to an optional `pack_id`.
+    pub fn register_pack_wav_cue(
+        &mut self,
+        pack_id: Option<String>,
+        cue_id: impl Into<String>,
+        wav_bytes: &[u8],
+    ) -> Result<(), AudioError> {
+        let clip = parse_wav_pcm16_mono_22050(wav_bytes)?;
+        self.cues.insert((pack_id, cue_id.into()), clip);
+        Ok(())
     }
 
     /// Transitions `display.mode`. Entering [`DisplayMode::Boring`] immediately disposes the
@@ -799,16 +860,21 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
 
     /// Enforces fail-closed `OwO Speak` `Listening` hard-mute.
     ///
-    /// Entering `Listening` immediately halts playback and clamps output volume to `0.0`.
+    /// Entering `Listening` immediately halts playback and clamps output volume to `0.0`; if
+    /// stopping or muting the backend fails, the queue is disposed fail-closed so audio cannot leak.
     /// While `Listening` is active, no `PlayCue`, `PlayTone`, or `SetMute { muted: false }`
     /// can emit audio.
     pub fn set_speak_listening(&mut self, listening: bool) {
         self.speak_listening = listening;
         if listening {
-            let _ = self.backend.set_volume(0.0);
-            let _ = self.backend.stop_immediate();
-        } else if !self.is_effectively_muted() && self.backend.is_alive() {
-            let _ = self.backend.set_volume(self.volume);
+            if self.backend.set_volume(0.0).is_err() || self.backend.stop_immediate().is_err() {
+                self.backend.dispose();
+            }
+        } else if !self.is_effectively_muted()
+            && self.backend.is_alive()
+            && self.backend.set_volume(self.volume).is_err()
+        {
+            self.backend.dispose();
         }
     }
 
@@ -832,11 +898,6 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
     }
 
     #[must_use]
-    pub const fn speak_listening(&self) -> bool {
-        self.speak_listening
-    }
-
-    #[must_use]
     pub fn is_queue_alive(&self) -> bool {
         self.backend.is_alive()
     }
@@ -846,45 +907,39 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
         &self.backend
     }
 
-    #[must_use]
-    pub const fn played_count(&self) -> u64 {
-        self.played_count
+    pub const fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
-    #[must_use]
-    pub const fn suppressed_count(&self) -> u64 {
-        self.suppressed_count
-    }
-
-    /// Plays `clip` iff audio is opted-in, in Fun mode, and not hard-muted.
-    /// Returns `Ok(true)` when enqueued or `Ok(false)` when suppressed fail-closed.
-    pub fn play_pcm(&mut self, clip: &PcmAudioClip, gain: f32) -> Result<bool, AudioError> {
+    fn play_pcm(&mut self, clip: &PcmAudioClip, gain: f32) -> Result<bool, AudioError> {
         if self.is_effectively_muted() {
-            self.suppressed_count = self.suppressed_count.saturating_add(1);
-            if matches!(self.display_mode, DisplayMode::Boring) || !self.display_audio_enabled {
-                self.backend.dispose();
-            }
             return Ok(false);
         }
         self.backend.ensure_started(self.volume)?;
         self.backend.enqueue_pcm16(&clip.samples, gain)?;
-        self.played_count = self.played_count.saturating_add(1);
         Ok(true)
     }
 
     /// Validates and executes a cross-surface [`AudioCmd`] under fail-closed gating.
-    /// Returns `Ok(true)` if audio was enqueued for playback, `Ok(false)` otherwise.
+    ///
+    /// Note: `AudioCmd::PlayTone` enforces 22.05 kHz sub-Nyquist frequency (`20..=10_000 Hz`) and
+    /// `<= 2_000 ms` duration (`<= 88.2 KiB` PCM). `SetMute` with `reason = "speak_listening"` or
+    /// `"speak_idle"` routes cleanly into the fail-closed `Listening` hard-mute state.
     pub fn apply_cmd(&mut self, cmd: &AudioCmd) -> Result<bool, AudioError> {
         cmd.validate()?;
         match cmd {
-            AudioCmd::PlayCue { cue_id, gain, .. } => {
+            AudioCmd::PlayCue {
+                cue_id,
+                gain,
+                pack_id,
+            } => {
                 if self.is_effectively_muted() {
-                    self.suppressed_count = self.suppressed_count.saturating_add(1);
                     return Ok(false);
                 }
                 let clip = self
                     .cues
-                    .get(cue_id)
+                    .get(&(pack_id.clone(), cue_id.clone()))
+                    .or_else(|| self.cues.get(&(None, cue_id.clone())))
                     .cloned()
                     .ok_or_else(|| AudioError::CueNotFound(cue_id.clone()))?;
                 self.play_pcm(&clip, gain.unwrap_or(1.0))
@@ -895,30 +950,47 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
                 gain,
             } => {
                 if self.is_effectively_muted() {
-                    self.suppressed_count = self.suppressed_count.saturating_add(1);
                     return Ok(false);
                 }
                 let clip = synthesize_tone_pcm16(*freq_hz, *duration_ms, gain.unwrap_or(0.6))?;
                 self.play_pcm(&clip, 1.0)
             }
             AudioCmd::Stop { .. } => {
-                let _ = self.backend.stop_immediate();
+                if let Err(err) = self.backend.stop_immediate() {
+                    self.backend.dispose();
+                    return Err(err);
+                }
                 Ok(false)
             }
-            AudioCmd::SetMute { muted, .. } => {
+            AudioCmd::SetMute { muted, reason } => {
+                match (*muted, reason.as_deref()) {
+                    (true, Some("speak_listening")) => {
+                        self.set_speak_listening(true);
+                        return Ok(false);
+                    }
+                    (false, Some("speak_idle")) => {
+                        self.set_speak_listening(false);
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
                 self.explicit_mute = *muted;
                 if *muted {
-                    let _ = self.backend.set_volume(0.0);
-                    let _ = self.backend.stop_immediate();
+                    let vol_res = self.backend.set_volume(0.0);
+                    let stop_res = self.backend.stop_immediate();
+                    if let Err(err) = vol_res.and(stop_res) {
+                        self.backend.dispose();
+                        return Err(err);
+                    }
                 } else if !self.is_effectively_muted() && self.backend.is_alive() {
-                    // Notice: when `speak_listening == true`, `is_effectively_muted()` remains true
-                    // so `SetMute { muted: false }` can NEVER defeat Listening hard-mute.
-                    let _ = self.backend.set_volume(self.volume);
+                    // When `speak_listening == true`, `is_effectively_muted()` stays true so
+                    // `SetMute { muted: false }` can NEVER defeat Listening hard-mute.
+                    self.backend.set_volume(self.volume)?;
                 }
                 Ok(false)
             }
             AudioCmd::SetVolume { volume } => {
-                self.volume = volume.clamp(0.0, 1.0);
+                self.volume = sanitize_unit(*volume);
                 if !self.is_effectively_muted() && self.backend.is_alive() {
                     self.backend.set_volume(self.volume)?;
                 }
@@ -934,7 +1006,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wav_parser_rejects_wrong_sample_rate_and_channels() {
+    fn wav_parser_rejects_wrong_sample_rate_channels_and_empty_samples() {
+        assert!(matches!(
+            encode_wav_pcm16_mono_22050(&[]),
+            Err(AudioError::InvalidWav(_))
+        ));
+
         let mut wav = encode_wav_pcm16_mono_22050(&[0, 100, -100, 0]).unwrap_or_default();
         assert!(parse_wav_pcm16_mono_22050(&wav).is_ok());
 

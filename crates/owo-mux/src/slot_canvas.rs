@@ -1,7 +1,8 @@
 //! Hybrid dumb slot renderer for `owo-mux` (`OwO-Workshop/owo-core-v2#11`, `CHARTER.md` §§5, 9).
 //!
 //! Supports two transports behind one data-driven primitive with zero buddy or mini-game logic:
-//! 1. Bounded `<= 4 KiB` (`owo_ctl::MAX_STATE_PAYLOAD_BYTES`) `StateTable` ambient descriptors.
+//! 1. Bounded `<= 4 KiB` (`4_096` B, matching `owo_ctl::MAX_STATE_PAYLOAD_BYTES`) `StateTable`
+//!    ambient descriptors.
 //! 2. `30–60 Hz` `stream.open` seqlock `ShmRegion` frame buffers (JSON or compact binary `OWOS`).
 //!
 //! Also implements [`MuxSlotBridge`] so Wave 6 (`#12`) wires directly into [`crate::shell::BoringShell`].
@@ -10,16 +11,16 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 
 use owo_ctl::{CtlError, LayoutRect, MAX_STATE_PAYLOAD_BYTES, ShmRegion};
 use serde::{Deserialize, Serialize};
 
 use crate::DisplayMode;
 use crate::atlas_cache::{AtlasCache, PackRevSyncReport};
+use crate::mux_skin::ORNAMENT_PASSTHROUGH_KIND;
 use crate::render_target::{ColorRgba, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor};
 
-/// Hard upper bound on `StateTable` ambient slot descriptors (`4 KiB`, matching `owo-ctl`).
+/// Hard upper bound on `StateTable` ambient slot descriptors (`4_096` B, matching `owo-ctl`).
 pub const MAX_AMBIENT_DESCRIPTOR_BYTES: usize = MAX_STATE_PAYLOAD_BYTES;
 
 /// Minimum allowed interactive `shm` stream refresh rate in Hz.
@@ -32,7 +33,7 @@ pub const MAX_SHM_STREAM_HZ: u32 = 60;
 pub const MAX_SLOT_DRAW_ITEMS: usize = 256;
 
 /// Seqlock retry budget when sampling an active `ShmRegion`.
-pub const SHM_SEQLOCK_MAX_RETRIES: usize = 16;
+pub const SHM_SEQLOCK_MAX_RETRIES: usize = 64;
 
 /// Magic header (`"OWOS"`) for compact zero-overhead binary `shm` quad frames.
 pub const SHM_BINARY_MAGIC: [u8; 4] = *b"OWOS";
@@ -109,6 +110,14 @@ impl CanvasQuadSpec {
                 "quad id must be 1..=64 bytes".into(),
             ));
         }
+        if self.kind.trim().is_empty()
+            || self.kind.len() > 64
+            || self.kind == ORNAMENT_PASSTHROUGH_KIND
+        {
+            return Err(SlotCanvasError::InvalidGeometry(
+                "quad kind must be 1..=64 non-reserved bytes".into(),
+            ));
+        }
         validate_local_rect(self.x, self.y, self.width, self.height)
     }
 }
@@ -142,7 +151,7 @@ impl SpriteDrawCall {
     }
 }
 
-/// Bounded `<= 4 KiB` `StateTable` ambient draw descriptor (zero buddy/mood logic).
+/// Bounded `<= 4 KiB` (`4_096` B) `StateTable` ambient draw descriptor (zero buddy/mood logic).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmbientSlotDescriptor {
     pub pack_rev: u64,
@@ -154,7 +163,7 @@ pub struct AmbientSlotDescriptor {
 }
 
 impl AmbientSlotDescriptor {
-    /// Parses and validates a `StateTable` JSON payload, failing closed above `4 KiB`.
+    /// Parses and validates a `StateTable` JSON payload, failing closed above `4_096` B.
     pub fn parse_bounded_json(raw: &[u8]) -> Result<Self, SlotCanvasError> {
         if raw.len() > MAX_AMBIENT_DESCRIPTOR_BYTES {
             return Err(SlotCanvasError::AmbientPayloadTooLarge {
@@ -203,17 +212,30 @@ impl ShmSlotFrame {
                 "binary OWOS encoding supports quads only; use JSON for sprite calls".into(),
             ));
         }
-        let quad_count = u16::try_from(self.quads.len()).map_err(|_| {
-            SlotCanvasError::TooManyDrawItems {
-                count: self.quads.len(),
-                max: MAX_SLOT_DRAW_ITEMS,
+
+        // Validate f32 narrowing up front so encode never produces Inf or zero-size quads.
+        let mut encoded_quads = Vec::with_capacity(self.quads.len());
+        for quad in &self.quads {
+            let (x, y, w, h) = (
+                quad.x as f32,
+                quad.y as f32,
+                quad.width as f32,
+                quad.height as f32,
+            );
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+            {
+                return Err(SlotCanvasError::InvalidGeometry(
+                    "quad geometry cannot be represented as finite positive f32".into(),
+                ));
             }
-        })?;
-        let target_hz = u16::try_from(self.target_hz)
-            .map_err(|_| SlotCanvasError::InvalidStreamRate { hz: self.target_hz })?;
+            encoded_quads.push((x, y, w, h, quad.color));
+        }
+
+        let quad_count = self.quads.len() as u16;
+        let target_hz = self.target_hz as u16;
 
         let mut out =
-            Vec::with_capacity(SHM_BINARY_HEADER_LEN + self.quads.len() * SHM_BINARY_QUAD_LEN);
+            Vec::with_capacity(SHM_BINARY_HEADER_LEN + encoded_quads.len() * SHM_BINARY_QUAD_LEN);
         out.extend_from_slice(&SHM_BINARY_MAGIC);
         out.push(SHM_BINARY_VERSION);
         out.extend_from_slice(&[0u8; 3]);
@@ -221,12 +243,12 @@ impl ShmSlotFrame {
         out.extend_from_slice(&self.pack_rev.to_le_bytes());
         out.extend_from_slice(&target_hz.to_le_bytes());
         out.extend_from_slice(&quad_count.to_le_bytes());
-        for quad in &self.quads {
-            out.extend_from_slice(&(quad.x as f32).to_le_bytes());
-            out.extend_from_slice(&(quad.y as f32).to_le_bytes());
-            out.extend_from_slice(&(quad.width as f32).to_le_bytes());
-            out.extend_from_slice(&(quad.height as f32).to_le_bytes());
-            out.extend_from_slice(&quad.color);
+        for (x, y, w, h, color) in encoded_quads {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&color);
         }
         Ok(out)
     }
@@ -262,6 +284,9 @@ impl ShmSlotFrame {
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         let target_hz = u32::from(u16::from_le_bytes([raw[24], raw[25]]));
+        if !(MIN_SHM_STREAM_HZ..=MAX_SHM_STREAM_HZ).contains(&target_hz) {
+            return Err(SlotCanvasError::InvalidStreamRate { hz: target_hz });
+        }
         let quad_count = usize::from(u16::from_le_bytes([raw[26], raw[27]]));
         if quad_count > MAX_SLOT_DRAW_ITEMS {
             return Err(SlotCanvasError::TooManyDrawItems {
@@ -269,9 +294,7 @@ impl ShmSlotFrame {
                 max: MAX_SLOT_DRAW_ITEMS,
             });
         }
-        let expected_len = SHM_BINARY_HEADER_LEN
-            .checked_add(quad_count * SHM_BINARY_QUAD_LEN)
-            .ok_or_else(|| SlotCanvasError::ShmDecode("binary shm frame size overflow".into()))?;
+        let expected_len = SHM_BINARY_HEADER_LEN + quad_count * SHM_BINARY_QUAD_LEN;
         if raw.len() != expected_len {
             return Err(SlotCanvasError::ShmDecode(format!(
                 "binary shm frame length {} does not match expected {expected_len}",
@@ -279,48 +302,17 @@ impl ShmSlotFrame {
             )));
         }
 
+        let (chunks, _) = raw[SHM_BINARY_HEADER_LEN..].as_chunks::<SHM_BINARY_QUAD_LEN>();
         let mut quads = Vec::with_capacity(quad_count);
-        let mut cursor = SHM_BINARY_HEADER_LEN;
-        for idx in 0..quad_count {
-            let x = f64::from(f32::from_le_bytes([
-                raw[cursor],
-                raw[cursor + 1],
-                raw[cursor + 2],
-                raw[cursor + 3],
-            ]));
-            let y = f64::from(f32::from_le_bytes([
-                raw[cursor + 4],
-                raw[cursor + 5],
-                raw[cursor + 6],
-                raw[cursor + 7],
-            ]));
-            let width = f64::from(f32::from_le_bytes([
-                raw[cursor + 8],
-                raw[cursor + 9],
-                raw[cursor + 10],
-                raw[cursor + 11],
-            ]));
-            let height = f64::from(f32::from_le_bytes([
-                raw[cursor + 12],
-                raw[cursor + 13],
-                raw[cursor + 14],
-                raw[cursor + 15],
-            ]));
-            let color = [
-                raw[cursor + 16],
-                raw[cursor + 17],
-                raw[cursor + 18],
-                raw[cursor + 19],
-            ];
-            cursor += SHM_BINARY_QUAD_LEN;
+        for (idx, q) in chunks.iter().enumerate() {
             quads.push(CanvasQuadSpec {
                 id: format!("shm_q{idx}"),
                 kind: "shm_quad".to_owned(),
-                x,
-                y,
-                width,
-                height,
-                color,
+                x: f64::from(f32::from_le_bytes([q[0], q[1], q[2], q[3]])),
+                y: f64::from(f32::from_le_bytes([q[4], q[5], q[6], q[7]])),
+                width: f64::from(f32::from_le_bytes([q[8], q[9], q[10], q[11]])),
+                height: f64::from(f32::from_le_bytes([q[12], q[13], q[14], q[15]])),
+                color: [q[16], q[17], q[18], q[19]],
             });
         }
 
@@ -344,7 +336,7 @@ pub enum SlotTransportMode {
     ShmStream { target_hz: u32 },
 }
 
-/// Pure data-driven hybrid slot renderer combining `< 4 KiB` `StateTable` ambient updates,
+/// Pure data-driven hybrid slot renderer combining `<= 4 KiB` `StateTable` ambient updates,
 /// `30–60 Hz` `stream.open` `shm` buffers, and [`AtlasCache`] sprite lookups.
 #[derive(Debug)]
 pub struct SlotCanvas {
@@ -352,11 +344,10 @@ pub struct SlotCanvas {
     bounds: LayoutRect,
     atlas: AtlasCache,
     ambient: Option<AmbientSlotDescriptor>,
-    shm_region: Option<Arc<ShmRegion>>,
+    shm_region: Option<ShmRegion>,
     shm_scratch: Vec<u8>,
     last_shm_seq: u64,
     last_shm_frame: Option<ShmSlotFrame>,
-    last_poll_ms: u64,
     reduce_motion: bool,
 }
 
@@ -367,7 +358,7 @@ impl SlotCanvas {
         Self::with_atlas(slot_id, bounds, AtlasCache::new())
     }
 
-    /// Creates a [`SlotCanvas`] with an explicit [`AtlasCache`].
+    /// Creates a [`SlotCanvas`] with an explicit [`AtlasCache`] (allows per-slot budget slicing).
     #[must_use]
     pub fn with_atlas(slot_id: impl Into<String>, bounds: LayoutRect, atlas: AtlasCache) -> Self {
         Self {
@@ -379,24 +370,13 @@ impl SlotCanvas {
             shm_scratch: Vec::new(),
             last_shm_seq: 0,
             last_shm_frame: None,
-            last_poll_ms: 0,
             reduce_motion: false,
         }
     }
 
-    #[must_use]
-    pub fn slot_id(&self) -> &str {
-        &self.slot_id
-    }
-
-    #[must_use]
-    pub const fn bounds(&self) -> &LayoutRect {
-        &self.bounds
-    }
-
-    #[must_use]
-    pub const fn atlas(&self) -> &AtlasCache {
-        &self.atlas
+    /// Updates slot viewport bounds on live Adapter A window resizes without dropping `atlas` or `shm`.
+    pub fn set_bounds(&mut self, bounds: LayoutRect) {
+        self.bounds = bounds;
     }
 
     pub const fn atlas_mut(&mut self) -> &mut AtlasCache {
@@ -408,25 +388,50 @@ impl SlotCanvas {
         self.reduce_motion = reduce_motion;
     }
 
-    /// Synchronizes the slot's [`AtlasCache`] monotonically with `pack_rev`.
+    /// Synchronizes the slot's [`AtlasCache`] monotonically with `pack_rev` and clears any
+    /// cached ambient/shm frame stamped from an older `pack_rev` (zero stale frames).
     pub fn sync_pack_rev(
         &mut self,
         pack_rev: u64,
         retained_keys: Option<&HashSet<String>>,
     ) -> PackRevSyncReport {
-        self.atlas.sync_pack_rev(pack_rev, retained_keys)
+        let report = self.atlas.sync_pack_rev(pack_rev, retained_keys);
+        if !report.ignored_regression {
+            let active = report.active_rev;
+            if self.ambient.as_ref().is_some_and(|a| a.pack_rev < active) {
+                self.ambient = None;
+            }
+            if self
+                .last_shm_frame
+                .as_ref()
+                .is_some_and(|f| f.pack_rev < active)
+            {
+                self.last_shm_frame = None;
+            }
+        }
+        report
     }
 
-    /// Parses and installs a bounded `<= 4 KiB` `StateTable` ambient descriptor.
+    /// Parses and installs a bounded `<= 4_096` B `StateTable` ambient descriptor.
     pub fn apply_ambient_json(&mut self, raw: &[u8]) -> Result<(), SlotCanvasError> {
         let desc = AmbientSlotDescriptor::parse_bounded_json(raw)?;
         self.ambient = Some(desc);
         Ok(())
     }
 
-    /// Validates and installs a pre-parsed [`AmbientSlotDescriptor`].
+    /// Validates and installs a pre-parsed [`AmbientSlotDescriptor`], enforcing the `<= 4_096` B
+    /// serialized `StateTable` cap fail-closed.
     pub fn apply_ambient(&mut self, desc: AmbientSlotDescriptor) -> Result<(), SlotCanvasError> {
         desc.validate()?;
+        let encoded_len = serde_json::to_vec(&desc)
+            .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?
+            .len();
+        if encoded_len > MAX_AMBIENT_DESCRIPTOR_BYTES {
+            return Err(SlotCanvasError::AmbientPayloadTooLarge {
+                len: encoded_len,
+                max: MAX_AMBIENT_DESCRIPTOR_BYTES,
+            });
+        }
         self.ambient = Some(desc);
         Ok(())
     }
@@ -434,15 +439,10 @@ impl SlotCanvas {
     /// Maps an `SCM_RIGHTS`-received `stream.open` `Shm` file descriptor read-only.
     pub fn attach_shm_fd(&mut self, fd: &OwnedFd) -> Result<(), SlotCanvasError> {
         let region = ShmRegion::map_from_fd(fd, false)?;
-        self.attach_shm_region(Arc::new(region));
-        Ok(())
-    }
-
-    /// Attaches an already-mapped [`ShmRegion`] for `30–60 Hz` interactive frame polling.
-    pub fn attach_shm_region(&mut self, region: Arc<ShmRegion>) {
         self.shm_region = Some(region);
         self.last_shm_seq = 0;
         self.last_shm_frame = None;
+        Ok(())
     }
 
     /// Detaches any active `shm` stream and falls back cleanly to ambient `StateTable` rendering.
@@ -453,17 +453,22 @@ impl SlotCanvas {
     }
 
     /// Polls the attached `ShmRegion` seqlock without allocating when the sequence is unchanged.
-    /// Returns `Ok(true)` iff a newer frame was decoded.
-    pub fn poll_shm(&mut self, now_ms: u64) -> Result<bool, SlotCanvasError> {
-        self.last_poll_ms = now_ms;
+    ///
+    /// On transient writer contention (odd sequence or retry exhaustion), keeps the last-known-good
+    /// frame and returns `Ok(false)`. Returns `Ok(true)` iff a newer frame was decoded.
+    pub fn poll_shm(&mut self) -> Result<bool, SlotCanvasError> {
         let Some(region) = self.shm_region.as_ref() else {
             return Ok(false);
         };
         let current_seq = region.seq();
-        if current_seq == 0 || current_seq == self.last_shm_seq {
+        if current_seq == 0 || (current_seq & 1) != 0 || current_seq == self.last_shm_seq {
             return Ok(false);
         }
-        let (seq, _flags) = region.read_slot(&mut self.shm_scratch, SHM_SEQLOCK_MAX_RETRIES)?;
+        let (seq, _flags) = match region.read_slot(&mut self.shm_scratch, SHM_SEQLOCK_MAX_RETRIES) {
+            Ok(pair) => pair,
+            Err(CtlError::Timeout(_)) => return Ok(false),
+            Err(err) => return Err(SlotCanvasError::Ctl(err)),
+        };
         if seq == 0 || seq == self.last_shm_seq || self.shm_scratch.is_empty() {
             return Ok(false);
         }
@@ -487,36 +492,46 @@ impl SlotCanvas {
         SlotTransportMode::Idle
     }
 
-    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds`.
+    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds` with zero frame cloning.
     ///
     /// Returns `Ok(None)` immediately in [`DisplayMode::Boring`] (zero Fun rendering).
     pub fn render(
         &mut self,
-        now_ms: u64,
+        _now_ms: u64,
         display_mode: DisplayMode,
     ) -> Result<Option<SlotDescriptor>, SlotCanvasError> {
         if display_mode == DisplayMode::Boring {
             return Ok(None);
         }
-        let _ = self.poll_shm(now_ms)?;
+        let _ = self.poll_shm()?;
 
-        let (pack_rev, frame_seq, sprites, quads) = if let Some(shm) = self.last_shm_frame.clone() {
-            (shm.pack_rev, shm.frame_seq, shm.sprites, shm.quads)
-        } else if let Some(amb) = self.ambient.clone() {
-            (amb.pack_rev, amb.frame_seq, amb.sprites, amb.quads)
-        } else {
-            return Ok(None);
-        };
+        let Self {
+            slot_id,
+            bounds,
+            atlas,
+            ambient,
+            last_shm_frame,
+            reduce_motion,
+            ..
+        } = self;
+
+        let (pack_rev, frame_seq, sprites, quads): (u64, u64, &[SpriteDrawCall], &[CanvasQuadSpec]) =
+            if let Some(shm) = last_shm_frame.as_ref() {
+                (shm.pack_rev, shm.frame_seq, &shm.sprites, &shm.quads)
+            } else if let Some(amb) = ambient.as_ref() {
+                (amb.pack_rev, amb.frame_seq, &amb.sprites, &amb.quads)
+            } else {
+                return Ok(None);
+            };
 
         let mut scene_quads = Vec::with_capacity(sprites.len() + quads.len());
-        for sprite in &sprites {
-            let effective_frame = if self.reduce_motion {
+        for sprite in sprites {
+            let effective_frame = if *reduce_motion {
                 0
             } else {
                 sprite.frame_index
             };
-            let color = self
-                .atlas
+            let color = atlas
                 .get(&sprite.atlas_key)
                 .map(|sheet| sheet.sample_frame_rgba(effective_frame))
                 .unwrap_or_else(|| {
@@ -528,7 +543,7 @@ impl SlotCanvas {
                     )
                 });
             if let Some((gx, gy, gw, gh)) =
-                clamp_into_bounds(&self.bounds, sprite.x, sprite.y, sprite.width, sprite.height)
+                clamp_into_bounds(bounds, sprite.x, sprite.y, sprite.width, sprite.height)
             {
                 scene_quads.push(SceneQuad::new(
                     sprite.id.clone(),
@@ -542,9 +557,9 @@ impl SlotCanvas {
             }
         }
 
-        for quad in &quads {
+        for quad in quads {
             if let Some((gx, gy, gw, gh)) =
-                clamp_into_bounds(&self.bounds, quad.x, quad.y, quad.width, quad.height)
+                clamp_into_bounds(bounds, quad.x, quad.y, quad.width, quad.height)
             {
                 scene_quads.push(SceneQuad::new(
                     quad.id.clone(),
@@ -559,8 +574,8 @@ impl SlotCanvas {
         }
 
         Ok(Some(SlotDescriptor {
-            slot_id: self.slot_id.clone(),
-            bounds: self.bounds.clone(),
+            slot_id: slot_id.clone(),
+            bounds: bounds.clone(),
             pack_rev,
             display_mode,
             frame_seq,
@@ -625,6 +640,8 @@ fn validate_draw_lists(
 
 /// Offsets local slot coordinates by `bounds.(x, y)` and clamps strictly inside `bounds`
 /// so no slot draw call can ever escape its `LayoutRect` (`v2-master.md` §3.4).
+///
+/// Fails closed (`None`) on non-finite or non-positive `bounds` so `f64::clamp` can never panic.
 fn clamp_into_bounds(
     bounds: &LayoutRect,
     local_x: f64,
@@ -632,10 +649,22 @@ fn clamp_into_bounds(
     width: f64,
     height: f64,
 ) -> Option<(f64, f64, f64, f64)> {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return None;
+    }
     let min_x = bounds.x;
     let min_y = bounds.y;
     let max_x = bounds.x + bounds.width;
     let max_y = bounds.y + bounds.height;
+    if !max_x.is_finite() || !max_y.is_finite() || min_x >= max_x || min_y >= max_y {
+        return None;
+    }
 
     let x0 = (bounds.x + local_x).clamp(min_x, max_x);
     let y0 = (bounds.y + local_y).clamp(min_y, max_y);

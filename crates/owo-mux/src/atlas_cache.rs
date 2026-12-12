@@ -69,15 +69,18 @@ impl fmt::Display for AtlasError {
 impl Error for AtlasError {}
 
 /// Validated integer-scaled RGBA8 sprite strip stored in [`AtlasCache`].
+///
+/// Fields are private so invariants (`width > 0`, `height > 0`, `frame_count > 0`,
+/// `width % frame_count == 0`, `rgba.len() == width * height * 4`) are unbreakable once built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasSpriteSheet {
-    pub key: String,
-    pub pack_rev: u64,
-    pub width: u32,
-    pub height: u32,
-    pub frame_count: u32,
-    pub pixel_scale: u8,
-    pub rgba: Arc<[u8]>,
+    key: String,
+    pack_rev: u64,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    pixel_scale: u8,
+    rgba: Arc<[u8]>,
 }
 
 impl AtlasSpriteSheet {
@@ -126,6 +129,41 @@ impl AtlasSpriteSheet {
         })
     }
 
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[must_use]
+    pub const fn pack_rev(&self) -> u64 {
+        self.pack_rev
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub const fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+
+    #[must_use]
+    pub const fn pixel_scale(&self) -> u8 {
+        self.pixel_scale
+    }
+
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
     /// Exact resident RGBA byte footprint accounted against the `64 MiB` LRU budget.
     #[must_use]
     pub fn byte_size(&self) -> usize {
@@ -140,8 +178,8 @@ impl AtlasSpriteSheet {
         (idx * frame_w, 0, frame_w, self.height)
     }
 
-    /// Samples the top-left visible pixel (or first pixel) of `frame_index` as a flat RGBA tint
-    /// for lightweight quad compositing without re-decoding source assets.
+    /// Samples the center pixel of `frame_index` as a flat RGBA tint for lightweight
+    /// quad compositing without re-decoding source assets.
     #[must_use]
     pub fn sample_frame_rgba(&self, frame_index: u32) -> ColorRgba {
         let (fx, fy, fw, fh) = self.frame_rect(frame_index);
@@ -172,19 +210,6 @@ pub struct PackRevSyncReport {
     pub ignored_regression: bool,
 }
 
-/// Live telemetry snapshot for [`AtlasCache`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AtlasStats {
-    pub active_pack_rev: u64,
-    pub entry_count: usize,
-    pub used_bytes: usize,
-    pub max_bytes: usize,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-    pub pack_rev_invalidations: u64,
-}
-
 #[derive(Debug)]
 struct LruNode {
     sheet: AtlasSpriteSheet,
@@ -203,10 +228,7 @@ pub struct AtlasCache {
     free_slots: Vec<usize>,
     head: Option<usize>, // Most recently used
     tail: Option<usize>, // Least recently used
-    hits: u64,
-    misses: u64,
     evictions: u64,
-    pack_rev_invalidations: u64,
 }
 
 impl Default for AtlasCache {
@@ -234,10 +256,7 @@ impl AtlasCache {
             free_slots: Vec::new(),
             head: None,
             tail: None,
-            hits: 0,
-            misses: 0,
             evictions: 0,
-            pack_rev_invalidations: 0,
         }
     }
 
@@ -258,10 +277,7 @@ impl AtlasCache {
             });
         }
 
-        // Remove any prior version under the same key before computing remaining headroom.
-        if self.index.contains_key(&sheet.key) {
-            let _ = self.remove(&sheet.key);
-        }
+        let _ = self.remove(&sheet.key);
 
         let mut evicted = 0usize;
         while self.used_bytes.saturating_add(entry_bytes) > self.max_bytes {
@@ -284,39 +300,23 @@ impl AtlasCache {
         Ok(evicted)
     }
 
-    /// Fetches `key` and promotes it to MRU head. Never returns entries from a stale `pack_rev`.
+    /// Fetches `key` and promotes it to MRU head.
     pub fn get(&mut self, key: &str) -> Option<&AtlasSpriteSheet> {
-        let &slot = self.index.get(key).or_else(|| {
-            self.misses = self.misses.saturating_add(1);
-            None
-        })?;
-
-        let matches_rev = self
-            .nodes
-            .get(slot)
-            .and_then(Option::as_ref)
-            .is_some_and(|n| n.sheet.pack_rev == self.active_pack_rev);
-        if !matches_rev {
-            self.misses = self.misses.saturating_add(1);
-            return None;
-        }
-
+        let &slot = self.index.get(key)?;
         self.move_to_front(slot);
-        self.hits = self.hits.saturating_add(1);
         self.nodes
             .get(slot)
             .and_then(Option::as_ref)
             .map(|n| &n.sheet)
     }
 
-    /// Non-mutating lookup that does not alter LRU recency or hit/miss counters.
+    /// Non-mutating lookup that does not alter LRU recency.
     #[must_use]
     pub fn peek(&self, key: &str) -> Option<&AtlasSpriteSheet> {
         let &slot = self.index.get(key)?;
         self.nodes
             .get(slot)
             .and_then(Option::as_ref)
-            .filter(|n| n.sheet.pack_rev == self.active_pack_rev)
             .map(|n| &n.sheet)
     }
 
@@ -332,7 +332,7 @@ impl AtlasCache {
     /// Synchronizes the cache monotonically to `new_pack_rev` from `owo-buddyd`.
     ///
     /// - Regressions (`new_pack_rev < active_pack_rev`) are ignored fail-closed.
-    /// - When `retained_keys` is `None`, all entries from earlier revisions are purged immediately.
+    /// - When `retained_keys` is `None`, all entries from earlier revisions are purged in O(1).
     /// - When `retained_keys` is `Some(valid)`, unchanged content-addressed entries in `valid`
     ///   are retained and re-stamped to `new_pack_rev`, while every other entry is purged.
     pub fn sync_pack_rev(
@@ -363,10 +363,23 @@ impl AtlasCache {
         }
 
         self.active_pack_rev = new_pack_rev;
+        let Some(valid) = retained_keys else {
+            let invalidated_entries = self.len();
+            let freed_bytes = self.used_bytes;
+            self.clear();
+            return PackRevSyncReport {
+                previous_rev,
+                active_rev: self.active_pack_rev,
+                invalidated_entries,
+                retained_entries: 0,
+                freed_bytes,
+                ignored_regression: false,
+            };
+        };
+
         let mut keys_to_purge = Vec::new();
         for (key, &slot) in &self.index {
-            let keep = retained_keys.is_some_and(|set| set.contains(key));
-            if keep {
+            if valid.contains(key) {
                 if let Some(Some(node)) = self.nodes.get_mut(slot) {
                     node.sheet.pack_rev = new_pack_rev;
                 }
@@ -382,9 +395,6 @@ impl AtlasCache {
                 freed_bytes = freed_bytes.saturating_add(removed.byte_size());
             }
         }
-        self.pack_rev_invalidations = self
-            .pack_rev_invalidations
-            .saturating_add(invalidated_entries as u64);
 
         PackRevSyncReport {
             previous_rev,
@@ -432,17 +442,8 @@ impl AtlasCache {
     }
 
     #[must_use]
-    pub fn stats(&self) -> AtlasStats {
-        AtlasStats {
-            active_pack_rev: self.active_pack_rev,
-            entry_count: self.len(),
-            used_bytes: self.used_bytes,
-            max_bytes: self.max_bytes,
-            hits: self.hits,
-            misses: self.misses,
-            evictions: self.evictions,
-            pack_rev_invalidations: self.pack_rev_invalidations,
-        }
+    pub const fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Returns resident keys ordered from most-recently-used (head) to least-recently-used (tail).
@@ -463,14 +464,12 @@ impl AtlasCache {
 
     fn evict_lru(&mut self) -> Option<AtlasSpriteSheet> {
         let tail_slot = self.tail?;
-        let key = self
-            .nodes
-            .get(tail_slot)
-            .and_then(Option::as_ref)
-            .map(|n| n.sheet.key.clone())?;
-        let removed = self.remove(&key)?;
+        self.unlink(tail_slot);
+        let node = self.free_node(tail_slot)?;
+        let _ = self.index.remove(&node.sheet.key);
+        self.used_bytes = self.used_bytes.saturating_sub(node.sheet.byte_size());
         self.evictions = self.evictions.saturating_add(1);
-        Some(removed)
+        Some(node.sheet)
     }
 
     fn alloc_node(&mut self, node: LruNode) -> usize {

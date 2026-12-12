@@ -19,14 +19,14 @@ use owo_mux::audio_queue::{
     synthesize_tone_pcm16,
 };
 use owo_mux::frame_pacing::{
-    ActivityDemand, FixedMotionPreference, FrameAction, FramePacer,
-    NS_WINDOW_OCCLUSION_STATE_VISIBLE, PROMOTION_MAX_HZ, STANDARD_REFRESH_HZ, WindowOcclusionState,
+    ActivityDemand, FrameAction, FramePacer, NS_WINDOW_OCCLUSION_STATE_VISIBLE, PROMOTION_MAX_HZ,
+    STANDARD_REFRESH_HZ, WindowOcclusionState,
 };
 use owo_mux::headless::{
     DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use owo_mux::mux_skin::{
-    MuxSkin, MuxSkinSpec, ORNAMENT_Z_INDEX, SkinError, SkinOrnamentSpec,
+    MuxSkin, MuxSkinSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX, SkinError, SkinOrnamentSpec,
 };
 use owo_mux::palette::{DEFAULT_BORING_PALETTE, PaletteRegistry};
 use owo_mux::render_target::{ColorRgba, MuxSlotBridge, RenderScene, SceneQuad};
@@ -87,10 +87,7 @@ fn make_sheet(
     fill: [u8; 4],
 ) -> Result<AtlasSpriteSheet, AtlasError> {
     let pixel_count = (width as usize) * (height as usize);
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for _ in 0..pixel_count {
-        rgba.extend_from_slice(&fill);
-    }
+    let rgba = fill.repeat(pixel_count);
     AtlasSpriteSheet::new(key, pack_rev, width, height, frame_count, 2, rgba)
 }
 
@@ -163,7 +160,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     assert_eq!(scene.quads[1].color, skin.tokens().accent);
     // Decorative ornament appended as non-interactive passthrough.
     assert_eq!(scene.quads.len(), initial_quads.len() + 1);
-    assert_eq!(scene.quads[3].kind, "ornament_z25_passthrough");
+    assert_eq!(scene.quads[3].kind, ORNAMENT_PASSTHROUGH_KIND);
 
     // Applying a Fun skin when owo-buddy is NOT installed falls back cleanly to Boring.
     let gated = skin.apply_spec(Ok(parsed), false);
@@ -172,7 +169,8 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     assert_eq!(gated.active_skin_id, DEFAULT_BORING_SKIN);
     assert!(gated.fallback_notice.is_some());
 
-    // Rejects pointer-intercepting ornaments, remote URLs, and executable fields fail-closed.
+    // Rejects pointer-intercepting ornaments, wrong JSON types, pixel radius != 0, unknown
+    // palette_id, remote/data URIs, and executable fields fail-closed.
     let bad_ornament = SkinOrnamentSpec {
         id: "hijack".into(),
         x: 0.0,
@@ -185,17 +183,21 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     };
     assert!(matches!(bad_ornament.validate(), Err(SkinError::InvalidOrnament(_))));
 
-    let remote_url_json = r#"{ "id": "https://evil.invalid/skin", "mode": "fun", "palette_id": "ancient-temple" }"#;
-    assert!(matches!(
-        MuxSkinSpec::from_json(remote_url_json, &reg),
-        Err(SkinError::ForbiddenField(_))
-    ));
-
-    let script_json = r#"{ "id": "scripted", "mode": "fun", "palette_id": "ancient-temple", "script": "alert(1)" }"#;
-    assert!(matches!(
-        MuxSkinSpec::from_json(script_json, &reg),
-        Err(SkinError::ForbiddenField(_))
-    ));
+    for hostile_json in [
+        r##"{ "id": "https://evil.invalid/skin", "mode": "fun", "palette_id": "ancient-temple" }"##,
+        r##"{ "id": "data_uri", "label": "data:text/html,x", "mode": "fun", "palette_id": "ancient-temple" }"##,
+        r##"{ "id": "scripted", "mode": "fun", "palette_id": "ancient-temple", "script": "alert(1)" }"##,
+        r##"{ "id": "bad-mode-type", "mode": 123, "palette_id": "slate-dark" }"##,
+        r##"{ "id": "unknown-pal", "mode": "fun", "palette_id": "nonexistent-biome" }"##,
+        r##"{ "id": "rounded-pixel", "mode": "fun", "palette_id": "ancient-temple", "chrome": { "pixel_snapped": true, "corner_radius_px": 4 } }"##,
+        r##"{ "id": "bad-z", "mode": "fun", "palette_id": "ancient-temple", "ornaments": [{ "id": "o1", "x": 1.0, "y": 1.0, "width": 8.0, "height": 8.0, "color": "#ffffff", "z_index": -1 }] }"##,
+        r##"{ "id": "bad-pe", "mode": "fun", "palette_id": "ancient-temple", "ornaments": [{ "id": "o1", "x": 1.0, "y": 1.0, "width": 8.0, "height": 8.0, "color": "#ffffff", "pointer_events": "true" }] }"##,
+    ] {
+        assert!(
+            MuxSkinSpec::from_json(hostile_json, &reg).is_err(),
+            "expected fail-closed rejection for: {hostile_json}"
+        );
+    }
 
     Ok(())
 }
@@ -237,6 +239,7 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
     let fifth = make_sheet("atlas-4", 1, 2048, 2048, 4, [200, 100, 50, 255])?;
     let evicted = cache.insert(fifth)?;
     assert_eq!(evicted, 1);
+    assert_eq!(cache.evictions(), 1);
     assert!(cache.used_bytes() <= DEFAULT_ATLAS_BUDGET_BYTES);
     assert_eq!(cache.used_bytes(), DEFAULT_ATLAS_BUDGET_BYTES);
     assert!(cache.peek("atlas-1").is_none());
@@ -265,7 +268,7 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
     assert_eq!(sync.invalidated_entries, 3);
     assert_eq!(sync.freed_bytes, 3 * sixteen_mib);
     assert_eq!(cache.used_bytes(), sixteen_mib);
-    assert_eq!(cache.get("atlas-0").map(|s| s.pack_rev), Some(2));
+    assert_eq!(cache.get("atlas-0").map(AtlasSpriteSheet::pack_rev), Some(2));
     assert!(cache.get("atlas-4").is_none());
 
     // Inserting a stale pack_rev entry fails closed.
@@ -283,7 +286,7 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
     assert!(reg.ignored_regression);
     assert_eq!(cache.active_pack_rev(), 2);
 
-    // Full invalidation on pack_rev bump with `retained_keys = None` clears everything.
+    // Full invalidation on pack_rev bump with `retained_keys = None` clears everything in O(1).
     let full_purge = cache.sync_pack_rev(3, None);
     assert_eq!(full_purge.invalidated_entries, 1);
     assert_eq!(cache.used_bytes(), 0);
@@ -303,12 +306,19 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let sprite = make_sheet("sprite_hash_a", 5, 64, 16, 4, [255, 160, 40, 255])?;
     canvas.atlas_mut().insert(sprite)?;
 
-    // Reject oversized (> 4 KiB) ambient StateTable descriptors fail-closed.
+    // Reject oversized (> 4_096 B) ambient StateTable descriptors fail-closed, while exact 4_096 B passes.
     let oversized = vec![b' '; MAX_AMBIENT_DESCRIPTOR_BYTES + 1];
     assert!(matches!(
         canvas.apply_ambient_json(&oversized),
         Err(SlotCanvasError::AmbientPayloadTooLarge { .. })
     ));
+
+    let base_json = br#"{"pack_rev":5,"frame_seq":0,"sprites":[],"quads":[]}"#;
+    let mut exact_4k = Vec::with_capacity(MAX_AMBIENT_DESCRIPTOR_BYTES);
+    exact_4k.extend_from_slice(base_json);
+    exact_4k.resize(MAX_AMBIENT_DESCRIPTOR_BYTES, b' ');
+    assert_eq!(exact_4k.len(), MAX_AMBIENT_DESCRIPTOR_BYTES);
+    canvas.apply_ambient_json(&exact_4k)?;
 
     // Valid < 4 KiB ambient descriptor.
     let ambient = AmbientSlotDescriptor {
@@ -348,10 +358,28 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     };
     assert_eq!(desc.pack_rev, 5);
     assert_eq!(desc.quads.len(), 2);
-    // Clamped to slot width (288.0) and offset by slot origin y = TOP_BAR_HEIGHT (40.0).
     assert_eq!(desc.quads[0].color, ColorRgba::rgba(255, 160, 40, 255));
     assert_eq!(desc.quads[0].y, TOP_BAR_HEIGHT + 16.0);
     assert!(desc.quads[1].x + desc.quads[1].width <= slot_bounds().x + slot_bounds().width);
+
+    // Negative or NaN bounds fail closed cleanly with zero panics (`f64::clamp` regression guard).
+    let mut bad_bounds_canvas = SlotCanvas::new(
+        "degenerate",
+        LayoutRect {
+            id: "deg".into(),
+            x: 0.0,
+            y: 0.0,
+            width: -10.0,
+            height: f64::NAN,
+            kind: None,
+            extra: serde_json::Map::new(),
+        },
+    );
+    bad_bounds_canvas.apply_ambient(ambient)?;
+    let Some(deg_desc) = bad_bounds_canvas.render(100, DisplayMode::Fun)? else {
+        return Err("expected degenerate slot descriptor".into());
+    };
+    assert!(deg_desc.quads.is_empty());
 
     // Attach a real unlinked 0600 `stream.open` seqlock `ShmRegion` and stream at 60 Hz.
     let tmp = PrivateTempDir::new("shm")?;
@@ -401,7 +429,7 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     assert_eq!(shm_desc.quads.len(), 2);
     assert_eq!(shm_desc.quads[0].color, ColorRgba::rgba(255, 106, 92, 255));
 
-    // Reject out-of-range shm stream rates (< 30 Hz or > 60 Hz) fail-closed.
+    // Reject out-of-range shm stream rates (< 30 Hz or > 60 Hz) and f32-overflow geometry.
     let bad_rate_frame = ShmSlotFrame {
         frame_seq: 43,
         target_hz: 15,
@@ -414,6 +442,36 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         Err(SlotCanvasError::InvalidStreamRate { hz: 15 })
     ));
 
+    let overflow_frame = ShmSlotFrame {
+        frame_seq: 44,
+        target_hz: 60,
+        pack_rev: 5,
+        sprites: Vec::new(),
+        quads: vec![CanvasQuadSpec {
+            id: "huge".into(),
+            kind: "shm_quad".into(),
+            x: 1e40,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            color: [255, 255, 255, 255],
+        }],
+    };
+    assert!(matches!(
+        overflow_frame.encode_binary(),
+        Err(SlotCanvasError::InvalidGeometry(_))
+    ));
+
+    // Live resize preserves shm stream and updates clamping bounds.
+    canvas.set_bounds(LayoutRect {
+        width: 100.0,
+        ..slot_bounds()
+    });
+    let Some(resized_desc) = canvas.render(120, DisplayMode::Fun)? else {
+        return Err("expected resized shm descriptor".into());
+    };
+    assert_eq!(resized_desc.quads.len(), 1); // obstacle at x=180 clipped out of 100px width
+
     // Detaching shm falls back immediately to ambient descriptor.
     canvas.detach_shm();
     assert_eq!(canvas.transport_mode(), SlotTransportMode::AmbientStateTable);
@@ -424,6 +482,11 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         return Err("expected reduced-motion slot descriptor".into());
     };
     assert_eq!(reduced_desc.quads[0].kind, "slot_sprite_frame_0");
+
+    // Advancing pack_rev invalidates stale ambient frames from older pack_rev.
+    let _ = canvas.sync_pack_rev(6, None);
+    assert_eq!(canvas.transport_mode(), SlotTransportMode::Idle);
+    assert!(canvas.render(210, DisplayMode::Fun)?.is_none());
 
     Ok(())
 }
@@ -477,11 +540,13 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     })?;
     assert!(played_fun);
     assert!(engine.is_queue_alive());
+    assert!(engine.backend().running);
     assert_eq!(engine.backend().enqueued_clips.len(), 1);
 
     // Fail-closed OwO Speak Listening hard-mute stops audio immediately and blocks all playback.
     engine.set_speak_listening(true);
     assert!(engine.is_effectively_muted());
+    assert!(!engine.backend().running);
     assert!(engine.backend().stop_calls >= 1);
     assert_eq!(engine.backend().volume, 0.0);
 
@@ -506,7 +571,7 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     assert!(!tone_while_listening);
     assert_eq!(engine.backend().enqueued_clips.len(), 1);
 
-    // Leaving Listening resumes normal opt-in playback.
+    // Leaving Listening resumes playback AND restarts the stopped queue (`running == true`).
     engine.set_speak_listening(false);
     assert!(!engine.is_effectively_muted());
     let played_after = engine.apply_cmd(&AudioCmd::PlayTone {
@@ -515,12 +580,44 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
         gain: Some(0.5),
     })?;
     assert!(played_after);
+    assert!(engine.backend().running);
+    assert_eq!(engine.backend().start_calls, 2);
     assert_eq!(engine.backend().enqueued_clips.len(), 2);
 
+    // owo-buddyd SetMute("speak_listening") / SetMute("speak_idle") sync without explicit_mute drift.
+    let _ = engine.apply_cmd(&AudioCmd::SetMute {
+        muted: true,
+        reason: Some("speak_listening".into()),
+    })?;
+    assert!(engine.is_effectively_muted());
+    let _ = engine.apply_cmd(&AudioCmd::SetMute {
+        muted: false,
+        reason: Some("speak_idle".into()),
+    })?;
+    assert!(!engine.is_effectively_muted());
+
+    // Backend stop failure while entering Listening fails closed by disposing the queue.
+    let _ = engine.apply_cmd(&AudioCmd::PlayCue {
+        cue_id: "jump".into(),
+        gain: Some(0.5),
+        pack_id: None,
+    })?;
+    assert!(engine.is_queue_alive());
+    engine.backend_mut().fail_next_stop = true;
+    engine.set_speak_listening(true);
+    assert!(!engine.is_queue_alive());
+    engine.set_speak_listening(false);
+
     // Returning to Boring mode MUST completely dispose the AudioQueue for 0% idle CPU.
+    let _ = engine.apply_cmd(&AudioCmd::PlayCue {
+        cue_id: "jump".into(),
+        gain: Some(0.5),
+        pack_id: None,
+    })?;
+    assert!(engine.is_queue_alive());
     engine.set_display_mode(DisplayMode::Boring);
     assert!(!engine.is_queue_alive());
-    assert!(engine.backend().dispose_calls >= 1);
+    assert!(engine.backend().dispose_calls >= 2);
     assert!(engine.is_effectively_muted());
 
     Ok(())
@@ -549,10 +646,7 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
         WindowOcclusionState::Occluded
     );
 
-    let mut pacer = FramePacer::with_motion_source(
-        PROMOTION_MAX_HZ,
-        Box::new(FixedMotionPreference::new(false)),
-    );
+    let mut pacer = FramePacer::new(PROMOTION_MAX_HZ, false);
 
     // ProMotion 120 Hz deadline pacing (~8.333 ms per frame).
     let interval_120 = FramePacer::frame_interval_ns(PROMOTION_MAX_HZ)
@@ -574,7 +668,12 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
     assert_eq!(deadline_ns, 1_000_000 + interval_120);
     assert!(animations_enabled);
     assert!(pacer.finish_frame(1_000_000 + 2_000_000)); // met 8.33 ms deadline
+    assert_eq!(pacer.metrics().presented_frames, 1);
     assert_eq!(pacer.metrics().missed_deadlines, 0);
+
+    // Double finish_frame without an active frame MUST NOT inflate presented_frames.
+    assert!(pacer.finish_frame(1_000_000 + 3_000_000));
+    assert_eq!(pacer.metrics().presented_frames, 1);
 
     // Polling before the next deadline returns WaitUntil without redundant rendering.
     let wait = pacer.poll_frame(4_000_000, ActivityDemand::InteractiveStream { desired_hz: 120 });
@@ -586,13 +685,35 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
         } if next_tick_ns == 1_000_000 + interval_120
     ));
 
+    // Upgrading rate from 30 Hz to 120 Hz must NOT stall waiting for the old 33.3 ms tick.
+    let slow_t = 100_000_000;
+    let _ = pacer.poll_frame(slow_t, ActivityDemand::AmbientAnimation { desired_hz: 30 });
+    let _ = pacer.finish_frame(slow_t + 1_000_000);
+    let upgrade = pacer.poll_frame(
+        slow_t + interval_120,
+        ActivityDemand::InteractiveStream { desired_hz: 120 },
+    );
+    assert!(matches!(
+        upgrade,
+        FrameAction::RenderNow {
+            target_hz: 120,
+            ..
+        }
+    ));
+    let _ = pacer.finish_frame(slow_t + interval_120 + 1_000_000);
+
     // Overrunning a deadline increments missed_deadlines accurately.
-    let overrun_start = 1_000_000 + interval_120;
+    let overrun_start = slow_t + 100_000_000;
     let action2 = pacer.poll_frame(
         overrun_start,
-        ActivityDemand::InteractiveStream { desired_hz: STANDARD_REFRESH_HZ },
+        ActivityDemand::InteractiveStream {
+            desired_hz: STANDARD_REFRESH_HZ,
+        },
     );
-    assert!(matches!(action2, FrameAction::RenderNow { target_hz: 60, .. }));
+    assert!(matches!(
+        action2,
+        FrameAction::RenderNow { target_hz: 60, .. }
+    ));
     assert!(!pacer.finish_frame(overrun_start + 25_000_000)); // > 16.66 ms
     assert_eq!(pacer.metrics().missed_deadlines, 1);
 
@@ -618,7 +739,7 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
     ));
 
     // macOS Reduce Motion disables continuous decorative animations while keeping discrete redraws.
-    pacer.set_reduce_motion_override(Some(true));
+    pacer.set_reduce_motion(true);
     assert!(pacer.reduce_motion());
     assert!(!pacer.animations_enabled());
     assert_eq!(
