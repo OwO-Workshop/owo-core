@@ -262,6 +262,9 @@ fn hello_ping_interval_zero_app_nap_and_register_forbids_direct_socket_path() ->
             theme_preset: ThemePreset::OwoBrass,
             config_rev: 1,
         },
+        features: Vec::new(),
+        client_id: None,
+        hub_epoch: None,
     };
     res.validate()?;
 
@@ -932,6 +935,8 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         payload: Map::new(),
         hub_epoch: Some(3),
         seq: Some(106),
+        origin_host: None,
+        hop_count: None,
     };
     emit.validate()?;
 
@@ -964,6 +969,9 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         host_id: Some("local".into()),
         hub_epoch: Some(3),
         seq: Some(108),
+        origin_client_id: None,
+        origin_host: None,
+        hop_count: None,
     };
     delta.validate()?;
 
@@ -1076,6 +1084,8 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         batch_id: Some("bat_0123456789abcdef".into()),
         hub_epoch: Some(3),
         seq: Some(110),
+        origin_host: None,
+        hop_count: None,
     };
     cfg_changed.validate()?;
 

@@ -867,6 +867,8 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
             instance_id: "mux-test".into(),
         },
         capabilities: vec!["theme.apply".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
     })?;
     if hello_res.negotiated_protocol_version != PROTOCOL_VERSION
         || hello_res.max_frame_bytes != 131_072
@@ -1258,6 +1260,8 @@ fn sim_traits_and_handshake_error_paths() -> TestResult {
             instance_id: "cli-42".into(),
         },
         capabilities: Vec::new(),
+        features: Vec::new(),
+        required_features: Vec::new(),
     };
     match negotiate_hello(
         &cfg,
@@ -1419,6 +1423,9 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         host_id: None,
         hub_epoch: None,
         seq: None,
+        origin_client_id: None,
+        origin_host: None,
+        hop_count: None,
     };
     match bad_delta.validate() {
         Err(CtlError::FrameTooLarge { .. }) => {}
@@ -1435,6 +1442,9 @@ fn state_publish_and_delta_enforce_4kib_payload_cap() -> TestResult {
         host_id: None,
         hub_epoch: None,
         seq: None,
+        origin_client_id: None,
+        origin_host: None,
+        hop_count: None,
     };
     removed_delta.validate()?;
 
@@ -1895,6 +1905,8 @@ fn uds_handshake_semver_negotiation_and_legacy_v1_bridge() -> TestResult {
                 instance_id: "cli-300".into(),
             },
             capabilities: Vec::new(),
+            features: Vec::new(),
+            required_features: Vec::new(),
         };
         match c.handshake(&hello) {
             Err(CtlError::Remote(obj)) => Ok(obj),
@@ -2206,6 +2218,8 @@ fn adversarial_handshake_frames_fail_closed_without_panic() -> TestResult {
                 instance_id: "cli-rogue-check".into(),
             },
             capabilities: Vec::new(),
+            features: Vec::new(),
+            required_features: Vec::new(),
         };
         match c.handshake(&hello) {
             Err(CtlError::UnsupportedVersion(_)) if !c.is_handshaken() => Ok(()),
@@ -2451,8 +2465,9 @@ fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
     };
     manifest.validate()?;
     assert!(is_valid_job_progress_topic("print.job.progress"));
+    assert!(is_valid_job_progress_topic("owo-print.job.progress"));
     assert!(!is_valid_job_progress_topic("print.other.progress"));
-    assert!(!is_valid_job_progress_topic("owo-print.job.progress"));
+    assert!(!is_valid_job_progress_topic("bad_svc.job.progress"));
     assert!(!is_valid_job_progress_topic("0svc.job.progress"));
 
     // G5: ArtifactRef + ErrorCode::LockedByHuman
@@ -2794,6 +2809,8 @@ fn v2_parity_end_to_end_af_unix_rpcs() -> TestResult {
             instance_id: "e2e-cli".into(),
         },
         capabilities: vec!["jobs".into(), "ui".into(), "components".into(), "approvals".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
     };
     let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
     let hello_res = client.handshake(&hello)?;
@@ -3414,5 +3431,192 @@ fn split_stream_tolerates_peer_closed_and_drains_buffered_frame() -> TestResult 
     let mut reader = split.reader;
     let env = owo_ctl::read_frame(&mut reader, 131_072)?;
     assert_eq!(env, Envelope::Pong { ts_ms: 99_001 });
+    Ok(())
+}
+
+#[test]
+fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
+    // 1. Fail-closed bit 30 CBOR reservation and bit 31 inband dispatch.
+    let cbor_word = owo_ctl::CBOR_RESERVED_BIT | 12u32;
+    let mut cbor_buf = cbor_word.to_be_bytes().to_vec();
+    cbor_buf.extend_from_slice(&[0u8; 12]);
+    assert_eq!(
+        owo_ctl::decode_wire_frame(&cbor_buf, MAX_FRAME_BYTES)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidFrame)
+    );
+
+    // 2. Zero-parse &RawValue forwarding preserves nested payload verbatim.
+    let raw_bytes = br#"{"type":"req","id":1,"method":"service.call","params":{"service_id":"synth-pro","action":"ping","arguments":{"b":2,"a":1}}}"#;
+    let borrowed = owo_ctl::decode_borrowed_raw_payload(raw_bytes)?;
+    let framed = owo_ctl::encode_borrowed_raw_frame(&borrowed, MAX_FRAME_BYTES)?;
+    let owned = owo_ctl::decode_raw_frame(&framed, MAX_FRAME_BYTES)?;
+    assert_eq!(owo_ctl::encode_raw_frame(&owned, MAX_FRAME_BYTES)?, framed);
+
+    // 3. End-to-end AF_UNIX v2 handshake: features[] intersection, hub_epoch/seq stamping,
+    //    inband frame dispatch, and idempotent rpc.cancel.
+    let dir = TempTestDir::create("v2conf")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let srv_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        let mut sess = CtlServerSession::new(stream, peer);
+        let cfg = ServerConfig {
+            hub_epoch: 11,
+            direct_local_socket: true,
+            local_host_id: Some("mac-host".into()),
+            ..ServerConfig::default()
+        };
+        let _ = sess
+            .accept_hello(
+                &cfg,
+                "ses_0123456789abcdef".into(),
+                HelloSnapshot {
+                    theme_preset: ThemePreset::OwoBrass,
+                    config_rev: 2,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if !sess.has_feature(owo_ctl::FEATURE_SCM_RIGHTS)
+            || !sess.has_feature(owo_ctl::FEATURE_RPC_CANCEL)
+        {
+            return Err("expected scm_rights and rpc_cancel negotiated on local socket".into());
+        }
+        sess.send_inband(9, b"bin-payload").map_err(|e| e.to_string())?;
+        let mut note = Map::new();
+        note.insert("topic".into(), serde_json::json!("synth-pro.tick"));
+        note.insert("source_service".into(), serde_json::json!("synth-pro"));
+        note.insert("payload".into(), serde_json::json!({}));
+        let seq = sess
+            .send_stamped_notify("event.emit", Some(500), note)
+            .map_err(|e| e.to_string())?;
+        if seq != 1 {
+            return Err(format!("expected seq=1, got {seq}"));
+        }
+        // Receive service.call, track in-flight, then cancel idempotently.
+        let req_id = match sess.recv_envelope().map_err(|e| e.to_string())? {
+            Envelope::Req { id, .. } => id,
+            other => return Err(format!("expected Req, got {other:?}")),
+        };
+        sess.track_incoming_request(req_id)
+            .map_err(|e| e.to_string())?;
+        match sess.recv_envelope().map_err(|e| e.to_string())? {
+            Envelope::Notify { method, params, .. } if method == "rpc.cancel" => {
+                let p: owo_ctl::RpcCancelParams =
+                    serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
+                let r1 = sess
+                    .cancel_and_respond(p.target_id, p.reason.as_deref())
+                    .map_err(|e| e.to_string())?;
+                let r2 = sess
+                    .cancel_and_respond(p.target_id, p.reason.as_deref())
+                    .map_err(|e| e.to_string())?;
+                if !r1.cancelled || r2.cancelled || !r2.already_completed {
+                    return Err(format!("unexpected cancel states: {r1:?} / {r2:?}"));
+                }
+            }
+            other => return Err(format!("expected rpc.cancel notify, got {other:?}")),
+        }
+        Ok(())
+    });
+
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
+    let hello_res = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.into(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some("2.0.0".into()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("synth-pro".into()),
+            version: "2.0.0".into(),
+            pid: std::process::id(),
+            instance_id: "synth-pro-conf".into(),
+        },
+        capabilities: vec!["commands".into()],
+        features: vec![
+            owo_ctl::FEATURE_SCM_RIGHTS.into(),
+            owo_ctl::FEATURE_RPC_CANCEL.into(),
+        ],
+        required_features: vec![owo_ctl::FEATURE_RPC_CANCEL.into()],
+    })?;
+    assert_eq!(hello_res.hub_epoch, Some(11));
+    assert!(client.has_feature(owo_ctl::FEATURE_SCM_RIGHTS));
+
+    match client.recv_wire_frame()? {
+        owo_ctl::WireFrame::Inband(f) => {
+            assert_eq!(f.stream_id, 9);
+            assert_eq!(f.payload, b"bin-payload");
+        }
+        other => return Err(format!("expected Inband frame, got {other:?}").into()),
+    }
+    match client.recv_wire_frame()? {
+        owo_ctl::WireFrame::Control(Envelope::Notify {
+            method,
+            seq,
+            params,
+            ..
+        }) => {
+            assert_eq!(method, "event.emit");
+            assert_eq!(seq, Some(1));
+            assert_eq!(params.get("hub_epoch"), Some(&serde_json::json!(11)));
+            assert!(client.observe_notify_seq(11, 1));
+        }
+        other => return Err(format!("expected stamped Notify, got {other:?}").into()),
+    }
+
+    let req_id = client.send_request("service.call", Map::new())?;
+    client.send_rpc_cancel(req_id, Some("stop"))?;
+    match client.recv_envelope()? {
+        Envelope::ResErr { id, error } => {
+            assert_eq!(id, req_id);
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        }
+        other => return Err(format!("expected ResErr(Cancelled), got {other:?}").into()),
+    }
+
+    // 4. Red-team invariants spot-checks in conformance.rs: call_stack cycle, deadline, peering,
+    //    reserved host_id, non-local scm_rights gate.
+    assert_eq!(
+        owo_ctl::validate_call_stack(&["mux".into(), "buddy".into()], "mux")
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::CycleDetected)
+    );
+    assert_eq!(
+        owo_ctl::enforce_call_deadline(Some(100), 500, 100)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::Timeout)
+    );
+    assert_eq!(
+        owo_ctl::validate_peering_notification(Some("peer-a"), Some(2), Some("local"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::CycleDetected)
+    );
+    assert_eq!(
+        owo_ctl::validate_peering_notification(Some("all"), Some(0), Some("local"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+    assert!(
+        !owo_ctl::negotiate_features(
+            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
+            &[],
+            &[owo_ctl::FEATURE_SCM_RIGHTS.into()],
+            false,
+        )?
+        .iter()
+        .any(|f| f == owo_ctl::FEATURE_SCM_RIGHTS)
+    );
+
+    srv_handle
+        .join()
+        .map_err(|_| "server thread panicked")?
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }

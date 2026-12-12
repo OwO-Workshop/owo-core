@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
+use crate::peer::PeerCodeSigningIdentity;
 use crate::stream::{MAX_SHM_BYTES, SHM_HEADER_BYTES, StreamFdKind, StreamTransport};
 use crate::version::{
     ProtocolCompat, ProtocolTransport, ProtocolVersion, is_valid_semver_or_legacy,
@@ -72,6 +73,27 @@ macro_rules! open_str_enum {
 
 /// Minimum allowed `max_frame_bytes` during `hello` negotiation.
 pub const MIN_NEGOTIATED_FRAME_BYTES: u32 = 4_096;
+
+/// Canonical feature name gating POSIX `SCM_RIGHTS` FD passing to direct local sockets only.
+pub const FEATURE_SCM_RIGHTS: &str = "scm_rights";
+
+/// Canonical feature name advertising MSB `bit 31` `inband` binary stream framing.
+pub const FEATURE_INBAND_STREAMS: &str = "inband_streams";
+
+/// Canonical feature name advertising idempotent `rpc.cancel` support.
+pub const FEATURE_RPC_CANCEL: &str = "rpc_cancel";
+
+/// Maximum `service.call` `call_stack` depth (Red-Team Invariant #1).
+pub const MAX_CALL_STACK_DEPTH: usize = 8;
+
+/// Maximum peering relay `hop_count` on notifications (Red-Team Invariant #6).
+pub const MAX_NOTIFICATION_HOP_COUNT: u8 = 1;
+
+/// Maximum concurrent connections per `service_id` (Red-Team Invariant #9).
+pub const MAX_CONNS_PER_SERVICE: usize = 4;
+
+/// Maximum retained `StateTable` keys per `service_id` (Red-Team Invariant #9).
+pub const MAX_STATE_KEYS_PER_SERVICE: usize = 256;
 
 /// Reserved `host_id` referring to the local machine (`CHARTER.md` §10.4).
 pub const RESERVED_HOST_LOCAL: &str = "local";
@@ -271,20 +293,62 @@ fn validate_optional_client_id(client_id: Option<&str>, field: &str) -> Result<(
     Ok(())
 }
 
-/// Validates `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$` with length `2..=64`.
+/// Validates a negotiated `hello.features[]` identifier (`^[a-z][a-z0-9_.-]{0,63}$`).
+#[must_use]
+pub fn is_valid_feature_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.' || b == b'-'
+        })
+}
+
+fn validate_feature_list(features: &[String], field: &str) -> Result<(), CtlError> {
+    if features.len() > 64 {
+        return Err(CtlError::InvalidParams(format!(
+            "{field} exceeds maxItems 64"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(features.len());
+    for feat in features {
+        if !is_valid_feature_name(feat) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid feature name '{feat}' in {field}"
+            )));
+        }
+        if !seen.insert(feat.as_str()) {
+            return Err(CtlError::InvalidParams(format!(
+                "duplicate feature '{feat}' in {field}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_]*)*$` with length `2..=64` (allowing hyphenated
+/// `<service_id>` prefixes such as `owo-print.job.progress` on notifications).
 #[must_use]
 pub fn is_valid_method_name(s: &str) -> bool {
     if !(2..=64).contains(&s.len()) {
         return false;
     }
-    s.split('.').all(|seg| {
-        let bytes = seg.as_bytes();
-        !bytes.is_empty()
-            && bytes[0].is_ascii_lowercase()
-            && bytes[1..]
-                .iter()
-                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    })
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let fb = first.as_bytes();
+    if fb.is_empty()
+        || !fb[0].is_ascii_lowercase()
+        || !fb[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    parts.all(is_lower_ident)
 }
 
 /// Validates `^[a-z0-9][a-z0-9-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
@@ -338,26 +402,35 @@ pub fn is_valid_accent_hex(s: &str) -> bool {
     hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Validates `^([a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}|[a-z][a-z0-9_]*\.\*)$` (`maxLength: 64`).
+/// Validates `^([a-z][a-z0-9-]{0,31}(\.[a-z][a-z0-9_]*){1,3}|[a-z][a-z0-9-]{0,31}\.\*)$`
+/// (`maxLength: 64`, supporting hyphenated v2 `service_id` namespaces while banning `_`).
 #[must_use]
 pub fn is_valid_topic_pattern(s: &str) -> bool {
     if s.is_empty() || s.len() > 64 {
         return false;
     }
     if let Some(prefix) = s.strip_suffix(".*") {
-        return is_lower_ident(prefix);
+        return is_event_namespace_ident(prefix);
     }
     is_valid_event_topic(s)
 }
 
-/// Validates an open-world event topic `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$` (`maxLength: 64`).
+/// Validates an open-world event topic `^[a-z][a-z0-9-]{0,31}(\.[a-z][a-z0-9_]*){1,3}$`
+/// (`maxLength: 64`, supporting hyphenated v2 `service_id` prefixes while banning `_` in prefix).
 #[must_use]
 pub fn is_valid_event_topic(s: &str) -> bool {
     if s.is_empty() || s.len() > 64 {
         return false;
     }
-    let mut count = 0usize;
-    for part in s.split('.') {
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_event_namespace_ident(first) {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
         if !is_lower_ident(part) {
             return false;
         }
@@ -411,6 +484,16 @@ pub fn event_topic_matches_service(topic: &str, service_id: &str) -> bool {
     }
     (service_id == "owod" || service_id == "control")
         && matches!(prefix, "ctl" | "registry" | "config")
+}
+
+fn is_event_namespace_ident(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn is_lower_ident(seg: &str) -> bool {
@@ -734,6 +817,10 @@ pub struct HelloParams {
     pub client: ClientIdentity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 /// Alias matching the issue/spec short name `Hello`.
@@ -797,6 +884,8 @@ impl HelloParams {
                 "capabilities exceeds maxItems 64".into(),
             ));
         }
+        validate_feature_list(&self.features, "hello.features")?;
+        validate_feature_list(&self.required_features, "hello.required_features")?;
         Ok(())
     }
 }
@@ -824,6 +913,12 @@ pub struct HelloResult {
     pub idle_timeout_ms: u64,
     pub capabilities: Vec<String>,
     pub snapshot: HelloSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_epoch: Option<u64>,
 }
 
 impl HelloResult {
@@ -894,6 +989,9 @@ impl HelloResult {
                 "capabilities exceeds maxItems 64".into(),
             ));
         }
+        validate_feature_list(&self.features, "helloResult.features")?;
+        validate_optional_client_id(self.client_id.as_deref(), "helloResult.client_id")?;
+        validate_optional_hub_epoch(self.hub_epoch)?;
         Ok(())
     }
 }
@@ -1685,7 +1783,6 @@ impl ConfigGetResult {
 
 /// `config.changed` notification params (`theme-config.schema.json#/$defs/configChangedParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConfigChangedParams {
     pub file: String,
     pub generation: u64,
@@ -1701,6 +1798,10 @@ pub struct ConfigChangedParams {
     pub hub_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_count: Option<u8>,
 }
 
 /// Alias matching the issue/spec short name `ConfigChanged`.
@@ -1736,6 +1837,7 @@ impl ConfigChangedParams {
             return Err(CtlError::InvalidParams(format!("invalid batch_id '{bid}'")));
         }
         validate_optional_hub_epoch(self.hub_epoch)?;
+        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
         Ok(())
     }
 }
@@ -2345,7 +2447,6 @@ impl HubDrainingParams {
 
 /// `event.emit` notification params (`event.schema.json#/$defs/eventEmitParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventEmitParams {
     pub topic: String,
     pub source_service: String,
@@ -2354,6 +2455,10 @@ pub struct EventEmitParams {
     pub hub_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_count: Option<u8>,
 }
 
 /// Alias matching the issue/spec short name `EventEmit`.
@@ -2375,6 +2480,7 @@ impl EventEmitParams {
             )));
         }
         validate_optional_hub_epoch(self.hub_epoch)?;
+        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
         validate_payload_size(&self.payload, MAX_EVENT_PAYLOAD_BYTES)
     }
 }
@@ -2660,7 +2766,6 @@ impl StateWatchResult {
 
 /// `state.delta` notification params (`state.schema.json#/$defs/stateDeltaParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StateDeltaParams {
     pub service_id: String,
     pub key: String,
@@ -2676,6 +2781,12 @@ pub struct StateDeltaParams {
     pub hub_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_count: Option<u8>,
 }
 
 /// Alias matching the issue/spec short name `StateDelta`.
@@ -2698,6 +2809,8 @@ impl StateDeltaParams {
         }
         validate_optional_concrete_host_id(self.host_id.as_deref())?;
         validate_optional_hub_epoch(self.hub_epoch)?;
+        validate_optional_client_id(self.origin_client_id.as_deref(), "origin_client_id")?;
+        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
         if let Some(ref payload) = self.payload {
             validate_payload_size(payload, MAX_STATE_PAYLOAD_BYTES)?;
         }
@@ -2777,10 +2890,12 @@ pub fn validate_artifact_path(path: &str) -> Result<(), CtlError> {
 }
 
 /// Validates a reserved `<service_id>.job.progress` notification method/topic
-/// (must also satisfy `is_valid_event_topic` / `Envelope::Notify` method grammar).
+/// (supports hyphenated v2 `service_id` prefixes while rejecting `_` and leading digits).
 #[must_use]
 pub fn is_valid_job_progress_topic(s: &str) -> bool {
-    is_valid_event_topic(s) && s.ends_with(".job.progress")
+    s.strip_suffix(".job.progress")
+        .is_some_and(is_event_namespace_ident)
+        && is_valid_event_topic(s)
 }
 
 /// Enforces `approval.status` / `approval.cancel` peer-scoping (`audit_token_hash`).
@@ -4810,9 +4925,12 @@ impl StreamOpenResult {
     }
 }
 
-/// `rpc.cancel` request params for idempotent in-flight request cancellation.
+/// `rpc.cancel` request/notification params for idempotent in-flight request cancellation.
+///
+/// Accepts both `"target_id"` (canonical) and `"id"` (`v2-master.md` §0a.4 notify shorthand).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcCancelParams {
+    #[serde(alias = "id")]
     pub target_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -4930,4 +5048,343 @@ impl AsyncOp {
         )?;
         validate_optional_hub_epoch(self.hub_epoch)
     }
+}
+
+// ---------------------------------------------------------------------------
+// v2 `service.call` & 9 Red-Team Invariants (`v2-master.md` §7.1)
+// ---------------------------------------------------------------------------
+
+/// Security-critical v2 `service.call` request params (`deny_unknown_fields` per Invariant #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceCallParams {
+    pub service_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub arguments: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_stack: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+}
+
+/// Alias matching the spec short name `ServiceCall`.
+pub type ServiceCall = ServiceCallParams;
+
+impl ServiceCallParams {
+    /// Validates `service.call` syntax, `call_stack` cycle/depth guard, `deadline_unix_ms`,
+    /// `idempotency_key`, concrete `target_host`, and optional `approval_token`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if self.action.len() > 64 || !is_lower_ident(&self.action) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service.call action '{}'",
+                self.action
+            )));
+        }
+        if let Some(ms) = self.timeout_ms
+            && !(100..=30_000).contains(&ms)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "timeout_ms {ms} outside 100..=30000"
+            )));
+        }
+        let _ = validate_call_stack(&self.call_stack, &self.service_id)?;
+        if self.deadline_unix_ms == Some(0) {
+            return Err(CtlError::InvalidParams(
+                "deadline_unix_ms must be >= 1".into(),
+            ));
+        }
+        if let Some(ref key) = self.idempotency_key {
+            validate_printable_field(key, "idempotency_key", 128)?;
+        }
+        validate_optional_concrete_host_id(self.target_host.as_deref())?;
+        if let Some(ref token) = self.approval_token
+            && !is_valid_approval_id(token)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_token '{token}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Red-Team Invariant #1: validates `call_stack` (max 8, valid `service_id` entries, no duplicates,
+/// and `target_service` not already present) and returns the next stack with `target_service` pushed.
+///
+/// Rejects re-entrant cycles and depth overflow fail-closed with [`CtlError::CycleDetected`].
+pub fn validate_call_stack(
+    call_stack: &[String],
+    target_service: &str,
+) -> Result<Vec<String>, CtlError> {
+    if !is_valid_service_id(target_service) {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid target service_id '{target_service}'"
+        )));
+    }
+    if call_stack.len() >= MAX_CALL_STACK_DEPTH {
+        return Err(CtlError::CycleDetected(format!(
+            "call_stack depth {} reached maximum {MAX_CALL_STACK_DEPTH} calling '{target_service}'",
+            call_stack.len()
+        )));
+    }
+    let mut seen = HashSet::with_capacity(call_stack.len() + 1);
+    for entry in call_stack {
+        if !is_valid_service_id(entry) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid call_stack service_id '{entry}'"
+            )));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Err(CtlError::CycleDetected(format!(
+                "duplicate service_id '{entry}' detected inside call_stack"
+            )));
+        }
+    }
+    if !seen.insert(target_service) {
+        return Err(CtlError::CycleDetected(format!(
+            "re-entrant call cycle detected targeting '{target_service}'"
+        )));
+    }
+    let mut next = Vec::with_capacity(call_stack.len() + 1);
+    next.extend(call_stack.iter().cloned());
+    next.push(target_service.to_owned());
+    Ok(next)
+}
+
+/// Red-Team Invariant #1: enforces `deadline_unix_ms` expiration and clamps nested timeouts.
+///
+/// Returns `(effective_timeout_ms, clamped_deadline_unix_ms)` or fails closed with
+/// [`CtlError::Timeout`] when `deadline_unix_ms <= now_unix_ms`.
+pub fn enforce_call_deadline(
+    deadline_unix_ms: Option<u64>,
+    requested_timeout_ms: u64,
+    now_unix_ms: u64,
+) -> Result<(u64, u64), CtlError> {
+    if requested_timeout_ms == 0 {
+        return Err(CtlError::InvalidParams(
+            "requested_timeout_ms must be >= 1".into(),
+        ));
+    }
+    if let Some(deadline) = deadline_unix_ms {
+        if deadline == 0 {
+            return Err(CtlError::InvalidParams(
+                "deadline_unix_ms must be >= 1".into(),
+            ));
+        }
+        if deadline <= now_unix_ms {
+            return Err(CtlError::Timeout(format!(
+                "request deadline_unix_ms {deadline} expired at {now_unix_ms}"
+            )));
+        }
+        let remaining = deadline - now_unix_ms;
+        let effective = requested_timeout_ms.min(remaining);
+        Ok((effective, now_unix_ms.saturating_add(effective)))
+    } else {
+        Ok((
+            requested_timeout_ms,
+            now_unix_ms.saturating_add(requested_timeout_ms),
+        ))
+    }
+}
+
+/// Red-Team Invariant #1: returns `true` iff `err` should count toward a per-service circuit
+/// breaker (`CycleDetected` is strictly excluded so caller loops never trip a healthy target).
+#[must_use]
+pub const fn is_circuit_breaker_fault(err: &CtlError) -> bool {
+    !matches!(err.error_code(), ErrorCode::CycleDetected)
+}
+
+/// Red-Team Invariant #3: returns `true` iff two JSON config values are canonically equal
+/// (independent of object key order), suppressing no-op `config_rev` bumps and broadcasts.
+#[must_use]
+pub fn is_canonical_noop_config_value(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|bv| is_canonical_noop_config_value(v, bv)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| is_canonical_noop_config_value(x, y))
+        }
+        _ => old == new,
+    }
+}
+
+/// Red-Team Invariant #4: returns `true` when a `state.delta` removes an `op.<id>` key whose
+/// last observed state was non-terminal (`WORKER_CRASHED`).
+#[must_use]
+pub fn is_async_op_worker_crashed(delta: &StateDeltaParams, was_terminal: bool) -> bool {
+    !was_terminal && delta.removed && delta.key.starts_with("op.")
+}
+
+/// Red-Team Invariant #6: validates peering metadata (`origin_host`, `hop_count <= 1`) on
+/// notifications and rejects peering loops (`hop_count > 1` or relayed bounce back to `local_host_id`).
+pub fn validate_peering_notification(
+    origin_host: Option<&str>,
+    hop_count: Option<u8>,
+    local_host_id: Option<&str>,
+) -> Result<u8, CtlError> {
+    validate_optional_concrete_host_id(origin_host)?;
+    let hops = hop_count.unwrap_or(0);
+    if hops > MAX_NOTIFICATION_HOP_COUNT {
+        return Err(CtlError::CycleDetected(format!(
+            "notification hop_count {hops} exceeds peering limit {MAX_NOTIFICATION_HOP_COUNT}"
+        )));
+    }
+    if hops > 0
+        && let (Some(origin), Some(local)) = (origin_host, local_host_id)
+        && origin == local
+    {
+        return Err(CtlError::CycleDetected(format!(
+            "peering notification looped back to origin_host '{origin}'"
+        )));
+    }
+    Ok(hops)
+}
+
+/// Red-Team Invariant #8: rejects raw plaintext values written to `secret`-typed config keys
+/// with [`ErrorCode::SecretRejected`], permitting only `null` (clear) or Keychain references.
+pub fn validate_secret_config_write(is_redacted_key: bool, value: &Value) -> Result<(), CtlError> {
+    if !is_redacted_key || value.is_null() {
+        return Ok(());
+    }
+    let allowed_ref = match value {
+        Value::String(s) => s
+            .strip_prefix("keychain:")
+            .is_some_and(|rest| !rest.is_empty() && rest.len() <= 256),
+        Value::Object(obj) => {
+            obj.len() == 1
+                && obj
+                    .get("keychain_ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.is_empty() && r.len() <= 256)
+        }
+        _ => false,
+    };
+    if !allowed_ref {
+        return Err(CtlError::stream(
+            ErrorCode::SecretRejected,
+            "plaintext values are forbidden on secret-typed config keys; store a keychain reference",
+        ));
+    }
+    Ok(())
+}
+
+/// Red-Team Invariant #9: enforces `owo` / `owod` / `owo-*` namespace reservation against
+/// Developer ID Team ID matching when `enforce_team_id` is enabled (release builds).
+pub fn validate_service_namespace_registration(
+    service_id: &str,
+    peer_signing: Option<&PeerCodeSigningIdentity>,
+    required_team_id: Option<&str>,
+    enforce_team_id: bool,
+) -> Result<(), CtlError> {
+    if !is_valid_service_id(service_id) {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid service_id '{service_id}'"
+        )));
+    }
+    if !enforce_team_id || !is_reserved_owo_service_id(service_id) {
+        return Ok(());
+    }
+    let Some(sig) = peer_signing else {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            format!("reserved service_id '{service_id}' requires verified Team-ID code signing"),
+        ));
+    };
+    if !sig.is_valid || sig.is_adhoc {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            format!("reserved service_id '{service_id}' rejects ad-hoc or invalid code signature"),
+        ));
+    }
+    let expected = required_team_id.filter(|t| !t.is_empty());
+    let actual = sig.team_identifier.as_deref().filter(|t| !t.is_empty());
+    if expected.is_none() || actual != expected {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            format!("reserved service_id '{service_id}' failed Team-ID ownership check"),
+        ));
+    }
+    Ok(())
+}
+
+/// Red-Team Invariant #9 & Functional State Ownership (`CHARTER.md` §3): scopes `role="product"`
+/// writes strictly to its own `service_id` and denies writes to `mcp-policy` or `display.*`.
+pub fn validate_product_write_scope(
+    role: PeerRole,
+    caller_service_id: Option<&str>,
+    target_service_id: Option<&str>,
+    config_key: Option<&str>,
+) -> Result<(), CtlError> {
+    if role != PeerRole::Product {
+        return Ok(());
+    }
+    if let Some(target) = target_service_id
+        && caller_service_id != Some(target)
+    {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            format!(
+                "product '{}' cannot write outside its own service_id (target '{target}')",
+                caller_service_id.unwrap_or("<unregistered>")
+            ),
+        ));
+    }
+    if let Some(key) = config_key
+        && (key == "mcp-policy"
+            || key.starts_with("mcp-policy.")
+            || key == "display"
+            || key.starts_with("display."))
+    {
+        return Err(CtlError::stream(
+            ErrorCode::Forbidden,
+            format!("role='product' is forbidden from writing protected key '{key}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Red-Team Invariant #9: enforces per-service connection (`<= 4`) and retained state key (`<= 256`)
+/// quotas fail-closed.
+pub fn validate_service_quotas(
+    active_conns: usize,
+    active_keys: usize,
+) -> Result<(), CtlError> {
+    if active_conns > MAX_CONNS_PER_SERVICE {
+        return Err(CtlError::stream(
+            ErrorCode::TooManyInflight,
+            format!(
+                "service connection count {active_conns} exceeds limit {MAX_CONNS_PER_SERVICE}"
+            ),
+        ));
+    }
+    if active_keys > MAX_STATE_KEYS_PER_SERVICE {
+        return Err(CtlError::stream(
+            ErrorCode::TooManyInflight,
+            format!(
+                "service state key count {active_keys} exceeds limit {MAX_STATE_KEYS_PER_SERVICE}"
+            ),
+        ));
+    }
+    Ok(())
 }

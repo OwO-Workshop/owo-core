@@ -1,27 +1,42 @@
 //! Synchronous bidirectional `owo-ctl` SemVer 2.0.0 server session primitives, `hello`
-//! negotiation, and optional 1-release `legacy_v1` dual-accept bridge.
+//! negotiation (`features[]` intersection + local-only `"scm_rights"` gate), `hub_epoch`/`seq`
+//! stamping, idempotent `rpc.cancel`, red-team invariant enforcement, and optional 1-release
+//! `legacy_v1` dual-accept bridge.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::codec::{read_frame, write_frame};
-use crate::error::{CtlError, ErrorObject};
+use crate::codec::{
+    RawEnvelope, RawWireFrame, WireFrame, read_frame, read_raw_wire_frame, read_wire_frame,
+    write_frame, write_raw_frame,
+};
+use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::model::{
-    ClientIdentity, Envelope, HelloParams, HelloResult, HelloSnapshot, PeerRole,
-    default_max_frame_bytes,
+    ClientIdentity, Envelope, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    HelloParams, HelloResult, HelloSnapshot, PeerRole, RpcCancelParams, RpcCancelResult,
+    ServiceCallParams, StreamOpenParams, default_max_frame_bytes, enforce_call_deadline,
+    is_valid_feature_name, validate_call_stack, validate_peering_notification,
+    validate_product_write_scope, validate_service_namespace_registration,
 };
 use crate::peer::VerifiedPeer;
+use crate::stream::{MAX_OPEN_STREAMS_PER_PEER, StreamTransport, write_inband_frame};
 use crate::version::{
     LEGACY_V1_VERSION_STR, ProtocolCompat, ProtocolVersion, UnsupportedVersionData, negotiate,
 };
 use crate::{
-    LIVENESS_TIMEOUT_MS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME,
-    PROTOCOL_VERSION,
+    LIVENESS_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MIN_PROTOCOL_VERSION,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 
-/// Server-side `hello` handshake configuration.
+const MAX_COMPLETED_CANCEL_HISTORY: usize = 256;
+const DEFAULT_SERVICE_CALL_TIMEOUT_MS: u64 = 30_000;
+
+/// Server-side `hello` handshake and session invariant configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub daemon_version: String,
@@ -34,6 +49,18 @@ pub struct ServerConfig {
     pub ping_interval_ms: u64,
     pub idle_timeout_ms: u64,
     pub capabilities: Vec<String>,
+    /// Negotiable v2 wire features advertised by the hub.
+    pub features: Vec<String>,
+    /// Strictly positive per-boot epoch stamped into `hello` and routed notifications.
+    pub hub_epoch: u64,
+    /// Whether this connection is a direct local `AF_UNIX` socket (strictly gates `"scm_rights"`).
+    pub direct_local_socket: bool,
+    /// Optional local `host_id` used for peering loop detection (`origin_host == local_host_id`).
+    pub local_host_id: Option<String>,
+    /// When `true` (release builds), enforces Developer ID Team-ID matching on `owo` / `owod` / `owo-*`.
+    pub enforce_team_id_for_owo: bool,
+    /// Expected Developer ID Team ID when `enforce_team_id_for_owo` is enabled.
+    pub required_team_id: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -60,6 +87,16 @@ impl Default for ServerConfig {
                 "components".into(),
                 "approvals".into(),
             ],
+            features: vec![
+                FEATURE_SCM_RIGHTS.into(),
+                FEATURE_INBAND_STREAMS.into(),
+                FEATURE_RPC_CANCEL.into(),
+            ],
+            hub_epoch: 1,
+            direct_local_socket: true,
+            local_host_id: None,
+            enforce_team_id_for_owo: false,
+            required_team_id: None,
         }
     }
 }
@@ -81,17 +118,87 @@ struct LegacyV1HelloParams {
     capabilities: Vec<String>,
 }
 
-/// Pure SemVer 2.0.0 `hello` version and frame-size negotiation (`SPEC.md` §6.1).
+/// Pure `hello` `features[]` intersection with strict local-socket gating for `"scm_rights"`.
+///
+/// - When `direct_local_socket` is `false`, `"scm_rights"` is excluded from the effective server
+///   feature set even if listed in `server_features`.
+/// - Every feature in `client_required_features` MUST survive negotiation; requiring `"scm_rights"`
+///   over a non-local socket fails closed with [`ErrorCode::UnsupportedTransport`].
+pub fn negotiate_features(
+    client_features: &[String],
+    client_required_features: &[String],
+    server_features: &[String],
+    direct_local_socket: bool,
+) -> Result<Vec<String>, CtlError> {
+    let mut client_set: HashSet<&str> =
+        HashSet::with_capacity(client_features.len() + client_required_features.len());
+    for feat in client_features.iter().chain(client_required_features.iter()) {
+        if !is_valid_feature_name(feat) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid client feature name '{feat}'"
+            )));
+        }
+        client_set.insert(feat.as_str());
+    }
+
+    let mut negotiated = Vec::new();
+    let mut seen = HashSet::new();
+    for feat in server_features {
+        if !is_valid_feature_name(feat) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid server feature name '{feat}'"
+            )));
+        }
+        if !direct_local_socket && feat == FEATURE_SCM_RIGHTS {
+            continue;
+        }
+        if client_set.contains(feat.as_str()) && seen.insert(feat.as_str()) {
+            negotiated.push(feat.clone());
+        }
+    }
+
+    for req in client_required_features {
+        if !direct_local_socket && req == FEATURE_SCM_RIGHTS {
+            return Err(CtlError::stream(
+                ErrorCode::UnsupportedTransport,
+                "required feature 'scm_rights' is restricted to direct local sockets",
+            ));
+        }
+        if !seen.contains(req.as_str()) {
+            return Err(CtlError::InvalidParams(format!(
+                "unsupported required feature '{req}'"
+            )));
+        }
+    }
+
+    Ok(negotiated)
+}
+
+fn ephemeral_client_id_for_session(session_id: &str) -> String {
+    if let Some(hex) = session_id.strip_prefix("ses_") {
+        format!("cli_{hex}")
+    } else {
+        format!("cli_{session_id}")
+    }
+}
+
+/// Pure SemVer 2.0.0 `hello` version, frame-size, and `features[]` negotiation (`SPEC.md` §6.1).
 ///
 /// Fails closed with [`CtlError::UnsupportedVersion`] carrying structured
 /// [`UnsupportedVersionData`] on `MAJOR` mismatch or when
-/// `min(client, server) < max(client_min, server_min)`.
+/// `min(client, server) < max(client_min, server_min)`, and gates `"scm_rights"` strictly to
+/// `config.direct_local_socket == true`.
 pub fn negotiate_hello(
     config: &ServerConfig,
     hello: &HelloParams,
     session_id: String,
     snapshot: HelloSnapshot,
 ) -> Result<HelloResult, CtlError> {
+    if config.hub_epoch == 0 {
+        return Err(CtlError::InvalidParams(
+            "server hub_epoch must be >= 1".into(),
+        ));
+    }
     hello.validate()?;
     let (negotiated, compat) = negotiate(
         hello.protocol_version,
@@ -101,10 +208,18 @@ pub fn negotiate_hello(
     )
     .map_err(CtlError::UnsupportedVersion)?;
 
+    let features = negotiate_features(
+        &hello.features,
+        &hello.required_features,
+        &config.features,
+        config.direct_local_socket,
+    )?;
+
     let negotiated_max = hello
         .max_frame_bytes
         .min(config.max_frame_bytes)
         .min(MAX_FRAME_BYTES as u32);
+    let client_id = ephemeral_client_id_for_session(&session_id);
     let res = HelloResult {
         protocol: PROTOCOL_NAME.to_owned(),
         negotiated_protocol_version: negotiated,
@@ -118,9 +233,106 @@ pub fn negotiate_hello(
         idle_timeout_ms: config.idle_timeout_ms,
         capabilities: config.capabilities.clone(),
         snapshot,
+        features,
+        client_id: Some(client_id),
+        hub_epoch: Some(config.hub_epoch),
     };
     res.validate()?;
     Ok(res)
+}
+
+#[derive(Debug, Default)]
+struct InflightTracker {
+    active: HashSet<u64>,
+    completed: HashSet<u64>,
+    completed_order: VecDeque<u64>,
+}
+
+impl InflightTracker {
+    fn record_completed(&mut self, id: u64) {
+        if self.completed.insert(id) {
+            self.completed_order.push_back(id);
+            while self.completed_order.len() > MAX_COMPLETED_CANCEL_HISTORY {
+                if let Some(oldest) = self.completed_order.pop_front() {
+                    self.completed.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn track_incoming(&mut self, id: u64) -> Result<(), CtlError> {
+        if id == 0 {
+            return Err(CtlError::InvalidParams("req.id must be >= 1".into()));
+        }
+        if id.is_multiple_of(2) {
+            return Err(CtlError::InvalidFrame(format!(
+                "client req.id {id} must be odd (1, 3, 5, ...)"
+            )));
+        }
+        if self.active.contains(&id) {
+            return Err(CtlError::InvalidFrame(format!(
+                "duplicate in-flight req.id {id}"
+            )));
+        }
+        if self.active.len() >= MAX_INFLIGHT_REQUESTS {
+            return Err(CtlError::stream(
+                ErrorCode::TooManyInflight,
+                format!("in-flight request limit ({MAX_INFLIGHT_REQUESTS}) exceeded"),
+            ));
+        }
+        self.active.insert(id);
+        Ok(())
+    }
+
+    fn complete(&mut self, id: u64) -> bool {
+        if self.active.remove(&id) {
+            self.record_completed(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self, target_id: u64, reason: Option<&str>) -> Result<(RpcCancelResult, bool), CtlError> {
+        let check = RpcCancelParams {
+            target_id,
+            reason: reason.map(str::to_owned),
+            extra: Map::new(),
+        };
+        check.validate()?;
+        if self.active.remove(&target_id) {
+            self.record_completed(target_id);
+            Ok((
+                RpcCancelResult {
+                    target_id,
+                    cancelled: true,
+                    already_completed: false,
+                    extra: Map::new(),
+                },
+                true,
+            ))
+        } else if self.completed.contains(&target_id) {
+            Ok((
+                RpcCancelResult {
+                    target_id,
+                    cancelled: false,
+                    already_completed: true,
+                    extra: Map::new(),
+                },
+                false,
+            ))
+        } else {
+            Ok((
+                RpcCancelResult {
+                    target_id,
+                    cancelled: false,
+                    already_completed: false,
+                    extra: Map::new(),
+                },
+                false,
+            ))
+        }
+    }
 }
 
 /// Bidirectional `owo-ctl` server-side session using even request IDs (`2, 4, 6, ...`).
@@ -133,6 +345,17 @@ pub struct CtlServerSession<S> {
     peer_protocol_version: Option<String>,
     negotiated_protocol_version: Option<String>,
     protocol_compat: ProtocolCompat,
+    negotiated_features: Vec<String>,
+    client_id: Option<String>,
+    peer_role: Option<PeerRole>,
+    peer_service_id: Option<String>,
+    hub_epoch: u64,
+    next_seq: u64,
+    shared_seq: Option<Arc<AtomicU64>>,
+    direct_local_socket: bool,
+    local_host_id: Option<String>,
+    open_streams: usize,
+    inflight: InflightTracker,
 }
 
 impl<S: Read + Write> CtlServerSession<S> {
@@ -148,7 +371,25 @@ impl<S: Read + Write> CtlServerSession<S> {
             peer_protocol_version: None,
             negotiated_protocol_version: None,
             protocol_compat: ProtocolCompat::Unknown,
+            negotiated_features: Vec::new(),
+            client_id: None,
+            peer_role: None,
+            peer_service_id: None,
+            hub_epoch: 1,
+            next_seq: 1,
+            shared_seq: None,
+            direct_local_socket: true,
+            local_host_id: None,
+            open_streams: 0,
+            inflight: InflightTracker::default(),
         }
+    }
+
+    /// Attaches a hub-wide atomic sequence counter (initialized `>= 1`) shared across sessions.
+    #[must_use]
+    pub fn with_shared_seq(mut self, seq: Arc<AtomicU64>) -> Self {
+        self.shared_seq = Some(seq);
+        self
     }
 
     /// Returns the kernel-verified peer credentials bound to this session.
@@ -187,6 +428,48 @@ impl<S: Read + Write> CtlServerSession<S> {
         self.protocol_compat
     }
 
+    /// Returns the negotiated `features[]` intersection active on this session.
+    #[must_use]
+    pub fn negotiated_features(&self) -> &[String] {
+        &self.negotiated_features
+    }
+
+    /// Returns `true` if `feature` was negotiated during `hello`.
+    #[must_use]
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.negotiated_features.iter().any(|f| f == feature)
+    }
+
+    /// Returns the ephemeral `client_id` assigned during `hello` (distinct from `service_id`).
+    #[must_use]
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
+    }
+
+    /// Returns the peer role declared during `hello`.
+    #[must_use]
+    pub const fn peer_role(&self) -> Option<PeerRole> {
+        self.peer_role
+    }
+
+    /// Returns the `service_id` declared during `hello`, if any.
+    #[must_use]
+    pub fn peer_service_id(&self) -> Option<&str> {
+        self.peer_service_id.as_deref()
+    }
+
+    /// Returns the active `hub_epoch` (`>= 1`) stamped on outbound notifications.
+    #[must_use]
+    pub const fn hub_epoch(&self) -> u64 {
+        self.hub_epoch
+    }
+
+    /// Returns the current number of open streams tracked for this peer.
+    #[must_use]
+    pub const fn open_streams(&self) -> usize {
+        self.open_streams
+    }
+
     /// Consumes the session and returns the underlying stream.
     #[must_use]
     pub fn into_inner(self) -> S {
@@ -200,10 +483,27 @@ impl<S: Read + Write> CtlServerSession<S> {
         id
     }
 
+    /// Allocates the next strictly monotonic 1-based sequence number (`1, 2, 3, ...`).
+    pub fn next_seq(&mut self) -> u64 {
+        if let Some(ref shared) = self.shared_seq {
+            let prev = shared.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                shared.fetch_add(1, Ordering::AcqRel)
+            } else {
+                prev
+            }
+        } else {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            seq
+        }
+    }
+
     /// Enforces mandatory frame #1 `hello` handshake, replying with `ResOk` or fail-closed `ResErr`.
     ///
-    /// Supports both SemVer 2.0.0 `hello` payloads and the optional 1-release `allow_legacy_v1`
-    /// integer `protocol_version: 1` bridge.
+    /// Supports both SemVer 2.0.0 `hello` payloads (with `features[]` intersection, local-only
+    /// `"scm_rights"`, `client_id`, `hub_epoch`, and optional `owo-*` Team-ID namespace check)
+    /// and the optional 1-release `allow_legacy_v1` integer `protocol_version: 1` bridge.
     pub fn accept_hello(
         &mut self,
         config: &ServerConfig,
@@ -224,7 +524,14 @@ impl<S: Read + Write> CtlServerSession<S> {
         };
 
         if let Some(Value::Number(num)) = params.get("protocol_version") {
-            return self.accept_legacy_v1_hello(req_id, num.as_u64(), params, config, session_id, snapshot);
+            return self.accept_legacy_v1_hello(
+                req_id,
+                num.as_u64(),
+                params,
+                config,
+                session_id,
+                snapshot,
+            );
         }
 
         if params.contains_key("min_version") {
@@ -244,6 +551,18 @@ impl<S: Read + Write> CtlServerSession<S> {
                 return Err(err);
             }
         };
+
+        if let Some(ref sid) = hello.client.service_id
+            && let Err(err) = validate_service_namespace_registration(
+                sid,
+                self.peer.code_signing.as_ref(),
+                config.required_team_id.as_deref(),
+                config.enforce_team_id_for_owo,
+            )
+        {
+            let _ = self.send_response_err(req_id, err.to_error_object());
+            return Err(err);
+        }
 
         let result = match negotiate_hello(config, &hello, session_id, snapshot) {
             Ok(res) => res,
@@ -266,6 +585,13 @@ impl<S: Read + Write> CtlServerSession<S> {
         self.peer_protocol_version = Some(hello.protocol_version.to_string());
         self.negotiated_protocol_version = Some(result.negotiated_protocol_version.to_string());
         self.protocol_compat = result.protocol_compat.unwrap_or(ProtocolCompat::Current);
+        self.negotiated_features = result.features;
+        self.client_id = result.client_id;
+        self.peer_role = Some(hello.role);
+        self.peer_service_id = hello.client.service_id.clone();
+        self.hub_epoch = config.hub_epoch;
+        self.direct_local_socket = config.direct_local_socket;
+        self.local_host_id = config.local_host_id.clone();
         self.handshaken = true;
         Ok(hello)
     }
@@ -313,6 +639,8 @@ impl<S: Read + Write> CtlServerSession<S> {
             role: legacy.role,
             client: legacy.client,
             capabilities: legacy.capabilities,
+            features: Vec::new(),
+            required_features: Vec::new(),
         };
         if let Err(err) = synthesized.validate() {
             let _ = self.send_response_err(req_id, err.to_error_object());
@@ -333,8 +661,7 @@ impl<S: Read + Write> CtlServerSession<S> {
             .max_frame_bytes
             .min(config.max_frame_bytes)
             .min(MAX_FRAME_BYTES as u32);
-        // Validate server response invariants (session_id, daemon_version, negotiated_max, timeouts, caps)
-        // via HelloResult::validate() before sending the legacy v1 wire reply.
+        let client_id = ephemeral_client_id_for_session(&session_id);
         let check_res = HelloResult {
             protocol: PROTOCOL_NAME.to_owned(),
             negotiated_protocol_version: config.protocol_version,
@@ -348,6 +675,9 @@ impl<S: Read + Write> CtlServerSession<S> {
             idle_timeout_ms: config.idle_timeout_ms,
             capabilities: config.capabilities.clone(),
             snapshot: snapshot.clone(),
+            features: Vec::new(),
+            client_id: Some(client_id.clone()),
+            hub_epoch: Some(config.hub_epoch.max(1)),
         };
         if let Err(err) = check_res.validate() {
             let _ = self.send_response_err(req_id, err.to_error_object());
@@ -376,16 +706,164 @@ impl<S: Read + Write> CtlServerSession<S> {
         self.peer_protocol_version = Some(LEGACY_V1_VERSION_STR.to_owned());
         self.negotiated_protocol_version = Some(LEGACY_V1_VERSION_STR.to_owned());
         self.protocol_compat = ProtocolCompat::LegacyV1;
+        self.negotiated_features.clear();
+        self.client_id = Some(client_id);
+        self.peer_role = Some(synthesized.role);
+        self.peer_service_id = synthesized.client.service_id.clone();
+        self.hub_epoch = config.hub_epoch.max(1);
+        self.direct_local_socket = config.direct_local_socket;
+        self.local_host_id = config.local_host_id.clone();
         self.handshaken = true;
         Ok(synthesized)
     }
 
-    /// Reads the next envelope (rejecting calls before `accept_hello` succeeds).
+    /// Registers an incoming client request ID, enforcing odd parity, duplicate-ID rejection
+    /// (`INVALID_FRAME`), and `MAX_INFLIGHT_REQUESTS` (`TOO_MANY_INFLIGHT`).
+    pub fn track_incoming_request(&mut self, id: u64) -> Result<(), CtlError> {
+        self.inflight.track_incoming(id)
+    }
+
+    /// Idempotently handles an `rpc.cancel` targeting `target_id`.
+    ///
+    /// If `target_id` is currently active, removes it from the in-flight map and emits the single
+    /// terminal `ResErr(ErrorCode::Cancelled)` response so late worker completions never double-send.
+    /// Duplicate, late, and unknown cancellations succeed idempotently without emitting extra frames.
+    pub fn cancel_and_respond(
+        &mut self,
+        target_id: u64,
+        reason: Option<&str>,
+    ) -> Result<RpcCancelResult, CtlError> {
+        let (res, should_emit) = self.inflight.cancel(target_id, reason)?;
+        if should_emit {
+            let msg = match reason {
+                Some(r) => format!("request {target_id} cancelled: {r}"),
+                None => format!("request {target_id} cancelled"),
+            };
+            self.send_response_err(target_id, ErrorObject::new(ErrorCode::Cancelled, msg))?;
+        }
+        Ok(res)
+    }
+
+    /// Completes an active in-flight request with `ResOk`, returning `Ok(true)` if the terminal
+    /// response was emitted or `Ok(false)` if the request was already terminated (e.g. cancelled).
+    pub fn finish_request_ok(
+        &mut self,
+        id: u64,
+        result: Map<String, Value>,
+    ) -> Result<bool, CtlError> {
+        if !self.inflight.complete(id) {
+            return Ok(false);
+        }
+        self.send_response_ok(id, result)?;
+        Ok(true)
+    }
+
+    /// Completes an active in-flight request with `ResErr`, returning `Ok(true)` if the terminal
+    /// response was emitted or `Ok(false)` if the request was already terminated (e.g. cancelled).
+    pub fn finish_request_err(
+        &mut self,
+        id: u64,
+        error: ErrorObject,
+    ) -> Result<bool, CtlError> {
+        if !self.inflight.complete(id) {
+            return Ok(false);
+        }
+        self.send_response_err(id, error)?;
+        Ok(true)
+    }
+
+    /// Validates a v2 `service.call` against Red-Team Invariants #1, #4, and #6:
+    /// `call_stack` cycle/depth guard (`CycleDetected`), `deadline_unix_ms` expiration (`Timeout`),
+    /// nested timeout clamping, `idempotency_key`, and concrete `target_host`.
+    ///
+    /// Returns `(next_call_stack, effective_timeout_ms, clamped_deadline_unix_ms)`.
+    pub fn validate_service_call(
+        &self,
+        call: &ServiceCallParams,
+        now_unix_ms: u64,
+    ) -> Result<(Vec<String>, u64, u64), CtlError> {
+        call.validate()?;
+        let next_stack = validate_call_stack(&call.call_stack, &call.service_id)?;
+        let requested_timeout = call.timeout_ms.unwrap_or(DEFAULT_SERVICE_CALL_TIMEOUT_MS);
+        let (eff_timeout, clamped_deadline) =
+            enforce_call_deadline(call.deadline_unix_ms, requested_timeout, now_unix_ms)?;
+        Ok((next_stack, eff_timeout, clamped_deadline))
+    }
+
+    /// Validates an incoming notification against peering loop guards (`origin_host`,
+    /// `hop_count <= 1`) and `role="product"` write-scope isolation on `state.publish`.
+    pub fn validate_incoming_notify(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<(), CtlError> {
+        validate_peering_map(params, self.local_host_id.as_deref())?;
+        if method == "state.publish"
+            && let Some(role) = self.peer_role
+        {
+            let target_svc = params.get("service_id").and_then(Value::as_str);
+            validate_product_write_scope(role, self.peer_service_id.as_deref(), target_svc, None)?;
+        }
+        Ok(())
+    }
+
+    /// Negotiates a `stream.open` transport under Red-Team Invariants #2, #6, and #7:
+    /// enforces `<= MAX_OPEN_STREAMS_PER_PEER` (`32`), strictly gates `fd`/`shm` on negotiated
+    /// `"scm_rights"` over a direct local socket, and falls back to `inband` when offered.
+    pub fn negotiate_stream_open(
+        &mut self,
+        params: &StreamOpenParams,
+    ) -> Result<StreamTransport, CtlError> {
+        params.validate()?;
+        if self.open_streams >= MAX_OPEN_STREAMS_PER_PEER {
+            return Err(CtlError::stream(
+                ErrorCode::TooManyInflight,
+                format!("open stream quota ({MAX_OPEN_STREAMS_PER_PEER}) exhausted for peer"),
+            ));
+        }
+        let allow_scm = self.direct_local_socket && self.has_feature(FEATURE_SCM_RIGHTS);
+        let selected = params.transports.iter().copied().find(|t| match t {
+            StreamTransport::Fd | StreamTransport::Shm => allow_scm,
+            StreamTransport::Inband => true,
+        });
+        let Some(transport) = selected else {
+            return Err(CtlError::stream(
+                ErrorCode::UnsupportedTransport,
+                "requested stream transport requires negotiated 'scm_rights' on a direct local socket",
+            ));
+        };
+        self.open_streams = self.open_streams.saturating_add(1);
+        Ok(transport)
+    }
+
+    /// Releases one previously opened stream slot for this peer.
+    pub fn release_stream(&mut self) {
+        self.open_streams = self.open_streams.saturating_sub(1);
+    }
+
+    /// Reads the next JSON control envelope (rejecting calls before `accept_hello` succeeds).
     pub fn recv_envelope(&mut self) -> Result<Envelope, CtlError> {
         if !self.handshaken {
             return Err(CtlError::HandshakeRequired);
         }
         read_frame(&mut self.stream, self.max_frame_bytes)
+    }
+
+    /// Reads the next multiplexed wire frame (`Control` or `bit 31` `Inband`), rejecting calls
+    /// before `accept_hello` succeeds and failing closed on reserved `bit 30`.
+    pub fn recv_wire_frame(&mut self) -> Result<WireFrame, CtlError> {
+        if !self.handshaken {
+            return Err(CtlError::HandshakeRequired);
+        }
+        read_wire_frame(&mut self.stream, self.max_frame_bytes)
+    }
+
+    /// Reads the next multiplexed zero-parse wire frame (`RawEnvelope` or `bit 31` `Inband`).
+    pub fn recv_raw_wire_frame(&mut self) -> Result<RawWireFrame, CtlError> {
+        if !self.handshaken {
+            return Err(CtlError::HandshakeRequired);
+        }
+        read_raw_wire_frame(&mut self.stream, self.max_frame_bytes)
     }
 
     /// Sends a daemon-initiated request using the next even `id`.
@@ -402,6 +880,16 @@ impl<S: Read + Write> CtlServerSession<S> {
         };
         write_frame(&mut self.stream, &env, self.max_frame_bytes)?;
         Ok(id)
+    }
+
+    /// Sends a zero-parse [`RawEnvelope`] frame without deserializing its JSON payload.
+    pub fn send_raw_envelope(&mut self, envelope: &RawEnvelope) -> Result<(), CtlError> {
+        write_raw_frame(&mut self.stream, envelope, self.max_frame_bytes)
+    }
+
+    /// Sends a `bit 31` multiplexed `inband` binary frame on this session.
+    pub fn send_inband(&mut self, stream_id: u32, payload: &[u8]) -> Result<(), CtlError> {
+        write_inband_frame(&mut self.stream, stream_id, payload, self.max_frame_bytes)
     }
 
     /// Sends a successful response (`"ok": true`) correlated by `id`.
@@ -446,6 +934,28 @@ impl<S: Read + Write> CtlServerSession<S> {
         )
     }
 
+    /// Sends a one-way `notify` frame stamped with authoritative `hub_epoch`, strictly monotonic
+    /// `seq >= 1`, and peering validation (`origin_host`, `hop_count <= 1`).
+    pub fn send_stamped_notify(
+        &mut self,
+        method: &str,
+        ts_ms: Option<u64>,
+        mut params: Map<String, Value>,
+    ) -> Result<u64, CtlError> {
+        validate_peering_map(&params, self.local_host_id.as_deref())?;
+        let seq = self.next_seq();
+        params.insert("hub_epoch".into(), Value::from(self.hub_epoch));
+        params.insert("seq".into(), Value::from(seq));
+        if matches!(method, "config.changed" | "state.delta")
+            && !params.contains_key("origin_client_id")
+            && let Some(ref cid) = self.client_id
+        {
+            params.insert("origin_client_id".into(), Value::String(cid.clone()));
+        }
+        self.send_notify(method, Some(seq), ts_ms, params)?;
+        Ok(seq)
+    }
+
     /// Sends a `ping` frame.
     pub fn send_ping(&mut self, ts_ms: u64) -> Result<(), CtlError> {
         write_frame(&mut self.stream, &Envelope::Ping { ts_ms }, self.max_frame_bytes)
@@ -455,4 +965,36 @@ impl<S: Read + Write> CtlServerSession<S> {
     pub fn send_pong(&mut self, ts_ms: u64) -> Result<(), CtlError> {
         write_frame(&mut self.stream, &Envelope::Pong { ts_ms }, self.max_frame_bytes)
     }
+}
+
+fn validate_peering_map(
+    params: &Map<String, Value>,
+    local_host_id: Option<&str>,
+) -> Result<(), CtlError> {
+    let origin_host = match params.get("origin_host") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(CtlError::InvalidParams(
+                "origin_host must be a host_id string".into(),
+            ));
+        }
+    };
+    let hop_count = match params.get("hop_count") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| CtlError::InvalidParams("hop_count must be a non-negative integer".into()))?;
+            let clamped = u8::try_from(v).unwrap_or(u8::MAX);
+            Some(clamped)
+        }
+        Some(_) => {
+            return Err(CtlError::InvalidParams(
+                "hop_count must be an integer".into(),
+            ));
+        }
+    };
+    validate_peering_notification(origin_host, hop_count, local_host_id)?;
+    Ok(())
 }
