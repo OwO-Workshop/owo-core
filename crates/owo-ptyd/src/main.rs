@@ -76,7 +76,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
 
 fn install_signal_handlers() {
     // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe),
-    // and ignoring `SIGHUP` prevents `owod` or terminal-parent restarts from killing live PTYs.
+    // and ignoring `SIGHUP` prevents `owod` or terminal-parent restarts from killing live PTYs
+    // (child PTYs restore `SIGHUP` to `SIG_DFL` inside `pre_exec`).
     unsafe {
         let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
         let _ = libc::signal(
@@ -91,6 +92,9 @@ fn install_signal_handlers() {
 }
 
 fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<(), String> {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
+
     let sock = match socket_path {
         Some(p) => p,
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,
@@ -103,10 +107,11 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
     let mut daemon =
         PtydDaemon::start(sock, service).map_err(|err| format!("start ptyd daemon: {err}"))?;
 
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_signal_handlers();
-
     while !STOP_REQUESTED.load(Ordering::Acquire) {
+        if daemon.is_halted() {
+            daemon.stop();
+            return Err("owod peer security check failed; daemon halted fail-closed".to_owned());
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 

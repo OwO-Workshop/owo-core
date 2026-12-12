@@ -1,5 +1,5 @@
 //! Per-session bounded scrollback ring buffer (`4 MiB` byte cap & `5,000`-line cap,
-//! `CHARTER.md` §10.6) and edge secret redaction for `owo-log` emission.
+//! `CHARTER.md` §10.6) and panic-free byte-safe edge secret redaction for `owo-log`.
 
 use std::collections::VecDeque;
 
@@ -41,18 +41,6 @@ impl ScrollbackRing {
         }
     }
 
-    /// Configured maximum byte capacity.
-    #[must_use]
-    pub const fn max_bytes(&self) -> usize {
-        self.max_bytes
-    }
-
-    /// Configured maximum line capacity.
-    #[must_use]
-    pub const fn max_lines(&self) -> usize {
-        self.max_lines
-    }
-
     /// Current retained byte count (`<= max_bytes`).
     #[must_use]
     pub const fn len_bytes(&self) -> usize {
@@ -65,42 +53,28 @@ impl ScrollbackRing {
         self.lines.len()
     }
 
-    /// Returns `true` when zero bytes are retained.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.total_bytes == 0
-    }
-
-    /// Total bytes evicted since creation or last [`Self::clear`].
+    /// Total bytes evicted since creation.
     #[must_use]
     pub const fn evicted_bytes(&self) -> u64 {
         self.evicted_bytes
     }
 
-    /// Total whole lines evicted since creation or last [`Self::clear`].
+    /// Total whole lines evicted since creation.
     #[must_use]
     pub const fn evicted_lines(&self) -> u64 {
         self.evicted_lines
     }
 
-    /// Clears all retained scrollback and resets eviction counters.
-    pub fn clear(&mut self) {
-        self.lines.clear();
-        self.total_bytes = 0;
-        self.evicted_bytes = 0;
-        self.evicted_lines = 0;
-    }
-
     /// Appends raw VT100 bytes to the ring, splitting on `\n`, coalescing partial trailing
-    /// lines, and evicting the oldest entries until both `max_bytes` and `max_lines` hold.
+    /// lines, and evicting the oldest entries until both `max_bytes` and `max_lines` hold
+    /// without allocating unbounded transient vectors on newline-dense bursts.
     pub fn push(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
 
-        // Fast-path: if incoming chunk alone exceeds `max_bytes`, all previously buffered
-        // data will be evicted anyway; keep only the trailing `max_bytes` slice.
-        let slice = if data.len() > self.max_bytes {
+        // Fast-path 1: incoming chunk alone exceeds `max_bytes` -> keep only the trailing `max_bytes`.
+        let mut slice = if data.len() > self.max_bytes {
             let overflow = data.len() - self.max_bytes;
             self.evicted_bytes = self
                 .evicted_bytes
@@ -119,6 +93,37 @@ impl ScrollbackRing {
             data
         };
 
+        // Fast-path 2: incoming chunk alone has >= `max_lines` newlines -> skip leading lines
+        // before allocating `Vec<u8>`s so a 4 MiB burst of `\n` cannot spike heap usage.
+        let nl_count = slice.iter().filter(|&&b| b == b'\n').count();
+        let has_trailing_partial = slice.last() != Some(&b'\n');
+        let incoming_lines = nl_count + usize::from(has_trailing_partial);
+        if incoming_lines > self.max_lines {
+            let to_skip = incoming_lines - self.max_lines;
+            let mut skipped_lines = 0usize;
+            let mut cut = 0usize;
+            for (idx, &b) in slice.iter().enumerate() {
+                if b == b'\n' {
+                    skipped_lines += 1;
+                    if skipped_lines == to_skip {
+                        cut = idx + 1;
+                        break;
+                    }
+                }
+            }
+            self.evicted_bytes = self
+                .evicted_bytes
+                .saturating_add(self.total_bytes as u64)
+                .saturating_add(cut as u64);
+            self.evicted_lines = self
+                .evicted_lines
+                .saturating_add(self.lines.len() as u64)
+                .saturating_add(skipped_lines as u64);
+            self.lines.clear();
+            self.total_bytes = 0;
+            slice = &slice[cut..];
+        }
+
         let mut start = 0usize;
         while start < slice.len() {
             let next_nl = slice[start..].iter().position(|&b| b == b'\n');
@@ -126,8 +131,7 @@ impl ScrollbackRing {
                 Some(rel) => start + rel + 1,
                 None => slice.len(),
             };
-            let segment = &slice[start..end];
-            self.append_segment(segment);
+            self.append_segment(&slice[start..end]);
             start = end;
         }
 
@@ -209,27 +213,60 @@ impl ScrollbackRing {
     }
 }
 
-/// Scrubs common bearer/API tokens (`sk-...`, `ghp_...`, `gho_...`, `ghs_...`, `Bearer ...`)
-/// at the PTY log edge before emitting structured `owo-log` events (`v2-master.md` §7).
+/// Extracts the trailing `max_tail_lines` logical lines from a raw persisted scrollback buffer.
+#[must_use]
+pub fn tail_lines_slice(raw: &[u8], max_tail_lines: usize) -> &[u8] {
+    if raw.is_empty() || max_tail_lines == 0 {
+        return &[];
+    }
+    let mut lines_seen = 0usize;
+    let mut end = raw.len();
+    if raw.last() == Some(&b'\n') {
+        end = end.saturating_sub(1);
+    }
+    for idx in (0..end).rev() {
+        if raw[idx] == b'\n' {
+            lines_seen += 1;
+            if lines_seen == max_tail_lines {
+                return &raw[(idx + 1)..];
+            }
+        }
+    }
+    raw
+}
+
+/// Counts logical lines in a raw persisted scrollback buffer (matching [`ScrollbackRing::len_lines`]).
+#[must_use]
+pub fn count_logical_lines(raw: &[u8]) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let newlines = raw.iter().filter(|&&b| b == b'\n').count();
+    newlines + usize::from(raw.last() != Some(&b'\n'))
+}
+
+/// Scrubs ANSI escape codes and common bearer/API tokens (`sk-...`, `ghp_...`, `gho_...`,
+/// `ghs_...`, `github_pat_...`, `Bearer ...`) safely on arbitrary UTF-8 terminal bytes
+/// (zero char-boundary panics) before emitting structured `owo-log` events.
 #[must_use]
 pub fn redact_log_chunk(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
+    let stripped = owo_ctl::strip_ansi(&String::from_utf8_lossy(raw));
+    let bytes = stripped.as_bytes();
+    let mut out = String::with_capacity(stripped.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if let Some(next_i) = match_bearer_token(&text, i) {
+        if let Some(next_i) = match_bearer_token(bytes, i) {
             out.push_str("Bearer [REDACTED]");
             i = next_i;
             continue;
         }
-        if let Some(next_i) = match_prefixed_token(&text, i) {
+        if let Some(next_i) = match_prefixed_token(bytes, i) {
             out.push_str("[REDACTED]");
             i = next_i;
             continue;
         }
-        if let Some(ch) = text[i..].chars().next() {
+        if let Some(ch) = stripped.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -243,26 +280,25 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
 }
 
-fn is_boundary_before(text: &str, idx: usize) -> bool {
+fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
     if idx == 0 {
         return true;
     }
-    text.as_bytes()
+    bytes
         .get(idx - 1)
         .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
 }
 
-fn match_bearer_token(text: &str, idx: usize) -> Option<usize> {
-    if !is_boundary_before(text, idx) {
+fn match_bearer_token(bytes: &[u8], idx: usize) -> Option<usize> {
+    if !is_boundary_before(bytes, idx) {
         return None;
     }
-    let rest = &text[idx..];
-    let prefix = "Bearer ";
-    if rest.len() <= prefix.len() || !rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    const PREFIX: &[u8] = b"Bearer ";
+    let rest = bytes.get(idx..)?;
+    if rest.len() <= PREFIX.len() || !rest[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
         return None;
     }
-    let mut cursor = idx + prefix.len();
-    let bytes = text.as_bytes();
+    let mut cursor = idx + PREFIX.len();
     while cursor < bytes.len() && bytes[cursor] == b' ' {
         cursor += 1;
     }
@@ -277,14 +313,20 @@ fn match_bearer_token(text: &str, idx: usize) -> Option<usize> {
     }
 }
 
-fn match_prefixed_token(text: &str, idx: usize) -> Option<usize> {
-    if !is_boundary_before(text, idx) {
+fn match_prefixed_token(bytes: &[u8], idx: usize) -> Option<usize> {
+    if !is_boundary_before(bytes, idx) {
         return None;
     }
-    let rest = &text[idx..];
-    const PREFIXES: [&str; 5] = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_"];
+    const PREFIXES: [&[u8]; 6] = [
+        b"sk-",
+        b"ghp_",
+        b"gho_",
+        b"ghs_",
+        b"github_pat_",
+        b"AKIA",
+    ];
+    let rest = bytes.get(idx..)?;
     let matched = PREFIXES.iter().find(|&&p| rest.starts_with(p))?;
-    let bytes = text.as_bytes();
     let mut cursor = idx + matched.len();
     while cursor < bytes.len() && is_token_char(bytes[cursor]) {
         cursor += 1;

@@ -127,7 +127,7 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     ));
     assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
 
-    // 4. Restore pre-migration v1 backup and verify data + header restored cleanly.
+    // 4. Restore pre-migration v1 backup and verify data, header, and refreshed v1 `.lkg`.
     let restored = restore_pre_migration_backup(&db_path, 2)?;
     assert_eq!(restored.restored_version, 1);
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
@@ -135,11 +135,15 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     assert_eq!(reopened.list_folders()?.len(), 1);
     drop(reopened);
 
-    // 5. Corrupt ptyd.db and verify .lkg recovery quarantines bad file and restores valid DB.
+    // 5. Corrupt ptyd.db and verify .lkg recovery quarantines bad file and restores v1 DB
+    // (NOT stale v2, so a rolled-back v1 binary can reopen without SchemaDowngrade).
     fs::write(&db_path, b"not-a-valid-sqlite-database")?;
     let lkg_report = recover_from_lkg(&db_path)?;
-    assert_eq!(lkg_report.restored_version, 2);
+    assert_eq!(lkg_report.restored_version, 1);
     assert!(lkg_report.quarantine_path.as_ref().is_some_and(|p| p.exists()));
+    let (after_lkg, _) = PtydStore::open(&db_path)?;
+    assert_eq!(after_lkg.list_folders()?.len(), 1);
+    drop(after_lkg);
 
     // 6. Symlink refusal on DB path.
     let real_target = dir.path().join("target.db");
@@ -275,14 +279,23 @@ fn scrollback_ring_enforces_4mib_byte_cap_5000_line_cap_and_redaction() {
     assert_eq!(small.len_bytes(), 16);
     assert_eq!(small.snapshot_bytes(), b"456789abcdefghij");
 
-    // 4. Edge secret redaction for owo-log.
-    let raw = b"export OPENAI=sk-proj1234567890abcdef auth='Bearer eyJhbGciOiJIUzI1NiJ9.payload' gh=ghp_1234567890abcdef";
+    // 4. Edge secret redaction for owo-log including multi-byte UTF-8 box-drawing chars
+    // (regression: must never panic on non-char-boundary byte offsets).
+    let raw = "───\x1b[32m export OPENAI=sk-proj1234567890abcdef auth='Bearer eyJhbGciOiJIUzI1NiJ9.payload' gh=ghp_1234567890abcdef\x1b[0m".as_bytes();
     let redacted = redact_log_chunk(raw);
     assert!(!redacted.contains("sk-proj1234567890abcdef"));
     assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
     assert!(!redacted.contains("ghp_1234567890abcdef"));
+    assert!(redacted.contains("───"));
     assert!(redacted.contains("Bearer [REDACTED]"));
     assert!(redacted.contains("[REDACTED]"));
+
+    // 5. Dense newline burst (100k newlines) stays strictly bounded at max_lines.
+    let mut dense = ScrollbackRing::new(DEFAULT_MAX_RING_BYTES, 5_000);
+    dense.push(&vec![b'\n'; 100_000]);
+    assert_eq!(dense.len_lines(), 5_000);
+    assert_eq!(dense.len_bytes(), 5_000);
+    assert!(dense.evicted_lines() >= 95_000);
 }
 
 #[test]
@@ -292,17 +305,28 @@ fn component_manifest_and_ability_manifest_are_v2_compliant() -> TestResult {
     let parsed: Value = serde_json::from_str(&raw)?;
     assert_eq!(parsed.get("schema_version").and_then(Value::as_u64), Some(2));
     assert_eq!(parsed.get("service_id").and_then(Value::as_str), Some("ptyd"));
+    assert_eq!(
+        parsed.get("display_name").and_then(Value::as_str),
+        Some("OwO PTY Host")
+    );
     assert!(parsed.get("direct_socket_path").is_none());
     assert!(parsed.get("unix_path").is_none());
     assert_eq!(
         parsed
             .pointer("/storage/sqlite_dbs/0/rel_path")
             .and_then(Value::as_str),
-        Some("products/ptyd/ptyd.db")
+        Some("ptyd.db")
     );
 
     let abilities = build_ability_manifest();
     abilities.validate()?;
     assert!(abilities.commands.len() >= 15);
+    assert!(
+        abilities
+            .commands
+            .iter()
+            .all(|c| c.input_schema.get("type").and_then(Value::as_str) == Some("object")),
+        "every AbilityManifest command must declare JSON Schema input_schema for MCP parity"
+    );
     Ok(())
 }

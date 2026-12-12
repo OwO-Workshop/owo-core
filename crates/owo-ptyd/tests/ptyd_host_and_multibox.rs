@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     ArtifactKind, ArtifactRef, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode,
     FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams,
-    HubDrainingReason, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, StreamFdKind,
-    StreamOpenResult, StreamTransport, connect_verified, read_frame, recv_stream_fd, write_frame,
+    HubDrainingReason, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerRole, StreamFdKind, StreamOpenResult, StreamTransport, connect_verified, read_frame,
+    recv_stream_fd, write_frame,
 };
 use owo_ptyd::{
     AuthRotationHook, AuthSwitchTier, BoxLinkTracker, CommandOutput, CommandRunner,
-    CreateSessionParams, LinkState, MultiBoxError, PtydConfig, PtydDaemon, PtydService, SERVICE_ID,
-    TransportKind, WAKE_GRACE_WINDOW_MS, build_ssh_session_args, build_ssm_session_args,
-    sha256_bytes,
+    CreateSessionParams, LinkState, MAX_RPC_SCROLLBACK_BYTES, MultiBoxError, PtydConfig,
+    PtydDaemon, PtydService, SERVICE_ID, TransportKind, WAKE_GRACE_WINDOW_MS,
+    build_ssh_session_args, build_ssm_session_args, sha256_bytes,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{Map, Value, json};
@@ -94,8 +95,8 @@ fn to_map(val: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> 
 }
 
 fn connect_mux_client(sock_path: &Path, name: &str) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
-    let (stream, peer) = connect_verified(sock_path, Duration::from_secs(2))?;
-    let mut client = CtlClient::from_stream(stream, peer);
+    // Pre-build `HelloParams` before `connect_verified` and retry transient handshake EOF
+    // (defense against Darwin `accept()` inheriting `O_NONBLOCK` on `HubServer`'s listener).
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -117,8 +118,21 @@ fn connect_mux_client(sock_path: &Path, name: &str) -> Result<CtlClient<UnixStre
         ],
         required_features: Vec::new(),
     };
-    let _ = client.handshake(&hello)?;
-    Ok(client)
+    let mut last_err = None;
+    for _ in 0..5 {
+        let (stream, peer) = connect_verified(sock_path, Duration::from_secs(2))?;
+        let mut client = CtlClient::from_stream(stream, peer);
+        match client.handshake(&hello) {
+            Ok(_) => return Ok(client),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    Err(last_err
+        .map_or_else(|| "handshake failed".to_owned(), |e| e.to_string())
+        .into())
 }
 
 fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
@@ -216,7 +230,9 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
     let mut daemon = PtydDaemon::start(sock_path.clone(), service)?;
     assert!(
         wait_until(Duration::from_secs(3), || daemon.is_connected() && daemon.registration_count() >= 1),
-        "owo-ptyd failed to connect and register with owod #1"
+        "owo-ptyd failed to connect and register with owod #1 (halted={}, err={:?})",
+        daemon.is_halted(),
+        daemon.last_error()
     );
 
     // 2. Simulated Mux #1 creates a folder and a real POSIX PTY session inside that folder.
@@ -289,7 +305,9 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
         wait_until(Duration::from_secs(4), || {
             daemon.is_connected() && daemon.registration_count() >= 2
         }),
-        "owo-ptyd failed to reconnect and re-register after owod restart"
+        "owo-ptyd failed to reconnect and re-register after owod restart (halted={}, err={:?})",
+        daemon.is_halted(),
+        daemon.last_error()
     );
 
     // 7. Simulated Mux #2 verifies the SAME live PTY child PID survived and re-attaches via `stream.open`.
@@ -547,14 +565,42 @@ fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() ->
         "cache hit must NOT invoke ssh or scp"
     );
 
-    // 5. Path traversal `ArtifactRef` fails closed before invoking any subprocess.
-    let mut evil = art;
+    // 5. Path traversal, shell/glob injection, unsafe ssh_target, and expired ArtifactRef fail closed.
+    let mut evil = art.clone();
     evil.path = "/var/tmp/../etc/passwd".into();
     let err_trav = svc
         .pull_artifact(&evil, None)
         .err()
         .ok_or("expected InvalidParams on path traversal")?;
     assert_eq!(err_trav.error_code(), ErrorCode::InvalidParams);
+
+    let mut glob_evil = art.clone();
+    glob_evil.path = "/var/tmp/report*.md".into();
+    glob_evil.sha256 = sha256_bytes(b"different-uncached");
+    assert_eq!(
+        svc.pull_artifact(&glob_evil, None)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+
+    let mut bad_target_art = art.clone();
+    bad_target_art.sha256 = sha256_bytes(b"different-uncached-2");
+    assert_eq!(
+        svc.pull_artifact(&bad_target_art, Some("/etc/passwd"))
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+
+    let mut expired_art = art;
+    expired_art.expires_at_unix_ms = Some(1);
+    assert_eq!(
+        svc.pull_artifact(&expired_art, None)
+            .err()
+            .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
     assert_eq!(runner.call_count(), calls_before_cache_hit);
 
     Ok(())
@@ -694,6 +740,141 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
     assert_eq!(recorded[0].2, AuthSwitchTier::Tier1Instant);
     assert_eq!(recorded[1].2, AuthSwitchTier::Tier2Handoff);
     assert_eq!(recorded[2].2, AuthSwitchTier::Tier3Handoff);
+
+    // Reject newline/command injection in `target_profile` fail-closed.
+    let inject_err = svc
+        .execute_auth_handoff("claude", "work\nrm -rf /", None)
+        .err()
+        .ok_or("expected InvalidParams on newline-injected target_profile")?;
+    assert_eq!(inject_err.error_code(), ErrorCode::InvalidParams);
+
+    Ok(())
+}
+
+struct FailingAuthHook;
+
+impl AuthRotationHook for FailingAuthHook {
+    fn rotate_auth(
+        &self,
+        _provider: &str,
+        _target_profile: &str,
+        _tier: AuthSwitchTier,
+        _handoff_files: &[PathBuf],
+    ) -> Result<(), MultiBoxError> {
+        Err(MultiBoxError::AuthHandoffFailed("keychain locked".into()))
+    }
+}
+
+#[test]
+fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> TestResult {
+    let dir = ScratchDir::new("regressions")?;
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.auth_hook = Arc::new(FailingAuthHook);
+    cfg.handoff_grace_ms = 10;
+    let mut svc = PtydService::open(cfg)?;
+
+    // 1. Whitespace-padded folder_id and session_id bind cleanly with zero leaked PTYs.
+    let _ = svc.create_folder(" grp-pad ", "Padded Folder", 0)?;
+    let padded = svc.create_session(CreateSessionParams {
+        session_id: Some(" s-pad ".into()),
+        title: "padded".into(),
+        folder_id: Some(" grp-pad ".into()),
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: Some("claude".into()),
+        auth_profile: Some("personal".into()),
+        spawn_pty: true,
+    })?;
+    assert_eq!(padded.session.session_id, "s-pad");
+    assert_eq!(padded.session.folder_id.as_deref(), Some("grp-pad"));
+    assert!(padded.live);
+
+    // 2. Failed Tier 2 rotation recovers the stopped PTY cleanly instead of leaving it dead.
+    assert!(svc.execute_auth_handoff("claude", "work", None).is_err());
+    let recovered = svc.session_view("s-pad")?;
+    assert!(recovered.live, "failed rotate_auth must recover live PTY");
+    assert_eq!(recovered.session.auth_profile.as_deref(), Some("personal"));
+
+    // 3. Non-live persisted session honors `tail_lines` & RPC scrollback caps > 192 KiB.
+    let _ = svc.create_session(CreateSessionParams {
+        session_id: Some("s-detached".into()),
+        title: "detached".into(),
+        folder_id: None,
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        spawn_pty: false,
+    })?;
+    let big_scrollback = "line-a\nline-b\nline-c\n".repeat(12_000); // ~252 KiB > 192 KiB RPC cap
+    svc.store()
+        .save_session_scrollback("s-detached", big_scrollback.as_bytes())?;
+    let tail2 = svc.read_scrollback("s-detached", Some(2))?;
+    assert_eq!(tail2, b"line-b\nline-c\n");
+
+    let rpc_res = svc.dispatch_action(
+        "session_scrollback",
+        to_map(json!({ "session_id": "s-detached" }))?,
+    )?;
+    assert_eq!(rpc_res.get("truncated"), Some(&Value::Bool(true)));
+    let returned = rpc_res
+        .get("returned_bytes")
+        .and_then(Value::as_u64)
+        .ok_or("missing returned_bytes")?;
+    assert!(returned as usize <= MAX_RPC_SCROLLBACK_BYTES);
+
+    // 4. `build_state_projection` stays strictly <= 4 KiB even with 40 long sessions & boxes.
+    for i in 0..40usize {
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some(format!("long-session-identifier-number-{i:03}")),
+            title: format!("Very Long Session Title Number {i:03} For Budget Enforcement"),
+            folder_id: None,
+            host_id: Some(format!("box-{i:02}")),
+            transport: Some(TransportKind::Ssh),
+            ssh_target: Some(format!("dev@box-{i:02}")),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            spawn_pty: false,
+        })?;
+    }
+    let (_summary, projection) = svc.build_state_projection()?;
+    let encoded_len = serde_json::to_vec(&projection)?.len();
+    assert!(
+        encoded_len <= MAX_STATE_PAYLOAD_BYTES,
+        "StateTable projection ({encoded_len} B) exceeded {MAX_STATE_PAYLOAD_BYTES} B cap"
+    );
+
+    // 5. BoxLinkTracker rejects wildcard `all` and non-local `local`.
+    assert!(
+        svc.boxes_mut()
+            .register_box("all", TransportKind::Ssh, None)
+            .is_err()
+    );
+    assert!(
+        svc.boxes_mut()
+            .register_box("local", TransportKind::Ssh, None)
+            .is_err()
+    );
 
     Ok(())
 }

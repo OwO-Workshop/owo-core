@@ -6,7 +6,7 @@
 //! - Forward-only `PRAGMA user_version` migrations with atomic `VACUUM INTO <db>.pre-v<N>.bak`,
 //!   header `[60..64]` verification, `db-versions.json` updates, and `.lkg` recovery.
 //! - Domain operations for folders, inline session/folder rename, **safe-ungroup folder
-//!   deletion** (sessions are ungrouped rather than destroyed), scrollback persistence,
+//!   deletion** (sessions are ungrouped rather than destroyed), bounded scrollback persistence,
 //!   and `(host_id, sha256)` remote artifact cache.
 
 use std::collections::BTreeMap;
@@ -23,6 +23,8 @@ use owo_ctl::ErrorCode;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::ring::DEFAULT_MAX_RING_BYTES;
 
 /// Canonical database filename under `~/.owo/products/ptyd/`.
 pub const PTYD_DB_FILENAME: &str = "ptyd.db";
@@ -346,11 +348,6 @@ pub const fn ptyd_db_migrations() -> &'static [Migration] {
     &PTYD_DB_MIGRATIONS
 }
 
-/// Resolves the canonical default `~/.owo/products/ptyd/ptyd.db` path (honoring `$OWO_HOME`).
-pub fn default_ptyd_db_path() -> Result<PathBuf, DbError> {
-    Ok(default_ptyd_data_dir()?.join(PTYD_DB_FILENAME))
-}
-
 /// Resolves the canonical default `~/.owo/products/ptyd/` directory (honoring `$OWO_HOME`).
 pub fn default_ptyd_data_dir() -> Result<PathBuf, DbError> {
     let root = match std::env::var_os("OWO_HOME") {
@@ -449,7 +446,7 @@ impl Drop for UmaskGuard<'_> {
     }
 }
 
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `libc::geteuid` is an infallible POSIX getter.
     unsafe { libc::geteuid() }
 }
@@ -473,6 +470,8 @@ fn ensure_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, DbError> {
     }
 }
 
+/// Ensures `dir` exists as a non-symlink directory owned by `geteuid()` with `0700` permissions,
+/// opening with `O_NOFOLLOW | O_DIRECTORY` to defeat symlink TOCTOU.
 pub(crate) fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, DbError> {
     if ensure_not_symlink(dir)?.is_none() {
         let _umask = UmaskGuard::restrict_077()?;
@@ -483,12 +482,19 @@ pub(crate) fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, DbError> {
             .map_err(|err| DbError::io(format!("mkdir 0700 '{}'", dir.display()), err))?;
     }
 
-    let Some(meta) = ensure_not_symlink(dir)? else {
-        return Err(DbError::InvalidPath(format!(
-            "directory '{}' vanished after creation",
-            dir.display()
-        )));
-    };
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => DbError::SymlinkRefused(dir.to_path_buf()),
+            Some(libc::ENOTDIR) => DbError::InvalidPath(format!("'{}' is not a directory", dir.display())),
+            _ => DbError::io(format!("open dir '{}'", dir.display()), err),
+        })?;
+
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| DbError::io(format!("fstat dir '{}'", dir.display()), err))?;
     if !meta.is_dir() {
         return Err(DbError::InvalidPath(format!(
             "'{}' is not a directory",
@@ -506,11 +512,6 @@ pub(crate) fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, DbError> {
         });
     }
     if (meta.mode() & 0o077) != 0 {
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir)
-            .map_err(|err| DbError::io(format!("open dir '{}'", dir.display()), err))?;
         dir_fd
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|err| DbError::io(format!("fchmod 0700 '{}'", dir.display()), err))?;
@@ -860,10 +861,57 @@ fn fsync_file(path: &Path) -> Result<(), DbError> {
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), DbError> {
-    let file = File::open(dir)
-        .map_err(|err| DbError::io(format!("open dir for fsync '{}'", dir.display()), err))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                DbError::SymlinkRefused(dir.to_path_buf())
+            } else {
+                DbError::io(format!("open dir for fsync '{}'", dir.display()), err)
+            }
+        })?;
     file.sync_all()
         .map_err(|err| DbError::io(format!("fsync dir '{}'", dir.display()), err))
+}
+
+fn read_regular_string_nofollow(path: &Path) -> Result<Option<String>, DbError> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(DbError::SymlinkRefused(path.to_path_buf()));
+        }
+        Err(err) => return Err(DbError::io(format!("open '{}'", path.display()), err)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| DbError::io(format!("fstat '{}'", path.display()), err))?;
+    if !meta.is_file() {
+        return Err(DbError::InvalidPath(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let expected_uid = current_euid();
+    if meta.uid() != expected_uid {
+        return Err(DbError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode: meta.mode() & 0o777,
+            uid: meta.uid(),
+            expected_uid,
+            reason: "file is not owned by current user".into(),
+        });
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|err| DbError::io(format!("read '{}'", path.display()), err))?;
+    Ok(Some(content))
 }
 
 fn update_db_versions_json(
@@ -885,9 +933,7 @@ fn update_db_versions_json(
 
     let versions_path = parent.join(DB_VERSIONS_FILENAME);
     let mut records: BTreeMap<String, DbVersionRecord> =
-        if ensure_not_symlink(&versions_path)?.is_some() {
-            let content = fs::read_to_string(&versions_path)
-                .map_err(|err| DbError::io(format!("read '{}'", versions_path.display()), err))?;
+        if let Some(content) = read_regular_string_nofollow(&versions_path)? {
             serde_json::from_str(&content).map_err(|source| DbError::Json {
                 context: format!("parse '{}'", versions_path.display()),
                 source,
@@ -935,7 +981,7 @@ fn update_db_versions_json(
     Ok(())
 }
 
-/// Applies forward-only migrations to `conn` and `db_path`, creating a `0600` pre-migration
+/// Applies forward-only migrations to `conn` and `db_path`, creating a fresh `0600` pre-migration
 /// `VACUUM INTO <db>.pre-v<target>.bak` snapshot whenever upgrading an existing database.
 pub fn apply_migrations(
     conn: &mut Connection,
@@ -978,12 +1024,12 @@ pub fn apply_migrations(
         });
     }
 
+    // Always capture a fresh atomic pre-migration snapshot from the verified pre-upgrade DB
+    // so rollback -> new writes -> re-upgrade never leaves a stale `.pre-v<target>.bak`.
     let pre_migration_backup = if current_version > 0 {
         verify_quick_check(conn, db_path)?;
         let bak_path = pre_migration_backup_path(db_path, target_version);
-        if ensure_not_symlink(&bak_path)?.is_none() {
-            atomic_vacuum_into(conn, &bak_path, current_version)?;
-        }
+        atomic_vacuum_into(conn, &bak_path, current_version)?;
         Some(bak_path)
     } else {
         None
@@ -1054,10 +1100,12 @@ pub fn write_lkg_checkpoint(conn: &Connection, db_path: &Path) -> Result<PathBuf
 /// Quarantines a corrupt database and atomically restores verified `<db>.lkg`.
 pub fn recover_from_lkg(db_path: &Path) -> Result<RecoveryReport, DbError> {
     let source = lkg_path(db_path);
-    restore_verified_snapshot(db_path, &source, true)
+    restore_verified_snapshot(db_path, &source, true, false)
 }
 
-/// Validates `<db>.pre-v<target_version>.bak` header bytes `[60..64]` and atomically restores it.
+/// Validates `<db>.pre-v<target_version>.bak` header bytes `[60..64]`, atomically restores it,
+/// and refreshes `<db>.lkg` to the restored version so a subsequent LKG recovery never leaps
+/// forward to an incompatible higher schema version.
 pub fn restore_pre_migration_backup(
     db_path: &Path,
     target_version: u32,
@@ -1075,13 +1123,14 @@ pub fn restore_pre_migration_backup(
             ),
         });
     }
-    restore_verified_snapshot(db_path, &source, false)
+    restore_verified_snapshot(db_path, &source, false, true)
 }
 
 fn restore_verified_snapshot(
     db_path: &Path,
     source_path: &Path,
     quarantine_existing: bool,
+    refresh_lkg: bool,
 ) -> Result<RecoveryReport, DbError> {
     let parent = ensure_hardened_parent_dir(db_path)?;
     let Some(src_meta) = ensure_not_symlink(source_path)? else {
@@ -1145,6 +1194,32 @@ fn restore_verified_snapshot(
     tmp.disarm();
     fsync_dir(&parent)?;
 
+    if refresh_lkg {
+        let lkg_dest = lkg_path(db_path);
+        let mut lkg_tmp = stage_0600_file(&lkg_dest, "lkg-refresh", |dst| {
+            let mut src = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(db_path)
+                .map_err(|err| DbError::io("open restored db for lkg refresh", err))?;
+            io::copy(&mut src, dst)
+                .map_err(|err| DbError::io("copy restored db into lkg staging", err))?;
+            Ok(())
+        })?;
+        fs::rename(lkg_tmp.path(), &lkg_dest).map_err(|err| {
+            DbError::io(
+                format!(
+                    "refresh lkg '{}' -> '{}'",
+                    lkg_tmp.path().display(),
+                    lkg_dest.display()
+                ),
+                err,
+            )
+        })?;
+        lkg_tmp.disarm();
+        fsync_dir(&parent)?;
+    }
+
     update_db_versions_json(db_path, restored_version, None)?;
 
     Ok(RecoveryReport {
@@ -1185,9 +1260,17 @@ fn validate_display_name(value: &str, field: &str) -> Result<String, DbError> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_session_status(status: &str) -> Result<(), DbError> {
+    match status {
+        "running" | "exited" | "detached" => Ok(()),
+        other => Err(DbError::InvalidInput(format!(
+            "invalid session status '{other}' (expected running, exited, or detached)"
+        ))),
+    }
+}
+
 /// Hardened SQLite store backing `owo-ptyd` (`~/.owo/products/ptyd/ptyd.db`).
 pub struct PtydStore {
-    db_path: PathBuf,
     conn: Connection,
 }
 
@@ -1206,25 +1289,25 @@ impl PtydStore {
     ) -> Result<(Self, MigrationOutcome), DbError> {
         let mut conn = open_hardened_connection(db_path)?;
         let outcome = apply_migrations(&mut conn, db_path, migrations)?;
-        Ok((
-            Self {
-                db_path: db_path.to_path_buf(),
-                conn,
-            },
-            outcome,
-        ))
-    }
-
-    /// Path to the backing `ptyd.db` file.
-    #[must_use]
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
+        Ok((Self { conn }, outcome))
     }
 
     /// Immutable reference to the underlying hardened SQLite connection.
     #[must_use]
     pub const fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Marks any stale `'running'` sessions from a prior `owo-ptyd` process exit as `'detached'`
+    /// during daemon startup.
+    pub fn reconcile_stale_running_sessions(&self) -> Result<usize, DbError> {
+        let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        self.conn
+            .execute(
+                "UPDATE sessions SET status = 'detached', updated_ts_ms = ?1 WHERE status = 'running'",
+                params![now_i64],
+            )
+            .map_err(|err| DbError::sqlite("reconcile stale running sessions", err))
     }
 
     /// Creates a new folder in `ptyd.db`.
@@ -1274,17 +1357,7 @@ impl PtydStore {
             )
             .map_err(|err| DbError::sqlite("prepare list_folders", err))?;
         let rows = stmt
-            .query_map([], |row| {
-                let created: i64 = row.get(3)?;
-                let updated: i64 = row.get(4)?;
-                Ok(FolderRecord {
-                    folder_id: row.get(0)?,
-                    name: row.get(1)?,
-                    sort_order: row.get(2)?,
-                    created_ts_ms: u64::try_from(created).unwrap_or(0),
-                    updated_ts_ms: u64::try_from(updated).unwrap_or(0),
-                })
-            })
+            .query_map([], row_to_folder)
             .map_err(|err| DbError::sqlite("query list_folders", err))?;
 
         let mut out = Vec::new();
@@ -1298,8 +1371,7 @@ impl PtydStore {
     pub fn rename_folder(&self, folder_id: &str, new_name: &str) -> Result<FolderRecord, DbError> {
         let folder_id = validate_non_empty_id(folder_id, "folder_id")?;
         let new_name = validate_display_name(new_name, "folder name")?;
-        let now = now_unix_ms();
-        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+        let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
 
         let updated = self
             .conn
@@ -1323,17 +1395,7 @@ impl PtydStore {
                 "SELECT folder_id, name, sort_order, created_ts_ms, updated_ts_ms
                  FROM folders WHERE folder_id = ?1",
                 params![folder_id],
-                |row| {
-                    let created: i64 = row.get(3)?;
-                    let updated: i64 = row.get(4)?;
-                    Ok(FolderRecord {
-                        folder_id: row.get(0)?,
-                        name: row.get(1)?,
-                        sort_order: row.get(2)?,
-                        created_ts_ms: u64::try_from(created).unwrap_or(0),
-                        updated_ts_ms: u64::try_from(updated).unwrap_or(0),
-                    })
-                },
+                row_to_folder,
             )
             .optional()
             .map_err(|err| DbError::sqlite("get folder", err))
@@ -1403,18 +1465,22 @@ impl PtydStore {
         })
     }
 
-    /// Inserts a new persisted session record.
+    /// Inserts a new persisted session record (binding trimmed/validated `session_id` & `folder_id`).
     pub fn create_session(&self, input: &NewSessionRecord) -> Result<SessionRecord, DbError> {
         let session_id = validate_non_empty_id(&input.session_id, "session_id")?;
         let title = validate_display_name(&input.title, "session title")?;
-        if let Some(ref fid) = input.folder_id {
-            let fid_clean = validate_non_empty_id(fid, "folder_id")?;
-            if self.get_folder(&fid_clean)?.is_none() {
-                return Err(DbError::NotFound(format!(
-                    "folder '{fid_clean}' does not exist"
-                )));
+        let validated_folder = match input.folder_id.as_deref() {
+            Some(fid) => {
+                let fid_clean = validate_non_empty_id(fid, "folder_id")?;
+                if self.get_folder(&fid_clean)?.is_none() {
+                    return Err(DbError::NotFound(format!(
+                        "folder '{fid_clean}' does not exist"
+                    )));
+                }
+                Some(fid_clean)
             }
-        }
+            None => None,
+        };
         let now = now_unix_ms();
         let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
         let cols = input.cols.max(1);
@@ -1428,7 +1494,7 @@ impl PtydStore {
             params![
                 session_id,
                 title,
-                input.folder_id,
+                validated_folder,
                 input.host_id,
                 input.transport,
                 input.command,
@@ -1446,7 +1512,7 @@ impl PtydStore {
             Ok(_) => Ok(SessionRecord {
                 session_id,
                 title,
-                folder_id: input.folder_id.clone(),
+                folder_id: validated_folder,
                 host_id: input.host_id.clone(),
                 transport: input.transport.clone(),
                 command: input.command.clone(),
@@ -1459,6 +1525,11 @@ impl PtydStore {
                 created_ts_ms: now,
                 updated_ts_ms: now,
             }),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                Err(DbError::NotFound("referenced folder does not exist".into()))
+            }
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -1504,6 +1575,47 @@ impl PtydStore {
             out.push(row.map_err(|err| DbError::sqlite("read session row", err))?);
         }
         Ok(out)
+    }
+
+    /// Lists all persisted sessions together with `length(scrollback)` (zero BLOB copying).
+    pub fn list_sessions_with_scrollback_len(&self) -> Result<Vec<(SessionRecord, usize)>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
+                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
+                        length(scrollback)
+                 FROM sessions
+                 ORDER BY created_ts_ms ASC, session_id ASC",
+            )
+            .map_err(|err| DbError::sqlite("prepare list_sessions_with_scrollback_len", err))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let rec = row_to_session(row)?;
+                let len_raw: i64 = row.get(14)?;
+                Ok((rec, usize::try_from(len_raw).unwrap_or(0)))
+            })
+            .map_err(|err| DbError::sqlite("query list_sessions_with_scrollback_len", err))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| DbError::sqlite("read session+len row", err))?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `length(scrollback)` for a single session without copying the BLOB into RAM.
+    pub fn session_scrollback_len(&self, session_id: &str) -> Result<Option<usize>, DbError> {
+        let raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT length(scrollback) FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| DbError::sqlite("query session scrollback len", err))?;
+        Ok(raw.map(|n| usize::try_from(n).unwrap_or(0)))
     }
 
     /// Performs inline rename on an existing session.
@@ -1593,6 +1705,7 @@ impl PtydStore {
 
     /// Updates a session's status (`running` | `exited` | `detached`).
     pub fn update_session_status(&self, session_id: &str, status: &str) -> Result<(), DbError> {
+        validate_session_status(status)?;
         let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
         let updated = self
             .conn
@@ -1637,6 +1750,12 @@ impl PtydStore {
         session_id: &str,
         scrollback: &[u8],
     ) -> Result<(), DbError> {
+        if scrollback.len() > DEFAULT_MAX_RING_BYTES {
+            return Err(DbError::InvalidInput(format!(
+                "scrollback snapshot ({} B) exceeds 4 MiB limit ({DEFAULT_MAX_RING_BYTES} B)",
+                scrollback.len()
+            )));
+        }
         let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
         let updated = self
             .conn
@@ -1739,6 +1858,18 @@ impl PtydStore {
             .map_err(|err| DbError::sqlite("put cached artifact", err))?;
         Ok(())
     }
+}
+
+fn row_to_folder(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRecord> {
+    let created: i64 = row.get(3)?;
+    let updated: i64 = row.get(4)?;
+    Ok(FolderRecord {
+        folder_id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        created_ts_ms: u64::try_from(created).unwrap_or(0),
+        updated_ts_ms: u64::try_from(updated).unwrap_or(0),
+    })
 }
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {

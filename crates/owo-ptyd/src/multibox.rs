@@ -4,23 +4,23 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_ctl::{
-    ArtifactRef, Clock, ErrorCode, RESERVED_HOST_LOCAL, UptimeClock, is_valid_host_id,
-    is_valid_sha256_hex,
+    ArtifactRef, Clock, ErrorCode, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, UptimeClock,
+    is_valid_host_id,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    CachedArtifactRecord, DbError, PtydStore, ensure_hardened_dir, harden_regular_file_0600,
-    now_unix_ms,
+    CachedArtifactRecord, DbError, PtydStore, current_euid, ensure_hardened_dir,
+    harden_regular_file_0600, now_unix_ms,
 };
 
 /// Mandatory macOS sleep/wake resume grace window (`3,000 ms` on `CLOCK_UPTIME_RAW`).
@@ -28,6 +28,9 @@ pub const WAKE_GRACE_WINDOW_MS: u64 = 3_000;
 
 /// Consecutive post-grace failures before transitioning from `disconnected` to `offline`.
 pub const OFFLINE_FAILURE_THRESHOLD: u32 = 3;
+
+/// Hard upper bound on a pulled or locally verified artifact (`64 MiB`).
+pub const MAX_ARTIFACT_PULL_BYTES: u64 = 64 * 1024 * 1024;
 
 static PULL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,18 +64,6 @@ impl TransportKind {
             Self::Ssm => "ssm",
         }
     }
-
-    /// Parses a transport kind string fail-closed.
-    pub fn parse(raw: &str) -> Result<Self, MultiBoxError> {
-        match raw {
-            "local" => Ok(Self::Local),
-            "ssh" => Ok(Self::Ssh),
-            "ssm" => Ok(Self::Ssm),
-            other => Err(MultiBoxError::InvalidInput(format!(
-                "unsupported transport '{other}' (expected local, ssh, or ssm)"
-            ))),
-        }
-    }
 }
 
 /// Error type for multi-box link tracking, `ArtifactRef` remote pull, and auth handoff.
@@ -81,6 +72,7 @@ impl TransportKind {
 pub enum MultiBoxError {
     InvalidInput(String),
     NotFound(String),
+    Expired(String),
     ControlMasterUnavailable {
         host_id: String,
         details: String,
@@ -107,7 +99,9 @@ impl MultiBoxError {
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
         match self {
-            Self::InvalidInput(_) | Self::NotFound(_) => ErrorCode::InvalidParams,
+            Self::InvalidInput(_) | Self::NotFound(_) | Self::Expired(_) => {
+                ErrorCode::InvalidParams
+            }
             Self::ControlMasterUnavailable { .. } | Self::TransferFailed { .. } => {
                 ErrorCode::Unavailable
             }
@@ -136,6 +130,7 @@ impl fmt::Display for MultiBoxError {
         match self {
             Self::InvalidInput(msg) => write!(f, "invalid multi-box input: {msg}"),
             Self::NotFound(msg) => write!(f, "multi-box resource not found: {msg}"),
+            Self::Expired(msg) => write!(f, "artifact expired: {msg}"),
             Self::ControlMasterUnavailable { host_id, details } => write!(
                 f,
                 "SSH ControlMaster unavailable for host '{host_id}': {details}"
@@ -189,7 +184,6 @@ struct BoxLinkEntry {
     transport: TransportKind,
     link_state: LinkState,
     ssh_target: Option<String>,
-    last_ok_mono_ms: Option<u64>,
     grace_until_mono_ms: Option<u64>,
     pending_grace_failure: Option<(String, bool)>,
     reconnect_attempts: u32,
@@ -225,7 +219,6 @@ impl BoxLinkTracker {
             wake_grace_ms,
             boxes: BTreeMap::new(),
         };
-        let now = tracker.clock.now_ms();
         tracker.boxes.insert(
             RESERVED_HOST_LOCAL.to_owned(),
             BoxLinkEntry {
@@ -233,7 +226,6 @@ impl BoxLinkTracker {
                 transport: TransportKind::Local,
                 link_state: LinkState::Connected,
                 ssh_target: None,
-                last_ok_mono_ms: Some(now),
                 grace_until_mono_ms: None,
                 pending_grace_failure: None,
                 reconnect_attempts: 0,
@@ -243,7 +235,7 @@ impl BoxLinkTracker {
         tracker
     }
 
-    /// Registers or updates a host box with its transport and optional SSH target.
+    /// Registers or updates a host box with its transport and optional SSH/SSM target.
     pub fn register_box(
         &mut self,
         host_id: &str,
@@ -251,8 +243,17 @@ impl BoxLinkTracker {
         ssh_target: Option<String>,
     ) -> Result<BoxLinkSnapshot, MultiBoxError> {
         validate_box_host_id(host_id)?;
+        if host_id == RESERVED_HOST_LOCAL && transport != TransportKind::Local {
+            return Err(MultiBoxError::InvalidInput(
+                "reserved host_id 'local' must use transport 'local'".into(),
+            ));
+        }
         if let Some(ref target) = ssh_target {
-            validate_ssh_target(target)?;
+            match transport {
+                TransportKind::Ssm => validate_ssm_target(target)?,
+                TransportKind::Ssh => validate_ssh_target(target)?,
+                TransportKind::Local => {}
+            }
         }
         let now = self.clock.now_ms();
         let entry = self
@@ -263,7 +264,6 @@ impl BoxLinkTracker {
                 transport,
                 link_state: LinkState::Connected,
                 ssh_target: ssh_target.clone(),
-                last_ok_mono_ms: Some(now),
                 grace_until_mono_ms: None,
                 pending_grace_failure: None,
                 reconnect_attempts: 0,
@@ -286,6 +286,7 @@ impl BoxLinkTracker {
                 continue;
             }
             entry.grace_until_mono_ms = Some(grace_until);
+            entry.pending_grace_failure = None;
             if matches!(entry.link_state, LinkState::Connected | LinkState::Degraded) {
                 entry.link_state = LinkState::Reconnecting;
             }
@@ -302,7 +303,6 @@ impl BoxLinkTracker {
             .get_mut(host_id)
             .ok_or_else(|| MultiBoxError::NotFound(format!("host '{host_id}' not registered")))?;
         entry.link_state = LinkState::Connected;
-        entry.last_ok_mono_ms = Some(now);
         entry.grace_until_mono_ms = None;
         entry.pending_grace_failure = None;
         entry.reconnect_attempts = 0;
@@ -313,9 +313,9 @@ impl BoxLinkTracker {
     /// Records a probe/link failure for `host_id`.
     ///
     /// While `CLOCK_UPTIME_RAW` is strictly inside the `3s` wake grace window, remote boxes
-    /// remain in `reconnecting` (or `degraded`) instead of flapping straight to `disconnected`
-    /// or `offline`. Once the `3s` grace window expires, failures transition cleanly to
-    /// `disconnected` (or `offline` on hard offline / repeated failures).
+    /// remain in `reconnecting` instead of flapping straight to `disconnected` or `offline`.
+    /// Once the `3s` grace window expires, failures transition cleanly to `disconnected`
+    /// (or `offline` on hard offline / repeated failures).
     pub fn record_probe_failure(
         &mut self,
         host_id: &str,
@@ -334,17 +334,12 @@ impl BoxLinkTracker {
         }
 
         entry.last_error = Some(reason.clone());
-        let in_grace = entry
-            .grace_until_mono_ms
-            .is_some_and(|until| now < until);
+        let in_grace = entry.grace_until_mono_ms.is_some_and(|until| now < until);
 
         if in_grace {
-            entry.pending_grace_failure = Some((reason, hard_offline));
-            entry.link_state = if entry.link_state == LinkState::Connected && !hard_offline {
-                LinkState::Degraded
-            } else {
-                LinkState::Reconnecting
-            };
+            let prev_hard = entry.pending_grace_failure.as_ref().is_some_and(|(_, h)| *h);
+            entry.pending_grace_failure = Some((reason, hard_offline || prev_hard));
+            entry.link_state = LinkState::Reconnecting;
         } else {
             entry.grace_until_mono_ms = None;
             entry.pending_grace_failure = None;
@@ -359,8 +354,9 @@ impl BoxLinkTracker {
         Ok(snapshot_entry(entry, now))
     }
 
-    /// Evaluates elapsed `CLOCK_UPTIME_RAW` time and promotes any expired wake-grace failures
-    /// to `disconnected` / `offline`.
+    /// Evaluates elapsed `CLOCK_UPTIME_RAW` time and promotes expired wake-grace entries:
+    /// pending failures promote to `disconnected`/`offline`, while unprobed `reconnecting`
+    /// boxes promote to `degraded` so boxes never stick in `reconnecting` indefinitely.
     pub fn tick(&mut self) -> Vec<BoxLinkSnapshot> {
         let now = self.clock.now_ms();
         let mut transitioned = Vec::new();
@@ -381,6 +377,9 @@ impl BoxLinkTracker {
                     } else {
                         LinkState::Disconnected
                     };
+                transitioned.push(snapshot_entry(entry, now));
+            } else if entry.link_state == LinkState::Reconnecting {
+                entry.link_state = LinkState::Degraded;
                 transitioned.push(snapshot_entry(entry, now));
             }
         }
@@ -435,6 +434,11 @@ fn snapshot_entry(entry: &BoxLinkEntry, now_mono_ms: u64) -> BoxLinkSnapshot {
 }
 
 fn validate_box_host_id(host_id: &str) -> Result<(), MultiBoxError> {
+    if host_id == RESERVED_HOST_ALL {
+        return Err(MultiBoxError::InvalidInput(
+            "reserved wildcard host_id 'all' is forbidden for concrete boxes".into(),
+        ));
+    }
     if host_id == RESERVED_HOST_LOCAL || is_valid_host_id(host_id) {
         Ok(())
     } else {
@@ -444,17 +448,81 @@ fn validate_box_host_id(host_id: &str) -> Result<(), MultiBoxError> {
     }
 }
 
-fn validate_ssh_target(target: &str) -> Result<(), MultiBoxError> {
-    if target.is_empty()
-        || target.len() > 256
-        || target.starts_with('-')
-        || target.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+/// Validates an SSH target (`host` or `user@host`), rejecting flag injection (`-`), path
+/// separators (`/`), colons (`:`), OpenSSH token escapes (`%`), whitespace, and shell metachars.
+pub fn validate_ssh_target(target: &str) -> Result<(), MultiBoxError> {
+    if target.is_empty() || target.len() > 256 || target.starts_with('-') {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe ssh target '{target}'"
+        )));
+    }
+    let valid_part = |part: &str| -> bool {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let ok = match target.split_once('@') {
+        Some((user, host)) => !host.contains('@') && valid_part(user) && valid_part(host),
+        None => valid_part(target),
+    };
+    if !ok {
         return Err(MultiBoxError::InvalidInput(format!(
             "unsafe ssh target '{target}'"
         )));
     }
     Ok(())
+}
+
+fn validate_ssm_target(target_instance_id: &str) -> Result<(), MultiBoxError> {
+    if target_instance_id.is_empty()
+        || target_instance_id.len() > 128
+        || target_instance_id.starts_with('-')
+        || !target_instance_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe SSM target '{target_instance_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validates a remote artifact path before passing it to `scp` so shell/glob
+/// metacharacters (`*`, `?`, `[`, `]`, `;`, `|`, `&`, `$`, quotes, `:`, whitespace) can
+/// never be interpreted by remote `scp`/SFTP.
+fn validate_remote_artifact_path(path: &str) -> Result<(), MultiBoxError> {
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.len() > 4096
+        || path.split('/').any(|seg| seg == ".." || seg == ".")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe remote artifact path '{path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_control_path_str(control_path: &Path) -> Result<&str, MultiBoxError> {
+    let cp = control_path.to_str().ok_or_else(|| {
+        MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into())
+    })?;
+    if cp.is_empty()
+        || cp
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | ';' | '`'))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe SSH ControlPath '{cp}'"
+        )));
+    }
+    Ok(cp)
 }
 
 /// Builds hardened OpenSSH ControlMaster argv (`BatchMode=yes`, `ConnectTimeout=5`,
@@ -465,9 +533,7 @@ pub fn build_ssh_session_args(
     remote_cmd: Option<&str>,
 ) -> Result<Vec<String>, MultiBoxError> {
     validate_ssh_target(ssh_target)?;
-    let cp = control_path.to_str().ok_or_else(|| {
-        MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into())
-    })?;
+    let cp = validate_control_path_str(control_path)?;
     let mut args = vec![
         "-o".into(),
         "BatchMode=yes".into(),
@@ -494,19 +560,28 @@ pub fn build_ssh_session_args(
     Ok(args)
 }
 
+/// Builds hardened OpenSSH ControlMaster liveness probe argv (`ssh -O check`).
+pub fn build_ssh_control_check_args(
+    ssh_target: &str,
+    control_path: &Path,
+) -> Result<Vec<String>, MultiBoxError> {
+    validate_ssh_target(ssh_target)?;
+    let cp = validate_control_path_str(control_path)?;
+    Ok(vec![
+        "-O".into(),
+        "check".into(),
+        "-S".into(),
+        cp.to_owned(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "--".into(),
+        ssh_target.to_owned(),
+    ])
+}
+
 /// Builds hardened AWS SSM `start-session` argv (rejecting flag injection).
 pub fn build_ssm_session_args(target_instance_id: &str) -> Result<Vec<String>, MultiBoxError> {
-    if target_instance_id.is_empty()
-        || target_instance_id.len() > 128
-        || target_instance_id.starts_with('-')
-        || !target_instance_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(MultiBoxError::InvalidInput(format!(
-            "unsafe SSM target '{target_instance_id}'"
-        )));
-    }
+    validate_ssm_target(target_instance_id)?;
     Ok(vec![
         "ssm".into(),
         "start-session".into(),
@@ -589,7 +664,8 @@ impl ArtifactPuller {
     }
 
     /// Resolves `artifact` locally or pulls it from its remote `host_id` after verifying
-    /// `ssh -O check` ControlMaster liveness and SHA-256 integrity, caching under `(host_id, sha256)`.
+    /// expiry, `ssh -O check` ControlMaster liveness, byte length, and SHA-256 integrity,
+    /// caching under `(host_id, sha256)`.
     pub fn pull(
         &self,
         store: &PtydStore,
@@ -601,25 +677,38 @@ impl ArtifactPuller {
             .validate()
             .map_err(|err| MultiBoxError::InvalidInput(format!("invalid ArtifactRef: {err}")))?;
 
-        let host_id = artifact
-            .host_id
-            .as_deref()
-            .unwrap_or(RESERVED_HOST_LOCAL);
-        let expected_sha = artifact.sha256.to_ascii_lowercase();
-        if !is_valid_sha256_hex(&expected_sha) {
+        if let Some(exp) = artifact.expires_at_unix_ms {
+            if now_unix_ms() >= exp {
+                return Err(MultiBoxError::Expired(format!(
+                    "artifact '{}' expired at {exp}",
+                    artifact.artifact_id
+                )));
+            }
+        }
+        if artifact.byte_len > MAX_ARTIFACT_PULL_BYTES {
             return Err(MultiBoxError::InvalidInput(format!(
-                "invalid sha256 '{}'",
-                artifact.sha256
+                "artifact byte_len {} exceeds max allowed {MAX_ARTIFACT_PULL_BYTES}",
+                artifact.byte_len
             )));
         }
 
-        // Local host: verify regular file + SHA-256 directly without SSH.
+        let host_id = artifact.host_id.as_deref().unwrap_or(RESERVED_HOST_LOCAL);
+        let expected_sha = artifact.sha256.to_ascii_lowercase();
+
+        // Local host: verify non-symlink regular file, owner UID, size, and SHA-256 directly.
         if host_id == RESERVED_HOST_LOCAL {
             let local_path = PathBuf::from(&artifact.path);
-            let actual = verify_regular_file_sha256(&local_path, host_id, &expected_sha)?;
-            let _ = actual;
+            let verified_len = verify_regular_file_sha256(
+                &local_path,
+                host_id,
+                &expected_sha,
+                Some(artifact.byte_len),
+                true,
+            )?;
+            let mut resolved = artifact.clone();
+            resolved.byte_len = verified_len;
             return Ok(ArtifactPullOutcome {
-                artifact: artifact.clone(),
+                artifact: resolved,
                 local_path,
                 cache_hit: false,
                 control_master_checked: false,
@@ -629,7 +718,15 @@ impl ArtifactPuller {
         // 1. Check `(host_id, sha256)` cache in `ptyd.db` + verify on-disk integrity before returning.
         if let Some(cached) = store.get_cached_artifact(host_id, &expected_sha)? {
             let cached_path = PathBuf::from(&cached.local_path);
-            if verify_regular_file_sha256(&cached_path, host_id, &expected_sha).is_ok() {
+            if verify_regular_file_sha256(
+                &cached_path,
+                host_id,
+                &expected_sha,
+                Some(artifact.byte_len),
+                true,
+            )
+            .is_ok()
+            {
                 harden_regular_file_0600(&cached_path)?;
                 let mut resolved = artifact.clone();
                 resolved.path = cached.local_path;
@@ -643,7 +740,7 @@ impl ArtifactPuller {
             }
         }
 
-        // 2. Resolve SSH target and probe active ControlMaster with `ssh -O check`.
+        // 2. Validate remote target + path strictly and probe active ControlMaster (`ssh -O check`).
         let ssh_target = match ssh_target_override {
             Some(t) => t.to_owned(),
             None => tracker
@@ -652,28 +749,12 @@ impl ArtifactPuller {
                 .unwrap_or_else(|| host_id.to_owned()),
         };
         validate_ssh_target(&ssh_target)?;
-        if artifact.path.starts_with('-') || artifact.path.contains('\0') {
-            return Err(MultiBoxError::InvalidInput(format!(
-                "unsafe remote artifact path '{}'",
-                artifact.path
-            )));
-        }
+        validate_remote_artifact_path(&artifact.path)?;
 
-        let control_path = self.control_dir.join("%C");
-        let cp_str = control_path.to_str().ok_or_else(|| {
-            MultiBoxError::InvalidInput("control_dir must be valid UTF-8".into())
-        })?;
-
-        let check_args = vec![
-            "-O".into(),
-            "check".into(),
-            "-S".into(),
-            cp_str.to_owned(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "--".into(),
-            ssh_target.clone(),
-        ];
+        let control_dir = ensure_hardened_dir(&self.control_dir)?;
+        let control_path = control_dir.join("%C");
+        let cp_str = validate_control_path_str(&control_path)?.to_owned();
+        let check_args = build_ssh_control_check_args(&ssh_target, &control_path)?;
         let check_out = self.runner.run("ssh", &check_args)?;
         if !check_out.success() {
             let stderr = String::from_utf8_lossy(&check_out.stderr).trim().to_owned();
@@ -690,8 +771,9 @@ impl ArtifactPuller {
         }
         let _ = tracker.record_probe_success(host_id);
 
-        // 3. Pull into a `0700` host cache dir staging file via `scp` using the live ControlMaster.
-        let host_cache_dir = ensure_hardened_dir(&self.cache_root.join(host_id))?;
+        // 3. Pull into a `0700` host cache dir staging file via SFTP `scp` over the live ControlMaster.
+        let cache_root = ensure_hardened_dir(&self.cache_root)?;
+        let host_cache_dir = ensure_hardened_dir(&cache_root.join(host_id))?;
         let final_path = host_cache_dir.join(&expected_sha);
         let tmp_seq = PULL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_path = host_cache_dir.join(format!(
@@ -705,10 +787,17 @@ impl ArtifactPuller {
 
         let remote_spec = format!("{ssh_target}:{}", artifact.path);
         let scp_args = vec![
+            "-s".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
             "-o".into(),
             format!("ControlPath={cp_str}"),
             "-o".into(),
             "BatchMode=yes".into(),
+            "-o".into(),
+            "ForwardAgent=no".into(),
+            "-o".into(),
+            "ConnectTimeout=5".into(),
             "--".into(),
             remote_spec,
             staging_str.to_owned(),
@@ -728,8 +817,14 @@ impl ArtifactPuller {
             });
         }
 
-        // 4. Verify SHA-256 integrity fail-closed before promoting to `(host_id, sha256)` cache.
-        let verified_len = match verify_regular_file_sha256(&staging_path, host_id, &expected_sha) {
+        // 4. Verify size + SHA-256 integrity fail-closed before promoting to `(host_id, sha256)` cache.
+        let verified_len = match verify_regular_file_sha256(
+            &staging_path,
+            host_id,
+            &expected_sha,
+            Some(artifact.byte_len),
+            true,
+        ) {
             Ok(len) => len,
             Err(err) => {
                 let _ = fs::remove_file(&staging_path);
@@ -840,6 +935,22 @@ pub struct AuthHandoffReport {
     pub restarted_sessions: Vec<String>,
 }
 
+/// Validates an auth `provider` or `target_profile` token against PTY control-character injection.
+pub fn validate_auth_label(value: &str, field: &str) -> Result<String, MultiBoxError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "invalid {field} '{value}': only ASCII alphanumeric, '-', '_', '.', '@' allowed"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Generates the deterministic handoff Markdown file path (`<scratch_dir>/handoff-<session_id>.md`)
 /// after hardening `scratch_dir` to `0700` and rejecting unsafe session IDs.
 pub fn prepare_handoff_markdown_path(
@@ -885,6 +996,8 @@ fn verify_regular_file_sha256(
     path: &Path,
     host_id: &str,
     expected_sha256_lower: &str,
+    expected_byte_len: Option<u64>,
+    verify_owner_uid: bool,
 ) -> Result<u64, MultiBoxError> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -906,6 +1019,25 @@ fn verify_regular_file_sha256(
             path.display()
         )));
     }
+    if verify_owner_uid {
+        let expected_uid = current_euid();
+        if meta.uid() != expected_uid {
+            return Err(MultiBoxError::Storage(DbError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode: meta.mode() & 0o777,
+                uid: meta.uid(),
+                expected_uid,
+                reason: "artifact file is not owned by current user".into(),
+            }));
+        }
+    }
+    if meta.len() > MAX_ARTIFACT_PULL_BYTES {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "artifact '{}' ({} B) exceeds max size {MAX_ARTIFACT_PULL_BYTES} B",
+            path.display(),
+            meta.len()
+        )));
+    }
     let (actual, byte_len) = sha256_reader(&mut file)?;
     if actual != expected_sha256_lower {
         return Err(MultiBoxError::ChecksumMismatch {
@@ -913,6 +1045,14 @@ fn verify_regular_file_sha256(
             expected: expected_sha256_lower.to_owned(),
             actual,
         });
+    }
+    if let Some(exp_len) = expected_byte_len {
+        if exp_len > 0 && byte_len != exp_len {
+            return Err(MultiBoxError::TransferFailed {
+                host_id: host_id.to_owned(),
+                details: format!("artifact byte_len mismatch: expected {exp_len}, got {byte_len}"),
+            });
+        }
     }
     Ok(byte_len)
 }
@@ -923,13 +1063,6 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize_hex()
-}
-
-/// Computes lowercase hex FIPS 180-4 SHA-256 and byte length of an open file.
-pub fn sha256_file(path: &Path) -> Result<(String, u64), MultiBoxError> {
-    let mut file = File::open(path)
-        .map_err(|err| MultiBoxError::io(format!("open '{}' for sha256", path.display()), err))?;
-    sha256_reader(&mut file)
 }
 
 fn sha256_reader<R: Read>(reader: &mut R) -> Result<(String, u64), MultiBoxError> {
@@ -943,8 +1076,13 @@ fn sha256_reader<R: Read>(reader: &mut R) -> Result<(String, u64), MultiBoxError
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
+        if total > MAX_ARTIFACT_PULL_BYTES {
+            return Err(MultiBoxError::InvalidInput(format!(
+                "artifact stream exceeded max size {MAX_ARTIFACT_PULL_BYTES} B"
+            )));
+        }
+        hasher.update(&buf[..n]);
     }
     Ok((hasher.finalize_hex(), total))
 }
@@ -1085,11 +1223,4 @@ impl Sha256 {
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(h);
     }
-}
-
-/// Ensures a file mode is strictly `0600` (helper exposed for cache tests).
-pub fn file_mode_octal(path: &Path) -> Result<u32, MultiBoxError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| MultiBoxError::io(format!("stat '{}'", path.display()), err))?;
-    Ok(meta.permissions().mode() & 0o777)
 }

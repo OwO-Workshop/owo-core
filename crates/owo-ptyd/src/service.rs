@@ -10,37 +10,48 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient,
-    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, FEATURE_INBAND_STREAMS,
-    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest, RESERVED_HOST_LOCAL, ReconnectMachine,
-    RegisterParams, Reversibility, RiskTier, StreamFdKind, SummaryState, UptimeClock, read_frame,
-    recv_stream_fd, wait_ready, write_frame,
+    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, FEATURE_SCM_RIGHTS,
+    HelloParams, HubDrainingParams, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerRole, PollInterest, RESERVED_HOST_LOCAL, ReconnectMachine,
+    ReconnectState, RegisterParams, Reversibility, RiskTier, StreamFdKind, SummaryState,
+    UptimeClock, read_frame, recv_stream_fd, wait_ready, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::db::{
     DbError, FolderDeleteReport, FolderRecord, NewSessionRecord, PtydStore, SessionRecord,
-    default_ptyd_data_dir,
+    default_ptyd_data_dir, ensure_hardened_dir,
 };
 use crate::multibox::{
     ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook, AuthSwitchTier,
     BoxLinkSnapshot, BoxLinkTracker, CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook,
     SystemCommandRunner, TransportKind, build_handoff_resume_prompt, build_handoff_write_prompt,
-    prepare_handoff_markdown_path,
+    build_ssh_control_check_args, build_ssh_session_args, build_ssm_session_args,
+    prepare_handoff_markdown_path, validate_auth_label,
 };
 use crate::pty::{LivePtySession, PtyError, PtySpawnConfig};
-use crate::ring::{DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES};
+use crate::ring::{
+    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, count_logical_lines, tail_lines_slice,
+};
 
 /// Canonical `owod` `service_id` for `owo-ptyd` (no `_`, matches `owo-component.json`).
 pub const SERVICE_ID: &str = "ptyd";
 
 /// Default `stream.open` purpose prefix targeting a specific PTY session (`pty.<session_id>`).
 pub const PTY_STREAM_PURPOSE_PREFIX: &str = "pty.";
+
+/// Maximum UTF-8 byte budget returned inline over JSON `session_scrollback` RPC so replies
+/// stay safely inside `owo_ctl::MAX_FRAME_BYTES` (`256 KiB`). Callers needing full `4 MiB`
+/// replay open a direct VT100 `socketpair` via `stream.open`.
+pub const MAX_RPC_SCROLLBACK_BYTES: usize = 192 * 1024;
+
+/// Default bounded grace wait after injecting a Tier 2/3 handoff write prompt before stopping.
+const DEFAULT_HANDOFF_GRACE_MS: u64 = 100;
 
 static SESSION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,7 +72,7 @@ pub enum PtydError {
 impl PtydError {
     /// Maps this error to a canonical `owo-ctl` [`ErrorCode`].
     #[must_use]
-    pub const fn error_code(&self) -> ErrorCode {
+    pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::InvalidParams(_) | Self::NotFound(_) => ErrorCode::InvalidParams,
             Self::Db(err) => err.error_code(),
@@ -140,6 +151,7 @@ pub struct PtydConfig {
     pub handoff_scratch_dir: PathBuf,
     pub max_ring_bytes: usize,
     pub max_ring_lines: usize,
+    pub handoff_grace_ms: u64,
     pub clock: Arc<dyn Clock + Send + Sync>,
     pub command_runner: Arc<dyn CommandRunner>,
     pub auth_hook: Arc<dyn AuthRotationHook>,
@@ -156,6 +168,7 @@ impl PtydConfig {
             handoff_scratch_dir: data_dir.join("handoff"),
             max_ring_bytes: DEFAULT_MAX_RING_BYTES,
             max_ring_lines: DEFAULT_MAX_RING_LINES,
+            handoff_grace_ms: DEFAULT_HANDOFF_GRACE_MS,
             clock: Arc::new(UptimeClock::new()),
             command_runner: Arc::new(SystemCommandRunner),
             auth_hook: Arc::new(NoopAuthRotationHook),
@@ -336,21 +349,52 @@ struct ForwardedServiceCallParams {
     arguments: Map<String, Value>,
 }
 
-/// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`.
+fn schema_obj(val: Value) -> Map<String, Value> {
+    match val {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+/// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`,
+/// with compact JSON Schema input/output definitions for full Pillar 5 CLI + MCP parity.
+// shortcut: keep register frame < 8 KiB Darwin AF_UNIX sendspace until `owo-ctl::accept_verified` clears inherited `O_NONBLOCK` on accepted sockets.
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
-    let empty_obj = Map::new();
-    let cmd = |name: &str, desc: &str, risk: RiskTier, rev: Reversibility| CommandSpec {
+    let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
+        let mut prop_map = Map::new();
+        for &(k, ty) in props {
+            prop_map.insert(k.to_owned(), json!({ "type": ty }));
+        }
+        let mut root = Map::new();
+        root.insert("type".into(), Value::String("object".into()));
+        root.insert("properties".into(), Value::Object(prop_map));
+        if !req.is_empty() {
+            root.insert(
+                "required".into(),
+                Value::Array(req.iter().map(|s| Value::String((*s).to_owned())).collect()),
+            );
+        }
+        root
+    };
+    let out_obj = schema_obj(json!({ "type": "object" }));
+
+    let cmd = |name: &str,
+               desc: &str,
+               risk: RiskTier,
+               rev: Reversibility,
+               idempotent: bool,
+               in_schema: Map<String, Value>| CommandSpec {
         name: format!("{SERVICE_ID}.{name}"),
         description: desc.to_owned(),
-        input_schema: empty_obj.clone(),
-        output_schema: empty_obj.clone(),
+        input_schema: in_schema,
+        output_schema: out_obj.clone(),
         risk_tier: risk,
         requires_approval: false,
         async_job: false,
-        idempotent: false,
+        idempotent,
         deprecated: false,
-        since_version: Some("2.0.0".to_owned()),
+        since_version: None,
         reversibility: Some(rev),
         extra: Map::new(),
     };
@@ -359,138 +403,202 @@ pub fn build_ability_manifest() -> AbilityManifest {
         commands: vec![
             cmd(
                 "session_create",
-                "Create a persistent PTY session in ptyd.db and optionally spawn a live POSIX PTY.",
+                "Create a persistent PTY session and optionally spawn a live PTY.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                false,
+                schema(
+                    &["title"],
+                    &[
+                        ("session_id", "string"),
+                        ("title", "string"),
+                        ("folder_id", "string"),
+                        ("host_id", "string"),
+                        ("transport", "string"),
+                        ("program", "string"),
+                        ("cols", "integer"),
+                        ("rows", "integer"),
+                        ("provider", "string"),
+                        ("auth_profile", "string"),
+                    ],
+                ),
             ),
             cmd(
                 "session_list",
-                "List all persisted PTY sessions with live metrics and per-box link_state.",
+                "List persisted PTY sessions with live metrics and link_state.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
+                true,
+                schema(&[], &[]),
             ),
             cmd(
                 "session_rename",
-                "Inline rename a session title in ptyd.db.",
+                "Inline rename a session title.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(&["session_id", "title"], &[("session_id", "string"), ("title", "string")]),
             ),
             cmd(
                 "session_move",
-                "Move a session into a folder or ungroup it (folder_id = null).",
+                "Move a session into a folder or ungroup it.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(&["session_id"], &[("session_id", "string"), ("folder_id", "string")]),
             ),
             cmd(
                 "session_send",
                 "Write UTF-8 input bytes to a live PTY session.",
                 RiskTier::Write,
                 Reversibility::Irreversible,
+                false,
+                schema(&["session_id", "input"], &[("session_id", "string"), ("input", "string")]),
             ),
             cmd(
                 "session_resize",
                 "Resize a live PTY session and persist cols/rows.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(
+                    &["session_id", "cols", "rows"],
+                    &[("session_id", "string"), ("cols", "integer"), ("rows", "integer")],
+                ),
             ),
             cmd(
                 "session_scrollback",
-                "Read bounded scrollback buffer snapshot (4 MiB / 5,000 lines).",
+                "Read bounded scrollback tail (<= 192 KiB inline; use stream.open for full 4 MiB).",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
+                true,
+                schema(&["session_id"], &[("session_id", "string"), ("tail_lines", "integer")]),
             ),
             cmd(
                 "session_close",
-                "Terminate a live PTY session and remove it from ptyd.db.",
+                "Terminate a live PTY session and delete it from ptyd.db.",
                 RiskTier::Write,
                 Reversibility::Irreversible,
+                false,
+                schema(&["session_id"], &[("session_id", "string")]),
             ),
             cmd(
                 "folder_create",
-                "Create a session folder in ptyd.db.",
+                "Create a session folder.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                false,
+                schema(
+                    &["folder_id", "name"],
+                    &[("folder_id", "string"), ("name", "string"), ("sort_order", "integer")],
+                ),
             ),
             cmd(
                 "folder_list",
-                "List all session folders from ptyd.db.",
+                "List session folders.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
+                true,
+                schema(&[], &[]),
             ),
             cmd(
                 "folder_rename",
-                "Inline rename a folder in ptyd.db.",
+                "Inline rename a folder.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(&["folder_id", "name"], &[("folder_id", "string"), ("name", "string")]),
             ),
             cmd(
                 "folder_delete",
-                "Safely delete a folder by ungrouping its sessions without destroying them.",
+                "Delete a folder safely by ungrouping its sessions.",
                 RiskTier::Write,
                 Reversibility::Compensatable,
+                false,
+                schema(&["folder_id"], &[("folder_id", "string")]),
             ),
             cmd(
                 "box_register",
-                "Register an SSH or SSM multi-box host for link_state tracking.",
+                "Register an SSH or SSM multi-box host.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(
+                    &["host_id", "transport"],
+                    &[("host_id", "string"), ("transport", "string"), ("ssh_target", "string")],
+                ),
             ),
             cmd(
                 "box_status",
-                "Return orthogonal link_state and wake-grace status for all tracked boxes.",
+                "Return per-box link_state and wake-grace status.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
+                true,
+                schema(&[], &[]),
             ),
             cmd(
                 "box_wake",
-                "Arm the 3s CLOCK_UPTIME_RAW wake grace window across remote SSH/SSM boxes.",
+                "Arm the 3s CLOCK_UPTIME_RAW wake grace window.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(&[], &[]),
             ),
             cmd(
                 "box_probe",
-                "Record a link probe success or failure for a host box.",
+                "Record a link probe result for a host box.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                false,
+                schema(
+                    &["host_id", "ok"],
+                    &[("host_id", "string"), ("ok", "boolean"), ("error", "string")],
+                ),
             ),
             cmd(
                 "reconnect",
-                "Trigger non-blocking reconnect for a disconnected SSH/SSM box.",
+                "Probe and reconnect a disconnected SSH/SSM box.",
                 RiskTier::Write,
                 Reversibility::Reversible,
+                true,
+                schema(&["host_id"], &[("host_id", "string")]),
             ),
             cmd(
                 "artifact_pull",
-                "Pull a remote ArtifactRef via ssh -O check ControlMaster probe and (host_id, sha256) cache.",
+                "Pull a remote ArtifactRef via ssh -O check and (host_id, sha256) cache.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
+                true,
+                schema(&["artifact"], &[("artifact", "object"), ("ssh_target", "string")]),
             ),
             cmd(
                 "auth_handoff",
-                "Execute Tier 1 instant or Tier 2/3 Markdown handoff auth switch across active sessions.",
+                "Execute Tier 1 instant or Tier 2/3 Markdown auth handoff.",
                 RiskTier::Write,
                 Reversibility::Compensatable,
+                false,
+                schema(
+                    &["provider", "target_profile"],
+                    &[("provider", "string"), ("target_profile", "string"), ("tier", "string")],
+                ),
             ),
         ],
         events: vec![
             EventSpec {
                 topic: "ptyd.session.changed".to_owned(),
-                description: "Emitted when a PTY session is created, renamed, moved, or closed."
-                    .to_owned(),
+                description: "Emitted when a PTY session changes.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.folder.changed".to_owned(),
-                description: "Emitted when a folder is created, renamed, or safely ungrouped."
-                    .to_owned(),
+                description: "Emitted when a folder changes.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.link.changed".to_owned(),
-                description: "Emitted when a remote box link_state or wake-grace state changes."
-                    .to_owned(),
+                description: "Emitted when a remote box link_state changes.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
@@ -513,11 +621,24 @@ pub struct PtydService {
 }
 
 impl PtydService {
-    /// Opens `ptyd.db` (creating/migrating with `0600` + WAL + `fullfsync=ON`) and initializes
-    /// the [`PtydService`] runtime.
+    /// Opens `ptyd.db` (creating/migrating with `0600` + WAL + `fullfsync=ON`), reconciles
+    /// stale `'running'` rows from any prior process exit to `'detached'`, and seeds
+    /// [`BoxLinkTracker`] with persisted remote hosts.
     pub fn open(config: PtydConfig) -> Result<Self, PtydError> {
         let (store, _outcome) = PtydStore::open(&config.db_path)?;
-        let boxes = BoxLinkTracker::new(Arc::clone(&config.clock));
+        let _ = store.reconcile_stale_running_sessions()?;
+
+        let mut boxes = BoxLinkTracker::new(Arc::clone(&config.clock));
+        for rec in store.list_sessions()? {
+            if rec.host_id != RESERVED_HOST_LOCAL {
+                let transport = match rec.transport.as_str() {
+                    "ssm" => TransportKind::Ssm,
+                    _ => TransportKind::Ssh,
+                };
+                let _ = boxes.register_box(&rec.host_id, transport, None);
+            }
+        }
+
         let puller = ArtifactPuller::new(
             config.artifact_cache_dir.clone(),
             config.ssh_control_dir.clone(),
@@ -544,9 +665,10 @@ impl PtydService {
         &mut self.boxes
     }
 
-    /// Creates a session in `ptyd.db` and optionally spawns a live POSIX PTY process.
+    /// Creates a session in `ptyd.db` and optionally spawns a live POSIX PTY process
+    /// (building hardened `ssh` or `aws ssm start-session` argv automatically for remote transports).
     pub fn create_session(&mut self, params: CreateSessionParams) -> Result<SessionView, PtydError> {
-        let session_id = match params.session_id {
+        let raw_session_id = match params.session_id {
             Some(id) if !id.trim().is_empty() => id,
             _ => {
                 let seq = SESSION_ID_SEQ.fetch_add(1, Ordering::AcqRel);
@@ -567,17 +689,43 @@ impl PtydService {
             .boxes
             .register_box(&host_id, transport, params.ssh_target.clone())?;
 
-        let cmd_str = if params.args.is_empty() {
-            params.program.clone()
+        // Wire hardened SSH / SSM argv when remote transport uses the default shell placeholder.
+        let (program, args) = if transport == TransportKind::Ssh
+            && params.program == "/bin/sh"
+            && params.args.is_empty()
+        {
+            let target = params
+                .ssh_target
+                .clone()
+                .unwrap_or_else(|| host_id.clone());
+            let control_dir = ensure_hardened_dir(&self.config.ssh_control_dir)?;
+            let ssh_args = build_ssh_session_args(&target, &control_dir.join("%C"), None)?;
+            ("ssh".to_owned(), ssh_args)
+        } else if transport == TransportKind::Ssm
+            && params.program == "/bin/sh"
+            && params.args.is_empty()
+        {
+            let target = params
+                .ssh_target
+                .clone()
+                .unwrap_or_else(|| host_id.clone());
+            let ssm_args = build_ssm_session_args(&target)?;
+            ("aws".to_owned(), ssm_args)
         } else {
-            format!("{} {}", params.program, params.args.join(" "))
+            (params.program, params.args)
+        };
+
+        let cmd_str = if args.is_empty() {
+            program.clone()
+        } else {
+            format!("{program} {}", args.join(" "))
         };
 
         let record = self.store.create_session(&NewSessionRecord {
-            session_id: session_id.clone(),
+            session_id: raw_session_id,
             title: params.title,
             folder_id: params.folder_id,
-            host_id: host_id.clone(),
+            host_id,
             transport: transport.as_str().to_owned(),
             command: cmd_str,
             cwd: params.cwd.clone(),
@@ -586,11 +734,13 @@ impl PtydService {
             provider: params.provider,
             auth_profile: params.auth_profile,
         })?;
+        // Always key live maps and views by the canonical trimmed `record.session_id`.
+        let canonical_id = record.session_id.clone();
 
         if params.spawn_pty {
             let spawn_cfg = PtySpawnConfig {
-                program: params.program,
-                args: params.args,
+                program,
+                args,
                 cwd: params.cwd.map(PathBuf::from),
                 env: params.env,
                 cols: record.cols,
@@ -599,32 +749,33 @@ impl PtydService {
                 max_ring_lines: self.config.max_ring_lines,
                 initial_scrollback: Vec::new(),
             };
-            match LivePtySession::spawn(session_id.clone(), &spawn_cfg) {
+            match LivePtySession::spawn(canonical_id.clone(), &spawn_cfg) {
                 Ok(live) => {
-                    self.live_ptys.insert(session_id.clone(), live);
-                    self.spawn_configs.insert(session_id.clone(), spawn_cfg);
+                    self.live_ptys.insert(canonical_id.clone(), live);
+                    self.spawn_configs.insert(canonical_id.clone(), spawn_cfg);
                 }
                 Err(err) => {
-                    let _ = self.store.delete_session(&session_id);
+                    let _ = self.store.delete_session(&canonical_id);
                     return Err(err.into());
                 }
             }
+        } else {
+            let _ = self.store.update_session_status(&canonical_id, "detached");
         }
 
-        self.session_view(&session_id)
+        self.session_view(&canonical_id)
     }
 
-    /// Returns a live [`SessionView`] for `session_id`.
-    pub fn session_view(&mut self, session_id: &str) -> Result<SessionView, PtydError> {
-        let record = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| PtydError::NotFound(format!("session '{session_id}' not found")))?;
+    fn build_session_view(
+        &mut self,
+        record: SessionRecord,
+        saved_scrollback_len: usize,
+    ) -> Result<SessionView, PtydError> {
         let link_state = self
             .boxes
             .get(&record.host_id)
             .map_or(LinkState::Connected, |b| b.link_state);
-        if let Some(pty) = self.live_ptys.get(session_id) {
+        if let Some(pty) = self.live_ptys.get(&record.session_id) {
             let metrics = pty.metrics()?;
             Ok(SessionView {
                 session: record,
@@ -636,29 +787,42 @@ impl PtydService {
                 attached_viewers: metrics.attached_viewers,
             })
         } else {
-            let saved_len = self
-                .store
-                .load_session_scrollback(session_id)?
-                .map_or(0, |b| b.len());
             Ok(SessionView {
                 session: record,
                 live: false,
                 child_pid: None,
                 link_state,
-                ring_bytes: saved_len,
+                ring_bytes: saved_scrollback_len,
                 ring_lines: 0,
                 attached_viewers: 0,
             })
         }
     }
 
-    /// Lists all persisted sessions enriched with live PTY metrics and per-box `link_state`.
+    /// Returns a live [`SessionView`] for `session_id` without copying persisted scrollback BLOBs.
+    pub fn session_view(&mut self, session_id: &str) -> Result<SessionView, PtydError> {
+        let trimmed = session_id.trim();
+        let record = self
+            .store
+            .get_session(trimmed)?
+            .ok_or_else(|| PtydError::NotFound(format!("session '{trimmed}' not found")))?;
+        let saved_len = if self.live_ptys.contains_key(&record.session_id) {
+            0
+        } else {
+            self.store
+                .session_scrollback_len(&record.session_id)?
+                .unwrap_or(0)
+        };
+        self.build_session_view(record, saved_len)
+    }
+
+    /// Lists all persisted sessions enriched with live PTY metrics and per-box `link_state`
+    /// in a single SQL query (zero N+1 queries and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
-        let records = self.store.list_sessions()?;
-        let mut out = Vec::with_capacity(records.len());
-        for rec in records {
-            let sid = rec.session_id.clone();
-            out.push(self.session_view(&sid)?);
+        let rows = self.store.list_sessions_with_scrollback_len()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (rec, saved_len) in rows {
+            out.push(self.build_session_view(rec, saved_len)?);
         }
         Ok(out)
     }
@@ -669,8 +833,8 @@ impl PtydService {
         session_id: &str,
         new_title: &str,
     ) -> Result<SessionView, PtydError> {
-        let _ = self.store.rename_session(session_id, new_title)?;
-        self.session_view(session_id)
+        let updated = self.store.rename_session(session_id, new_title)?;
+        self.session_view(&updated.session_id)
     }
 
     /// Moves a session into a folder or ungroups it (`None`).
@@ -679,47 +843,71 @@ impl PtydService {
         session_id: &str,
         folder_id: Option<&str>,
     ) -> Result<SessionView, PtydError> {
-        let _ = self.store.move_session_to_folder(session_id, folder_id)?;
-        self.session_view(session_id)
+        let updated = self.store.move_session_to_folder(session_id, folder_id)?;
+        self.session_view(&updated.session_id)
     }
 
     /// Writes input bytes to a live PTY session.
     pub fn send_input(&self, session_id: &str, bytes: &[u8]) -> Result<usize, PtydError> {
+        let sid = session_id.trim();
         let pty = self
             .live_ptys
-            .get(session_id)
-            .ok_or_else(|| PtydError::NotFound(format!("live PTY '{session_id}' not found")))?;
+            .get(sid)
+            .ok_or_else(|| PtydError::NotFound(format!("live PTY '{sid}' not found")))?;
         Ok(pty.write_input(bytes)?)
     }
 
-    /// Resizes a live PTY session and persists updated `(cols, rows)`.
-    pub fn resize_session(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), PtydError> {
-        if let Some(pty) = self.live_ptys.get(session_id) {
+    /// Resizes a live PTY session, updates cached spawn geometry, and persists `(cols, rows)`.
+    pub fn resize_session(&mut self, session_id: &str, cols: u16, rows: u16) -> Result<(), PtydError> {
+        let sid = session_id.trim();
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if let Some(pty) = self.live_ptys.get(sid) {
             pty.resize(cols, rows)?;
         }
-        self.store.update_session_size(session_id, cols, rows)?;
+        if let Some(cfg) = self.spawn_configs.get_mut(sid) {
+            cfg.cols = cols;
+            cfg.rows = rows;
+        }
+        self.store.update_session_size(sid, cols, rows)?;
         Ok(())
     }
 
-    /// Reads the bounded scrollback snapshot (or trailing `tail_lines`) and persists a checkpoint
-    /// to `ptyd.db`.
+    /// Reads bounded scrollback bytes for a live or persisted session (strictly read-only:
+    /// zero `fullfsync` DB writes on reads; applies `tail_lines` consistently for persisted rows).
     pub fn read_scrollback(
         &self,
         session_id: &str,
         tail_lines: Option<usize>,
     ) -> Result<Vec<u8>, PtydError> {
-        if let Some(pty) = self.live_ptys.get(session_id) {
-            let full = pty.scrollback_snapshot()?;
-            let _ = self.store.save_session_scrollback(session_id, &full);
+        let sid = session_id.trim();
+        if let Some(pty) = self.live_ptys.get(sid) {
             match tail_lines {
                 Some(n) => Ok(pty.scrollback_tail(n)?),
-                None => Ok(full),
+                None => Ok(pty.scrollback_snapshot()?),
             }
         } else {
-            self.store
-                .load_session_scrollback(session_id)?
-                .ok_or_else(|| PtydError::NotFound(format!("session '{session_id}' not found")))
+            let persisted = self
+                .store
+                .load_session_scrollback(sid)?
+                .ok_or_else(|| PtydError::NotFound(format!("session '{sid}' not found")))?;
+            match tail_lines {
+                Some(n) => Ok(tail_lines_slice(&persisted, n).to_vec()),
+                None => Ok(persisted),
+            }
         }
+    }
+
+    /// Explicitly checkpoints a live session's bounded scrollback snapshot into `ptyd.db`.
+    pub fn checkpoint_scrollback(&self, session_id: &str) -> Result<usize, PtydError> {
+        let sid = session_id.trim();
+        let pty = self
+            .live_ptys
+            .get(sid)
+            .ok_or_else(|| PtydError::NotFound(format!("live PTY '{sid}' not found")))?;
+        let snap = pty.scrollback_snapshot()?;
+        self.store.save_session_scrollback(sid, &snap)?;
+        Ok(snap.len())
     }
 
     /// Attaches a `stream.open` `socketpair` FD directly to a live PTY session (`pty.<session_id>`),
@@ -743,11 +931,12 @@ impl PtydService {
 
     /// Terminates a live PTY session and removes its persisted record from `ptyd.db`.
     pub fn close_session(&mut self, session_id: &str) -> Result<bool, PtydError> {
-        if let Some(mut pty) = self.live_ptys.remove(session_id) {
+        let sid = session_id.trim();
+        if let Some(mut pty) = self.live_ptys.remove(sid) {
             pty.terminate();
         }
-        self.spawn_configs.remove(session_id);
-        Ok(self.store.delete_session(session_id)?)
+        self.spawn_configs.remove(sid);
+        Ok(self.store.delete_session(sid)?)
     }
 
     /// Creates a folder in `ptyd.db`.
@@ -783,6 +972,40 @@ impl PtydService {
         Ok(self.store.delete_folder_safe_ungroup(folder_id)?)
     }
 
+    /// Triggers reconnect on a remote box by probing its SSH ControlMaster (for SSH boxes)
+    /// and updating [`BoxLinkTracker`].
+    pub fn reconnect_box(&mut self, host_id: &str) -> Result<BoxLinkSnapshot, PtydError> {
+        let snap = self.boxes.begin_reconnect(host_id)?;
+        if snap.transport == TransportKind::Ssh {
+            let target = snap
+                .ssh_target
+                .clone()
+                .unwrap_or_else(|| host_id.to_owned());
+            let control_dir = ensure_hardened_dir(&self.config.ssh_control_dir)?;
+            let check_args = build_ssh_control_check_args(&target, &control_dir.join("%C"))?;
+            match self.config.command_runner.run("ssh", &check_args) {
+                Ok(out) if out.success() => {
+                    return Ok(self.boxes.record_probe_success(host_id)?);
+                }
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let detail = if msg.is_empty() {
+                        format!("ssh -O check exited with status {}", out.status_code)
+                    } else {
+                        msg
+                    };
+                    return Ok(self.boxes.record_probe_failure(host_id, detail, false)?);
+                }
+                Err(err) => {
+                    return Ok(self
+                        .boxes
+                        .record_probe_failure(host_id, err.to_string(), false)?);
+                }
+            }
+        }
+        Ok(snap)
+    }
+
     /// Pulls a remote (or local) [`ArtifactRef`] using `ssh -O check` ControlMaster probe
     /// and `(host_id, sha256)` cache.
     pub fn pull_artifact(
@@ -796,41 +1019,36 @@ impl PtydService {
     }
 
     /// Executes the Tier 1 / Tier 2 / Tier 3 fleet auth switch handoff across all active sessions
-    /// tagged with `provider` (`v2-master.md` §8).
+    /// tagged with `provider` (`v2-master.md` §8), with safe rollback/recovery if rotation fails.
     pub fn execute_auth_handoff(
         &mut self,
         provider: &str,
         target_profile: &str,
         tier_override: Option<AuthSwitchTier>,
     ) -> Result<AuthHandoffReport, PtydError> {
-        let provider = provider.trim();
-        let target_profile = target_profile.trim();
-        if provider.is_empty() || target_profile.is_empty() {
-            return Err(PtydError::InvalidParams(
-                "provider and target_profile must not be empty".into(),
-            ));
-        }
-        let tier = tier_override.unwrap_or_else(|| AuthSwitchTier::default_for_provider(provider));
+        let provider = validate_auth_label(provider, "provider")?;
+        let target_profile = validate_auth_label(target_profile, "target_profile")?;
+        let tier = tier_override.unwrap_or_else(|| AuthSwitchTier::default_for_provider(&provider));
 
         let matching: Vec<SessionRecord> = self
             .store
             .list_sessions()?
             .into_iter()
-            .filter(|s| s.provider.as_deref() == Some(provider))
+            .filter(|s| s.provider.as_deref() == Some(provider.as_str()))
             .collect();
         let affected_ids: Vec<String> = matching.iter().map(|s| s.session_id.clone()).collect();
 
         if tier == AuthSwitchTier::Tier1Instant {
             self.config
                 .auth_hook
-                .rotate_auth(provider, target_profile, tier, &[])?;
+                .rotate_auth(&provider, &target_profile, tier, &[])?;
             for sid in &affected_ids {
                 self.store
-                    .update_session_auth_profile(sid, Some(target_profile))?;
+                    .update_session_auth_profile(sid, Some(&target_profile))?;
             }
             return Ok(AuthHandoffReport {
-                provider: provider.to_owned(),
-                target_profile: target_profile.to_owned(),
+                provider,
+                target_profile,
                 tier,
                 affected_sessions: affected_ids,
                 handoff_files: Vec::new(),
@@ -841,17 +1059,32 @@ impl PtydService {
         // Tier 2 / Tier 3:
         // (a) Prompt each active matching session to write its handoff Markdown file.
         let mut handoff_paths: Vec<(String, PathBuf)> = Vec::with_capacity(affected_ids.len());
+        let mut prompted_any_live = false;
         for sid in &affected_ids {
             let path = prepare_handoff_markdown_path(&self.config.handoff_scratch_dir, sid)?;
             if let Some(pty) = self.live_ptys.get(sid) {
-                let prompt = build_handoff_write_prompt(&path, target_profile);
+                let prompt = build_handoff_write_prompt(&path, &target_profile);
                 let _ = pty.write_input(prompt.as_bytes());
+                prompted_any_live = true;
             }
             handoff_paths.push((sid.clone(), path));
         }
 
+        // Give active agents a bounded window to flush their handoff Markdown file before stop.
+        if prompted_any_live && self.config.handoff_grace_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(self.config.handoff_grace_ms);
+            while Instant::now() < deadline {
+                let all_written = handoff_paths.iter().all(|(_, p)| p.exists());
+                if all_written {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         // (b) Stop active matching sessions while preserving scrollback & folder membership.
         let mut preserved_scrollbacks: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut stopped_live_ids: Vec<String> = Vec::new();
         for sid in &affected_ids {
             if let Some(mut pty) = self.live_ptys.remove(sid) {
                 if let Ok(snap) = pty.scrollback_snapshot() {
@@ -859,51 +1092,86 @@ impl PtydService {
                     preserved_scrollbacks.insert(sid.clone(), snap);
                 }
                 pty.terminate();
+                stopped_live_ids.push(sid.clone());
             }
         }
 
-        // (c) Invoke the registered auth rotation hook once (e.g., `owo-authd`).
+        // (c) Invoke the registered auth rotation hook once (recovering stopped PTYs on error!).
         let path_list: Vec<PathBuf> = handoff_paths.iter().map(|(_, p)| p.clone()).collect();
-        self.config
-            .auth_hook
-            .rotate_auth(provider, target_profile, tier, &path_list)?;
+        if let Err(err) =
+            self.config
+                .auth_hook
+                .rotate_auth(&provider, &target_profile, tier, &path_list)
+        {
+            for sid in &stopped_live_ids {
+                if let Some(mut cfg) = self.spawn_configs.get(sid).cloned() {
+                    cfg.initial_scrollback =
+                        preserved_scrollbacks.remove(sid).unwrap_or_default();
+                    if let Ok(recovered) = LivePtySession::spawn(sid.clone(), &cfg) {
+                        self.live_ptys.insert(sid.clone(), recovered);
+                        continue;
+                    }
+                }
+                let _ = self.store.update_session_status(sid, "exited");
+            }
+            return Err(err.into());
+        }
 
-        // (d) Update profile in `ptyd.db`, respawn each session under the new profile, and
-        // inject the resume prompt pointing to its handoff Markdown file.
+        // (d) Respawn each session under the new profile (without duplicating env vars) and
+        // update `auth_profile` per session without aborting sibling respawns.
         let mut restarted_sessions = Vec::new();
+        let mut first_spawn_err: Option<PtydError> = None;
         for (sid, handoff_path) in &handoff_paths {
-            self.store
-                .update_session_auth_profile(sid, Some(target_profile))?;
             if let Some(base_cfg) = self.spawn_configs.get(sid).cloned() {
                 let mut next_cfg = base_cfg;
                 next_cfg.initial_scrollback =
                     preserved_scrollbacks.remove(sid).unwrap_or_default();
+                next_cfg.env.retain(|(k, _)| {
+                    k != "OWO_AUTH_PROVIDER"
+                        && k != "OWO_AUTH_PROFILE"
+                        && k != "OWO_HANDOFF_FILE"
+                });
                 next_cfg
                     .env
-                    .retain(|(k, _)| k != "OWO_AUTH_PROFILE" && k != "OWO_HANDOFF_FILE");
+                    .push(("OWO_AUTH_PROVIDER".to_owned(), provider.clone()));
                 next_cfg
                     .env
-                    .push(("OWO_AUTH_PROVIDER".to_owned(), provider.to_owned()));
-                next_cfg
-                    .env
-                    .push(("OWO_AUTH_PROFILE".to_owned(), target_profile.to_owned()));
+                    .push(("OWO_AUTH_PROFILE".to_owned(), target_profile.clone()));
                 next_cfg.env.push((
                     "OWO_HANDOFF_FILE".to_owned(),
                     handoff_path.display().to_string(),
                 ));
 
-                let live = LivePtySession::spawn(sid.clone(), &next_cfg)?;
-                let resume = build_handoff_resume_prompt(handoff_path, target_profile);
-                let _ = live.write_input(resume.as_bytes());
-                self.live_ptys.insert(sid.clone(), live);
-                self.spawn_configs.insert(sid.clone(), next_cfg);
-                restarted_sessions.push(sid.clone());
+                match LivePtySession::spawn(sid.clone(), &next_cfg) {
+                    Ok(live) => {
+                        let resume = build_handoff_resume_prompt(handoff_path, &target_profile);
+                        let _ = live.write_input(resume.as_bytes());
+                        self.live_ptys.insert(sid.clone(), live);
+                        self.spawn_configs.insert(sid.clone(), next_cfg);
+                        self.store
+                            .update_session_auth_profile(sid, Some(&target_profile))?;
+                        restarted_sessions.push(sid.clone());
+                    }
+                    Err(err) => {
+                        let _ = self.store.update_session_status(sid, "exited");
+                        if first_spawn_err.is_none() {
+                            first_spawn_err = Some(err.into());
+                        }
+                    }
+                }
+            } else {
+                self.store
+                    .update_session_auth_profile(sid, Some(&target_profile))?;
             }
         }
 
+        if let Some(err) = first_spawn_err {
+            return Err(err);
+        }
+
         Ok(AuthHandoffReport {
-            provider: provider.to_owned(),
-            target_profile: target_profile.to_owned(),
+            provider,
+            target_profile,
             tier,
             affected_sessions: affected_ids,
             handoff_files: path_list
@@ -955,10 +1223,20 @@ impl PtydService {
             "session_scrollback" => {
                 let params: SessionScrollbackParams = parse_args(val, action)?;
                 let bytes = self.read_scrollback(&params.session_id, params.tail_lines)?;
-                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let total_bytes = bytes.len();
+                let total_lines = count_logical_lines(&bytes);
+                let (slice, truncated) = if bytes.len() > MAX_RPC_SCROLLBACK_BYTES {
+                    (&bytes[(bytes.len() - MAX_RPC_SCROLLBACK_BYTES)..], true)
+                } else {
+                    (bytes.as_slice(), false)
+                };
+                let text = String::from_utf8_lossy(slice).into_owned();
                 to_map(&json!({
                     "session_id": params.session_id,
-                    "byte_len": bytes.len(),
+                    "byte_len": total_bytes,
+                    "returned_bytes": slice.len(),
+                    "line_count": total_lines,
+                    "truncated": truncated,
                     "text": text
                 }))
             }
@@ -1016,7 +1294,7 @@ impl PtydService {
             }
             "reconnect" => {
                 let params: ReconnectBoxParams = parse_args(val, action)?;
-                let snap = self.boxes.begin_reconnect(&params.host_id)?;
+                let snap = self.reconnect_box(&params.host_id)?;
                 to_map(&snap)
             }
             "artifact_pull" => {
@@ -1039,44 +1317,117 @@ impl PtydService {
         }
     }
 
-    /// Builds a compact (`< 4 KiB`) read-only `StateTable` projection summarizing active
-    /// sessions, folders, and per-box `link_state` for `state.publish`.
-    pub fn build_state_projection(&mut self) -> Result<Map<String, Value>, PtydError> {
+    /// Builds a strictly bounded (`<= 4_096` B) read-only `StateTable` projection plus
+    /// accurate [`SummaryState`] for `state.publish`.
+    pub fn build_state_projection(
+        &mut self,
+    ) -> Result<(SummaryState, Map<String, Value>), PtydError> {
         let sessions = self.list_sessions()?;
         let folders = self.store.list_folders()?;
         let links: Vec<BoxLinkSnapshot> = self.boxes.list();
         let active_live = sessions.iter().filter(|s| s.live).count();
-        let summary: Vec<Value> = sessions
+
+        let has_disconnected_box = links
             .iter()
-            .take(32)
+            .any(|b| matches!(b.link_state, LinkState::Disconnected | LinkState::Offline));
+        let summary_state = if has_disconnected_box {
+            SummaryState::Alert
+        } else if active_live > 0 {
+            SummaryState::Working
+        } else {
+            SummaryState::Idle
+        };
+
+        let mut session_items: Vec<Value> = sessions
+            .iter()
             .map(|s| {
                 json!({
-                    "id": s.session.session_id,
-                    "title": s.session.title,
-                    "folder_id": s.session.folder_id,
-                    "host_id": s.session.host_id,
+                    "id": truncate_chars(&s.session.session_id, 36),
+                    "title": truncate_chars(&s.session.title, 32),
+                    "folder_id": s.session.folder_id.as_deref().map(|f| truncate_chars(f, 24)),
+                    "host_id": truncate_chars(&s.session.host_id, 24),
                     "live": s.live,
                     "link_state": s.link_state,
                 })
             })
             .collect();
-        to_map(&json!({
-            "service_id": SERVICE_ID,
-            "session_count": sessions.len(),
-            "live_pty_count": active_live,
-            "folder_count": folders.len(),
-            "sessions": summary,
-            "boxes": links,
-        }))
+
+        let mut box_items: Vec<Value> = links
+            .iter()
+            .map(|b| {
+                json!({
+                    "host_id": truncate_chars(&b.host_id, 24),
+                    "transport": b.transport,
+                    "link_state": b.link_state,
+                    "in_wake_grace": b.in_wake_grace,
+                    "last_error": b.last_error.as_deref().map(|e| truncate_chars(e, 64)),
+                })
+            })
+            .collect();
+
+        let mut truncated = false;
+        loop {
+            let candidate = to_map(&json!({
+                "service_id": SERVICE_ID,
+                "session_count": sessions.len(),
+                "live_pty_count": active_live,
+                "folder_count": folders.len(),
+                "truncated": truncated,
+                "sessions": session_items,
+                "boxes": box_items,
+            }))?;
+            let encoded_len = serde_json::to_vec(&candidate).map_or(usize::MAX, |v| v.len());
+            if encoded_len <= MAX_STATE_PAYLOAD_BYTES {
+                return Ok((summary_state, candidate));
+            }
+            truncated = true;
+            if !session_items.is_empty() {
+                let keep = session_items.len() / 2;
+                session_items.truncate(keep);
+            } else if !box_items.is_empty() {
+                let keep = box_items.len() / 2;
+                box_items.truncate(keep);
+            } else {
+                // Guaranteed small minimal projection if even empty arrays exceed budget.
+                let minimal = to_map(&json!({
+                    "service_id": SERVICE_ID,
+                    "session_count": sessions.len(),
+                    "live_pty_count": active_live,
+                    "folder_count": folders.len(),
+                    "truncated": true
+                }))?;
+                return Ok((summary_state, minimal));
+            }
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn mutation_event_topic(action: &str) -> Option<&'static str> {
+    match action {
+        "session_create" | "session_rename" | "session_move" | "session_close" | "auth_handoff" => {
+            Some("ptyd.session.changed")
+        }
+        "folder_create" | "folder_rename" | "folder_delete" => Some("ptyd.folder.changed"),
+        "box_register" | "box_wake" | "box_probe" | "reconnect" => Some("ptyd.link.changed"),
+        _ => None,
     }
 }
 
 /// Independent LaunchAgent daemon host connecting outbound-only to `owod.sock`, surviving
 /// `owod` and `OwO Mux` restarts without dropping active PTYs or scrollback.
 pub struct PtydDaemon {
-    service: Arc<Mutex<PtydService>>,
     shutdown: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    halted: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     registrations: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
@@ -1087,17 +1438,29 @@ impl PtydDaemon {
         let service = Arc::new(Mutex::new(service));
         let shutdown = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
+        let halted = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(Mutex::new(None));
         let registrations = Arc::new(AtomicU64::new(0));
 
         let svc_clone = Arc::clone(&service);
         let stop_clone = Arc::clone(&shutdown);
         let conn_clone = Arc::clone(&connected);
+        let halt_clone = Arc::clone(&halted);
+        let err_clone = Arc::clone(&last_error);
         let regs_clone = Arc::clone(&registrations);
 
         let worker = thread::Builder::new()
             .name("owo-ptyd-host".to_owned())
             .spawn(move || {
-                daemon_reconnect_loop(socket_path, svc_clone, stop_clone, conn_clone, regs_clone);
+                daemon_reconnect_loop(
+                    socket_path,
+                    svc_clone,
+                    stop_clone,
+                    conn_clone,
+                    halt_clone,
+                    err_clone,
+                    regs_clone,
+                );
             })
             .map_err(|source| PtydError::Io {
                 context: "spawn owo-ptyd daemon thread".into(),
@@ -1105,24 +1468,32 @@ impl PtydDaemon {
             })?;
 
         Ok(Self {
-            service,
             shutdown,
             connected,
+            halted,
+            last_error,
             registrations,
             worker: Some(worker),
         })
     }
 
-    /// Returns a shared handle to the underlying [`PtydService`].
+    /// Returns the most recent connection/registration error observed by the reconnect loop.
     #[must_use]
-    pub fn service(&self) -> Arc<Mutex<PtydService>> {
-        Arc::clone(&self.service)
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     /// Returns `true` while connected and registered with a live `owod` hub.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the reconnect worker exited terminally (e.g., `SecurityHalted` on bad
+    /// `owod.sock` permissions or peer UID mismatch).
+    #[must_use]
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
     }
 
     /// Total number of successful `service.register` handshakes across `owod` restarts.
@@ -1151,14 +1522,12 @@ fn daemon_reconnect_loop(
     service: Arc<Mutex<PtydService>>,
     shutdown: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    halted: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     registrations: Arc<AtomicU64>,
 ) {
     let mut machine = ReconnectMachine::new(
-        BackoffConfig {
-            initial_ms: 50,
-            max_ms: 1_000,
-            jitter_pct: 20,
-        },
+        BackoffConfig::default(),
         0x5054_5944_u64 ^ u64::from(std::process::id()),
     );
 
@@ -1188,16 +1557,32 @@ fn daemon_reconnect_loop(
                         &shutdown,
                     );
                 } else {
-                    let _ = machine.on_failure();
-                    wait_backoff_interruptible(&mut machine, dir_watcher.as_mut(), &shutdown);
+                    let delay = machine.on_failure();
+                    wait_backoff_interruptible(
+                        &mut machine,
+                        delay,
+                        &socket_path,
+                        &mut dir_watcher,
+                        &shutdown,
+                    );
                 }
             }
             Err(err) => {
                 connected.store(false, Ordering::Release);
-                if machine.on_error(&err).is_none() {
-                    break;
+                if let Ok(mut slot) = last_error.lock() {
+                    *slot = Some(err.to_string());
                 }
-                wait_backoff_interruptible(&mut machine, dir_watcher.as_mut(), &shutdown);
+                let Some(delay) = machine.on_error(&err) else {
+                    halted.store(true, Ordering::Release);
+                    break;
+                };
+                wait_backoff_interruptible(
+                    &mut machine,
+                    delay,
+                    &socket_path,
+                    &mut dir_watcher,
+                    &shutdown,
+                );
             }
         }
     }
@@ -1206,18 +1591,48 @@ fn daemon_reconnect_loop(
 
 fn wait_backoff_interruptible(
     machine: &mut ReconnectMachine,
-    watcher: Option<&mut DirWatcher>,
+    fallback_delay: Duration,
+    socket_path: &Path,
+    watcher: &mut Option<DirWatcher>,
     shutdown: &AtomicBool,
 ) {
-    if let Some(w) = watcher {
-        // Bound poll wait so `shutdown` stays responsive within ~50ms.
-        let _ = w.wait_change(Duration::from_millis(50));
-        if shutdown.load(Ordering::Acquire) {
-            return;
+    let delay = match machine.state() {
+        ReconnectState::WaitingBackoff { delay, .. } => delay,
+        _ => fallback_delay,
+    };
+    if watcher.is_none() {
+        *watcher = socket_path
+            .parent()
+            .and_then(|dir| DirWatcher::new(dir).ok());
+    }
+
+    let step = Duration::from_millis(50);
+    let mut remaining = delay;
+    while !remaining.is_zero() && !shutdown.load(Ordering::Acquire) {
+        let slice = remaining.min(step);
+        if let Some(w) = watcher.as_mut() {
+            match w.wait_change(slice) {
+                Ok(true) => {
+                    if let Some(jitter) = machine.next_wake_jitter() {
+                        sleep_interruptible(jitter, shutdown);
+                    }
+                    machine.on_dir_event();
+                    return;
+                }
+                Ok(false) => {
+                    remaining = remaining.saturating_sub(slice);
+                }
+                Err(_) => {
+                    *watcher = None;
+                    sleep_interruptible(slice, shutdown);
+                    remaining = remaining.saturating_sub(slice);
+                }
+            }
+        } else {
+            sleep_interruptible(slice, shutdown);
+            remaining = remaining.saturating_sub(slice);
         }
     }
-    sleep_interruptible(Duration::from_millis(50), shutdown);
-    machine.on_dir_event();
 }
 
 fn sleep_interruptible(total: Duration, shutdown: &AtomicBool) {
@@ -1234,7 +1649,8 @@ fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
 ) -> Result<UnixStream, CtlError> {
-    let mut client = CtlClient::connect(socket_path, Duration::from_secs(2))?;
+    // Pre-build `hello` and `service.register` payloads BEFORE `connect(2)` so the mandatory
+    // frame #1 `hello` hits the kernel socket buffer immediately on connect.
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -1249,15 +1665,9 @@ fn connect_and_register(
             service_id: Some(SERVICE_ID.to_owned()),
         },
         capabilities: vec!["state".to_owned(), "streams".to_owned()],
-        features: vec![
-            FEATURE_SCM_RIGHTS.to_owned(),
-            FEATURE_INBAND_STREAMS.to_owned(),
-            FEATURE_RPC_CANCEL.to_owned(),
-        ],
+        features: vec![FEATURE_SCM_RIGHTS.to_owned()],
         required_features: Vec::new(),
     };
-    let _ = client.handshake(&hello)?;
-
     let reg = RegisterParams {
         service_id: SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1275,17 +1685,20 @@ fn connect_and_register(
             ));
         }
     };
+
+    let mut client = CtlClient::connect(socket_path, Duration::from_secs(2))?;
+    let _ = client.handshake(&hello)?;
     let _ = client.call("service.register", reg_map)?;
 
     // Publish initial immutable `StateTable` projection immediately upon registration / re-attach.
     if let Ok(mut guard) = service.lock() {
-        if let Ok(payload) = guard.build_state_projection() {
+        if let Ok((summary_state, payload)) = guard.build_state_projection() {
             let mut state_params = Map::new();
             state_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
             state_params.insert("key".into(), Value::String("overview".to_owned()));
             state_params.insert(
                 "summary_state".into(),
-                serde_json::to_value(SummaryState::Idle).unwrap_or(Value::String("idle".into())),
+                serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
             );
             state_params.insert("payload".into(), Value::Object(payload));
             let _ = client.call("state.publish", state_params);
@@ -1333,7 +1746,7 @@ fn serve_control_loop(
                 let expected_stream_id = params
                     .get("stream_id")
                     .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
+                    .and_then(|v| u32::try_from(v).ok())?;
                 let purpose = params
                     .get("purpose")
                     .and_then(Value::as_str)
@@ -1344,32 +1757,53 @@ fn serve_control_loop(
                     .and_then(Value::as_str)
                     .unwrap_or("socket");
 
-                if fd_kind_str != "socket" {
-                    continue;
-                }
-                let mut tag = [0u8; 4];
-                let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) else {
-                    return None;
-                };
-                if n != 4 {
-                    continue;
-                }
-                if let Some(exp_id) = expected_stream_id {
-                    if u32::from_be_bytes(tag) != exp_id {
-                        continue;
+                match fd_kind_str {
+                    "socket" => {
+                        let mut tag = [0u8; 4];
+                        let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
+                        else {
+                            return None;
+                        };
+                        if n != 4 || u32::from_be_bytes(tag) != expected_stream_id {
+                            return None;
+                        }
+                        if let Ok(guard) = service.lock() {
+                            let _ = guard.attach_stream_fd(&purpose, fd, true);
+                        }
                     }
-                }
-                if let Ok(guard) = service.lock() {
-                    let _ = guard.attach_stream_fd(&purpose, fd, true);
+                    "shm" => {
+                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS SHM FD so the control
+                        // stream never desynchronizes if an unexpected `shm` stream is routed here.
+                        let mut tag = [0u8; 4];
+                        if recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Shm).is_err() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {
-                let reply = handle_service_call(id, params, service);
-                if write_frame(stream, &reply, MAX_FRAME_BYTES).is_err() {
-                    return None;
+                let (reply, mutated_topic) = handle_service_call(id, params, service);
+                match write_frame(stream, &reply, MAX_FRAME_BYTES) {
+                    Ok(()) => {}
+                    Err(CtlError::FrameTooLarge { len, max }) => {
+                        let fallback = Envelope::ResErr {
+                            id,
+                            error: ErrorObject::new(
+                                ErrorCode::FrameTooLarge,
+                                format!("ptyd response ({len} B) exceeded max frame {max} B"),
+                            ),
+                        };
+                        if write_frame(stream, &fallback, MAX_FRAME_BYTES).is_err() {
+                            return None;
+                        }
+                    }
+                    Err(_) => return None,
                 }
-                // Best-effort refresh of read-only `StateTable` projection after mutating actions.
-                publish_state_notify(stream, service);
+                if let Some((topic, action_name)) = mutated_topic {
+                    emit_domain_event_notify(stream, topic, &action_name);
+                    publish_state_notify(stream, service);
+                }
             }
             Envelope::Req { id, method, .. } => {
                 let err = Envelope::ResErr {
@@ -1393,48 +1827,83 @@ fn handle_service_call(
     req_id: u64,
     params: Map<String, Value>,
     service: &Arc<Mutex<PtydService>>,
-) -> Envelope {
+) -> (Envelope, Option<(&'static str, String)>) {
     let parsed: Result<ForwardedServiceCallParams, _> =
         serde_json::from_value(Value::Object(params));
     let call = match parsed {
         Ok(c) => c,
         Err(err) => {
-            return Envelope::ResErr {
-                id: req_id,
-                error: ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    format!("invalid service.call params: {err}"),
-                ),
-            };
+            return (
+                Envelope::ResErr {
+                    id: req_id,
+                    error: ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid service.call params: {err}"),
+                    ),
+                },
+                None,
+            );
         }
     };
     if call.service_id != SERVICE_ID {
-        return Envelope::ResErr {
-            id: req_id,
-            error: ErrorObject::new(
-                ErrorCode::MethodNotFound,
-                format!("unexpected service_id '{}' routed to '{SERVICE_ID}'", call.service_id),
-            ),
-        };
+        return (
+            Envelope::ResErr {
+                id: req_id,
+                error: ErrorObject::new(
+                    ErrorCode::MethodNotFound,
+                    format!(
+                        "unexpected service_id '{}' routed to '{SERVICE_ID}'",
+                        call.service_id
+                    ),
+                ),
+            },
+            None,
+        );
     }
 
+    let action_name = call.action.clone();
     let outcome = match service.lock() {
         Ok(mut guard) => guard.dispatch_action(&call.action, call.arguments),
         Err(_) => Err(PtydError::LockPoisoned),
     };
     match outcome {
-        Ok(result) => Envelope::ResOk { id: req_id, result },
-        Err(err) => Envelope::ResErr {
-            id: req_id,
-            error: err.to_error_object(),
-        },
+        Ok(result) => {
+            let topic = mutation_event_topic(&action_name).map(|t| (t, action_name));
+            (Envelope::ResOk { id: req_id, result }, topic)
+        }
+        Err(err) => (
+            Envelope::ResErr {
+                id: req_id,
+                error: err.to_error_object(),
+            },
+            None,
+        ),
     }
 }
 
+fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) {
+    let mut payload = Map::new();
+    payload.insert("action".into(), Value::String(action.to_owned()));
+    let mut params = Map::new();
+    params.insert("topic".into(), Value::String(topic.to_owned()));
+    params.insert("source_service".into(), Value::String(SERVICE_ID.to_owned()));
+    params.insert("payload".into(), Value::Object(payload));
+    let _ = write_frame(
+        stream,
+        &Envelope::Notify {
+            method: "events.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params,
+        },
+        MAX_FRAME_BYTES,
+    );
+}
+
 fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
-    let payload = match service.lock() {
+    let (summary_state, payload) = match service.lock() {
         Ok(mut guard) => match guard.build_state_projection() {
-            Ok(p) => p,
+            Ok(pair) => pair,
             Err(_) => return,
         },
         Err(_) => return,
@@ -1442,6 +1911,10 @@ fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
     params.insert("key".into(), Value::String("overview".to_owned()));
+    params.insert(
+        "summary_state".into(),
+        serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
+    );
     params.insert("payload".into(), Value::Object(payload));
     let _ = write_frame(
         stream,

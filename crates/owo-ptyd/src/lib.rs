@@ -19,23 +19,25 @@ pub use db::{
     CachedArtifactRecord, DB_VERSIONS_FILENAME, DbError, DbVersionRecord, FolderDeleteReport,
     FolderRecord, Migration, MigrationOutcome, NewSessionRecord, PTYD_DB_FILENAME,
     PTYD_DB_SCHEMA_VERSION, PtydStore, RecoveryReport, SessionRecord, apply_migrations,
-    default_ptyd_data_dir, default_ptyd_db_path, lkg_path, pre_migration_backup_path,
-    ptyd_db_migrations, read_pragma_user_version, read_sqlite_header_user_version,
-    recover_from_lkg, restore_pre_migration_backup,
+    default_ptyd_data_dir, lkg_path, pre_migration_backup_path, ptyd_db_migrations,
+    read_pragma_user_version, read_sqlite_header_user_version, recover_from_lkg,
+    restore_pre_migration_backup, write_lkg_checkpoint,
 };
 pub use multibox::{
     ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook, AuthSwitchTier,
-    BoxLinkSnapshot, BoxLinkTracker, CommandOutput, CommandRunner, LinkState, MultiBoxError,
-    NoopAuthRotationHook, OFFLINE_FAILURE_THRESHOLD, SystemCommandRunner, TransportKind,
-    WAKE_GRACE_WINDOW_MS, build_handoff_resume_prompt, build_handoff_write_prompt,
-    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path, sha256_bytes,
-    sha256_file,
+    BoxLinkSnapshot, BoxLinkTracker, CommandOutput, CommandRunner, LinkState,
+    MAX_ARTIFACT_PULL_BYTES, MultiBoxError, NoopAuthRotationHook, OFFLINE_FAILURE_THRESHOLD,
+    SystemCommandRunner, TransportKind, WAKE_GRACE_WINDOW_MS, build_handoff_resume_prompt,
+    build_handoff_write_prompt, build_ssh_control_check_args, build_ssh_session_args,
+    build_ssm_session_args, prepare_handoff_markdown_path, sha256_bytes, validate_auth_label,
+    validate_ssh_target,
 };
 pub use pty::{LivePtySession, PtyError, PtyMetrics, PtySpawnConfig};
 pub use ring::{
-    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, ScrollbackRing, redact_log_chunk,
+    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, ScrollbackRing, count_logical_lines,
+    redact_log_chunk, tail_lines_slice,
 };
 pub use service::{
-    CreateSessionParams, PTY_STREAM_PURPOSE_PREFIX, PtydConfig, PtydDaemon, PtydError, PtydService,
-    SERVICE_ID, SessionView, build_ability_manifest,
+    CreateSessionParams, MAX_RPC_SCROLLBACK_BYTES, PTY_STREAM_PURPOSE_PREFIX, PtydConfig,
+    PtydDaemon, PtydError, PtydService, SERVICE_ID, SessionView, build_ability_manifest,
 };
