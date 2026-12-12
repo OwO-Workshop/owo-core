@@ -854,13 +854,18 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_c
     samples_ns.sort_unstable();
     let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
     let p99_us = samples_ns[(samples_ns.len() * 99) / 100] as f64 / 1_000.0;
+    let (p50_budget_us, p99_budget_us) = if cfg!(debug_assertions) {
+        (250.0, 1_000.0)
+    } else {
+        (50.0, 150.0)
+    };
     assert!(
-        p50_us < 50.0,
-        "zero-parse forwarding p50 {p50_us:.2}us exceeded 50us budget"
+        p50_us < p50_budget_us,
+        "zero-parse forwarding p50 {p50_us:.2}us exceeded {p50_budget_us:.0}us budget"
     );
     assert!(
-        p99_us < 150.0,
-        "zero-parse forwarding p99 {p99_us:.2}us exceeded 150us budget"
+        p99_us < p99_budget_us,
+        "zero-parse forwarding p99 {p99_us:.2}us exceeded {p99_budget_us:.0}us budget"
     );
 
     // Verify large nested payload preserves untouched `&RawValue` JSON verbatim.
