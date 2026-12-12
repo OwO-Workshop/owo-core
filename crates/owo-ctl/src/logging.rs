@@ -9,6 +9,7 @@
 //!   `~/Library/Logs/OwO/<service>.jsonl` with size-based rotation
 //! - Built-in `ADR-0002` key and value redaction
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -174,12 +175,12 @@ struct LogRecord<'a> {
     ts: String,
     level: LogLevel,
     service: &'a str,
-    target: &'a str,
-    event: &'a str,
+    target: Cow<'a, str>,
+    event: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    session_id: Option<&'a str>,
+    session_id: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<&'a str>,
+    request_id: Option<Cow<'a, str>>,
     fields: Map<String, Value>,
 }
 
@@ -369,16 +370,127 @@ pub fn parse_owo_log_env(raw: &str, service: &str) -> Option<LogLevel> {
     specific.or(fallback)
 }
 
-/// Redact sensitive keys and values recursively per `ADR-0002` (`policies/logging.md` §4).
+/// Minimum suffix length after `AKIA` to classify a token as an AWS access key ID
+/// (real IAM keys have 16 `[A-Z0-9]` chars; 12 catches synthetic keys without false positives on prose).
+const MIN_AWS_KEY_SUFFIX_LEN: usize = 12;
+
+/// Minimum base64url length for the `eyJ`-prefixed JWT header segment.
+const MIN_JWT_HEADER_LEN: usize = 6;
+
+/// Minimum base64url length for a JWT payload segment.
+const MIN_JWT_PAYLOAD_LEN: usize = 4;
+
+/// Strip ANSI/VT escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, and 8-bit C1 CSI)
+/// from `input` without panicking.
+#[must_use]
+pub fn strip_ansi(input: &str) -> String {
+    strip_ansi_cow(input).into_owned()
+}
+
+fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if !has_ansi_lead(bytes) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x1b {
+            if let Some(seg) = input.get(chunk_start..i) {
+                out.push_str(seg);
+            }
+            i = skip_esc_sequence(bytes, i);
+            chunk_start = i;
+        } else if b == 0xc2 && bytes.get(i + 1) == Some(&0x9b) {
+            if let Some(seg) = input.get(chunk_start..i) {
+                out.push_str(seg);
+            }
+            i = skip_csi_body(bytes, i + 2);
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(tail) = input.get(chunk_start..) {
+        out.push_str(tail);
+    }
+    Cow::Owned(out)
+}
+
+fn has_ansi_lead(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(idx, &b)| b == 0x1b || (b == 0xc2 && bytes.get(idx + 1) == Some(&0x9b)))
+}
+
+fn skip_esc_sequence(bytes: &[u8], esc_pos: usize) -> usize {
+    let next = esc_pos + 1;
+    let Some(&lead) = bytes.get(next) else {
+        return next;
+    };
+    match lead {
+        b'[' => skip_csi_body(bytes, next + 1),
+        b']' | b'P' | b'X' | b'^' | b'_' => skip_st_terminated(bytes, next + 1),
+        0x20..=0x2f => {
+            let mut i = next + 1;
+            while matches!(bytes.get(i), Some(0x20..=0x2f)) {
+                i += 1;
+            }
+            if matches!(bytes.get(i), Some(0x30..=0x7e)) {
+                i + 1
+            } else {
+                i
+            }
+        }
+        0x30..=0x7e => next + 1,
+        _ => next,
+    }
+}
+
+fn skip_csi_body(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(0x30..=0x3f)) {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(0x20..=0x2f)) {
+        i += 1;
+    }
+    if matches!(bytes.get(i), Some(0x40..=0x7e)) {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn skip_st_terminated(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x07 {
+            return i + 1;
+        }
+        if b == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+            return i + 2;
+        }
+        if b == 0xc2 && bytes.get(i + 1) == Some(&0x9c) {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Strip ANSI escapes and redact sensitive keys and values recursively per `ADR-0002`
+/// (`policies/logging.md` §4).
 #[must_use]
 pub fn redact_fields(fields: Map<String, Value>) -> Map<String, Value> {
     fields
         .into_iter()
         .map(|(k, v)| {
-            if is_sensitive_key(&k) {
-                (k, Value::String(REDACTED.to_owned()))
+            let clean_key = strip_ansi_cow(&k).into_owned();
+            if is_sensitive_key(&clean_key) {
+                (clean_key, Value::String(REDACTED.to_owned()))
             } else {
-                (k, redact_value(v))
+                (clean_key, redact_value(v))
             }
         })
         .collect()
@@ -387,10 +499,14 @@ pub fn redact_fields(fields: Map<String, Value>) -> Map<String, Value> {
 fn redact_value(val: Value) -> Value {
     match val {
         Value::String(s) => {
-            if is_sensitive_value(&s) {
+            let clean = strip_ansi_cow(&s);
+            if is_sensitive_value(&clean) {
                 Value::String(REDACTED.to_owned())
             } else {
-                Value::String(s)
+                match clean {
+                    Cow::Borrowed(_) => Value::String(s),
+                    Cow::Owned(stripped) => Value::String(stripped),
+                }
             }
         }
         Value::Array(items) => Value::Array(items.into_iter().map(redact_value).collect()),
@@ -426,6 +542,7 @@ fn is_sensitive_value(val: &str) -> bool {
         "-----BEGIN ",
         "ghp_",
         "gho_",
+        "github_pat_",
         "sk-ant-",
         "sk-proj-",
         "xoxb-",
@@ -435,9 +552,107 @@ fn is_sensitive_value(val: &str) -> bool {
         "xoxs-",
         "Bearer ",
     ];
-    SENSITIVE_PREFIXES
-        .iter()
-        .any(|needle| val.contains(needle))
+    SENSITIVE_PREFIXES.iter().any(|needle| val.contains(needle))
+        || contains_aws_access_key(val)
+        || contains_jwt(val)
+        || has_url_credentials(val)
+}
+
+fn contains_aws_access_key(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = val.get(offset..).and_then(|s| s.find("AKIA")) {
+        let start = offset + rel;
+        let prev_is_alnum = start
+            .checked_sub(1)
+            .and_then(|i| bytes.get(i))
+            .is_some_and(u8::is_ascii_alphanumeric);
+        if !prev_is_alnum {
+            let suffix_len = bytes.get(start + 4..).map_or(0, |tail| {
+                tail.iter()
+                    .take_while(|b| b.is_ascii_alphanumeric())
+                    .count()
+            });
+            if suffix_len >= MIN_AWS_KEY_SUFFIX_LEN {
+                return true;
+            }
+        }
+        offset = start + 4;
+    }
+    false
+}
+
+fn is_base64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn contains_jwt(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = val.get(offset..).and_then(|s| s.find("eyJ")) {
+        let start = offset + rel;
+        let prev_is_b64 = start
+            .checked_sub(1)
+            .and_then(|i| bytes.get(i))
+            .is_some_and(|&b| is_base64url_byte(b));
+        if !prev_is_b64
+            && let Some(tail) = bytes.get(start..)
+        {
+            let h_len = tail.iter().take_while(|&&b| is_base64url_byte(b)).count();
+            if h_len >= MIN_JWT_HEADER_LEN && tail.get(h_len) == Some(&b'.') {
+                let after_h = tail.get(h_len + 1..).unwrap_or_default();
+                let p_len = after_h.iter().take_while(|&&b| is_base64url_byte(b)).count();
+                if p_len >= MIN_JWT_PAYLOAD_LEN && after_h.get(p_len) == Some(&b'.') {
+                    let after_p = after_h.get(p_len + 1..).unwrap_or_default();
+                    let s_len = after_p.iter().take_while(|&&b| is_base64url_byte(b)).count();
+                    let payload_is_json_b64 =
+                        after_h.starts_with(b"eyJ") || after_h.starts_with(b"eyI");
+                    if s_len >= 1 || payload_is_json_b64 {
+                        return true;
+                    }
+                }
+            }
+        }
+        offset = start + 3;
+    }
+    false
+}
+
+fn is_url_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_authority_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b')' | b'>' | b',')
+}
+
+fn has_url_credentials(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = val.get(offset..).and_then(|s| s.find("://")) {
+        let sep = offset + rel;
+        let has_scheme = sep
+            .checked_sub(1)
+            .and_then(|i| bytes.get(i))
+            .is_some_and(|&b| is_url_scheme_char(b));
+        if has_scheme && let Some(after_scheme) = val.get(sep + 3..) {
+            let auth_end = after_scheme
+                .bytes()
+                .position(is_authority_terminator)
+                .unwrap_or(after_scheme.len());
+            if let Some(authority) = after_scheme.get(..auth_end)
+                && let Some((userinfo, host)) = authority.rsplit_once('@')
+                && !host.is_empty()
+                && let Some((_user, pass)) = userinfo.split_once(':')
+                && !pass.is_empty()
+            {
+                return true;
+            }
+        }
+        offset = sep + 3;
+    }
+    false
 }
 
 fn format_record_line(
@@ -453,10 +668,10 @@ fn format_record_line(
         ts: format_rfc3339_utc(now),
         level,
         service,
-        target,
-        event,
-        session_id: ctx.session_id,
-        request_id: ctx.request_id,
+        target: strip_ansi_cow(target),
+        event: strip_ansi_cow(event),
+        session_id: ctx.session_id.map(strip_ansi_cow),
+        request_id: ctx.request_id.map(strip_ansi_cow),
         fields: redact_fields(fields),
     };
     let mut json = serde_json::to_string(&record)
@@ -776,5 +991,170 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn strips_ansi_escape_sequences_before_jsonl_serialization() -> io::Result<()> {
+        assert_eq!(strip_ansi("plain text 🐱"), "plain text 🐱");
+        assert_eq!(strip_ansi("\x1b[31;1merror\x1b[0m: done"), "error: done");
+        assert_eq!(strip_ansi("\x1b[38;2;255;0;0mrgb\x1b[0m"), "rgb");
+        assert_eq!(
+            strip_ansi("\x1b]0;Window Title 🐱\x07ok"),
+            "ok"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(strip_ansi("\x1bP1$r0m\x1b\\after_dcs"), "after_dcs");
+        assert_eq!(strip_ansi("\x1b(Bascii\x1b7\x1b8"), "ascii");
+        assert_eq!(strip_ansi("trailing\x1b"), "trailing");
+        assert_eq!(strip_ansi("\u{009b}31mc1_csi\u{009b}0m"), "c1_csi");
+
+        let mut fields = Map::new();
+        fields.insert(
+            "\x1b[32mstatus\x1b[0m".into(),
+            Value::String("\x1b[31mfailed\x1b[0m".into()),
+        );
+        fields.insert(
+            "nested".into(),
+            Value::Array(vec![Value::String("\x1b]0;title\x07clean".into())]),
+        );
+        let line = format_record_line(
+            UNIX_EPOCH,
+            LogLevel::Warn,
+            "mux",
+            "\x1b[33mmux::tty\x1b[0m",
+            "\x1b[1mpty.output\x1b[0m",
+            LogContext {
+                session_id: Some("\x1b[36mses_1\x1b[0m"),
+                request_id: Some("\x1b[35mreq_1\x1b[0m"),
+            },
+            fields,
+        )?;
+        assert!(!line.contains('\x1b'), "raw ESC leaked into JSONL: {line}");
+        let parsed: Value = serde_json::from_str(line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        assert_eq!(parsed["target"], "mux::tty");
+        assert_eq!(parsed["event"], "pty.output");
+        assert_eq!(parsed["session_id"], "ses_1");
+        assert_eq!(parsed["request_id"], "req_1");
+        assert_eq!(parsed["fields"]["status"], "failed");
+        assert_eq!(parsed["fields"]["nested"][0], "clean");
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_github_pat_akia_jwt_and_url_credentials() {
+        let pat = ["github", "_pat_11ABCDEF0123456789_secret"].concat();
+        let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_embedded = format!("aws_id={}", ["AKIA", "0123456789ABCDEF"].concat());
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ]
+        .concat();
+        let jwt_embedded = format!("bearer failed: {jwt}");
+        let jwt_unsigned = ["eyJ", "hbGciOiJub25lIn0.", "eyJzdWIiOiIxIn0."].concat();
+        let url_https = ["https://", "alice", ":", "s3cr3t", "@api.example.com/v1"].concat();
+        let url_redis = ["redis://", ":topsecret", "@127.0.0.1:6379/0"].concat();
+        let url_ipv6 = ["https://", "u", ":", "p", "@[::1]:8080/health"].concat();
+        let url_multi = format!(
+            "redirect https://safe.example.com -> {}",
+            ["postgres://", "admin", ":", "p@ss", "@db.internal:5432/app"].concat()
+        );
+        let ansi_wrapped_secret = format!("\x1b[31m{}\x1b[0m", ["github", "_pat_ansi9999"].concat());
+        let ansi_split_secret = ["github", "\x1b[0m_pat_split1234"].concat();
+        let ansi_sensitive_key = "\x1b[31mapi_key\x1b[0m";
+
+        let mut fields = Map::new();
+        fields.insert("pat".into(), Value::String(pat));
+        fields.insert("aws".into(), Value::String(aws));
+        fields.insert("aws_embedded".into(), Value::String(aws_embedded));
+        fields.insert("jwt".into(), Value::String(jwt));
+        fields.insert("jwt_embedded".into(), Value::String(jwt_embedded));
+        fields.insert("jwt_unsigned".into(), Value::String(jwt_unsigned));
+        fields.insert("url_https".into(), Value::String(url_https));
+        fields.insert("url_redis".into(), Value::String(url_redis));
+        fields.insert("url_ipv6".into(), Value::String(url_ipv6));
+        fields.insert("url_multi".into(), Value::String(url_multi));
+        fields.insert("ansi_wrapped".into(), Value::String(ansi_wrapped_secret));
+        fields.insert("ansi_split".into(), Value::String(ansi_split_secret));
+        fields.insert(ansi_sensitive_key.into(), Value::String("plain".into()));
+
+        // Benign values that MUST NOT be falsely redacted.
+        fields.insert("country".into(), Value::String("SLOVAKIA".into()));
+        fields.insert("akia_doc".into(), Value::String("check AKIA prefix".into()));
+        fields.insert("eyj_word".into(), Value::String("hello eyJ world".into()));
+        fields.insert("eyj_one_dot".into(), Value::String("eyJfoo.bar".into()));
+        fields.insert("mailto".into(), Value::String("mailto:alice@example.com".into()));
+        fields.insert(
+            "plain_url".into(),
+            Value::String("https://example.com:8443/path?email=alice@example.com".into()),
+        );
+        fields.insert(
+            "path_colon_at".into(),
+            Value::String("https://example.com/a:b@c".into()),
+        );
+        fields.insert(
+            "ssh_user_only".into(),
+            Value::String("ssh://git@example.com/org/repo.git".into()),
+        );
+
+        let redacted = redact_fields(fields);
+
+        for secret_key in [
+            "pat",
+            "aws",
+            "aws_embedded",
+            "jwt",
+            "jwt_embedded",
+            "jwt_unsigned",
+            "url_https",
+            "url_redis",
+            "url_ipv6",
+            "url_multi",
+            "ansi_wrapped",
+            "ansi_split",
+            "api_key",
+        ] {
+            assert_eq!(
+                redacted.get(secret_key).and_then(Value::as_str),
+                Some(REDACTED),
+                "expected {secret_key} to be redacted"
+            );
+        }
+
+        assert_eq!(redacted.get("country").and_then(Value::as_str), Some("SLOVAKIA"));
+        assert_eq!(
+            redacted.get("akia_doc").and_then(Value::as_str),
+            Some("check AKIA prefix")
+        );
+        assert_eq!(
+            redacted.get("eyj_word").and_then(Value::as_str),
+            Some("hello eyJ world")
+        );
+        assert_eq!(
+            redacted.get("eyj_one_dot").and_then(Value::as_str),
+            Some("eyJfoo.bar")
+        );
+        assert_eq!(
+            redacted.get("mailto").and_then(Value::as_str),
+            Some("mailto:alice@example.com")
+        );
+        assert_eq!(
+            redacted.get("plain_url").and_then(Value::as_str),
+            Some("https://example.com:8443/path?email=alice@example.com")
+        );
+        assert_eq!(
+            redacted.get("path_colon_at").and_then(Value::as_str),
+            Some("https://example.com/a:b@c")
+        );
+        assert_eq!(
+            redacted.get("ssh_user_only").and_then(Value::as_str),
+            Some("ssh://git@example.com/org/repo.git")
+        );
     }
 }
