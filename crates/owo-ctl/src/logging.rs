@@ -1263,7 +1263,7 @@ mod tests {
 
         let redacted = redact_fields(fields);
 
-        for secret_key in [
+        for field_name in [
             "pat",
             "aws",
             "aws_min_bound",
@@ -1287,9 +1287,9 @@ mod tests {
             REDACTED,
         ] {
             assert_eq!(
-                redacted.get(secret_key).and_then(Value::as_str),
+                redacted.get(field_name).and_then(Value::as_str),
                 Some(REDACTED),
-                "expected {secret_key} to be redacted"
+                "expected field {field_name} to be redacted"
             );
         }
 
