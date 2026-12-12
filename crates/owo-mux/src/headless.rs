@@ -529,7 +529,7 @@ fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Resul
 /// Writes `bytes` atomically to `dest` with mode `0600` using a dirfd-pinned `openat`
 /// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) -> `fchmod(0600)` -> `fsync` -> `renameat`,
 /// rejecting ancestor/target symlinks and `.`/`..` segments fail-closed.
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8], nonce: u64) -> Result<(), RenderError> {
+pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(), RenderError> {
     let (parent, dest_cstr, _) = validate_capture_destination(dest)?;
     let dir_fd = open_dir_nofollow(&parent)?;
     check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
@@ -537,7 +537,7 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], nonce: u64) -> Result<(), Re
     let pid = std::process::id();
     let mut attempt = 0u32;
     let (tmp_cstr, mut file) = loop {
-        let tmp_name = format!(".owo-capture-{pid}-{nonce}-{attempt}.tmp");
+        let tmp_name = format!(".owo-capture-{pid}-{temp_seq}-{attempt}.tmp");
         let tmp_cstr = CString::new(tmp_name)
             .map_err(|_| RenderError::PathRejected("invalid temp file name".into()))?;
         // SAFETY: Creates a fresh exclusive `0600` temp file inside pinned `dir_fd`.
