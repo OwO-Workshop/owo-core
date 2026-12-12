@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "service_id": "hw",
+  "version": "2.0.0",
+  "name": "OwO Hardware Broker",
+  "description": "Zone B1 zero-network hardware broker for OwO Pad (VID 0x1209), OwO Terminal (VID 0x303A), 4-tier surface leases, headless capture/inject, and live simulator.",
+  "transport": "owod",
+  "launch": {
+    "bin_rel": "libexec/owo-hw-broker",
+    "label": "dev.owo.hw-broker",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": false,
+    "on_demand": true
+  },
+  "doctor": {
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "hw-broker-bin",
+        "kind": "path_exists",
+        "target_rel": "libexec/owo-hw-broker",
+        "fix_hint": "Install or rebuild libexec/owo-hw-broker from owo-core-v2."
+      }
+    ]
+  },
+  "settings_meta": {
+    "category": "Hardware",
+    "order": 40,
+    "x-owo-scope": "product",
+    "x-owo-widget": "toggle",
+    "properties": {
+      "hw.brightness": {
+        "type": "integer",
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "hw.burn_in_shift": {
+        "type": "boolean",
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "hw.sim_window": {
+        "type": "boolean",
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}

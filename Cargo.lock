@@ -107,7 +107,9 @@ dependencies = [
 name = "owo-hw-broker"
 version = "2.0.0"
 dependencies = [
+ "libc",
  "owo-ctl",
+ "owod",
  "serde",
  "serde_json",
 ]
