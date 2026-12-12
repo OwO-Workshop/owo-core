@@ -381,6 +381,8 @@ impl LogLaggedNotification {
         EventLaggedParams {
             dropped_count: self.dropped,
             next_seq: self.next_seq,
+            hub_epoch: None,
+            seq: None,
         }
     }
 }
