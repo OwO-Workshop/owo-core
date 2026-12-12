@@ -54,7 +54,7 @@ if [ "$(basename "$inferred_cargo_home")" = ".cargo" ]; then
   fi
 fi
 
-dev_cert="${OWO_DEV_CERT:-OwO Dev}"
+dev_cert="${OWO_DEV_CERT-OwO Dev}"
 if [ "$no_sign" -eq 0 ]; then
   command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
   [ -n "$dev_cert" ] || die "OWO_DEV_CERT is empty" "cannot codesign binaries with an empty identity." "set OWO_DEV_CERT or pass --no-sign."
@@ -72,10 +72,7 @@ fi
 
 build_output="$(cargo build --workspace --locked --bins --message-format=json-render-diagnostics)"
 
-bin_paths=()
-while IFS= read -r bin_path; do
-  [ -n "$bin_path" ] && bin_paths+=("$bin_path")
-done < <(
+parsed_bins="$(
   printf '%s\n' "$build_output" | python3 -c '
 import json, os, sys
 seen = []
@@ -94,7 +91,12 @@ for line in sys.stdin:
 for exe in sorted(seen):
     print(exe)
 '
-)
+)"
+
+bin_paths=()
+while IFS= read -r bin_path; do
+  [ -n "$bin_path" ] && bin_paths+=("$bin_path")
+done <<< "$parsed_bins"
 
 [ "${#bin_paths[@]}" -gt 0 ] || die "no workspace binaries built" "cargo build produced zero executable binary targets." "check Cargo.toml binary targets and retry."
 
