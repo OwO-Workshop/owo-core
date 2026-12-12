@@ -4,7 +4,10 @@
 //! Enforces Infinite-Loop Guardrail #1 structurally: `hw.draw` is strictly one-way output and
 //! never emits `hw.input.*` events.
 
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,15 +17,17 @@ use owo_ctl::{
     CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec, FEATURE_RPC_CANCEL,
     HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
     PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, PollInterest,
-    RegisterParams, RiskTier, StatePublishParams, SummaryState, SurfaceSpec, UptimeClock,
-    wait_ready, write_frame,
+    RegisterParams, RiskTier, ServiceCallParams, StatePublishParams, SummaryState, SurfaceSpec,
+    UptimeClock, wait_ready, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::cobs::{AssetUploadOutcome, DEFAULT_PSRAM_BUDGET_BYTES, PsramAssetCache};
+use crate::cobs::{
+    AssetUploadOutcome, DEFAULT_PSRAM_BUDGET_BYTES, PsramAssetCache, encode_draw_batch_cobs,
+};
 use crate::error::HwError;
-use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH, resolve_owo_home};
+use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH, Rgb565Framebuffer, resolve_owo_home};
 use crate::lease::{
     DisplayActiveState, LeaseAcquireParams, LeaseOwnerIdentity, LeaseTransition, SurfaceLease,
     SurfaceLeaseStack,
@@ -118,12 +123,11 @@ impl HwBrokerConfig {
     }
 }
 
-/// Parameters for `hw.lease_release`.
+/// Parameters for `hw.lease_release` (`owner_id` required to prevent cross-owner hijacking).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseReleaseParams {
     pub lease_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_id: Option<String>,
+    pub owner_id: String,
 }
 
 /// Parameters for `hw.draw`.
@@ -278,13 +282,13 @@ pub fn build_ability_manifest() -> AbilityManifest {
             cmd(
                 "capture",
                 "Capture the 600x450 RGB565 virtual hardware framebuffer as an atomic 0600 PNG.",
-                RiskTier::ReadOnly,
+                RiskTier::Write,
                 true,
             ),
             cmd(
                 "sim",
                 "Inspect or launch the live 600x450 virtual hardware simulator window.",
-                RiskTier::ReadOnly,
+                RiskTier::Write,
                 true,
             ),
         ],
@@ -311,13 +315,16 @@ pub fn build_ability_manifest() -> AbilityManifest {
 
 /// Core 100% buddy-blind and `display.mode`-blind hardware broker orchestrating:
 /// - independent `OwO Pad` (`VID 0x1209`) and `OwO Terminal` (`VID 0x303A`) actors,
-/// - 4-tier priority surface lease stack with shadow-buffer 0-RTT resume and `EVFILT_PROC`,
+/// - 4-tier priority surface lease stack with zero-copy 0-RTT shadow resume and `EVFILT_PROC`,
 /// - BLAKE3 PSRAM asset cache,
 /// - headless `hw.inject` / `hw.capture` and live `SimWindowBridge` frame synchronization.
 pub struct HwBroker {
     adapter_mode: AdapterMode,
+    virtual_pad: bool,
+    virtual_terminal: bool,
     clock: Arc<dyn Clock + Send + Sync>,
     clock_offset_ms: u64,
+    last_draw_mono_ms: u64,
     pad: PadActor,
     terminal: TerminalActor,
     leases: SurfaceLeaseStack,
@@ -326,6 +333,15 @@ pub struct HwBroker {
     socket_path: Option<PathBuf>,
     capture_seq: u64,
     sim_bridge: Option<Arc<SimWindowBridge>>,
+    launched_sim_child: Option<Child>,
+}
+
+impl Drop for HwBroker {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.launched_sim_child {
+            let _ = child.try_wait();
+        }
+    }
 }
 
 impl HwBroker {
@@ -363,12 +379,14 @@ impl HwBroker {
             config.live_os_proc_watch,
             now_ms,
         )?;
+        broker.virtual_pad = config.virtual_pad || config.sim_window;
+        broker.virtual_terminal = config.virtual_terminal || config.sim_window;
         broker.socket_path = config.socket_path;
         Ok(broker)
     }
 
     /// Constructs an [`HwBroker`] with explicit [`PadTransport`] and [`TerminalTransport`]
-    /// implementations (useful for testing Adapter 1 mock transports and Adapters 2/3 identically).
+    /// implementations.
     #[allow(clippy::too_many_arguments)]
     pub fn with_transports(
         adapter_mode: AdapterMode,
@@ -380,10 +398,16 @@ impl HwBroker {
         live_os_proc_watch: bool,
         connected_at_ms: u64,
     ) -> Result<Self, HwError> {
+        let virtual_pad = adapter_mode != AdapterMode::RealUsb && pad_transport.is_connected();
+        let virtual_terminal =
+            adapter_mode != AdapterMode::RealUsb && term_transport.is_connected();
         Ok(Self {
             adapter_mode,
+            virtual_pad,
+            virtual_terminal,
             clock,
             clock_offset_ms: 0,
+            last_draw_mono_ms: connected_at_ms,
             pad: PadActor::new(pad_transport),
             terminal: TerminalActor::new(term_transport, connected_at_ms),
             leases: SurfaceLeaseStack::new(live_os_proc_watch)?,
@@ -392,6 +416,7 @@ impl HwBroker {
             socket_path: None,
             capture_seq: 0,
             sim_bridge: None,
+            launched_sim_child: None,
         })
     }
 
@@ -415,11 +440,6 @@ impl HwBroker {
     }
 
     #[must_use]
-    pub const fn adapter_mode(&self) -> AdapterMode {
-        self.adapter_mode
-    }
-
-    #[must_use]
     pub const fn leases(&self) -> &SurfaceLeaseStack {
         &self.leases
     }
@@ -434,15 +454,23 @@ impl HwBroker {
         &self.terminal
     }
 
-    #[must_use]
-    pub const fn psram(&self) -> &PsramAssetCache {
-        &self.psram
-    }
-
     /// Builds the current `hw.display_active` state projection.
     #[must_use]
     pub fn display_active_state(&self) -> DisplayActiveState {
         self.leases.display_active_state()
+    }
+
+    /// Returns adaptive poll interval (`16 ms` active / `250 ms` completely idle).
+    #[must_use]
+    pub fn recommended_poll_timeout(&self) -> Duration {
+        if self.sim_bridge.is_some()
+            || self.pad.is_connected()
+            || self.leases.active_tier().is_some()
+        {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        }
     }
 
     /// Builds the full `hw.status` snapshot.
@@ -476,13 +504,17 @@ impl HwBroker {
     /// 1. Polls `EVFILT_PROC` for exited lease owners and releases their leases (0-RTT resume).
     /// 2. Sweeps expired `CLOCK_UPTIME_RAW` lease TTLs (0-RTT resume).
     /// 3. Flushes deferred `OwO Terminal` COBS packets once `250 ms` USB settle completes.
-    /// 4. Ticks `OwO Pad` Raw HID `0xFF60` heartbeat and drains pad / sim-window key events.
+    /// 4. Updates idle ±2px/60s burn-in shift, ticks `OwO Pad` Raw HID `0xFF60` heartbeat
+    ///    unconditionally (setting fallback flag when disconnected), and drains key events.
     pub fn tick(
         &mut self,
         proc_poll_timeout: Duration,
     ) -> Result<(bool, Vec<PadKeyEvent>), HwError> {
         let now = self.now_mono_ms();
         let mut state_dirty = false;
+
+        // Reap any exited launched simulator child cleanly.
+        self.reap_launched_sim_child();
 
         // 1. `EVFILT_PROC` owner exits.
         let exit_tr = self.leases.poll_exited_owners(proc_poll_timeout)?;
@@ -491,22 +523,28 @@ impl HwBroker {
         }
 
         // 2. `CLOCK_UPTIME_RAW` TTL sweep.
-        let exp_tr = self.leases.sweep_expired(now);
-        if self.apply_lease_transition(&exp_tr, now)? {
+        if self.sweep_expired_and_apply(now)? {
             state_dirty = true;
         }
 
-        // 3. Flush settled terminal queue.
+        // 3. Flush settled terminal queue & update idle ±2px/60s burn-in shift.
         let _ = self.terminal.flush_settled(now)?;
+        let idle_ms = now.saturating_sub(self.last_draw_mono_ms);
+        self.leases.update_active_burn_in_shift(idle_ms);
 
-        // 4. Pad heartbeat + sim window click forwarding + key polling.
-        if self.pad.is_connected() {
-            let _ = self.pad.tick_heartbeat(now);
+        // 4. Unconditional Pad heartbeat (sets firmware fallback flag on disconnect) + sim clicks.
+        if let Err(err) = self.pad.tick_heartbeat(now) {
+            if !matches!(err, HwError::DeviceOffline(_)) {
+                return Err(err);
+            }
         }
         if let Some(ref bridge) = self.sim_bridge {
-            let actions = bridge.drain_key_actions();
-            for action in actions {
-                let _ = self.pad.inject_key(action.key, action.pressed);
+            for action in bridge.drain_key_actions() {
+                if let Err(err) = self.pad.inject_key(action.key, action.pressed) {
+                    if !matches!(err, HwError::DeviceOffline(_)) {
+                        return Err(err);
+                    }
+                }
             }
         }
         let key_events = self.pad.poll_events(now)?;
@@ -522,27 +560,29 @@ impl HwBroker {
         Ok(tr)
     }
 
-    /// Acquires or renews a priority surface lease.
+    /// Acquires or renews a priority surface lease, first applying any pending TTL expiries so
+    /// 0-RTT terminal resumes and `hw.display_active` updates are never dropped.
     pub fn lease_acquire(
         &mut self,
         params: &LeaseAcquireParams,
     ) -> Result<(SurfaceLease, LeaseTransition), HwError> {
         let now = self.now_mono_ms();
+        let _ = self.sweep_expired_and_apply(now)?;
         let (lease, tr) = self.leases.acquire(params, now)?;
         let _ = self.apply_lease_transition(&tr, now)?;
         self.sync_sim_window_frame();
         Ok((lease, tr))
     }
 
-    /// Releases a held lease and resumes the next lower tier's shadow buffer in 0-RTT.
+    /// Releases a held lease (requiring matching `owner_id`) and resumes the next lower tier's
+    /// shadow buffer in 0-RTT.
     pub fn lease_release(
         &mut self,
         params: &LeaseReleaseParams,
     ) -> Result<LeaseTransition, HwError> {
         let now = self.now_mono_ms();
-        let tr = self
-            .leases
-            .release(&params.lease_id, params.owner_id.as_deref())?;
+        let _ = self.sweep_expired_and_apply(now)?;
+        let tr = self.leases.release(&params.lease_id, &params.owner_id)?;
         let _ = self.apply_lease_transition(&tr, now)?;
         Ok(tr)
     }
@@ -553,7 +593,7 @@ impl HwBroker {
             .upload_rgb565(params.width, params.height, params.pixels_rgb565)
     }
 
-    /// Executes `hw.draw` for a held lease.
+    /// Atomically validates, COBS-encodes (`< 2 KB`), rasterizes, and transmits `hw.draw`.
     ///
     /// **Infinite-Loop Guardrail #1:** Strictly one-way output — has zero path to emit
     /// `hw.input.*` events.
@@ -563,16 +603,23 @@ impl HwBroker {
                 "hw.draw commands array must not be empty".into(),
             ));
         }
-        for cmd in &params.commands {
-            cmd.validate()?;
-        }
         let now = self.now_mono_ms();
+        let _ = self.sweep_expired_and_apply(now)?;
+
+        // Pre-validate all commands (scale limits, cached BlitAsset digests) and `< 2 KB` COBS
+        // packet framing BEFORE mutating any framebuffer so failures leave zero torn state.
+        Rgb565Framebuffer::validate_cmds(&params.commands, &self.psram)?;
+        let encoded_packets = encode_draw_batch_cobs(&params.commands)?;
+
         let visible =
             self.leases
-                .apply_draw(&params.lease_id, &params.commands, &self.psram, now)?;
+                .apply_draw(&params.lease_id, &params.commands, &mut self.psram)?;
+        self.last_draw_mono_ms = now;
 
         let terminal_outcome = if visible {
-            let outcome = self.terminal.submit_draw_cmds(&params.commands, now)?;
+            let outcome = self
+                .terminal
+                .submit_encoded_packets(encoded_packets, now)?;
             self.sync_sim_window_frame();
             Some(outcome)
         } else {
@@ -607,29 +654,21 @@ impl HwBroker {
             match event {
                 InjectEvent::HardwareKey { key_id, pressed } => {
                     let key = PadKey::parse(key_id)?;
-                    self.pad.inject_key(key, *pressed)?;
-                    let now = self.now_mono_ms();
-                    emitted.extend(self.pad.poll_events(now)?);
+                    self.inject_pad_key(key, *pressed, &mut emitted)?;
                 }
                 InjectEvent::KeyDown { key, .. } => {
                     let pad_key = PadKey::parse(key)?;
-                    self.pad.inject_key(pad_key, true)?;
-                    let now = self.now_mono_ms();
-                    emitted.extend(self.pad.poll_events(now)?);
+                    self.inject_pad_key(pad_key, true, &mut emitted)?;
                 }
                 InjectEvent::KeyUp { key, .. } => {
                     let pad_key = PadKey::parse(key)?;
-                    self.pad.inject_key(pad_key, false)?;
-                    let now = self.now_mono_ms();
-                    emitted.extend(self.pad.poll_events(now)?);
+                    self.inject_pad_key(pad_key, false, &mut emitted)?;
                 }
                 InjectEvent::KeyTap { key, count, .. } => {
                     let pad_key = PadKey::parse(key)?;
                     for _ in 0..*count {
-                        self.pad.inject_key(pad_key, true)?;
-                        self.pad.inject_key(pad_key, false)?;
-                        let now = self.now_mono_ms();
-                        emitted.extend(self.pad.poll_events(now)?);
+                        self.inject_pad_key(pad_key, true, &mut emitted)?;
+                        self.inject_pad_key(pad_key, false, &mut emitted)?;
                     }
                 }
                 InjectEvent::PointerClick {
@@ -655,17 +694,14 @@ impl HwBroker {
                         })?,
                     };
                     for _ in 0..*count {
-                        self.pad.inject_key(pad_key, true)?;
-                        self.pad.inject_key(pad_key, false)?;
-                        let now = self.now_mono_ms();
-                        emitted.extend(self.pad.poll_events(now)?);
+                        self.inject_pad_key(pad_key, true, &mut emitted)?;
+                        self.inject_pad_key(pad_key, false, &mut emitted)?;
                     }
                 }
                 InjectEvent::AdvanceMs { ms } => {
                     let now = self.advance_ms(*ms);
                     advanced_ms = advanced_ms.saturating_add(*ms);
-                    let exp_tr = self.leases.sweep_expired(now);
-                    let _ = self.apply_lease_transition(&exp_tr, now)?;
+                    let _ = self.sweep_expired_and_apply(now)?;
                     let _ = self.terminal.flush_settled(now)?;
                 }
                 other => {
@@ -683,9 +719,23 @@ impl HwBroker {
         })
     }
 
+    fn inject_pad_key(
+        &mut self,
+        key: PadKey,
+        pressed: bool,
+        emitted: &mut Vec<PadKeyEvent>,
+    ) -> Result<(), HwError> {
+        self.pad.inject_key(key, pressed)?;
+        let now = self.now_mono_ms();
+        emitted.extend(self.pad.poll_events(now)?);
+        Ok(())
+    }
+
     /// Renders an atomic `0600` `600x450` RGB565 PNG capture into `~/.owo/global/captures/`
-    /// (or validated caller `out_path`) and returns a validated [`CaptureResult`].
+    /// (or validated `.png` caller `out_path`) and returns a validated [`CaptureResult`].
     pub fn capture(&mut self, req: &CaptureRequest) -> Result<CaptureResult, HwError> {
+        let now = self.now_mono_ms();
+        let _ = self.sweep_expired_and_apply(now)?;
         let owo_home = resolve_owo_home(self.owo_home.as_deref())?;
         self.capture_seq = self.capture_seq.saturating_add(1);
         self.leases
@@ -693,15 +743,18 @@ impl HwBroker {
             .capture_png(req, &owo_home, self.capture_seq)
     }
 
-    /// Returns live simulator status & geometry (`owo hw sim`), optionally spawning the
-    /// live AppKit `--sim-window` process when `launch == true` and no window is open yet.
-    pub fn sim_status_or_launch(&self, launch: bool) -> Result<SimStatusResult, HwError> {
+    /// Returns live simulator status & geometry (`owo hw sim`). When `launch == true` and no
+    /// window or launched child is active, spawns `owo-hw-broker --sim-window --sim-attach`
+    /// (reaping any exited child so zero zombies or conflicting `hw` registrations occur).
+    pub fn sim_status_or_launch(&mut self, launch: bool) -> Result<SimStatusResult, HwError> {
+        self.reap_launched_sim_child();
         let mut launched = false;
-        let mut launched_pid = None;
-        if launch && self.sim_bridge.is_none() {
+        let mut launched_pid = self.launched_sim_child.as_ref().map(Child::id);
+
+        if launch && self.sim_bridge.is_none() && self.launched_sim_child.is_none() {
             let exe = std::env::current_exe().map_err(HwError::Io)?;
             let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--sim-window");
+            cmd.arg("--sim-window").arg("--sim-attach");
             if let Some(ref sock) = self.socket_path {
                 cmd.arg("--socket").arg(sock);
             }
@@ -709,38 +762,21 @@ impl HwBroker {
                 cmd.arg("--owo-home").arg(home);
             }
             let child = cmd.spawn().map_err(HwError::Io)?;
-            launched = true;
             launched_pid = Some(child.id());
+            self.launched_sim_child = Some(child);
+            launched = true;
         }
+
         Ok(SimStatusResult {
             adapter_mode: self.adapter_mode.as_str().to_owned(),
-            sim_window_active: self.sim_bridge.is_some(),
+            sim_window_active: self.sim_bridge.is_some() || self.launched_sim_child.is_some(),
             launched,
             launched_pid,
-            virtual_pad: self.pad.is_connected()
-                && self.pad.adapter_name() != "real-usb-hid-0xff60",
-            virtual_terminal: self.terminal.is_connected()
-                && self.terminal.adapter_name() != "real-usb-cdc-0x303a",
+            virtual_pad: self.virtual_pad,
+            virtual_terminal: self.virtual_terminal,
             layout: SimWindowLayout::canonical(),
             launch_command: "owo-hw-broker --sim-window".to_owned(),
         })
-    }
-
-    /// Returns live simulator status & geometry (`owo hw sim`) without spawning a GUI window.
-    #[must_use]
-    pub fn sim_status(&self) -> SimStatusResult {
-        SimStatusResult {
-            adapter_mode: self.adapter_mode.as_str().to_owned(),
-            sim_window_active: self.sim_bridge.is_some(),
-            launched: false,
-            launched_pid: None,
-            virtual_pad: self.pad.is_connected()
-                && self.pad.adapter_name() != "real-usb-hid-0xff60",
-            virtual_terminal: self.terminal.is_connected()
-                && self.terminal.adapter_name() != "real-usb-cdc-0x303a",
-            layout: SimWindowLayout::canonical(),
-            launch_command: "owo-hw-broker --sim-window".to_owned(),
-        }
     }
 
     /// Dispatches one `service.call` action targeting `service_id = "hw"`.
@@ -777,7 +813,10 @@ impl HwBroker {
                 let params: LeaseReleaseParams = from_json_map(arguments, "hw.lease_release")?;
                 let tr = self.lease_release(&params)?;
                 let mut res = Map::new();
-                res.insert("released".into(), Value::Bool(!tr.released_lease_ids.is_empty()));
+                res.insert(
+                    "released".into(),
+                    Value::Bool(!tr.released_lease_ids.is_empty()),
+                );
                 res.insert(
                     "active_tier_changed".into(),
                     Value::Bool(tr.active_tier_changed),
@@ -845,10 +884,13 @@ impl HwBroker {
                     emitted_input_events: Vec::new(),
                 })
             }
-            other => Err(HwError::NotFound(format!(
-                "unknown hw action '{other}'"
-            ))),
+            other => Err(HwError::MethodNotFound(format!("unknown hw action '{other}'"))),
         }
+    }
+
+    fn sweep_expired_and_apply(&mut self, now_mono_ms: u64) -> Result<bool, HwError> {
+        let exp_tr = self.leases.sweep_expired(now_mono_ms);
+        self.apply_lease_transition(&exp_tr, now_mono_ms)
     }
 
     fn apply_lease_transition(
@@ -859,7 +901,7 @@ impl HwBroker {
         if !tr.active_tier_changed && tr.released_lease_ids.is_empty() {
             return Ok(false);
         }
-        if tr.shadow_resumed && !tr.resume_cmds.is_empty() {
+        if !tr.resume_cmds.is_empty() {
             let _ = self.terminal.submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
         }
         self.sync_sim_window_frame();
@@ -871,15 +913,23 @@ impl HwBroker {
             bridge.publish_rgba_frame(self.leases.live_framebuffer().to_rgba8());
         }
     }
+
+    fn reap_launched_sim_child(&mut self) {
+        if let Some(ref mut child) = self.launched_sim_child {
+            if let Ok(Some(_)) = child.try_wait() {
+                self.launched_sim_child = None;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Live outbound-only `owod.sock` service runner
+// Live outbound-only `owod.sock` service runner & `--sim-attach` client loop
 // ---------------------------------------------------------------------------
 
 /// Runs `owo-hw-broker` as an outbound-only `owod.sock` product service (`service_id = "hw"`),
 /// registering its `AbilityManifest`, publishing `hw.display_active`, forwarding `hw.input.key`,
-/// and answering `service.call` RPCs until `shutdown` is set or the socket closes.
+/// and answering `service.call` RPCs until `shutdown` is set or the peer closes cleanly.
 pub fn run_owod_service_loop(
     socket_path: &Path,
     broker: Arc<Mutex<HwBroker>>,
@@ -931,66 +981,69 @@ pub fn run_owod_service_loop(
     let reg_map = to_json_map(&reg)?;
     let _ = client.call("service.register", reg_map)?;
 
-    // Publish initial `hw.display_active` state synchronously so subscribers observe it immediately.
-    let initial_state = {
-        let guard = broker
-            .lock()
-            .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-        build_state_publish_params(&guard.display_active_state())?
-    };
-    let _ = client.call("state.publish", to_json_map(&initial_state)?)?;
-
     let max_frame_bytes = client.max_frame_bytes();
     let mut stream = client.into_inner();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    // Publish initial `hw.display_active` via one-way Notify to avoid any interleaved-frame race.
+    let mut last_published_state: Option<DisplayActiveState> = None;
+    {
+        let initial_snap = broker
+            .lock()
+            .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?
+            .display_active_state();
+        publish_display_state_if_changed(
+            &mut stream,
+            &initial_snap,
+            &mut last_published_state,
+            max_frame_bytes,
+        )?;
+    }
 
     while !shutdown.load(Ordering::Acquire) {
-        // Tick EVFILT_PROC, TTL expiry, USB settle flush, Pad heartbeat & sim clicks.
-        let (state_dirty, pad_events, state_snapshot) = {
+        let (pad_events, current_state, poll_timeout) = {
             let mut guard = broker
                 .lock()
                 .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            let (dirty, events) = guard.tick(Duration::ZERO)?;
-            let snap = if dirty {
-                Some(guard.display_active_state())
-            } else {
-                None
-            };
-            (dirty, events, snap)
+            let (_, events) = guard.tick(Duration::ZERO)?;
+            (
+                events,
+                guard.display_active_state(),
+                guard.recommended_poll_timeout(),
+            )
         };
 
-        if state_dirty {
-            if let Some(snap) = state_snapshot {
-                let publish = build_state_publish_params(&snap)?;
-                let notify = Envelope::Notify {
-                    method: "state.publish".to_owned(),
-                    seq: None,
-                    ts_ms: None,
-                    params: to_json_map(&publish)?,
-                };
-                write_frame(&mut stream, &notify, max_frame_bytes)?;
-            }
-        }
+        publish_display_state_if_changed(
+            &mut stream,
+            &current_state,
+            &mut last_published_state,
+            max_frame_bytes,
+        )?;
         for ev in pad_events {
             emit_pad_key_notify(&mut stream, &ev, max_frame_bytes)?;
         }
 
-        // Wait up to 16 ms (~60 Hz) for inbound `owod` frames (zero busy spin).
-        use std::os::fd::AsRawFd;
-        match wait_ready(
-            stream.as_raw_fd(),
-            PollInterest::Readable,
-            Duration::from_millis(16),
-        ) {
-            Ok(ready) if ready.readable || ready.hangup => {}
+        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
+            Ok(ready) if ready.readable => {}
+            Ok(ready) if ready.hangup => return Ok(()),
             Ok(_) => continue,
-            Err(_) => break,
+            Err(err) => return Err(HwError::Ctl(err)),
         }
 
         let env = match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
             Ok(e) => e,
-            Err(_) => break,
+            Err(CtlError::Io { ref source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(HwError::Ctl(err)),
         };
 
         match env {
@@ -1005,36 +1058,43 @@ pub fn run_owod_service_loop(
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    let arguments = params
-                        .get("arguments")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
+                    let arguments = match params.get("arguments") {
+                        None | Some(Value::Null) => Map::new(),
+                        Some(Value::Object(map)) => map.clone(),
+                        Some(_) => {
+                            let err = HwError::InvalidParams(
+                                "service.call arguments must be a JSON object".into(),
+                            );
+                            write_frame(
+                                &mut stream,
+                                &Envelope::ResErr {
+                                    id,
+                                    error: err.to_error_object(),
+                                },
+                                max_frame_bytes,
+                            )?;
+                            continue;
+                        }
+                    };
 
-                    let dispatch = {
+                    let (dispatch_res, post_state) = {
                         let mut guard = broker
                             .lock()
                             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
                         let res = guard.dispatch_action(&action, &arguments);
-                        let state_snap = match &res {
-                            Ok(out) if out.state_dirty => Some(guard.display_active_state()),
-                            _ => None,
-                        };
-                        (res, state_snap)
+                        (res, guard.display_active_state())
                     };
 
-                    match dispatch {
-                        (Ok(outcome), state_snap) => {
-                            if let Some(snap) = state_snap {
-                                let publish = build_state_publish_params(&snap)?;
-                                let notify = Envelope::Notify {
-                                    method: "state.publish".to_owned(),
-                                    seq: None,
-                                    ts_ms: None,
-                                    params: to_json_map(&publish)?,
-                                };
-                                write_frame(&mut stream, &notify, max_frame_bytes)?;
-                            }
+                    // Always publish state deltas — even if an action errored after sweeping an expired lease!
+                    publish_display_state_if_changed(
+                        &mut stream,
+                        &post_state,
+                        &mut last_published_state,
+                        max_frame_bytes,
+                    )?;
+
+                    match dispatch_res {
+                        Ok(outcome) => {
                             for ev in &outcome.emitted_input_events {
                                 emit_pad_key_notify(&mut stream, ev, max_frame_bytes)?;
                             }
@@ -1047,7 +1107,7 @@ pub fn run_owod_service_loop(
                                 max_frame_bytes,
                             )?;
                         }
-                        (Err(err), _) => {
+                        Err(err) => {
                             write_frame(
                                 &mut stream,
                                 &Envelope::ResErr {
@@ -1080,8 +1140,81 @@ pub fn run_owod_service_loop(
     Ok(())
 }
 
-fn build_state_publish_params(state: &DisplayActiveState) -> Result<StatePublishParams, HwError> {
-    Ok(StatePublishParams {
+/// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
+/// service over `owod.sock`: forwards `K1`/`K2`/`K3` button clicks via `service.call("hw", "inject")`
+/// without registering a duplicate `service_id = "hw"`.
+pub fn run_sim_attach_client_loop(
+    socket_path: &Path,
+    bridge: Arc<SimWindowBridge>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), HwError> {
+    let mut client = CtlClient::connect_with_policy(
+        socket_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("owo-hw-sim-attach-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+
+    while !shutdown.load(Ordering::Acquire) && !bridge.is_shutdown() {
+        let actions = bridge.drain_key_actions();
+        if !actions.is_empty() {
+            let events: Vec<InjectEvent> = actions
+                .into_iter()
+                .map(|a| InjectEvent::HardwareKey {
+                    key_id: a.key.as_str().to_owned(),
+                    pressed: a.pressed,
+                })
+                .collect();
+            let batch = InjectBatchParams {
+                surface: Some(HW_SERVICE_ID.to_owned()),
+                events,
+                extra: Map::new(),
+            };
+            let call = ServiceCallParams {
+                service_id: HW_SERVICE_ID.to_owned(),
+                action: "inject".to_owned(),
+                arguments: to_json_map(&batch)?,
+                timeout_ms: Some(2_000),
+                call_stack: Vec::new(),
+                deadline_unix_ms: None,
+                idempotency_key: None,
+                target_host: None,
+                approval_token: None,
+            };
+            let _ = client.call("service.call", to_json_map(&call)?)?;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+fn publish_display_state_if_changed<W: io::Write>(
+    stream: &mut W,
+    state: &DisplayActiveState,
+    last_published: &mut Option<DisplayActiveState>,
+    max_frame_bytes: usize,
+) -> Result<(), HwError> {
+    if last_published.as_ref() == Some(state) {
+        return Ok(());
+    }
+    let publish = StatePublishParams {
         service_id: HW_SERVICE_ID.to_owned(),
         key: STATE_KEY_DISPLAY_ACTIVE.to_owned(),
         summary_state: Some(if state.active {
@@ -1089,12 +1222,21 @@ fn build_state_publish_params(state: &DisplayActiveState) -> Result<StatePublish
         } else {
             SummaryState::Idle
         }),
-        payload: state.to_json_map()?,
+        payload: to_json_map(state)?,
         host_id: None,
-    })
+    };
+    let notify = Envelope::Notify {
+        method: "state.publish".to_owned(),
+        seq: None,
+        ts_ms: None,
+        params: to_json_map(&publish)?,
+    };
+    write_frame(stream, &notify, max_frame_bytes)?;
+    *last_published = Some(state.clone());
+    Ok(())
 }
 
-fn emit_pad_key_notify<W: std::io::Write>(
+fn emit_pad_key_notify<W: io::Write>(
     stream: &mut W,
     event: &PadKeyEvent,
     max_frame_bytes: usize,
@@ -1102,7 +1244,7 @@ fn emit_pad_key_notify<W: std::io::Write>(
     let emit = EventEmitParams {
         topic: EVENT_TOPIC_INPUT_KEY.to_owned(),
         source_service: HW_SERVICE_ID.to_owned(),
-        payload: event.to_json_map()?,
+        payload: to_json_map(event)?,
         hub_epoch: None,
         seq: None,
         origin_host: None,
@@ -1154,7 +1296,6 @@ pub fn run_headless_self_capture(
         live_os_proc_watch: false,
     };
     let mut broker = HwBroker::new(cfg, clock)?;
-    // Advance past the mandatory 250 ms USB settle window deterministically.
     let _ = broker.advance_ms(USB_SETTLE_DELAY_MS + 10);
 
     let pid = i32::try_from(std::process::id()).unwrap_or(1).max(1);
@@ -1174,7 +1315,6 @@ pub fn run_headless_self_capture(
     let text_hi = crate::hash::rgb8_to_rgb565(241, 245, 249);
     let text_dim = crate::hash::rgb8_to_rgb565(148, 163, 184);
 
-    // Upload a tiny 16x16 checkerboard sprite to verify BLAKE3 PSRAM BlitAsset in capture.
     let mut sprite = Vec::with_capacity(16 * 16);
     for y in 0..16u16 {
         for x in 0..16u16 {
@@ -1316,37 +1456,3 @@ pub fn run_headless_self_capture(
     };
     broker.capture(&req)
 }
-
-/// Deterministic manual clock usable in tests and headless CLI tools.
-#[derive(Debug)]
-pub struct ManualClock {
-    now_ms: std::sync::atomic::AtomicU64,
-}
-
-impl ManualClock {
-    #[must_use]
-    pub const fn new(initial_ms: u64) -> Self {
-        Self {
-            now_ms: std::sync::atomic::AtomicU64::new(initial_ms),
-        }
-    }
-
-    pub fn advance(&self, delta_ms: u64) -> u64 {
-        self.now_ms
-            .fetch_add(delta_ms, Ordering::AcqRel)
-            .saturating_add(delta_ms)
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::Acquire)
-    }
-
-    fn sleep(&self, duration: Duration) {
-        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        let _ = self.advance(ms);
-    }
-}
-
-

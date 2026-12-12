@@ -1,15 +1,14 @@
 //! 4-tier priority surface lease stack (`3 overlay > 2 interactive > 1 ambient > 0 fallback`),
-//! per-tier shadow buffers for 0-RTT resume, `CLOCK_UPTIME_RAW` TTL enforcement, and macOS
-//! `kqueue` `EVFILT_PROC` `NOTE_EXIT` owner monitoring stamped with `(owner_pid, pidversion)`.
+//! zero-copy per-tier shadow buffers for 0-RTT resume, `CLOCK_UPTIME_RAW` TTL enforcement,
+//! and macOS `kqueue` `EVFILT_PROC` `NOTE_EXIT` owner monitoring stamped with `(owner_pid, pidversion)`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use owo_ctl::{DrawCmd, set_fd_cloexec};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::cobs::PsramAssetCache;
 use crate::error::HwError;
@@ -20,6 +19,9 @@ pub const MAX_OVERLAY_TTL_MS: u64 = 60_000;
 
 /// Maximum renewable TTL permitted for Tiers `0..=2` leases (`1 h`).
 pub const MAX_LEASE_TTL_MS: u64 = 3_600_000;
+
+/// Maximum retained incremental `DrawCmd` entries per tier shadow log before compaction.
+const MAX_SHADOW_CMDS: usize = 512;
 
 /// Generic 4-tier priority surface lease level (`3 > 2 > 1 > 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -141,27 +143,13 @@ pub struct DisplayActiveState {
     pub shadow_resumes: u64,
 }
 
-impl DisplayActiveState {
-    /// Serializes this snapshot into a JSON object map suitable for `state.publish`.
-    pub fn to_json_map(&self) -> Result<Map<String, Value>, HwError> {
-        let val = serde_json::to_value(self).map_err(|err| {
-            HwError::InvalidParams(format!("serialize hw.display_active: {err}"))
-        })?;
-        match val {
-            Value::Object(map) => Ok(map),
-            _ => Err(HwError::InvalidParams(
-                "hw.display_active did not serialize to object".into(),
-            )),
-        }
-    }
-}
-
-/// Real macOS `kqueue` `EVFILT_PROC` (`NOTE_EXIT`) watcher with `pidversion` stamped in `udata`.
+/// Real macOS `kqueue` `EVFILT_PROC` (`NOTE_EXIT`) watcher tracking watched `(pid, pidversion)`
+/// tuples without overwriting earlier `pidversion` stamps on the same PID.
 #[derive(Debug)]
 pub struct LeaseProcWatcher {
     #[cfg(target_os = "macos")]
     kq_fd: OwnedFd,
-    watched: HashSet<LeaseOwnerIdentity>,
+    watched_by_pid: HashMap<i32, Vec<i32>>,
     live_os_watch: bool,
 }
 
@@ -180,14 +168,14 @@ impl LeaseProcWatcher {
             set_fd_cloexec(kq_fd.as_raw_fd())?;
             Ok(Self {
                 kq_fd,
-                watched: HashSet::new(),
+                watched_by_pid: HashMap::new(),
                 live_os_watch,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
-                watched: HashSet::new(),
+                watched_by_pid: HashMap::new(),
                 live_os_watch,
             })
         }
@@ -203,83 +191,106 @@ impl LeaseProcWatcher {
             )));
         }
         if !self.live_os_watch {
-            self.watched.insert(owner);
+            let versions = self.watched_by_pid.entry(owner.pid).or_default();
+            if !versions.contains(&owner.pidversion) {
+                versions.push(owner.pidversion);
+            }
             return Ok(true);
         }
 
         #[cfg(target_os = "macos")]
         {
-            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-            change.ident = owner.pid as libc::uintptr_t;
-            change.filter = libc::EVFILT_PROC;
-            change.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
-            change.fflags = libc::NOTE_EXIT;
-            // Opaque integer cookie storing `pidversion` (never dereferenced).
-            change.udata = (owner.pidversion as u32 as usize) as *mut libc::c_void;
+            // Only register a new kernel kevent when this PID is not already watched, so
+            // multiple pidversion stamps for the same PID never overwrite `udata`.
+            let already_armed = self
+                .watched_by_pid
+                .get(&owner.pid)
+                .is_some_and(|v| !v.is_empty());
+            if !already_armed {
+                let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+                change.ident = owner.pid as libc::uintptr_t;
+                change.filter = libc::EVFILT_PROC;
+                change.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
+                change.fflags = libc::NOTE_EXIT;
+                // Opaque integer cookie storing `pidversion` (never dereferenced).
+                change.udata = (owner.pidversion as u32 as usize) as *mut libc::c_void;
 
-            let changes = [change];
-            let mut empty_out: [libc::kevent; 0] = [];
-            let zero_ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: `changes` has len 1, `empty_out` has len 0, `zero_ts` is stack-allocated.
-            let rc = unsafe {
-                libc::kevent(
-                    self.kq_fd.as_raw_fd(),
-                    changes.as_ptr(),
-                    1,
-                    empty_out.as_mut_ptr(),
-                    0,
-                    &zero_ts,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(false);
+                let changes = [change];
+                let mut empty_out: [libc::kevent; 0] = [];
+                let zero_ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: `changes` has len 1, `empty_out` has len 0, `zero_ts` is stack-allocated.
+                let rc = unsafe {
+                    libc::kevent(
+                        self.kq_fd.as_raw_fd(),
+                        changes.as_ptr(),
+                        1,
+                        empty_out.as_mut_ptr(),
+                        0,
+                        &zero_ts,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        return Ok(false);
+                    }
+                    return Err(HwError::Io(err));
                 }
-                return Err(HwError::Io(err));
             }
-            self.watched.insert(owner);
+            let versions = self.watched_by_pid.entry(owner.pid).or_default();
+            if !versions.contains(&owner.pidversion) {
+                versions.push(owner.pidversion);
+            }
             Ok(true)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.watched.insert(owner);
+            let versions = self.watched_by_pid.entry(owner.pid).or_default();
+            if !versions.contains(&owner.pidversion) {
+                versions.push(owner.pidversion);
+            }
             Ok(true)
         }
     }
 
     /// Unwatches `owner` when no remaining leases belong to it.
     pub fn unwatch(&mut self, owner: LeaseOwnerIdentity) {
-        self.watched.remove(&owner);
-        #[cfg(target_os = "macos")]
-        if self.live_os_watch
-            && owner.pid > 0
-            && !self.watched.iter().any(|w| w.pid == owner.pid)
-        {
-            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-            change.ident = owner.pid as libc::uintptr_t;
-            change.filter = libc::EVFILT_PROC;
-            change.flags = libc::EV_DELETE;
-            let changes = [change];
-            let mut empty_out: [libc::kevent; 0] = [];
-            let zero_ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: Deleting an already-fired oneshot filter returns ENOENT (ignored).
-            let _ = unsafe {
-                libc::kevent(
-                    self.kq_fd.as_raw_fd(),
-                    changes.as_ptr(),
-                    1,
-                    empty_out.as_mut_ptr(),
-                    0,
-                    &zero_ts,
-                )
-            };
+        let mut remove_pid = false;
+        if let Some(versions) = self.watched_by_pid.get_mut(&owner.pid) {
+            versions.retain(|&v| v != owner.pidversion);
+            if versions.is_empty() {
+                remove_pid = true;
+            }
+        }
+        if remove_pid {
+            let _ = self.watched_by_pid.remove(&owner.pid);
+            #[cfg(target_os = "macos")]
+            if self.live_os_watch && owner.pid > 0 {
+                let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+                change.ident = owner.pid as libc::uintptr_t;
+                change.filter = libc::EVFILT_PROC;
+                change.flags = libc::EV_DELETE;
+                let changes = [change];
+                let mut empty_out: [libc::kevent; 0] = [];
+                let zero_ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: Deleting an already-fired oneshot filter returns ENOENT (ignored).
+                let _ = unsafe {
+                    libc::kevent(
+                        self.kq_fd.as_raw_fd(),
+                        changes.as_ptr(),
+                        1,
+                        empty_out.as_mut_ptr(),
+                        0,
+                        &zero_ts,
+                    )
+                };
+            }
         }
     }
 
@@ -322,10 +333,10 @@ impl LeaseProcWatcher {
                 for ev in &events[..count] {
                     if ev.filter == libc::EVFILT_PROC && (ev.fflags & libc::NOTE_EXIT) != 0 {
                         if let Ok(pid) = i32::try_from(ev.ident) {
-                            let pidversion = (ev.udata as usize as u32) as i32;
-                            let owner = LeaseOwnerIdentity::new(pid, pidversion);
-                            if self.watched.remove(&owner) {
-                                exited.push(owner);
+                            if let Some(versions) = self.watched_by_pid.remove(&pid) {
+                                for pv in versions {
+                                    exited.push(LeaseOwnerIdentity::new(pid, pv));
+                                }
                             }
                         }
                     }
@@ -349,12 +360,12 @@ struct TierSlot {
     has_drawn: bool,
 }
 
-/// Authoritative 4-tier priority surface lease stack with per-tier shadow buffers for 0-RTT
-/// resume, `CLOCK_UPTIME_RAW` TTL enforcement, and `EVFILT_PROC` owner tracking.
+/// Authoritative 4-tier priority surface lease stack with zero-copy per-tier shadow buffers
+/// for 0-RTT resume, `CLOCK_UPTIME_RAW` TTL enforcement, and `EVFILT_PROC` owner tracking.
 #[derive(Debug)]
 pub struct SurfaceLeaseStack {
     slots: [Option<TierSlot>; 4],
-    live_fb: Rgb565Framebuffer,
+    blank_fb: Rgb565Framebuffer,
     proc_watcher: LeaseProcWatcher,
     next_lease_seq: u64,
     frame_seq: u64,
@@ -362,12 +373,11 @@ pub struct SurfaceLeaseStack {
 }
 
 impl SurfaceLeaseStack {
-    /// Creates an empty 4-tier lease stack. Set `live_os_watch = true` in production daemons
-    /// (and real-PID `EVFILT_PROC` integration tests) or `false` for pure synthetic-PID unit tests.
+    /// Creates an empty 4-tier lease stack.
     pub fn new(live_os_watch: bool) -> Result<Self, HwError> {
         Ok(Self {
             slots: [None, None, None, None],
-            live_fb: Rgb565Framebuffer::default(),
+            blank_fb: Rgb565Framebuffer::default(),
             proc_watcher: LeaseProcWatcher::new(live_os_watch)?,
             next_lease_seq: 1,
             frame_seq: 0,
@@ -375,15 +385,22 @@ impl SurfaceLeaseStack {
         })
     }
 
-    /// Returns the currently visible framebuffer (`600x450` RGB565).
+    /// Returns a zero-copy reference to the currently visible `600x450` RGB565 framebuffer
+    /// (either the highest active tier's shadow buffer or `blank_fb`).
     #[must_use]
-    pub const fn live_framebuffer(&self) -> &Rgb565Framebuffer {
-        &self.live_fb
+    pub fn live_framebuffer(&self) -> &Rgb565Framebuffer {
+        self.active_tier()
+            .and_then(|t| self.slots[t.index()].as_ref())
+            .map_or(&self.blank_fb, |slot| &slot.shadow_fb)
     }
 
-    /// Mutable access to the live framebuffer (e.g., burn-in shift updates).
-    pub fn live_framebuffer_mut(&mut self) -> &mut Rgb565Framebuffer {
-        &mut self.live_fb
+    /// Updates the burn-in shift offset on the active framebuffer (when idle).
+    pub fn update_active_burn_in_shift(&mut self, idle_ms: u64) {
+        if let Some(tier) = self.active_tier() {
+            if let Some(slot) = self.slots[tier.index()].as_mut() {
+                slot.shadow_fb.update_burn_in_shift(idle_ms);
+            }
+        }
     }
 
     /// Returns the highest currently active tier, if any.
@@ -454,6 +471,7 @@ impl SurfaceLeaseStack {
     }
 
     /// Acquires or renews a lease at `params.tier` using monotonic `now_mono_ms`.
+    /// Callers should run [`Self::sweep_expired`] beforehand so expired transitions are never lost.
     pub fn acquire(
         &mut self,
         params: &LeaseAcquireParams,
@@ -487,9 +505,6 @@ impl SurfaceLeaseStack {
                 "audio_policy 'mute' is only permitted on tier 3 (overlay) leases".into(),
             ));
         }
-
-        // First expire any stale leases so a dead TTL never blocks a new acquisition.
-        let _ = self.sweep_expired(now_mono_ms);
 
         let owner = LeaseOwnerIdentity::new(params.owner_pid, params.pidversion);
         let prev_active = self.active_tier();
@@ -553,10 +568,12 @@ impl SurfaceLeaseStack {
 
         let new_active = self.active_tier();
         let active_tier_changed = new_active != prev_active;
-        if active_tier_changed && new_active == Some(tier) {
-            self.live_fb = Rgb565Framebuffer::default();
+        let resume_cmds = if active_tier_changed && new_active == Some(tier) {
             self.frame_seq = self.frame_seq.saturating_add(1);
-        }
+            vec![DrawCmd::Clear { color_rgb565: 0 }, DrawCmd::Present]
+        } else {
+            Vec::new()
+        };
 
         Ok((
             lease,
@@ -564,24 +581,21 @@ impl SurfaceLeaseStack {
                 active_tier_changed,
                 new_active_tier: new_active,
                 shadow_resumed: false,
-                resume_cmds: Vec::new(),
+                resume_cmds,
                 released_lease_ids: Vec::new(),
             },
         ))
     }
 
-    /// Applies `cmds` to the shadow buffer owned by `lease_id`. If that lease is currently the
-    /// highest active tier, immediately mirrors the rendered frame to `live_fb` and returns
-    /// `Ok(true)` (`visible == true`); otherwise updates only the tier's shadow buffer and returns
-    /// `Ok(false)`.
+    /// Atomically validates and applies `cmds` to the shadow buffer owned by `lease_id`.
+    /// Returns `Ok(true)` if that lease is the currently visible highest tier, `Ok(false)` if
+    /// it only updated its preempted shadow buffer.
     pub fn apply_draw(
         &mut self,
         lease_id: &str,
         cmds: &[DrawCmd],
-        assets: &PsramAssetCache,
-        now_mono_ms: u64,
+        assets: &mut PsramAssetCache,
     ) -> Result<bool, HwError> {
-        let _ = self.sweep_expired(now_mono_ms);
         let target_tier = self.find_lease_tier(lease_id).ok_or_else(|| {
             HwError::NotFound(format!("unknown or expired lease_id '{lease_id}'"))
         })?;
@@ -591,36 +605,42 @@ impl SurfaceLeaseStack {
             .as_mut()
             .ok_or_else(|| HwError::NotFound(format!("lease '{lease_id}' no longer active")))?;
 
-        let _ = slot.shadow_fb.apply_cmds(cmds, assets)?;
-        slot.shadow_cmds = cmds.to_vec();
+        slot.shadow_fb.apply_cmds(cmds, assets)?;
+
+        // Accumulate incremental draw history since the last `Clear` so 0-RTT hardware resume
+        // replays the complete scene rather than only the last partial update.
+        if let Some(last_clear_idx) = cmds
+            .iter()
+            .rposition(|c| matches!(c, DrawCmd::Clear { .. }))
+        {
+            slot.shadow_cmds = cmds[last_clear_idx..].to_vec();
+        } else if slot.shadow_cmds.len().saturating_add(cmds.len()) <= MAX_SHADOW_CMDS {
+            slot.shadow_cmds.extend_from_slice(cmds);
+        } else {
+            slot.shadow_cmds = cmds.to_vec();
+        }
         slot.has_drawn = true;
 
         let visible = active == Some(target_tier);
         if visible {
-            self.live_fb = slot.shadow_fb.clone();
             self.frame_seq = self.frame_seq.saturating_add(1);
         }
         Ok(visible)
     }
 
-    /// Releases a held lease by `lease_id` (optionally verifying `owner_id`) and triggers 0-RTT
-    /// shadow-buffer resume if the active tier stepped down to a lower held lease.
-    pub fn release(
-        &mut self,
-        lease_id: &str,
-        owner_id: Option<&str>,
-    ) -> Result<LeaseTransition, HwError> {
+    /// Releases a held lease by `lease_id` after verifying `owner_id` matches the holder,
+    /// triggering 0-RTT shadow-buffer resume if the active tier steps down.
+    pub fn release(&mut self, lease_id: &str, owner_id: &str) -> Result<LeaseTransition, HwError> {
+        validate_owner_id(owner_id)?;
         let tier = self
             .find_lease_tier(lease_id)
             .ok_or_else(|| HwError::NotFound(format!("unknown lease_id '{lease_id}'")))?;
-        if let Some(expected_owner) = owner_id {
-            if let Some(slot) = &self.slots[tier.index()] {
-                if slot.lease.owner_id != expected_owner {
-                    return Err(HwError::Forbidden(format!(
-                        "lease '{lease_id}' is owned by '{}', not '{expected_owner}'",
-                        slot.lease.owner_id
-                    )));
-                }
+        if let Some(slot) = &self.slots[tier.index()] {
+            if slot.lease.owner_id != owner_id {
+                return Err(HwError::Forbidden(format!(
+                    "lease '{lease_id}' is owned by '{}', not '{owner_id}'",
+                    slot.lease.owner_id
+                )));
             }
         }
 
@@ -658,45 +678,42 @@ impl SurfaceLeaseStack {
     /// Polls macOS `kqueue` `EVFILT_PROC` for exited lease owners and releases their leases.
     pub fn poll_exited_owners(&mut self, timeout: Duration) -> Result<LeaseTransition, HwError> {
         let exited = self.proc_watcher.poll_exited(timeout)?;
-        if exited.is_empty() {
-            return Ok(LeaseTransition {
+        Ok(self.release_owners(&exited, false))
+    }
+
+    /// Releases every lease matching exact `(owner.pid, owner.pidversion)` (PID-reuse safe).
+    pub fn handle_owner_exit(&mut self, owner: LeaseOwnerIdentity) -> LeaseTransition {
+        self.release_owners(&[owner], true)
+    }
+
+    fn release_owners(
+        &mut self,
+        owners: &[LeaseOwnerIdentity],
+        call_unwatch: bool,
+    ) -> LeaseTransition {
+        if owners.is_empty() {
+            return LeaseTransition {
                 active_tier_changed: false,
                 new_active_tier: self.active_tier(),
                 shadow_resumed: false,
                 resume_cmds: Vec::new(),
                 released_lease_ids: Vec::new(),
-            });
+            };
         }
-        let mut combined_released = Vec::new();
         let prev_active = self.active_tier();
-        for owner in exited {
+        let mut released_ids = Vec::new();
+        for &owner in owners {
             for slot_opt in &mut self.slots {
                 if let Some(slot) = slot_opt {
                     if slot.lease.owner == owner {
-                        combined_released.push(slot.lease.lease_id.clone());
+                        released_ids.push(slot.lease.lease_id.clone());
                         *slot_opt = None;
                     }
                 }
             }
-            self.proc_watcher.unwatch(owner);
-        }
-        Ok(self.finalize_transition(prev_active, combined_released))
-    }
-
-    /// Releases every lease matching exact `(owner.pid, owner.pidversion)` (PID-reuse safe).
-    pub fn handle_owner_exit(&mut self, owner: LeaseOwnerIdentity) -> LeaseTransition {
-        let prev_active = self.active_tier();
-        let mut released_ids = Vec::new();
-        for slot_opt in &mut self.slots {
-            if let Some(slot) = slot_opt {
-                if slot.lease.owner == owner {
-                    released_ids.push(slot.lease.lease_id.clone());
-                    *slot_opt = None;
-                }
+            if call_unwatch && !released_ids.is_empty() {
+                self.maybe_unwatch_owner(owner);
             }
-        }
-        if !released_ids.is_empty() {
-            self.maybe_unwatch_owner(owner);
         }
         self.finalize_transition(prev_active, released_ids)
     }
@@ -743,14 +760,17 @@ impl SurfaceLeaseStack {
         match new_active {
             Some(tier) => {
                 if let Some(slot) = &self.slots[tier.index()] {
-                    // 0-RTT shadow-buffer resume of the lower priority tier!
-                    self.live_fb = slot.shadow_fb.clone();
+                    // Zero-copy 0-RTT shadow-buffer resume of the lower priority tier!
                     self.frame_seq = self.frame_seq.saturating_add(1);
                     let shadow_resumed = slot.has_drawn;
                     if shadow_resumed {
                         self.shadow_resumes = self.shadow_resumes.saturating_add(1);
                     }
-                    let resume_cmds = slot.shadow_cmds.clone();
+                    let resume_cmds = if slot.shadow_cmds.is_empty() {
+                        vec![DrawCmd::Clear { color_rgb565: 0 }, DrawCmd::Present]
+                    } else {
+                        slot.shadow_cmds.clone()
+                    };
                     return LeaseTransition {
                         active_tier_changed: true,
                         new_active_tier: Some(tier),
@@ -761,8 +781,14 @@ impl SurfaceLeaseStack {
                 }
             }
             None => {
-                self.live_fb = Rgb565Framebuffer::default();
                 self.frame_seq = self.frame_seq.saturating_add(1);
+                return LeaseTransition {
+                    active_tier_changed: true,
+                    new_active_tier: None,
+                    shadow_resumed: false,
+                    resume_cmds: vec![DrawCmd::Clear { color_rgb565: 0 }, DrawCmd::Present],
+                    released_lease_ids,
+                };
             }
         }
 

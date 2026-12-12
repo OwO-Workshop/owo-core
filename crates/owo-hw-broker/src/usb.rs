@@ -11,9 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use owo_ctl::DrawCmd;
+use owo_ctl::{DrawCmd, PollInterest, wait_ready};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::cobs::{MAX_COBS_PACKET_BYTES, decode_draw_packet_cobs, encode_draw_batch_cobs};
 use crate::error::HwError;
@@ -48,20 +47,17 @@ pub const PAD_CHORD_WINDOW_MS: u64 = 60;
 /// Espressif ESP32-S3 USB Vendor ID for `OwO Terminal` (`CHARTER.md` §6).
 pub const USB_VID_OWO_TERMINAL: u16 = 0x303A;
 
-/// Mandatory USB CDC settle window (`250 ms`) after opening `OwO Terminal` (`CLOCK_UPTIME_RAW`).
-pub const USB_SETTLE_DELAY: Duration = Duration::from_millis(250);
-
-/// Mandatory USB CDC settle window in milliseconds.
+/// Mandatory USB CDC settle window in milliseconds (`250 ms`, `CLOCK_UPTIME_RAW`).
 pub const USB_SETTLE_DELAY_MS: u64 = 250;
 
 /// Target frame interval for 60 fps ceiling (`16 ms`, 30–60 fps streaming budget).
 pub const MIN_FRAME_INTERVAL_MS: u64 = 16;
 
-/// Target frame interval for 30 fps floor (`33 ms`).
-pub const TARGET_30FPS_INTERVAL_MS: u64 = 33;
-
 /// Maximum queued COBS packets buffered during the `250 ms` USB settle window.
 pub const MAX_SETTLE_QUEUE_PACKETS: usize = 64;
+
+/// Maximum `POLLOUT` retries on non-blocking USB CDC `EAGAIN` before failing the write.
+const MAX_CDC_EAGAIN_RETRIES: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Actor 1: Standalone `OwO Pad` (`VID 0x1209`, Raw HID `0xFF60` + Heartbeat)
@@ -132,7 +128,6 @@ impl PadKey {
 pub struct PadKeyReport {
     pub key: PadKey,
     pub pressed: bool,
-    pub key_mask: u8,
     pub firmware_fallback_active: bool,
 }
 
@@ -145,20 +140,6 @@ pub struct PadKeyEvent {
     pub chord: Option<Vec<String>>,
     pub timestamp_ms: u64,
     pub source: String,
-}
-
-impl PadKeyEvent {
-    /// Converts this event into a JSON object map for `events.emit("hw.input.key", ...)`.
-    pub fn to_json_map(&self) -> Result<Map<String, Value>, HwError> {
-        let val = serde_json::to_value(self)
-            .map_err(|err| HwError::InvalidParams(format!("serialize hw.input.key: {err}")))?;
-        match val {
-            Value::Object(map) => Ok(map),
-            _ => Err(HwError::InvalidParams(
-                "hw.input.key did not serialize to object".into(),
-            )),
-        }
-    }
 }
 
 /// Encodes a 64-byte Raw HID `0xFF60` Host->Pad heartbeat frame.
@@ -175,7 +156,7 @@ pub fn encode_pad_heartbeat_report(seq: u32, interval_ms: u16) -> [u8; RAW_HID_R
     report
 }
 
-/// Encodes a 64-byte Raw HID `0xFF60` Pad->Host key report (used by virtual pad & tests).
+/// Encodes a 64-byte Raw HID `0xFF60` Pad->Host key report.
 #[must_use]
 pub fn encode_pad_key_report(
     key: PadKey,
@@ -222,7 +203,6 @@ pub fn decode_pad_key_report(report: &[u8; RAW_HID_REPORT_LEN]) -> Result<PadKey
     Ok(PadKeyReport {
         key,
         pressed,
-        key_mask: report[5] & 0x07,
         firmware_fallback_active: report[6] != 0,
     })
 }
@@ -231,12 +211,6 @@ pub fn decode_pad_key_report(report: &[u8; RAW_HID_REPORT_LEN]) -> Result<PadKey
 pub trait PadTransport: Send {
     fn adapter_name(&self) -> &str;
     fn is_connected(&self) -> bool;
-    fn vid(&self) -> u16 {
-        USB_VID_OWO_PAD
-    }
-    fn usage_page(&self) -> u16 {
-        RAW_HID_USAGE_PAGE
-    }
     fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError>;
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError>;
     fn inject_key_report(&mut self, _report: [u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
@@ -246,28 +220,19 @@ pub trait PadTransport: Send {
     }
 }
 
-/// Adapter 1 real macOS USB HID transport stub/probe for `OwO Pad` (`VID 0x1209`, `0xFF60`).
+/// Adapter 1 real macOS USB HID transport for `OwO Pad` (`VID 0x1209`, Usage Page `0xFF60`).
 ///
-/// Discovers attached USB HID devices without network calls; stays cleanly `disconnected`
-/// when no physical `OwO Pad` is attached.
+/// shortcut: stays cleanly disconnected until physical RP2040 `VID 0x1209` hardware is
+/// available for IOKit `IOHIDManager` bring-up; upgrade when physical `OwO Pad` units arrive.
 #[derive(Debug, Default)]
 pub struct RealUsbPadTransport {
     connected: bool,
-    heartbeats_written: u64,
 }
 
 impl RealUsbPadTransport {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            connected: false,
-            heartbeats_written: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn heartbeats_written(&self) -> u64 {
-        self.heartbeats_written
+        Self { connected: false }
     }
 }
 
@@ -281,13 +246,9 @@ impl PadTransport for RealUsbPadTransport {
     }
 
     fn write_heartbeat(&mut self, _report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
-        if !self.connected {
-            return Err(HwError::DeviceOffline(
-                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
-            ));
-        }
-        self.heartbeats_written = self.heartbeats_written.saturating_add(1);
-        Ok(())
+        Err(HwError::DeviceOffline(
+            "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
+        ))
     }
 
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError> {
@@ -300,7 +261,6 @@ impl PadTransport for RealUsbPadTransport {
 pub struct VirtualPadTransport {
     connected: bool,
     inbound_reports: VecDeque<[u8; RAW_HID_REPORT_LEN]>,
-    sent_heartbeats: Vec<[u8; RAW_HID_REPORT_LEN]>,
     adapter_label: String,
 }
 
@@ -310,18 +270,8 @@ impl VirtualPadTransport {
         Self {
             connected: true,
             inbound_reports: VecDeque::new(),
-            sent_heartbeats: Vec::new(),
             adapter_label: adapter_label.into(),
         }
-    }
-
-    pub fn set_connected(&mut self, connected: bool) {
-        self.connected = connected;
-    }
-
-    #[must_use]
-    pub fn sent_heartbeats(&self) -> &[[u8; RAW_HID_REPORT_LEN]] {
-        &self.sent_heartbeats
     }
 }
 
@@ -334,16 +284,12 @@ impl PadTransport for VirtualPadTransport {
         self.connected
     }
 
-    fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+    fn write_heartbeat(&mut self, _report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
         if !self.connected {
             return Err(HwError::DeviceOffline(
                 "virtual OwO Pad is disconnected".into(),
             ));
         }
-        if self.sent_heartbeats.len() >= 128 {
-            self.sent_heartbeats.remove(0);
-        }
-        self.sent_heartbeats.push(*report);
         Ok(())
     }
 
@@ -401,11 +347,6 @@ impl PadActor {
     }
 
     #[must_use]
-    pub const fn pressed_mask(&self) -> u8 {
-        self.pressed_mask
-    }
-
-    #[must_use]
     pub const fn heartbeat_seq(&self) -> u32 {
         self.heartbeat_seq
     }
@@ -431,7 +372,8 @@ impl PadActor {
         }
     }
 
-    /// Sends a Raw HID `0xFF60` heartbeat if connected and due (`>= 500 ms` since last beat).
+    /// Sends a Raw HID `0xFF60` heartbeat if connected and due (`>= 500 ms` since last beat),
+    /// or marks `firmware_fallback_expected = true` whenever the pad is disconnected.
     pub fn tick_heartbeat(&mut self, now_mono_ms: u64) -> Result<bool, HwError> {
         if !self.transport.is_connected() {
             self.firmware_fallback_expected = true;
@@ -543,13 +485,14 @@ fn mask_to_key_names(mask: u8) -> Vec<String> {
 pub trait TerminalTransport: Send {
     fn adapter_name(&self) -> &str;
     fn is_connected(&self) -> bool;
-    fn vid(&self) -> u16 {
-        USB_VID_OWO_TERMINAL
-    }
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError>;
 }
 
 /// Real macOS POSIX USB CDC transport for `OwO Terminal` (`VID 0x303A`, `/dev/cu.usbmodem*`).
+///
+/// shortcut: `/dev/cu.usbmodem*` path discovery does not yet filter by IOKit USB VID `0x303A`
+/// and is not auto-opened at startup; upgrade with IOKit `IOServiceGetMatchingServices` when
+/// physical ESP32-S3 `OwO Terminal` hardware arrives.
 #[derive(Debug)]
 pub struct RealUsbTerminalTransport {
     device_path: Option<PathBuf>,
@@ -588,17 +531,20 @@ impl RealUsbTerminalTransport {
         paths
     }
 
-    /// Opens a USB CDC serial port with `O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC` and raw
-    /// `termios` 8N1 framing. Caller (`TerminalActor`) enforces the `250 ms` settle window before
-    /// sending any frame bytes.
+    /// Opens a USB CDC serial TTY with `O_RDWR | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`
+    /// and validates raw `termios` 8N1 (`CLOCAL | CREAD`, `B115200`) setup.
     pub fn open_serial_path(&mut self, path: &Path) -> Result<(), HwError> {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| HwError::InvalidParams("serial device path contains NUL byte".into()))?;
-        // SAFETY: `c_path` is NUL-terminated; opening a character device with `O_NOCTTY`.
+        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` prevents symlink traversal.
         let raw_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                libc::O_RDWR
+                    | libc::O_NOCTTY
+                    | libc::O_NONBLOCK
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
             )
         };
         if raw_fd < 0 {
@@ -607,12 +553,18 @@ impl RealUsbTerminalTransport {
         // SAFETY: `raw_fd >= 0` is newly opened and exclusively owned by `OwnedFd`.
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: `owned` is an open serial descriptor and `tio` is writable.
-        if unsafe { libc::tcgetattr(owned.as_raw_fd(), &raw mut tio) } == 0 {
-            // SAFETY: `cfmakeraw` configures raw 8N1 mode on stack `termios`.
-            unsafe { libc::cfmakeraw(&raw mut tio) };
-            // SAFETY: Applies raw termios immediately on the open descriptor.
-            let _ = unsafe { libc::tcsetattr(owned.as_raw_fd(), libc::TCSANOW, &raw const tio) };
+        // SAFETY: `owned` is open and `tio` is writable; fails closed if not a TTY.
+        if unsafe { libc::tcgetattr(owned.as_raw_fd(), &raw mut tio) } != 0 {
+            return Err(HwError::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: Configures raw 8N1 mode + CLOCAL/CREAD + 115200 baud on stack `termios`.
+        unsafe {
+            libc::cfmakeraw(&raw mut tio);
+            tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+            let _ = libc::cfsetspeed(&raw mut tio, libc::B115200);
+            if libc::tcsetattr(owned.as_raw_fd(), libc::TCSANOW, &raw const tio) != 0 {
+                return Err(HwError::Io(io::Error::last_os_error()));
+            }
         }
         self.device_path = Some(path.to_path_buf());
         self.fd = Some(owned);
@@ -647,6 +599,7 @@ impl TerminalTransport for RealUsbTerminalTransport {
             ));
         };
         let mut written = 0usize;
+        let mut eagain_retries = 0usize;
         while written < packet.len() {
             // SAFETY: `fd` is valid and `packet[written..]` is readable.
             let rc = unsafe {
@@ -660,6 +613,18 @@ impl TerminalTransport for RealUsbTerminalTransport {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock && eagain_retries < MAX_CDC_EAGAIN_RETRIES
+                {
+                    eagain_retries += 1;
+                    let ready = wait_ready(
+                        fd.as_raw_fd(),
+                        PollInterest::Writable,
+                        Duration::from_millis(50),
+                    )?;
+                    if ready.writable {
+                        continue;
+                    }
                 }
                 return Err(HwError::Io(err));
             }
@@ -680,8 +645,6 @@ impl TerminalTransport for RealUsbTerminalTransport {
 pub struct VirtualTerminalTransport {
     connected: bool,
     adapter_label: String,
-    packets_received: Vec<Vec<u8>>,
-    decoded_cmd_count: u64,
 }
 
 impl VirtualTerminalTransport {
@@ -690,23 +653,7 @@ impl VirtualTerminalTransport {
         Self {
             connected: true,
             adapter_label: adapter_label.into(),
-            packets_received: Vec::new(),
-            decoded_cmd_count: 0,
         }
-    }
-
-    pub fn set_connected(&mut self, connected: bool) {
-        self.connected = connected;
-    }
-
-    #[must_use]
-    pub fn packets_received(&self) -> &[Vec<u8>] {
-        &self.packets_received
-    }
-
-    #[must_use]
-    pub const fn decoded_cmd_count(&self) -> u64 {
-        self.decoded_cmd_count
     }
 }
 
@@ -726,12 +673,7 @@ impl TerminalTransport for VirtualTerminalTransport {
             ));
         }
         // Validate exact COBS decode + `< 2 KB` ceiling on every virtual transmission.
-        let cmds = decode_draw_packet_cobs(packet)?;
-        self.decoded_cmd_count = self.decoded_cmd_count.saturating_add(cmds.len() as u64);
-        if self.packets_received.len() >= 256 {
-            self.packets_received.remove(0);
-        }
-        self.packets_received.push(packet.to_vec());
+        let _ = decode_draw_packet_cobs(packet)?;
         Ok(())
     }
 }
@@ -749,20 +691,17 @@ pub struct TerminalSubmitOutcome {
 }
 
 /// Independent `OwO Terminal` actor enforcing `250 ms` `CLOCK_UPTIME_RAW` settle, `< 2 KB`
-/// COBS `DrawCmd` framing, and 30–60 fps pacing.
+/// COBS `DrawCmd` framing, and 30–60 fps pacing diagnostics.
 pub struct TerminalActor {
     transport: Box<dyn TerminalTransport>,
     connected_at_ms: Option<u64>,
     pending_settle_packets: VecDeque<Vec<u8>>,
     last_frame_tx_ms: Option<u64>,
     packets_sent: u64,
-    bytes_sent: u64,
-    frames_sent: u64,
 }
 
 impl TerminalActor {
-    /// Creates a new `OwO Terminal` actor. If `transport.is_connected()`, initializes the
-    /// mandatory `250 ms` settle timer starting at `connected_at_ms`.
+    /// Creates a new `OwO Terminal` actor, arming the `250 ms` settle timer if connected.
     #[must_use]
     pub fn new(transport: Box<dyn TerminalTransport>, connected_at_ms: u64) -> Self {
         let initial_conn = if transport.is_connected() {
@@ -776,8 +715,6 @@ impl TerminalActor {
             pending_settle_packets: VecDeque::new(),
             last_frame_tx_ms: None,
             packets_sent: 0,
-            bytes_sent: 0,
-            frames_sent: 0,
         }
     }
 
@@ -789,11 +726,6 @@ impl TerminalActor {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.transport.is_connected()
-    }
-
-    /// Marks the terminal as newly connected at `now_mono_ms`, arming the `250 ms` settle window.
-    pub fn on_connected(&mut self, now_mono_ms: u64) {
-        self.connected_at_ms = Some(now_mono_ms);
     }
 
     /// Returns remaining milliseconds in the mandatory `250 ms` USB settle window (`0` = settled).
@@ -816,21 +748,6 @@ impl TerminalActor {
         self.packets_sent
     }
 
-    #[must_use]
-    pub const fn bytes_sent(&self) -> u64 {
-        self.bytes_sent
-    }
-
-    #[must_use]
-    pub const fn frames_sent(&self) -> u64 {
-        self.frames_sent
-    }
-
-    #[must_use]
-    pub fn pending_settle_count(&self) -> usize {
-        self.pending_settle_packets.len()
-    }
-
     /// Flushes any COBS packets deferred during the `250 ms` settle window once settled.
     pub fn flush_settled(&mut self, now_mono_ms: u64) -> Result<usize, HwError> {
         if !self.is_settled(now_mono_ms) {
@@ -840,24 +757,31 @@ impl TerminalActor {
         while let Some(pkt) = self.pending_settle_packets.pop_front() {
             self.transport.write_cobs_packet(&pkt)?;
             self.packets_sent = self.packets_sent.saturating_add(1);
-            self.bytes_sent = self.bytes_sent.saturating_add(pkt.len() as u64);
             flushed += 1;
         }
         if flushed > 0 {
             self.last_frame_tx_ms = Some(now_mono_ms);
-            self.frames_sent = self.frames_sent.saturating_add(1);
         }
         Ok(flushed)
     }
 
-    /// Encodes `cmds` into `< 2 KB` COBS packets and either transmits immediately (if settled
-    /// and within the 30–60 fps budget) or queues them until the `250 ms` USB settle finishes.
+    /// Encodes `cmds` into `< 2 KB` COBS packets and submits them via [`Self::submit_encoded_packets`].
     pub fn submit_draw_cmds(
         &mut self,
         cmds: &[DrawCmd],
         now_mono_ms: u64,
     ) -> Result<TerminalSubmitOutcome, HwError> {
         let packets = encode_draw_batch_cobs(cmds)?;
+        self.submit_encoded_packets(packets, now_mono_ms)
+    }
+
+    /// Submits already-encoded `< 2 KB` COBS packets, deferring them if the `250 ms` USB settle
+    /// window is still active.
+    pub fn submit_encoded_packets(
+        &mut self,
+        packets: Vec<Vec<u8>>,
+        now_mono_ms: u64,
+    ) -> Result<TerminalSubmitOutcome, HwError> {
         let packets_encoded = packets.len();
         let bytes_encoded: usize = packets.iter().map(Vec::len).sum();
 
@@ -892,23 +816,20 @@ impl TerminalActor {
             });
         }
 
-        // Flush any previously deferred settle packets first.
-        let flushed = self.flush_settled(now_mono_ms)?;
-
-        // Check 60 fps pacing ceiling (`16 ms` min interval).
+        // Compute 60 fps pacing status BEFORE flushing deferred settle packets so the first
+        // post-settle frame is not falsely flagged as paced.
         let frame_paced = self
             .last_frame_tx_ms
             .is_some_and(|prev| now_mono_ms.saturating_sub(prev) < MIN_FRAME_INTERVAL_MS);
 
+        let flushed = self.flush_settled(now_mono_ms)?;
         let mut sent_now = flushed;
         for pkt in packets {
             self.transport.write_cobs_packet(&pkt)?;
             self.packets_sent = self.packets_sent.saturating_add(1);
-            self.bytes_sent = self.bytes_sent.saturating_add(pkt.len() as u64);
             sent_now += 1;
         }
         self.last_frame_tx_ms = Some(now_mono_ms);
-        self.frames_sent = self.frames_sent.saturating_add(1);
 
         Ok(TerminalSubmitOutcome {
             packets_encoded,
@@ -919,5 +840,35 @@ impl TerminalActor {
             settle_remaining_ms: 0,
             frame_paced,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn real_usb_cdc_transport_writes_complete_cobs_packet_over_pipe() -> Result<(), HwError> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe()`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(HwError::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are fresh pipe descriptors.
+        let mut reader = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fds[0]) });
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut transport = RealUsbTerminalTransport {
+            device_path: None,
+            fd: Some(writer),
+        };
+        let packets = encode_draw_batch_cobs(&[DrawCmd::Clear { color_rgb565: 0x07E0 }, DrawCmd::Present])?;
+        transport.write_cobs_packet(&packets[0])?;
+
+        let mut received = vec![0u8; packets[0].len()];
+        reader.read_exact(&mut received)?;
+        assert_eq!(received, packets[0]);
+        Ok(())
     }
 }

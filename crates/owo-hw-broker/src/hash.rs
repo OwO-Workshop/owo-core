@@ -496,8 +496,9 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         )));
     }
 
-    let raw_len = (row_bytes + 1)
-        .checked_mul(height as usize)
+    let raw_len = row_bytes
+        .checked_add(1)
+        .and_then(|r| r.checked_mul(height as usize))
         .ok_or_else(|| HwError::PngEncoding("scanline size overflow".into()))?;
     let mut raw = Vec::with_capacity(raw_len);
     for row in rgba.chunks_exact(row_bytes) {

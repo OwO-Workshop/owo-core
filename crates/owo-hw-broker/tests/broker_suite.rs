@@ -8,26 +8,50 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    CaptureRequest, CaptureResult, ClientIdentity, CtlClient, DrawCmd, EventSubscribeParams,
-    HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, ServiceCallParams,
-    StateGetParams,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CtlClient, DrawCmd,
+    EventSubscribeParams, HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole,
+    ServiceCallParams, StateGetParams,
 };
 use owo_hw_broker::{
     AdapterMode, AssetUploadParams, AudioPolicy, DISPLAY_HEIGHT, DISPLAY_WIDTH, DrawRequestParams,
     EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, HwBroker, HwBrokerConfig, LeaseAcquireParams,
     LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
-    ManualClock, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, PadActor, PadKey,
-    RAW_HID_USAGE_PAGE, RealUsbTerminalTransport, STATE_KEY_DISPLAY_ACTIVE, SimWindowBridge,
-    SimWindowLayout, TerminalActor, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, PadActor, PadKey, RAW_HID_USAGE_PAGE,
+    RealUsbTerminalTransport, STATE_KEY_DISPLAY_ACTIVE, SimWindowBridge, SimWindowLayout,
+    TerminalActor, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
     VirtualPadTransport, VirtualTerminalTransport, build_ability_manifest, compute_asset_blake3,
     encode_draw_batch_cobs, rgb8_to_rgb565, run_headless_self_capture, run_owod_service_loop,
-    sha256_hex,
+    run_sim_attach_client_loop, sha256_hex,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Debug)]
+struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    const fn new(initial_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_ms),
+        }
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::Acquire)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.now_ms.fetch_add(ms, Ordering::AcqRel);
+    }
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -437,10 +461,18 @@ fn four_tier_lease_priority_preemption_0rtt_shadow_resume_ttl_and_audio_mute() -
     })?;
     assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c3));
 
-    // Release Tier 3 -> 0-RTT shadow resume to Tier 2 (yellow) & unmutes audio!
+    // Release Tier 3 -> rejects wrong owner_id, then accepts matching owner_id -> 0-RTT resume!
+    assert!(
+        broker
+            .lease_release(&LeaseReleaseParams {
+                lease_id: l3.lease_id.clone(),
+                owner_id: "intruder".into(),
+            })
+            .is_err()
+    );
     let tr3 = broker.lease_release(&LeaseReleaseParams {
         lease_id: l3.lease_id,
-        owner_id: Some("tier3".into()),
+        owner_id: "tier3".into(),
     })?;
     assert!(tr3.shadow_resumed);
     assert_eq!(tr3.new_active_tier, Some(LeaseTier::Interactive));
@@ -571,9 +603,37 @@ fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_sym
     assert!(rects.iter().any(|r| r.id == "hw.pad.k2"));
     assert!(rects.iter().any(|r| r.id == "hw.pad.k3"));
 
-    // Reject path traversal (`..`), `.` segment, symlink destination, and symlink parent dir.
+    // Verify every pad rect returned by `hw.capture` hits cleanly in `hw.inject` (single geometry truth).
     let clock = Arc::new(ManualClock::new(0));
     let mut broker = HwBroker::new(HwBrokerConfig::headless_virtual(tmp.clone()), clock)?;
+    for pad_id in ["hw.pad.k1", "hw.pad.k2", "hw.pad.k3"] {
+        let rect = rects
+            .iter()
+            .find(|r| r.id == pad_id)
+            .ok_or("missing pad rect")?;
+        let click = broker.inject(&InjectBatchParams {
+            surface: Some("hw".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: rect.x + rect.width * 0.5,
+                y: rect.y + rect.height * 0.5,
+                button: Some("left".into()),
+                count: 1,
+                target_id: None,
+            }],
+            extra: Map::new(),
+        })?;
+        assert_eq!(click.events_emitted.len(), 2);
+    }
+
+    // Reject path traversal (`..`), `.` segment, non-.png path, symlink target, and symlink parent dir.
+    assert!(
+        broker
+            .capture(&CaptureRequest {
+                out_path: Some(format!("{}/not-a-png.txt", tmp.display())),
+                ..CaptureRequest::default()
+            })
+            .is_err()
+    );
 
     assert!(
         broker
@@ -973,7 +1033,8 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         "expected >= 4 hw.input.key events replayed from live owod EventBus, observed {observed_bus_events}"
     );
 
-    // 6. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata.
+    // 6. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata
+    //    and `run_sim_attach_client_loop` forwards K2 clicks through `owod` without Conflict!
     let sim_res = call_hw(&mut client, "sim", Map::new())?;
     assert_eq!(
         sim_res.get("sim_window_active").and_then(Value::as_bool),
@@ -984,10 +1045,149 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         Some("sim_window")
     );
 
+    let attach_bridge = Arc::new(SimWindowBridge::new());
+    let attach_shutdown = Arc::new(AtomicBool::new(false));
+    let attach_sock = sock_path.clone();
+    let attach_b = Arc::clone(&attach_bridge);
+    let attach_s = Arc::clone(&attach_shutdown);
+    let attach_thread = thread::spawn(move || {
+        let _ = run_sim_attach_client_loop(&attach_sock, attach_b, attach_s);
+    });
+    let count_before_attach = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pad()
+        .events_emitted();
+    attach_bridge.push_key_click(PadKey::K2);
+    let mut attach_delivered = false;
+    for _ in 0..30 {
+        let count_now = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted();
+        if count_now >= count_before_attach + 2 {
+            attach_delivered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    attach_shutdown.store(true, Ordering::Release);
+    let _ = attach_thread.join();
+    assert!(
+        attach_delivered,
+        "--sim-attach client must forward K2 clicks through owod without Conflict"
+    );
+
     shutdown.store(true, Ordering::Release);
     drop(client);
     let _ = svc_thread.join();
     server.stop();
+    Ok(())
+}
+
+#[test]
+fn atomic_draw_rollback_and_incremental_shadow_resume_preserve_consistency() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    let bg = rgb8_to_rgb565(10, 20, 30);
+    let fg = rgb8_to_rgb565(250, 250, 250);
+    let (l0, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 0,
+        owner_id: "t0".into(),
+        owner_pid: 5000,
+        pidversion: 1,
+        ttl_ms: 30_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    // Call 1: Clear + FillRect.
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id.clone(),
+        commands: vec![
+            DrawCmd::Clear { color_rgb565: bg },
+            DrawCmd::FillRect {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20,
+                color_rgb565: fg,
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+    // Call 2: Incremental DrawText without Clear.
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id.clone(),
+        commands: vec![
+            DrawCmd::DrawText {
+                x: 40,
+                y: 10,
+                text: "OK".into(),
+                color_rgb565: fg,
+                scale: Some(1),
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+
+    // Failing mid-batch BlitAsset must NOT mutate framebuffer (Clear(0) rolled back atomically!).
+    let bad_draw = broker.draw(&DrawRequestParams {
+        lease_id: l0.lease_id.clone(),
+        commands: vec![
+            DrawCmd::Clear { color_rgb565: 0 },
+            DrawCmd::BlitAsset {
+                asset_blake3: "a".repeat(64),
+                x: 0,
+                y: 0,
+                src_x: None,
+                src_y: None,
+                width: None,
+                height: None,
+            },
+        ],
+    });
+    assert!(bad_draw.is_err());
+    assert_eq!(broker.leases().live_framebuffer().pixel_at(15, 15), Some(fg));
+
+    // Preempt with Tier 3, then release Tier 3 -> resume_cmds MUST replay BOTH Clear+FillRect AND DrawText!
+    let (l3, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 3,
+        owner_id: "t3".into(),
+        owner_pid: 5003,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Mute,
+    })?;
+    let tr = broker.lease_release(&LeaseReleaseParams {
+        lease_id: l3.lease_id,
+        owner_id: "t3".into(),
+    })?;
+    assert!(tr.shadow_resumed);
+    assert!(
+        tr.resume_cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::Clear { .. })),
+        "incremental shadow resume must retain Clear"
+    );
+    assert!(
+        tr.resume_cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::DrawText { .. })),
+        "incremental shadow resume must retain incremental DrawText"
+    );
     Ok(())
 }
 

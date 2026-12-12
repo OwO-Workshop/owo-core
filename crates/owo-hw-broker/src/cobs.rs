@@ -30,17 +30,40 @@ const BLIT_FLAG_SRC_X: u8 = 1 << 0;
 const BLIT_FLAG_SRC_Y: u8 = 1 << 1;
 const BLIT_FLAG_WIDTH: u8 = 1 << 2;
 const BLIT_FLAG_HEIGHT: u8 = 1 << 3;
+const BLIT_FLAG_KNOWN_MASK: u8 =
+    BLIT_FLAG_SRC_X | BLIT_FLAG_SRC_Y | BLIT_FLAG_WIDTH | BLIT_FLAG_HEIGHT;
 
-/// Encodes `input` using Consistent Overhead Byte Stuffing (COBS) with a trailing `0x00`
-/// packet delimiter. The encoded bytes before the final delimiter contain zero `0x00` bytes.
+/// Computes the exact byte length of `cobs_encode(input)` without allocating.
+#[must_use]
+pub fn cobs_encoded_len(input: &[u8]) -> usize {
+    let mut len = 1usize; // initial code byte
+    let mut run = 1u8;
+    for (idx, &byte) in input.iter().enumerate() {
+        if byte == 0 {
+            len += 1;
+            run = 1;
+        } else {
+            len += 1;
+            run += 1;
+            if run == 0xFF && idx + 1 < input.len() {
+                len += 1;
+                run = 1;
+            }
+        }
+    }
+    len + 1 // trailing 0x00 delimiter
+}
+
+/// Encodes `input` using canonical Consistent Overhead Byte Stuffing (COBS) with a trailing
+/// `0x00` packet delimiter. Encoded bytes before the final delimiter contain zero `0x00` bytes.
 #[must_use]
 pub fn cobs_encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + (input.len() / 254) + 2);
+    let mut out = Vec::with_capacity(cobs_encoded_len(input));
     let mut code_idx = 0usize;
     out.push(0u8);
     let mut code = 1u8;
 
-    for &byte in input {
+    for (idx, &byte) in input.iter().enumerate() {
         if byte == 0 {
             out[code_idx] = code;
             code_idx = out.len();
@@ -49,7 +72,7 @@ pub fn cobs_encode(input: &[u8]) -> Vec<u8> {
         } else {
             out.push(byte);
             code += 1;
-            if code == 0xFF {
+            if code == 0xFF && idx + 1 < input.len() {
                 out[code_idx] = code;
                 code_idx = out.len();
                 out.push(0u8);
@@ -221,10 +244,8 @@ fn encode_single_draw_cmd(cmd: &DrawCmd, buf: &mut Vec<u8>) -> Result<(), HwErro
     Ok(())
 }
 
-/// Encodes `cmds` into one or more `< 2 KB` (`< 2048` bytes) COBS-framed USB packets.
-///
-/// Fails closed with [`HwError::PacketTooLarge`] if any single command exceeds the strict
-/// `< 2048 B` packet ceiling.
+/// Encodes `cmds` into one or more `< 2 KB` (`< 2048` bytes) COBS-framed USB packets in O(N)
+/// time with zero intermediate COBS buffers.
 pub fn encode_draw_batch_cobs(cmds: &[DrawCmd]) -> Result<Vec<Vec<u8>>, HwError> {
     if cmds.is_empty() {
         return Err(HwError::InvalidParams(
@@ -233,64 +254,51 @@ pub fn encode_draw_batch_cobs(cmds: &[DrawCmd]) -> Result<Vec<Vec<u8>>, HwError>
     }
 
     let mut packets = Vec::new();
-    let mut current_raw = vec![DRAW_WIRE_VERSION, 0u8];
+    let mut current_raw = Vec::with_capacity(MAX_COBS_PACKET_BYTES);
+    current_raw.push(DRAW_WIRE_VERSION);
+    current_raw.push(0u8);
     let mut current_count = 0u8;
 
+    let mut cmd_scratch = Vec::with_capacity(64);
     for cmd in cmds {
-        let mut cmd_bytes = Vec::with_capacity(64);
-        encode_single_draw_cmd(cmd, &mut cmd_bytes)?;
+        cmd_scratch.clear();
+        encode_single_draw_cmd(cmd, &mut cmd_scratch)?;
 
-        // Verify the single command itself fits inside `< 2048` bytes when COBS-framed.
-        let mut solo_raw = Vec::with_capacity(2 + cmd_bytes.len());
-        solo_raw.push(DRAW_WIRE_VERSION);
-        solo_raw.push(1);
-        solo_raw.extend_from_slice(&cmd_bytes);
-        let solo_cobs = cobs_encode(&solo_raw);
-        if solo_cobs.len() >= MAX_COBS_PACKET_BYTES {
+        let prev_len = current_raw.len();
+        current_raw.extend_from_slice(&cmd_scratch);
+        current_raw[1] = current_count.saturating_add(1);
+
+        let fits_current = current_count < u8::MAX && cobs_encoded_len(&current_raw) < MAX_COBS_PACKET_BYTES;
+        if fits_current {
+            current_count += 1;
+            continue;
+        }
+
+        // Flush previous packet if it already held commands, then start a fresh packet.
+        if current_count > 0 {
+            current_raw.truncate(prev_len);
+            current_raw[1] = current_count;
+            packets.push(cobs_encode(&current_raw));
+
+            current_raw.clear();
+            current_raw.push(DRAW_WIRE_VERSION);
+            current_raw.push(1);
+            current_raw.extend_from_slice(&cmd_scratch);
+            current_count = 1;
+        }
+
+        let solo_len = cobs_encoded_len(&current_raw);
+        if solo_len >= MAX_COBS_PACKET_BYTES {
             return Err(HwError::PacketTooLarge {
-                actual: solo_cobs.len(),
+                actual: solo_len,
                 limit: MAX_COBS_PACKET_BYTES - 1,
             });
         }
-
-        // Try appending to the current packet; flush if full or count hits u8::MAX.
-        if current_count > 0 {
-            let mut candidate = Vec::with_capacity(current_raw.len() + cmd_bytes.len());
-            candidate.extend_from_slice(&current_raw);
-            candidate.extend_from_slice(&cmd_bytes);
-            candidate[1] = current_count.saturating_add(1);
-            let candidate_cobs = cobs_encode(&candidate);
-            if current_count == u8::MAX || candidate_cobs.len() >= MAX_COBS_PACKET_BYTES {
-                current_raw[1] = current_count;
-                let pkt = cobs_encode(&current_raw);
-                if pkt.len() >= MAX_COBS_PACKET_BYTES {
-                    return Err(HwError::PacketTooLarge {
-                        actual: pkt.len(),
-                        limit: MAX_COBS_PACKET_BYTES - 1,
-                    });
-                }
-                packets.push(pkt);
-                current_raw.clear();
-                current_raw.push(DRAW_WIRE_VERSION);
-                current_raw.push(0);
-                current_count = 0;
-            }
-        }
-
-        current_raw.extend_from_slice(&cmd_bytes);
-        current_count += 1;
     }
 
     if current_count > 0 {
         current_raw[1] = current_count;
-        let pkt = cobs_encode(&current_raw);
-        if pkt.len() >= MAX_COBS_PACKET_BYTES {
-            return Err(HwError::PacketTooLarge {
-                actual: pkt.len(),
-                limit: MAX_COBS_PACKET_BYTES - 1,
-            });
-        }
-        packets.push(pkt);
+        packets.push(cobs_encode(&current_raw));
     }
 
     Ok(packets)
@@ -317,6 +325,11 @@ pub fn decode_draw_packet_cobs(packet: &[u8]) -> Result<Vec<DrawCmd>, HwError> {
         )));
     }
     let count = usize::from(raw[1]);
+    if count == 0 {
+        return Err(HwError::InvalidParams(
+            "DrawCmd packet count must be >= 1".into(),
+        ));
+    }
     let mut cursor = 2usize;
     let mut cmds = Vec::with_capacity(count);
 
@@ -347,6 +360,11 @@ pub fn decode_draw_packet_cobs(packet: &[u8]) -> Result<Vec<DrawCmd>, HwError> {
                 let x = read_i16(&raw, &mut cursor)?;
                 let y = read_i16(&raw, &mut cursor)?;
                 let flags = read_u8(&raw, &mut cursor)?;
+                if (flags & !BLIT_FLAG_KNOWN_MASK) != 0 {
+                    return Err(HwError::InvalidParams(format!(
+                        "BlitAsset packet has unknown flag bits 0x{flags:02X}"
+                    )));
+                }
                 let src_x = if (flags & BLIT_FLAG_SRC_X) != 0 {
                     Some(read_u16(&raw, &mut cursor)?)
                 } else {
@@ -454,7 +472,6 @@ fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [
 /// Cached RGB565 sprite/tile asset addressed by its canonical BLAKE3 digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PsramAsset {
-    pub blake3: String,
     pub width: u16,
     pub height: u16,
     pub pixels_rgb565: Vec<u16>,
@@ -502,8 +519,6 @@ pub struct PsramAssetCache {
     used_bytes: usize,
     entries: HashMap<String, PsramAsset>,
     lru_order: VecDeque<String>,
-    hits: u64,
-    misses: u64,
 }
 
 impl Default for PsramAssetCache {
@@ -521,8 +536,6 @@ impl PsramAssetCache {
             used_bytes: 0,
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
-            hits: 0,
-            misses: 0,
         }
     }
 
@@ -544,16 +557,6 @@ impl PsramAssetCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    #[must_use]
-    pub const fn hits(&self) -> u64 {
-        self.hits
-    }
-
-    #[must_use]
-    pub const fn misses(&self) -> u64 {
-        self.misses
     }
 
     /// Inserts or touches an RGB565 asset by its BLAKE3 content hash, evicting LRU entries
@@ -592,7 +595,6 @@ impl PsramAssetCache {
 
         let digest = compute_asset_blake3(width, height, &pixels_rgb565);
         if self.entries.contains_key(&digest) {
-            self.hits = self.hits.saturating_add(1);
             self.touch(&digest);
             return Ok(AssetUploadOutcome {
                 asset_blake3: digest,
@@ -606,7 +608,6 @@ impl PsramAssetCache {
             });
         }
 
-        self.misses = self.misses.saturating_add(1);
         let mut evicted_count = 0usize;
         while self.used_bytes.saturating_add(byte_len) > self.capacity_bytes {
             let Some(oldest) = self.lru_order.pop_front() else {
@@ -619,7 +620,6 @@ impl PsramAssetCache {
         }
 
         let asset = PsramAsset {
-            blake3: digest.clone(),
             width,
             height,
             pixels_rgb565,
@@ -638,6 +638,11 @@ impl PsramAssetCache {
             capacity_bytes: self.capacity_bytes,
             evicted_count,
         })
+    }
+
+    #[must_use]
+    pub fn contains(&self, blake3: &str) -> bool {
+        self.entries.contains_key(blake3)
     }
 
     /// Looks up an asset by BLAKE3 digest without mutating LRU order.
@@ -669,22 +674,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cobs_round_trips_zero_heavy_and_long_payloads() -> Result<(), HwError> {
+    fn cobs_round_trips_zero_heavy_exact_254_and_long_payloads() -> Result<(), HwError> {
+        let exact_254 = [0xABu8; 254];
         let cases: &[&[u8]] = &[
             &[],
             &[0],
             &[0, 0, 0],
             &[1, 2, 0, 3, 4],
+            &exact_254,
             &[0xFF; 260],
         ];
         for &case in cases {
             let encoded = cobs_encode(case);
+            assert_eq!(encoded.len(), cobs_encoded_len(case));
             assert_eq!(encoded.last(), Some(&0));
             assert!(!encoded[..encoded.len() - 1].contains(&0));
             let decoded = cobs_decode(&encoded)?;
             assert_eq!(decoded, case);
         }
+        // Canonical COBS encodes exact 254 non-zero bytes in 256 bytes (code + 254 + 0x00).
+        assert_eq!(cobs_encode(&exact_254).len(), 256);
         Ok(())
+    }
+
+    #[test]
+    fn cobs_and_draw_decoders_reject_corrupt_packets_fail_closed() {
+        assert!(cobs_decode(&[]).is_err());
+        assert!(cobs_decode(&[0x00]).is_err());
+        assert!(cobs_decode(&[0x02, 0x11]).is_err()); // missing delimiter
+        assert!(cobs_decode(&[0x05, 0x11, 0x00]).is_err()); // truncated run
+        assert!(cobs_decode(&[0x03, 0x00, 0x11, 0x00]).is_err()); // embedded NUL
+
+        // Zero command count rejected.
+        assert!(decode_draw_packet_cobs(&cobs_encode(&[DRAW_WIRE_VERSION, 0])).is_err());
+        // Unsupported version rejected.
+        assert!(decode_draw_packet_cobs(&cobs_encode(&[99, 1, OP_PRESENT])).is_err());
+        // Unknown opcode rejected.
+        assert!(decode_draw_packet_cobs(&cobs_encode(&[DRAW_WIRE_VERSION, 1, 0xEE])).is_err());
+        // Trailing bytes rejected.
+        assert!(
+            decode_draw_packet_cobs(&cobs_encode(&[DRAW_WIRE_VERSION, 1, OP_PRESENT, 0x42]))
+                .is_err()
+        );
+        // Oversized packet >= 2048 bytes rejected.
+        let mut oversized = vec![0x01u8; MAX_COBS_PACKET_BYTES];
+        oversized[MAX_COBS_PACKET_BYTES - 1] = 0x00;
+        assert!(matches!(
+            decode_draw_packet_cobs(&oversized),
+            Err(HwError::PacketTooLarge { .. })
+        ));
+        // Unknown BlitAsset upper flag bits rejected.
+        let mut bad_blit = vec![DRAW_WIRE_VERSION, 1, OP_BLIT_ASSET];
+        bad_blit.extend_from_slice(&[0x11u8; 32]);
+        bad_blit.extend_from_slice(&0i16.to_le_bytes());
+        bad_blit.extend_from_slice(&0i16.to_le_bytes());
+        bad_blit.push(0x80); // unknown bit
+        assert!(decode_draw_packet_cobs(&cobs_encode(&bad_blit)).is_err());
     }
 
     #[test]

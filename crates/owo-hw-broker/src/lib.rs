@@ -16,20 +16,23 @@ pub mod usb;
 pub use broker::{
     ActionDispatchOutcome, AdapterMode, AssetUploadParams, DrawOutcome, DrawRequestParams,
     EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, HwBroker, HwBrokerConfig, HwStatusResult, InjectOutcome,
-    LeaseReleaseParams, ManualClock, STATE_KEY_DISPLAY_ACTIVE, SimRequestParams, SimStatusResult,
+    LeaseReleaseParams, STATE_KEY_DISPLAY_ACTIVE, SimRequestParams, SimStatusResult,
     build_ability_manifest, run_headless_self_capture, run_owod_service_loop,
+    run_sim_attach_client_loop,
 };
 pub use cobs::{
     AssetUploadOutcome, DEFAULT_PSRAM_BUDGET_BYTES, MAX_COBS_PACKET_BYTES, PsramAsset,
-    PsramAssetCache, cobs_decode, cobs_encode, compute_asset_blake3, decode_draw_packet_cobs,
-    encode_draw_batch_cobs,
+    PsramAssetCache, cobs_decode, cobs_encode, cobs_encoded_len, compute_asset_blake3,
+    decode_draw_packet_cobs, encode_draw_batch_cobs,
 };
 pub use error::HwError;
 pub use framebuffer::{
-    BURN_IN_SHIFT_PERIOD_MS, DISPLAY_HEIGHT, DISPLAY_WIDTH, Rgb565Framebuffer,
-    ensure_captures_dir, hardware_layout_rects, resolve_owo_home, write_atomic_0600,
+    BURN_IN_SHIFT_PERIOD_MS, DISPLAY_HEIGHT, DISPLAY_WIDTH, MAX_DRAW_TEXT_SCALE,
+    Rgb565Framebuffer, ensure_captures_dir, resolve_owo_home, write_atomic_0600,
 };
-pub use hash::{blake3_hash, blake3_hex, encode_rgba_png, rgb8_to_rgb565, rgb565_to_rgba8, sha256_hex};
+pub use hash::{
+    blake3_hash, blake3_hex, encode_rgba_png, rgb8_to_rgb565, rgb565_to_rgba8, sha256_hex,
+};
 pub use lease::{
     AudioPolicy, DisplayActiveState, LeaseAcquireParams, LeaseOwnerIdentity, LeaseProcWatcher,
     LeaseTier, LeaseTransition, MAX_LEASE_TTL_MS, MAX_OVERLAY_TTL_MS, SurfaceLease,
@@ -43,8 +46,7 @@ pub use usb::{
     MIN_FRAME_INTERVAL_MS, PAD_CHORD_WINDOW_MS, PAD_HEARTBEAT_INTERVAL_MS,
     PAD_HEARTBEAT_TIMEOUT_MS, PadActor, PadKey, PadKeyEvent, PadKeyReport, PadTransport,
     RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, RealUsbPadTransport, RealUsbTerminalTransport,
-    TARGET_30FPS_INTERVAL_MS, TerminalActor, TerminalSubmitOutcome, TerminalTransport,
-    USB_SETTLE_DELAY, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
-    VirtualPadTransport, VirtualTerminalTransport, decode_pad_key_report,
+    TerminalActor, TerminalSubmitOutcome, TerminalTransport, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD,
+    USB_VID_OWO_TERMINAL, VirtualPadTransport, VirtualTerminalTransport, decode_pad_key_report,
     encode_pad_heartbeat_report, encode_pad_key_report,
 };

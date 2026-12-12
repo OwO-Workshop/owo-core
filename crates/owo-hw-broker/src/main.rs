@@ -4,20 +4,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use owo_ctl::{UptimeClock, resolve_socket_path};
+use owo_ctl::{CtlError, ErrorCode, UptimeClock, resolve_socket_path};
 use owo_hw_broker::{
-    DEFAULT_PSRAM_BUDGET_BYTES, HwBroker, HwBrokerConfig, SimWindowBridge, USB_SETTLE_DELAY_MS,
-    USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL, run_headless_self_capture, run_owod_service_loop,
-    run_sim_window,
+    DEFAULT_PSRAM_BUDGET_BYTES, HwBroker, HwBrokerConfig, HwError, SimWindowBridge,
+    USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL, run_headless_self_capture,
+    run_owod_service_loop, run_sim_attach_client_loop, run_sim_window,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
     socket: Option<PathBuf>,
     owo_home: Option<PathBuf>,
     virtual_pad: bool,
     virtual_terminal: bool,
     sim_window: bool,
+    sim_attach: bool,
     headless_capture: Option<Option<String>>,
     show_version: bool,
     show_help: bool,
@@ -50,6 +51,13 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
                 opts.virtual_terminal = true;
                 idx += 1;
             }
+            "--sim-attach" => {
+                opts.sim_attach = true;
+                opts.sim_window = true;
+                opts.virtual_pad = true;
+                opts.virtual_terminal = true;
+                idx += 1;
+            }
             "--socket" => {
                 let Some(val) = args.get(idx + 1) else {
                     return Err("--socket requires a path argument".to_owned());
@@ -67,7 +75,7 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
             "--headless-capture" => {
                 let next_val = args
                     .get(idx + 1)
-                    .filter(|s| !s.starts_with("--"))
+                    .filter(|s| !s.starts_with('-'))
                     .cloned();
                 idx += if next_val.is_some() { 2 } else { 1 };
                 opts.headless_capture = Some(next_val);
@@ -92,6 +100,7 @@ Options:
   --virtual-pad                 Enable Adapter 2 virtual OwO Pad (VID 0x1209)
   --virtual-terminal            Enable Adapter 2 virtual OwO Terminal (VID 0x303A)
   --sim-window                  Launch Adapter 3 live 600x450 + k1..k3 simulator window
+  --sim-attach                  Attach simulator window as a client to an existing hw daemon
   --headless-capture [out.png]  Render a one-shot 600x450 RGB565 capture PNG and print JSON
   -V, --version                 Print version and hardware USB IDs
   -h, --help                    Print this help message";
@@ -119,11 +128,9 @@ fn main() -> ExitCode {
     }
 
     if let Some(out_path) = opts.headless_capture {
-        return match run_headless_self_capture(out_path, opts.owo_home)
-            .and_then(|res| {
-                serde_json::to_string_pretty(&res)
-                    .map_err(|e| owo_hw_broker::HwError::InvalidParams(e.to_string()))
-            }) {
+        return match run_headless_self_capture(out_path, opts.owo_home).and_then(|res| {
+            serde_json::to_string_pretty(&res).map_err(|e| HwError::InvalidParams(e.to_string()))
+        }) {
             Ok(json) => {
                 println!("{json}");
                 ExitCode::SUCCESS
@@ -173,22 +180,48 @@ fn main() -> ExitCode {
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_bridge = Arc::clone(&bridge);
         let worker_sock = socket_path.clone();
+        let sim_attach = opts.sim_attach;
 
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("owo-hw-owod".to_owned())
             .spawn(move || {
-                if let Err(err) = run_owod_service_loop(&worker_sock, worker_broker, worker_shutdown)
-                {
+                let res = if sim_attach {
+                    run_sim_attach_client_loop(&worker_sock, Arc::clone(&worker_bridge), worker_shutdown)
+                } else {
+                    match run_owod_service_loop(
+                        &worker_sock,
+                        worker_broker,
+                        Arc::clone(&worker_shutdown),
+                    ) {
+                        // If another `hw` broker already owns `service_id = "hw"`, attach cleanly
+                        // as a client controller so `owo hw sim` never crashes on Conflict.
+                        Err(HwError::Ctl(CtlError::Remote(ref remote)))
+                            if remote.code == ErrorCode::Conflict =>
+                        {
+                            run_sim_attach_client_loop(
+                                &worker_sock,
+                                Arc::clone(&worker_bridge),
+                                worker_shutdown,
+                            )
+                        }
+                        other => other,
+                    }
+                };
+                if let Err(err) = res {
                     eprintln!("owo-hw-broker owod loop exited: {err}");
                 }
                 worker_bridge.request_shutdown();
-            });
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!("owo-hw-broker failed to spawn owod worker thread: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
         let ui_res = run_sim_window(Arc::clone(&bridge));
         shutdown.store(true, Ordering::Release);
-        if let Ok(handle) = worker {
-            let _ = handle.join();
-        }
+        let _ = worker.join();
         return match ui_res {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -205,5 +238,27 @@ fn main() -> ExitCode {
             eprintln!("owo-hw-broker error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_handles_flags_and_rejects_missing_values() {
+        assert!(parse_args(&["--socket".to_owned()]).is_err());
+        assert!(parse_args(&["--owo-home".to_owned()]).is_err());
+        assert!(parse_args(&["--unknown".to_owned()]).is_err());
+
+        let parsed = parse_args(&["--headless-capture".to_owned(), "-V".to_owned()]);
+        assert_eq!(
+            parsed,
+            Ok(CliOpts {
+                headless_capture: Some(None),
+                show_version: true,
+                ..CliOpts::default()
+            })
+        );
     }
 }

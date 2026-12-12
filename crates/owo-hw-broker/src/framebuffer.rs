@@ -2,22 +2,21 @@
 //! atomic `0600` PNG capture writer (`CHARTER.md` §§6, 9).
 
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use owo_ctl::{
-    ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, DrawCmd, LayoutRect,
-    validate_artifact_path,
+    ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, DrawCmd, validate_artifact_path,
 };
 
 use crate::cobs::PsramAssetCache;
 use crate::error::HwError;
 use crate::hash::{encode_rgba_png, rgb565_to_rgba8, sha256_hex};
+use crate::sim_window::SimWindowLayout;
 
 /// Canonical `OwO Terminal` AMOLED logical/physical width in pixels.
 pub const DISPLAY_WIDTH: u32 = 600;
@@ -28,51 +27,11 @@ pub const DISPLAY_HEIGHT: u32 = 450;
 /// Maximum pixel dimension allowed for scaled capture readback.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
 
+/// Maximum text scale factor permitted in `DrawCmd::DrawText` (prevents CPU DoS).
+pub const MAX_DRAW_TEXT_SCALE: u8 = 16;
+
 /// Burn-in pixel shift cadence on idle (`60 s`, ±2 px cycle).
 pub const BURN_IN_SHIFT_PERIOD_MS: u64 = 60_000;
-
-/// Canonical layout bounds for the `600x450` screen and 3 standalone `OwO Pad` keys (`k1..k3`).
-#[must_use]
-pub fn hardware_layout_rects() -> Vec<LayoutRect> {
-    vec![
-        LayoutRect {
-            id: "hw.display".to_owned(),
-            x: 0.0,
-            y: 0.0,
-            width: f64::from(DISPLAY_WIDTH),
-            height: f64::from(DISPLAY_HEIGHT),
-            kind: Some("display".to_owned()),
-            extra: serde_json::Map::new(),
-        },
-        LayoutRect {
-            id: "hw.pad.k1".to_owned(),
-            x: 20.0,
-            y: 470.0,
-            width: 176.0,
-            height: 54.0,
-            kind: Some("pad_key".to_owned()),
-            extra: serde_json::Map::new(),
-        },
-        LayoutRect {
-            id: "hw.pad.k2".to_owned(),
-            x: 212.0,
-            y: 470.0,
-            width: 176.0,
-            height: 54.0,
-            kind: Some("pad_key".to_owned()),
-            extra: serde_json::Map::new(),
-        },
-        LayoutRect {
-            id: "hw.pad.k3".to_owned(),
-            x: 404.0,
-            y: 470.0,
-            width: 176.0,
-            height: 54.0,
-            kind: Some("pad_key".to_owned()),
-            extra: serde_json::Map::new(),
-        },
-    ]
-}
 
 /// Software `600x450` RGB565 framebuffer shared identically by headless CI and live simulator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +40,6 @@ pub struct Rgb565Framebuffer {
     height: u32,
     pixels: Vec<u16>,
     brightness: u8,
-    present_count: u64,
     burn_in_offset: (i16, i16),
 }
 
@@ -101,7 +59,6 @@ impl Rgb565Framebuffer {
             height,
             pixels: vec![0u16; len],
             brightness: 255,
-            present_count: 0,
             burn_in_offset: (0, 0),
         }
     }
@@ -117,23 +74,8 @@ impl Rgb565Framebuffer {
     }
 
     #[must_use]
-    pub const fn brightness(&self) -> u8 {
-        self.brightness
-    }
-
-    #[must_use]
-    pub const fn present_count(&self) -> u64 {
-        self.present_count
-    }
-
-    #[must_use]
     pub const fn burn_in_offset(&self) -> (i16, i16) {
         self.burn_in_offset
-    }
-
-    #[must_use]
-    pub fn pixels(&self) -> &[u16] {
-        &self.pixels
     }
 
     /// Updates the deterministic ±2px/60s idle burn-in shift offset from monotonic uptime.
@@ -186,16 +128,39 @@ impl Rgb565Framebuffer {
         self.pixels.fill(color_rgb565);
     }
 
-    /// Executes a validated slice of [`DrawCmd`]s against this framebuffer using `assets`
-    /// for `BlitAsset` lookups.
+    /// Pre-validates a batch of [`DrawCmd`]s (scale bounds and `BlitAsset` cache hits) so
+    /// [`Self::apply_cmds`] never leaves a partially mutated framebuffer on error.
+    pub fn validate_cmds(cmds: &[DrawCmd], assets: &PsramAssetCache) -> Result<(), HwError> {
+        for cmd in cmds {
+            cmd.validate()?;
+            match cmd {
+                DrawCmd::BlitAsset { asset_blake3, .. } => {
+                    if !assets.contains(asset_blake3) {
+                        return Err(HwError::NotFound(format!(
+                            "PSRAM asset '{asset_blake3}' is not cached; upload via hw.asset_upload first"
+                        )));
+                    }
+                }
+                DrawCmd::DrawText { scale: Some(s), .. } if *s > MAX_DRAW_TEXT_SCALE => {
+                    return Err(HwError::InvalidParams(format!(
+                        "draw_text scale {s} exceeds maximum {MAX_DRAW_TEXT_SCALE}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically validates and executes `cmds` against this framebuffer, refreshing PSRAM
+    /// LRU recency for every blitted asset.
     pub fn apply_cmds(
         &mut self,
         cmds: &[DrawCmd],
-        assets: &PsramAssetCache,
-    ) -> Result<bool, HwError> {
-        let mut presented = false;
+        assets: &mut PsramAssetCache,
+    ) -> Result<(), HwError> {
+        Self::validate_cmds(cmds, assets)?;
         for cmd in cmds {
-            cmd.validate()?;
             match cmd {
                 DrawCmd::Clear { color_rgb565 } => {
                     self.clear(*color_rgb565);
@@ -228,10 +193,8 @@ impl Rgb565Framebuffer {
                     width,
                     height,
                 } => {
-                    let asset = assets.get(asset_blake3).ok_or_else(|| {
-                        HwError::NotFound(format!(
-                            "PSRAM asset '{asset_blake3}' is not cached; upload via hw.asset_upload first"
-                        ))
+                    let asset = assets.get_touch(asset_blake3).ok_or_else(|| {
+                        HwError::NotFound(format!("PSRAM asset '{asset_blake3}' not cached"))
                     })?;
                     let sx = usize::from(src_x.unwrap_or(0));
                     let sy = usize::from(src_y.unwrap_or(0));
@@ -264,10 +227,7 @@ impl Rgb565Framebuffer {
                 DrawCmd::SetBrightness { level } => {
                     self.brightness = *level;
                 }
-                DrawCmd::Present => {
-                    self.present_count = self.present_count.saturating_add(1);
-                    presented = true;
-                }
+                DrawCmd::Present => {}
                 other => {
                     return Err(HwError::InvalidParams(format!(
                         "unsupported DrawCmd variant: {other:?}"
@@ -275,7 +235,7 @@ impl Rgb565Framebuffer {
                 }
             }
         }
-        Ok(presented)
+        Ok(())
     }
 
     fn fill_rect(&mut self, x: i16, y: i16, width: u16, height: u16, color: u16) {
@@ -304,13 +264,11 @@ impl Rgb565Framebuffer {
             return;
         }
         let s = u16::from(stroke_px).min(width).min(height);
-        // Top & bottom borders.
         self.fill_rect(x, y, width, s, color);
         let bottom_y = i32::from(y) + i32::from(height) - i32::from(s);
         if let Ok(by) = i16::try_from(bottom_y) {
             self.fill_rect(x, by, width, s, color);
         }
-        // Left & right borders.
         self.fill_rect(x, y, s, height, color);
         let right_x = i32::from(x) + i32::from(width) - i32::from(s);
         if let Ok(rx) = i16::try_from(right_x) {
@@ -319,7 +277,7 @@ impl Rgb565Framebuffer {
     }
 
     fn draw_text(&mut self, x: i16, y: i16, text: &str, color: u16, scale: u8) {
-        let s = i32::from(scale.max(1));
+        let s = i32::from(scale.clamp(1, MAX_DRAW_TEXT_SCALE));
         let mut cursor_x = i32::from(x);
         let mut cursor_y = i32::from(y);
         let start_x = cursor_x;
@@ -391,6 +349,11 @@ impl Rgb565Framebuffer {
     /// Converts the framebuffer to RGBA8 resized via nearest-neighbor if requested dimensions
     /// differ from native `600x450`.
     pub fn to_scaled_rgba8(&self, out_width: u32, out_height: u32) -> Result<Vec<u8>, HwError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(HwError::InvalidParams(
+                "source framebuffer has zero dimensions".into(),
+            ));
+        }
         if out_width == 0
             || out_height == 0
             || out_width > MAX_CAPTURE_DIM
@@ -422,7 +385,8 @@ impl Rgb565Framebuffer {
     }
 
     /// Renders an atomic `0600` PNG capture into `<owo_home>/global/captures/` (or a validated
-    /// caller path) and returns a validated [`CaptureResult`].
+    /// `.png` caller path) and returns a validated [`CaptureResult`] whose `layout_rects` match
+    /// [`SimWindowLayout::canonical`] 1:1.
     pub fn capture_png(
         &self,
         req: &CaptureRequest,
@@ -462,7 +426,14 @@ impl Rgb565Framebuffer {
         let sha256 = sha256_hex(&png_bytes);
 
         let dest_path = match req.out_path.as_deref() {
-            Some(explicit) => PathBuf::from(explicit),
+            Some(explicit) => {
+                if !explicit.ends_with(".png") {
+                    return Err(HwError::PathRejected(
+                        "capture out_path must end with '.png'".into(),
+                    ));
+                }
+                PathBuf::from(explicit)
+            }
             None => {
                 let captures_dir = ensure_captures_dir(owo_home)?;
                 captures_dir.join(format!("hw-capture-{capture_seq:06}.png"))
@@ -476,7 +447,7 @@ impl Rgb565Framebuffer {
             .to_owned();
         let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let layout_rects = if req.include_layout_rects {
-            Some(hardware_layout_rects())
+            Some(SimWindowLayout::canonical().all_rects())
         } else {
             None
         };
@@ -513,7 +484,7 @@ impl Rgb565Framebuffer {
 }
 
 // ---------------------------------------------------------------------------
-// Dirfd-pinned `O_NOFOLLOW` atomic `0600` capture file writer
+// Dirfd-pinned component-by-component `O_NOFOLLOW` atomic `0600` capture writer
 // ---------------------------------------------------------------------------
 
 fn strip_trailing_slashes(path: &Path) -> PathBuf {
@@ -523,6 +494,127 @@ fn strip_trailing_slashes(path: &Path) -> PathBuf {
         end -= 1;
     }
     PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
+/// Normalizes macOS top-level `/tmp` and `/var` system links into `/private/tmp` and
+/// `/private/var` before component-by-component `O_NOFOLLOW` directory walking, while
+/// rejecting `.`/`..` and non-absolute paths.
+fn normalize_abs_no_dot_segments(path: &Path) -> Result<Vec<CString>, HwError> {
+    let clean = strip_trailing_slashes(path);
+    if !clean.is_absolute() {
+        return Err(HwError::PathRejected(format!(
+            "path '{}' must be absolute",
+            path.display()
+        )));
+    }
+    let mut segs: Vec<Vec<u8>> = Vec::new();
+    for comp in clean.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(s) => segs.push(s.as_bytes().to_vec()),
+            Component::CurDir | Component::ParentDir => {
+                return Err(HwError::PathRejected(format!(
+                    "path '{}' must not contain '.' or '..' segments",
+                    path.display()
+                )));
+            }
+            Component::Prefix(_) => {
+                return Err(HwError::PathRejected(format!(
+                    "unsupported path prefix in '{}'",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(first) = segs.first() {
+        if first.as_slice() == b"tmp" || first.as_slice() == b"var" {
+            let sys_root = if first.as_slice() == b"tmp" {
+                Path::new("/tmp")
+            } else {
+                Path::new("/var")
+            };
+            if fs::symlink_metadata(sys_root)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                segs.insert(0, b"private".to_vec());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs {
+        let cstr = CString::new(seg)
+            .map_err(|_| HwError::PathRejected("path segment contains NUL byte".into()))?;
+        out.push(cstr);
+    }
+    Ok(out)
+}
+
+/// Walks every directory component from `/` using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// so no intermediate or terminal symlink can ever be traversed (zero TOCTOU).
+fn open_dir_walk_nofollow(path: &Path, create_missing: bool) -> Result<OwnedFd, HwError> {
+    let segs = normalize_abs_no_dot_segments(path)?;
+    // SAFETY: Opening `"/"` read-only with `O_DIRECTORY | O_CLOEXEC`.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(HwError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `root_fd >= 0` is newly opened.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for seg in &segs {
+        if create_missing {
+            // SAFETY: Creates missing directory segment inside pinned `cur` FD with mode `0700`.
+            let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), seg.as_ptr(), 0o700) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(HwError::Io(err));
+                }
+            }
+        }
+        // SAFETY: Opens next component strictly without following symlinks.
+        let next_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Err(HwError::PathRejected(format!(
+                    "path component '{}' in '{}' is a symlink or not a directory",
+                    seg.to_string_lossy(),
+                    path.display()
+                )));
+            }
+            return Err(HwError::Io(err));
+        }
+        // SAFETY: `next_fd >= 0` is newly opened and replaces `cur`.
+        cur = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+    Ok(cur)
+}
+
+fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, HwError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` is writable.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(HwError::Io(io::Error::last_os_error()));
+    }
+    Ok(st)
 }
 
 /// Resolves `$OWO_HOME` (`explicit` > `OWO_HOME` env > `$HOME/.owo`).
@@ -561,114 +653,21 @@ fn default_home_owo() -> Result<PathBuf, HwError> {
     Ok(home_path.join(".owo"))
 }
 
-fn validate_no_symlinks_in_path(path: &Path) -> Result<(), HwError> {
-    if !path.is_absolute() {
-        return Err(HwError::PathRejected(format!(
-            "path '{}' must be absolute",
-            path.display()
-        )));
-    }
-    let mut current = PathBuf::new();
-    let components: Vec<Component<'_>> = path.components().collect();
-    for (idx, comp) in components.iter().enumerate() {
-        match comp {
-            Component::RootDir => current.push("/"),
-            Component::Normal(seg) => {
-                current.push(seg);
-                let is_terminal = idx + 1 == components.len();
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let is_macos_root_syslink = cfg!(target_os = "macos")
-                            && !is_terminal
-                            && idx == 1
-                            && matches!(seg.as_bytes(), b"tmp" | b"var");
-                        if !is_macos_root_syslink {
-                            return Err(HwError::PathRejected(format!(
-                                "path component '{}' must not be a symlink",
-                                current.display()
-                            )));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(HwError::Io(err)),
-                }
-            }
-            Component::CurDir | Component::ParentDir => {
-                return Err(HwError::PathRejected(format!(
-                    "path '{}' must not contain '.' or '..' segments",
-                    path.display()
-                )));
-            }
-            Component::Prefix(_) => {
-                return Err(HwError::PathRejected(format!(
-                    "unsupported path prefix in '{}'",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, HwError> {
-    let clean = strip_trailing_slashes(path);
-    let c_path = CString::new(clean.as_os_str().as_bytes())
-        .map_err(|_| HwError::PathRejected("directory path contains NUL byte".into()))?;
-    // SAFETY: `c_path` is a valid NUL-terminated path; these flags take no mode argument.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
-            return Err(HwError::PathRejected(format!(
-                "directory '{}' is a symlink or not a directory",
-                clean.display()
-            )));
-        }
-        return Err(HwError::Io(err));
-    }
-    // SAFETY: `fd >= 0` is newly opened and owned solely by `OwnedFd`.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, HwError> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is valid and `st` is writable.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
-        return Err(HwError::Io(io::Error::last_os_error()));
-    }
-    Ok(st)
-}
-
 fn ensure_private_dir(path: &Path) -> Result<(), HwError> {
-    let clean = strip_trailing_slashes(path);
-    validate_no_symlinks_in_path(&clean)?;
-
-    match DirBuilder::new().recursive(true).mode(0o700).create(&clean) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(HwError::Io(err)),
-    }
-
-    let dir_fd = open_dir_nofollow(&clean)?;
+    let dir_fd = open_dir_walk_nofollow(path, true)?;
     let st = fstat_fd(&dir_fd)?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
         return Err(HwError::PathRejected(format!(
             "path '{}' is not a directory",
-            clean.display()
+            path.display()
         )));
     }
-    // SAFETY: `geteuid` is always safe and infallible.
+    // SAFETY: `geteuid` is infallible.
     let euid = unsafe { libc::geteuid() };
     if st.st_uid != euid {
         return Err(HwError::PathRejected(format!(
             "directory '{}' is owned by uid {}, expected {euid}",
-            clean.display(),
+            path.display(),
             st.st_uid
         )));
     }
@@ -692,7 +691,7 @@ pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, HwError> {
     Ok(captures_dir)
 }
 
-fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Result<(), HwError> {
+fn check_dest_missing_or_regular_file(dir_fd: &OwnedFd, dest_name: &CString) -> Result<(), HwError> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is open and `dest_name` is NUL-terminated.
     let rc = unsafe {
@@ -705,14 +704,9 @@ fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Resul
     };
     if rc == 0 {
         let kind = st.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFLNK {
+        if kind != libc::S_IFREG {
             return Err(HwError::PathRejected(
-                "capture destination must not be a symlink".into(),
-            ));
-        }
-        if kind == libc::S_IFDIR {
-            return Err(HwError::PathRejected(
-                "capture destination must not be a directory".into(),
+                "capture destination must not be a symlink, directory, or special file".into(),
             ));
         }
         return Ok(());
@@ -724,8 +718,9 @@ fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Resul
     Err(HwError::Io(err))
 }
 
-/// Writes `bytes` atomically to `dest` with mode `0600` via dirfd-pinned `openat` ->
-/// `fchmod(0600)` -> `fsync` -> `renameat`, rejecting symlinks and `.`/`..` segments fail-closed.
+/// Writes `bytes` atomically to `dest` with mode `0600` via component-by-component dirfd
+/// walk (`O_NOFOLLOW`) -> `openat(O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)` -> `fchmod(0600)` ->
+/// `fsync` -> `renameat` -> `fsync(dir_fd)`.
 pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(), HwError> {
     let dest_str = dest
         .to_str()
@@ -736,7 +731,6 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(),
             "capture path '{dest_str}' must not contain '.' segments"
         )));
     }
-    validate_no_symlinks_in_path(dest)?;
 
     let parent = dest.parent().ok_or_else(|| {
         HwError::PathRejected("capture path must have a parent directory".into())
@@ -747,8 +741,8 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(),
     let dest_cstr = CString::new(file_name.as_bytes())
         .map_err(|_| HwError::PathRejected("capture file name contains NUL byte".into()))?;
 
-    let dir_fd = open_dir_nofollow(parent)?;
-    check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
+    let dir_fd = open_dir_walk_nofollow(parent, false)?;
+    check_dest_missing_or_regular_file(&dir_fd, &dest_cstr)?;
 
     let pid = std::process::id();
     let mut attempt = 0u32;
@@ -787,7 +781,7 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(),
         file.sync_all()?;
         drop(file);
 
-        check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
+        check_dest_missing_or_regular_file(&dir_fd, &dest_cstr)?;
         // SAFETY: Atomic rename inside pinned `dir_fd`.
         if unsafe {
             libc::renameat(
@@ -800,6 +794,9 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(),
         {
             return Err(HwError::Io(io::Error::last_os_error()));
         }
+        // Best-effort directory fsync for rename durability.
+        // SAFETY: `dir_fd` is an open directory descriptor.
+        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
         Ok(())
     })();
 
@@ -867,5 +864,41 @@ const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         ' ' => [0b00000; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_rgba_handles_2x_and_rejects_zero_dimensions() -> Result<(), HwError> {
+        let zero = Rgb565Framebuffer::new(0, 0);
+        assert!(zero.to_scaled_rgba8(10, 10).is_err());
+
+        let mut fb = Rgb565Framebuffer::new(2, 2);
+        fb.set_pixel(0, 0, crate::hash::rgb8_to_rgb565(255, 0, 0));
+        let scaled = fb.to_scaled_rgba8(4, 4)?;
+        assert_eq!(scaled.len(), 4 * 4 * 4);
+        assert_eq!(&scaled[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&scaled[4..8], &[255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn draw_text_rejects_excessive_scale_to_prevent_cpu_dos() {
+        let mut fb = Rgb565Framebuffer::default();
+        let mut cache = PsramAssetCache::default();
+        let res = fb.apply_cmds(
+            &[DrawCmd::DrawText {
+                x: 0,
+                y: 0,
+                text: "A".to_owned(),
+                color_rgb565: 0xFFFF,
+                scale: Some(MAX_DRAW_TEXT_SCALE + 1),
+            }],
+            &mut cache,
+        );
+        assert!(res.is_err());
     }
 }
