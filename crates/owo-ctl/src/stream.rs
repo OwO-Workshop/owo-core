@@ -456,15 +456,15 @@ pub fn send_stream_fd(
     msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: `msg_control` is 8-byte aligned and sized via `CMSG_SPACE`.
-    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if cmsg.is_null() {
+    let Some(cmsg_nn) = NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) }) else {
         return Err(CtlError::stream(
             ErrorCode::InternalError,
             "CMSG_FIRSTHDR returned null while building SCM_RIGHTS message",
         ));
-    }
+    };
+    let cmsg = cmsg_nn.as_ptr();
     let raw_fd = fd.as_raw_fd();
-    // SAFETY: `cmsg` points within `cmsg_buf` with room for one `RawFd`.
+    // SAFETY: `cmsg` is non-null and points within `cmsg_buf` with room for one `RawFd`.
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
@@ -567,32 +567,28 @@ pub fn recv_stream_fd(
     let cmsg_hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
     // SAFETY: `msg` was populated by a successful `recvmsg` call with `cmsg_buf` live.
     let mut cmsg = if ctrl_len >= size_of::<libc::cmsghdr>() {
-        unsafe { libc::CMSG_FIRSTHDR(&msg) }
+        NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) })
     } else {
-        ptr::null_mut()
+        None
     };
-    while !cmsg.is_null() {
-        let cmsg_addr = cmsg as usize;
+    while let Some(cmsg_nn) = cmsg {
+        let cmsg_ptr = cmsg_nn.as_ptr();
+        let cmsg_addr = cmsg_ptr as usize;
         if cmsg_addr < ctrl_start
             || cmsg_addr.saturating_add(size_of::<libc::cmsghdr>()) > ctrl_end
         {
             break;
         }
-        // SAFETY: `cmsg` is bounds-checked inside `[ctrl_start, ctrl_end)`.
-        let (level, ty, raw_len) = unsafe {
-            (
-                (*cmsg).cmsg_level,
-                (*cmsg).cmsg_type,
-                (*cmsg).cmsg_len as usize,
-            )
-        };
+        // SAFETY: `cmsg_nn` is non-null and bounds-checked inside `[ctrl_start, ctrl_end)`.
+        let hdr = unsafe { ptr::read_unaligned(cmsg_ptr) };
+        let (level, ty, raw_len) = (hdr.cmsg_level, hdr.cmsg_type, hdr.cmsg_len as usize);
         if raw_len < size_of::<libc::cmsghdr>() {
             break;
         }
         let bounded_len = raw_len.min(ctrl_end.saturating_sub(cmsg_addr));
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && bounded_len > cmsg_hdr_len {
             // SAFETY: `CMSG_DATA` returns a pointer to the payload bytes within `cmsg_buf`.
-            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) };
             let data_addr = data_ptr as usize;
             let max_data_bytes = ctrl_end.saturating_sub(data_addr);
             let data_bytes = bounded_len.saturating_sub(cmsg_hdr_len).min(max_data_bytes);
@@ -615,8 +611,10 @@ pub fn recv_stream_fd(
             }
         }
         // SAFETY: Advances to the next control header within `cmsg_buf` or returns null.
-        let next = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
-        if !next.is_null() && (next as usize) <= cmsg_addr {
+        let next = NonNull::new(unsafe { libc::CMSG_NXTHDR(&msg, cmsg_ptr) });
+        if let Some(next_nn) = next
+            && (next_nn.as_ptr() as usize) <= cmsg_addr
+        {
             break;
         }
         cmsg = next;
