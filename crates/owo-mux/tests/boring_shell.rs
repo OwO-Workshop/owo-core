@@ -1,0 +1,774 @@
+//! Comprehensive Variant `#16` 100% Boring GPUI Shell integration tests
+//! (`OwO-Workshop/owo-core-v2#10`, `CHARTER.md` §§5, 7, 8, 9, 10).
+//!
+//! Verifies:
+//! - 100% Boring boot default (`clean-studio` / `slate-dark`, `0` Fun assets loaded).
+//! - Exact Variant `#16` geometry via real Apple Silicon Metal offscreen `mux.capture`:
+//!   - Strictly 3-item Top Bar (`mux_badge`, `26px` `auth_pill`, `palette_picker`).
+//!   - Left Rail (`288px` width, `92px` status strip, `62px` `<host> · <workspace>` tiles,
+//!     `4x2` keybar with twin `3x2` pixel pips on `Cmd+K`, `Cmd+N`, `Cmd+M` + `Cmd+/`).
+//!   - `316px` Right Panel and §3.4 Strict Layout Invariant across Boring vs Fun modes.
+//! - Keybindings & gestures via deterministic `mux.inject` + `ManualClock`:
+//!   `Cmd+K` / `Cmd+K x2`, `Cmd+N` / `Cmd+N x2`, `Cmd+Shift+N`, `Cmd+M` / `Cmd+M x2`,
+//!   `Cmd+U`, `Cmd+/`, `Cmd+B`, `Esc`, and `1600ms` hold-to-delete.
+//! - Tab-less Monitor (`Cmd+M`) and Wire Inspector (`Cmd+M x2`) with ZERO tab bar.
+//! - Inline session & folder rename, `Cmd+Shift+N` new folder creation, and safe-ungroup
+//!   folder deletion (never destroys or orphans child sessions).
+//! - VT100 `stream.open` `socketpair` (`UnixStream::pair()`) interactive I/O and resize.
+//! - `Cmd+/` Unified Searchable Settings auto-rendered from `config.schema` and
+//!   `owo-component.json` (`x-owo-scope`, `x-owo-widget`, search, read-only, secret redaction).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect};
+use owo_mux::DisplayMode;
+use owo_mux::MonitorOverlay;
+use owo_mux::clock::ManualClock;
+use owo_mux::headless::{
+    AUTH_PILL_HEIGHT, DEFAULT_BORING_SKIN, HeadlessMuxHost, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH,
+    SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+};
+use owo_mux::left_rail::{
+    KEYBAR_COLS, KEYBAR_KEY_COUNT, KEYBAR_ROWS, KEYBAR_SPECS, KeybarKeyId, TWIN_PIP_HEIGHT,
+    TWIN_PIP_WIDTH,
+};
+use owo_mux::palette::{DEFAULT_BORING_PALETTE, PaletteRegistry};
+use owo_mux::render_target::{
+    ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MetalOffscreenTarget, MuxSlotBridge,
+    RenderError, SceneQuad, SlotDescriptor,
+};
+use owo_mux::settings_view::{SettingScope, SettingWidget, SettingsError, SettingsViewState};
+use owo_mux::shell::{BoringShell, MuxSlotId, WindowSurfaceSeam};
+use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalError};
+use owo_mux::top_bar::{AuthProviderStatus, AuthSwitchOutcome, TOP_BAR_ITEM_COUNT};
+use serde_json::json;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, RenderError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("owo-mux-boring-shell-{pid}-{tag}-{id}"));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
+    rects.iter().rev().find(|r| r.id == id)
+}
+
+fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
+    InjectBatchParams {
+        surface: Some("mux".into()),
+        events,
+        extra: serde_json::Map::new(),
+    }
+}
+
+fn key_tap(key: &str, mods: &[&str], count: u8) -> InjectEvent {
+    InjectEvent::KeyTap {
+        key: key.to_owned(),
+        modifiers: mods.iter().map(|s| (*s).to_owned()).collect(),
+        count,
+    }
+}
+
+fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
+    assert!(bytes.len() > 33, "PNG too small: {} bytes", bytes.len());
+    assert_eq!(
+        &bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    assert_eq!(&bytes[12..16], b"IHDR");
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    assert_eq!(width, expected_w);
+    assert_eq!(height, expected_h);
+}
+
+struct CountingSlotBridge {
+    slot: &'static str,
+    fun_calls: Arc<AtomicU64>,
+}
+
+impl MuxSlotBridge for CountingSlotBridge {
+    fn slot_id(&self) -> &str {
+        self.slot
+    }
+
+    fn sync_frame(
+        &mut self,
+        _now_ms: u64,
+        display_mode: DisplayMode,
+    ) -> Result<Option<SlotDescriptor>, RenderError> {
+        if display_mode != DisplayMode::Fun {
+            return Ok(None);
+        }
+        let seq = self.fun_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Some(SlotDescriptor {
+            slot_id: self.slot.to_owned(),
+            bounds: LayoutRect {
+                id: format!("slot_{}", self.slot),
+                x: 0.0,
+                y: TOP_BAR_HEIGHT,
+                width: LEFT_RAIL_WIDTH,
+                height: STATUS_STRIP_HEIGHT,
+                kind: Some("slot".into()),
+                extra: serde_json::Map::new(),
+            },
+            pack_rev: 1,
+            display_mode,
+            frame_seq: seq,
+            quads: vec![SceneQuad::new(
+                "slot_fun_marker",
+                "slot_layer",
+                12.0,
+                TOP_BAR_HEIGHT + 12.0,
+                24.0,
+                24.0,
+                ColorRgba::rgb(255, 159, 28),
+            )],
+        }))
+    }
+}
+
+#[test]
+fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
+    let mut shell = BoringShell::new();
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
+    assert_eq!(shell.palette_id(), DEFAULT_BORING_PALETTE);
+    assert!(!shell.buddy_installed());
+    assert_eq!(shell.fun_assets_loaded(), 0);
+
+    // Attempting to enter Fun mode while owo-buddy is uninstalled fails closed to Boring.
+    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Boring);
+    assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
+    assert_eq!(shell.fun_assets_loaded(), 0);
+
+    // Palette registry carries 4 Boring corporate palettes and 10 Fun biome color palettes
+    // while keeping 0 Fun assets loaded in Boring mode.
+    let reg = PaletteRegistry::new();
+    assert_eq!(reg.boring_palettes().len(), 4);
+    assert_eq!(reg.fun_biomes().len(), 10);
+    assert_eq!(reg.loaded_fun_asset_count(DisplayMode::Boring), 0);
+}
+
+#[test]
+fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Result<(), RenderError> {
+    let tmp = TempDir::new("geom")?;
+    let target = MetalOffscreenTarget::new()?;
+    let clock = ManualClock::new(1_000);
+    let mut host = HeadlessMuxHost::new(target, clock).with_owo_home(tmp.path().to_path_buf());
+    let mut shell = BoringShell::new();
+
+    // Attach a Fun slot bridge on the HabitatStrip slot and verify Boring mode loads 0 Fun overlays.
+    let fun_calls = Arc::new(AtomicU64::new(0));
+    shell.register_slot_bridge(
+        MuxSlotId::HabitatStrip,
+        Box::new(CountingSlotBridge {
+            slot: "status_strip",
+            fun_calls: Arc::clone(&fun_calls),
+        }),
+    );
+
+    let req = CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: None,
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: serde_json::Map::new(),
+    };
+    let boring_cap = shell.capture_with_host(&mut host, &req)?;
+    assert_eq!(boring_cap.display_mode, "boring");
+    assert_eq!(boring_cap.skin, DEFAULT_BORING_SKIN);
+    assert_eq!(boring_cap.width, DEFAULT_CAPTURE_WIDTH);
+    assert_eq!(boring_cap.height, DEFAULT_CAPTURE_HEIGHT);
+    assert_eq!(fun_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(shell.fun_assets_loaded(), 0);
+
+    let png_bytes = fs::read(&boring_cap.png_path)?;
+    assert_valid_png(&png_bytes, DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT);
+
+    let rects = boring_cap
+        .layout_rects
+        .as_deref()
+        .ok_or_else(|| RenderError::CommandExecution("missing layout_rects".into()))?;
+
+    // Strictly 3-item Top Bar
+    assert_eq!(shell.top_bar().items().len(), TOP_BAR_ITEM_COUNT);
+    let top_bar_items: Vec<&LayoutRect> = rects
+        .iter()
+        .filter(|r| r.kind.as_deref() == Some("top_bar_item"))
+        .collect();
+    assert_eq!(top_bar_items.len(), 3, "top bar must have strictly 3 items");
+    let top_bar = find_rect(rects, "top_bar").ok_or_else(|| RenderError::CommandExecution("missing top_bar".into()))?;
+    let mux_badge = find_rect(rects, "mux_badge").ok_or_else(|| RenderError::CommandExecution("missing mux_badge".into()))?;
+    let auth_pill = find_rect(rects, "auth_pill").ok_or_else(|| RenderError::CommandExecution("missing auth_pill".into()))?;
+    let palette_picker = find_rect(rects, "palette_picker").ok_or_else(|| RenderError::CommandExecution("missing palette_picker".into()))?;
+    assert!((top_bar.height - TOP_BAR_HEIGHT).abs() < f64::EPSILON);
+    assert!((mux_badge.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
+    assert!((auth_pill.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
+    assert!((palette_picker.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
+
+    // Left Rail: 288px width, 92px status strip, 62px session tiles
+    let left_rail = find_rect(rects, "left_rail").ok_or_else(|| RenderError::CommandExecution("missing left_rail".into()))?;
+    let status_strip = find_rect(rects, "status_strip").ok_or_else(|| RenderError::CommandExecution("missing status_strip".into()))?;
+    assert!((left_rail.width - LEFT_RAIL_WIDTH).abs() < f64::EPSILON);
+    assert!((status_strip.height - STATUS_STRIP_HEIGHT).abs() < f64::EPSILON);
+
+    let tile_rects: Vec<&LayoutRect> = rects
+        .iter()
+        .filter(|r| r.kind.as_deref() == Some("session_tile"))
+        .collect();
+    assert!(!tile_rects.is_empty(), "must render seeded session tiles");
+    for tile in &tile_rects {
+        assert!(
+            (tile.height - SESSION_TILE_HEIGHT).abs() < f64::EPSILON,
+            "tile {} height {} != 62px",
+            tile.id,
+            tile.height
+        );
+    }
+    // Verify `<host> · <workspace>` formatted address on every seeded session.
+    for s in shell.left_rail().sessions() {
+        assert_eq!(s.address_label(), format!("{} · {}", s.host, s.workspace));
+    }
+
+    // 4x2 Keybar with twin 3x2 pixel pips on Cmd+K, Cmd+N, Cmd+M + Cmd+/
+    assert_eq!(KEYBAR_COLS, 4);
+    assert_eq!(KEYBAR_ROWS, 2);
+    assert_eq!(KEYBAR_SPECS.len(), KEYBAR_KEY_COUNT);
+    let keycap_rects: Vec<&LayoutRect> = rects
+        .iter()
+        .filter(|r| r.kind.as_deref() == Some("keycap"))
+        .collect();
+    assert_eq!(keycap_rects.len(), 8, "keybar must render 8 keys in 4x2 grid");
+    for id in ["keycap_k", "keycap_n", "keycap_m"] {
+        let p0 = find_rect(rects, &format!("{id}_pip_0"))
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing {id}_pip_0")))?;
+        let p1 = find_rect(rects, &format!("{id}_pip_1"))
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing {id}_pip_1")))?;
+        assert!((p0.width - TWIN_PIP_WIDTH).abs() < f64::EPSILON);
+        assert!((p0.height - TWIN_PIP_HEIGHT).abs() < f64::EPSILON);
+        assert!((p1.width - TWIN_PIP_WIDTH).abs() < f64::EPSILON);
+        assert!((p1.height - TWIN_PIP_HEIGHT).abs() < f64::EPSILON);
+    }
+    // Single-tap keys like Cmd+/ and Cmd+U must NOT have twin pips.
+    assert!(find_rect(rects, "keycap_slash").is_some());
+    assert!(find_rect(rects, "keycap_slash_pip_0").is_none());
+    assert!(find_rect(rects, "keycap_u_pip_0").is_none());
+
+    // 316px Right Panel
+    let right_panel = find_rect(rects, "right_panel")
+        .ok_or_else(|| RenderError::CommandExecution("missing right_panel".into()))?;
+    assert!((right_panel.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
+
+    // §3.4 Strict Layout Invariant: enable Fun mode with owo-buddy installed and prove
+    // canonical LayoutRects match 100% bit-for-bit while pixel SHA-256 differs.
+    shell.set_buddy_installed(true);
+    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+    let fun_cap = shell.capture_with_host(&mut host, &req)?;
+    assert_eq!(fun_cap.display_mode, "fun");
+    assert_eq!(fun_calls.load(Ordering::Relaxed), 1);
+    assert_ne!(boring_cap.sha256, fun_cap.sha256);
+
+    let fun_rects = fun_cap
+        .layout_rects
+        .as_deref()
+        .ok_or_else(|| RenderError::CommandExecution("missing fun layout_rects".into()))?;
+    assert_eq!(rects, fun_rects, "§3.4 Strict Layout Invariant violated");
+    Ok(())
+}
+
+#[test]
+fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<(), RenderError> {
+    let clock = ManualClock::new(5_000);
+    let mut shell = BoringShell::new();
+
+    // Cmd+M opens tab-less System Monitor inside the 316px right panel.
+    let res = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
+    assert_eq!(res.monitor_overlay, MonitorOverlay::Monitor);
+    assert!(!shell.monitor_wire().has_tab_bar());
+
+    let (_, mon_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rp = find_rect(&mon_rects, "right_panel")
+        .ok_or_else(|| RenderError::CommandExecution("missing right_panel".into()))?;
+    let mv = find_rect(&mon_rects, "monitor_view")
+        .ok_or_else(|| RenderError::CommandExecution("missing monitor_view".into()))?;
+    assert!((rp.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
+    assert!(mv.x >= rp.x && mv.x + mv.width <= rp.x + rp.width);
+    // ZERO System/Wire tab bar in Monitor view.
+    assert!(
+        !mon_rects
+            .iter()
+            .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar"))
+    );
+
+    // Cmd+M x2 (within 300ms window) promotes to tab-less Wire Inspector.
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 100 },
+            key_tap("m", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(res.monitor_overlay, MonitorOverlay::WireInspector);
+    assert!(!shell.monitor_wire().has_tab_bar());
+
+    let (_, wire_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(find_rect(&wire_rects, "wire_inspector").is_some());
+    assert!(
+        !wire_rects
+            .iter()
+            .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar"))
+    );
+
+    // Deterministic replay scrubber steps backwards and resumes live.
+    shell.monitor_wire_mut().record_wire_frame(
+        5_200,
+        "owo-mux",
+        "owo-authd",
+        "auth.list",
+        42,
+        128,
+        json!({ "provider": "gh", "token": "ghp_should_be_scrubbed" }),
+    );
+    let last_frame = shell
+        .monitor_wire()
+        .wire_frames()
+        .last()
+        .ok_or_else(|| RenderError::CommandExecution("missing wire frame".into()))?;
+    assert_eq!(last_frame.payload["token"], "[REDACTED]");
+    let live_seq = shell.monitor_wire().replay_summary().seq;
+    shell.monitor_wire_mut().scrub_prev();
+    assert!(shell.monitor_wire().replay_summary().seq < live_seq);
+    shell.monitor_wire_mut().resume_live();
+    assert_eq!(shell.monitor_wire().replay_summary().seq, live_seq);
+
+    // Cmd+M again closes Wire Inspector.
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 400 },
+            key_tap("m", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(res.monitor_overlay, MonitorOverlay::Closed);
+
+    // Direct rapid Cmd+M x2 from Closed lands directly on WireInspector.
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 400 },
+            key_tap("m", &["cmd"], 2),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(res.monitor_overlay, MonitorOverlay::WireInspector);
+
+    // Cmd+U toggles Auth popover; Esc closes overlays.
+    let res = shell.inject_batch(&batch(vec![key_tap("u", &["cmd"], 1)]), &clock)?;
+    assert!(res.auth_popover_open);
+    let res = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(res.settings_open);
+    let res = shell.inject_batch(&batch(vec![key_tap("escape", &[], 1)]), &clock)?;
+    assert!(!res.settings_open);
+    assert!(!res.auth_popover_open);
+    assert_eq!(res.monitor_overlay, MonitorOverlay::Closed);
+
+    // Cmd+K (Command Palette) & Cmd+K x2 (Helper Modal) & Cmd+N x2 (Session Picker).
+    let res = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
+    assert!(res.command_palette_open);
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 120 },
+            key_tap("k", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(res.helper_modal_open);
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 400 },
+            key_tap("n", &["cmd"], 2),
+        ]),
+        &clock,
+    )?;
+    assert!(res.session_picker_open);
+    assert_eq!(KEYBAR_SPECS[0].id, KeybarKeyId::CmdK);
+    Ok(())
+}
+
+#[test]
+fn inline_rename_new_folder_and_safe_ungroup_folder_delete() -> Result<(), RenderError> {
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::new();
+    let initial_sessions = shell.left_rail().sessions().len();
+    let initial_folders = shell.left_rail().folders().len();
+
+    // Cmd+Shift+N creates a new folder and enters inline rename immediately.
+    shell.inject_batch(&batch(vec![key_tap("n", &["cmd", "shift"], 1)]), &clock)?;
+    assert_eq!(shell.left_rail().folders().len(), initial_folders + 1);
+    assert!(shell.left_rail().inline_edit().is_some());
+
+    // Replace inline edit draft and commit with Enter.
+    shell.left_rail_mut().set_edit_draft("Infra");
+    shell.inject_batch(&batch(vec![key_tap("enter", &[], 1)]), &clock)?;
+    assert!(shell.left_rail().inline_edit().is_none());
+    assert!(shell.left_rail().folders().iter().any(|f| f.name == "Infra"));
+
+    // Move first session into "Infra" and verify safe-ungroup folder delete preserves it.
+    let moved_id = shell.left_rail().sessions()[0].id.clone();
+    assert!(shell.left_rail_mut().move_session_to_folder(&moved_id, "Infra"));
+    let outcome = shell
+        .left_rail_mut()
+        .delete_folder_safe("Infra")
+        .ok_or_else(|| RenderError::CommandExecution("expected folder delete outcome".into()))?;
+    assert_eq!(outcome.deleted_folder, "Infra");
+    assert_eq!(outcome.moved_session_ids, vec![moved_id.clone()]);
+    assert!(outcome.fallback_folder.is_some());
+    assert_eq!(
+        shell.left_rail().sessions().len(),
+        initial_sessions,
+        "safe-ungroup MUST NEVER destroy or orphan child sessions"
+    );
+    let moved_sess = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == moved_id)
+        .ok_or_else(|| RenderError::CommandExecution("session disappeared".into()))?;
+    assert_ne!(moved_sess.folder, "Infra");
+    assert!(
+        shell
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.name == moved_sess.folder),
+        "child session must land in an existing folder"
+    );
+
+    // Inline session rename via double-click / start_rename_session + text + Enter.
+    assert!(shell.left_rail_mut().start_rename_session(&moved_id));
+    shell.left_rail_mut().set_edit_draft("mux-core");
+    shell.inject_batch(&batch(vec![key_tap("enter", &[], 1)]), &clock)?;
+    let renamed = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == moved_id)
+        .ok_or_else(|| RenderError::CommandExecution("renamed session missing".into()))?;
+    assert_eq!(renamed.name, "mux-core");
+
+    // Delete EVERY folder except the last remaining one, then delete the last folder too:
+    // safe-ungroup must still keep all sessions alive under a valid fallback folder.
+    let all_names: Vec<String> = shell
+        .left_rail()
+        .folders()
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    for name in all_names {
+        let _ = shell.left_rail_mut().delete_folder_safe(&name);
+    }
+    assert_eq!(shell.left_rail().sessions().len(), initial_sessions);
+    assert!(!shell.left_rail().folders().is_empty());
+    for s in shell.left_rail().sessions() {
+        assert!(
+            shell.left_rail().folders().iter().any(|f| f.name == s.folder),
+            "session {} has orphaned folder {}",
+            s.id,
+            s.folder
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn vt100_terminal_stream_open_socketpair_io_and_resize() -> Result<(), Box<dyn std::error::Error>> {
+    let (mux_end, mut ptyd_end) = UnixStream::pair()?;
+    let mut term = PtyStreamTerminal::new("mux-dev", 80, 24)?;
+    term.attach_stream(mux_end)?;
+    assert!(term.is_attached());
+
+    // Simulate PTY output with ANSI colors, cursor positioning, and OSC window title.
+    ptyd_end.write_all(b"\x1b]0;owo-mux-dev\x07\x1b[32mPASS\x1b[0m build ok\r\n$ ")?;
+    ptyd_end.flush()?;
+
+    let read_bytes = term.poll_output()?;
+    assert!(read_bytes > 0);
+    assert_eq!(term.screen().title(), Some("owo-mux-dev"));
+    let lines = term.screen().visible_lines();
+    assert_eq!(lines[0], "PASS build ok");
+    assert_eq!(lines[1], "$ ");
+
+    // Interactive user input written to the socketpair reaches the ptyd side verbatim.
+    let written = term.send_input(b"cargo test\n")?;
+    assert_eq!(written, 11);
+    let mut buf = [0u8; 32];
+    let n = ptyd_end.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"cargo test\n");
+
+    // Terminal resize updates VT100 grid and yields structured ResizeRequest for ptyd.
+    let req = term.resize(120, 40)?;
+    assert_eq!(req.session_id, "mux-dev");
+    assert_eq!(req.cols, 120);
+    assert_eq!(req.rows, 40);
+    assert_eq!(term.screen().cols(), 120);
+    assert_eq!(term.screen().rows(), 40);
+    Ok(())
+}
+
+#[test]
+fn unified_searchable_settings_schema_rendering_readonly_and_secret_redaction()
+-> Result<(), SettingsError> {
+    let mut settings = SettingsViewState::with_core_defaults();
+
+    // Ingest a component manifest matching spec/schemas/v2/owo-component.schema.json.
+    let hw_manifest = json!({
+        "service_id": "hw",
+        "settings_meta": {
+            "category": "Hardware",
+            "order": 40,
+            "x-owo-scope": "product",
+            "properties": {
+                "hw.brightness": {
+                    "type": "integer",
+                    "x-owo-scope": "product",
+                    "x-owo-widget": "slider",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "default": 80,
+                    "description": "AMOLED panel brightness"
+                },
+                "hw.firmware_rev": {
+                    "type": "string",
+                    "readOnly": true,
+                    "default": "2.0.0",
+                    "description": "Reported firmware revision"
+                },
+                "hw.pairing_cred": {
+                    "type": "string",
+                    "x-owo-scope": "product",
+                    "x-owo-widget": "secret",
+                    "x-owo-secret-ref": true,
+                    "description": "Keychain pairing reference"
+                }
+            }
+        }
+    });
+    let added = settings.ingest_component_manifest(&hw_manifest)?;
+    assert_eq!(added, 3);
+
+    // Search filters across dynamically ingested schema fields.
+    settings.set_search_query("brightness");
+    let visible = settings.visible_entries();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].key, "hw.brightness");
+    assert_eq!(visible[0].scope, SettingScope::Product);
+    assert_eq!(visible[0].widget, SettingWidget::Slider);
+
+    // Read-only field rejects edits fail-closed.
+    let ro_err = settings.set_value("hw.firmware_rev", json!("9.9.9"), 100);
+    assert!(matches!(ro_err, Err(SettingsError::ReadOnly(_))));
+
+    // Editable slider validates bounds and updates config_rev with undo support.
+    let out_of_range = settings.set_value("hw.brightness", json!(150), 101);
+    assert!(matches!(out_of_range, Err(SettingsError::InvalidValue(_))));
+    let rev = settings.set_value("hw.brightness", json!(65), 102)?;
+    assert_eq!(rev, 1);
+
+    // Secret field rejects raw plaintext values fail-closed, accepts keychain:// refs,
+    // and never displays raw secret content.
+    let raw_err = settings.set_value("hw.pairing_cred", json!("plaintext-value"), 103);
+    assert!(matches!(raw_err, Err(SettingsError::RawSecretRejected(_))));
+    settings.set_value("hw.pairing_cred", json!("keychain://owo-hw/pair-0"), 104)?;
+    settings.set_search_query("pairing_cred");
+    let secret_entry = settings.visible_entries()[0];
+    assert_eq!(secret_entry.display_value(), "[REDACTED]");
+
+    // Auth provider status shapes remain accessible without relying purely on color.
+    assert_eq!(AuthProviderStatus::Fresh.accessible_shape(), "✓");
+    assert_eq!(AuthProviderStatus::Expiring.accessible_shape(), "!");
+    assert_eq!(AuthProviderStatus::NeedsLogin.accessible_shape(), "×");
+
+    // Undo restores previous value and decrements config_rev.
+    settings.undo_last();
+    settings.undo_last();
+    assert_eq!(settings.config_rev(), 0);
+    Ok(())
+}
+
+#[test]
+fn pointer_interactions_auth_handoff_palettes_and_window_seam() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = ManualClock::new(20_000);
+    let mut shell = BoringShell::new();
+
+    // Clicking auth_pill opens Auth popover; Tier 1 switches immediately, Tier 2 stages handoff.
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("auth_pill".into()),
+        }]),
+        &clock,
+    )?;
+    assert!(res.auth_popover_open);
+
+    let t1 = shell
+        .top_bar_mut()
+        .request_profile_switch("gh", "work", "mux-dev", true)?;
+    assert!(matches!(t1, AuthSwitchOutcome::SwitchedImmediate { .. }));
+
+    let t2 = shell
+        .top_bar_mut()
+        .request_profile_switch("claude", "team-pro", "mux-dev", true)?;
+    match t2 {
+        AuthSwitchOutcome::AwaitingHandoffConfirm(ref h) => {
+            assert!(h.secret_ref.starts_with("x-owo-secret-ref://claude/team-pro"));
+        }
+        AuthSwitchOutcome::SwitchedImmediate { .. } => {
+            return Err("Tier 2 switch with require_confirm must stage handoff".into());
+        }
+    }
+    assert_eq!(
+        shell.top_bar_mut().confirm_pending_handoff().as_deref(),
+        Some("team-pro")
+    );
+
+    // Clicking palette_picker opens corporate palettes and switches to paper-light.
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("palette_picker".into()),
+            },
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("palette_opt_paper-light".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.palette_id(), "paper-light");
+
+    // Custom Boring palette JSON loads fail-closed and invalid hex is rejected.
+    let custom_id = shell.palette_registry_mut().register_custom_boring_json(
+        r##"{"id":"corp-blue","label":"Corp Blue","bg":"#10141c","panel":"#18202c","accent":"#3b82f6"}"##,
+    )?;
+    assert_eq!(custom_id, "corp-blue");
+    assert!(
+        shell
+            .palette_registry_mut()
+            .register_custom_boring_json(r##"{"id":"bad","bg":"not-hex","panel":"#111111","accent":"#222222"}"##)
+            .is_err()
+    );
+
+    // Double-click session tile enters inline rename; Escape cancels without mutating name.
+    let orig_name = shell.left_rail().sessions()[0].name.clone();
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 2,
+                target_id: Some("session_tile_mux-dev".into()),
+            },
+            InjectEvent::Text {
+                text: "-draft".into(),
+            },
+            key_tap("escape", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().sessions()[0].name, orig_name);
+
+    // Clicking folder_del_Lab triggers safe-ungroup via real hit-testing and keeps all sessions.
+    let count_before = shell.left_rail().sessions().len();
+    shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("folder_del_Lab".into()),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().sessions().len(), count_before);
+    assert!(!shell.left_rail().folders().iter().any(|f| f.name == "Lab"));
+
+    // 1600ms PointerHold on session_close removes that session cleanly.
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerHold {
+            x: 0.0,
+            y: 0.0,
+            duration_ms: 1_600,
+            button: Some("left".into()),
+            target_id: Some("session_close_hw-lab".into()),
+        }]),
+        &clock,
+    )?;
+    assert!(res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), count_before - 1);
+
+    // Terminal resize fails closed on zero dimensions.
+    assert!(matches!(
+        shell.resize_active_terminal(0, 24),
+        Err(TerminalError::InvalidDimensions { .. })
+    ));
+
+    // Adapter A live window seam presents a complete Variant #16 scene cleanly.
+    struct MockWindow {
+        presented_quads: usize,
+    }
+    impl WindowSurfaceSeam for MockWindow {
+        fn logical_size(&self) -> (u32, u32) {
+            (1_440, 900)
+        }
+        fn backing_scale(&self) -> f64 {
+            2.0
+        }
+        fn present_scene(&mut self, scene: &owo_mux::render_target::RenderScene) -> Result<(), RenderError> {
+            self.presented_quads = scene.quads.len();
+            Ok(())
+        }
+    }
+    let mut win = MockWindow { presented_quads: 0 };
+    let rects = shell.render_to_window(&mut win, &clock)?;
+    assert!(win.presented_quads > 20);
+    assert!(!rects.is_empty());
+    Ok(())
+}
