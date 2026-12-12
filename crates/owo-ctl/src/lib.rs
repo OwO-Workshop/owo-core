@@ -71,11 +71,15 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// Reserved health-probe connection overflow slots (`SPEC.md` §8).
 pub const RESERVED_HEALTH_SLOTS: usize = 4;
 
-pub use client::CtlClient;
+pub use client::{CtlClient, PeerReverifyFn};
 pub use clock::{Clock, UptimeClock};
 pub use codec::{
-    FRAME_HEADER_LEN, FrameDecoder, check_json_depth, decode_frame, decode_payload, encode_frame,
-    read_frame, validate_frame_len, write_frame,
+    BorrowedRawEnvelope, FRAME_HEADER_LEN, FrameDecoder, RawEnvelope, RawWireFrame, WireFrame,
+    check_json_depth, decode_borrowed_raw_payload, decode_frame, decode_payload, decode_raw_frame,
+    decode_raw_payload, decode_raw_wire_frame, decode_wire_frame, encode_borrowed_raw_frame,
+    encode_frame, encode_raw_frame, encode_wire_frame, read_frame, read_raw_frame,
+    read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
+    write_wire_frame,
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
@@ -96,16 +100,18 @@ pub use model::{
     ConfigGetResult, ConfigSet, ConfigSetEntry, ConfigSetParams, ConfigSetResult, ConfigValidate,
     ConfigValidateParams, ConfigValidateResult, ConfigValidationIssue, DrawCmd, Envelope,
     EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe,
-    EventSubscribeParams, EventSubscribeResult, FleetHealthEntry, FleetHealthStatus,
-    HealthGetParams, HealthGetResult, HealthReport, HealthReportParams, Hello, HelloParams,
-    HelloResult, HelloSnapshot, HubDraining, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    InjectBatchParams, InjectEvent, JobCancel, JobCancelParams, JobCancelResult, JobProgress,
-    JobProgressParams, JobState, JobStatus, JobStatusParams, JobStatusResult, LastError,
-    LayoutRect, LifecycleCloseWindows, LifecycleCloseWindowsParams, LifecycleCloseWindowsResult,
-    LifecycleQuit, LifecycleQuitParams, LifecycleQuitResult, MIN_NEGOTIATED_FRAME_BYTES,
-    MacroLayerSpec, MacroLayerTrigger, PeerRole, ProductAbilitiesRecord, RESERVED_HOST_ALL,
-    RESERVED_HOST_LOCAL, ReadinessState, Register, RegisterParams, RegisterResult, ReplayCursor,
-    Reversibility, RiskTier, RpcCancel, RpcCancelParams, RpcCancelResult, ServiceHealthStatus,
+    EventSubscribeParams, EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
+    FEATURE_SCM_RIGHTS, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
+    HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
+    HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams, InjectEvent,
+    JobCancel, JobCancelParams, JobCancelResult, JobProgress, JobProgressParams, JobState,
+    JobStatus, JobStatusParams, JobStatusResult, LastError, LayoutRect, LifecycleCloseWindows,
+    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuit, LifecycleQuitParams,
+    LifecycleQuitResult, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_NOTIFICATION_HOP_COUNT,
+    MAX_STATE_KEYS_PER_SERVICE, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger,
+    PeerRole, ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, ReadinessState,
+    Register, RegisterParams, RegisterResult, ReplayCursor, Reversibility, RiskTier, RpcCancel,
+    RpcCancelParams, RpcCancelResult, ServiceCall, ServiceCallParams, ServiceHealthStatus,
     StateDelta, StateDeltaParams, StateEntry, StateGet, StateGetParams, StateGetResult,
     StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult, StreamOpen,
     StreamOpenParams, StreamOpenResult, SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
@@ -115,14 +121,17 @@ pub use model::{
     UpdateApplyServiceResult, UpdateChannel, UpdateCheck, UpdateCheckMode, UpdateCheckParams,
     UpdateCheckResult, UpdateDrain, UpdateDrainParams, UpdateDrainResult, UpdatePrepare,
     UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, UpdateServiceDiff,
-    UpdateSource, UpdateStatus, UpdateStatusParams, UpdateStatusResult,
-    event_topic_matches_service, is_reserved_host_id, is_reserved_owo_service_id,
-    is_valid_accent_hex, is_valid_artifact_id, is_valid_blake3_hex, is_valid_command_name,
-    is_valid_config_file, is_valid_config_key, is_valid_event_topic, is_valid_host_id,
+    UpdateSource, UpdateStatus, UpdateStatusParams, UpdateStatusResult, enforce_call_deadline,
+    event_topic_matches_service, is_async_op_worker_crashed, is_canonical_noop_config_value,
+    is_circuit_breaker_fault, is_reserved_host_id, is_reserved_owo_service_id, is_valid_accent_hex,
+    is_valid_artifact_id, is_valid_blake3_hex, is_valid_command_name, is_valid_config_file,
+    is_valid_config_key, is_valid_event_topic, is_valid_feature_name, is_valid_host_id,
     is_valid_job_id, is_valid_job_progress_topic, is_valid_method_name, is_valid_mime_type,
     is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id, is_valid_sha256_hex,
     is_valid_state_key, is_valid_surface_id, is_valid_third_party_service_id,
-    is_valid_topic_pattern, is_valid_update_plan_id, validate_artifact_path, validate_host_id,
+    is_valid_topic_pattern, is_valid_update_plan_id, validate_artifact_path, validate_call_stack,
+    validate_host_id, validate_peering_notification, validate_product_write_scope,
+    validate_secret_config_write, validate_service_namespace_registration, validate_service_quotas,
     validate_third_party_service_id, verify_approval_peer_scope,
 };
 pub use peer::{
@@ -135,7 +144,7 @@ pub use reconnect::{
     BackoffConfig, ReconnectMachine, ReconnectState, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
     is_security_error,
 };
-pub use server::{CtlServerSession, ServerConfig, negotiate_hello};
+pub use server::{CtlServerSession, ServerConfig, negotiate_features, negotiate_hello};
 #[cfg(any(test, feature = "sim"))]
 pub use sim::{
     CtlListener, CtlTransport, InMemoryListener, InMemoryTransport, PeerAuth, SimClock, SimPeerAuth,
