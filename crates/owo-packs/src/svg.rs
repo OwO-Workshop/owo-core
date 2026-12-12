@@ -1,9 +1,8 @@
 use crate::error::PackError;
+use crate::validate::FORBIDDEN_URL_SCHEMES;
 
 /// Maximum allowed SVG file size (1 MiB).
 pub const MAX_SVG_BYTES: usize = 1024 * 1024;
-
-const FORBIDDEN_DECLARATIONS: &[&str] = &["<!entity", "<!doctype", "<!element", "<!attlist"];
 
 const FORBIDDEN_ELEMENTS: &[&str] = &[
     "foreignobject",
@@ -15,28 +14,27 @@ const FORBIDDEN_ELEMENTS: &[&str] = &[
     "embed",
     "handler",
     "listener",
-];
-
-const FORBIDDEN_URL_SCHEMES: &[&str] = &[
-    "http://",
-    "https://",
-    "ftp://",
-    "ws://",
-    "wss://",
-    "file://",
-    "javascript:",
-    "vbscript:",
-    "data:text/html",
-    "data:application/javascript",
-    "data:text/javascript",
+    "style",
+    "animate",
+    "animatetransform",
+    "animatemotion",
+    "animatecolor",
+    "set",
+    "feimage",
+    "link",
+    "a",
 ];
 
 /// Validates SVG text fail-closed:
-/// - rejects XXE / DOCTYPE (`<!ENTITY`, `<!DOCTYPE`, etc.)
-/// - rejects active/embedded elements (`<foreignObject>`, `<script>`, `<audio>`, etc.)
-/// - rejects all `on*` event handler attributes
-/// - rejects all remote URLs (allowing only exact static `xmlns` SVG/XLink namespace URIs)
-/// - requires `shape-rendering="crispEdges"` on the root `<svg>` element
+/// - rejects all `<!...>` declarations (XXE `<!ENTITY`, `<!DOCTYPE`, CDATA) except comments
+/// - rejects all `<?...?>` processing instructions except strict `<?xml ...?>`
+/// - rejects active/embedded/style/SMIL elements (`<foreignObject>`, `<script>`, `<audio>`,
+///   `<style>`, `<set>`, `<animate*>`, `<feImage>`, `<a>`, etc.)
+/// - rejects all `on*` event handler attributes (including namespaced `svg:on*`)
+/// - rejects stray `/` or unquoted/malformed attribute syntax inside tags (zero DoS loops)
+/// - rejects numeric character references (`&#`) and remote/data URLs (allowing only exact
+///   static `xmlns` SVG/XLink namespace URIs and local `url(#id)` references)
+/// - requires root element to be `<svg>` with `shape-rendering="crispEdges"`
 pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
     if svg.len() > MAX_SVG_BYTES {
         return Err(PackError::SvgSecurityViolation {
@@ -51,20 +49,9 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
         });
     }
 
-    let lower = svg.to_ascii_lowercase();
-    for decl in FORBIDDEN_DECLARATIONS {
-        if lower.contains(decl) {
-            return Err(PackError::SvgSecurityViolation {
-                path: path.to_owned(),
-                reason: format!("forbidden XML declaration '{decl}'"),
-            });
-        }
-    }
-
-    // Scan tags carefully to validate element names, attributes, root <svg>, and URLs.
     let bytes = svg.as_bytes();
     let mut i = 0usize;
-    let mut saw_root_svg = false;
+    let mut saw_first_element = false;
     let mut root_has_crisp_edges = false;
 
     while i < bytes.len() {
@@ -83,7 +70,15 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
             i = i + 4 + end + 3;
             continue;
         }
-        // Skip processing instructions `<?xml ... ?>`
+        // Reject ALL `<!...>` declarations (DOCTYPE, ENTITY, ELEMENT, ATTLIST, CDATA)
+        if svg[i..].starts_with("<!") {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: "XML declarations (DOCTYPE/ENTITY/CDATA) are forbidden in pack SVGs"
+                    .to_owned(),
+            });
+        }
+        // Allow ONLY strict `<?xml ...?>` declaration; reject `<?xml-stylesheet ...?>` and others.
         if svg[i..].starts_with("<?") {
             let Some(end) = svg[i + 2..].find("?>") else {
                 return Err(PackError::SvgSecurityViolation {
@@ -91,15 +86,20 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
                     reason: "unterminated XML processing instruction".to_owned(),
                 });
             };
+            let pi_body = &svg[i + 2..i + 2 + end];
+            let pi_lower = pi_body.trim_start().to_ascii_lowercase();
+            let is_xml_decl = pi_lower == "xml"
+                || pi_lower
+                    .strip_prefix("xml")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()));
+            if !is_xml_decl || contains_forbidden_url_normalized(&pi_lower) {
+                return Err(PackError::SvgSecurityViolation {
+                    path: path.to_owned(),
+                    reason: "forbidden XML processing instruction".to_owned(),
+                });
+            }
             i = i + 2 + end + 2;
             continue;
-        }
-        // Reject CDATA sections that could hide scripts/entities in loose parsers
-        if svg[i..].starts_with("<![") {
-            return Err(PackError::SvgSecurityViolation {
-                path: path.to_owned(),
-                reason: "CDATA/marked sections are forbidden in pack SVGs".to_owned(),
-            });
         }
 
         let tag_end = find_tag_end(svg, i).ok_or_else(|| PackError::SvgSecurityViolation {
@@ -125,7 +125,12 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
             .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
             .unwrap_or(after_slash.len());
         let raw_name = &after_slash[..name_end];
-        // Strip optional namespace prefix (e.g. `svg:script` -> `script`)
+        if raw_name.is_empty() {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: "missing XML element name".to_owned(),
+            });
+        }
         let local_name = raw_name
             .rsplit_once(':')
             .map_or(raw_name, |(_, local)| local)
@@ -139,10 +144,28 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
         }
 
         if !is_closing {
-            let attrs_str = after_slash[name_end..].trim_end_matches('/').trim();
-            let is_root = !saw_root_svg && local_name == "svg";
-            if is_root {
-                saw_root_svg = true;
+            // Only a literal `/>` (no space between `/` and `>`) is valid XML self-closing syntax.
+            let raw_rest = &after_slash[name_end..];
+            if raw_rest.starts_with('/') && raw_rest != "/" {
+                return Err(PackError::SvgSecurityViolation {
+                    path: path.to_owned(),
+                    reason: "malformed '/' delimiter inside SVG opening tag".to_owned(),
+                });
+            }
+            let without_self_close = if tag_body.ends_with('/') {
+                raw_rest.strip_suffix('/').unwrap_or(raw_rest)
+            } else {
+                raw_rest
+            };
+            let attrs_str = without_self_close.trim();
+
+            let is_root = !saw_first_element;
+            saw_first_element = true;
+            if is_root && local_name != "svg" {
+                return Err(PackError::SvgSecurityViolation {
+                    path: path.to_owned(),
+                    reason: format!("root element must be <svg>, found '<{local_name}>'"),
+                });
             }
             let has_crisp = scan_tag_attributes(path, attrs_str, is_root)?;
             if is_root {
@@ -153,7 +176,7 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
         i = tag_end + 1;
     }
 
-    if !saw_root_svg {
+    if !saw_first_element {
         return Err(PackError::SvgSecurityViolation {
             path: path.to_owned(),
             reason: "missing root <svg> element".to_owned(),
@@ -165,17 +188,16 @@ pub fn validate_svg_named(path: &str, svg: &str) -> Result<(), PackError> {
         });
     }
 
-    // Final defense-in-depth scan of full SVG text after stripping exact static SVG xmlns URIs.
-    let scrubbed = lower
+    // Defense-in-depth scan of full SVG text after stripping exact static SVG xmlns URIs.
+    let scrubbed = svg
+        .to_ascii_lowercase()
         .replace("http://www.w3.org/2000/svg", "")
         .replace("http://www.w3.org/1999/xlink", "");
-    for scheme in FORBIDDEN_URL_SCHEMES {
-        if scrubbed.contains(scheme) {
-            return Err(PackError::RemoteUrlForbidden {
-                location: path.to_owned(),
-                value: (*scheme).to_owned(),
-            });
-        }
+    if let Some(scheme) = find_forbidden_scheme(&scrubbed) {
+        return Err(PackError::RemoteUrlForbidden {
+            location: path.to_owned(),
+            value: scheme.to_owned(),
+        });
     }
 
     Ok(())
@@ -211,6 +233,13 @@ fn scan_tag_attributes(path: &str, attrs: &str, is_root_svg: bool) -> Result<boo
         if i >= bytes.len() {
             break;
         }
+        if bytes[i] == b'/' || bytes[i] == b'=' {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: "malformed delimiter inside SVG tag attributes".to_owned(),
+            });
+        }
+
         let name_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -220,12 +249,21 @@ fn scan_tag_attributes(path: &str, attrs: &str, is_root_svg: bool) -> Result<boo
             i += 1;
         }
         let attr_name = &attrs[name_start..i];
+        if attr_name.is_empty() {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: "empty SVG attribute name".to_owned(),
+            });
+        }
         let attr_lower = attr_name.to_ascii_lowercase();
+        let attr_local = attr_lower
+            .rsplit_once(':')
+            .map_or(attr_lower.as_str(), |(_, local)| local);
 
-        // Reject any `on*` event handler attribute (e.g. onload, onclick, onerror, onbegin).
-        if attr_lower.len() >= 3
-            && attr_lower.starts_with("on")
-            && attr_lower.as_bytes()[2].is_ascii_alphabetic()
+        // Reject any `on*` event handler attribute (including namespaced `svg:onload`).
+        if attr_local.len() >= 3
+            && attr_local.starts_with("on")
+            && attr_local.as_bytes()[2].is_ascii_alphabetic()
         {
             return Err(PackError::SvgSecurityViolation {
                 path: path.to_owned(),
@@ -237,64 +275,69 @@ fn scan_tag_attributes(path: &str, attrs: &str, is_root_svg: bool) -> Result<boo
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: format!("malformed SVG attribute '{attr_name}' missing '='"),
+            });
         }
         i += 1; // consume '='
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() {
-            break;
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: format!("SVG attribute '{attr_name}' value must be quoted"),
+            });
         }
 
-        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
             i += 1;
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                return Err(PackError::SvgSecurityViolation {
-                    path: path.to_owned(),
-                    reason: "unterminated SVG attribute quote".to_owned(),
-                });
-            }
-            let val = &attrs[val_start..i];
-            i += 1;
-            val
-        } else {
-            let val_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &attrs[val_start..i]
-        };
+        }
+        if i >= bytes.len() {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: "unterminated SVG attribute quote".to_owned(),
+            });
+        }
+        let val_trimmed = attrs[val_start..i].trim();
+        i += 1;
 
-        let val_trimmed = value.trim();
+        // Reject numeric/hex XML character references (`&#...;`) that can obfuscate schemes/URIs.
+        if val_trimmed.contains("&#") {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: format!("numeric XML character references forbidden in '{attr_name}'"),
+            });
+        }
+
         let val_lower = val_trimmed.to_ascii_lowercase();
-
         let is_allowed_xmlns = (attr_lower == "xmlns" && val_lower == "http://www.w3.org/2000/svg")
             || (attr_lower == "xmlns:xlink" && val_lower == "http://www.w3.org/1999/xlink");
 
         if !is_allowed_xmlns {
-            for scheme in FORBIDDEN_URL_SCHEMES {
-                if val_lower.contains(scheme) {
-                    return Err(PackError::RemoteUrlForbidden {
-                        location: format!("{path}@{attr_name}"),
-                        value: val_trimmed.to_owned(),
-                    });
-                }
-            }
-            // Reject protocol-relative remote references like `//evil.example/x.png`.
-            if matches!(attr_lower.as_str(), "href" | "xlink:href" | "src")
-                && val_trimmed.starts_with("//")
-            {
+            // Strip ASCII whitespace & control chars so `ht\ttps://` or `java\tscript:` cannot bypass.
+            let compact: String = val_lower
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+                .collect();
+            if find_forbidden_scheme(&compact).is_some() {
                 return Err(PackError::RemoteUrlForbidden {
                     location: format!("{path}@{attr_name}"),
                     value: val_trimmed.to_owned(),
                 });
             }
+            if matches!(attr_local, "href" | "src") && compact.starts_with("//") {
+                return Err(PackError::RemoteUrlForbidden {
+                    location: format!("{path}@{attr_name}"),
+                    value: val_trimmed.to_owned(),
+                });
+            }
+            // Any CSS `url(...)` inside an attribute must strictly target a local fragment `#id`.
+            validate_css_urls_local_only(path, attr_name, &compact)?;
         }
 
         if is_root_svg && attr_lower == "shape-rendering" && val_trimmed == "crispEdges" {
@@ -303,4 +346,41 @@ fn scan_tag_attributes(path: &str, attrs: &str, is_root_svg: bool) -> Result<boo
     }
 
     Ok(found_crisp)
+}
+
+fn validate_css_urls_local_only(path: &str, attr_name: &str, compact: &str) -> Result<(), PackError> {
+    let mut rest = compact;
+    while let Some(pos) = rest.find("url(") {
+        let after = &rest[pos + 4..];
+        let Some(end) = after.find(')') else {
+            return Err(PackError::SvgSecurityViolation {
+                path: path.to_owned(),
+                reason: format!("unterminated url(...) in '{attr_name}'"),
+            });
+        };
+        let target = after[..end].trim_matches(|c| c == '"' || c == '\'');
+        if !target.starts_with('#') || target.len() < 2 {
+            return Err(PackError::RemoteUrlForbidden {
+                location: format!("{path}@{attr_name}"),
+                value: format!("url({target})"),
+            });
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
+fn contains_forbidden_url_normalized(lower: &str) -> bool {
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    find_forbidden_scheme(&compact).is_some() || compact.contains("//")
+}
+
+fn find_forbidden_scheme(s: &str) -> Option<&'static str> {
+    FORBIDDEN_URL_SCHEMES
+        .iter()
+        .copied()
+        .find(|scheme| s.contains(scheme))
 }

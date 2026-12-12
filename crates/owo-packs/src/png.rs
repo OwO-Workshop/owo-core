@@ -5,8 +5,9 @@ use crate::{PngInfo, MAX_DECODED_RGBA_BYTES};
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 const BYTES_PER_RGBA_PIXEL: u64 = 4;
 
-/// Validates raw PNG bytes: signature, every chunk's IEEE 802.3 CRC32, `IHDR`, `IDAT`, `IEND`
-/// with zero trailing bytes, and decoded RGBA buffer `<= MAX_DECODED_RGBA_BYTES` (16 MiB).
+/// Validates raw PNG bytes: signature, ASCII chunk types, every chunk's IEEE 802.3 CRC32,
+/// `IHDR`, `PLTE` (when indexed color_type 3), contiguous non-empty `IDAT`, `IEND` with zero
+/// trailing bytes, and decoded RGBA buffer `<= MAX_DECODED_RGBA_BYTES` (16 MiB).
 pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, PackError> {
     if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
         return Err(PackError::PngInvalid {
@@ -17,7 +18,9 @@ pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, Pac
 
     let mut offset = 8usize;
     let mut ihdr: Option<PngInfo> = None;
-    let mut saw_idat = false;
+    let mut saw_plte = false;
+    let mut idat_bytes: usize = 0;
+    let mut idat_finished = false;
     let mut saw_iend = false;
 
     while offset < bytes.len() {
@@ -47,6 +50,13 @@ pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, Pac
             bytes[offset + 3],
         ]) as usize;
         let chunk_type = &bytes[offset + 4..offset + 8];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return Err(PackError::PngInvalid {
+                path: path.to_owned(),
+                reason: "non-ASCII PNG chunk type".to_owned(),
+            });
+        }
+
         let data_start = header_end;
         let data_end = data_start
             .checked_add(length)
@@ -98,8 +108,28 @@ pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, Pac
                 path: path.to_owned(),
                 reason: "duplicate IHDR chunk".to_owned(),
             });
+        } else if chunk_type == b"PLTE" {
+            if idat_bytes > 0 || idat_finished {
+                return Err(PackError::PngInvalid {
+                    path: path.to_owned(),
+                    reason: "PLTE chunk must appear before IDAT".to_owned(),
+                });
+            }
+            if data.is_empty() || !data.len().is_multiple_of(3) || data.len() > 768 {
+                return Err(PackError::PngInvalid {
+                    path: path.to_owned(),
+                    reason: "invalid PLTE palette length".to_owned(),
+                });
+            }
+            saw_plte = true;
         } else if chunk_type == b"IDAT" {
-            saw_idat = true;
+            if idat_finished {
+                return Err(PackError::PngInvalid {
+                    path: path.to_owned(),
+                    reason: "non-contiguous IDAT chunks".to_owned(),
+                });
+            }
+            idat_bytes = idat_bytes.saturating_add(data.len());
         } else if chunk_type == b"IEND" {
             if !data.is_empty() {
                 return Err(PackError::PngInvalid {
@@ -108,6 +138,8 @@ pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, Pac
                 });
             }
             saw_iend = true;
+        } else if idat_bytes > 0 {
+            idat_finished = true;
         }
 
         offset = crc_end;
@@ -117,10 +149,16 @@ pub fn validate_png_bytes_named(path: &str, bytes: &[u8]) -> Result<PngInfo, Pac
         path: path.to_owned(),
         reason: "missing IHDR chunk".to_owned(),
     })?;
-    if !saw_idat {
+    if info.color_type == 3 && !saw_plte {
         return Err(PackError::PngInvalid {
             path: path.to_owned(),
-            reason: "missing IDAT image data chunk".to_owned(),
+            reason: "indexed PNG (color_type=3) missing required PLTE chunk".to_owned(),
+        });
+    }
+    if idat_bytes == 0 {
+        return Err(PackError::PngInvalid {
+            path: path.to_owned(),
+            reason: "missing non-empty IDAT image data chunk".to_owned(),
         });
     }
     if !saw_iend {
@@ -151,6 +189,16 @@ pub fn validate_sprite_png_named(
             reason: "frame dimensions must be non-zero".to_owned(),
         });
     }
+    if sprite.animations.is_empty() {
+        return Err(PackError::PngGridMismatch {
+            path: path.to_owned(),
+            width: info.width,
+            height: info.height,
+            frame_w: sprite.frame_w,
+            frame_h: sprite.frame_h,
+            reason: "sprite descriptor must declare at least one animation".to_owned(),
+        });
+    }
     if info.width % sprite.frame_w != 0 || info.height % sprite.frame_h != 0 {
         return Err(PackError::PngGridMismatch {
             path: path.to_owned(),
@@ -165,6 +213,16 @@ pub fn validate_sprite_png_named(
     let cols = info.width / sprite.frame_w;
     let rows = info.height / sprite.frame_h;
     for (slug, anim) in &sprite.animations {
+        if anim.frames == 0 {
+            return Err(PackError::PngGridMismatch {
+                path: path.to_owned(),
+                width: info.width,
+                height: info.height,
+                frame_w: sprite.frame_w,
+                frame_h: sprite.frame_h,
+                reason: format!("animation '{slug}' must declare frames >= 1"),
+            });
+        }
         if anim.row >= rows {
             return Err(PackError::PngGridMismatch {
                 path: path.to_owned(),
@@ -253,7 +311,8 @@ fn parse_ihdr(path: &str, data: &[u8]) -> Result<PngInfo, PackError> {
     })
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+/// Computes IEEE 802.3 CRC32 used by PNG chunks.
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &b in bytes {
         crc ^= u32::from(b);

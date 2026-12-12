@@ -1,6 +1,19 @@
 use crate::error::PackError;
 use crate::MIN_WCAG_AA_CONTRAST;
 
+const BLACK: Rgba = Rgba {
+    r: 0,
+    g: 0,
+    b: 0,
+    a: 1.0,
+};
+const WHITE: Rgba = Rgba {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 1.0,
+};
+
 /// Parsed sRGBA color with channels in `0..=255` and alpha in `0.0..=1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
@@ -10,14 +23,11 @@ pub struct Rgba {
     pub a: f64,
 }
 
-/// Parses `#RRGGBB`, `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)`.
+/// Parses `#RRGGBB`, `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)` matching
+/// `biome-pack.schema.json#/$defs/colorValue` strictly (no outer whitespace or exponent syntax).
 pub fn parse_color(field: &str, raw: &str) -> Result<Rgba, PackError> {
-    let s = raw.trim();
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() != 6 && hex.len() != 8 {
-            return Err(invalid_color(field, raw));
-        }
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let Some(hex) = raw.strip_prefix('#') {
+        if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid_color(field, raw));
         }
         let r = parse_hex_byte(&hex[0..2], field, raw)?;
@@ -31,7 +41,7 @@ pub fn parse_color(field: &str, raw: &str) -> Result<Rgba, PackError> {
         return Ok(Rgba { r, g, b, a });
     }
 
-    if let Some(inner) = s
+    if let Some(inner) = raw
         .strip_prefix("rgb(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
@@ -45,7 +55,7 @@ pub fn parse_color(field: &str, raw: &str) -> Result<Rgba, PackError> {
         return Ok(Rgba { r, g, b, a: 1.0 });
     }
 
-    if let Some(inner) = s
+    if let Some(inner) = raw
         .strip_prefix("rgba(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
@@ -87,13 +97,23 @@ pub fn validate_shadow(field: &str, raw: &str) -> Result<(), PackError> {
 ///
 /// If the foreground color has `alpha < 1.0`, it is composited over the background color
 /// using standard Porter-Duff source-over blending before luminance calculation.
+/// If the background color itself has `alpha < 1.0`, returns the minimum (worst-case) contrast
+/// ratio across `#000000` and `#ffffff` underlays.
 pub fn wcag_contrast_ratio(fg: &str, bg: &str) -> Result<f64, PackError> {
     let fg_c = parse_color("foreground", fg)?;
     let bg_c = parse_color("background", bg)?;
+    if bg_c.a < 1.0 {
+        let on_black = contrast_ratio_rgba(fg_c, composite_over(bg_c, BLACK));
+        let on_white = contrast_ratio_rgba(fg_c, composite_over(bg_c, WHITE));
+        return Ok(on_black.min(on_white));
+    }
     Ok(contrast_ratio_rgba(fg_c, bg_c))
 }
 
 /// Checks that `text` achieves WCAG AA (`>= 4.5:1`) contrast against `bg`, `surface`, and `chrome`.
+///
+/// Translucent `bg` is evaluated conservatively against both `#000000` and `#ffffff` underlays
+/// so transparent backgrounds cannot bypass WCAG AA contrast checks.
 pub fn check_palette_wcag_aa(
     text: &str,
     bg: &str,
@@ -105,22 +125,30 @@ pub fn check_palette_wcag_aa(
     let surface_c = parse_color("palette.surface", surface)?;
     let chrome_c = parse_color("palette.chrome", chrome)?;
 
-    // Composite translucent surface/chrome over bg before computing text contrast.
-    let eff_surface = composite_over(surface_c, bg_c);
-    let eff_chrome = composite_over(chrome_c, bg_c);
+    let underlays: &[Rgba] = if bg_c.a < 1.0 {
+        &[BLACK, WHITE]
+    } else {
+        &[BLACK]
+    };
 
-    for (pair, backdrop) in [
-        ("text/bg", bg_c),
-        ("text/surface", eff_surface),
-        ("text/chrome", eff_chrome),
-    ] {
-        let ratio = contrast_ratio_rgba(text_c, backdrop);
-        if ratio < MIN_WCAG_AA_CONTRAST {
-            return Err(PackError::LowContrast {
-                pair: pair.to_owned(),
-                ratio,
-                min_ratio: MIN_WCAG_AA_CONTRAST,
-            });
+    for &underlay in underlays {
+        let eff_bg = composite_over(bg_c, underlay);
+        let eff_surface = composite_over(surface_c, eff_bg);
+        let eff_chrome = composite_over(chrome_c, eff_bg);
+
+        for (pair, backdrop) in [
+            ("text/bg", eff_bg),
+            ("text/surface", eff_surface),
+            ("text/chrome", eff_chrome),
+        ] {
+            let ratio = contrast_ratio_rgba(text_c, backdrop);
+            if ratio < MIN_WCAG_AA_CONTRAST {
+                return Err(PackError::LowContrast {
+                    pair: pair.to_owned(),
+                    ratio,
+                    min_ratio: MIN_WCAG_AA_CONTRAST,
+                });
+            }
         }
     }
     Ok(())
@@ -157,7 +185,8 @@ fn relative_luminance(c: Rgba) -> f64 {
 
 fn srgb_to_linear(channel: u8) -> f64 {
     let v = f64::from(channel) / 255.0;
-    if v <= 0.03928 {
+    // WCAG 2.1 / IEC 61966-2-1 sRGB linearization threshold.
+    if v <= 0.04045 {
         v / 12.92
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
@@ -169,14 +198,30 @@ fn parse_hex_byte(s: &str, field: &str, raw: &str) -> Result<u8, PackError> {
 }
 
 fn parse_u8_strict(s: &str, field: &str, raw: &str) -> Result<u8, PackError> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || s.len() > 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_color(field, raw));
+    }
+    // Reject leading zeros on 2-digit/3-digit numbers like "001" except "0" itself, matching schema.
+    if s.len() > 1 && s.starts_with('0') && s != "00" {
         return Err(invalid_color(field, raw));
     }
     s.parse::<u8>().map_err(|_| invalid_color(field, raw))
 }
 
+/// Strictly matches `1(\.0+)?|0(\.[0-9]+)?|\.[0-9]+`.
 fn parse_alpha_strict(s: &str, field: &str, raw: &str) -> Result<f64, PackError> {
-    if s.is_empty() {
+    let valid_grammar = if let Some(frac) = s.strip_prefix("1.") {
+        !frac.is_empty() && frac.bytes().all(|b| b == b'0')
+    } else if s == "1" || s == "0" {
+        true
+    } else if let Some(frac) = s.strip_prefix("0.") {
+        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit())
+    } else if let Some(frac) = s.strip_prefix('.') {
+        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    if !valid_grammar {
         return Err(invalid_color(field, raw));
     }
     let val = s.parse::<f64>().map_err(|_| invalid_color(field, raw))?;

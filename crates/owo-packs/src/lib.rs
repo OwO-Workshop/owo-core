@@ -8,14 +8,14 @@
 //! - `owo.prop-pack.v1`
 //! - `owo.audio-pack.v1`
 
-pub mod audio;
-pub mod color;
-pub mod error;
-pub mod fs_safe;
-pub mod model;
-pub mod png;
-pub mod svg;
-pub mod validate;
+mod audio;
+mod color;
+mod error;
+mod fs_safe;
+mod model;
+mod png;
+mod svg;
+mod validate;
 
 use std::path::PathBuf;
 
@@ -80,4 +80,9 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<PngInfo, PackError> {
 /// Validates PNG bytes against a `SpriteDescriptor` grid (`frame_w`, `frame_h`, rows, frames).
 pub fn validate_sprite_png(bytes: &[u8], sprite: &SpriteDescriptor) -> Result<PngInfo, PackError> {
     png::validate_sprite_png_named(&sprite.sheet_path, bytes, sprite)
+}
+
+#[doc(hidden)]
+pub fn png_crc32(bytes: &[u8]) -> u32 {
+    png::crc32(bytes)
 }

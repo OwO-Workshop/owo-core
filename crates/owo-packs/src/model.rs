@@ -23,7 +23,10 @@ pub enum PackKind {
 }
 
 /// Unified manifest enum across all OwO v2 pack contracts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Construct via [`crate::parse_manifest_str`], [`crate::load_pack`], or [`crate::validate_pack`]
+/// so schema dispatch is always fail-closed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum PackManifest {
     Biome(Box<BiomePack>),
@@ -244,6 +247,32 @@ pub struct IconSlots {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl IconSlots {
+    pub(crate) fn named_slots(&self) -> [(&'static str, &Option<VisualSlot>); 19] {
+        [
+            ("icons.status_lamp", &self.status_lamp),
+            ("icons.status_lamp_ok", &self.status_lamp_ok),
+            ("icons.status_lamp_warn", &self.status_lamp_warn),
+            ("icons.status_lamp_err", &self.status_lamp_err),
+            ("icons.status_lamp_idle", &self.status_lamp_idle),
+            ("icons.folder_closed", &self.folder_closed),
+            ("icons.folder_open", &self.folder_open),
+            ("icons.terminal", &self.terminal),
+            ("icons.tickets", &self.tickets),
+            ("icons.speak", &self.speak),
+            ("icons.files", &self.files),
+            ("icons.settings", &self.settings),
+            ("icons.close", &self.close),
+            ("icons.dpad", &self.dpad),
+            ("icons.product_mux", &self.product_mux),
+            ("icons.product_speak", &self.product_speak),
+            ("icons.product_hardware", &self.product_hardware),
+            ("icons.product_macros", &self.product_macros),
+            ("icons.product_control", &self.product_control),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CornerOrnaments {
     #[serde(default)]
@@ -256,6 +285,17 @@ pub struct CornerOrnaments {
     pub br: Option<VisualSlot>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl CornerOrnaments {
+    pub(crate) fn named_slots(&self) -> [(&'static str, &Option<VisualSlot>); 4] {
+        [
+            ("corner_ornaments.tl", &self.tl),
+            ("corner_ornaments.tr", &self.tr),
+            ("corner_ornaments.bl", &self.bl),
+            ("corner_ornaments.br", &self.br),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +312,17 @@ pub struct EdgeDecor {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl EdgeDecor {
+    pub(crate) fn named_slots(&self) -> [(&'static str, &Option<VisualSlot>); 4] {
+        [
+            ("edge_decor.top", &self.top),
+            ("edge_decor.bottom", &self.bottom),
+            ("edge_decor.left", &self.left),
+            ("edge_decor.right", &self.right),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rooms {
     #[serde(default)]
@@ -286,6 +337,17 @@ pub struct Rooms {
     pub props: Option<Vec<PropRef>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Rooms {
+    pub(crate) fn named_slots(&self) -> [(&'static str, &Option<VisualSlot>); 4] {
+        [
+            ("rooms.habitat", &self.habitat),
+            ("rooms.alcove", &self.alcove),
+            ("rooms.hallway", &self.hallway),
+            ("rooms.dressing_room", &self.dressing_room),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

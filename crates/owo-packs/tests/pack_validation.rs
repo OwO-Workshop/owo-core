@@ -1,5 +1,5 @@
 use owo_packs::{
-    install_pack, load_pack, parse_manifest_str, validate_pack, validate_png_bytes,
+    install_pack, load_pack, parse_manifest_str, png_crc32, validate_pack, validate_png_bytes,
     validate_sprite_png, validate_svg_str, wcag_contrast_ratio, AnimationSpec, PackError, PackKind,
     PackManifest, SpriteDescriptor, MAX_DECODED_RGBA_BYTES, MIN_DELETE_HOLD_MS,
     MIN_WCAG_AA_CONTRAST,
@@ -47,29 +47,13 @@ fn repo_root() -> PathBuf {
         .join("..")
 }
 
-/// Minimal valid PNG generator (with valid IEEE 802.3 CRC32) for tests.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     let len = data.len() as u32;
     out.extend_from_slice(&len.to_be_bytes());
     let crc_start = out.len();
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
-    let crc = crc32(&out[crc_start..]);
+    let crc = png_crc32(&out[crc_start..]);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
@@ -118,9 +102,14 @@ fn make_valid_wav(sample_rate: u32, channels: u16, bits_per_sample: u16, pcm_len
 }
 
 fn make_valid_opus_ogg() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"OggS");
-    out.extend_from_slice(&[0u8; 24]);
+    // Valid Ogg BOS page header (27 bytes) + 1 lacing byte (19) + 19-byte OpusHead packet.
+    let mut out = Vec::with_capacity(47);
+    out.extend_from_slice(b"OggS"); // capture_pattern
+    out.push(0); // stream_structure_version = 0
+    out.push(0x02); // header_type_flag = BOS
+    out.extend_from_slice(&[0u8; 20]); // granule, serial, page_seq, crc
+    out.push(1); // page_segments = 1
+    out.push(19); // lacing value = 19 bytes
     out.extend_from_slice(b"OpusHead");
     out.extend_from_slice(&[1, 1, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
     out
@@ -379,6 +368,14 @@ fn rejects_symlink_escapes_in_asset_subdir_root_and_unreferenced_files() -> Test
         "expected SymlinkForbidden for symlinked pack root, got {err2:?}"
     );
 
+    // 2b. Symlinked pack root with trailing slash (macOS O_NOFOLLOW bypass guard)
+    let linked_root_slash = PathBuf::from(format!("{}/", linked_root.display()));
+    let err2b = validate_pack(&linked_root_slash, true).err();
+    assert!(
+        matches!(err2b, Some(PackError::SymlinkForbidden { .. })),
+        "expected SymlinkForbidden for trailing-slash symlink root, got {err2b:?}"
+    );
+
     // 3. Unreferenced symlink hiding inside pack dir
     let pack3 = TempDir::new("symlink-unreferenced")?;
     fs::write(pack3.path().join("sheet.png"), make_minimal_png(64, 64, true))?;
@@ -463,6 +460,71 @@ fn svg_security_rules_enforce_crisp_edges_and_reject_active_content() -> TestRes
     let remote_href = r#"<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><image href="https://evil.example/x.png"/></svg>"#;
     assert!(matches!(
         validate_svg_str(remote_href),
+        Err(PackError::RemoteUrlForbidden { .. })
+    ));
+
+    // Step 4 review regression guards: stray '/' DoS, PIs, <style>, SMIL, entities, tab-obfuscation, data:, svg:on*, wrapped root
+    let stray_slash_dos = r#"<svg/onload="alert(1)" shape-rendering="crispEdges"/>"#;
+    assert!(matches!(
+        validate_svg_str(stray_slash_dos),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let space_slash_dos =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><rect x="1" / ></svg>"#;
+    assert!(matches!(
+        validate_svg_str(space_slash_dos),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let xml_stylesheet = r#"<?xml-stylesheet type="text/xsl" href="//evil.example/x.xsl"?><svg shape-rendering="crispEdges"/>"#;
+    assert!(matches!(
+        validate_svg_str(xml_stylesheet),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let style_import = r#"<svg shape-rendering="crispEdges"><style>@import url("//evil.example/a.css");</style></svg>"#;
+    assert!(matches!(
+        validate_svg_str(style_import),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let entity_url =
+        r#"<svg shape-rendering="crispEdges"><image href="&#x68;ttps://evil.example/x.png"/></svg>"#;
+    assert!(matches!(
+        validate_svg_str(entity_url),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let tab_scheme =
+        "<svg shape-rendering=\"crispEdges\"><image href=\"ht\ttps://evil.example/x.png\"/></svg>";
+    assert!(matches!(
+        validate_svg_str(tab_scheme),
+        Err(PackError::RemoteUrlForbidden { .. })
+    ));
+    let data_svg =
+        r#"<svg shape-rendering="crispEdges"><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>"#;
+    assert!(matches!(
+        validate_svg_str(data_svg),
+        Err(PackError::RemoteUrlForbidden { .. })
+    ));
+    let ns_onload =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges" svg:onload="alert(1)"/>"#;
+    assert!(matches!(
+        validate_svg_str(ns_onload),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let wrapped_root = r#"<html><svg shape-rendering="crispEdges"/></html>"#;
+    assert!(matches!(
+        validate_svg_str(wrapped_root),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    let smil_set = r#"<svg shape-rendering="crispEdges"><set attributeName="href" to="x"/></svg>"#;
+    assert!(matches!(
+        validate_svg_str(smil_set),
+        Err(PackError::SvgSecurityViolation { .. })
+    ));
+    // Local fragment `url(#grad)` is allowed; protocol-relative `url(//evil.example/x)` is rejected.
+    let local_grad = r##"<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="4" height="4"/></svg>"##;
+    validate_svg_str(local_grad)?;
+    let remote_css_url = r#"<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><rect style="fill:url(//evil.example/x)" width="4" height="4"/></svg>"#;
+    assert!(matches!(
+        validate_svg_str(remote_css_url),
         Err(PackError::RemoteUrlForbidden { .. })
     ));
     Ok(())
@@ -954,6 +1016,154 @@ fn validates_gear_packs_and_rejects_external_delete_fx_below_floor_and_ambiguous
     assert!(matches!(
         validate_pack(ambig.path(), true).err(),
         Some(PackError::AmbiguousManifest { .. })
+    ));
+
+    // Translucent palette.bg cannot bypass WCAG AA contrast
+    let translucent_bg = r##"{
+        "schema": "owo.biome-pack.v1",
+        "id": "clear-bg",
+        "name": "Clear Bg",
+        "mode": "boring",
+        "palette": {
+            "bg": "rgba(0, 0, 0, 0.0)",
+            "surface": "#1e293b",
+            "chrome": "#0b1120",
+            "border": "#334155",
+            "accent": "#38bdf8",
+            "glow": "rgba(56, 189, 248, 0.30)",
+            "text": "#ffffff",
+            "muted": "#94a3b8"
+        }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(translucent_bg, true).err(),
+        Some(PackError::LowContrast { .. })
+    ));
+
+    // Strict CSS color grammar rejects exponent/plus alpha and outer whitespace
+    assert!(matches!(
+        wcag_contrast_ratio(" #ffffff ", "#000000"),
+        Err(PackError::InvalidColor { .. })
+    ));
+    assert!(matches!(
+        wcag_contrast_ratio("rgba(255, 255, 255, +0.5)", "#000000"),
+        Err(PackError::InvalidColor { .. })
+    ));
+    assert!(matches!(
+        wcag_contrast_ratio("rgba(255, 255, 255, 1e-1)", "#000000"),
+        Err(PackError::InvalidColor { .. })
+    ));
+
+    // Explicit JSON null on const/security fields fails closed even in runtime mode
+    let null_audio = r#"{
+        "schema": "owo.audio-pack.v1",
+        "id": "null-audio",
+        "name": "Null Audio",
+        "default_enabled": null,
+        "tones": { "path": "tones.json", "byte_len": 16 }
+    }"#;
+    assert!(matches!(
+        parse_manifest_str(null_audio, false).err(),
+        Some(PackError::SchemaViolation { .. })
+    ));
+
+    // Remote URL inside JSON object key & data: URI inside extra fail closed
+    let url_in_key = r##"{
+        "schema": "owo.biome-pack.v1",
+        "id": "key-url",
+        "name": "Key Url",
+        "mode": "boring",
+        "https://evil.example/k": true,
+        "palette": {
+            "bg": "#0f172a",
+            "surface": "#1e293b",
+            "chrome": "#0b1120",
+            "border": "#334155",
+            "accent": "#38bdf8",
+            "glow": "rgba(56, 189, 248, 0.30)",
+            "text": "#f1f5f9",
+            "muted": "#94a3b8"
+        }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(url_in_key, false).err(),
+        Some(PackError::RemoteUrlForbidden { .. })
+    ));
+
+    // External .json sprite slot in a biome MUST validate its PNG grid math
+    let ext_sprite = TempDir::new("ext-sprite-slot")?;
+    fs::create_dir_all(ext_sprite.path().join("icons"))?;
+    fs::write(
+        ext_sprite.path().join("icons/term.png"),
+        make_minimal_png(30, 16, true), // 30 % 16 != 0 -> grid mismatch!
+    )?;
+    fs::write(
+        ext_sprite.path().join("icons/term.json"),
+        r#"{
+            "schema": "owo.sprite.v1",
+            "sheet_path": "icons/term.png",
+            "frame_w": 16,
+            "frame_h": 16,
+            "animations": { "idle": { "row": 0, "frames": 2, "fps": 2.0 } }
+        }"#,
+    )?;
+    fs::write(
+        ext_sprite.path().join("biome.json"),
+        r##"{
+            "schema": "owo.biome-pack.v1",
+            "id": "ext-sprite",
+            "name": "Ext Sprite",
+            "mode": "pixel",
+            "palette": {
+                "bg": "#0b1215",
+                "surface": "#132026",
+                "chrome": "#080e11",
+                "border": "#2a444e",
+                "accent": "#84cc16",
+                "glow": "rgba(132, 204, 22, 0.38)",
+                "text": "#ecfdf5",
+                "muted": "#7da0a8"
+            },
+            "icons": { "terminal": "icons/term.json" }
+        }"##,
+    )?;
+    assert!(matches!(
+        validate_pack(ext_sprite.path(), true).err(),
+        Some(PackError::PngGridMismatch { .. })
+    ));
+
+    // On-disk tones.json out-of-range frequency fails closed
+    let bad_tones = TempDir::new("bad-tones")?;
+    let tones_bytes = br#"{"boom":[{"freq_hz":99999,"duration_ms":60}]}"#;
+    fs::write(bad_tones.path().join("tones.json"), tones_bytes)?;
+    fs::write(
+        bad_tones.path().join("audio.json"),
+        format!(
+            r#"{{
+            "schema": "owo.audio-pack.v1",
+            "id": "bad-tones",
+            "name": "Bad Tones",
+            "tones": {{ "path": "tones.json", "byte_len": {} }}
+        }}"#,
+            tones_bytes.len()
+        ),
+    )?;
+    assert!(matches!(
+        validate_pack(bad_tones.path(), true).err(),
+        Some(PackError::AudioCapViolation { .. })
+    ));
+
+    // Bare extension path ".png" rejected
+    let bare_ext = r#"{
+        "schema": "owo.sprite.v1",
+        "sheet_path": ".png",
+        "frame_w": 16,
+        "frame_h": 16,
+        "animations": { "idle": { "row": 0, "frames": 1, "fps": 2.0 } }
+    }"#;
+    assert!(matches!(
+        parse_manifest_str(bare_ext, true).err(),
+        Some(PackError::SchemaViolation { .. })
     ));
     Ok(())
 }

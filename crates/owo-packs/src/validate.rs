@@ -1,4 +1,6 @@
-use crate::audio::{validate_audio_manifest, validate_opus_bytes, validate_wav_bytes};
+use crate::audio::{
+    validate_audio_manifest, validate_opus_bytes, validate_tone_presets, validate_wav_bytes,
+};
 use crate::color::{check_palette_wcag_aa, parse_color, validate_shadow};
 use crate::error::PackError;
 use crate::fs_safe::{
@@ -7,17 +9,18 @@ use crate::fs_safe::{
 };
 use crate::model::{
     AudioPack, AudioRef, BiomeMode, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec, GearPack,
-    PackManifest, PropPack, PropRef, SpriteDescriptor, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME,
-    SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SPRITE,
+    PackManifest, PropPack, PropRef, SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO,
+    SCHEMA_BIOME, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SPRITE,
 };
 use crate::png::{validate_png_bytes_named, validate_sprite_png_named};
 use crate::svg::{validate_svg_named, MAX_SVG_BYTES};
 use crate::{
-    ValidatedPack, MAX_DECODED_RGBA_BYTES, MAX_DELETE_HOLD_MS, MAX_TONES_BYTES, MAX_WAV_BYTES,
-    MIN_DELETE_HOLD_MS,
+    ValidatedPack, MAX_DECODED_RGBA_BYTES, MAX_DELETE_HOLD_MS, MAX_OPUS_BYTES, MAX_TONES_BYTES,
+    MAX_WAV_BYTES, MIN_DELETE_HOLD_MS,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 
@@ -58,7 +61,8 @@ const OLED_COLOR_TOKENS: &[&str] = &[
     "brand.starlight",
 ];
 
-const FORBIDDEN_URL_TOKENS: &[&str] = &[
+/// Single source of truth for forbidden URL schemes across manifests, paths, and SVGs.
+pub(crate) const FORBIDDEN_URL_SCHEMES: &[&str] = &[
     "http://",
     "https://",
     "ftp://",
@@ -67,6 +71,7 @@ const FORBIDDEN_URL_TOKENS: &[&str] = &[
     "file://",
     "javascript:",
     "vbscript:",
+    "data:",
 ];
 
 /// Parses and validates a single JSON manifest string in memory.
@@ -88,13 +93,9 @@ pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackErro
     audit_pack_tree_nofollow(root_fd.as_raw_fd(), dir)?;
 
     let manifest_file = detect_manifest_file(root_fd.as_raw_fd(), dir)?;
-    let raw_bytes = read_rel_file_nofollow(root_fd.as_raw_fd(), &manifest_file, MAX_MANIFEST_BYTES)?;
-    let raw_str = std::str::from_utf8(&raw_bytes).map_err(|e| PackError::InvalidJson {
-        path: manifest_file.clone(),
-        message: format!("manifest is not valid UTF-8: {e}"),
-    })?;
+    let raw_str = read_utf8_rel_file(root_fd.as_raw_fd(), &manifest_file, MAX_MANIFEST_BYTES)?;
 
-    let manifest = parse_manifest_named(&manifest_file, raw_str, strict)?;
+    let manifest = parse_manifest_named(&manifest_file, &raw_str, strict)?;
     let validated_assets = validate_pack_assets(root_fd.as_raw_fd(), &manifest, strict)?;
 
     Ok(ValidatedPack {
@@ -106,48 +107,28 @@ pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackErro
 }
 
 fn detect_manifest_file(root_fd: RawFd, dir: &Path) -> Result<String, PackError> {
-    let mut primary = Vec::new();
-    for &candidate in PRIMARY_MANIFEST_FILES {
-        if root_entry_is_regular(root_fd, candidate)? {
-            primary.push(candidate.to_owned());
-        }
-    }
-    match primary.len() {
-        1 => {
-            if let Some(found) = primary.pop() {
-                return Ok(found);
+    for group in [PRIMARY_MANIFEST_FILES, STANDALONE_MANIFEST_FILES] {
+        let mut matches = Vec::new();
+        for &candidate in group {
+            if root_entry_is_regular(root_fd, candidate)? {
+                matches.push(candidate.to_owned());
             }
         }
-        2.. => {
-            return Err(PackError::AmbiguousManifest {
-                dir: dir.display().to_string(),
-                found: primary,
-            });
-        }
-        0 => {}
-    }
-
-    let mut standalone = Vec::new();
-    for &candidate in STANDALONE_MANIFEST_FILES {
-        if root_entry_is_regular(root_fd, candidate)? {
-            standalone.push(candidate.to_owned());
-        }
-    }
-    match standalone.len() {
-        1 => {
-            if let Some(found) = standalone.pop() {
-                return Ok(found);
+        match matches.len() {
+            1 => {
+                if let Some(found) = matches.pop() {
+                    return Ok(found);
+                }
             }
+            2.. => {
+                return Err(PackError::AmbiguousManifest {
+                    dir: dir.display().to_string(),
+                    found: matches,
+                });
+            }
+            0 => {}
         }
-        2.. => {
-            return Err(PackError::AmbiguousManifest {
-                dir: dir.display().to_string(),
-                found: standalone,
-            });
-        }
-        0 => {}
     }
-
     Err(PackError::MissingManifest {
         dir: dir.display().to_string(),
     })
@@ -159,76 +140,59 @@ fn parse_manifest_named(path: &str, json: &str, strict: bool) -> Result<PackMani
         message: e.to_string(),
     })?;
 
-    // Unconditional security invariant: zero remote URLs anywhere in the JSON tree (even in `extra`).
+    // Unconditional security invariant: zero remote URLs anywhere in keys or values (even `extra`).
     scan_json_for_remote_urls(path, &val)?;
+    // Reject explicit JSON `null` anywhere in strict mode, and on security/const fields always.
+    reject_disallowed_nulls(path, &val, strict)?;
 
     let obj = val.as_object().ok_or_else(|| PackError::InvalidJson {
         path: path.to_owned(),
         message: "manifest root must be a JSON object".to_owned(),
     })?;
 
-    let schema = obj.get("schema").and_then(Value::as_str);
+    let schema = match obj.get("schema") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(PackError::SchemaViolation {
+                field: format!("{path}.schema"),
+                reason: "schema must be a string".to_owned(),
+            });
+        }
+        None => None,
+    };
+
     let manifest = match schema {
         Some(SCHEMA_BIOME) => {
-            let parsed: BiomePack =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
+            let parsed: BiomePack = decode_json_value(path, val)?;
             validate_biome_manifest(&parsed, strict)?;
             PackManifest::Biome(Box::new(parsed))
         }
         Some(SCHEMA_BUDDY) => {
-            let parsed: BuddyPersonality =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
+            let parsed: BuddyPersonality = decode_json_value(path, val)?;
             validate_buddy_manifest(&parsed, strict)?;
             PackManifest::Buddy(Box::new(parsed))
         }
         Some(SCHEMA_GEAR) => {
-            let parsed: GearPack =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
+            let parsed: GearPack = decode_json_value(path, val)?;
             validate_gear_manifest(&parsed, strict)?;
             PackManifest::Gear(Box::new(parsed))
         }
         Some(SCHEMA_PROP) => {
-            let parsed: PropPack =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
+            let parsed: PropPack = decode_json_value(path, val)?;
             validate_prop_manifest(&parsed, strict)?;
             PackManifest::Prop(Box::new(parsed))
         }
         Some(SCHEMA_AUDIO) => {
-            let parsed: AudioPack =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
-            validate_audio_manifest(&parsed, strict, validate_safe_rel_path)?;
+            let parsed: AudioPack = decode_json_value(path, val)?;
+            validate_audio_manifest(&parsed, strict)?;
             PackManifest::Audio(Box::new(parsed))
         }
-        Some(SCHEMA_SPRITE) => {
-            let parsed: SpriteDescriptor =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
-            validate_sprite_manifest("sprite", &parsed, strict, false)?;
-            PackManifest::Sprite(Box::new(parsed))
-        }
-        None if obj.contains_key("sheet_path") && obj.contains_key("animations") => {
-            let parsed: SpriteDescriptor =
-                serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                })?;
+        Some(SCHEMA_SPRITE)
+        | None
+            if schema == Some(SCHEMA_SPRITE)
+                || (obj.contains_key("sheet_path") && obj.contains_key("animations")) =>
+        {
+            let parsed: SpriteDescriptor = decode_json_value(path, val)?;
             validate_sprite_manifest("sprite", &parsed, strict, false)?;
             PackManifest::Sprite(Box::new(parsed))
         }
@@ -276,7 +240,7 @@ fn validate_pack_assets(
             count += 1;
         }
         PackManifest::Audio(audio) => {
-            count += validate_audio_disk(root_fd, audio)?;
+            count += validate_audio_disk(root_fd, audio, strict)?;
         }
         PackManifest::Biome(biome) => {
             count += validate_biome_disk(root_fd, biome, strict)?;
@@ -293,80 +257,42 @@ fn validate_biome_disk(
     let mut count = 0usize;
     if let Some(fs_cfg) = &biome.frame_style {
         if let Some(pattern) = &fs_cfg.pattern {
-            validate_visual_or_json_asset_disk(root_fd, pattern)?;
-            count += 1;
+            count += validate_visual_or_json_asset_disk(root_fd, pattern, strict)?;
         }
     }
     if let Some(icons) = &biome.icons {
-        let slots = [
-            &icons.status_lamp,
-            &icons.status_lamp_ok,
-            &icons.status_lamp_warn,
-            &icons.status_lamp_err,
-            &icons.status_lamp_idle,
-            &icons.folder_closed,
-            &icons.folder_open,
-            &icons.terminal,
-            &icons.tickets,
-            &icons.speak,
-            &icons.files,
-            &icons.settings,
-            &icons.close,
-            &icons.dpad,
-            &icons.product_mux,
-            &icons.product_speak,
-            &icons.product_hardware,
-            &icons.product_macros,
-            &icons.product_control,
-        ];
-        for slot in slots.into_iter().flatten() {
-            validate_visual_slot_disk(root_fd, slot)?;
-            count += 1;
+        for (_, slot_opt) in icons.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
         }
     }
     if let Some(corners) = &biome.corner_ornaments {
-        for slot in [&corners.tl, &corners.tr, &corners.bl, &corners.br]
-            .into_iter()
-            .flatten()
-        {
-            validate_visual_slot_disk(root_fd, slot)?;
-            count += 1;
+        for (_, slot_opt) in corners.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
         }
     }
     if let Some(edges) = &biome.edge_decor {
-        for slot in [&edges.top, &edges.bottom, &edges.left, &edges.right]
-            .into_iter()
-            .flatten()
-        {
-            validate_visual_slot_disk(root_fd, slot)?;
-            count += 1;
+        for (_, slot_opt) in edges.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
         }
     }
     if let Some(rooms) = &biome.rooms {
-        for slot in [
-            &rooms.habitat,
-            &rooms.alcove,
-            &rooms.hallway,
-            &rooms.dressing_room,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            validate_visual_slot_disk(root_fd, slot)?;
-            count += 1;
+        for (_, slot_opt) in rooms.named_slots() {
+            if let Some(slot) = slot_opt {
+                count += validate_visual_slot_disk(root_fd, slot, strict)?;
+            }
         }
         if let Some(props) = &rooms.props {
             for prop_ref in props {
                 match prop_ref {
                     PropRef::Path(rel) => {
-                        let bytes = read_rel_file_nofollow(root_fd, rel, MAX_MANIFEST_BYTES)?;
-                        let text = std::str::from_utf8(&bytes).map_err(|e| {
-                            PackError::InvalidJson {
-                                path: rel.clone(),
-                                message: format!("prop file is not valid UTF-8: {e}"),
-                            }
-                        })?;
-                        let prop_manifest = parse_manifest_named(rel, text, strict)?;
+                        let text = read_utf8_rel_file(root_fd, rel, MAX_MANIFEST_BYTES)?;
+                        let prop_manifest = parse_manifest_named(rel, &text, strict)?;
                         match prop_manifest {
                             PackManifest::Prop(prop) => {
                                 validate_sprite_disk(root_fd, &prop.sprite)?;
@@ -390,35 +316,19 @@ fn validate_biome_disk(
         }
     }
     if let Some(DeleteFx::Path(rel)) = &biome.delete_fx {
-        let bytes = read_rel_file_nofollow(root_fd, rel, MAX_MANIFEST_BYTES)?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| PackError::InvalidJson {
-            path: rel.clone(),
-            message: format!("delete_fx file is not valid UTF-8: {e}"),
-        })?;
-        let val: Value = serde_json::from_str(text).map_err(|e| PackError::InvalidJson {
-            path: rel.clone(),
-            message: e.to_string(),
-        })?;
-        scan_json_for_remote_urls(rel, &val)?;
-        let spec: DeleteFxSpec = serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
-            path: rel.clone(),
-            message: e.to_string(),
-        })?;
+        let val = read_clean_json_rel_file(root_fd, rel, MAX_MANIFEST_BYTES, strict)?;
+        let spec: DeleteFxSpec = decode_json_value(rel, val)?;
         validate_delete_fx_spec(&spec, strict)?;
         count += 1;
     }
     if let Some(audio_ref) = &biome.audio {
         match audio_ref {
             AudioRef::Path(rel) => {
-                let bytes = read_rel_file_nofollow(root_fd, rel, MAX_MANIFEST_BYTES)?;
-                let text = std::str::from_utf8(&bytes).map_err(|e| PackError::InvalidJson {
-                    path: rel.clone(),
-                    message: format!("audio file is not valid UTF-8: {e}"),
-                })?;
-                let audio_manifest = parse_manifest_named(rel, text, strict)?;
+                let text = read_utf8_rel_file(root_fd, rel, MAX_MANIFEST_BYTES)?;
+                let audio_manifest = parse_manifest_named(rel, &text, strict)?;
                 match audio_manifest {
                     PackManifest::Audio(audio) => {
-                        count += 1 + validate_audio_disk(root_fd, &audio)?;
+                        count += 1 + validate_audio_disk(root_fd, &audio, strict)?;
                     }
                     _ => {
                         return Err(PackError::SchemaViolation {
@@ -430,60 +340,66 @@ fn validate_biome_disk(
                 }
             }
             AudioRef::Inline(audio) => {
-                count += validate_audio_disk(root_fd, audio)?;
+                count += validate_audio_disk(root_fd, audio, strict)?;
             }
         }
     }
     if let Some(skin) = &biome.speak_pill_skin {
         if skin.ends_with(".json") {
-            let bytes = read_rel_file_nofollow(root_fd, skin, MAX_MANIFEST_BYTES)?;
-            let text = std::str::from_utf8(&bytes).map_err(|e| PackError::InvalidJson {
-                path: skin.clone(),
-                message: format!("speak_pill_skin file is not valid UTF-8: {e}"),
-            })?;
-            let val: Value = serde_json::from_str(text).map_err(|e| PackError::InvalidJson {
-                path: skin.clone(),
-                message: e.to_string(),
-            })?;
-            scan_json_for_remote_urls(skin, &val)?;
+            read_clean_json_rel_file(root_fd, skin, MAX_MANIFEST_BYTES, strict)?;
             count += 1;
         }
     }
     Ok(count)
 }
 
-fn validate_visual_slot_disk(root_fd: RawFd, slot: &VisualSlot) -> Result<(), PackError> {
+fn validate_visual_slot_disk(
+    root_fd: RawFd,
+    slot: &VisualSlot,
+    strict: bool,
+) -> Result<usize, PackError> {
     match slot {
-        VisualSlot::Path(rel) => validate_visual_or_json_asset_disk(root_fd, rel),
-        VisualSlot::Sprite(sprite) => validate_sprite_disk(root_fd, sprite),
+        VisualSlot::Path(rel) => validate_visual_or_json_asset_disk(root_fd, rel, strict),
+        VisualSlot::Sprite(sprite) => {
+            validate_sprite_disk(root_fd, sprite)?;
+            Ok(1)
+        }
     }
 }
 
-fn validate_visual_or_json_asset_disk(root_fd: RawFd, rel: &str) -> Result<(), PackError> {
+fn validate_visual_or_json_asset_disk(
+    root_fd: RawFd,
+    rel: &str,
+    strict: bool,
+) -> Result<usize, PackError> {
     if rel.ends_with(".json") {
-        let bytes = read_rel_file_nofollow(root_fd, rel, MAX_MANIFEST_BYTES)?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| PackError::InvalidJson {
-            path: rel.to_owned(),
-            message: format!("JSON asset is not valid UTF-8: {e}"),
-        })?;
-        let val: Value = serde_json::from_str(text).map_err(|e| PackError::InvalidJson {
-            path: rel.to_owned(),
-            message: e.to_string(),
-        })?;
-        scan_json_for_remote_urls(rel, &val)?;
-        return Ok(());
+        let val = read_clean_json_rel_file(root_fd, rel, MAX_MANIFEST_BYTES, strict)?;
+        let is_sprite = val.as_object().is_some_and(|obj| {
+            obj.get("schema").and_then(Value::as_str) == Some(SCHEMA_SPRITE)
+                || (obj.contains_key("sheet_path") && obj.contains_key("animations"))
+        });
+        if is_sprite {
+            let sprite: SpriteDescriptor = decode_json_value(rel, val)?;
+            validate_sprite_manifest(rel, &sprite, strict, false)?;
+            validate_sprite_disk(root_fd, &sprite)?;
+            return Ok(2);
+        }
+        return Ok(1);
     }
-    validate_visual_asset_disk(root_fd, rel)
+    validate_visual_asset_disk(root_fd, rel)?;
+    Ok(1)
 }
 
 fn validate_visual_asset_disk(root_fd: RawFd, rel: &str) -> Result<(), PackError> {
     if rel.ends_with(".svg") {
-        let bytes = read_rel_file_nofollow(root_fd, rel, MAX_SVG_BYTES)?;
-        let svg = std::str::from_utf8(&bytes).map_err(|e| PackError::SvgSecurityViolation {
-            path: rel.to_owned(),
-            reason: format!("SVG is not valid UTF-8: {e}"),
+        let svg = read_utf8_rel_file(root_fd, rel, MAX_SVG_BYTES).map_err(|e| match e {
+            PackError::InvalidJson { path, message } => PackError::SvgSecurityViolation {
+                path,
+                reason: message,
+            },
+            other => other,
         })?;
-        validate_svg_named(rel, svg)?;
+        validate_svg_named(rel, &svg)?;
         Ok(())
     } else if rel.ends_with(".png") {
         let bytes = read_rel_file_nofollow(root_fd, rel, MAX_PNG_FILE_BYTES)?;
@@ -503,7 +419,11 @@ fn validate_sprite_disk(root_fd: RawFd, sprite: &SpriteDescriptor) -> Result<(),
     Ok(())
 }
 
-fn validate_audio_disk(root_fd: RawFd, audio: &AudioPack) -> Result<usize, PackError> {
+fn validate_audio_disk(
+    root_fd: RawFd,
+    audio: &AudioPack,
+    strict: bool,
+) -> Result<usize, PackError> {
     let mut count = 0usize;
     if let Some(sfx) = &audio.sfx {
         for cue in sfx.values() {
@@ -514,7 +434,7 @@ fn validate_audio_disk(root_fd: RawFd, audio: &AudioPack) -> Result<usize, PackE
     }
     if let Some(ambient) = &audio.ambient {
         for track in ambient.values() {
-            let bytes = read_rel_file_nofollow(root_fd, &track.path, crate::MAX_OPUS_BYTES as usize)?;
+            let bytes = read_rel_file_nofollow(root_fd, &track.path, MAX_OPUS_BYTES as usize)?;
             validate_opus_bytes(&track.path, &bytes, track.byte_len)?;
             count += 1;
         }
@@ -546,6 +466,13 @@ fn validate_audio_disk(root_fd: RawFd, audio: &AudioPack) -> Result<usize, PackE
             });
         }
         scan_json_for_remote_urls(&tones.path, &val)?;
+        reject_disallowed_nulls(&tones.path, &val, strict)?;
+        let presets: BTreeMap<String, Vec<ToneStep>> =
+            serde_json::from_value(val).map_err(|e| PackError::AudioAssetInvalid {
+                path: tones.path.clone(),
+                reason: format!("tones.json must map preset names to tone step arrays: {e}"),
+            })?;
+        validate_tone_presets(&tones.path, &presets, strict)?;
         count += 1;
     }
     Ok(count)
@@ -566,16 +493,25 @@ fn validate_sprite_manifest(
         }
     }
     validate_safe_rel_path(&format!("{prefix}.sheet_path"), &sprite.sheet_path)?;
-    if !sprite.sheet_path.ends_with(".png") {
+    if !has_nonempty_stem_with_ext(&sprite.sheet_path, ".png") {
         return Err(PackError::SchemaViolation {
             field: format!("{prefix}.sheet_path"),
-            reason: "sheet_path must end with .png".to_owned(),
+            reason: "sheet_path must have a non-empty stem ending in .png".to_owned(),
         });
     }
-    if buddy_local_only && sprite.sheet_path.contains('/') {
-        return Err(PackError::PathTraversal {
-            path: sprite.sheet_path.clone(),
-        });
+    if buddy_local_only {
+        if sprite.sheet_path.contains('/') {
+            return Err(PackError::PathTraversal {
+                path: sprite.sheet_path.clone(),
+            });
+        }
+        if !is_valid_buddy_sheet_filename(&sprite.sheet_path) {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.sheet_path"),
+                reason: "buddy sheet_path must match ^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.png$"
+                    .to_owned(),
+            });
+        }
     }
 
     let (min_dim, max_dim) = if buddy_local_only { (16, 256) } else { (8, 1024) };
@@ -600,7 +536,7 @@ fn validate_sprite_manifest(
     }
     let (min_sock, max_sock) = if buddy_local_only { (-16, 32) } else { (-64, 256) };
     for (sock_name, pt) in &sprite.sockets {
-        if !is_ident_slug(sock_name) {
+        if !is_ascii_slug(sock_name, 1, 32, false, b"_-") {
             return Err(PackError::SchemaViolation {
                 field: format!("{prefix}.sockets.{sock_name}"),
                 reason: "invalid socket name".to_owned(),
@@ -625,7 +561,7 @@ fn validate_sprite_manifest(
         });
     }
     for (anim_name, anim) in &sprite.animations {
-        if !is_ident_slug(anim_name) {
+        if !is_ascii_slug(anim_name, 1, 32, false, b"_-") {
             return Err(PackError::SchemaViolation {
                 field: format!("{prefix}.animations.{anim_name}"),
                 reason: "invalid animation name".to_owned(),
@@ -655,7 +591,7 @@ fn validate_sprite_manifest(
             });
         }
         if let Some(fb) = &anim.fallback {
-            if !is_ident_slug(fb) || !sprite.animations.contains_key(fb) {
+            if !is_ascii_slug(fb, 1, 32, false, b"_-") || !sprite.animations.contains_key(fb) {
                 return Err(PackError::SchemaViolation {
                     field: format!("{prefix}.animations.{anim_name}.fallback"),
                     reason: format!("fallback '{fb}' missing from animations"),
@@ -702,12 +638,7 @@ fn validate_sprite_manifest(
 
 fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackError> {
     check_no_extra("biome", &biome.extra, strict)?;
-    if biome.schema != SCHEMA_BIOME {
-        return Err(PackError::UnsupportedSchema {
-            schema: biome.schema.clone(),
-        });
-    }
-    if !is_pack_id(&biome.id) {
+    if !is_ascii_slug(&biome.id, 2, 32, true, b"_-") {
         return Err(PackError::SchemaViolation {
             field: "biome.id".to_owned(),
             reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
@@ -721,7 +652,6 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         });
     }
 
-    // Palette validation + WCAG AA >= 4.5:1 contrast on text against bg, surface, chrome
     let p = &biome.palette;
     check_no_extra("biome.palette", &p.extra, strict)?;
     for (field, val) in [
@@ -791,70 +721,31 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
 
     if let Some(icons) = &biome.icons {
         check_no_extra("biome.icons", &icons.extra, strict)?;
-        let slots = [
-            ("icons.status_lamp", &icons.status_lamp),
-            ("icons.status_lamp_ok", &icons.status_lamp_ok),
-            ("icons.status_lamp_warn", &icons.status_lamp_warn),
-            ("icons.status_lamp_err", &icons.status_lamp_err),
-            ("icons.status_lamp_idle", &icons.status_lamp_idle),
-            ("icons.folder_closed", &icons.folder_closed),
-            ("icons.folder_open", &icons.folder_open),
-            ("icons.terminal", &icons.terminal),
-            ("icons.tickets", &icons.tickets),
-            ("icons.speak", &icons.speak),
-            ("icons.files", &icons.files),
-            ("icons.settings", &icons.settings),
-            ("icons.close", &icons.close),
-            ("icons.dpad", &icons.dpad),
-            ("icons.product_mux", &icons.product_mux),
-            ("icons.product_speak", &icons.product_speak),
-            ("icons.product_hardware", &icons.product_hardware),
-            ("icons.product_macros", &icons.product_macros),
-            ("icons.product_control", &icons.product_control),
-        ];
-        for (field, slot_opt) in slots {
+        for (field, slot_opt) in icons.named_slots() {
             if let Some(slot) = slot_opt {
                 validate_visual_slot(field, slot, strict)?;
             }
         }
     }
-
     if let Some(corners) = &biome.corner_ornaments {
         check_no_extra("biome.corner_ornaments", &corners.extra, strict)?;
-        for (field, slot_opt) in [
-            ("corner_ornaments.tl", &corners.tl),
-            ("corner_ornaments.tr", &corners.tr),
-            ("corner_ornaments.bl", &corners.bl),
-            ("corner_ornaments.br", &corners.br),
-        ] {
+        for (field, slot_opt) in corners.named_slots() {
             if let Some(slot) = slot_opt {
                 validate_visual_slot(field, slot, strict)?;
             }
         }
     }
-
     if let Some(edges) = &biome.edge_decor {
         check_no_extra("biome.edge_decor", &edges.extra, strict)?;
-        for (field, slot_opt) in [
-            ("edge_decor.top", &edges.top),
-            ("edge_decor.bottom", &edges.bottom),
-            ("edge_decor.left", &edges.left),
-            ("edge_decor.right", &edges.right),
-        ] {
+        for (field, slot_opt) in edges.named_slots() {
             if let Some(slot) = slot_opt {
                 validate_visual_slot(field, slot, strict)?;
             }
         }
     }
-
     if let Some(rooms) = &biome.rooms {
         check_no_extra("biome.rooms", &rooms.extra, strict)?;
-        for (field, slot_opt) in [
-            ("rooms.habitat", &rooms.habitat),
-            ("rooms.alcove", &rooms.alcove),
-            ("rooms.hallway", &rooms.hallway),
-            ("rooms.dressing_room", &rooms.dressing_room),
-        ] {
+        for (field, slot_opt) in rooms.named_slots() {
             if let Some(slot) = slot_opt {
                 validate_visual_slot(field, slot, strict)?;
             }
@@ -908,12 +799,12 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
     if let Some(audio_ref) = &biome.audio {
         match audio_ref {
             AudioRef::Path(p) => validate_json_rel_path("biome.audio", p)?,
-            AudioRef::Inline(audio) => validate_audio_manifest(audio, strict, validate_safe_rel_path)?,
+            AudioRef::Inline(audio) => validate_audio_manifest(audio, strict)?,
         }
     }
 
     if let Some(hat) = &biome.biome_auto_hat {
-        if !is_open_slug(hat) {
+        if !is_ascii_slug(hat, 1, 32, true, b"_-") {
             return Err(PackError::SchemaViolation {
                 field: "biome.biome_auto_hat".to_owned(),
                 reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
@@ -967,12 +858,7 @@ fn validate_delete_fx_spec(spec: &DeleteFxSpec, strict: bool) -> Result<(), Pack
 
 fn validate_buddy_manifest(buddy: &BuddyPersonality, strict: bool) -> Result<(), PackError> {
     check_no_extra("buddy", &buddy.extra, strict)?;
-    if buddy.schema != SCHEMA_BUDDY {
-        return Err(PackError::UnsupportedSchema {
-            schema: buddy.schema.clone(),
-        });
-    }
-    if !is_buddy_id(&buddy.id) {
+    if !is_ascii_slug(&buddy.id, 2, 32, false, b"_") {
         return Err(PackError::SchemaViolation {
             field: "buddy.id".to_owned(),
             reason: "must match ^[a-z][a-z0-9_]{1,31}$".to_owned(),
@@ -1045,7 +931,7 @@ fn validate_buddy_manifest(buddy: &BuddyPersonality, strict: bool) -> Result<(),
     if let Some(pairing) = &buddy.pairing {
         check_no_extra("buddy.pairing", &pairing.extra, strict)?;
         if let Some(hat) = &pairing.hat {
-            if !is_open_slug(hat) {
+            if !is_ascii_slug(hat, 1, 32, true, b"_-") {
                 return Err(PackError::SchemaViolation {
                     field: "buddy.pairing.hat".to_owned(),
                     reason: "invalid slug".to_owned(),
@@ -1053,7 +939,7 @@ fn validate_buddy_manifest(buddy: &BuddyPersonality, strict: bool) -> Result<(),
             }
         }
         if let Some(acc) = &pairing.accessory {
-            if !is_open_slug(acc) {
+            if !is_ascii_slug(acc, 1, 32, true, b"_-") {
                 return Err(PackError::SchemaViolation {
                     field: "buddy.pairing.accessory".to_owned(),
                     reason: "invalid slug".to_owned(),
@@ -1090,12 +976,7 @@ fn validate_buddy_manifest(buddy: &BuddyPersonality, strict: bool) -> Result<(),
 
 fn validate_gear_manifest(gear: &GearPack, strict: bool) -> Result<(), PackError> {
     check_no_extra("gear", &gear.extra, strict)?;
-    if gear.schema != SCHEMA_GEAR {
-        return Err(PackError::UnsupportedSchema {
-            schema: gear.schema.clone(),
-        });
-    }
-    if !is_open_slug(&gear.id) {
+    if !is_ascii_slug(&gear.id, 1, 32, true, b"_-") {
         return Err(PackError::SchemaViolation {
             field: "gear.id".to_owned(),
             reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
@@ -1108,14 +989,14 @@ fn validate_gear_manifest(gear: &GearPack, strict: bool) -> Result<(), PackError
             reason: "length must be 1..=32".to_owned(),
         });
     }
-    if !is_open_slug(&gear.slot) {
+    if !is_ascii_slug(&gear.slot, 1, 32, true, b"_-") {
         return Err(PackError::SchemaViolation {
             field: "gear.slot".to_owned(),
             reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".to_owned(),
         });
     }
     if let Some(socket) = &gear.socket {
-        if !is_ident_slug(socket) {
+        if !is_ascii_slug(socket, 1, 32, false, b"_-") {
             return Err(PackError::SchemaViolation {
                 field: "gear.socket".to_owned(),
                 reason: "invalid socket name".to_owned(),
@@ -1143,10 +1024,13 @@ fn validate_gear_manifest(gear: &GearPack, strict: bool) -> Result<(), PackError
     match (&gear.static_path, &gear.sprite) {
         (Some(path), None) => {
             validate_safe_rel_path("gear.static_path", path)?;
-            if !(path.ends_with(".svg") || path.ends_with(".png")) {
+            if !(has_nonempty_stem_with_ext(path, ".svg")
+                || has_nonempty_stem_with_ext(path, ".png"))
+            {
                 return Err(PackError::SchemaViolation {
                     field: "gear.static_path".to_owned(),
-                    reason: "static_path must end with .svg or .png".to_owned(),
+                    reason: "static_path must have a non-empty stem ending in .svg or .png"
+                        .to_owned(),
                 });
             }
         }
@@ -1176,7 +1060,7 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
             schema: prop.schema.clone(),
         });
     }
-    if !is_pack_id(&prop.id) {
+    if !is_ascii_slug(&prop.id, 2, 32, true, b"_-") {
         return Err(PackError::SchemaViolation {
             field: "prop.id".to_owned(),
             reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
@@ -1205,7 +1089,9 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
             reason: format!("state count {} must be 1..={MAX_PROP_STATES}", prop.states.len()),
         });
     }
-    if !is_ident_slug(&prop.initial_state) || !prop.states.contains_key(&prop.initial_state) {
+    if !is_ascii_slug(&prop.initial_state, 1, 32, false, b"_-")
+        || !prop.states.contains_key(&prop.initial_state)
+    {
         return Err(PackError::FsmReferenceInvalid {
             field: "prop.initial_state".to_owned(),
             reason: format!("initial_state '{}' missing from states", prop.initial_state),
@@ -1213,7 +1099,7 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
     }
 
     for (state_name, state) in &prop.states {
-        if !is_ident_slug(state_name) {
+        if !is_ascii_slug(state_name, 1, 32, false, b"_-") {
             return Err(PackError::SchemaViolation {
                 field: format!("prop.states.{state_name}"),
                 reason: "invalid state name".to_owned(),
@@ -1239,7 +1125,7 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
             }
         }
         if let Some(cue) = &state.audio_cue {
-            if !is_audio_cue_ref(cue) {
+            if !is_ascii_slug(cue, 1, 64, true, b"_.-") {
                 return Err(PackError::SchemaViolation {
                     field: format!("prop.states.{state_name}.audio_cue"),
                     reason: "invalid audio_cue identifier".to_owned(),
@@ -1291,7 +1177,7 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
             });
         }
         if let Some(cue) = &trig.audio_cue {
-            if !is_audio_cue_ref(cue) {
+            if !is_ascii_slug(cue, 1, 64, true, b"_.-") {
                 return Err(PackError::SchemaViolation {
                     field: format!("prop.triggers[{idx}].audio_cue"),
                     reason: "invalid audio_cue identifier".to_owned(),
@@ -1320,10 +1206,13 @@ fn validate_visual_slot(field: &str, slot: &VisualSlot, strict: bool) -> Result<
 
 fn validate_visual_or_json_path(field: &str, path: &str) -> Result<(), PackError> {
     validate_safe_rel_path(field, path)?;
-    if !(path.ends_with(".svg") || path.ends_with(".png") || path.ends_with(".json")) {
+    if !(has_nonempty_stem_with_ext(path, ".svg")
+        || has_nonempty_stem_with_ext(path, ".png")
+        || has_nonempty_stem_with_ext(path, ".json"))
+    {
         return Err(PackError::SchemaViolation {
             field: field.to_owned(),
-            reason: "path must end with .svg, .png, or .json".to_owned(),
+            reason: "path must have a non-empty stem ending in .svg, .png, or .json".to_owned(),
         });
     }
     Ok(())
@@ -1331,10 +1220,10 @@ fn validate_visual_or_json_path(field: &str, path: &str) -> Result<(), PackError
 
 fn validate_json_rel_path(field: &str, path: &str) -> Result<(), PackError> {
     validate_safe_rel_path(field, path)?;
-    if !path.ends_with(".json") {
+    if !has_nonempty_stem_with_ext(path, ".json") {
         return Err(PackError::SchemaViolation {
             field: field.to_owned(),
-            reason: "path must end with .json".to_owned(),
+            reason: "path must have a non-empty stem ending in .json".to_owned(),
         });
     }
     Ok(())
@@ -1366,19 +1255,40 @@ fn validate_quip_list(field: &str, list: &[String]) -> Result<(), PackError> {
     Ok(())
 }
 
+fn read_utf8_rel_file(root_fd: RawFd, rel: &str, max_bytes: usize) -> Result<String, PackError> {
+    let bytes = read_rel_file_nofollow(root_fd, rel, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| PackError::InvalidJson {
+        path: rel.to_owned(),
+        message: format!("file is not valid UTF-8: {e}"),
+    })
+}
+
+fn read_clean_json_rel_file(
+    root_fd: RawFd,
+    rel: &str,
+    max_bytes: usize,
+    strict: bool,
+) -> Result<Value, PackError> {
+    let text = read_utf8_rel_file(root_fd, rel, max_bytes)?;
+    let val: Value = serde_json::from_str(&text).map_err(|e| PackError::InvalidJson {
+        path: rel.to_owned(),
+        message: e.to_string(),
+    })?;
+    scan_json_for_remote_urls(rel, &val)?;
+    reject_disallowed_nulls(rel, &val, strict)?;
+    Ok(val)
+}
+
+fn decode_json_value<T: DeserializeOwned>(path: &str, val: Value) -> Result<T, PackError> {
+    serde_json::from_value(val).map_err(|e| PackError::InvalidJson {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })
+}
+
 fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackError> {
     match val {
-        Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            for token in FORBIDDEN_URL_TOKENS {
-                if lower.contains(token) {
-                    return Err(PackError::RemoteUrlForbidden {
-                        location: location.to_owned(),
-                        value: s.clone(),
-                    });
-                }
-            }
-        }
+        Value::String(s) => check_string_no_remote_url(location, s)?,
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
                 scan_json_for_remote_urls(&format!("{location}[{idx}]"), item)?;
@@ -1386,6 +1296,7 @@ fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackErro
         }
         Value::Object(map) => {
             for (k, v) in map {
+                check_string_no_remote_url(&format!("{location}.<key>"), k)?;
                 scan_json_for_remote_urls(&format!("{location}.{k}"), v)?;
             }
         }
@@ -1394,9 +1305,63 @@ fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackErro
     Ok(())
 }
 
-fn check_no_extra(
+fn check_string_no_remote_url(location: &str, s: &str) -> Result<(), PackError> {
+    let lower = s.to_ascii_lowercase();
+    for scheme in FORBIDDEN_URL_SCHEMES {
+        if lower.contains(scheme) {
+            return Err(PackError::RemoteUrlForbidden {
+                location: location.to_owned(),
+                value: s.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// None of the six OwO v2 pack schemas allow JSON `null`. In strict mode, reject `null` anywhere;
+/// in runtime mode, reject `null` on security-critical / const fields so `"default_enabled": null`
+/// or `"schema": null` can never silently deserialize as `None`.
+fn reject_disallowed_nulls(location: &str, val: &Value, strict: bool) -> Result<(), PackError> {
+    const ALWAYS_NON_NULL_KEYS: &[&str] = &[
+        "schema",
+        "default_enabled",
+        "respect_speak_mute",
+        "delete_fx",
+        "frame_style",
+        "palette",
+        "sprite",
+    ];
+    match val {
+        Value::Null if strict => Err(PackError::SchemaViolation {
+            field: location.to_owned(),
+            reason: "null value is disallowed by OwO v2 pack schemas".to_owned(),
+        }),
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_disallowed_nulls(&format!("{location}[{idx}]"), item, strict)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child = format!("{location}.{k}");
+                if v.is_null() && (strict || ALWAYS_NON_NULL_KEYS.contains(&k.as_str())) {
+                    return Err(PackError::SchemaViolation {
+                        field: child,
+                        reason: "null value is disallowed by OwO v2 pack schemas".to_owned(),
+                    });
+                }
+                reject_disallowed_nulls(&child, v, strict)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn check_no_extra(
     path: &str,
-    extra: &std::collections::BTreeMap<String, Value>,
+    extra: &BTreeMap<String, Value>,
     strict: bool,
 ) -> Result<(), PackError> {
     if strict {
@@ -1410,61 +1375,42 @@ fn check_no_extra(
     Ok(())
 }
 
+pub(crate) fn has_nonempty_stem_with_ext(path: &str, ext: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    leaf.strip_suffix(ext).is_some_and(|stem| !stem.is_empty())
+}
+
+fn is_valid_buddy_sheet_filename(path: &str) -> bool {
+    let Some(stem) = path.strip_suffix(".png") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+pub(crate) fn is_ascii_slug(
+    s: &str,
+    min: usize,
+    max: usize,
+    digit_start: bool,
+    extra: &[u8],
+) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < min || bytes.len() > max {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || (digit_start && bytes[0].is_ascii_digit());
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(b))
+}
+
 fn has_line_breaks_or_tab(s: &str) -> bool {
     s.contains('\r') || s.contains('\n') || s.contains('\t')
-}
-
-fn is_pack_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 32 {
-        return false;
-    }
-    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-}
-
-fn is_open_slug(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-}
-
-fn is_buddy_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 32 {
-        return false;
-    }
-    bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
-}
-
-fn is_ident_slug(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-}
-
-fn is_audio_cue_ref(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..].iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'.' || *b == b'-'
-        })
 }
