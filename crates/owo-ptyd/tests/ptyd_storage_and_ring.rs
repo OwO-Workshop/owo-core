@@ -1,0 +1,332 @@
+//! Storage hardening, pre-migration `.pre-v<N>.bak`, safe-ungroup folder deletion,
+//! `4 MiB` / `5,000`-line scrollback ring bounds, and `owo-component.json` tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use owo_ctl::ErrorCode;
+use owo_ptyd::{
+    DB_VERSIONS_FILENAME, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, DbError,
+    DbVersionRecord, Migration, NewSessionRecord, PTYD_DB_SCHEMA_VERSION, PtydStore,
+    ScrollbackRing, build_ability_manifest, pre_migration_backup_path, ptyd_db_migrations,
+    read_sqlite_header_user_version, recover_from_lkg, redact_log_chunk,
+    restore_pre_migration_backup,
+};
+use serde_json::Value;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::AcqRel);
+        let path = std::env::temp_dir().join(format!("owo-ptyd-{tag}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResult {
+    let dir = ScratchDir::new("db-mig")?;
+    let db_path = dir.path().join("ptyd.db");
+
+    // 1. Fresh genesis open enforces 0600, WAL, fullfsync=ON, header user_version=1, db-versions.json.
+    let (store_v1, out_v1) = PtydStore::open(&db_path)?;
+    assert_eq!(out_v1.previous_version, 0);
+    assert_eq!(out_v1.current_version, PTYD_DB_SCHEMA_VERSION);
+    assert_eq!(out_v1.applied_versions, vec![1]);
+    assert!(out_v1.pre_migration_backup.is_none());
+    assert!(out_v1.lkg_path.as_ref().is_some_and(|p| p.exists()));
+
+    let db_mode = fs::symlink_metadata(&db_path)?.permissions().mode() & 0o777;
+    assert_eq!(db_mode, 0o600, "ptyd.db must be 0600");
+
+    let journal: String =
+        store_v1
+            .connection()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    assert!(journal.eq_ignore_ascii_case("wal"));
+    let fullfsync: i64 =
+        store_v1
+            .connection()
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))?;
+    assert_eq!(fullfsync, 1, "fullfsync must be ON");
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+
+    let folder = store_v1.create_folder("f-work", "Work", 1)?;
+    assert_eq!(folder.name, "Work");
+    drop(store_v1);
+
+    // 2. Upgrade v1 -> v2 creates 0600 VACUUM INTO .pre-v2.bak & updates db-versions.json.
+    let v1 = ptyd_db_migrations()[0];
+    let v2_migrations = [
+        v1,
+        Migration {
+            version: 2,
+            name: "add_session_notes_col",
+            sql: "ALTER TABLE sessions ADD COLUMN notes TEXT;",
+        },
+    ];
+    let (store_v2, out_v2) = PtydStore::open_with_migrations(&db_path, &v2_migrations)?;
+    assert_eq!(out_v2.previous_version, 1);
+    assert_eq!(out_v2.current_version, 2);
+    assert_eq!(out_v2.applied_versions, vec![2]);
+
+    let expected_bak = pre_migration_backup_path(&db_path, 2);
+    assert_eq!(out_v2.pre_migration_backup.as_deref(), Some(expected_bak.as_path()));
+    assert!(expected_bak.exists());
+    let bak_mode = fs::symlink_metadata(&expected_bak)?.permissions().mode() & 0o777;
+    assert_eq!(bak_mode, 0o600, "pre-migration .bak must be 0600");
+    assert_eq!(read_sqlite_header_user_version(&expected_bak)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+
+    let versions_path = dir.path().join(DB_VERSIONS_FILENAME);
+    let versions_mode = fs::symlink_metadata(&versions_path)?.permissions().mode() & 0o777;
+    assert_eq!(versions_mode, 0o600, "db-versions.json must be 0600");
+    let ledger: BTreeMap<String, DbVersionRecord> =
+        serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
+    let rec = ledger.get("ptyd.db").ok_or("missing ptyd.db entry")?;
+    assert_eq!(rec.user_version, 2);
+    assert_eq!(
+        rec.pre_migration_backup.as_deref(),
+        Some("ptyd.db.pre-v2.bak")
+    );
+    drop(store_v2);
+
+    // 3. Opening a v2 DB with a v1 binary MUST fail closed with SchemaDowngrade.
+    let downgrade_err = PtydStore::open(&db_path)
+        .err()
+        .ok_or("expected SchemaDowngrade when v1 opens v2 DB")?;
+    assert!(matches!(
+        downgrade_err,
+        DbError::SchemaDowngrade {
+            current_version: 2,
+            supported_version: 1,
+            ..
+        }
+    ));
+    assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
+
+    // 4. Restore pre-migration v1 backup and verify data, header, and refreshed v1 `.lkg`.
+    let restored = restore_pre_migration_backup(&db_path, 2)?;
+    assert_eq!(restored.restored_version, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+    let (reopened, _) = PtydStore::open(&db_path)?;
+    assert_eq!(reopened.list_folders()?.len(), 1);
+    drop(reopened);
+
+    // 5. Corrupt ptyd.db and verify .lkg recovery quarantines bad file and restores v1 DB
+    // (NOT stale v2, so a rolled-back v1 binary can reopen without SchemaDowngrade).
+    fs::write(&db_path, b"not-a-valid-sqlite-database")?;
+    let lkg_report = recover_from_lkg(&db_path)?;
+    assert_eq!(lkg_report.restored_version, 1);
+    assert!(lkg_report.quarantine_path.as_ref().is_some_and(|p| p.exists()));
+    let (after_lkg, _) = PtydStore::open(&db_path)?;
+    assert_eq!(after_lkg.list_folders()?.len(), 1);
+    drop(after_lkg);
+
+    // 6. Symlink refusal on DB path.
+    let real_target = dir.path().join("target.db");
+    fs::write(&real_target, b"dummy")?;
+    let link_path = dir.path().join("symlink.db");
+    symlink(&real_target, &link_path)?;
+    let sym_err = PtydStore::open(&link_path)
+        .err()
+        .ok_or("expected SymlinkRefused")?;
+    assert!(matches!(sym_err, DbError::SymlinkRefused(_)));
+    assert_eq!(sym_err.error_code(), ErrorCode::Unauthorized);
+
+    Ok(())
+}
+
+#[test]
+fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestResult {
+    let dir = ScratchDir::new("folders")?;
+    let db_path = dir.path().join("ptyd.db");
+    let (mut store, _) = PtydStore::open(&db_path)?;
+
+    let f = store.create_folder("grp-1", "Backend", 0)?;
+    assert_eq!(f.name, "Backend");
+    let f_renamed = store.rename_folder("grp-1", "Core Services")?;
+    assert_eq!(f_renamed.name, "Core Services");
+
+    // Create two sessions inside the folder and one unfiled session.
+    let s1 = store.create_session(&NewSessionRecord {
+        session_id: "s-1".into(),
+        title: "api".into(),
+        folder_id: Some("grp-1".into()),
+        host_id: "local".into(),
+        transport: "local".into(),
+        command: "/bin/sh".into(),
+        cwd: None,
+        cols: 120,
+        rows: 40,
+        provider: Some("claude".into()),
+        auth_profile: Some("work".into()),
+    })?;
+    let s2 = store.create_session(&NewSessionRecord {
+        session_id: "s-2".into(),
+        title: "worker".into(),
+        folder_id: Some("grp-1".into()),
+        host_id: "mini".into(),
+        transport: "ssh".into(),
+        command: "ssh mini".into(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+    })?;
+    let _s3 = store.create_session(&NewSessionRecord {
+        session_id: "s-3".into(),
+        title: "scratch".into(),
+        folder_id: None,
+        host_id: "local".into(),
+        transport: "local".into(),
+        command: "/bin/sh".into(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+    })?;
+    assert_eq!(s1.folder_id.as_deref(), Some("grp-1"));
+    assert_eq!(s2.folder_id.as_deref(), Some("grp-1"));
+
+    // Inline session rename.
+    let s1_renamed = store.rename_session("s-1", "api-gateway")?;
+    assert_eq!(s1_renamed.title, "api-gateway");
+    assert!(store.rename_session("s-1", "   ").is_err());
+
+    // Safe-ungroup folder deletion: folder is removed, BOTH child sessions survive with folder_id=None.
+    let report = store.delete_folder_safe_ungroup("grp-1")?;
+    assert!(report.deleted);
+    assert_eq!(report.ungrouped_session_ids, vec!["s-1", "s-2"]);
+    assert!(store.get_folder("grp-1")?.is_none());
+
+    let all_sessions = store.list_sessions()?;
+    assert_eq!(all_sessions.len(), 3, "safe-ungroup MUST NOT destroy sessions");
+    for s in &all_sessions {
+        assert_eq!(s.folder_id, None);
+    }
+    let persisted_s1 = store
+        .get_session("s-1")?
+        .ok_or("s-1 should still exist after folder delete")?;
+    assert_eq!(persisted_s1.title, "api-gateway");
+
+    Ok(())
+}
+
+#[test]
+fn scrollback_ring_enforces_4mib_byte_cap_5000_line_cap_and_redaction() {
+    assert_eq!(DEFAULT_MAX_RING_BYTES, 4 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_RING_LINES, 5_000);
+
+    // 1. Line cap (5,000 lines): push 5,250 lines -> oldest 250 evicted cleanly.
+    let mut line_ring = ScrollbackRing::default();
+    for i in 0..5_250usize {
+        line_ring.push(format!("line-{i:04}\n").as_bytes());
+    }
+    assert_eq!(line_ring.len_lines(), 5_000);
+    assert_eq!(line_ring.evicted_lines(), 250);
+    let snap = String::from_utf8_lossy(&line_ring.snapshot_bytes()).into_owned();
+    assert!(snap.starts_with("line-0250\n"));
+    assert!(snap.ends_with("line-5249\n"));
+    let tail2 = String::from_utf8_lossy(&line_ring.tail_lines(2)).into_owned();
+    assert_eq!(tail2, "line-5248\nline-5249\n");
+
+    // 2. Byte cap (4 MiB): push 5 MiB in 64 KiB lines -> retained <= 4 MiB, oldest evicted.
+    let mut byte_ring = ScrollbackRing::default();
+    let chunk_size = 64 * 1024;
+    let total_chunks = 80usize; // 5 MiB total
+    for idx in 0..total_chunks {
+        let mut line = vec![b'A' + (idx % 26) as u8; chunk_size - 1];
+        line.push(b'\n');
+        byte_ring.push(&line);
+    }
+    assert!(byte_ring.len_bytes() <= DEFAULT_MAX_RING_BYTES);
+    assert_eq!(byte_ring.len_bytes(), DEFAULT_MAX_RING_BYTES);
+    assert!(byte_ring.evicted_bytes() >= 1024 * 1024);
+
+    // 3. Partial-chunk coalescing + single line exceeding max_bytes.
+    let mut small = ScrollbackRing::new(16, 10);
+    small.push(b"hel");
+    small.push(b"lo\n");
+    assert_eq!(small.len_lines(), 1);
+    assert_eq!(small.snapshot_bytes(), b"hello\n");
+
+    small.push(b"0123456789abcdefghij"); // 20 bytes > 16-byte max_bytes
+    assert_eq!(small.len_bytes(), 16);
+    assert_eq!(small.snapshot_bytes(), b"456789abcdefghij");
+
+    // 4. Edge secret redaction for owo-log including multi-byte UTF-8 box-drawing chars
+    // (regression: must never panic on non-char-boundary byte offsets).
+    let raw = "───\x1b[32m export OPENAI=sk-proj1234567890abcdef auth='Bearer eyJhbGciOiJIUzI1NiJ9.payload' gh=ghp_1234567890abcdef\x1b[0m".as_bytes();
+    let redacted = redact_log_chunk(raw);
+    assert!(!redacted.contains("sk-proj1234567890abcdef"));
+    assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert!(!redacted.contains("ghp_1234567890abcdef"));
+    assert!(redacted.contains("───"));
+    assert!(redacted.contains("Bearer [REDACTED]"));
+    assert!(redacted.contains("[REDACTED]"));
+
+    // 5. Dense newline burst (100k newlines) stays strictly bounded at max_lines.
+    let mut dense = ScrollbackRing::new(DEFAULT_MAX_RING_BYTES, 5_000);
+    dense.push(&vec![b'\n'; 100_000]);
+    assert_eq!(dense.len_lines(), 5_000);
+    assert_eq!(dense.len_bytes(), 5_000);
+    assert!(dense.evicted_lines() >= 95_000);
+}
+
+#[test]
+fn component_manifest_and_ability_manifest_are_v2_compliant() -> TestResult {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("owo-component.json");
+    let raw = fs::read_to_string(&manifest_path)?;
+    let parsed: Value = serde_json::from_str(&raw)?;
+    assert_eq!(parsed.get("schema_version").and_then(Value::as_u64), Some(2));
+    assert_eq!(parsed.get("service_id").and_then(Value::as_str), Some("ptyd"));
+    assert_eq!(
+        parsed.get("display_name").and_then(Value::as_str),
+        Some("OwO PTY Host")
+    );
+    assert!(parsed.get("direct_socket_path").is_none());
+    assert!(parsed.get("unix_path").is_none());
+    assert_eq!(
+        parsed
+            .pointer("/storage/sqlite_dbs/0/rel_path")
+            .and_then(Value::as_str),
+        Some("ptyd.db")
+    );
+
+    let abilities = build_ability_manifest();
+    abilities.validate()?;
+    assert!(abilities.commands.len() >= 15);
+    assert!(
+        abilities
+            .commands
+            .iter()
+            .all(|c| c.input_schema.get("type").and_then(Value::as_str) == Some("object")),
+        "every AbilityManifest command must declare JSON Schema input_schema for MCP parity"
+    );
+    Ok(())
+}

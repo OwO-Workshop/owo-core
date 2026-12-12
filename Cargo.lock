@@ -137,7 +137,10 @@ dependencies = [
 name = "owo-ptyd"
 version = "2.0.0"
 dependencies = [
+ "libc",
  "owo-ctl",
+ "owod",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

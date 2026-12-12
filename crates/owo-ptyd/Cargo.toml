@@ -7,9 +7,14 @@ description = "Option A headless PTY host daemon in an independent LaunchAgent d
 publish = false
 
 [dependencies]
+libc.workspace = true
 owo-ctl.workspace = true
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+owod = { path = "../owod" }
 
 [lints]
 workspace = true

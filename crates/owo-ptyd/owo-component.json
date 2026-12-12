@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "service_id": "ptyd",
+  "version": "2.0.0",
+  "name": "OwO PTY Host",
+  "display_name": "OwO PTY Host",
+  "description": "Independent LaunchAgent PTY host daemon with 4 MiB scrollback rings and SSH/SSM multi-box support",
+  "transport": "owod",
+  "executable_rel": "libexec/owo-ptyd",
+  "launch": {
+    "bin_rel": "libexec/owo-ptyd",
+    "label": "dev.owo.ptyd",
+    "args": ["serve"],
+    "keep_alive": true,
+    "run_at_load": true
+  },
+  "storage": {
+    "sqlite_dbs": [
+      {
+        "name": "ptyd.db",
+        "rel_path": "ptyd.db",
+        "schema_version": 1,
+        "backup": true,
+        "rollback": true
+      }
+    ]
+  },
+  "doctor": {
+    "checks": [
+      {
+        "id": "ptyd_db_header",
+        "kind": "sqlite_header",
+        "target_rel": "ptyd.db",
+        "fix_hint": "Run owo doctor --fix or owo rollback to repair ptyd.db"
+      },
+      {
+        "id": "ptyd_db_mode",
+        "kind": "mode_check",
+        "target_rel": "ptyd.db",
+        "fix_hint": "Enforce 0600 permissions on ptyd.db"
+      }
+    ]
+  }
+}
