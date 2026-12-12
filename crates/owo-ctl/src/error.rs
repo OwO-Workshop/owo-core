@@ -34,6 +34,10 @@ pub enum ErrorCode {
     Unavailable,
     Conflict,
     LockedByHuman,
+    CycleDetected,
+    Cancelled,
+    Forbidden,
+    UnsupportedTransport,
     InternalError,
 }
 
@@ -62,6 +66,10 @@ impl ErrorCode {
             Self::Unavailable => "UNAVAILABLE",
             Self::Conflict => "CONFLICT",
             Self::LockedByHuman => "LOCKED_BY_HUMAN",
+            Self::CycleDetected => "CYCLE_DETECTED",
+            Self::Cancelled => "CANCELLED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::UnsupportedTransport => "UNSUPPORTED_TRANSPORT",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -187,6 +195,10 @@ pub enum CtlError {
     PeerUidMismatch { peer_uid: u32, expected_uid: u32 },
     /// Peer is a PTY descendant blocked from privileged orchestration.
     PtyAncestryDenied(String),
+    /// Re-entrant `service.call` loop detected via `call_stack`.
+    CycleDetected(String),
+    /// Binary stream transport, `SCM_RIGHTS`, `inband`, or `shm` error.
+    Stream { code: ErrorCode, message: String },
     /// Remote peer returned a protocol error response.
     Remote(ErrorObject),
     /// Operation timed out.
@@ -217,6 +229,8 @@ impl CtlError {
             | Self::PeerAuth(_)
             | Self::PeerUidMismatch { .. } => ErrorCode::Unauthorized,
             Self::PtyAncestryDenied(_) => ErrorCode::PtyAncestryDenied,
+            Self::CycleDetected(_) => ErrorCode::CycleDetected,
+            Self::Stream { code, .. } => *code,
             Self::Remote(obj) => obj.code,
             Self::Timeout(_) => ErrorCode::Timeout,
             Self::Io { .. } => ErrorCode::Unavailable,
@@ -244,6 +258,15 @@ impl CtlError {
             obj = obj.with_data(data.to_json_map());
         }
         obj
+    }
+
+    /// Wraps a binary stream transport/framing error with an explicit wire [`ErrorCode`].
+    #[must_use]
+    pub fn stream(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Stream {
+            code,
+            message: message.into(),
+        }
     }
 
     /// Wraps an `std::io::Error` with context.
@@ -302,6 +325,8 @@ impl fmt::Display for CtlError {
                 "UNAUTHORIZED: peer euid {peer_uid} does not match expected euid {expected_uid}"
             ),
             Self::PtyAncestryDenied(msg) => write!(f, "PTY_ANCESTRY_DENIED: {msg}"),
+            Self::CycleDetected(msg) => write!(f, "CYCLE_DETECTED: {msg}"),
+            Self::Stream { code, message } => write!(f, "{code}: {message}"),
             Self::Remote(obj) => write!(f, "{}: {}", obj.code, obj.message),
             Self::Timeout(msg) => write!(f, "TIMEOUT: {msg}"),
             Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
