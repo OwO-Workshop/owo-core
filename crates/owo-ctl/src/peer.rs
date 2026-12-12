@@ -188,6 +188,34 @@ pub const fn is_launchd_socket_activation_peer(peer_uid: u32, peer_pid: i32) -> 
     peer_uid == 0 && peer_pid == 1
 }
 
+/// Classifies a peer-credential syscall error: transient peer disconnects (`ENOTCONN`,
+/// `ECONNRESET`, `EPIPE`) return retryable [`CtlError::Io`] so [`crate::ReconnectMachine`] does
+/// not permanently halt during daemon restarts; other errors fail closed as [`CtlError::PeerAuth`].
+fn peer_syscall_error(context: &str, err: std::io::Error) -> CtlError {
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTCONN | libc::ECONNRESET | libc::EPIPE)
+    ) {
+        CtlError::io(context, err)
+    } else {
+        CtlError::PeerAuth(format!("{context} failed: {err}"))
+    }
+}
+
+/// Verified outcome of a macOS `launchd` socket-activation peer policy check.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchdActivationOutcome {
+    /// Same-UID direct peer (no `launchd` handoff).
+    DirectSameUid { verify_code_signing: bool },
+    /// Cold `launchd` (`uid == 0, pid == 1`): accepted under both unsigned and signed policies
+    /// (Apple's SIP-protected init process holds the pre-verified `0600` socket until `owod` accepts).
+    ColdLaunchd,
+    /// Warm handoff (`uid == 0, pid > 1`, `audit_token.euid == expected_uid`): caller enforces
+    /// `Security.framework` code-signing iff `verify_code_signing` is `true`.
+    WarmHandoff { verify_code_signing: bool },
+}
+
 /// Pure validation helper for a candidate macOS `launchd` socket-activation peer.
 ///
 /// Permits `(peer_uid, peer_pid)` on the client side (`allow_launchd_activation == true`) in
@@ -208,22 +236,24 @@ fn validate_launchd_activation_peer(
     peer_pid: i32,
     expected_uid: u32,
     audit_token: &AuditToken,
-    _policy: &PeerAuthPolicy,
+    policy: &PeerAuthPolicy,
     allow_launchd_activation: bool,
-) -> Result<(), CtlError> {
+) -> Result<LaunchdActivationOutcome, CtlError> {
     if peer_uid == expected_uid {
-        return validate_audit_token_fields(
-            audit_token,
-            expected_uid,
-            Some(peer_gid),
-            Some(peer_pid),
-        );
+        validate_audit_token_fields(audit_token, expected_uid, Some(peer_gid), Some(peer_pid))?;
+        return Ok(LaunchdActivationOutcome::DirectSameUid {
+            verify_code_signing: policy.verify_code_signing,
+        });
     }
     if allow_launchd_activation && peer_uid == 0 {
         if is_launchd_socket_activation_peer(peer_uid, peer_pid) {
-            return validate_audit_token_fields(audit_token, 0, Some(peer_gid), Some(peer_pid));
+            validate_audit_token_fields(audit_token, 0, Some(peer_gid), Some(peer_pid))?;
+            return Ok(LaunchdActivationOutcome::ColdLaunchd);
         } else if peer_pid > 1 {
-            return validate_audit_token_fields(audit_token, expected_uid, None, Some(peer_pid));
+            validate_audit_token_fields(audit_token, expected_uid, None, Some(peer_pid))?;
+            return Ok(LaunchdActivationOutcome::WarmHandoff {
+                verify_code_signing: policy.verify_code_signing,
+            });
         }
     }
     Err(CtlError::PeerUidMismatch {
@@ -347,8 +377,8 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use super::{
-        AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, PeerAuthPolicy, PeerCodeSigningIdentity,
-        VerifiedPeer, is_launchd_socket_activation_peer, is_pid_descendant_of,
+        AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, LaunchdActivationOutcome, PeerAuthPolicy,
+        PeerCodeSigningIdentity, VerifiedPeer, is_pid_descendant_of, peer_syscall_error,
         validate_audit_token_fields, validate_launchd_activation_peer, validate_peer_code_signing,
     };
     use crate::error::CtlError;
@@ -671,10 +701,10 @@ mod macos {
         // SAFETY: `peer_uid` and `peer_gid` are valid stack pointers for `getpeereid`.
         let rc = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) };
         if rc != 0 {
-            return Err(CtlError::PeerAuth(format!(
-                "getpeereid() failed: {}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(peer_syscall_error(
+                "getpeereid()",
+                std::io::Error::last_os_error(),
+            ));
         }
 
         // SAFETY: `geteuid()` is thread-safe and infallible.
@@ -698,13 +728,15 @@ mod macos {
                 &mut pid_len,
             )
         };
-        if pid_rc != 0
-            || pid_len as usize != std::mem::size_of::<libc::pid_t>()
-            || pid_val <= 0
-        {
+        if pid_rc != 0 {
+            return Err(peer_syscall_error(
+                "LOCAL_PEERPID",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid_val <= 0 {
             return Err(CtlError::PeerAuth(format!(
-                "LOCAL_PEERPID failed: {}",
-                std::io::Error::last_os_error()
+                "LOCAL_PEERPID returned invalid pid {pid_val}"
             )));
         }
 
@@ -720,10 +752,15 @@ mod macos {
                 &mut token_len,
             )
         };
-        if token_rc != 0 || token_len as usize != std::mem::size_of::<AuditToken>() {
+        if token_rc != 0 {
+            return Err(peer_syscall_error(
+                "mandatory LOCAL_PEERTOKEN",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if token_len as usize != std::mem::size_of::<AuditToken>() {
             return Err(CtlError::PeerAuth(format!(
-                "mandatory LOCAL_PEERTOKEN failed: {}",
-                std::io::Error::last_os_error()
+                "mandatory LOCAL_PEERTOKEN returned unexpected length {token_len}"
             )));
         }
         if token_val == INVALID_AUDIT_TOKEN {
@@ -805,38 +842,12 @@ mod macos {
     ) -> Result<VerifiedPeer, CtlError> {
         let mut peer_uid: libc::uid_t = 0;
         let mut peer_gid: libc::gid_t = 0;
-        let mut pid_val: libc::pid_t = 0;
-        let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        let mut token_val: AuditToken = [0u32; 8];
-        let mut token_len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
-
-        // SAFETY: All out-pointers (`peer_uid`, `peer_gid`, `pid_val`, `token_val`) and length
-        // arguments match the exact Darwin ABI sizes for `getpeereid`, `LOCAL_PEERPID`, and
-        // `LOCAL_PEERTOKEN` (`audit_token_t` = `[u32; 8]`).
-        let (eid_rc, pid_rc, tok_rc) = unsafe {
-            let eid = libc::getpeereid(fd, &mut peer_uid, &mut peer_gid);
-            let pid = libc::getsockopt(
-                fd,
-                libc::SOL_LOCAL,
-                LOCAL_PEERPID,
-                (&mut pid_val as *mut libc::pid_t).cast::<c_void>(),
-                &mut pid_len,
-            );
-            let tok = libc::getsockopt(
-                fd,
-                libc::SOL_LOCAL,
-                LOCAL_PEERTOKEN,
-                token_val.as_mut_ptr().cast::<c_void>(),
-                &mut token_len,
-            );
-            (eid, pid, tok)
-        };
-
-        if eid_rc != 0 {
-            return Err(CtlError::PeerAuth(format!(
-                "getpeereid() failed: {}",
-                std::io::Error::last_os_error()
-            )));
+        // SAFETY: `peer_uid` and `peer_gid` are valid stack pointers for `getpeereid`.
+        if unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) } != 0 {
+            return Err(peer_syscall_error(
+                "getpeereid()",
+                std::io::Error::last_os_error(),
+            ));
         }
         if peer_uid != 0 {
             return Err(CtlError::PeerUidMismatch {
@@ -844,19 +855,52 @@ mod macos {
                 expected_uid,
             });
         }
-        if pid_rc != 0
-            || pid_len as usize != std::mem::size_of::<libc::pid_t>()
-            || pid_val <= 0
+
+        let mut pid_val: libc::pid_t = 0;
+        let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `pid_val` and `pid_len` match `sizeof(pid_t)`.
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                LOCAL_PEERPID,
+                (&mut pid_val as *mut libc::pid_t).cast::<c_void>(),
+                &mut pid_len,
+            )
+        } != 0
         {
+            return Err(peer_syscall_error(
+                "LOCAL_PEERPID",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid_val <= 0 {
             return Err(CtlError::PeerAuth(format!(
-                "LOCAL_PEERPID failed: {}",
-                std::io::Error::last_os_error()
+                "LOCAL_PEERPID returned invalid pid {pid_val}"
             )));
         }
-        if tok_rc != 0 || token_len as usize != std::mem::size_of::<AuditToken>() {
+
+        let mut token_val: AuditToken = [0u32; 8];
+        let mut token_len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
+        // SAFETY: `token_val` matches Darwin `audit_token_t` (`unsigned int val[8]`, 32 bytes).
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                LOCAL_PEERTOKEN,
+                token_val.as_mut_ptr().cast::<c_void>(),
+                &mut token_len,
+            )
+        } != 0
+        {
+            return Err(peer_syscall_error(
+                "mandatory LOCAL_PEERTOKEN",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if token_len as usize != std::mem::size_of::<AuditToken>() {
             return Err(CtlError::PeerAuth(format!(
-                "mandatory LOCAL_PEERTOKEN failed: {}",
-                std::io::Error::last_os_error()
+                "mandatory LOCAL_PEERTOKEN returned unexpected length {token_len}"
             )));
         }
         if token_val.iter().all(|&w| w == 0) {
@@ -883,45 +927,7 @@ mod macos {
             )));
         }
 
-        if is_launchd_socket_activation_peer(peer_uid, pid_val) {
-            if bsm_euid != peer_uid {
-                return Err(CtlError::PeerUidMismatch {
-                    peer_uid: bsm_euid,
-                    expected_uid: peer_uid,
-                });
-            }
-            if bsm_egid != peer_gid {
-                return Err(CtlError::PeerAuth(format!(
-                    "libbsm egid {bsm_egid} != getpeereid egid {peer_gid}"
-                )));
-            }
-            validate_launchd_activation_peer(
-                peer_uid,
-                peer_gid,
-                pid_val,
-                expected_uid,
-                &token_val,
-                policy,
-                true,
-            )?;
-            return Ok(VerifiedPeer {
-                euid: peer_uid,
-                egid: peer_gid,
-                pid: pid_val,
-                pidversion: bsm_pidversion,
-                audit_token: token_val,
-                code_signing: None,
-                origin: CallerOrigin::LocalCli,
-            });
-        }
-
-        if bsm_euid != expected_uid {
-            return Err(CtlError::PeerUidMismatch {
-                peer_uid: bsm_euid,
-                expected_uid,
-            });
-        }
-        validate_launchd_activation_peer(
+        match validate_launchd_activation_peer(
             peer_uid,
             peer_gid,
             pid_val,
@@ -929,26 +935,66 @@ mod macos {
             &token_val,
             policy,
             true,
-        )?;
+        )? {
+            LaunchdActivationOutcome::ColdLaunchd => {
+                if bsm_euid != peer_uid {
+                    return Err(CtlError::PeerUidMismatch {
+                        peer_uid: bsm_euid,
+                        expected_uid: peer_uid,
+                    });
+                }
+                if bsm_egid != peer_gid {
+                    return Err(CtlError::PeerAuth(format!(
+                        "libbsm egid {bsm_egid} != getpeereid egid {peer_gid}"
+                    )));
+                }
+                Ok(VerifiedPeer {
+                    euid: peer_uid,
+                    egid: peer_gid,
+                    pid: pid_val,
+                    pidversion: bsm_pidversion,
+                    audit_token: token_val,
+                    code_signing: None,
+                    origin: CallerOrigin::LocalCli,
+                })
+            }
+            LaunchdActivationOutcome::WarmHandoff {
+                verify_code_signing,
+            } => {
+                if bsm_euid != expected_uid {
+                    return Err(CtlError::PeerUidMismatch {
+                        peer_uid: bsm_euid,
+                        expected_uid,
+                    });
+                }
+                let code_signing = if verify_code_signing {
+                    let self_id = query_self_code_signing()?;
+                    let peer_id = query_peer_code_signing(token_val)?;
+                    validate_peer_code_signing(
+                        &self_id,
+                        &peer_id,
+                        policy.required_team_id.as_deref(),
+                    )?;
+                    Some(peer_id)
+                } else {
+                    None
+                };
 
-        let code_signing = if policy.verify_code_signing {
-            let self_id = query_self_code_signing()?;
-            let peer_id = query_peer_code_signing(token_val)?;
-            validate_peer_code_signing(&self_id, &peer_id, policy.required_team_id.as_deref())?;
-            Some(peer_id)
-        } else {
-            None
-        };
-
-        Ok(VerifiedPeer {
-            euid: expected_uid,
-            egid: bsm_egid,
-            pid: pid_val,
-            pidversion: bsm_pidversion,
-            audit_token: token_val,
-            code_signing,
-            origin: CallerOrigin::LocalCli,
-        })
+                Ok(VerifiedPeer {
+                    euid: expected_uid,
+                    egid: bsm_egid,
+                    pid: pid_val,
+                    pidversion: bsm_pidversion,
+                    audit_token: token_val,
+                    code_signing,
+                    origin: CallerOrigin::LocalCli,
+                })
+            }
+            LaunchdActivationOutcome::DirectSameUid { .. } => Err(CtlError::PeerUidMismatch {
+                peer_uid,
+                expected_uid,
+            }),
+        }
     }
 
     pub(super) fn parent_pid_macos(pid: i32) -> Result<Option<i32>, CtlError> {
@@ -982,7 +1028,7 @@ mod linux {
 
     use super::{
         AuditToken, CallerOrigin, PeerAuthPolicy, VerifiedPeer, is_pid_descendant_of,
-        validate_audit_token_fields,
+        peer_syscall_error, validate_audit_token_fields,
     };
     use crate::error::CtlError;
 
@@ -1003,10 +1049,15 @@ mod linux {
                 &mut len,
             )
         };
-        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        if rc != 0 {
+            return Err(peer_syscall_error(
+                "SO_PEERCRED",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        if len as usize != std::mem::size_of::<libc::ucred>() {
             return Err(CtlError::PeerAuth(format!(
-                "SO_PEERCRED failed: {}",
-                std::io::Error::last_os_error()
+                "SO_PEERCRED returned unexpected length {len}"
             )));
         }
 
@@ -1145,8 +1196,14 @@ mod tests {
             ..PeerAuthPolicy::default()
         };
         let token = make_audit_token(0, 0, 1);
-        validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_no_team, true)?;
-        validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_with_team, true)?;
+        assert_eq!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_no_team, true)?,
+            LaunchdActivationOutcome::ColdLaunchd
+        );
+        assert_eq!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_with_team, true)?,
+            LaunchdActivationOutcome::ColdLaunchd
+        );
         Ok(())
     }
 
@@ -1157,11 +1214,11 @@ mod tests {
             required_team_id: Some("TEAM123456".into()),
             ..PeerAuthPolicy::default()
         };
-        assert!(
-            validate_launchd_activation_peer(0, 0, 1, 501, &[0u32; 8], &signed_policy, true)
-                .is_err()
-        );
-        assert!(
+        assert!(matches!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &[0u32; 8], &signed_policy, true),
+            Err(CtlError::PeerAuth(_))
+        ));
+        assert!(matches!(
             validate_launchd_activation_peer(
                 0,
                 0,
@@ -1170,14 +1227,14 @@ mod tests {
                 &INVALID_AUDIT_TOKEN,
                 &signed_policy,
                 true,
-            )
-            .is_err()
-        );
+            ),
+            Err(CtlError::PeerAuth(_))
+        ));
         let wrong_gid = make_audit_token(0, 20, 1);
-        assert!(
-            validate_launchd_activation_peer(0, 0, 1, 501, &wrong_gid, &signed_policy, true)
-                .is_err()
-        );
+        assert!(matches!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &wrong_gid, &signed_policy, true),
+            Err(CtlError::PeerAuth(_))
+        ));
         let non_launchd_root = make_audit_token(0, 0, 42);
         let err = validate_launchd_activation_peer(
             0,
@@ -1213,6 +1270,20 @@ mod tests {
                 expected_uid: 501,
             })
         ));
+    }
+
+    #[test]
+    fn peer_syscall_error_classifies_transient_disconnects_as_io() {
+        for errno in [libc::ENOTCONN, libc::ECONNRESET, libc::EPIPE] {
+            let err = peer_syscall_error("getpeereid()", std::io::Error::from_raw_os_error(errno));
+            assert!(
+                matches!(err, CtlError::Io { .. }),
+                "errno {errno} must classify as retryable Io, got {err:?}"
+            );
+        }
+        let non_transient =
+            peer_syscall_error("getpeereid()", std::io::Error::from_raw_os_error(libc::EACCES));
+        assert!(matches!(non_transient, CtlError::PeerAuth(_)));
     }
 
     #[test]
@@ -1257,8 +1328,18 @@ mod tests {
             ..PeerAuthPolicy::default()
         };
         let token = make_audit_token(501, 20, 4242);
-        validate_launchd_activation_peer(0, 0, 4242, 501, &token, &default_policy, true)?;
-        validate_launchd_activation_peer(0, 0, 4242, 501, &token, &signing_policy, true)?;
+        assert_eq!(
+            validate_launchd_activation_peer(0, 0, 4242, 501, &token, &default_policy, true)?,
+            LaunchdActivationOutcome::WarmHandoff {
+                verify_code_signing: false,
+            }
+        );
+        assert_eq!(
+            validate_launchd_activation_peer(0, 0, 4242, 501, &token, &signing_policy, true)?,
+            LaunchdActivationOutcome::WarmHandoff {
+                verify_code_signing: true,
+            }
+        );
         Ok(())
     }
 

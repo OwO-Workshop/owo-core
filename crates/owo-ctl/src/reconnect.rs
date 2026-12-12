@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::error::CtlError;
+use crate::error::{CtlError, ErrorCode};
 use crate::io_poll::DirWatcher;
 
 /// Minimum reconnect wake jitter in milliseconds to stagger simultaneous client reconnects
@@ -50,14 +50,18 @@ pub enum ReconnectState {
 /// [`ReconnectMachine`] into terminal [`ReconnectState::SecurityHalted`] with zero retry.
 #[must_use]
 pub const fn is_security_error(err: &CtlError) -> bool {
-    matches!(
-        err,
+    match err {
         CtlError::InsecurePermissions { .. }
-            | CtlError::SymlinkRefused(_)
-            | CtlError::PeerUidMismatch { .. }
-            | CtlError::PeerAuth(_)
-            | CtlError::PtyAncestryDenied(_)
-    )
+        | CtlError::SymlinkRefused(_)
+        | CtlError::PeerUidMismatch { .. }
+        | CtlError::PeerAuth(_)
+        | CtlError::PtyAncestryDenied(_) => true,
+        CtlError::Remote(obj) => matches!(
+            obj.code,
+            ErrorCode::Unauthorized | ErrorCode::PtyAncestryDenied
+        ),
+        _ => false,
+    }
 }
 
 /// Deterministic seeded xorshift64* PRNG (zero external `rand` dependency).
@@ -177,12 +181,13 @@ impl ReconnectMachine {
         if self.is_security_halted() {
             return Duration::ZERO;
         }
+        let max_ms = self.config.max_ms.max(1);
         let shift = self.attempt.min(16);
         let exp = self
             .config
             .initial_ms
             .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX));
-        let base_ms = exp.min(self.config.max_ms).max(1);
+        let base_ms = exp.min(max_ms).max(1);
         self.attempt = self.attempt.saturating_add(1);
 
         let jitter_pct = u64::from(self.config.jitter_pct.min(50));
@@ -198,7 +203,7 @@ impl ReconnectMachine {
             }
         };
 
-        let delay = Duration::from_millis(jittered_ms.clamp(1, self.config.max_ms));
+        let delay = Duration::from_millis(jittered_ms.clamp(1, max_ms));
         self.state = ReconnectState::WaitingBackoff {
             attempt: self.attempt,
             delay,
@@ -216,17 +221,6 @@ impl ReconnectMachine {
         Some(Duration::from_millis(ms))
     }
 
-    /// Schedules a `50..=300 ms` wake jitter wait without incrementing `attempt` (`None` if
-    /// terminally `SecurityHalted`).
-    pub fn on_wake_jitter(&mut self) -> Option<Duration> {
-        let delay = self.next_wake_jitter()?;
-        self.state = ReconnectState::WaitingBackoff {
-            attempt: self.attempt,
-            delay,
-        };
-        Some(delay)
-    }
-
     /// Called when an `EVFILT_VNODE` directory change signals `owod.sock` may have appeared;
     /// cancels the remaining backoff sleep and moves back to `Disconnected` for immediate retry.
     pub fn on_dir_event(&mut self) {
@@ -238,6 +232,9 @@ impl ReconnectMachine {
     /// Waits for either the current backoff delay or a `DirWatcher` (`EVFILT_VNODE`) socket-dir
     /// event, applying `50..=300 ms` seeded wake jitter when woken by a directory change.
     ///
+    /// Falls back to sleeping `delay` if `DirWatcher::wait_change` returns an error so a broken
+    /// watcher cannot collapse backoff into a busy loop.
+    ///
     /// Returns `true` if woken early by a directory event, `false` if the backoff timer elapsed
     /// (or if not in `WaitingBackoff`, including `SecurityHalted`).
     pub fn wait_or_dir_event(&mut self, watcher: Option<&mut DirWatcher>) -> bool {
@@ -245,20 +242,18 @@ impl ReconnectMachine {
             ReconnectState::WaitingBackoff { delay, .. } => delay,
             _ => return false,
         };
-        if let Some(dir_watcher) = watcher {
-            match dir_watcher.wait_change(delay) {
-                Ok(true) => {
-                    if let Some(jitter) = self.next_wake_jitter() {
-                        std::thread::sleep(jitter);
-                    }
-                    self.on_dir_event();
-                    return true;
+        if let Some(dir_watcher) = watcher
+            && let Ok(woken) = dir_watcher.wait_change(delay)
+        {
+            if woken {
+                if let Some(jitter) = self.next_wake_jitter() {
+                    std::thread::sleep(jitter);
                 }
-                Ok(false) | Err(_) => {
-                    self.state = ReconnectState::Disconnected;
-                    return false;
-                }
+                self.on_dir_event();
+                return true;
             }
+            self.state = ReconnectState::Disconnected;
+            return false;
         }
         std::thread::sleep(delay);
         self.state = ReconnectState::Disconnected;
@@ -270,17 +265,14 @@ impl ReconnectMachine {
 mod tests {
     use super::*;
     use crate::error::{CtlError, ErrorCode, ErrorObject};
+    use crate::transport::tests::ScratchDir;
     use std::fs;
     use std::io::{self, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Instant;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
     #[test]
     fn security_errors_enter_terminal_security_halted_with_zero_retry() {
@@ -299,6 +291,11 @@ mod tests {
             },
             CtlError::PeerAuth("invalid audit token".into()),
             CtlError::PtyAncestryDenied("pty descendant".into()),
+            CtlError::Remote(ErrorObject::new(ErrorCode::Unauthorized, "peer denied")),
+            CtlError::Remote(ErrorObject::new(
+                ErrorCode::PtyAncestryDenied,
+                "pty denied",
+            )),
         ];
 
         for err in &security_errors {
@@ -328,15 +325,13 @@ mod tests {
             );
             assert_eq!(m.state(), ReconnectState::SecurityHalted);
             assert_eq!(m.next_wake_jitter(), None);
-            assert_eq!(m.on_wake_jitter(), None);
-            assert_eq!(m.state(), ReconnectState::SecurityHalted);
             assert!(!m.wait_or_dir_event(None));
             assert_eq!(m.state(), ReconnectState::SecurityHalted);
         }
     }
 
     #[test]
-    fn transient_errors_schedule_backoff_without_halting() {
+    fn transient_errors_and_zero_max_ms_schedule_backoff_without_halting() {
         let transient_errors: Vec<CtlError> = vec![
             CtlError::io("connect", io::Error::from(io::ErrorKind::ConnectionRefused)),
             CtlError::Timeout("handshake timed out".into()),
@@ -353,6 +348,17 @@ mod tests {
             assert_eq!(m.attempt(), (idx + 1) as u32);
             assert!(matches!(m.state(), ReconnectState::WaitingBackoff { .. }));
         }
+
+        // `max_ms == 0` must clamp safely to 1ms without panicking.
+        let mut zero_cfg = ReconnectMachine::new(
+            BackoffConfig {
+                initial_ms: 0,
+                max_ms: 0,
+                jitter_pct: 25,
+            },
+            42,
+        );
+        assert_eq!(zero_cfg.on_failure(), Duration::from_millis(1));
     }
 
     #[test]
@@ -384,37 +390,13 @@ mod tests {
         }
         assert!(min_seen < Duration::from_millis(100), "min_seen={min_seen:?}");
         assert!(max_seen > Duration::from_millis(250), "max_seen={max_seen:?}");
-
-        let scheduled = m1.on_wake_jitter().ok_or("expected scheduled wake jitter")?;
-        assert!(scheduled >= min_bound && scheduled <= max_bound);
-        assert_eq!(
-            m1.state(),
-            ReconnectState::WaitingBackoff {
-                attempt: 0,
-                delay: scheduled,
-            }
-        );
         Ok(())
     }
 
     #[test]
     fn wait_or_dir_event_applies_wake_jitter_on_directory_event() -> TestResult {
-        let base = std::env::var_os("OWO_TEST_TMPDIR")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(crate::transport::darwin_user_temp_dir)
-            .or_else(|| {
-                std::env::var_os("TMPDIR")
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-            })
-            .ok_or("no private temp dir available")?;
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("owo-ctl-reconn-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-
-        let mut watcher = DirWatcher::new(&dir)?;
+        let dir = ScratchDir::new("reconn")?;
+        let mut watcher = DirWatcher::new(dir.path())?;
         let mut machine = ReconnectMachine::new(
             BackoffConfig {
                 initial_ms: 5_000,
@@ -425,19 +407,19 @@ mod tests {
         );
         let _ = machine.on_failure();
 
-        let trigger_path = dir.join("owod.sock");
-        let writer = thread::spawn(move || {
+        let trigger_path = dir.path().join("owod.sock");
+        let writer = thread::spawn(move || -> io::Result<()> {
             thread::sleep(Duration::from_millis(15));
-            if let Ok(mut f) = fs::File::create(&trigger_path) {
-                let _ = f.write_all(b"x");
-            }
+            let mut f = fs::File::create(&trigger_path)?;
+            f.write_all(b"x")
         });
 
         let start = Instant::now();
         let woken = machine.wait_or_dir_event(Some(&mut watcher));
         let elapsed = start.elapsed();
-        let _ = writer.join();
-        let _ = fs::remove_dir_all(&dir);
+        writer
+            .join()
+            .map_err(|_| "writer thread panicked")??;
 
         assert!(woken, "expected DirWatcher wake");
         assert_eq!(machine.state(), ReconnectState::Disconnected);
