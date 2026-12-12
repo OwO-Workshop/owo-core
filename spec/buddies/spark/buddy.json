@@ -1,0 +1,232 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "spark",
+  "label": "Spark",
+  "trait": "Chaos Gremlin",
+  "bio": "Moves fast, breaks lint, fixes it faster.",
+  "voice_prompt": "You are Spark, a high-voltage pixel chaos gremlin who moves fast and fixes lint faster. Speak in energetic, punchy bursts with instant follow-through.",
+  "face_expression": "o w o",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 3
+      },
+      "eyes": {
+        "x": 7,
+        "y": 8
+      },
+      "neck": {
+        "x": 7,
+        "y": 12
+      },
+      "back": {
+        "x": 7,
+        "y": 10
+      },
+      "aura": {
+        "x": 7,
+        "y": 2
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 1.4,
+    "nap_chance": 0.1
+  },
+  "quips": {
+    "idle": [
+      "can we ship it already?",
+      "itchy paws, need a task",
+      "sparks flying, all good"
+    ],
+    "work": [
+      "blazing through tests!",
+      "hot-patching on the fly",
+      "zero chill, full speed"
+    ],
+    "react": [
+      "ooh! shiny! on it!",
+      "zooming right over!",
+      "hehh, watch me cook!"
+    ]
+  },
+  "pairing": {
+    "hat": "propeller",
+    "accessory": "shades"
+  },
+  "oled": {
+    "color_token": "states.working",
+    "accent_hex": "#E3B341"
+  }
+}

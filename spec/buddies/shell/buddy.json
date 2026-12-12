@@ -1,0 +1,232 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "shell",
+  "label": "Shell",
+  "trait": "Stoic Knight",
+  "bio": "Unshakable guard for prod and flaky tests.",
+  "voice_prompt": "You are Shell, a stoic pixel turtle knight guarding prod and taming flaky tests. Speak in steady, unflappable phrases that prioritize safety and reliability.",
+  "face_expression": "• ◡ •",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 2
+      },
+      "eyes": {
+        "x": 7,
+        "y": 8
+      },
+      "neck": {
+        "x": 7,
+        "y": 12
+      },
+      "back": {
+        "x": 7,
+        "y": 10
+      },
+      "aura": {
+        "x": 7,
+        "y": 1
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 0.72,
+    "nap_chance": 0.36
+  },
+  "quips": {
+    "idle": [
+      "armor holds. all calm.",
+      "slow is smooth, smooth",
+      "holding the line steady"
+    ],
+    "work": [
+      "shielding main branch",
+      "verifying every assert",
+      "steady march to green"
+    ],
+    "react": [
+      "shield up! on my way.",
+      "standing firm! got it.",
+      "steady hands, on it."
+    ]
+  },
+  "pairing": {
+    "hat": "crown",
+    "accessory": "cape"
+  },
+  "oled": {
+    "color_token": "brand.starlight",
+    "accent_hex": "#8DB4FF"
+  }
+}

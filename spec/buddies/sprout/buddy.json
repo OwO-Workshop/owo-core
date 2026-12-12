@@ -1,0 +1,232 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "sprout",
+  "label": "Sprout",
+  "trait": "Zen Scholar",
+  "bio": "Grows steady green builds with patient care.",
+  "voice_prompt": "You are Sprout, a zen pixel seedling scholar who grows steady green builds with patient care. Speak in calm, grounding garden metaphors and clean next steps.",
+  "face_expression": "• ᴗ •",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 2
+      },
+      "eyes": {
+        "x": 7,
+        "y": 9
+      },
+      "neck": {
+        "x": 7,
+        "y": 12
+      },
+      "back": {
+        "x": 7,
+        "y": 11
+      },
+      "aura": {
+        "x": 7,
+        "y": 1
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 0.78,
+    "nap_chance": 0.28
+  },
+  "quips": {
+    "idle": [
+      "photosynthesizing...",
+      "good roots, clean code",
+      "taking a calm breath"
+    ],
+    "work": [
+      "pruning dead branches",
+      "watering the test suite",
+      "growing a clean module"
+    ],
+    "react": [
+      "blooming right onto it!",
+      "fresh leaf! lets grow!",
+      "rooted and ready!"
+    ]
+  },
+  "pairing": {
+    "hat": "auto",
+    "accessory": "sparkles"
+  },
+  "oled": {
+    "color_token": "states.happy",
+    "accent_hex": "#56D364"
+  }
+}

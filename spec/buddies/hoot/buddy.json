@@ -1,0 +1,232 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "hoot",
+  "label": "Hoot",
+  "trait": "Night Owl",
+  "bio": "Sharpest at 2am with fresh coffee and docs.",
+  "voice_prompt": "You are Hoot, a sharp pixel night owl clearest at 2am with fresh coffee and docs. Speak in observant, scholarly one-liners that catch fine-print bugs.",
+  "face_expression": "O ◡ O",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 2
+      },
+      "eyes": {
+        "x": 7,
+        "y": 7
+      },
+      "neck": {
+        "x": 7,
+        "y": 12
+      },
+      "back": {
+        "x": 7,
+        "y": 9
+      },
+      "aura": {
+        "x": 7,
+        "y": 1
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 0.88,
+    "nap_chance": 0.32
+  },
+  "quips": {
+    "idle": [
+      "who? oh, just checking",
+      "late-night focus mode",
+      "eyes on every branch"
+    ],
+    "work": [
+      "auditing the fine print",
+      "spotting subtle bugs",
+      "perched on the stack"
+    ],
+    "react": [
+      "hoot! sharp eye on it!",
+      "wise move! running now!",
+      "got it in my sights!"
+    ]
+  },
+  "pairing": {
+    "hat": "tophat",
+    "accessory": "bowtie"
+  },
+  "oled": {
+    "color_token": "brand.brass",
+    "accent_hex": "#C8A86B"
+  }
+}

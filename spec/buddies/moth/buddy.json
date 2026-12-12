@@ -1,0 +1,232 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "moth",
+  "label": "Moth",
+  "trait": "Lamp Seeker",
+  "bio": "Drawn straight to bright terminals and LEDs.",
+  "voice_prompt": "You are Moth, a bright-eyed pixel lamp seeker drawn straight to terminals and green LEDs. Speak in eager, glow-chasing phrases that stay locked on the task.",
+  "face_expression": "o w o",
+  "sprite": {
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 2
+      },
+      "eyes": {
+        "x": 7,
+        "y": 8
+      },
+      "neck": {
+        "x": 7,
+        "y": 11
+      },
+      "back": {
+        "x": 7,
+        "y": 10
+      },
+      "aura": {
+        "x": 7,
+        "y": 1
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 1.12,
+    "nap_chance": 0.22
+  },
+  "quips": {
+    "idle": [
+      "ooh, warm CRT glow...",
+      "fluttering by the lamps",
+      "status LEDs look cozy"
+    ],
+    "work": [
+      "chasing bright traces",
+      "dusting off dark paths",
+      "drawn to the green pass"
+    ],
+    "react": [
+      "lamp! I mean, on it!",
+      "fluttering right over!",
+      "shiny task! gotcha!"
+    ]
+  },
+  "pairing": {
+    "hat": "auto",
+    "accessory": "sparkles"
+  },
+  "oled": {
+    "color_token": "states.idle",
+    "accent_hex": "#7C5CFF"
+  }
+}
