@@ -1,14 +1,19 @@
 //! Pure 120Hz Apple Silicon display viewer core and headless seams for The OwO Line v2.
 
+pub mod atlas_cache;
+pub mod audio_queue;
 pub mod clock;
+pub mod frame_pacing;
 pub mod headless;
 pub mod left_rail;
 pub mod monitor_wire;
+pub mod mux_skin;
 pub mod palette;
 pub mod render_target;
 pub mod right_panel;
 pub mod settings_view;
 pub mod shell;
+pub mod slot_canvas;
 pub mod terminal_pane;
 pub mod top_bar;
 
