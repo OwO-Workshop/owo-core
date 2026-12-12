@@ -5,6 +5,20 @@
   "description": "Self-describing prefix-relative component manifest (owo-component.json) for zero-core-edit OwO Line v2 discovery, lifecycle, storage rollback, doctor checks, and unified settings.",
   "type": "object",
   "additionalProperties": true,
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "direct_socket_path"
+        ]
+      },
+      {
+        "required": [
+          "unix_path"
+        ]
+      }
+    ]
+  },
   "required": [
     "schema_version",
     "service_id",
@@ -96,8 +110,13 @@
         },
         "env": {
           "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
           "additionalProperties": {
-            "$ref": "#/$defs/safeArgString"
+            "type": "string",
+            "maxLength": 256
           }
         },
         "keep_alive": {
@@ -114,7 +133,7 @@
     "storage": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Component-private 0600 storage declarations under ~/.owo/products/<service_id>/.",
+      "description": "Component-private 0600 storage declarations under ~/.owo/services/<service_id>/.",
       "properties": {
         "sqlite_dbs": {
           "type": "array",
@@ -310,10 +329,10 @@
       "not": {
         "anyOf": [
           {
-            "pattern": "(^|/)\\.\\.(/|$)"
+            "pattern": "(^|[/=\\s])\\.\\.(/|$)"
           },
           {
-            "pattern": "^https?://"
+            "pattern": "(^|[=\\s])[Hh][Tt][Tt][Pp][Ss]?://"
           }
         ]
       }

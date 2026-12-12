@@ -5,7 +5,6 @@
   "name": "OwO Synth",
   "description": "Zero-core-edit polyphonic audio synthesizer plugin.",
   "transport": "unix",
-  "executable_rel": "bin/owo-synthd",
   "launch": {
     "bin_rel": "bin/owo-synthd",
     "label": "dev.owo.synthd",

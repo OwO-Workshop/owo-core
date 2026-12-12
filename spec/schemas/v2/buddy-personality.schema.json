@@ -41,6 +41,7 @@
       "type": "string",
       "minLength": 4,
       "maxLength": 72,
+      "pattern": "^[^\\r\\n\\t]+$",
       "description": "Single-line personality bio displayed in the Dressing Room."
     },
     "voice_prompt": {
@@ -67,6 +68,9 @@
       ],
       "description": "Local-only owo.sprite.v1 descriptor (full RGBA32 default; no external URLs, no path traversal, zero cross-buddy borrowing).",
       "properties": {
+        "schema": {
+          "const": "owo.sprite.v1"
+        },
         "sheet_path": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.png$",

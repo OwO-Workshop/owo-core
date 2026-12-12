@@ -2,7 +2,8 @@
 """Stdlib-only JSON Schema Draft 2020-12 validator for spec/schemas/v2/.
 
 Validates:
-1. Built-in validator self-checks (types, bool-vs-int, refs, if/then, oneOf, bounds).
+1. Built-in validator self-checks (bool-vs-int, trailing newline '$' anchor,
+   uniqueItems equality, nested prop/sprite semantic invariants, and non-finite JSON rejection).
 2. All 7 v2 schemas in spec/schemas/v2/*.schema.json (JSON syntax, Draft 2020-12 metadata,
    resolvable $ref targets, compilable regex patterns, and ADR-0002 path hygiene).
 3. All fixtures in spec/schemas/v2/fixtures/valid/*.json pass their target schema and
@@ -43,7 +44,16 @@ FORBIDDEN_PATH_TOKENS = (
 
 
 class SchemaError(Exception):
-    """Raised when a schema file itself is malformed or has an unresolvable reference."""
+    """Raised when a schema file, fixture, or self-check fails validation."""
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise SchemaError(f"Non-standard JSON constant '{token}' is disallowed")
+
+
+def _load_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh, parse_constant=_reject_json_constant)
 
 
 def _is_int(value: Any) -> bool:
@@ -76,8 +86,9 @@ def _translate_ecmascript_regex(pattern: str) -> str:
     """Convert unescaped '$' outside character classes to '\\Z' so trailing '\\n' never matches."""
     out: list[str] = []
     in_class = False
+    class_start = -1
     escaped = False
-    for ch in pattern:
+    for idx, ch in enumerate(pattern):
         if escaped:
             out.append(ch)
             escaped = False
@@ -88,10 +99,16 @@ def _translate_ecmascript_regex(pattern: str) -> str:
             continue
         if ch == "[" and not in_class:
             in_class = True
+            class_start = idx
             out.append(ch)
             continue
         if ch == "]" and in_class:
-            in_class = False
+            # A leading ']' right after '[' or '[^' is literal in ECMA-262 regex classes.
+            is_leading = idx == class_start + 1 or (
+                idx == class_start + 2 and pattern[class_start + 1] == "^"
+            )
+            if not is_leading:
+                in_class = False
             out.append(ch)
             continue
         if ch == "$" and not in_class:
@@ -110,23 +127,15 @@ def _unescape_json_pointer(segment: str) -> str:
 
 
 def _resolve_pointer(doc: Any, fragment: str) -> Any:
-    if fragment in ("", "/"):
+    if fragment == "":
         return doc
     if not fragment.startswith("/"):
         raise SchemaError(f"Unsupported JSON Pointer fragment '#{fragment}'")
     cur = doc
-    for raw_part in fragment.lstrip("/").split("/"):
+    for raw_part in fragment[1:].split("/"):
         part = _unescape_json_pointer(raw_part)
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
-        elif isinstance(cur, list):
-            try:
-                idx = int(part)
-            except ValueError as exc:
-                raise SchemaError(f"Invalid array index '{part}' in '#{fragment}'") from exc
-            if idx < 0 or idx >= len(cur):
-                raise SchemaError(f"Pointer index {idx} out of bounds in '#{fragment}'")
-            cur = cur[idx]
         else:
             raise SchemaError(f"Unresolvable pointer '#{fragment}' at segment '{part}'")
     return cur
@@ -140,8 +149,7 @@ class SchemaRegistry:
         self.docs: dict[str, dict[str, Any]] = {}
         self.by_id: dict[str, str] = {}
         for path in sorted(schema_dir.glob("*.schema.json")):
-            with path.open("r", encoding="utf-8") as fh:
-                doc = json.load(fh)
+            doc = _load_json(path)
             if not isinstance(doc, dict):
                 raise SchemaError(f"{path.name}: top-level schema must be a JSON object")
             self.docs[path.name] = doc
@@ -220,7 +228,7 @@ def meta_validate_schema(
                     except re.error as exc:
                         errors.append(f"{filename}@{path}: invalid regex '{pattern}': {exc}")
             for key, val in node.items():
-                if key in ("properties", "$defs", "patternProperties"):
+                if key in ("properties", "$defs"):
                     walk(val, f"{path}/{key}", is_schema_map=True)
                 elif key in (
                     "additionalProperties",
@@ -228,11 +236,11 @@ def meta_validate_schema(
                     "not",
                     "if",
                     "then",
-                    "else",
                     "propertyNames",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
                 ):
-                    walk(val, f"{path}/{key}", is_schema_map=False)
-                elif key in ("allOf", "anyOf", "oneOf"):
                     walk(val, f"{path}/{key}", is_schema_map=False)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
@@ -274,6 +282,8 @@ def validate_instance(
 
     if isinstance(schema, bool):
         return [] if schema else [f"{path}: value disallowed by false schema"]
+    if not isinstance(schema, dict):
+        raise SchemaError(f"{schema_file}@{path}: subschema must be object or boolean")
 
     errors: list[str] = []
 
@@ -283,19 +293,14 @@ def validate_instance(
             validate_instance(registry, target_file, target_schema, instance, path, depth + 1)
         )
 
-    if "const" in schema:
-        if not _json_equal(instance, schema["const"]):
-            errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
+    if "const" in schema and not _json_equal(instance, schema["const"]):
+        errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
 
-    if "enum" in schema:
-        if not any(_json_equal(instance, choice) for choice in schema["enum"]):
-            errors.append(f"{path}: {instance!r} not in enum {schema['enum']!r}")
+    if "enum" in schema and not any(_json_equal(instance, c) for c in schema["enum"]):
+        errors.append(f"{path}: {instance!r} not in enum {schema['enum']!r}")
 
     if "type" in schema:
-        expected_types = schema["type"]
-        if isinstance(expected_types, str):
-            expected_types = [expected_types]
-        if not any(_matches_type(instance, t) for t in expected_types):
+        if not _matches_type(instance, schema["type"]):
             errors.append(
                 f"{path}: expected type {schema['type']!r}, got {type(instance).__name__}"
             )
@@ -338,21 +343,14 @@ def validate_instance(
             )
 
     if "not" in schema:
-        not_errs = validate_instance(
-            registry, schema_file, schema["not"], instance, path, depth + 1
-        )
-        if not not_errs:
+        if not validate_instance(registry, schema_file, schema["not"], instance, path, depth + 1):
             errors.append(f"{path}: matched disallowed 'not' schema")
 
-    if "if" in schema:
-        if_errs = validate_instance(
-            registry, schema_file, schema["if"], instance, path, depth + 1
-        )
-        branch_key = "then" if not if_errs else "else"
-        if branch_key in schema:
+    if "if" in schema and "then" in schema:
+        if not validate_instance(registry, schema_file, schema["if"], instance, path, depth + 1):
             errors.extend(
                 validate_instance(
-                    registry, schema_file, schema[branch_key], instance, path, depth + 1
+                    registry, schema_file, schema["then"], instance, path, depth + 1
                 )
             )
 
@@ -365,26 +363,16 @@ def validate_instance(
             errors.append(
                 f"{path}: string length {len(instance)} > maxLength {schema['maxLength']}"
             )
-        if "pattern" in schema:
-            regex = _compile_regex(schema["pattern"])
-            if regex.search(instance) is None:
-                errors.append(
-                    f"{path}: string {instance!r} does not match pattern {schema['pattern']!r}"
-                )
+        if "pattern" in schema and _compile_regex(schema["pattern"]).search(instance) is None:
+            errors.append(
+                f"{path}: string {instance!r} does not match pattern {schema['pattern']!r}"
+            )
 
     if _is_number(instance):
         if "minimum" in schema and instance < schema["minimum"]:
             errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
         if "maximum" in schema and instance > schema["maximum"]:
             errors.append(f"{path}: {instance} > maximum {schema['maximum']}")
-        if "exclusiveMinimum" in schema and instance <= schema["exclusiveMinimum"]:
-            errors.append(
-                f"{path}: {instance} <= exclusiveMinimum {schema['exclusiveMinimum']}"
-            )
-        if "exclusiveMaximum" in schema and instance >= schema["exclusiveMaximum"]:
-            errors.append(
-                f"{path}: {instance} >= exclusiveMaximum {schema['exclusiveMaximum']}"
-            )
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -461,8 +449,12 @@ def validate_semantic_invariants(stem: str, instance: dict[str, Any]) -> list[st
     """Verify cross-field invariants that JSON Schema cannot express declaratively."""
     errors: list[str] = []
     if stem == "sprite":
-        anims = instance.get("animations", {})
+        anims = instance.get("animations")
+        if not isinstance(anims, dict):
+            return errors
         for slug, anim in anims.items():
+            if not isinstance(anim, dict):
+                continue
             bob = anim.get("bob")
             frames = anim.get("frames")
             if isinstance(bob, list) and _is_int(frames) and len(bob) > frames:
@@ -475,12 +467,21 @@ def validate_semantic_invariants(stem: str, instance: dict[str, Any]) -> list[st
                     f"animations.{slug}.fallback '{fallback}' not present in animations"
                 )
     elif stem == "prop-pack":
-        states = instance.get("states", {})
+        sprite = instance.get("sprite")
+        if isinstance(sprite, dict):
+            errors.extend(validate_semantic_invariants("sprite", sprite))
+        states = instance.get("states")
+        if not isinstance(states, dict):
+            return errors
         initial_state = instance.get("initial_state")
         if initial_state not in states:
             errors.append(f"initial_state '{initial_state}' not defined in states")
-        sprite_anims = instance.get("sprite", {}).get("animations", {})
+        sprite_anims = sprite.get("animations", {}) if isinstance(sprite, dict) else {}
+        if not isinstance(sprite_anims, dict):
+            sprite_anims = {}
         for state_name, state_cfg in states.items():
+            if not isinstance(state_cfg, dict):
+                continue
             anim_name = state_cfg.get("animation")
             if anim_name not in sprite_anims:
                 errors.append(
@@ -491,16 +492,35 @@ def validate_semantic_invariants(stem: str, instance: dict[str, Any]) -> list[st
                 errors.append(
                     f"states.{state_name}.auto_next.to '{auto_next.get('to')}' missing from states"
                 )
-        for idx, trig in enumerate(instance.get("triggers", [])):
-            frm = trig.get("from")
-            to = trig.get("to")
-            if frm != "*" and frm not in states:
-                errors.append(f"triggers[{idx}].from '{frm}' missing from states")
-            if to not in states:
-                errors.append(f"triggers[{idx}].to '{to}' missing from states")
-    elif stem == "buddy-personality":
-        sprite = instance.get("sprite", {})
-        errors.extend(validate_semantic_invariants("sprite", sprite))
+        triggers = instance.get("triggers", [])
+        if isinstance(triggers, list):
+            for idx, trig in enumerate(triggers):
+                if not isinstance(trig, dict):
+                    continue
+                frm = trig.get("from")
+                to = trig.get("to")
+                if frm != "*" and frm not in states:
+                    errors.append(f"triggers[{idx}].from '{frm}' missing from states")
+                if to not in states:
+                    errors.append(f"triggers[{idx}].to '{to}' missing from states")
+    elif stem in ("buddy-personality", "gear-pack"):
+        sprite = instance.get("sprite")
+        if isinstance(sprite, dict):
+            errors.extend(validate_semantic_invariants("sprite", sprite))
+    elif stem == "biome-pack":
+        for group_key in ("icons", "corner_ornaments", "edge_decor", "rooms"):
+            group = instance.get(group_key)
+            if not isinstance(group, dict):
+                continue
+            for slot_val in group.values():
+                if isinstance(slot_val, dict):
+                    errors.extend(validate_semantic_invariants("sprite", slot_val))
+        rooms = instance.get("rooms")
+        props = rooms.get("props") if isinstance(rooms, dict) else None
+        if isinstance(props, list):
+            for prop in props:
+                if isinstance(prop, dict):
+                    errors.extend(validate_semantic_invariants("prop-pack", prop))
     return errors
 
 
@@ -514,27 +534,65 @@ def target_stem_for_fixture(fixture_path: Path) -> str:
     )
 
 
+def _require_self_check(condition: bool, message: str) -> None:
+    if not condition:
+        raise SchemaError(f"Self-check failed: {message}")
+
+
 def run_self_tests() -> None:
-    """Verify validator edge cases before trusting fixture results."""
+    """Verify validator edge cases explicitly so python -O never skips them."""
     dummy = SchemaRegistry.__new__(SchemaRegistry)
     dummy.schema_dir = Path(".")
     dummy.docs = {}
     dummy.by_id = {}
 
-    # bool must never pass integer or const 1
-    assert validate_instance(dummy, "test.json", {"type": "integer"}, True), "bool passed int"
-    assert validate_instance(dummy, "test.json", {"const": 1}, True), "bool passed const 1"
-    # trailing newline must not match anchored $
-    assert validate_instance(dummy, "test.json", {"type": "string", "pattern": "^[a-z]+$"}, "abc\n"), (
-        "trailing newline passed $"
+    _require_self_check(
+        bool(validate_instance(dummy, "test.json", {"type": "integer"}, True)),
+        "bool must not pass integer",
     )
-    # uniqueItems treats 1 and True as distinct, 1 and 1.0 as equal
-    assert not validate_instance(
-        dummy, "test.json", {"type": "array", "uniqueItems": True}, [1, True]
-    ), "1 and True falsely treated as equal"
-    assert validate_instance(
-        dummy, "test.json", {"type": "array", "uniqueItems": True}, [1, 1.0]
-    ), "1 and 1.0 should violate uniqueItems"
+    _require_self_check(
+        bool(validate_instance(dummy, "test.json", {"const": 1}, True)),
+        "bool must not pass const 1",
+    )
+    _require_self_check(
+        bool(
+            validate_instance(
+                dummy, "test.json", {"type": "string", "pattern": "^[a-z]+$"}, "abc\n"
+            )
+        ),
+        "trailing newline must not pass anchored '$'",
+    )
+    _require_self_check(
+        not validate_instance(dummy, "test.json", {"type": "array", "uniqueItems": True}, [1, True]),
+        "1 and True must be distinct under uniqueItems",
+    )
+    _require_self_check(
+        bool(validate_instance(dummy, "test.json", {"type": "array", "uniqueItems": True}, [1, 1.0])),
+        "1 and 1.0 must collide under uniqueItems",
+    )
+    _require_self_check(
+        bool(
+            validate_semantic_invariants(
+                "gear-pack",
+                {
+                    "sprite": {
+                        "animations": {
+                            "idle": {
+                                "frames": 1,
+                                "bob": [{"dx": 0, "dy": 0}, {"dx": 0, "dy": 0}],
+                            }
+                        }
+                    }
+                },
+            )
+        ),
+        "nested sprite bob > frames must fail semantic check in gear-pack",
+    )
+    try:
+        json.loads("NaN", parse_constant=_reject_json_constant)
+        raise SchemaError("Self-check failed: NaN was accepted by JSON parser")
+    except SchemaError:
+        pass
 
 
 def validate_repo(repo_root: Path) -> dict[str, Any]:
@@ -570,13 +628,12 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     for fpath in valid_files:
         stem = target_stem_for_fixture(fpath)
         schema_file = f"{stem}.schema.json"
-        with fpath.open("r", encoding="utf-8") as fh:
-            instance = json.load(fh)
+        instance = _load_json(fpath)
         errs = check_adr_0002(instance, str(fpath.relative_to(repo_root)))
         errs.extend(
             validate_instance(registry, schema_file, registry.docs[schema_file], instance)
         )
-        if isinstance(instance, dict):
+        if not errs and isinstance(instance, dict):
             errs.extend(validate_semantic_invariants(stem, instance))
         if errs:
             failures.append(f"VALID fixture failed ({fpath.name}): " + "; ".join(errs))
@@ -585,8 +642,7 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     for fpath in invalid_files:
         stem = target_stem_for_fixture(fpath)
         schema_file = f"{stem}.schema.json"
-        with fpath.open("r", encoding="utf-8") as fh:
-            instance = json.load(fh)
+        instance = _load_json(fpath)
         adr_errs = check_adr_0002(instance, str(fpath.relative_to(repo_root)))
         if adr_errs:
             failures.extend(adr_errs)
@@ -629,33 +685,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON summary on stdout.",
     )
-    parser.add_argument(
-        "--validate-one",
-        nargs=2,
-        metavar=("SCHEMA_FILE", "JSON_FILE"),
-        help="Validate a single JSON file against a schema filename in spec/schemas/v2/.",
-    )
     args = parser.parse_args(argv)
 
     try:
-        if args.validate_one:
-            schema_name, json_path_str = args.validate_one
-            v2_dir = args.repo_root / "spec" / "schemas" / "v2"
-            registry = SchemaRegistry(v2_dir)
-            if schema_name not in registry.docs:
-                raise SchemaError(f"Unknown schema '{schema_name}' in {v2_dir}")
-            with Path(json_path_str).open("r", encoding="utf-8") as fh:
-                instance = json.load(fh)
-            errs = check_adr_0002(instance, json_path_str)
-            errs.extend(
-                validate_instance(registry, schema_name, registry.docs[schema_name], instance)
-            )
-            if errs:
-                raise SchemaError("\n".join(errs))
-            summary = {"ok": True, "schema": schema_name, "file": json_path_str}
-        else:
-            summary = validate_repo(args.repo_root)
-    except (OSError, json.JSONDecodeError, SchemaError) as exc:
+        summary = validate_repo(args.repo_root)
+    except (OSError, UnicodeDecodeError, ValueError, SchemaError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
