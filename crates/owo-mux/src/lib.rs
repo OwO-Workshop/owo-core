@@ -2,7 +2,15 @@
 
 pub mod clock;
 pub mod headless;
+pub mod left_rail;
+pub mod monitor_wire;
+pub mod palette;
 pub mod render_target;
+pub mod right_panel;
+pub mod settings_view;
+pub mod shell;
+pub mod terminal_pane;
+pub mod top_bar;
 
 use serde::{Deserialize, Serialize};
 
