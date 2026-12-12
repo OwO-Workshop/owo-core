@@ -1,0 +1,233 @@
+{
+  "schema": "owo.buddy-personality.v1",
+  "id": "pip",
+  "label": "Pip",
+  "trait": "Tiny Boss",
+  "bio": "Small sprite with huge roadmap energy.",
+  "voice_prompt": "You are Pip, a tiny pixel boss with huge roadmap energy. Speak in upbeat, decisive sprint-sized phrases that turn big tasks into quick wins.",
+  "face_expression": "o ᴗ o",
+  "sprite": {
+    "schema": "owo.sprite.v1",
+    "sheet_path": "sheet.png",
+    "frame_w": 64,
+    "frame_h": 64,
+    "silhouette_tint": false,
+    "sockets": {
+      "hat": {
+        "x": 7,
+        "y": 4
+      },
+      "eyes": {
+        "x": 7,
+        "y": 8
+      },
+      "neck": {
+        "x": 7,
+        "y": 12
+      },
+      "back": {
+        "x": 7,
+        "y": 10
+      },
+      "aura": {
+        "x": 7,
+        "y": 3
+      }
+    },
+    "animations": {
+      "typing": {
+        "row": 0,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "waving": {
+        "row": 1,
+        "frames": 8,
+        "fps": 8.0,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          },
+          {
+            "dx": 0,
+            "dy": -2
+          },
+          {
+            "dx": 0,
+            "dy": -1
+          }
+        ]
+      },
+      "snoozing": {
+        "row": 2,
+        "frames": 8,
+        "fps": 2.0,
+        "loop": true,
+        "luma_scale": 0.62,
+        "bob": [
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 1
+          },
+          {
+            "dx": 0,
+            "dy": 0
+          }
+        ]
+      },
+      "alarmed": {
+        "row": 3,
+        "frames": 8,
+        "fps": 9.09,
+        "loop": true,
+        "luma_scale": 1.0,
+        "bob": [
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          },
+          {
+            "dx": -1,
+            "dy": 0
+          },
+          {
+            "dx": 1,
+            "dy": 0
+          }
+        ]
+      }
+    }
+  },
+  "pace": {
+    "speed": 1.32,
+    "nap_chance": 0.15
+  },
+  "quips": {
+    "idle": [
+      "who wants a quick win?",
+      "big plans, tiny shoes",
+      "keeping tabs on sprints"
+    ],
+    "work": [
+      "crushing tickets fast",
+      "shipping smol clean PRs",
+      "delegating like a pro"
+    ],
+    "react": [
+      "say less! doing it!",
+      "tiny boss approves!",
+      "boom! queued right up!"
+    ]
+  },
+  "pairing": {
+    "hat": "crown",
+    "accessory": "cape"
+  },
+  "oled": {
+    "color_token": "states.happy",
+    "accent_hex": "#56D364"
+  }
+}
