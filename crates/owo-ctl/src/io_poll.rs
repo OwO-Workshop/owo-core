@@ -18,15 +18,24 @@ pub struct SplitStream {
 impl SplitStream {
     /// Clones `stream` into independent reader and writer halves with `SO_NOSIGPIPE`.
     pub fn split(stream: UnixStream) -> Result<Self, CtlError> {
-        // Ignore EINVAL if the peer already closed the socket before split(); the socket
+        Self::split_with(stream, set_nosigpipe)
+    }
+
+    fn split_with(
+        stream: UnixStream,
+        configure_nosigpipe: impl FnOnce(RawFd) -> Result<(), CtlError>,
+    ) -> Result<Self, CtlError> {
+        // Ignore EINVAL/ENOTCONN if the peer already closed the socket before split(); the socket
         // already has SO_NOSIGPIPE when created via connect_verified/accept_verified.
-        if let Err(CtlError::Io { ref source, .. }) = set_nosigpipe(stream.as_raw_fd())
-            && source.raw_os_error() != Some(libc::EINVAL)
-        {
-            return Err(CtlError::io(
-                "setsockopt(SO_NOSIGPIPE)",
-                std::io::Error::from_raw_os_error(source.raw_os_error().unwrap_or(0)),
-            ));
+        if let Err(err) = configure_nosigpipe(stream.as_raw_fd()) {
+            let is_peer_closed = matches!(
+                err,
+                CtlError::Io { ref source, .. }
+                    if matches!(source.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN))
+            );
+            if !is_peer_closed {
+                return Err(err);
+            }
         }
         let writer = stream
             .try_clone()
@@ -422,5 +431,57 @@ mod posix {
                 std::thread::sleep(sleep_for);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    use super::SplitStream;
+    use crate::error::CtlError;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn split_tolerates_peer_closed_errnos_and_drains_buffered_bytes() -> TestResult {
+        for errno in [libc::ENOTCONN, libc::EINVAL] {
+            let (local, mut peer) = UnixStream::pair()?;
+            peer.write_all(b"buffered")?;
+            drop(peer);
+
+            let mut split = SplitStream::split_with(local, |_| {
+                Err(CtlError::io(
+                    "setsockopt(SO_NOSIGPIPE)",
+                    std::io::Error::from_raw_os_error(errno),
+                ))
+            })?;
+            let mut buf = [0u8; 8];
+            split.reader.read_exact(&mut buf)?;
+            assert_eq!(&buf, b"buffered");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_rejects_non_peer_closed_nosigpipe_errors() -> TestResult {
+        let (local, _peer) = UnixStream::pair()?;
+        let err = match SplitStream::split_with(local, |_| {
+            Err(CtlError::io(
+                "setsockopt(SO_NOSIGPIPE)",
+                std::io::Error::from_raw_os_error(libc::EBADF),
+            ))
+        }) {
+            Ok(_) => return Err("expected EBADF from set_nosigpipe to fail closed".into()),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            CtlError::Io { ref context, ref source }
+                if context == "setsockopt(SO_NOSIGPIPE)"
+                    && source.raw_os_error() == Some(libc::EBADF)
+        ));
+        Ok(())
     }
 }
