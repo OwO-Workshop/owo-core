@@ -22,3 +22,12 @@ bash scripts/ci.sh
 ```
 
 `scripts/ci.sh` runs workspace tests, `cargo clippy --workspace --all-targets -- -D warnings`, the `owo-cli` zero-`rusqlite` boundary check, the Zone B1 zero-network crate check, and the `ADR-0002` path leak check.
+
+## Ticket runbook
+
+- Merge level: Free rein. Agents may merge after reviews and checks pass (`RULE-013`).
+- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo-v2`.
+- Merge deploys: no.
+- Autonomous deploy: no.
+- Deploy window and freeze: none.
+
