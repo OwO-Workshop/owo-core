@@ -212,6 +212,11 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
 
     let png_bytes = fs::read(&boring_cap.png_path)?;
     assert_valid_png(&png_bytes, DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT);
+    if let Ok(proof_out) = std::env::var("OWO_MUX_PROOF_PNG") {
+        if !proof_out.is_empty() {
+            fs::write(&proof_out, &png_bytes)?;
+        }
+    }
 
     let rects = boring_cap
         .layout_rects
