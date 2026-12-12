@@ -470,5 +470,6 @@ pub fn validate_slug(field: &str, value: &str) -> Result<(), AuthError> {
             "{field} '{value}' contains forbidden characters"
         )));
     }
+    crate::secret_guard::reject_raw_credentials(field, value)?;
     Ok(())
 }

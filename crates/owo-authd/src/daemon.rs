@@ -1,12 +1,12 @@
 //! Outbound-only `owod.sock` daemon loop for `owo-authd` (`service_id = "auth"`).
 //!
 //! - Connects strictly outbound to `~/.owo/global/run/owod.sock` (zero side sockets).
-//! - Registers [`auth_ability_manifest`] under `PeerRole::Product`, `service_id = "auth"`.
-//! - Syncs `auth.enabled_providers` and `auth.switch_confirm` via `config.get` and live
-//!   `config.changed` notifications (non-blocking request tracking so interleaved frames
-//!   are never dropped).
-//! - Publishes immutable read-only projections to `owod` `StateTable` (`state.publish`).
-//! - Serves forwarded `service.call` requests with `0.0%` idle CPU via `owo_ctl::wait_ready`.
+//! - Syncs `auth.enabled_providers` / `auth.switch_confirm` and subscribes to `config.changed`
+//!   BEFORE calling `service.register` so early `service.call`s never race handshake RPCs.
+//! - Restores fail-closed defaults (`ALL_PROVIDERS`, `switch_confirm = true`) if config keys
+//!   are deleted (`found: false`).
+//! - Publishes immutable read-only projections to `owod` `StateTable` (`state.publish`) without
+//!   ever dropping an RPC reply on transient state-publish failures.
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -26,8 +26,8 @@ use serde_json::{Map, Value};
 
 use crate::error::AuthError;
 use crate::keychain::KeychainBackend;
-use crate::model::AUTH_SERVICE_ID;
-use crate::service::{AuthService, auth_ability_manifest};
+use crate::model::{AUTH_SERVICE_ID, AuthConfig};
+use crate::service::{AuthService, auth_ability_manifest, to_json_map};
 
 #[derive(Debug, Deserialize)]
 struct IncomingServiceCallParams {
@@ -53,8 +53,9 @@ pub struct AuthDaemon<K: KeychainBackend> {
 }
 
 impl<K: KeychainBackend> AuthDaemon<K> {
-    /// Connects to `owod.sock`, completes `hello` + `service.register`, syncs `auth.*` config,
-    /// subscribes to `config.changed`, and publishes initial read-only `StateTable` snapshots.
+    /// Connects to `owod.sock`, completes `hello`, syncs `auth.*` config, subscribes to
+    /// `config.changed`, registers `service_id = "auth"`, and publishes initial `StateTable`
+    /// snapshots.
     pub fn connect(
         socket_path: &Path,
         timeout: Duration,
@@ -80,6 +81,18 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         };
         let _hello_res = client.handshake(&hello)?;
 
+        // Sync config and subscribe BEFORE `service.register` so no incoming `service.call`
+        // can race with blocking `client.call` replies during startup.
+        sync_config_from_hub(&mut client, &mut service)?;
+
+        let sub = EventSubscribeParams {
+            topics: vec!["config.changed".to_owned()],
+            since_seq: None,
+            hub_epoch: None,
+            extra: Map::new(),
+        };
+        let _ = client.call("events.subscribe", to_json_map(&sub)?)?;
+
         let reg = RegisterParams {
             service_id: AUTH_SERVICE_ID.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -89,22 +102,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             abilities: auth_ability_manifest()?,
             extra: Map::new(),
         };
-        let reg_map = to_object_map(&reg, "service.register")?;
-        let _ = client.call("service.register", reg_map)?;
-
-        sync_config_from_hub(&mut client, &mut service)?;
-
-        let sub = EventSubscribeParams {
-            topics: vec!["config.changed".to_owned()],
-            since_seq: None,
-            hub_epoch: None,
-            extra: Map::new(),
-        };
-        let _ = client.call("events.subscribe", to_object_map(&sub, "events.subscribe")?)?;
-
-        for pub_params in service.build_state_publications()? {
-            let _ = client.call("state.publish", to_object_map(&pub_params, "state.publish")?)?;
-        }
+        let _ = client.call("service.register", to_json_map(&reg)?)?;
 
         let max_frame_bytes = client.max_frame_bytes();
         let next_odd_id = client.next_request_id();
@@ -112,31 +110,23 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        Ok(Self {
+        let mut daemon = Self {
             service,
             stream,
             max_frame_bytes,
             next_odd_id,
             pending_config_gets: HashMap::new(),
-        })
-    }
-
-    /// Immutable reference to the inner [`AuthService`].
-    #[must_use]
-    pub const fn service(&self) -> &AuthService<K> {
-        &self.service
-    }
-
-    /// Mutable reference to the inner [`AuthService`].
-    pub fn service_mut(&mut self) -> &mut AuthService<K> {
-        &mut self.service
+        };
+        // Publish initial snapshots via one-way `Notify` after registration.
+        daemon.publish_state_snapshots()?;
+        Ok(daemon)
     }
 
     /// Publishes fresh read-only `StateTable` snapshots to `owod` using one-way `notify`
     /// frames so in-flight responses never interleave with request replies.
     pub fn publish_state_snapshots(&mut self) -> Result<(), AuthError> {
         for params in self.service.build_state_publications()? {
-            let map = to_object_map(&params, "state.publish")?;
+            let map = to_json_map(&params)?;
             let env = Envelope::Notify {
                 method: "state.publish".to_owned(),
                 seq: None,
@@ -211,20 +201,35 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             Envelope::Pong { .. } => {}
             Envelope::ResOk { id, result } => {
                 if let Some(target) = self.pending_config_gets.remove(&id) {
-                    if result.get("found").and_then(Value::as_bool) == Some(true) {
+                    let found = result.get("found").and_then(Value::as_bool) == Some(true);
+                    let updated = if found {
                         if let Some(val) = result.get("value") {
-                            let updated = match target {
+                            match target {
                                 ConfigSyncKey::EnabledProviders => {
                                     self.service.apply_enabled_providers_value(val).is_ok()
                                 }
                                 ConfigSyncKey::SwitchConfirm => {
                                     self.service.apply_switch_confirm_value(val).is_ok()
                                 }
-                            };
-                            if updated {
-                                self.publish_state_snapshots()?;
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        // Key was deleted/reset in `owod`: restore fail-closed defaults!
+                        let defaults = AuthConfig::default();
+                        match target {
+                            ConfigSyncKey::EnabledProviders => {
+                                self.service.reset_enabled_providers(defaults.enabled_providers);
+                            }
+                            ConfigSyncKey::SwitchConfirm => {
+                                self.service.reset_switch_confirm(defaults.switch_confirm);
                             }
                         }
+                        true
+                    };
+                    if updated {
+                        let _ = self.publish_state_snapshots();
                     }
                 }
             }
@@ -261,9 +266,10 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     return Ok(true);
                 }
 
-                let reply = match serde_json::from_value::<IncomingServiceCallParams>(
-                    Value::Object(params),
-                ) {
+                let (reply, should_publish) = match serde_json::from_value::<
+                    IncomingServiceCallParams,
+                >(Value::Object(params))
+                {
                     Ok(call) if call.service_id == AUTH_SERVICE_ID => {
                         let args = if call.arguments.is_null() {
                             Value::Object(Map::new())
@@ -271,34 +277,49 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                             call.arguments
                         };
                         match self.service.dispatch_action(&call.action, args) {
-                            Ok((result, mutated)) => {
-                                if mutated {
-                                    self.publish_state_snapshots()?;
-                                }
-                                Envelope::ResOk { id, result }
+                            Ok((result, mutated)) => (Envelope::ResOk { id, result }, mutated),
+                            Err(err) => {
+                                // `ConfirmationRequired` persisted a pending handoff in SQLite,
+                                // so still refresh `StateTable` projections!
+                                let persisted =
+                                    matches!(err, AuthError::ConfirmationRequired { .. });
+                                (
+                                    Envelope::ResErr {
+                                        id,
+                                        error: err.to_error_object(),
+                                    },
+                                    persisted,
+                                )
                             }
-                            Err(err) => Envelope::ResErr {
-                                id,
-                                error: err.to_error_object(),
-                            },
                         }
                     }
-                    Ok(call) => Envelope::ResErr {
-                        id,
-                        error: AuthError::InvalidParams(format!(
-                            "unexpected target service_id '{}', expected '{AUTH_SERVICE_ID}'",
-                            call.service_id
-                        ))
-                        .to_error_object(),
-                    },
-                    Err(err) => Envelope::ResErr {
-                        id,
-                        error: AuthError::InvalidParams(format!(
-                            "invalid service.call params: {err}"
-                        ))
-                        .to_error_object(),
-                    },
+                    Ok(call) => (
+                        Envelope::ResErr {
+                            id,
+                            error: AuthError::InvalidParams(format!(
+                                "unexpected target service_id '{}', expected '{AUTH_SERVICE_ID}'",
+                                call.service_id
+                            ))
+                            .to_error_object(),
+                        },
+                        false,
+                    ),
+                    Err(err) => (
+                        Envelope::ResErr {
+                            id,
+                            error: AuthError::InvalidParams(format!(
+                                "invalid service.call params: {err}"
+                            ))
+                            .to_error_object(),
+                        },
+                        false,
+                    ),
                 };
+
+                // Always publish updated state best-effort without ever dropping the RPC reply.
+                if should_publish {
+                    let _ = self.publish_state_snapshots();
+                }
                 write_frame(&mut self.stream, &reply, self.max_frame_bytes)?;
             }
             _ => {}
@@ -357,17 +378,4 @@ fn sync_config_from_hub<K: KeychainBackend>(
     }
 
     Ok(())
-}
-
-fn to_object_map<T: serde::Serialize>(
-    value: &T,
-    context: &str,
-) -> Result<Map<String, Value>, AuthError> {
-    let val = serde_json::to_value(value).map_err(|err| AuthError::json(context, err))?;
-    match val {
-        Value::Object(map) => Ok(map),
-        _ => Err(AuthError::InvalidParams(format!(
-            "{context} did not serialize to a JSON object"
-        ))),
-    }
 }

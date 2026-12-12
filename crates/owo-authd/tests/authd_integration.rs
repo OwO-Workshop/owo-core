@@ -137,6 +137,15 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
         manifest.get("schema_version").and_then(Value::as_u64),
         Some(2)
     );
+    assert_eq!(
+        manifest
+            .get("launch")
+            .and_then(|l| l.get("args"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str),
+        Some("--serve")
+    );
 
     let abilities = auth_ability_manifest()?;
     assert!(abilities.commands.iter().any(|c| c.name == "auth.switch"));
@@ -167,6 +176,19 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal()
     let db_mode = fs::metadata(&db_path)?.permissions().mode() & 0o777;
     assert_eq!(db_mode, 0o600);
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+
+    let (journal_mode, fullfsync, synchronous) = store.durability_pragmas()?;
+    assert!(journal_mode.eq_ignore_ascii_case("wal"));
+    assert_eq!(fullfsync, 1);
+    assert_eq!(synchronous, 2);
+
+    let versions_path = db_path
+        .parent()
+        .ok_or("missing parent")?
+        .join(owo_authd::DB_VERSIONS_FILENAME);
+    let versions_raw = fs::read_to_string(&versions_path)?;
+    assert!(versions_raw.contains("\"authd.db\""));
+    assert!(versions_raw.contains("\"user_version\": 1"));
 
     // Insert a metadata row before upgrading to v2.
     store.upsert_profile(&UpsertProfileInput {
@@ -299,6 +321,33 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs()
     ));
     assert!(matches!(
         validate_keychain_uri("keychain_ref", &sample_api),
+        Err(AuthError::SecretRejected { .. })
+    ));
+    // Raw credential markers in profile/session_id slugs must also fail closed!
+    assert!(matches!(
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".to_owned(),
+            provider: AuthProvider::Gh,
+            profile: sample_gh.clone(),
+            account_label: "clean-label".to_owned(),
+            status: ProfileStatus::Unknown,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: false,
+        }),
+        Err(AuthError::SecretRejected { .. })
+    ));
+    assert!(matches!(
+        svc.register_session(&SessionRecord {
+            host_id: "local".to_owned(),
+            session_id: sample_api.clone(),
+            provider: AuthProvider::Claude,
+            profile: "work".to_owned(),
+            resume_session_ref: None,
+            state: "active".to_owned(),
+            updated_at_unix_ms: 1_700_000_000_000,
+        }),
         Err(AuthError::SecretRejected { .. })
     ));
 
@@ -856,5 +905,117 @@ fn live_owod_integration_publishes_readonly_state_and_routes_service_calls()
     shutdown.store(true, Ordering::Release);
     server.stop();
     let _ = daemon_handle.join();
+    Ok(())
+}
+
+#[test]
+fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Multi-byte UTF-8 error message > 1000 bytes must truncate cleanly without panicking.
+    let long_utf8 = "é".repeat(700);
+    let err_obj = AuthError::InvalidParams(long_utf8).to_error_object();
+    assert!(err_obj.message.len() <= 1000);
+    assert!(err_obj.validate().is_ok());
+
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    // 2. profile_upsert(set_active: true) cannot replace an already active profile (prevents
+    //    bypassing auth.switch_confirm or tunnel reconnecting).
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Codex,
+        profile: "p1".to_owned(),
+        account_label: "codex-p1".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: true,
+    })?;
+    let bypass = svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Codex,
+        profile: "p2".to_owned(),
+        account_label: "codex-p2".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: true,
+    });
+    assert!(matches!(bypass, Err(AuthError::Conflict(_))));
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Codex)?
+            .map(|p| p.profile),
+        Some("p1".to_owned())
+    );
+
+    // 3. Stress test: 60 hosts and 40 pending handoffs on local stay strictly <= 4_096 B!
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Codex,
+        profile: "p2".to_owned(),
+        account_label: "codex-p2".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: false,
+    })?;
+    for _ in 0..40 {
+        let _ = svc.switch(&SwitchRequest {
+            host_id: Some("local".to_owned()),
+            provider: AuthProvider::Codex,
+            profile: "p2".to_owned(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })?;
+    }
+    for i in 0..60 {
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: format!("host-stress-{i:03}"),
+            provider: AuthProvider::Gh,
+            profile: "main".to_owned(),
+            account_label: "stress-acct".to_owned(),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: true,
+        })?;
+    }
+
+    let pubs = svc.build_state_publications()?;
+    assert!(pubs.len() >= 61);
+    for p in &pubs {
+        p.validate()?;
+    }
+    let fleet = pubs.first().ok_or("missing fleet pub")?;
+    assert_eq!(
+        fleet.payload.get("hosts_truncated").and_then(Value::as_bool),
+        Some(true)
+    );
+    let local_pub = pubs
+        .iter()
+        .find(|p| p.key == "host.local")
+        .ok_or("missing host.local pub")?;
+    assert_eq!(
+        local_pub
+            .payload
+            .get("pending_handoffs_truncated")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        local_pub
+            .payload
+            .get("pending_handoffs_count")
+            .and_then(Value::as_u64),
+        Some(40)
+    );
+
     Ok(())
 }

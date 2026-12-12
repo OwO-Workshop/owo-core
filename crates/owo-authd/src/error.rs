@@ -94,7 +94,11 @@ impl AuthError {
     pub fn to_error_object(&self) -> ErrorObject {
         let mut msg = self.to_string();
         if msg.len() > 1000 {
-            msg.truncate(1000);
+            let mut end = 1000;
+            while end > 0 && !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
         }
         let mut obj = ErrorObject::new(self.error_code(), msg);
         if let Self::ConfirmationRequired {

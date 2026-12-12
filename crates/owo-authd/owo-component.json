@@ -9,6 +9,7 @@
   "launch": {
     "bin_rel": "libexec/owo-authd",
     "label": "dev.owo.authd",
+    "args": ["--serve"],
     "keep_alive": true,
     "run_at_load": true
   },

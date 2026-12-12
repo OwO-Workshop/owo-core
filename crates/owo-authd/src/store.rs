@@ -19,8 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::RESERVED_HOST_ALL;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -302,12 +301,21 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, AuthError> {
             .map_err(|err| AuthError::io(format!("mkdir 0700 '{}'", parent.display()), err))?;
     }
 
-    let Some(meta) = ensure_not_symlink(parent)? else {
-        return Err(AuthError::InvalidParams(format!(
-            "database parent '{}' vanished after creation",
-            parent.display()
-        )));
+    let dir_fd = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(parent)
+    {
+        Ok(f) => f,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(AuthError::SymlinkRefused(parent.to_path_buf()));
+        }
+        Err(err) => return Err(AuthError::io(format!("open dir '{}'", parent.display()), err)),
     };
+
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| AuthError::io(format!("fstat dir '{}'", parent.display()), err))?;
     if !meta.is_dir() {
         return Err(AuthError::InvalidParams(format!(
             "database parent '{}' is not a directory",
@@ -325,11 +333,6 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, AuthError> {
         });
     }
     if (meta.mode() & 0o077) != 0 {
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(parent)
-            .map_err(|err| AuthError::io(format!("open dir '{}'", parent.display()), err))?;
         dir_fd
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|err| AuthError::io(format!("fchmod 0700 '{}'", parent.display()), err))?;
@@ -337,14 +340,14 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, AuthError> {
     Ok(parent.to_path_buf())
 }
 
-fn harden_regular_file_0600(path: &Path) -> Result<(), AuthError> {
+fn open_regular_nofollow_0600(path: &Path) -> Result<Option<File>, AuthError> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     {
         Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
             return Err(AuthError::SymlinkRefused(path.to_path_buf()));
         }
@@ -387,6 +390,11 @@ fn harden_regular_file_0600(path: &Path) -> Result<(), AuthError> {
             });
         }
     }
+    Ok(Some(file))
+}
+
+fn harden_regular_file_0600(path: &Path) -> Result<(), AuthError> {
+    let _ = open_regular_nofollow_0600(path)?;
     Ok(())
 }
 
@@ -404,38 +412,12 @@ fn harden_db_and_sidecars(db_path: &Path) -> Result<(), AuthError> {
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]`.
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, AuthError> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(db_path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(AuthError::InvalidSqliteHeader {
-                path: db_path.to_path_buf(),
-                reason: "file does not exist".to_owned(),
-            });
-        }
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(AuthError::SymlinkRefused(db_path.to_path_buf()));
-        }
-        Err(err) => {
-            return Err(AuthError::io(
-                format!("open header '{}'", db_path.display()),
-                err,
-            ));
-        }
-    };
-
-    let meta = file
-        .metadata()
-        .map_err(|err| AuthError::io(format!("fstat header '{}'", db_path.display()), err))?;
-    if !meta.is_file() {
-        return Err(AuthError::InvalidSqliteHeader {
+    let mut file = open_regular_nofollow_0600(db_path)?.ok_or_else(|| {
+        AuthError::InvalidSqliteHeader {
             path: db_path.to_path_buf(),
-            reason: "not a regular file".to_owned(),
-        });
-    }
+            reason: "file does not exist".to_owned(),
+        }
+    })?;
 
     let mut header = [0u8; SQLITE_HEADER_MIN_LEN];
     file.read_exact(&mut header)
@@ -585,8 +567,22 @@ fn fsync_file(path: &Path) -> Result<(), AuthError> {
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), AuthError> {
-    let file = File::open(dir)
-        .map_err(|err| AuthError::io(format!("open dir for fsync '{}'", dir.display()), err))?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir)
+    {
+        Ok(f) => f,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(AuthError::SymlinkRefused(dir.to_path_buf()));
+        }
+        Err(err) => {
+            return Err(AuthError::io(
+                format!("open dir for fsync '{}'", dir.display()),
+                err,
+            ));
+        }
+    };
     file.sync_all()
         .map_err(|err| AuthError::io(format!("fsync dir '{}'", dir.display()), err))
 }
@@ -664,9 +660,11 @@ fn update_db_versions_json(
 
     let versions_path = parent.join(DB_VERSIONS_FILENAME);
     let mut records: BTreeMap<String, DbVersionRecord> =
-        if ensure_not_symlink(&versions_path)?.is_some() {
-            let content = fs::read_to_string(&versions_path)
-                .map_err(|err| AuthError::io(format!("read '{}'", versions_path.display()), err))?;
+        if let Some(mut file) = open_regular_nofollow_0600(&versions_path)? {
+            let mut content = String::new();
+            file.read_to_string(&mut content).map_err(|err| {
+                AuthError::io(format!("read '{}'", versions_path.display()), err)
+            })?;
             serde_json::from_str(&content)
                 .map_err(|err| AuthError::json(format!("parse '{}'", versions_path.display()), err))?
         } else {
@@ -767,7 +765,7 @@ pub fn apply_migrations(
     let pre_migration_backup = if current_version > 0 {
         verify_quick_check(conn, db_path)?;
         let bak_path = pre_migration_backup_path(db_path, target_version);
-        if ensure_not_symlink(&bak_path)?.is_none() {
+        if open_regular_nofollow_0600(&bak_path)?.is_none() {
             atomic_vacuum_into(conn, &bak_path, current_version)?;
         }
         Some(bak_path)
@@ -875,10 +873,21 @@ impl AuthStore {
         ))
     }
 
-    /// Returns the path of this database on disk.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Returns `(journal_mode, fullfsync, synchronous)` pragmas for verification tests.
+    pub fn durability_pragmas(&self) -> Result<(String, i64, i64), AuthError> {
+        let journal_mode: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .map_err(|err| AuthError::sqlite("query journal_mode", err))?;
+        let fullfsync: i64 = self
+            .conn
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .map_err(|err| AuthError::sqlite("query fullfsync", err))?;
+        let synchronous: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .map_err(|err| AuthError::sqlite("query synchronous", err))?;
+        Ok((journal_mode, fullfsync, synchronous))
     }
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so callers/tests can verify flushed DB bytes.
@@ -889,12 +898,21 @@ impl AuthStore {
     }
 
     /// Inserts or updates a metadata-only profile row (rejecting any raw credential text).
+    ///
+    /// If `set_active == true` and a *different* active profile already exists for
+    /// `(host_id, provider)`, fails closed with [`AuthError::Conflict`] so callers cannot
+    /// bypass `auth.switch` / `auth.switch_confirm` / tunnel `reconnecting`.
     pub fn upsert_profile(&mut self, input: &UpsertProfileInput) -> Result<ProfileRecord, AuthError> {
         let host_id = validate_concrete_host_id(Some(&input.host_id))?;
         validate_slug("profile", &input.profile)?;
         validate_metadata_text("account_label", &input.account_label, 128)?;
         if let Some(ref dir) = input.config_dir {
             validate_metadata_text("config_dir", dir, 256)?;
+            if dir.contains('`') {
+                return Err(AuthError::InvalidParams(
+                    "config_dir must not contain backticks".to_owned(),
+                ));
+            }
         }
         if let Some(ref kc_ref) = input.keychain_ref {
             validate_keychain_uri("keychain_ref", kc_ref)?;
@@ -907,11 +925,22 @@ impl AuthStore {
             .map_err(|err| AuthError::sqlite("begin upsert_profile", err))?;
 
         if input.set_active {
-            tx.execute(
-                "UPDATE auth_profiles SET is_active = 0 WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
-                params![host_id, input.provider.as_str()],
-            )
-            .map_err(|err| AuthError::sqlite("clear previous active profile", err))?;
+            let existing_active: Option<String> = tx
+                .query_row(
+                    "SELECT profile FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
+                    params![host_id, input.provider.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| AuthError::sqlite("check existing active profile", err))?;
+            if let Some(active_name) = existing_active {
+                if active_name != input.profile {
+                    return Err(AuthError::Conflict(format!(
+                        "provider '{}' on host '{host_id}' already has active profile '{active_name}'; use auth.switch to rotate active profiles",
+                        input.provider.as_str()
+                    )));
+                }
+            }
         }
 
         let active_flag: i64 = i64::from(input.set_active);
@@ -953,7 +982,7 @@ impl AuthStore {
         )
         .map_err(|err| AuthError::sqlite("upsert auth_profiles", err))?;
 
-        let record = query_profile_tx(&tx, &host_id, input.provider, &input.profile)?
+        let record = query_profile_conn(&tx, &host_id, input.provider, &input.profile)?
             .ok_or_else(|| AuthError::NotFound("upserted profile vanished".to_owned()))?;
         tx.commit()
             .map_err(|err| AuthError::sqlite("commit upsert_profile", err))?;
@@ -1071,116 +1100,93 @@ impl AuthStore {
     /// Lists all metadata profiles matching `host_id` (`"all"` returns across every host).
     pub fn list_profiles(&self, host_id: &str) -> Result<Vec<ProfileRecord>, AuthError> {
         let host = validate_query_host_id(Some(host_id))?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT host_id, provider, profile, account_label, status,
+                       expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
+                FROM auth_profiles
+                WHERE (?1 = 'all' OR host_id = ?1)
+                ORDER BY host_id ASC, provider ASC, profile ASC
+                "#,
+            )
+            .map_err(|err| AuthError::sqlite("prepare list_profiles", err))?;
+        let rows = stmt
+            .query_map([host], row_to_profile)
+            .map_err(|err| AuthError::sqlite("query list_profiles", err))?;
         let mut out = Vec::new();
-        if host == RESERVED_HOST_ALL {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT host_id, provider, profile, account_label, status,
-                           expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
-                    FROM auth_profiles
-                    ORDER BY host_id ASC, provider ASC, profile ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_profiles all", err))?;
-            let rows = stmt
-                .query_map([], row_to_profile)
-                .map_err(|err| AuthError::sqlite("query list_profiles all", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read profile row", err))??;
-                out.push(rec);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT host_id, provider, profile, account_label, status,
-                           expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
-                    FROM auth_profiles
-                    WHERE host_id = ?1
-                    ORDER BY provider ASC, profile ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_profiles host", err))?;
-            let rows = stmt
-                .query_map([host], row_to_profile)
-                .map_err(|err| AuthError::sqlite("query list_profiles host", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read profile row", err))??;
-                out.push(rec);
-            }
+        for row in rows {
+            out.push(row.map_err(|err| AuthError::sqlite("read profile row", err))??);
         }
         Ok(out)
     }
 
-    /// Atomically activates `target_profile` for `(host_id, provider)` and returns the previous
-    /// active profile name (if any).
-    pub fn activate_profile(
+    /// Atomically activates `target_profile` for `(host_id, provider)` and optionally records
+    /// a `TunnelRecord` in the same `IMMEDIATE` transaction.
+    pub fn activate_profile_with_tunnel(
         &mut self,
         host_id: &str,
         provider: AuthProvider,
         target_profile: &str,
         status_override: Option<ProfileStatus>,
+        tunnel: Option<&TunnelRecord>,
     ) -> Result<Option<String>, AuthError> {
         let host = validate_concrete_host_id(Some(host_id))?;
         validate_slug("profile", target_profile)?;
+        if let Some(t) = tunnel {
+            validate_tunnel_record(t)?;
+        }
         let now_i64 = i64::try_from(now_unix_ms())
             .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| AuthError::sqlite("begin activate_profile", err))?;
+            .map_err(|err| AuthError::sqlite("begin activate_profile_with_tunnel", err))?;
 
-        let target_exists: bool = tx
-            .query_row(
-                "SELECT 1 FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND profile = ?3",
-                params![host, provider.as_str(), target_profile],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(|err| AuthError::sqlite("check target profile exists", err))?
-            .unwrap_or(false);
-        if !target_exists {
-            return Err(AuthError::NotFound(format!(
-                "profile '{target_profile}' not found for provider '{}' on host '{host}'",
-                provider.as_str()
-            )));
-        }
-
-        let prev: Option<String> = tx
-            .query_row(
-                "SELECT profile FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
-                params![host, provider.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|err| AuthError::sqlite("query previous active profile", err))?;
-
-        tx.execute(
-            "UPDATE auth_profiles SET is_active = 0 WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
-            params![host, provider.as_str()],
-        )
-        .map_err(|err| AuthError::sqlite("deactivate prior profile", err))?;
-
-        if let Some(status) = status_override {
-            tx.execute(
-                "UPDATE auth_profiles SET is_active = 1, status = ?1, updated_at_unix_ms = ?2 WHERE host_id = ?3 AND provider = ?4 AND profile = ?5",
-                params![status.as_str(), now_i64, host, provider.as_str(), target_profile],
-            )
-            .map_err(|err| AuthError::sqlite("activate profile with status", err))?;
-        } else {
-            tx.execute(
-                "UPDATE auth_profiles SET is_active = 1, updated_at_unix_ms = ?1 WHERE host_id = ?2 AND provider = ?3 AND profile = ?4",
-                params![now_i64, host, provider.as_str(), target_profile],
-            )
-            .map_err(|err| AuthError::sqlite("activate profile", err))?;
+        let prev =
+            activate_profile_tx(&tx, &host, provider, target_profile, status_override, now_i64)?;
+        if let Some(t) = tunnel {
+            upsert_tunnel_tx(&tx, t)?;
         }
 
         tx.commit()
-            .map_err(|err| AuthError::sqlite("commit activate_profile", err))?;
+            .map_err(|err| AuthError::sqlite("commit activate_profile_with_tunnel", err))?;
+        Ok(prev)
+    }
+
+    /// Atomically activates `target_profile` and inserts an `AutoConfirmed` handoff record
+    /// inside a single `IMMEDIATE` transaction.
+    pub fn activate_profile_with_handoff(
+        &mut self,
+        handoff: &mut HandoffRecord,
+    ) -> Result<Option<String>, AuthError> {
+        let host = validate_concrete_host_id(Some(&handoff.host_id))?;
+        validate_slug("handoff_id", &handoff.handoff_id)?;
+        validate_slug("to_profile", &handoff.to_profile)?;
+        reject_raw_credentials("handoff_markdown", &handoff.handoff_markdown)?;
+
+        let now_i64 = i64::try_from(handoff.created_at_unix_ms)
+            .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin activate_profile_with_handoff", err))?;
+
+        let prev = activate_profile_tx(
+            &tx,
+            &host,
+            handoff.provider,
+            &handoff.to_profile,
+            None,
+            now_i64,
+        )?;
+        handoff.from_profile.clone_from(&prev);
+        insert_handoff_tx(&tx, handoff)?;
+
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit activate_profile_with_handoff", err))?;
         Ok(prev)
     }
 
@@ -1192,7 +1198,6 @@ impl AuthStore {
         validate_metadata_text("state", &record.state, 32)?;
         if let Some(ref resume_ref) = record.resume_session_ref {
             validate_slug("resume_session_ref", resume_ref)?;
-            reject_raw_credentials("resume_session_ref", resume_ref)?;
         }
         let now_i64 = i64::try_from(record.updated_at_unix_ms)
             .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
@@ -1260,53 +1265,20 @@ impl AuthStore {
             .map_err(|err| AuthError::sqlite("query list_sessions", err))?;
         let mut out = Vec::new();
         for row in rows {
-            let rec = row.map_err(|err| AuthError::sqlite("read session row", err))??;
-            out.push(rec);
+            out.push(row.map_err(|err| AuthError::sqlite("read session row", err))??);
         }
         Ok(out)
     }
 
     /// Persists a Tier 2/3 Agent Handoff record (validating zero raw credentials in Markdown).
     pub fn insert_handoff(&mut self, handoff: &HandoffRecord) -> Result<(), AuthError> {
-        let host = validate_concrete_host_id(Some(&handoff.host_id))?;
-        validate_slug("handoff_id", &handoff.handoff_id)?;
-        validate_slug("to_profile", &handoff.to_profile)?;
-        if let Some(ref from) = handoff.from_profile {
-            validate_slug("from_profile", from)?;
-        }
-        reject_raw_credentials("handoff_markdown", &handoff.handoff_markdown)?;
-
-        let created_i64 = i64::try_from(handoff.created_at_unix_ms)
-            .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
-        let resolved_i64 = handoff
-            .resolved_at_unix_ms
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
-
-        self.conn
-            .execute(
-                r#"
-                INSERT INTO auth_handoffs (
-                    handoff_id, host_id, provider, from_profile, to_profile,
-                    tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                "#,
-                params![
-                    handoff.handoff_id,
-                    host,
-                    handoff.provider.as_str(),
-                    handoff.from_profile,
-                    handoff.to_profile,
-                    handoff.tier.as_str(),
-                    handoff.status.as_str(),
-                    handoff.handoff_markdown,
-                    created_i64,
-                    resolved_i64,
-                ],
-            )
-            .map_err(|err| AuthError::sqlite("insert auth_handoffs", err))?;
-        Ok(())
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin insert_handoff", err))?;
+        insert_handoff_tx(&tx, handoff)?;
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit insert_handoff", err))
     }
 
     /// Retrieves a handoff record by ID.
@@ -1331,47 +1303,24 @@ impl AuthStore {
     /// Lists pending handoffs for `host_id` (`"all"` returns across every host).
     pub fn list_pending_handoffs(&self, host_id: &str) -> Result<Vec<HandoffRecord>, AuthError> {
         let host = validate_query_host_id(Some(host_id))?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT handoff_id, host_id, provider, from_profile, to_profile,
+                       tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
+                FROM auth_handoffs
+                WHERE status = 'pending_confirm' AND (?1 = 'all' OR host_id = ?1)
+                ORDER BY created_at_unix_ms ASC
+                "#,
+            )
+            .map_err(|err| AuthError::sqlite("prepare list_pending_handoffs", err))?;
+        let rows = stmt
+            .query_map([host], row_to_handoff)
+            .map_err(|err| AuthError::sqlite("query list_pending_handoffs", err))?;
         let mut out = Vec::new();
-        if host == RESERVED_HOST_ALL {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT handoff_id, host_id, provider, from_profile, to_profile,
-                           tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
-                    FROM auth_handoffs
-                    WHERE status = 'pending_confirm'
-                    ORDER BY created_at_unix_ms ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_pending_handoffs all", err))?;
-            let rows = stmt
-                .query_map([], row_to_handoff)
-                .map_err(|err| AuthError::sqlite("query list_pending_handoffs all", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read handoff row", err))??;
-                out.push(rec);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT handoff_id, host_id, provider, from_profile, to_profile,
-                           tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
-                    FROM auth_handoffs
-                    WHERE host_id = ?1 AND status = 'pending_confirm'
-                    ORDER BY created_at_unix_ms ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_pending_handoffs host", err))?;
-            let rows = stmt
-                .query_map([host], row_to_handoff)
-                .map_err(|err| AuthError::sqlite("query list_pending_handoffs host", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read handoff row", err))??;
-                out.push(rec);
-            }
+        for row in rows {
+            out.push(row.map_err(|err| AuthError::sqlite("read handoff row", err))??);
         }
         Ok(out)
     }
@@ -1430,45 +1379,18 @@ impl AuthStore {
             HandoffStatus::Cancelled
         };
 
-        let mut previous_profile = None;
-        if approve {
-            let target_exists: bool = tx
-                .query_row(
-                    "SELECT 1 FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND profile = ?3",
-                    params![host, handoff.provider.as_str(), handoff.to_profile],
-                    |_| Ok(true),
-                )
-                .optional()
-                .map_err(|err| AuthError::sqlite("verify target profile on confirm", err))?
-                .unwrap_or(false);
-            if !target_exists {
-                return Err(AuthError::NotFound(format!(
-                    "target profile '{}' no longer exists on host '{host}'",
-                    handoff.to_profile
-                )));
-            }
-
-            previous_profile = tx
-                .query_row(
-                    "SELECT profile FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
-                    params![host, handoff.provider.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|err| AuthError::sqlite("read active profile on confirm", err))?;
-
-            tx.execute(
-                "UPDATE auth_profiles SET is_active = 0 WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
-                params![host, handoff.provider.as_str()],
-            )
-            .map_err(|err| AuthError::sqlite("clear active profile on confirm", err))?;
-
-            tx.execute(
-                "UPDATE auth_profiles SET is_active = 1, updated_at_unix_ms = ?1 WHERE host_id = ?2 AND provider = ?3 AND profile = ?4",
-                params![now_i64, host, handoff.provider.as_str(), handoff.to_profile],
-            )
-            .map_err(|err| AuthError::sqlite("activate target profile on confirm", err))?;
-        }
+        let previous_profile = if approve {
+            activate_profile_tx(
+                &tx,
+                &host,
+                handoff.provider,
+                &handoff.to_profile,
+                None,
+                now_i64,
+            )?
+        } else {
+            None
+        };
 
         tx.execute(
             "UPDATE auth_handoffs SET status = ?1, resolved_at_unix_ms = ?2 WHERE handoff_id = ?3",
@@ -1484,45 +1406,99 @@ impl AuthStore {
         Ok((handoff, previous_profile))
     }
 
-    /// Upserts tunnel connectivity state for `(host_id, provider)`.
-    pub fn upsert_tunnel_state(&mut self, record: &TunnelRecord) -> Result<(), AuthError> {
-        let host = validate_concrete_host_id(Some(&record.host_id))?;
-        if let Some(ref target) = record.target_profile {
-            validate_slug("target_profile", target)?;
+    /// Atomically transitions a `reconnecting` tunnel to `next_state` (`Connected` or
+    /// `Disconnected`) and updates ONLY the matching `target_profile` status inside one
+    /// `IMMEDIATE` transaction.
+    pub fn resolve_reconnect(
+        &mut self,
+        host_id: &str,
+        provider: AuthProvider,
+        expected_switch_id: Option<&str>,
+        next_state: TunnelState,
+        next_profile_status: ProfileStatus,
+        reason: Option<&str>,
+    ) -> Result<TunnelRecord, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        if let Some(sw) = expected_switch_id {
+            validate_slug("switch_id", sw)?;
         }
-        if let Some(ref switch_id) = record.switch_id {
-            validate_slug("switch_id", switch_id)?;
+        if let Some(r) = reason {
+            validate_metadata_text("reason", r, 256)?;
         }
-        if let Some(ref reason) = record.reason {
-            validate_metadata_text("reason", reason, 256)?;
-        }
-        let now_i64 = i64::try_from(record.updated_at_unix_ms)
+
+        let now = now_unix_ms();
+        let now_i64 = i64::try_from(now)
             .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
-        self.conn
-            .execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin resolve_reconnect", err))?;
+
+        let current = tx
+            .query_row(
                 r#"
-                INSERT INTO auth_tunnel_states (
-                    host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(host_id, provider) DO UPDATE SET
-                    state = excluded.state,
-                    target_profile = excluded.target_profile,
-                    switch_id = excluded.switch_id,
-                    reason = excluded.reason,
-                    updated_at_unix_ms = excluded.updated_at_unix_ms
+                SELECT host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
+                FROM auth_tunnel_states
+                WHERE host_id = ?1 AND provider = ?2
                 "#,
+                params![host, provider.as_str()],
+                row_to_tunnel,
+            )
+            .optional()
+            .map_err(|err| AuthError::sqlite("query tunnel in resolve_reconnect", err))?
+            .transpose()?
+            .ok_or_else(|| {
+                AuthError::NotFound(format!(
+                    "no tunnel state recorded for provider '{}' on host '{host}'",
+                    provider.as_str()
+                ))
+            })?;
+
+        if current.state != TunnelState::Reconnecting {
+            return Err(AuthError::Conflict(format!(
+                "tunnel for '{}' on '{host}' is '{}', not 'reconnecting'",
+                provider.as_str(),
+                current.state.as_str()
+            )));
+        }
+        if let Some(expected_sw) = expected_switch_id {
+            if current.switch_id.as_deref() != Some(expected_sw) {
+                return Err(AuthError::Conflict(format!(
+                    "switch_id mismatch for '{}' on '{host}'",
+                    provider.as_str()
+                )));
+            }
+        }
+
+        let updated = TunnelRecord {
+            host_id: host.clone(),
+            provider,
+            state: next_state,
+            target_profile: current.target_profile.clone(),
+            switch_id: current.switch_id,
+            reason: reason.map(str::to_owned),
+            updated_at_unix_ms: now,
+        };
+        upsert_tunnel_tx(&tx, &updated)?;
+
+        // Update status ONLY for the target profile that triggered this reconnect.
+        if let Some(ref target_profile) = updated.target_profile {
+            tx.execute(
+                "UPDATE auth_profiles SET status = ?1, updated_at_unix_ms = ?2 WHERE host_id = ?3 AND provider = ?4 AND profile = ?5",
                 params![
-                    host,
-                    record.provider.as_str(),
-                    record.state.as_str(),
-                    record.target_profile,
-                    record.switch_id,
-                    record.reason,
+                    next_profile_status.as_str(),
                     now_i64,
+                    host,
+                    provider.as_str(),
+                    target_profile
                 ],
             )
-            .map_err(|err| AuthError::sqlite("upsert auth_tunnel_states", err))?;
-        Ok(())
+            .map_err(|err| AuthError::sqlite("update target profile status on reconnect", err))?;
+        }
+
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit resolve_reconnect", err))?;
+        Ok(updated)
     }
 
     /// Retrieves tunnel state for `(host_id, provider)`.
@@ -1550,44 +1526,23 @@ impl AuthStore {
     /// Lists tunnel states for `host_id` (`"all"` returns across every host).
     pub fn list_tunnel_states(&self, host_id: &str) -> Result<Vec<TunnelRecord>, AuthError> {
         let host = validate_query_host_id(Some(host_id))?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
+                FROM auth_tunnel_states
+                WHERE (?1 = 'all' OR host_id = ?1)
+                ORDER BY host_id ASC, provider ASC
+                "#,
+            )
+            .map_err(|err| AuthError::sqlite("prepare list_tunnel_states", err))?;
+        let rows = stmt
+            .query_map([host], row_to_tunnel)
+            .map_err(|err| AuthError::sqlite("query list_tunnel_states", err))?;
         let mut out = Vec::new();
-        if host == RESERVED_HOST_ALL {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
-                    FROM auth_tunnel_states
-                    ORDER BY host_id ASC, provider ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_tunnel_states all", err))?;
-            let rows = stmt
-                .query_map([], row_to_tunnel)
-                .map_err(|err| AuthError::sqlite("query list_tunnel_states all", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read tunnel row", err))??;
-                out.push(rec);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
-                    FROM auth_tunnel_states
-                    WHERE host_id = ?1
-                    ORDER BY provider ASC
-                    "#,
-                )
-                .map_err(|err| AuthError::sqlite("prepare list_tunnel_states host", err))?;
-            let rows = stmt
-                .query_map([host], row_to_tunnel)
-                .map_err(|err| AuthError::sqlite("query list_tunnel_states host", err))?;
-            for row in rows {
-                let rec = row.map_err(|err| AuthError::sqlite("read tunnel row", err))??;
-                out.push(rec);
-            }
+        for row in rows {
+            out.push(row.map_err(|err| AuthError::sqlite("read tunnel row", err))??);
         }
         Ok(out)
     }
@@ -1632,25 +1587,145 @@ fn validate_metadata_text(field: &str, text: &str, max_len: usize) -> Result<(),
     reject_raw_credentials(field, text)
 }
 
-fn query_profile_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn validate_tunnel_record(record: &TunnelRecord) -> Result<(), AuthError> {
+    let _ = validate_concrete_host_id(Some(&record.host_id))?;
+    if let Some(ref target) = record.target_profile {
+        validate_slug("target_profile", target)?;
+    }
+    if let Some(ref switch_id) = record.switch_id {
+        validate_slug("switch_id", switch_id)?;
+    }
+    if let Some(ref reason) = record.reason {
+        validate_metadata_text("reason", reason, 256)?;
+    }
+    Ok(())
+}
+
+fn activate_profile_tx(
+    tx: &Transaction<'_>,
     host_id: &str,
     provider: AuthProvider,
-    profile: &str,
-) -> Result<Option<ProfileRecord>, AuthError> {
-    tx.query_row(
-        r#"
-        SELECT host_id, provider, profile, account_label, status,
-               expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
-        FROM auth_profiles
-        WHERE host_id = ?1 AND provider = ?2 AND profile = ?3
-        "#,
-        params![host_id, provider.as_str(), profile],
-        row_to_profile,
+    target_profile: &str,
+    status_override: Option<ProfileStatus>,
+    now_i64: i64,
+) -> Result<Option<String>, AuthError> {
+    let target_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND profile = ?3",
+            params![host_id, provider.as_str(), target_profile],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|err| AuthError::sqlite("check target profile exists", err))?
+        .unwrap_or(false);
+    if !target_exists {
+        return Err(AuthError::NotFound(format!(
+            "profile '{target_profile}' not found for provider '{}' on host '{host_id}'",
+            provider.as_str()
+        )));
+    }
+
+    let prev: Option<String> = tx
+        .query_row(
+            "SELECT profile FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
+            params![host_id, provider.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| AuthError::sqlite("query previous active profile", err))?;
+
+    tx.execute(
+        "UPDATE auth_profiles SET is_active = 0 WHERE host_id = ?1 AND provider = ?2 AND is_active = 1",
+        params![host_id, provider.as_str()],
     )
-    .optional()
-    .map_err(|err| AuthError::sqlite("query profile in tx", err))?
-    .transpose()
+    .map_err(|err| AuthError::sqlite("deactivate prior profile", err))?;
+
+    if let Some(status) = status_override {
+        tx.execute(
+            "UPDATE auth_profiles SET is_active = 1, status = ?1, updated_at_unix_ms = ?2 WHERE host_id = ?3 AND provider = ?4 AND profile = ?5",
+            params![status.as_str(), now_i64, host_id, provider.as_str(), target_profile],
+        )
+        .map_err(|err| AuthError::sqlite("activate profile with status", err))?;
+    } else {
+        tx.execute(
+            "UPDATE auth_profiles SET is_active = 1, updated_at_unix_ms = ?1 WHERE host_id = ?2 AND provider = ?3 AND profile = ?4",
+            params![now_i64, host_id, provider.as_str(), target_profile],
+        )
+        .map_err(|err| AuthError::sqlite("activate profile", err))?;
+    }
+
+    Ok(prev)
+}
+
+fn insert_handoff_tx(tx: &Transaction<'_>, handoff: &HandoffRecord) -> Result<(), AuthError> {
+    let host = validate_concrete_host_id(Some(&handoff.host_id))?;
+    validate_slug("handoff_id", &handoff.handoff_id)?;
+    validate_slug("to_profile", &handoff.to_profile)?;
+    if let Some(ref from) = handoff.from_profile {
+        validate_slug("from_profile", from)?;
+    }
+    reject_raw_credentials("handoff_markdown", &handoff.handoff_markdown)?;
+
+    let created_i64 = i64::try_from(handoff.created_at_unix_ms)
+        .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+    let resolved_i64 = handoff
+        .resolved_at_unix_ms
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+
+    tx.execute(
+        r#"
+        INSERT INTO auth_handoffs (
+            handoff_id, host_id, provider, from_profile, to_profile,
+            tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "#,
+        params![
+            handoff.handoff_id,
+            host,
+            handoff.provider.as_str(),
+            handoff.from_profile,
+            handoff.to_profile,
+            handoff.tier.as_str(),
+            handoff.status.as_str(),
+            handoff.handoff_markdown,
+            created_i64,
+            resolved_i64,
+        ],
+    )
+    .map_err(|err| AuthError::sqlite("insert auth_handoffs", err))?;
+    Ok(())
+}
+
+fn upsert_tunnel_tx(tx: &Transaction<'_>, record: &TunnelRecord) -> Result<(), AuthError> {
+    validate_tunnel_record(record)?;
+    let now_i64 = i64::try_from(record.updated_at_unix_ms)
+        .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+    tx.execute(
+        r#"
+        INSERT INTO auth_tunnel_states (
+            host_id, provider, state, target_profile, switch_id, reason, updated_at_unix_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(host_id, provider) DO UPDATE SET
+            state = excluded.state,
+            target_profile = excluded.target_profile,
+            switch_id = excluded.switch_id,
+            reason = excluded.reason,
+            updated_at_unix_ms = excluded.updated_at_unix_ms
+        "#,
+        params![
+            record.host_id,
+            record.provider.as_str(),
+            record.state.as_str(),
+            record.target_profile,
+            record.switch_id,
+            record.reason,
+            now_i64,
+        ],
+    )
+    .map_err(|err| AuthError::sqlite("upsert auth_tunnel_states", err))?;
+    Ok(())
 }
 
 fn query_profile_conn(

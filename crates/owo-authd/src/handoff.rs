@@ -38,6 +38,14 @@ pub fn render_handoff_markdown(input: &HandoffPlanInput) -> Result<String, AuthE
         validate_slug("session_id", sid)?;
     }
     if let Some(ref dir) = input.config_dir {
+        if dir.is_empty()
+            || dir.len() > 256
+            || dir.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'`')
+        {
+            return Err(AuthError::InvalidParams(
+                "config_dir must be 1..=256 printable bytes without backticks".to_owned(),
+            ));
+        }
         reject_raw_credentials("config_dir", dir)?;
     }
 
