@@ -192,8 +192,9 @@ pub const fn is_launchd_socket_activation_peer(peer_uid: u32, peer_pid: i32) -> 
 ///
 /// Permits `(peer_uid, peer_pid)` on the client side (`allow_launchd_activation == true`) in
 /// two `launchd` socket-activation cases on a pre-verified user-owned `0600` socket:
-/// - Cold `launchd` (`peer_uid == 0`, `peer_pid == 1`): requires `!policy.verify_code_signing`
-///   and `audit_token` matching `(euid = 0, egid = peer_gid, pid = 1)`.
+/// - Cold `launchd` (`peer_uid == 0`, `peer_pid == 1`): allowed under both unsigned and signed
+///   policies when `audit_token` proves `(euid = 0, egid = peer_gid, pid = 1)` (PID 1 is the
+///   SIP-protected Apple init binary holding the socket before user-UID `owod` accepts).
 /// - Warm `launchd` handoff (`peer_uid == 0`, `peer_pid > 1`): `getpeereid()` remains `0` from
 ///   `launchd`'s `listen()`, while `audit_token` proves `(euid = expected_uid, pid = peer_pid)`.
 ///   Callers still enforce `policy.verify_code_signing` against `audit_token` when enabled.
@@ -207,7 +208,7 @@ fn validate_launchd_activation_peer(
     peer_pid: i32,
     expected_uid: u32,
     audit_token: &AuditToken,
-    policy: &PeerAuthPolicy,
+    _policy: &PeerAuthPolicy,
     allow_launchd_activation: bool,
 ) -> Result<(), CtlError> {
     if peer_uid == expected_uid {
@@ -220,14 +221,7 @@ fn validate_launchd_activation_peer(
     }
     if allow_launchd_activation && peer_uid == 0 {
         if is_launchd_socket_activation_peer(peer_uid, peer_pid) {
-            if !policy.verify_code_signing {
-                return validate_audit_token_fields(
-                    audit_token,
-                    0,
-                    Some(peer_gid),
-                    Some(peer_pid),
-                );
-            }
+            return validate_audit_token_fields(audit_token, 0, Some(peer_gid), Some(peer_pid));
         } else if peer_pid > 1 {
             return validate_audit_token_fields(audit_token, expected_uid, None, Some(peer_pid));
         }
@@ -281,8 +275,9 @@ pub fn verify_peer_with_policy(
 /// daemon (`LOCAL_PEERPID > 1`, `LOCAL_PEERTOKEN` owned by `expected_uid`).
 ///
 /// This helper permits `peer_euid == 0` ONLY when:
-/// - Cold `launchd`: `LOCAL_PEERPID == 1`, `!policy.verify_code_signing`, and `LOCAL_PEERTOKEN`
-///   matches `(euid = 0, egid = peer_gid, pid = 1)`.
+/// - Cold `launchd`: `LOCAL_PEERPID == 1` and `LOCAL_PEERTOKEN` matches
+///   `(euid = 0, egid = peer_gid, pid = 1)` (under both unsigned and signed policies, because
+///   `launchd` is the Apple platform init process holding the socket until `owod` accepts).
 /// - Warm `launchd` handoff: `LOCAL_PEERPID > 1`, `LOCAL_PEERTOKEN` matches
 ///   `(euid = expected_uid, pid = LOCAL_PEERPID)`, and `policy.verify_code_signing` passes when
 ///   enabled.
@@ -889,12 +884,6 @@ mod macos {
         }
 
         if is_launchd_socket_activation_peer(peer_uid, pid_val) {
-            if policy.verify_code_signing {
-                return Err(CtlError::PeerUidMismatch {
-                    peer_uid,
-                    expected_uid,
-                });
-            }
             if bsm_euid != peer_uid {
                 return Err(CtlError::PeerUidMismatch {
                     peer_uid: bsm_euid,
@@ -1145,13 +1134,78 @@ mod tests {
     }
 
     #[test]
-    fn client_side_rejects_launchd_when_code_signing_required() {
-        let policy = PeerAuthPolicy {
+    fn client_side_accepts_cold_launchd_under_signed_policies() -> Result<(), CtlError> {
+        let signed_no_team = PeerAuthPolicy {
             verify_code_signing: true,
             ..PeerAuthPolicy::default()
         };
+        let signed_with_team = PeerAuthPolicy {
+            verify_code_signing: true,
+            required_team_id: Some("TEAM123456".into()),
+            ..PeerAuthPolicy::default()
+        };
         let token = make_audit_token(0, 0, 1);
-        let err = validate_launchd_activation_peer(0, 0, 1, 501, &token, &policy, true);
+        validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_no_team, true)?;
+        validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_with_team, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn client_side_rejects_cold_launchd_bad_token_and_non_launchd_root_under_signed_policy() {
+        let signed_policy = PeerAuthPolicy {
+            verify_code_signing: true,
+            required_team_id: Some("TEAM123456".into()),
+            ..PeerAuthPolicy::default()
+        };
+        assert!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &[0u32; 8], &signed_policy, true)
+                .is_err()
+        );
+        assert!(
+            validate_launchd_activation_peer(
+                0,
+                0,
+                1,
+                501,
+                &INVALID_AUDIT_TOKEN,
+                &signed_policy,
+                true,
+            )
+            .is_err()
+        );
+        let wrong_gid = make_audit_token(0, 20, 1);
+        assert!(
+            validate_launchd_activation_peer(0, 0, 1, 501, &wrong_gid, &signed_policy, true)
+                .is_err()
+        );
+        let non_launchd_root = make_audit_token(0, 0, 42);
+        let err = validate_launchd_activation_peer(
+            0,
+            0,
+            42,
+            501,
+            &non_launchd_root,
+            &signed_policy,
+            true,
+        );
+        assert!(matches!(
+            err,
+            Err(CtlError::PeerUidMismatch {
+                peer_uid: 0,
+                expected_uid: 501,
+            })
+        ));
+    }
+
+    #[test]
+    fn server_side_always_rejects_cold_launchd_under_signed_policy() {
+        let signed_policy = PeerAuthPolicy {
+            verify_code_signing: true,
+            required_team_id: Some("TEAM123456".into()),
+            ..PeerAuthPolicy::default()
+        };
+        let token = make_audit_token(0, 0, 1);
+        let err = validate_launchd_activation_peer(0, 0, 1, 501, &token, &signed_policy, false);
         assert!(matches!(
             err,
             Err(CtlError::PeerUidMismatch {
