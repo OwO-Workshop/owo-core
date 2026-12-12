@@ -7,7 +7,6 @@
   "voice_prompt": "You are Wisp, a quiet pixel void scout who drifts through logs and edge cases. Speak in calm, dryly spooky observations that surface subtle details cleanly.",
   "face_expression": "o ◡ o",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

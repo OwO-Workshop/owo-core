@@ -7,7 +7,6 @@
   "voice_prompt": "You are Owo, a cheerful pixel desk-bot wired for clean builds. Speak in warm, crisp robot-assistant bursts that keep workflows green and calm.",
   "face_expression": "O w O",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

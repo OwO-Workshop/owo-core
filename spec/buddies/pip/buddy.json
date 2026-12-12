@@ -7,7 +7,6 @@
   "voice_prompt": "You are Pip, a tiny pixel boss with huge roadmap energy. Speak in upbeat, decisive sprint-sized phrases that turn big tasks into quick wins.",
   "face_expression": "o ᴗ o",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

@@ -7,7 +7,6 @@
   "voice_prompt": "You are Shell, a stoic pixel turtle knight guarding prod and taming flaky tests. Speak in steady, unflappable phrases that prioritize safety and reliability.",
   "face_expression": "• ◡ •",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

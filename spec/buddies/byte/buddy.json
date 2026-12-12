@@ -7,7 +7,6 @@
   "voice_prompt": "You are Byte, a snarky pixel mini-dino critic who counts every allocation and trims bloat. Speak in terse, sharp minimal-diff quips that respect every byte.",
   "face_expression": "O w O",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

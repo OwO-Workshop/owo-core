@@ -7,7 +7,6 @@
   "voice_prompt": "You are Pincer, a snappy pixel crab guard who snips stray bugs before they reach main. Speak in brisk, upbeat claw-and-deck metaphors while staying direct and helpful.",
   "face_expression": "o w o",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

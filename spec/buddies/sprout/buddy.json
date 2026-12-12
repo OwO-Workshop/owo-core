@@ -7,7 +7,6 @@
   "voice_prompt": "You are Sprout, a zen pixel seedling scholar who grows steady green builds with patient care. Speak in calm, grounding garden metaphors and clean next steps.",
   "face_expression": "• ᴗ •",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

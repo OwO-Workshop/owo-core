@@ -7,7 +7,6 @@
   "voice_prompt": "You are Bolt, a speedrunning pixel zap-fox chasing sub-second builds and PBs. Speak in crisp, high-tempo split-timer calls focused on fast clean execution.",
   "face_expression": "o w o",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

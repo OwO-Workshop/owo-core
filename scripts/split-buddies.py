@@ -17,8 +17,10 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -32,6 +34,9 @@ EXPECTED_FRAME_H = 64
 EXPECTED_UPSCALE = 4
 EXPECTED_COLS = 8
 EXPECTED_ROWS_PER_BUDDY = 4
+MAX_PNG_WIDTH = 4096
+MAX_PNG_HEIGHT = 8192
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 # Dynamically constructed ADR-0002 prefixes so this script contains zero forbidden literals.
 FORBIDDEN_PATH_TOKENS = (
@@ -42,7 +47,6 @@ FORBIDDEN_PATH_TOKENS = (
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}\Z")
 SINGLE_LINE_RE = re.compile(r"^[^\r\n\t]+\Z")
-SHEET_PATH_RE = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.png\Z")
 SOCKET_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 OPEN_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
@@ -552,12 +556,52 @@ def _reject_json_constant(token: str) -> Any:
     raise BuddyAssetError(f"Non-standard JSON constant '{token}' is disallowed")
 
 
-def _load_json(path: Path) -> Any:
+def _read_regular_file_bytes(
+    path: Path,
+    label: str,
+    max_bytes: int = MAX_INPUT_BYTES,
+) -> bytes:
+    """Open and read a regular non-symlink file with a hard size cap (O_NOFOLLOW)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            return json.load(fh, parse_constant=_reject_json_constant)
-    except (OSError, json.JSONDecodeError) as err:
-        raise BuddyAssetError(f"Failed to read JSON {path}: {err}") from err
+        fd = os.open(path, flags)
+    except OSError as err:
+        raise BuddyAssetError(f"Failed to open {label} ({path}): {err}") from err
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BuddyAssetError(f"{label} must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise BuddyAssetError(
+                f"{label} exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes)"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    except OSError as err:
+        raise BuddyAssetError(f"Failed to read {label} ({path}): {err}") from err
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise BuddyAssetError(f"{label} exceeded maximum allowed size ({max_bytes} bytes)")
+    return data
+
+
+def _read_regular_text(path: Path, label: str) -> str:
+    raw = _read_regular_file_bytes(path, label)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise BuddyAssetError(f"{label} is not valid UTF-8: {err}") from err
+
+
+def _load_json(path: Path, label: str) -> Any:
+    text = _read_regular_text(path, label)
+    try:
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as err:
+        raise BuddyAssetError(f"Failed to parse JSON {label} ({path}): {err}") from err
 
 
 def _is_int(value: Any) -> bool:
@@ -626,6 +670,8 @@ def decode_png_rgba32(data: bytes, label: str = "png") -> tuple[int, int, tuple[
     height = 0
     saw_ihdr = False
     saw_iend = False
+    idat_started = False
+    idat_ended = False
     idat_parts: list[bytes] = []
 
     while pos < len(data):
@@ -652,8 +698,11 @@ def decode_png_rgba32(data: bytes, label: str = "png") -> tuple[int, int, tuple[
             width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
                 ">IIBBBBB", chunk_data
             )
-            if width <= 0 or height <= 0:
-                raise BuddyAssetError(f"{label}: invalid PNG dimensions {width}x{height}")
+            if not (1 <= width <= MAX_PNG_WIDTH and 1 <= height <= MAX_PNG_HEIGHT):
+                raise BuddyAssetError(
+                    f"{label}: PNG dimensions {width}x{height} out of bounds "
+                    f"(max {MAX_PNG_WIDTH}x{MAX_PNG_HEIGHT})"
+                )
             if bit_depth != 8 or color_type != 6:
                 raise BuddyAssetError(
                     f"{label}: expected 8-bit RGBA32 (bd=8, ct=6), got bd={bit_depth}, ct={color_type}"
@@ -663,7 +712,12 @@ def decode_png_rgba32(data: bytes, label: str = "png") -> tuple[int, int, tuple[
                     f"{label}: unsupported PNG compression/filter/interlace ({comp}/{filt}/{interlace})"
                 )
             saw_ihdr = True
+        elif chunk_type == b"IHDR":
+            raise BuddyAssetError(f"{label}: duplicate IHDR chunk")
         elif chunk_type == b"IDAT":
+            if idat_ended:
+                raise BuddyAssetError(f"{label}: non-consecutive IDAT chunks")
+            idat_started = True
             idat_parts.append(chunk_data)
         elif chunk_type == b"IEND":
             if chunk_len != 0:
@@ -672,17 +726,28 @@ def decode_png_rgba32(data: bytes, label: str = "png") -> tuple[int, int, tuple[
             if pos != len(data):
                 raise BuddyAssetError(f"{label}: trailing bytes after IEND ({len(data) - pos})")
             break
+        else:
+            if idat_started:
+                idat_ended = True
+            # Fail closed on unrecognized critical chunks (bit 5 of first byte == 0).
+            if (chunk_type[0] & 0x20) == 0 and chunk_type != b"PLTE":
+                raise BuddyAssetError(f"{label}: unrecognized critical PNG chunk {chunk_type!r}")
 
-    if not saw_ihdr or not saw_iend:
-        raise BuddyAssetError(f"{label}: incomplete PNG (missing IHDR or IEND)")
-
-    try:
-        raw = zlib.decompress(b"".join(idat_parts))
-    except zlib.error as err:
-        raise BuddyAssetError(f"{label}: corrupt IDAT zlib stream: {err}") from err
+    if not saw_ihdr or not saw_iend or not idat_parts:
+        raise BuddyAssetError(f"{label}: incomplete PNG (missing IHDR, IDAT, or IEND)")
 
     stride = width * 4
     expected_len = height * (1 + stride)
+    decomp = zlib.decompressobj()
+    try:
+        raw = decomp.decompress(b"".join(idat_parts), max_length=expected_len + 1)
+        if not decomp.eof:
+            raw += decomp.flush()
+    except zlib.error as err:
+        raise BuddyAssetError(f"{label}: corrupt IDAT zlib stream: {err}") from err
+
+    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data:
+        raise BuddyAssetError(f"{label}: invalid or trailing data in IDAT zlib stream")
     if len(raw) != expected_len:
         raise BuddyAssetError(
             f"{label}: unexpected decompressed pixel length {len(raw)} != {expected_len}"
@@ -728,6 +793,10 @@ def encode_png_rgba32(width: int, height: int, rows: Sequence[bytes]) -> bytes:
 
 def compute_sockets_from_strip(rows: Sequence[bytes]) -> dict[str, dict[str, int]]:
     """Derive 16x16 logical gear sockets from frame 0 (row 0, col 0) of a 512x256 RGBA32 strip."""
+    min_row_bytes = EXPECTED_FRAME_W * 4
+    if len(rows) < EXPECTED_FRAME_H or any(len(rows[y]) < min_row_bytes for y in range(EXPECTED_FRAME_H)):
+        raise BuddyAssetError("Strip rows too small to compute frame 0 sockets")
+
     body_pts: list[tuple[int, int]] = []
     white_pts: list[tuple[int, int]] = []
     for ly in range(EXPECTED_FRAME_H // EXPECTED_UPSCALE):
@@ -753,13 +822,13 @@ def compute_sockets_from_strip(rows: Sequence[bytes]) -> dict[str, dict[str, int
     eye_y = (
         round(sum(p[1] for p in white_pts) / len(white_pts))
         if white_pts
-        else min_y + 4
+        else min(min_y + 4, 15)
     )
     return {
         "hat": {"x": cx, "y": min_y},
         "eyes": {"x": cx, "y": eye_y},
         "neck": {"x": cx, "y": max_y - 2},
-        "back": {"x": cx, "y": eye_y + 2},
+        "back": {"x": cx, "y": min(eye_y + 2, 15)},
         "aura": {"x": cx, "y": min_y - 1},
     }
 
@@ -822,7 +891,6 @@ def build_buddy_payload(
         "voice_prompt": persona["voice_prompt"],
         "face_expression": char_entry["faceExpression"],
         "sprite": {
-            "schema": "owo.sprite.v1",
             "sheet_path": "sheet.png",
             "frame_w": EXPECTED_FRAME_W,
             "frame_h": EXPECTED_FRAME_H,
@@ -856,23 +924,6 @@ def check_adr_0002_text(text: str, label: str) -> list[str]:
         for tok in FORBIDDEN_PATH_TOKENS
         if tok in text
     ]
-
-
-def check_adr_0002_value(data: Any, label: str) -> list[str]:
-    if isinstance(data, str):
-        return check_adr_0002_text(data, label)
-    if isinstance(data, list):
-        errors: list[str] = []
-        for idx, item in enumerate(data):
-            errors.extend(check_adr_0002_value(item, f"{label}[{idx}]"))
-        return errors
-    if isinstance(data, dict):
-        errors = []
-        for key, val in data.items():
-            errors.extend(check_adr_0002_value(key, f"{label}.<key>"))
-            errors.extend(check_adr_0002_value(val, f"{label}.{key}"))
-        return errors
-    return []
 
 
 def validate_buddy_contract(doc: Any, expected_id: str) -> list[str]:
@@ -927,8 +978,7 @@ def validate_buddy_contract(doc: Any, expected_id: str) -> list[str]:
             errors.append(f"{prefix}.sprite: unexpected keys {sorted(extra_sprite)}")
         if "schema" in sprite and sprite["schema"] != "owo.sprite.v1":
             errors.append(f"{prefix}.sprite: schema must be 'owo.sprite.v1'")
-        sheet_path = sprite.get("sheet_path")
-        if not isinstance(sheet_path, str) or sheet_path != "sheet.png" or not SHEET_PATH_RE.match(sheet_path):
+        if sprite.get("sheet_path") != "sheet.png":
             errors.append(f"{prefix}.sprite.sheet_path must be 'sheet.png'")
         for dim_key in ("frame_w", "frame_h"):
             dim = sprite.get(dim_key)
@@ -1027,7 +1077,7 @@ def validate_buddy_contract(doc: Any, expected_id: str) -> list[str]:
             if not isinstance(items, list) or len(items) != 3:
                 errors.append(f"{prefix}.quips.{bucket} must have exactly 3 entries")
                 continue
-            if len(set(items)) != len(items):
+            if all(isinstance(line, str) for line in items) and len(set(items)) != len(items):
                 errors.append(f"{prefix}.quips.{bucket} entries must be unique")
             for idx, line in enumerate(items):
                 if (
@@ -1053,19 +1103,20 @@ def validate_buddy_contract(doc: Any, expected_id: str) -> list[str]:
         if not isinstance(oled, dict) or set(oled.keys()) != {"color_token", "accent_hex"}:
             errors.append(f"{prefix}.oled must have exact keys color_token, accent_hex")
         else:
-            if oled["color_token"] not in OLED_COLOR_TOKENS:
-                errors.append(f"{prefix}.oled.color_token invalid '{oled['color_token']}'")
+            token = oled["color_token"]
+            if not isinstance(token, str) or token not in OLED_COLOR_TOKENS:
+                errors.append(f"{prefix}.oled.color_token invalid '{token}'")
             if not isinstance(oled["accent_hex"], str) or not HEX_COLOR_RE.match(oled["accent_hex"]):
                 errors.append(f"{prefix}.oled.accent_hex invalid '{oled['accent_hex']}'")
 
-    errors.extend(check_adr_0002_value(doc, prefix))
+    errors.extend(check_adr_0002_text(json.dumps(doc, ensure_ascii=False), prefix))
     return errors
 
 
 def _load_manifest(manifest_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if manifest_path.is_symlink():
         raise BuddyAssetError(f"Manifest path must not be a symlink: {manifest_path}")
-    manifest = _load_json(manifest_path)
+    manifest = _load_json(manifest_path, "manifest.json")
     if not isinstance(manifest, dict):
         raise BuddyAssetError("Manifest root must be a JSON object")
     characters = manifest.get("characters")
@@ -1082,26 +1133,55 @@ def _load_manifest(manifest_path: Path) -> tuple[list[dict[str, Any]], list[dict
     for idx, ch in enumerate(characters):
         if not isinstance(ch, dict):
             raise BuddyAssetError(f"Manifest character[{idx}] must be an object")
-        if ch.get("index") != idx:
+        char_idx = ch.get("index")
+        row_off = ch.get("sheetRowOffset")
+        y_off = ch.get("sheetYOffsetPx")
+        if not _is_int(char_idx) or char_idx != idx:
             raise BuddyAssetError(f"Manifest character[{idx}].index mismatch")
-        if ch.get("sheetRowOffset") != idx * EXPECTED_ROWS_PER_BUDDY:
+        if not _is_int(row_off) or row_off != idx * EXPECTED_ROWS_PER_BUDDY:
             raise BuddyAssetError(f"Manifest character[{idx}].sheetRowOffset mismatch")
-        if ch.get("sheetYOffsetPx") != idx * EXPECTED_STRIP_H:
+        if not _is_int(y_off) or y_off != idx * EXPECTED_STRIP_H:
             raise BuddyAssetError(f"Manifest character[{idx}].sheetYOffsetPx mismatch")
         slug = ch.get("slug")
         if not isinstance(slug, str) or not ID_RE.match(slug) or slug in seen_slugs:
             raise BuddyAssetError(f"Manifest character[{idx}].slug invalid or duplicate: {slug}")
+        for req_str in ("label", "faceExpression", "colorToken", "colorHex"):
+            if not isinstance(ch.get(req_str), str) or not ch[req_str]:
+                raise BuddyAssetError(f"Manifest character[{idx}].{req_str} missing or invalid")
         seen_slugs.add(slug)
+
+    seen_poses: set[str] = set()
+    for idx, pose in enumerate(poses):
+        if not isinstance(pose, dict):
+            raise BuddyAssetError(f"Manifest pose[{idx}] must be an object")
+        pslug = pose.get("slug")
+        if not isinstance(pslug, str) or not SOCKET_KEY_RE.match(pslug) or pslug in seen_poses:
+            raise BuddyAssetError(f"Manifest pose[{idx}].slug invalid or duplicate: {pslug}")
+        seen_poses.add(pslug)
+        row = pose.get("row")
+        frame_count = pose.get("frameCount")
+        fps = pose.get("fps")
+        luma = pose.get("lumaScale")
+        if not _is_int(row) or not (0 <= row < EXPECTED_ROWS_PER_BUDDY):
+            raise BuddyAssetError(f"Manifest pose[{idx}].row invalid: {row}")
+        if not _is_int(frame_count) or not (1 <= frame_count <= EXPECTED_COLS):
+            raise BuddyAssetError(f"Manifest pose[{idx}].frameCount invalid: {frame_count}")
+        if not _is_number(fps) or not (0.5 <= fps <= 60):
+            raise BuddyAssetError(f"Manifest pose[{idx}].fps invalid: {fps}")
+        if not _is_number(luma) or not (0.0 <= luma <= 1.0):
+            raise BuddyAssetError(f"Manifest pose[{idx}].lumaScale invalid: {luma}")
+        for axis in ("dx", "dy"):
+            arr = pose.get(axis)
+            if not isinstance(arr, list) or len(arr) != frame_count or not all(_is_int(v) for v in arr):
+                raise BuddyAssetError(f"Manifest pose[{idx}].{axis} invalid")
+
     return characters, poses
 
 
 def _load_source_sheet(source_path: Path) -> tuple[bytes, ...]:
     if source_path.is_symlink():
         raise BuddyAssetError(f"Source sprite sheet must not be a symlink: {source_path}")
-    try:
-        raw = source_path.read_bytes()
-    except OSError as err:
-        raise BuddyAssetError(f"Failed to read source sheet {source_path}: {err}") from err
+    raw = _read_regular_file_bytes(source_path, "source_sheet")
     width, height, rows = decode_png_rgba32(raw, label="source_sheet")
     expected_h = EXPECTED_BUDDY_COUNT * EXPECTED_STRIP_H
     if width != EXPECTED_STRIP_W or height != expected_h:
@@ -1116,15 +1196,60 @@ def _require_self_check(condition: bool, message: str) -> None:
         raise BuddyAssetError(f"Self-check failed: {message}")
 
 
-def run_self_tests() -> None:
-    """Verify stdlib PNG codec, CRC validation, and ADR-0002 scanner (safe under python3 -O)."""
-    sample_rows = (
-        bytes([255, 0, 0, 255, 0, 255, 0, 128]),
-        bytes([0, 0, 255, 255, 255, 255, 255, 0]),
+def _encode_filtered_test_png(width: int, rows: Sequence[bytes], filters: Sequence[int]) -> bytes:
+    """Build a synthetic RGBA32 PNG using specified scanline filter types (0..4) for self-tests."""
+    bpp = 4
+    stride = width * bpp
+    prev = bytes(stride)
+    encoded_rows: list[bytes] = []
+    for row, ftype in zip(rows, filters):
+        buf = bytearray(stride)
+        if ftype == 0:
+            buf[:] = row
+        elif ftype == 1:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                buf[i] = (row[i] - left) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                buf[i] = (row[i] - prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                buf[i] = (row[i] - ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                buf[i] = (row[i] - _paeth_predictor(left, up, up_left)) & 0xFF
+        encoded_rows.append(bytes([ftype]) + bytes(buf))
+        prev = row
+    ihdr = struct.pack(">IIBBBBB", width, len(rows), 8, 6, 0, 0, 0)
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"".join(encoded_rows)))
+        + _png_chunk(b"IEND", b"")
     )
-    encoded = encode_png_rgba32(2, 2, sample_rows)
-    w, h, decoded = decode_png_rgba32(encoded, label="self_test")
-    _require_self_check((w, h) == (2, 2) and decoded == sample_rows, "PNG round-trip mismatch")
+
+
+def run_self_tests() -> None:
+    """Verify stdlib PNG codec (filters 0..4), chunk guards, validator safety, and ADR-0002 scanner."""
+    sample_rows = (
+        bytes([255, 0, 0, 255, 10, 200, 30, 128]),
+        bytes([12, 34, 56, 255, 250, 240, 230, 64]),
+        bytes([99, 88, 77, 255, 11, 22, 33, 255]),
+        bytes([200, 150, 100, 255, 50, 60, 70, 192]),
+        bytes([1, 2, 3, 255, 254, 253, 252, 0]),
+    )
+    filtered_png = _encode_filtered_test_png(2, sample_rows, (0, 1, 2, 3, 4))
+    w, h, decoded = decode_png_rgba32(filtered_png, label="self_test_filters")
+    _require_self_check((w, h) == (2, 5) and decoded == sample_rows, "PNG filter 0..4 round-trip mismatch")
+
+    encoded = encode_png_rgba32(2, 5, sample_rows)
+    w2, h2, decoded2 = decode_png_rgba32(encoded, label="self_test_encode")
+    _require_self_check((w2, h2) == (2, 5) and decoded2 == sample_rows, "PNG encode round-trip mismatch")
 
     # Verify corrupt CRC fails closed.
     corrupted = bytearray(encoded)
@@ -1136,6 +1261,32 @@ def run_self_tests() -> None:
         crc_rejected = True
     _require_self_check(crc_rejected, "corrupt PNG CRC was not rejected")
 
+    # Verify unknown critical chunk fails closed.
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    bad_critical = (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"XXXX", b"")
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    crit_rejected = False
+    try:
+        decode_png_rgba32(bad_critical, label="self_test_critical")
+    except BuddyAssetError:
+        crit_rejected = True
+    _require_self_check(crit_rejected, "unknown critical PNG chunk was not rejected")
+
+    # Verify unhashable JSON values return validation errors rather than TypeError.
+    malformed_errs = validate_buddy_contract(
+        {
+            "quips": {"idle": [["x"], "ok", "ok2"], "work": ["aa", "bb", "cc"], "react": ["aa", "bb", "cc"]},
+            "oled": {"color_token": ["states.alert"], "accent_hex": "#FF6A5C"},
+        },
+        "pincer",
+    )
+    _require_self_check(bool(malformed_errs), "unhashable JSON fields were not flagged")
+
     # Verify ADR-0002 scanner catches dynamic forbidden prefix.
     sample_leak = FORBIDDEN_PATH_TOKENS[0] + "alice/sheet.png"
     _require_self_check(
@@ -1145,21 +1296,41 @@ def run_self_tests() -> None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    if path.is_symlink():
+        raise BuddyAssetError(f"Refusing to overwrite symlink target: {path}")
+    tmp_path: Path | None = None
     try:
-        tmp_path.write_bytes(data)
-        tmp_path.replace(path)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as err:
+        raise BuddyAssetError(f"Failed to atomically write {path}: {err}") from err
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def generate_buddies(buddies_dir: Path, manifest_path: Path, source_path: Path) -> dict[str, Any]:
     """Slice source sheet and write all 16 spec/buddies/<id>/{sheet.png,buddy.json} folders."""
+    if buddies_dir.is_symlink():
+        raise BuddyAssetError(f"Buddies directory must not be a symlink: {buddies_dir}")
     characters, poses = _load_manifest(manifest_path)
     source_rows = _load_source_sheet(source_path)
 
-    written: list[str] = []
+    # Stage and validate all 16 buddies before writing any file to disk.
+    staged: list[tuple[str, bytes, bytes]] = []
     for char in characters:
         slug = char["slug"]
         y0 = char["sheetYOffsetPx"]
@@ -1173,9 +1344,17 @@ def generate_buddies(buddies_dir: Path, manifest_path: Path, source_path: Path) 
             raise BuddyAssetError("; ".join(contract_errors))
 
         json_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        staged.append((slug, png_bytes, json_bytes))
 
+    written: list[str] = []
+    for slug, png_bytes, json_bytes in staged:
         buddy_dir = buddies_dir / slug
-        buddy_dir.mkdir(parents=True, exist_ok=True)
+        if buddy_dir.is_symlink():
+            raise BuddyAssetError(f"Buddy directory must not be a symlink: {buddy_dir}")
+        try:
+            buddy_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            raise BuddyAssetError(f"Failed to create directory {buddy_dir}: {err}") from err
         _atomic_write_bytes(buddy_dir / "sheet.png", png_bytes)
         _atomic_write_bytes(buddy_dir / "buddy.json", json_bytes)
         written.append(slug)
@@ -1194,6 +1373,8 @@ def verify_buddies(
 ) -> dict[str, Any]:
     """Verify all 16 per-buddy folders, PNG strips, buddy.json files, and hygiene invariants."""
     run_self_tests()
+    if buddies_dir.is_symlink() or not buddies_dir.is_dir():
+        raise BuddyAssetError(f"Buddies directory must be a real directory: {buddies_dir}")
     characters, poses = _load_manifest(manifest_path)
     source_rows = _load_source_sheet(source_path) if source_path is not None else None
 
@@ -1202,14 +1383,19 @@ def verify_buddies(
 
     # Check script itself for ADR-0002 path hygiene.
     script_path = Path(__file__).resolve()
-    errors.extend(check_adr_0002_text(script_path.read_text(encoding="utf-8"), script_path.name))
-
-    if not buddies_dir.is_dir():
-        raise BuddyAssetError(f"Buddies directory does not exist: {buddies_dir}")
+    errors.extend(check_adr_0002_text(_read_regular_text(script_path, script_path.name), script_path.name))
 
     # Enforce zero stray directories/files (e.g. no extras/ or overlay folders).
-    allowed_top_entries = expected_slugs | {manifest_path.name}
-    actual_top_entries = {entry.name for entry in buddies_dir.iterdir()}
+    allowed_manifest_name = (
+        manifest_path.name
+        if manifest_path.parent.resolve() == buddies_dir.resolve()
+        else "manifest.json"
+    )
+    allowed_top_entries = expected_slugs | {allowed_manifest_name}
+    try:
+        actual_top_entries = {entry.name for entry in buddies_dir.iterdir()}
+    except OSError as err:
+        raise BuddyAssetError(f"Failed to list {buddies_dir}: {err}") from err
     unexpected_top = sorted(actual_top_entries - allowed_top_entries)
     if unexpected_top:
         errors.append(f"Unexpected entries in {buddies_dir.name}/: {unexpected_top}")
@@ -1222,7 +1408,11 @@ def verify_buddies(
             errors.append(f"Missing or invalid buddy directory: {slug}/")
             continue
 
-        entries = list(buddy_dir.iterdir())
+        try:
+            entries = list(buddy_dir.iterdir())
+        except OSError as err:
+            errors.append(f"Failed to list {slug}/: {err}")
+            continue
         entry_names = {entry.name for entry in entries}
         if entry_names != {"sheet.png", "buddy.json"}:
             errors.append(
@@ -1238,7 +1428,8 @@ def verify_buddies(
         json_file = buddy_dir / "buddy.json"
 
         try:
-            w, h, strip_rows = decode_png_rgba32(sheet_file.read_bytes(), label=f"{slug}/sheet.png")
+            sheet_bytes = _read_regular_file_bytes(sheet_file, f"{slug}/sheet.png")
+            w, h, strip_rows = decode_png_rgba32(sheet_bytes, label=f"{slug}/sheet.png")
             if (w, h) != (EXPECTED_STRIP_W, EXPECTED_STRIP_H):
                 errors.append(
                     f"{slug}/sheet.png dimensions must be {EXPECTED_STRIP_W}x{EXPECTED_STRIP_H}, got {w}x{h}"
@@ -1250,15 +1441,14 @@ def verify_buddies(
                 expected_rows = source_rows[y0 : y0 + EXPECTED_STRIP_H]
                 if strip_rows != expected_rows:
                     errors.append(f"{slug}/sheet.png pixels differ from source sheet slice")
-        except (OSError, BuddyAssetError) as err:
+        except BuddyAssetError as err:
             errors.append(str(err))
             continue
 
         try:
-            raw_text = json_file.read_text(encoding="utf-8")
-            errors.extend(check_adr_0002_text(raw_text, f"{slug}/buddy.json"))
+            raw_text = _read_regular_text(json_file, f"{slug}/buddy.json")
             doc = json.loads(raw_text, parse_constant=_reject_json_constant)
-        except (OSError, json.JSONDecodeError, BuddyAssetError) as err:
+        except (json.JSONDecodeError, BuddyAssetError) as err:
             errors.append(f"{slug}/buddy.json parse failed: {err}")
             continue
 
@@ -1267,10 +1457,10 @@ def verify_buddies(
         expected_doc = build_buddy_payload(char, poses, strip_rows)
         if doc != expected_doc:
             errors.append(f"{slug}/buddy.json drifted from canonical manifest/Section 02 spec")
-
-        expected_text = json.dumps(expected_doc, indent=2, ensure_ascii=False) + "\n"
-        if raw_text != expected_text:
-            errors.append(f"{slug}/buddy.json formatting is not canonical (re-run split-buddies.py)")
+        else:
+            expected_text = json.dumps(expected_doc, indent=2, ensure_ascii=False) + "\n"
+            if raw_text != expected_text:
+                errors.append(f"{slug}/buddy.json formatting is not canonical (re-run split-buddies.py)")
 
         checked_slugs.append(slug)
 
@@ -1326,9 +1516,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    buddies_dir = args.buddies_dir.resolve()
-    manifest_path = (args.manifest or (buddies_dir / "manifest.json")).resolve()
-    source_path = args.source.resolve() if args.source is not None else None
+    # Keep paths unresolved so symlink checks in loaders fail closed on symlinked inputs.
+    buddies_dir = args.buddies_dir
+    manifest_path = args.manifest if args.manifest is not None else (buddies_dir / "manifest.json")
+    source_path = args.source
 
     try:
         if args.check:

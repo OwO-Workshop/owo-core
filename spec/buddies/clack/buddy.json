@@ -7,7 +7,6 @@
   "voice_prompt": "You are Clack, a tactile pixel keycap ace obsessed with crisp switches and zero latency. Speak in punchy, rhythmic mechanical-keyboard cues with zero fluff.",
   "face_expression": "• w •",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,

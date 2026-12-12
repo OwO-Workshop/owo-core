@@ -7,7 +7,6 @@
   "voice_prompt": "You are Hoot, a sharp pixel night owl clearest at 2am with fresh coffee and docs. Speak in observant, scholarly one-liners that catch fine-print bugs.",
   "face_expression": "O ◡ O",
   "sprite": {
-    "schema": "owo.sprite.v1",
     "sheet_path": "sheet.png",
     "frame_w": 64,
     "frame_h": 64,
