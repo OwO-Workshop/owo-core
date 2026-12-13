@@ -32,6 +32,7 @@ use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
     TOP_BAR_HEIGHT,
 };
+use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
     map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
@@ -53,11 +54,55 @@ use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
+use crate::terminal_pane::{TerminalError, Vt100Screen};
 use crate::top_bar::AuthProviderSummary;
 use crate::DisplayMode;
 
 /// Canonical `owod` service identifier for `OwO Mux`.
 pub const MUX_SERVICE_ID: &str = "mux";
+
+/// Quiet PTY duration before a live session transitions from `Running` (`working`) to `Idle`.
+pub const PTY_IDLE_TIMEOUT_MS: u64 = 4_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionPtyActivity {
+    last_output_ms: u64,
+    last_bell_count: u64,
+    last_screen_hash: u64,
+    ever_attached: bool,
+    needs_attention: bool,
+    pty_error: bool,
+}
+
+fn screen_activity_hash(screen: &Vt100Screen) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let (cr, cc) = screen.cursor();
+    mix(&mut h, u64::from(screen.cols()));
+    mix(&mut h, u64::from(screen.rows()));
+    mix(&mut h, u64::from(cr));
+    mix(&mut h, u64::from(cc));
+    mix(&mut h, screen.scrollback().len() as u64);
+    mix(&mut h, screen.scrollback_bytes() as u64);
+    mix(&mut h, screen.bell_count());
+    if let Some(title) = screen.title() {
+        for &b in title.as_bytes() {
+            mix(&mut h, u64::from(b));
+        }
+    }
+    for row_idx in 0..usize::from(screen.rows()) {
+        if let Some(cells) = screen.viewport_row(row_idx) {
+            for cell in cells {
+                let flags = u64::from(cell.bold) | (u64::from(cell.inverse) << 1);
+                mix(&mut h, (u64::from(cell.ch as u32) << 2) | flags);
+            }
+        }
+    }
+    h
+}
 
 const DEFAULT_SHM_REQUEST_BYTES: u32 = 64 * 1024;
 const HABITAT_X: f64 = SHELL_PAD_X + 10.0;
@@ -528,6 +573,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     loaded_buddy_sheet: Option<(String, u64, bool)>,
     live_pty_session_id: Option<String>,
     pty_id_by_session: HashMap<String, String>,
+    session_activity: HashMap<String, SessionPtyActivity>,
+    pending_session_status_dirty: bool,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
@@ -638,6 +685,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             loaded_buddy_sheet: None,
             live_pty_session_id: None,
             pty_id_by_session: HashMap::new(),
+            session_activity: HashMap::new(),
+            pending_session_status_dirty: false,
             minigame_active: false,
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
@@ -748,19 +797,205 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.live_pty_session_id = Some(pty_session_id);
         self.shell
             .attach_pty_stream_for_session(&key, stream)
-            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+        let now_ms = self.clock.now_ms();
+        let (bell_count, screen_hash) = self.shell.terminal_for_session(&key).map_or((0, 0), |t| {
+            (t.screen().bell_count(), screen_activity_hash(t.screen()))
+        });
+        self.session_activity.insert(
+            key,
+            SessionPtyActivity {
+                last_output_ms: now_ms,
+                last_bell_count: bell_count,
+                last_screen_hash: screen_hash,
+                ever_attached: true,
+                needs_attention: false,
+                pty_error: false,
+            },
+        );
+        let _ = self.sync_live_session_statuses(0);
+        Ok(())
+    }
+
+    /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
+    /// from activity timestamps, unfocused BEL (`0x07`), focus changes, and link/disconnect state.
+    /// Returns `true` if any session's rendered status or link state changed.
+    fn sync_live_session_statuses(&mut self, polled_bytes: usize) -> bool {
+        let now_ms = self.clock.now_ms();
+        let active_id = self.shell.left_rail().active_session_id().to_owned();
+        let sessions: Vec<(String, bool)> = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| (s.id.clone(), s.is_disconnected()))
+            .collect();
+
+        self.session_activity
+            .retain(|sid, _| sessions.iter().any(|(id, _)| id == sid));
+
+        let mut any_output_attributed = false;
+        let mut attached_tracked: Vec<String> = Vec::new();
+
+        for (sid, item_disconnected) in &sessions {
+            let term = self.shell.terminal_for_session(sid);
+            if !self.session_activity.contains_key(sid) {
+                let should_track = term.is_some_and(|t| {
+                    t.is_attached() || t.link_state() == SessionLinkState::Disconnected
+                });
+                if should_track {
+                    let (bell_count, screen_hash, attached, disconnected) =
+                        term.map_or((0, 0, false, *item_disconnected), |t| {
+                            (
+                                t.screen().bell_count(),
+                                screen_activity_hash(t.screen()),
+                                t.is_attached(),
+                                t.link_state() == SessionLinkState::Disconnected,
+                            )
+                        });
+                    self.session_activity.insert(
+                        sid.clone(),
+                        SessionPtyActivity {
+                            last_output_ms: now_ms,
+                            last_bell_count: bell_count,
+                            last_screen_hash: screen_hash,
+                            ever_attached: attached,
+                            needs_attention: false,
+                            pty_error: disconnected,
+                        },
+                    );
+                }
+            }
+
+            let Some(act) = self.session_activity.get_mut(sid) else {
+                continue;
+            };
+
+            let (is_attached, disconnected_now) = match term {
+                Some(t) => {
+                    let attached = t.is_attached();
+                    let disc = t.link_state() == SessionLinkState::Disconnected
+                        || (act.ever_attached && !attached);
+                    (attached, disc)
+                }
+                None => (false, act.ever_attached || *item_disconnected),
+            };
+
+            if is_attached {
+                act.ever_attached = true;
+                act.pty_error = false;
+                attached_tracked.push(sid.clone());
+            } else if disconnected_now {
+                act.pty_error = true;
+                act.needs_attention = false;
+            }
+
+            if let Some(t) = term {
+                let bell_count = t.screen().bell_count();
+                if bell_count > act.last_bell_count {
+                    act.last_bell_count = bell_count;
+                    act.last_output_ms = now_ms;
+                    any_output_attributed = true;
+                    if sid != &active_id && !act.pty_error {
+                        act.needs_attention = true;
+                    }
+                }
+                if polled_bytes > 0 {
+                    let next_hash = screen_activity_hash(t.screen());
+                    if next_hash != act.last_screen_hash {
+                        act.last_screen_hash = next_hash;
+                        act.last_output_ms = now_ms;
+                        any_output_attributed = true;
+                    }
+                }
+            }
+        }
+
+        // Control-only output (e.g., SGR/cursor no-op) still counts as live PTY activity.
+        if polled_bytes > 0 && !any_output_attributed {
+            if let Some(act) = self
+                .session_activity
+                .get_mut(&active_id)
+                .filter(|a| !a.pty_error && attached_tracked.iter().any(|id| id == &active_id))
+            {
+                act.last_output_ms = now_ms;
+            } else if attached_tracked.len() == 1 {
+                if let Some(act) = self.session_activity.get_mut(&attached_tracked[0]) {
+                    if !act.pty_error {
+                        act.last_output_ms = now_ms;
+                    }
+                }
+            }
+        }
+
+        let mut updates: Vec<(String, SessionStatus, SessionLinkState, bool)> =
+            Vec::with_capacity(self.session_activity.len());
+        for (sid, act) in &mut self.session_activity {
+            if sid == &active_id {
+                act.needs_attention = false;
+            }
+            let (status, link_state, disconnected) = if act.pty_error {
+                (SessionStatus::Error, SessionLinkState::Disconnected, true)
+            } else if act.needs_attention {
+                (
+                    SessionStatus::NeedsAttention,
+                    SessionLinkState::Connected,
+                    false,
+                )
+            } else if now_ms.saturating_sub(act.last_output_ms) < PTY_IDLE_TIMEOUT_MS {
+                (SessionStatus::Running, SessionLinkState::Connected, false)
+            } else {
+                (SessionStatus::Idle, SessionLinkState::Connected, false)
+            };
+            updates.push((sid.clone(), status, link_state, disconnected));
+        }
+
+        let mut changed = false;
+        let rail = self.shell.left_rail_mut();
+        for (sid, status, link_state, disconnected) in updates {
+            if rail.set_session_live_status(&sid, status, link_state, disconnected) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.pending_session_status_dirty = true;
+        }
+        changed
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
-        self.shell
-            .poll_active_terminal()
-            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+        match self.shell.poll_active_terminal() {
+            Ok(bytes) => {
+                let _ = self.sync_live_session_statuses(bytes);
+                Ok(bytes)
+            }
+            Err(err) => {
+                let active_id = self.shell.left_rail().active_session_id().to_owned();
+                if let Some(act) = self.session_activity.get_mut(&active_id) {
+                    act.pty_error = true;
+                    act.needs_attention = false;
+                }
+                let _ = self.sync_live_session_statuses(0);
+                Err(RenderError::CommandExecution(err.to_string()))
+            }
+        }
     }
 
     pub fn write_active_terminal(&mut self, bytes: &[u8]) -> Result<usize, RenderError> {
-        self.shell
-            .send_terminal_input(bytes)
-            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+        match self.shell.send_terminal_input(bytes) {
+            Ok(written) => Ok(written),
+            Err(err) => {
+                if matches!(err, TerminalError::Io(_)) {
+                    let active_id = self.shell.left_rail().active_session_id().to_owned();
+                    if let Some(act) = self.session_activity.get_mut(&active_id) {
+                        act.pty_error = true;
+                        act.needs_attention = false;
+                    }
+                    let _ = self.sync_live_session_statuses(0);
+                }
+                Err(RenderError::CommandExecution(err.to_string()))
+            }
+        }
     }
 
     pub fn resize_active_terminal(&mut self, cols: u16, rows: u16) -> Result<(), RenderError> {
@@ -978,17 +1213,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Non-blocking drain of background [`LiveDataPoller`] updates into shell state.
-    /// Returns `true` if any metric, file list, or issue list changed.
+    /// Returns `true` if any metric, file list, issue list, or live session status changed.
     pub fn poll_live_data(&mut self) -> bool {
+        let status_changed = self.sync_live_session_statuses(0)
+            | std::mem::take(&mut self.pending_session_status_dirty);
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
         let updates = if let Some(ref poller) = self.live_poller {
             poller.set_active_cwd(active_cwd);
             poller.drain_updates()
         } else {
-            return false;
+            return status_changed;
         };
         if updates.is_empty() {
-            return false;
+            return status_changed;
         }
         for update in updates {
             match update {
@@ -1127,11 +1364,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if sessions.is_empty() {
             return false;
         }
+        let now_ms = self.clock.now_ms();
         for s in &sessions {
             self.pty_id_by_session
                 .insert(s.session_id.clone(), s.session_id.clone());
+            let entry =
+                self.session_activity
+                    .entry(s.session_id.clone())
+                    .or_insert(SessionPtyActivity {
+                        last_output_ms: now_ms,
+                        last_bell_count: 0,
+                        last_screen_hash: 0,
+                        ever_attached: false,
+                        needs_attention: false,
+                        pty_error: false,
+                    });
+            if s.disconnected || !s.live {
+                entry.pty_error = true;
+                entry.needs_attention = false;
+            } else if !entry.ever_attached {
+                entry.pty_error = false;
+            }
         }
         self.shell.hydrate_live_pty_sessions(&sessions);
+        let _ = self.sync_live_session_statuses(0);
         true
     }
 
@@ -1409,6 +1665,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         scale: f64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
+        let _ = self.sync_live_session_statuses(0);
+        self.pending_session_status_dirty = false;
         self.sync_skin_from_shell();
         let now_ms = self.clock.now_ms();
         let (mut scene, canonical_rects) =
@@ -1442,6 +1700,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn inject(&mut self, batch: &InjectBatchParams) -> Result<ShellInjectOutcome, RenderError> {
         let clock = Arc::clone(&self.clock);
         let outcome = self.shell.inject_batch(batch, clock.as_ref())?;
+        let _ = self.sync_live_session_statuses(0);
         self.sync_skin_from_shell();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {
             self.handle_artifact_open_request(path);
@@ -1466,6 +1725,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             logical_width,
             logical_height,
         )?;
+        let _ = self.sync_live_session_statuses(0);
         self.sync_skin_from_shell();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {
             self.handle_artifact_open_request(path);

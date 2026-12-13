@@ -221,6 +221,17 @@ impl SessionStatus {
             Self::Error => StatusPipKind::Err,
         }
     }
+
+    /// Compact status word rendered on Variant `#16` session cards (`working`/`idle`/`attn`/`error`).
+    #[must_use]
+    pub const fn status_tag(self) -> &'static str {
+        match self {
+            Self::Running => "working",
+            Self::Idle => "idle",
+            Self::NeedsAttention => "attn",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// Orthogonal multi-box transport link state (`CHARTER.md` §3 / `owo-ptyd`).
@@ -970,9 +981,10 @@ impl LeftRailState {
 
     #[must_use]
     pub fn has_blinking_pip(&self) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected())
+        self.sessions.iter().any(|s| {
+            s.status == SessionStatus::NeedsAttention
+                || (s.is_disconnected() && s.status != SessionStatus::Error)
+        })
     }
 
     #[must_use]
@@ -1203,6 +1215,30 @@ impl LeftRailState {
         }
         sess.hat = hat;
         sess.accessory = accessory;
+        true
+    }
+
+    /// Updates a session's live execution status and link state in place without disturbing
+    /// active selection, inline rename, or drag state. Returns `true` if any field changed.
+    pub fn set_session_live_status(
+        &mut self,
+        session_id: &str,
+        status: SessionStatus,
+        link_state: SessionLinkState,
+        disconnected: bool,
+    ) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        if sess.status == status
+            && sess.link_state == link_state
+            && sess.disconnected == disconnected
+        {
+            return false;
+        }
+        sess.status = status;
+        sess.link_state = link_state;
+        sess.disconnected = disconnected;
         true
     }
 
@@ -4059,7 +4095,8 @@ impl LeftRailState {
         } else {
             "boring"
         };
-        let is_warn_pip = sess.status == SessionStatus::NeedsAttention || sess.is_disconnected();
+        let is_warn_pip = sess.status == SessionStatus::NeedsAttention
+            || (sess.is_disconnected() && sess.status != SessionStatus::Error);
         let pip_anim = OrganicAnim::new(1_000, 10);
         let pip_seed = derive_anim_seed(scene.anim_seed, &format!("session_pip_{}", sess.id));
         let blink_on =
@@ -4190,19 +4227,58 @@ impl LeftRailState {
             reconn_rect = Some((reconn_id, r));
         }
 
-        // Muted `<host> · <workspace>` subtitle
+        // Muted `<host> · <workspace>` subtitle + compact right status tag (`working`/`idle`/`attn`/`error`)
+        let status_tag_w = 48.0;
+        let status_color = sess.status.pip_color(theme);
         push_text(
             scene,
             format!("session_addr_{}", sess.id),
             card_x + 54.0,
             card_y + 34.0,
-            (tile_rect.width - 86.0).max(24.0),
+            (tile_rect.width - 90.0 - status_tag_w).max(24.0),
             15.0,
             sess.address_label(),
             10.0,
             false,
             t.muted,
             TextAlign::Left,
+        );
+        let tag_x = card_x + tile_rect.width - 34.0 - status_tag_w;
+        let tag_y = card_y + 34.0;
+        let tag_h = 14.0;
+        let tag_bg_alpha = if theme.palette_id == "paper-light" {
+            22
+        } else {
+            30
+        };
+        scene.push_quad(
+            SceneQuad::new(
+                format!("session_status_badge_{}", sess.id),
+                "decoration",
+                tag_x,
+                tag_y,
+                status_tag_w,
+                tag_h,
+                ColorRgba::rgba(status_color.r, status_color.g, status_color.b, tag_bg_alpha),
+            )
+            .with_border(
+                ColorRgba::rgba(status_color.r, status_color.g, status_color.b, 128),
+                1.0,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+        push_text(
+            scene,
+            format!("session_status_tag_{}", sess.id),
+            tag_x,
+            tag_y + 1.0,
+            status_tag_w,
+            12.0,
+            sess.status.status_tag(),
+            8.0,
+            true,
+            status_color,
+            TextAlign::Center,
         );
 
         // Crisp right 22x22 pixel `×` close button (`PxIcon::Close`)

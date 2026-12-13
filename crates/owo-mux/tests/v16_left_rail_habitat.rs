@@ -4,8 +4,9 @@
 use std::collections::HashSet;
 use std::error::Error;
 
-use owo_mux::atlas_cache::ALL_BUDDIES;
+use owo_mux::atlas_cache::{BuddyBadge, BuddyPose, ALL_BUDDIES};
 use owo_mux::biome_art::ALL_BIOME_IDS;
+use owo_mux::headless::SESSION_TILE_HEIGHT;
 use owo_mux::left_rail::{
     InlineRenameTarget, LeftRailRenderOptions, LeftRailState, RenameOutcome, SessionKind,
     SessionLinkState, SessionStatus, HABITAT_STAGE_MAX_X, HABITAT_STAGE_MIN_X, KEYBAR_KEY_COUNT,
@@ -985,6 +986,190 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
             .any(|g| g.id == "session_pip_glow_prod-api"),
         "reduce_motion must freeze warn pip bright with glow even at {off_ms}ms"
     );
+
+    Ok(())
+}
+
+#[test]
+fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invariance() -> TestResult {
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    let mut sessions = rail.sessions().to_vec();
+    // Seed all 4 canonical states across distinct tiles:
+    // mux-dev -> Running (working), mini-shell -> Idle (idle), hw-lab -> NeedsAttention (attn),
+    // prod-api -> Error + disconnected (error, red pip rather than amber warn pip).
+    for s in &mut sessions {
+        match s.id.as_str() {
+            "mux-dev" => {
+                s.status = SessionStatus::Running;
+                s.link_state = SessionLinkState::Connected;
+                s.disconnected = false;
+            }
+            "mini-shell" => {
+                s.status = SessionStatus::Idle;
+                s.link_state = SessionLinkState::Connected;
+                s.disconnected = false;
+            }
+            "hw-lab" => {
+                s.status = SessionStatus::NeedsAttention;
+                s.link_state = SessionLinkState::Connected;
+                s.disconnected = false;
+            }
+            "prod-api" => {
+                s.status = SessionStatus::Error;
+                s.link_state = SessionLinkState::Disconnected;
+                s.disconnected = true;
+            }
+            _ => {}
+        }
+    }
+    rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+
+    let find = |id: &str| rail.sessions().iter().find(|s| s.id == id);
+    assert_eq!(
+        find("mux-dev").map(|s| (s.status.status_tag(), s.buddy_pose_and_badge())),
+        Some(("working", (BuddyPose::Typing, BuddyBadge::None)))
+    );
+    assert_eq!(
+        find("mini-shell").map(|s| (s.status.status_tag(), s.buddy_pose_and_badge())),
+        Some(("idle", (BuddyPose::Snoozing, BuddyBadge::SleepZz)))
+    );
+    assert_eq!(
+        find("hw-lab").map(|s| (s.status.status_tag(), s.buddy_pose_and_badge())),
+        Some(("attn", (BuddyPose::Waving, BuddyBadge::AlertBang)))
+    );
+    assert_eq!(
+        find("prod-api").map(|s| (s.status.status_tag(), s.buddy_pose_and_badge())),
+        Some(("error", (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion)))
+    );
+
+    let reg = PaletteRegistry::new();
+    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    let mut fun_scene = RenderScene::new(
+        308,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut fun_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 740.0),
+        &fun_theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(100, false),
+        &mut fun_scene,
+        &mut fun_hits,
+    );
+
+    let mut boring_scene = RenderScene::new(
+        308,
+        760,
+        1.0,
+        boring_theme.tokens.bg,
+        "slate-dark",
+        DisplayMode::Boring,
+    );
+    let mut boring_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 740.0),
+        &boring_theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, false).with_clock(100, false),
+        &mut boring_scene,
+        &mut boring_hits,
+    );
+
+    fn geom(r: &owo_ctl::LayoutRect) -> (&str, f64, f64, f64, f64) {
+        (r.id.as_str(), r.x, r.y, r.width, r.height)
+    }
+    let shared_fun_geom: Vec<_> = fun_hits
+        .iter()
+        .filter(|r| {
+            !r.id.starts_with("session_avatar_")
+                && (!r.id.starts_with("habitat_") || r.id == "habitat_stage")
+        })
+        .map(geom)
+        .collect();
+    let boring_geom: Vec<_> = boring_hits.iter().map(geom).collect();
+    assert_eq!(
+        shared_fun_geom, boring_geom,
+        "§3.4 hit-rect geometry must hold identically across Fun and Boring modes"
+    );
+
+    for (sid, expected_tag) in [
+        ("mux-dev", "working"),
+        ("mini-shell", "idle"),
+        ("hw-lab", "attn"),
+        ("prod-api", "error"),
+    ] {
+        let tile = fun_scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("session_tile_{sid}"))
+            .ok_or("missing session tile")?;
+        assert!(
+            (tile.height - SESSION_TILE_HEIGHT).abs() < f64::EPSILON,
+            "tile {sid} height must remain 62px"
+        );
+        let badge = fun_scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("session_status_badge_{sid}"))
+            .ok_or("missing status badge quad")?;
+        let close = fun_scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("session_close_{sid}"))
+            .ok_or("missing close quad")?;
+        assert!(
+            badge.x + badge.width < close.x,
+            "status badge for {sid} must not overlap close button"
+        );
+        assert!(
+            badge.y >= tile.y && badge.y + badge.height <= tile.y + tile.height,
+            "status badge for {sid} must sit cleanly inside the 62px tile"
+        );
+
+        for scene in [&fun_scene, &boring_scene] {
+            let tag = scene
+                .texts
+                .iter()
+                .find(|t| t.id == format!("session_status_tag_{sid}"))
+                .ok_or("missing status tag text")?;
+            assert_eq!(tag.text, expected_tag);
+        }
+    }
+
+    // Error + disconnected session (prod-api) must render red err pip color, NOT amber warn glow.
+    assert!(
+        !fun_scene
+            .glows
+            .iter()
+            .any(|g| g.id == "session_pip_glow_prod-api"),
+        "Error status must not render amber warn blink glow even when disconnected"
+    );
+    let err_tag = fun_scene
+        .texts
+        .iter()
+        .find(|t| t.id == "session_status_tag_prod-api")
+        .ok_or("missing prod-api status tag")?;
+    assert_eq!(err_tag.color, fun_theme.tokens.err);
+
+    // set_session_live_status updates status & link state cleanly without disturbing active selection.
+    assert!(rail.set_session_live_status(
+        "mini-shell",
+        SessionStatus::Running,
+        SessionLinkState::Connected,
+        false,
+    ));
+    assert!(!rail.set_session_live_status(
+        "mini-shell",
+        SessionStatus::Running,
+        SessionLinkState::Connected,
+        false,
+    ));
+    assert_eq!(rail.active_session_id(), "mux-dev");
 
     Ok(())
 }

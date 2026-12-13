@@ -33,8 +33,61 @@ pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
 const CLI_AUTH_INTERVAL: Duration = Duration::from_secs(30);
-const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(30);
+/// Background polling interval for live GitHub issues (`OwO-Workshop/owo-core-v2#120`).
+pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+/// Canonical ticket execution status derived from GitHub issue state and labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketStatus {
+    Open,
+    InProgress,
+    Blocked,
+    Done,
+}
+
+impl TicketStatus {
+    /// Canonical lowercase status string stored on [`TicketEntry::status`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::Done => "closed",
+        }
+    }
+}
+
+/// Classifies a GitHub issue's `state` and `labels` into a canonical [`TicketStatus`].
+///
+/// Precedence: `closed`/`done` > `blocked`/`needs-human` > `runbook:*`/`in_progress`/`in-progress`/`wip`/`working` > `open`.
+#[must_use]
+pub fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatus {
+    let state = raw_state.trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "closed" | "done") {
+        return TicketStatus::Done;
+    }
+    let has_blocked = labels.iter().any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "blocked" | "needs-human" | "needs_human")
+    });
+    if has_blocked {
+        return TicketStatus::Blocked;
+    }
+    let has_in_progress = labels.iter().any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low.starts_with("runbook:")
+            || matches!(
+                low.as_str(),
+                "in_progress" | "in-progress" | "wip" | "working"
+            )
+    });
+    if has_in_progress {
+        return TicketStatus::InProgress;
+    }
+    TicketStatus::Open
+}
 
 /// Canonical OwO v2 daemon `(service_id, display_name)` table for the System Monitor fleet.
 pub const CANONICAL_DAEMONS: [(&str, &str); 7] = [
@@ -617,14 +670,9 @@ pub fn parse_gh_issues_json(
             .and_then(Value::as_str)
             .unwrap_or("open")
             .to_ascii_lowercase();
-        let status = if labels.iter().any(|l| {
-            let low = l.to_ascii_lowercase();
-            low == "in_progress" || low == "in-progress" || low.starts_with("runbook:03")
-        }) {
-            "in_progress".to_owned()
-        } else {
-            raw_state
-        };
+        let status = classify_ticket_status(&raw_state, &labels)
+            .as_str()
+            .to_owned();
         let repo = url
             .as_deref()
             .and_then(extract_repo_from_github_url)
