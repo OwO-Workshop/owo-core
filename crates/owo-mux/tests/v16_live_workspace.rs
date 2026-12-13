@@ -2660,7 +2660,7 @@ fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestR
             a,
             PtyShellAction::CloseSession { session_id } if session_id == &s2
         )),
-        "hold-to-delete must emit PtyShellAction::CloseSession for {s2}; got {actions_1:?}"
+        "hold-to-delete must emit PtyShellAction::CloseSession for closed session"
     );
     assert_eq!(shell.left_rail().sessions().len(), 1);
 
@@ -2703,7 +2703,7 @@ fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestR
             a,
             PtyShellAction::CloseSession { session_id } if session_id == &s3
         )),
-        "PointerHold delete must emit PtyShellAction::CloseSession for {s3}; got {actions_2:?}"
+        "PointerHold delete must emit PtyShellAction::CloseSession for closed session"
     );
     assert_eq!(shell.left_rail().sessions().len(), 1);
 
@@ -3163,7 +3163,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     }
     assert!(
         s2_closed_in_ptyd,
-        "closing {s2} in owo-mux must terminate backing PTY via ptyd.session_close"
+        "closing second session in owo-mux must terminate backing PTY via ptyd.session_close"
     );
 
     // Shut down Mux #1 cleanly (flushing final workspace state).
