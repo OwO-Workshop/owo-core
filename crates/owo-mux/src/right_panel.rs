@@ -1,16 +1,28 @@
-//! Variant `#16` `316px` Right Panel (`OwO-Workshop/owo-core-v2#10`, `#64`).
+//! Variant `#16` `316px` Right Panel (`OwO-Workshop/owo-core-v2#10`, `#64`, `#76`).
 //!
-//! Toggleable via `Cmd+B`. When `Cmd+M` (Monitor) or `Cmd+M x2` (Wire Inspector) is active,
-//! the `316px` right panel renders the tab-less Monitor/Wire view directly with ZERO tab bar.
+//! Renders:
+//! - Crisp `.v16-frame` outer panel at `Z_PANEL` with mixed-case `PxIcon` tabs (`Tickets`, `Speak`, `Files`)
+//! - **Tickets tab** + biome-overgrown **Ticket Detail Modal** (`Z_MODAL_SCRIM` / `Z_MODAL` / `Z_MODAL_ORNAMENT`)
+//! - **Speak tab** with live Floating Pill preview (`BuddyCatalog` sprite + 8-bar pixel waveform) and 4 transcripts
+//!   with `[← Insert into Terminal]` buttons (`speak_insert_<idx>`)
+//! - **Files tab** with single-row workspace artifacts and clickable inline preview state
+//! - **Contextual Agent** tab-less mode for non-terminal product sessions
 
 use owo_ctl::LayoutRect;
 
+use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
+use crate::biome_art;
 use crate::monitor_wire::MonitorWireState;
 use crate::palette::ResolvedTheme;
-use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
-use crate::MonitorOverlay;
+use crate::px_icon::{
+    push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
+};
+use crate::render_target::{
+    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL,
+};
+use crate::{DisplayMode, MonitorOverlay};
 
-/// Standard workspace tabs when Monitor / Wire Inspector is closed.
+/// Standard workspace tabs when Monitor / Wire Inspector and Contextual Agent are inactive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPanelTab {
     #[default]
@@ -50,6 +62,8 @@ pub struct TicketEntry {
     pub id: String,
     pub title: String,
     pub status: String,
+    pub repo: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +79,32 @@ pub struct ArtifactEntry {
     pub title: String,
     pub kind: String,
     pub updated_label: String,
+    pub preview: String,
+}
+
+/// Severity/role of a single line inside Contextual Agent mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentLogKind {
+    Sys,
+    Cmd,
+    Ok,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLogLine {
+    pub kind: AgentLogKind,
+    pub text: String,
+}
+
+/// Tab-less Contextual Agent panel state for product sessions (e.g. `owo-hardware`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualAgentState {
+    pub session_name: String,
+    pub monogram: String,
+    pub buddy_id: String,
+    pub readout: String,
+    pub draft: String,
+    pub logs: Vec<AgentLogLine>,
 }
 
 /// State for the `316px` Variant `#16` right panel.
@@ -76,6 +116,26 @@ pub struct RightPanelState {
     pub tickets: Vec<TicketEntry>,
     pub dictations: Vec<DictationEntry>,
     pub artifacts: Vec<ArtifactEntry>,
+    /// Index into `tickets` for the open Ticket Detail Modal (`24-modal-ticket-detail.png`).
+    pub open_ticket_idx: Option<usize>,
+    /// Index into `artifacts` for the active inline preview state (`26-right-tab-files.png`).
+    pub preview_artifact_idx: Option<usize>,
+    /// 8-bar normalized waveform amplitudes (`0..=100`) rendered in the Speak Floating Pill.
+    pub speak_bars: [u8; 8],
+    /// Whether `speak.encrypt` (`.owoe · keychain`) is enabled vs `0600 · local`.
+    pub speak_encrypted: bool,
+    /// Buddy species slug shown inside the Fun Speak Floating Pill (`"owo_bot"` default).
+    pub speak_buddy_id: String,
+    /// Freezes waveform & modal ornament animations when `display.reduce_motion` is `ON`.
+    pub reduce_motion: bool,
+    /// Keyboard panel focus outline (`.v16-panel-focused`).
+    pub is_focused: bool,
+    /// Keyboard-focused item index inside the active right-panel tab.
+    pub focused_item_idx: Option<usize>,
+    /// Optional hovered element ID for accent border highlight.
+    pub hovered_id: Option<String>,
+    /// When `Some`, replaces the 3-tab panel with the tab-less Contextual Agent console.
+    pub ctx_agent: Option<ContextualAgentState>,
 }
 
 impl Default for RightPanelState {
@@ -93,32 +153,83 @@ impl RightPanelState {
             speak_status: SpeakStatus::Idle,
             tickets: vec![
                 TicketEntry {
-                    id: "#10".into(),
-                    title: "Variant #16 100% Boring GPUI shell".into(),
+                    id: "#140".into(),
+                    title: "Warm launchd peer handoff".into(),
+                    status: "done".into(),
+                    repo: "OwO-Workshop/owo-spec".into(),
+                    body: "Verify warm launchd socket-activation handoff via LOCAL_PEERTOKEN on macOS so owod.sock never rejects same-UID peers.".into(),
+                },
+                TicketEntry {
+                    id: "#141".into(),
+                    title: "0xProto default mono font".into(),
                     status: "in_progress".into(),
+                    repo: "OwO-Workshop/owo-spec".into(),
+                    body: "Adopt OFL-1.1 0xProto across tokens, UI-Kit (<30 KiB), schemas, and propagate to downstream OwO repos.".into(),
                 },
                 TicketEntry {
-                    id: "#11".into(),
-                    title: "MuxSkin, SlotCanvas, AtlasCache & AudioQueue".into(),
-                    status: "queued".into(),
-                },
-                TicketEntry {
-                    id: "#12".into(),
-                    title: "Headless dual-capture & 1000-cycle soak".into(),
-                    status: "queued".into(),
+                    id: "#139".into(),
+                    title: "Control robustness wave".into(),
+                    status: "todo".into(),
+                    repo: "OwO-Workshop/owo-control".into(),
+                    body: "Harden owod reactor offload, .app cold-start paths, auto-bootstrap owo-hw-broker, and clean up legacy launchd plists.".into(),
                 },
             ],
-            dictations: vec![DictationEntry {
-                id: "dict-1".into(),
-                time_label: "just now".into(),
-                duration_label: "2.4s".into(),
-                text: "Verify Variant #16 Boring shell layout invariants.".into(),
-            }],
-            artifacts: vec![ArtifactEntry {
-                title: "CHARTER.md".into(),
-                kind: "local_file".into(),
-                updated_label: "main".into(),
-            }],
+            dictations: vec![
+                DictationEntry {
+                    id: "dict-1".into(),
+                    time_label: "1m ago".into(),
+                    duration_label: "4.2s".into(),
+                    text: "cargo test -p owo-mux-core\nowo status --verbose".into(),
+                },
+                DictationEntry {
+                    id: "dict-2".into(),
+                    time_label: "6m ago".into(),
+                    duration_label: "2.9s".into(),
+                    text: "./scripts/test-sync-spec.sh && git status -sb".into(),
+                },
+                DictationEntry {
+                    id: "dict-3".into(),
+                    time_label: "14m ago".into(),
+                    duration_label: "5.4s".into(),
+                    text: "Summarize open tickets #141 and #139, then verify warm launchd handoff across OwO v2 daemons.".into(),
+                },
+                DictationEntry {
+                    id: "dict-4".into(),
+                    time_label: "28m ago".into(),
+                    duration_label: "3.1s".into(),
+                    text: "Inspect 0xProto font rendering and verify layout parity across Fun and Boring modes.".into(),
+                },
+            ],
+            artifacts: vec![
+                ArtifactEntry {
+                    title: "plan.md".into(),
+                    kind: "Plan".into(),
+                    updated_label: "2m ago".into(),
+                    preview: "Wave 2D right-panel, overgrown monitor/wire, and unified settings parity plan.".into(),
+                },
+                ArtifactEntry {
+                    title: "critique-digest.md".into(),
+                    kind: "Design Audit".into(),
+                    updated_label: "just now".into(),
+                    preview: "Variant #16 visual parity audit across Ancient Temple, Space, and 4 Boring palettes.".into(),
+                },
+                ArtifactEntry {
+                    title: "0xProto Font Spec".into(),
+                    kind: "Tokens".into(),
+                    updated_label: "5m ago".into(),
+                    preview: "Bundled OFL-1.1 0xProto monospace metrics and tabular numerals specification.".into(),
+                },
+            ],
+            open_ticket_idx: None,
+            preview_artifact_idx: None,
+            speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
+            speak_encrypted: false,
+            speak_buddy_id: "owo_bot".into(),
+            reduce_motion: false,
+            is_focused: false,
+            focused_item_idx: None,
+            hovered_id: None,
+            ctx_agent: None,
         }
     }
 
@@ -130,8 +241,46 @@ impl RightPanelState {
         self.active_tab = tab;
     }
 
-    /// Appends the full Variant `#16` `316px` Right Panel scene (chrome, tabs, `0xProto` text,
-    /// bordered/shadowed cards, and interactive hit rects) to `scene` and `hit_rects`.
+    pub fn open_ticket(&mut self, idx: usize) {
+        if idx < self.tickets.len() {
+            self.open_ticket_idx = Some(idx);
+        }
+    }
+
+    pub fn open_ticket_by_id(&mut self, id_or_slug: &str) -> bool {
+        let norm = id_or_slug.trim().trim_start_matches('#');
+        if let Some(idx) = self
+            .tickets
+            .iter()
+            .position(|t| t.id.trim_start_matches('#') == norm)
+        {
+            self.open_ticket_idx = Some(idx);
+            return true;
+        }
+        false
+    }
+
+    pub fn close_ticket(&mut self) {
+        self.open_ticket_idx = None;
+    }
+
+    pub fn select_artifact(&mut self, idx: usize) {
+        if idx < self.artifacts.len() {
+            self.preview_artifact_idx = if self.preview_artifact_idx == Some(idx) {
+                None
+            } else {
+                Some(idx)
+            };
+        }
+    }
+
+    pub fn clear_artifact_preview(&mut self) {
+        self.preview_artifact_idx = None;
+    }
+
+    /// Appends the full Variant `#16` `316px` Right Panel scene (`.v16-frame`, `PxIcon` tabs,
+    /// `0xProto` text, biome status pips, Speak Floating Pill + 4 transcripts, Files + preview,
+    /// or tab-less Contextual Agent mode) to `scene` and `hit_rects`.
     // Why: public signature fixed by Wave B/C (#64/#65) layout bounds + scene/hit_rects sinks (8 args).
     #[allow(clippy::too_many_arguments)]
     pub fn append_right_panel_scene(
@@ -160,121 +309,105 @@ impl RightPanelState {
         if inner_w < 24.0 || height < 64.0 {
             return;
         }
-        let border_w = t.border_px.max(1.0);
-
-        let panel_quad = SceneQuad::new("right_panel", "panel", x, y, width, height, t.panel)
-            .with_border(t.border, border_w)
-            .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha);
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let panel_border = if self.is_focused { t.accent } else { t.border };
+        let panel_quad = SceneQuad::v16_frame(
+            "right_panel",
+            Rect::new(x, y, width, height),
+            t.panel,
+            panel_border,
+            is_fun,
+        )
+        .with_z_layer(Z_PANEL);
         hit_rects.push(panel_quad.to_layout_rect());
         scene.push_quad(panel_quad);
 
-        // 3 uppercase tab buttons: Tickets / Speak / Files
-        let tab_gap = 5.0;
+        if let Some(agent) = &self.ctx_agent {
+            let mut sink = SceneSink {
+                theme,
+                scene,
+                hit_rects,
+            };
+            self.append_contextual_agent(
+                agent,
+                Rect::new(x + pad, y + pad, inner_w, (height - pad * 2.0).max(24.0)),
+                &mut sink,
+            );
+            return;
+        }
+
+        // Top 3 mixed-case tab buttons with real 10x10 PxIcons: Tickets / Speak / Files
+        let tab_gap = 4.0;
         let tab_w = ((inner_w - tab_gap * 2.0) / 3.0).max(16.0);
         let tab_h = 26.0;
         let tab_y = y + pad;
+        let inactive_bg = card_bg(theme);
         let tabs = [
-            (RightPanelTab::Tickets, "right_tab_tickets", "TICKETS"),
-            (RightPanelTab::Speak, "right_tab_speak", "SPEAK"),
-            (RightPanelTab::Files, "right_tab_files", "FILES"),
+            (
+                RightPanelTab::Tickets,
+                "right_tab_tickets",
+                "Tickets",
+                PxIcon::Ticket,
+            ),
+            (
+                RightPanelTab::Speak,
+                "right_tab_speak",
+                "Speak",
+                PxIcon::Mic,
+            ),
+            (
+                RightPanelTab::Files,
+                "right_tab_files",
+                "Files",
+                PxIcon::Files,
+            ),
         ];
-        for (idx, (tab, rect_id, label)) in tabs.iter().enumerate() {
+        for (idx, (tab, rect_id, label, icon)) in tabs.iter().enumerate() {
             let tx = x + pad + (idx as f64) * (tab_w + tab_gap);
             let is_active = self.active_tab == *tab;
-            let tab_quad = SceneQuad::new(
-                *rect_id,
-                "right_panel_tab",
-                tx,
-                tab_y,
-                tab_w,
-                tab_h,
-                if is_active { t.panel_2 } else { t.surface },
-            )
-            .with_border(if is_active { t.accent } else { t.border }, border_w);
+            let is_hovered = self.hovered_id.as_deref() == Some(*rect_id);
+            let fg = if is_active { t.accent } else { t.muted };
+            let border = if is_active || is_hovered {
+                t.accent
+            } else {
+                t.border
+            };
+            let bg = if is_active { t.panel_2 } else { inactive_bg };
+            let tab_quad = SceneQuad::new(*rect_id, "right_panel_tab", tx, tab_y, tab_w, tab_h, bg)
+                .with_border(border, 2.0)
+                .with_z_layer(Z_PANEL);
             hit_rects.push(tab_quad.to_layout_rect());
             scene.push_quad(tab_quad);
-            if is_active {
-                scene.push_quad(SceneQuad::new(
-                    format!("{rect_id}_top_bar"),
-                    "decoration",
-                    tx,
-                    tab_y,
-                    tab_w,
-                    2.0,
-                    t.accent,
-                ));
-                scene.push_quad(SceneQuad::new(
-                    format!("{rect_id}_bottom_bar"),
-                    "decoration",
-                    tx,
-                    tab_y + tab_h - 2.0,
-                    tab_w,
-                    2.0,
-                    t.accent,
-                ));
-            }
+
+            let icon_sz = 10.0;
+            let text_w_est = (label.len() as f64) * 5.8;
+            let content_w = (icon_sz + 4.0 + text_w_est).min((tab_w - 6.0).max(10.0));
+            let content_x = (tx + (tab_w - content_w) * 0.5).max(tx + 3.0);
+            push_px_icon_themed(
+                scene,
+                theme.mode,
+                &format!("{rect_id}_icon"),
+                *icon,
+                Rect::new(content_x, tab_y + (tab_h - icon_sz) * 0.5, icon_sz, icon_sz),
+                Some(fg),
+                Z_PANEL,
+            );
             scene.push_text(SceneText {
                 id: format!("{rect_id}_label"),
-                x: tx + 2.0,
+                x: content_x + icon_sz + 4.0,
                 y: tab_y + 2.0,
-                width: (tab_w - 4.0).max(8.0),
+                width: (tx + tab_w - (content_x + icon_sz + 6.0)).max(8.0),
                 height: tab_h - 4.0,
                 text: (*label).to_owned(),
                 font_size: 9.5,
                 bold: true,
-                color: if is_active { t.accent } else { t.muted },
-                align: TextAlign::Center,
-                z_layer: crate::render_target::Z_PANEL,
+                color: fg,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
             });
         }
 
-        // Section header
-        let hdr_y = tab_y + tab_h + 8.0;
-        let (sec_title, sec_count) = match self.active_tab {
-            RightPanelTab::Tickets => ("ACTIVE TICKETS", format!("{} items", self.tickets.len())),
-            RightPanelTab::Speak => ("OWO SPEAK", format!("{} recent", self.dictations.len())),
-            RightPanelTab::Files => (
-                "WORKSPACE ARTIFACTS",
-                format!("{} files", self.artifacts.len()),
-            ),
-        };
-        scene.push_text(SceneText {
-            id: "right_section_title".into(),
-            x: x + pad + 2.0,
-            y: hdr_y,
-            width: inner_w * 0.65,
-            height: 16.0,
-            text: sec_title.to_owned(),
-            font_size: 9.5,
-            bold: true,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
-        });
-        scene.push_text(SceneText {
-            id: "right_section_count".into(),
-            x: x + pad + inner_w * 0.65,
-            y: hdr_y,
-            width: inner_w * 0.35 - 2.0,
-            height: 16.0,
-            text: sec_count,
-            font_size: 9.5,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Right,
-            z_layer: crate::render_target::Z_PANEL,
-        });
-        scene.push_quad(SceneQuad::new(
-            "right_section_divider",
-            "decoration",
-            x + pad,
-            hdr_y + 18.0,
-            inner_w,
-            1.0,
-            t.border,
-        ));
-
-        let body_y = hdr_y + 24.0;
+        let body_top = tab_y + tab_h + 8.0;
         let max_y = y + height - pad;
         let mut sink = SceneSink {
             theme,
@@ -283,14 +416,278 @@ impl RightPanelState {
         };
         match self.active_tab {
             RightPanelTab::Tickets => {
-                self.append_tickets_tab(x + pad, body_y, inner_w, max_y, &mut sink);
+                let next_y = append_section_header(
+                    &mut sink,
+                    "right_section",
+                    x + pad,
+                    body_top,
+                    inner_w,
+                    "ACTIVE TICKETS",
+                    &format!("{} ITEMS", self.tickets.len()),
+                );
+                self.append_tickets_tab(x + pad, next_y, inner_w, max_y, &mut sink);
             }
             RightPanelTab::Speak => {
-                self.append_speak_tab(x + pad, body_y, inner_w, max_y, &mut sink);
+                self.append_speak_tab(x + pad, body_top, inner_w, max_y, &mut sink);
             }
             RightPanelTab::Files => {
-                self.append_files_tab(x + pad, body_y, inner_w, max_y, &mut sink);
+                let next_y = append_section_header(
+                    &mut sink,
+                    "right_section",
+                    x + pad,
+                    body_top,
+                    inner_w,
+                    "WORKSPACE ARTIFACTS",
+                    &format!("{} FILES", self.artifacts.len()),
+                );
+                self.append_files_tab(x + pad, next_y, inner_w, max_y, &mut sink);
             }
+        }
+    }
+
+    /// Appends the centered `520px` Ticket Detail Modal (`24-modal-ticket-detail.png`) at
+    /// `Z_MODAL_SCRIM` / `Z_MODAL` with Fun-mode `biome_art::append_modal_ornaments` at
+    /// `Z_MODAL_ORNAMENT` whenever [`Self::open_ticket_idx`] references a valid ticket.
+    pub fn append_ticket_detail_modal(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let Some(ticket) = self.open_ticket_idx.and_then(|i| self.tickets.get(i)) else {
+            return;
+        };
+        if !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w < 120.0
+            || viewport_h < 120.0
+        {
+            return;
+        }
+        let t = &theme.tokens;
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let modal_w = (viewport_w * 0.92).min(520.0).min(viewport_w);
+        if modal_w < 120.0 {
+            return;
+        }
+
+        let body_max_chars = ((modal_w - 32.0) / 7.0).floor().max(18.0) as usize;
+        let body_lines = wrap_text_lines(&ticket.body, body_max_chars, 5);
+        let body_text_h = (body_lines.len().max(1) as f64) * 18.0;
+        let desired_h = (38.0 + 12.0 + 22.0 + 12.0 + body_text_h + 14.0 + 28.0 + 14.0).max(176.0);
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(120.0));
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
+
+        let scrim_quad = SceneQuad::new(
+            "ticket_modal_scrim",
+            "scrim",
+            0.0,
+            0.0,
+            viewport_w,
+            viewport_h,
+            modal_scrim_color(theme),
+        )
+        .with_z_layer(Z_MODAL_SCRIM);
+        hit_rects.push(scrim_quad.to_layout_rect());
+        scene.push_quad(scrim_quad);
+
+        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_quad = SceneQuad::v16_frame(
+            "ticket_detail_modal",
+            modal_rect,
+            t.panel,
+            modal_border,
+            is_fun,
+        )
+        .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(modal_quad.to_layout_rect());
+        scene.push_quad(modal_quad);
+
+        // Header bar: 12x12 PxIcon::Ticket + uppercase "#ID TITLE" + 26x26 PxIcon::Close
+        let hdr_h = 38.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "ticket_modal_header",
+                "decoration",
+                mx + 2.0,
+                my + 2.0,
+                (modal_w - 4.0).max(12.0),
+                hdr_h,
+                t.panel_2,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "ticket_modal_header_rule",
+                "decoration",
+                mx + 2.0,
+                my + hdr_h + 1.0,
+                (modal_w - 4.0).max(12.0),
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "ticket_modal_title_icon",
+            PxIcon::Ticket,
+            Rect::new(mx + 14.0, my + 14.0, 12.0, 12.0),
+            Some(t.accent),
+            Z_MODAL,
+        );
+        let hdr_title = format!("{} {}", ticket.id, ticket.title).to_ascii_uppercase();
+        scene.push_text(SceneText {
+            id: "ticket_modal_title".into(),
+            x: mx + 32.0,
+            y: my + 10.0,
+            width: (modal_w - 76.0).max(32.0),
+            height: 20.0,
+            text: hdr_title,
+            font_size: 11.0,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
+        let close_quad = SceneQuad::new(
+            "ticket_modal_close",
+            "modal_close",
+            close_x,
+            close_y,
+            26.0,
+            26.0,
+            pill_bg(theme),
+        )
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(close_quad.to_layout_rect());
+        scene.push_quad(close_quad);
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "ticket_modal_close_icon",
+            PxIcon::Close,
+            Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
+            Some(t.text),
+            Z_MODAL,
+        );
+
+        // Body: repo pill + status badge pill + body text + Open on GitHub CTA
+        let bx = mx + 14.0;
+        let mut cy = my + hdr_h + 14.0;
+        let repo_label = if ticket.repo.is_empty() {
+            "OwO-Workshop/owo-spec"
+        } else {
+            &ticket.repo
+        };
+        let repo_w = (repo_label.len() as f64 * 6.0 + 14.0)
+            .clamp(60.0, 220.0)
+            .min((modal_w - 110.0).max(60.0));
+        let status_raw = ticket.status.trim();
+        let status_w = (status_raw.len() as f64 * 6.0 + 14.0).clamp(36.0, 108.0);
+        let mut modal_sink = SceneSink {
+            theme,
+            scene,
+            hit_rects,
+        };
+        push_pill_at_z(
+            &mut modal_sink,
+            ["ticket_modal_repo_pill", "ticket_modal_repo_txt"],
+            [bx, cy, repo_w, 19.0],
+            repo_label,
+            [t.muted, t.border],
+            Z_MODAL,
+        );
+        push_pill_at_z(
+            &mut modal_sink,
+            ["ticket_modal_status_pill", "ticket_modal_status_txt"],
+            [bx + repo_w + 6.0, cy, status_w, 19.0],
+            status_raw,
+            [t.muted, t.border],
+            Z_MODAL,
+        );
+        cy += 30.0;
+
+        for (li, line) in body_lines.into_iter().enumerate() {
+            if cy + 16.0 > my + modal_h - 42.0 {
+                break;
+            }
+            scene.push_text(SceneText {
+                id: format!("ticket_modal_body_{li}"),
+                x: bx,
+                y: cy,
+                width: (modal_w - 28.0).max(40.0),
+                height: 18.0,
+                text: line,
+                font_size: 11.5,
+                bold: false,
+                color: t.text,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            cy += 18.0;
+        }
+
+        let cta_w = 136.0_f64.min((modal_w - 28.0).max(80.0));
+        let cta_h = 28.0;
+        let cta_x = mx + modal_w - 14.0 - cta_w;
+        let cta_y = (my + modal_h - 14.0 - cta_h).max(cy + 6.0);
+        let cta_fg = contrast_on_accent(theme);
+        let cta_quad = SceneQuad::new(
+            "ticket_modal_open_github",
+            "modal_action",
+            cta_x,
+            cta_y,
+            cta_w,
+            cta_h,
+            t.accent,
+        )
+        .with_border(t.accent, 2.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(cta_quad.to_layout_rect());
+        scene.push_quad(cta_quad);
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "ticket_modal_open_github_icon",
+            PxIcon::Insert,
+            Rect::new(cta_x + 10.0, cta_y + 8.5, 11.0, 11.0),
+            Some(cta_fg),
+            Z_MODAL,
+        );
+        scene.push_text(SceneText {
+            id: "ticket_modal_open_github_txt".into(),
+            x: cta_x + 24.0,
+            y: cta_y + 4.0,
+            width: (cta_w - 30.0).max(20.0),
+            height: 20.0,
+            text: "Open on GitHub".into(),
+            font_size: 10.5,
+            bold: true,
+            color: cta_fg,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+
+        if is_fun {
+            biome_art::append_modal_ornaments(
+                scene,
+                &theme.palette_id,
+                modal_rect,
+                scene.frame_time_ms,
+                self.reduce_motion,
+            );
         }
     }
 
@@ -303,98 +700,133 @@ impl RightPanelState {
         sink: &mut SceneSink<'_>,
     ) {
         let theme = sink.theme;
-        let scene = &mut sink.scene;
-        let hit_rects = &mut sink.hit_rects;
         let t = &theme.tokens;
-        let border_w = t.border_px.max(1.5);
-        let card_h = 62.0;
-        let max_chars = ((inner_w - 18.0) / 6.8).floor().max(12.0) as usize;
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let max_chars = ((inner_w - 18.0) / 6.7).floor().max(12.0) as usize;
 
-        for ticket in &self.tickets {
+        for (idx, ticket) in self.tickets.iter().enumerate() {
+            let lines = wrap_text_lines(&ticket.title, max_chars, 2);
+            let card_h = 34.0 + (lines.len().max(1) as f64) * 16.0 + 6.0;
             if row_y + card_h > max_y {
                 break;
             }
             let slug = ticket.id.trim_start_matches('#');
             let rect_id = format!("right_ticket_{slug}");
-            let card = SceneQuad::new(
-                &rect_id,
-                "panel_item",
-                rx,
-                row_y,
-                inner_w,
-                card_h,
-                t.surface,
-            )
-            .with_border(t.border, border_w);
-            hit_rects.push(card.to_layout_rect());
-            scene.push_quad(card);
+            let is_kb = self.focused_item_idx == Some(idx);
+            let is_hov = self.hovered_id.as_deref() == Some(rect_id.as_str());
+            let bg = if is_hov || is_kb {
+                t.panel_2
+            } else {
+                card_bg(theme)
+            };
+            let border = if is_kb || is_hov { t.accent } else { t.border };
 
-            // Ticket ID
-            scene.push_text(SceneText {
+            if is_kb {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("{rect_id}_kb_glow"),
+                        "glow",
+                        rx - 2.0,
+                        row_y - 2.0,
+                        inner_w + 4.0,
+                        card_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+
+            let card = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, card_h, bg)
+                .with_border(border, 2.0)
+                .with_z_layer(Z_PANEL);
+            sink.hit_rects.push(card.to_layout_rect());
+            sink.scene.push_quad(card);
+
+            // Top row left: 10x10 PxIcon::Ticket + #id
+            push_px_icon_themed(
+                sink.scene,
+                theme.mode,
+                &format!("{rect_id}_icon"),
+                PxIcon::Ticket,
+                Rect::new(rx + 9.0, row_y + 10.0, 10.0, 10.0),
+                Some(t.muted),
+                Z_PANEL,
+            );
+            sink.scene.push_text(SceneText {
                 id: format!("{rect_id}_id"),
-                x: rx + 9.0,
-                y: row_y + 6.0,
+                x: rx + 23.0,
+                y: row_y + 7.0,
                 width: 72.0,
                 height: 16.0,
                 text: ticket.id.clone(),
                 font_size: 10.0,
-                bold: true,
+                bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                z_layer: Z_PANEL,
             });
 
-            // Status pill + colored status pip
-            let (status_label, pip_color) = ticket_status_style(&ticket.status, theme);
-            let max_pill_w = (inner_w - 30.0).max(20.0);
-            let pill_w = (status_label.len() as f64 * 5.8 + 14.0)
-                .clamp(20.0, 92.0)
+            // Top row right: raw lowercase status pill + 8x8 biome-native pixel status pip
+            let (raw_status, pip_kind, pip_color) = ticket_status_meta(&ticket.status, theme);
+            let max_pill_w = (inner_w - 38.0).max(20.0);
+            let pill_w = (raw_status.len() as f64 * 5.6 + 12.0)
+                .clamp(24.0, 96.0)
                 .min(max_pill_w);
-            let pip_x = rx + inner_w - 16.0;
-            let pill_x = (pip_x - 6.0 - pill_w).max(rx + 8.0);
-            let mut local_sink = SceneSink {
-                theme,
-                scene,
-                hit_rects,
-            };
-            push_pill(
-                &mut local_sink,
-                format!("{rect_id}_status_pill"),
-                format!("{rect_id}_status_txt"),
-                [pill_x, row_y + 6.0, pill_w, 16.0],
-                status_label,
-                pip_color,
-                t.border,
+            let pip_sz = if is_fun { 9.0 } else { 7.0 };
+            let pip_x = rx + inner_w - 9.0 - pip_sz;
+            let pill_x = (pip_x - 6.0 - pill_w).max(rx + 24.0);
+            let pill_id = format!("{rect_id}_status_pill");
+            let pill_txt_id = format!("{rect_id}_status_txt");
+            push_pill_at_z(
+                sink,
+                [pill_id.as_str(), pill_txt_id.as_str()],
+                [pill_x, row_y + 7.0, pill_w, 16.0],
+                raw_status,
+                [t.muted, t.border],
+                Z_PANEL,
             );
-            scene.push_quad(SceneQuad::new(
-                format!("{rect_id}_pip"),
-                "decoration",
-                pip_x,
-                row_y + 10.0,
-                7.0,
-                7.0,
-                pip_color,
-            ));
+            if is_fun {
+                sink.scene.push_sprite(status_pip_sprite(
+                    &format!("{rect_id}_pip"),
+                    &theme.palette_id,
+                    pip_kind,
+                    Rect::new(pip_x, row_y + 10.5, pip_sz, pip_sz),
+                    pip_color,
+                    Z_PANEL,
+                ));
+            } else {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("{rect_id}_pip"),
+                        "decoration",
+                        pip_x,
+                        row_y + 11.5,
+                        pip_sz,
+                        pip_sz,
+                        pip_color,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
 
-            // Wrapped title lines (up to 2 lines)
-            let lines = wrap_text_lines(&ticket.title, max_chars, 2);
+            // Bold title lines
             for (li, line) in lines.into_iter().enumerate() {
-                scene.push_text(SceneText {
+                sink.scene.push_text(SceneText {
                     id: format!("{rect_id}_title_{li}"),
                     x: rx + 9.0,
-                    y: row_y + 24.0 + (li as f64) * 16.0,
+                    y: row_y + 28.0 + (li as f64) * 16.0,
                     width: (inner_w - 18.0).max(16.0),
                     height: 16.0,
                     text: line,
-                    font_size: 10.5,
+                    font_size: 11.0,
                     bold: true,
                     color: t.text,
                     align: TextAlign::Left,
-                    z_layer: crate::render_target::Z_PANEL,
+                    z_layer: Z_PANEL,
                 });
             }
 
-            row_y += card_h + 7.0;
+            row_y += card_h + 6.0;
         }
     }
 
@@ -407,199 +839,369 @@ impl RightPanelState {
         sink: &mut SceneSink<'_>,
     ) {
         let theme = sink.theme;
-        let scene = &mut sink.scene;
-        let hit_rects = &mut sink.hit_rects;
         let t = &theme.tokens;
-        let border_w = t.border_px.max(1.5);
+        let is_fun = theme.mode == DisplayMode::Fun;
 
-        // Live Speak status pill card
-        let pill_h = 36.0;
-        if row_y + pill_h <= max_y {
+        // Section 1: OWO SPEAK FLOATING PILL | PIXEL-BIOME (or CLEAN-STUDIO)
+        let mode_tag = if is_fun {
+            "PIXEL-BIOME"
+        } else {
+            "CLEAN-STUDIO"
+        };
+        row_y = append_section_header(
+            sink,
+            "right_speak_pill_sec",
+            rx,
+            row_y,
+            inner_w,
+            "OWO SPEAK FLOATING PILL",
+            mode_tag,
+        );
+
+        let stage_h = 58.0;
+        if row_y + stage_h <= max_y {
             let active = self.speak_status.is_active();
-            if active {
-                scene.push_quad(
-                    SceneQuad::new(
-                        "right_speak_glow",
-                        "glow",
-                        rx - 2.0,
-                        row_y - 2.0,
-                        inner_w + 4.0,
-                        pill_h + 4.0,
-                        t.glow,
-                    )
-                    .with_radius(2.0),
-                );
-            }
-            scene.push_quad(
+            sink.scene.push_quad(
                 SceneQuad::new(
-                    "right_speak_status_card",
+                    "right_speak_pill_stage",
                     "decoration",
                     rx,
                     row_y,
                     inner_w,
-                    pill_h,
-                    if active { t.panel_2 } else { t.surface },
+                    stage_h,
+                    stage_bg(theme),
                 )
-                .with_border(if active { t.accent } else { t.border }, border_w),
+                .with_border(t.border_hi, 1.0)
+                .with_z_layer(Z_PANEL),
             );
-            let status_color = match self.speak_status {
-                SpeakStatus::Idle => t.idle,
-                SpeakStatus::Listening => t.accent,
-                SpeakStatus::Transcribing => t.warn,
+
+            let pill_w = (inner_w - 28.0).clamp(120.0, 238.0);
+            let pill_h = 38.0;
+            let px = rx + ((inner_w - pill_w) * 0.5).floor();
+            let py = row_y + ((stage_h - pill_h) * 0.5).floor();
+
+            if active {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "right_speak_glow",
+                        "glow",
+                        px - 3.0,
+                        py - 3.0,
+                        pill_w + 6.0,
+                        pill_h + 6.0,
+                        t.glow,
+                    )
+                    .with_radius(if is_fun { 0.0 } else { 19.0 })
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+
+            let pill_quad = if is_fun {
+                SceneQuad::new(
+                    "right_speak_pill_card",
+                    "decoration",
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    t.panel_2,
+                )
+                .with_border(t.accent, 2.0)
+                .with_shadow(4.0, 4.0, 165)
+                .with_z_layer(Z_PANEL)
+            } else {
+                SceneQuad::new(
+                    "right_speak_pill_card",
+                    "decoration",
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    t.panel,
+                )
+                .with_border(if active { t.accent } else { t.border_hi }, 1.0)
+                .with_radius(19.0)
+                .with_shadow(0.0, 2.0, 56)
+                .with_z_layer(Z_PANEL)
             };
-            scene.push_quad(SceneQuad::new(
-                "right_speak_status_pip",
-                "decoration",
-                rx + 10.0,
-                row_y + 14.0,
-                8.0,
-                8.0,
-                status_color,
-            ));
-            scene.push_text(SceneText {
-                id: "right_speak_label".into(),
-                x: rx + 24.0,
-                y: row_y + 9.0,
-                width: 110.0,
-                height: 18.0,
-                text: "OWO SPEAK".into(),
-                font_size: 10.0,
+            sink.scene.push_quad(pill_quad);
+
+            // Left icon/buddy inside Floating Pill
+            let wave_x = if is_fun {
+                let pose = if active {
+                    BuddyPose::Waving
+                } else {
+                    BuddyPose::Typing
+                };
+                let frame_idx = if self.reduce_motion {
+                    0
+                } else {
+                    ((sink.scene.frame_time_ms / 180) % 8) as u32
+                };
+                BuddyCatalog::global().push_buddy_composite(
+                    sink.scene,
+                    "right_speak_pill_buddy",
+                    &self.speak_buddy_id,
+                    (pose, frame_idx),
+                    Rect::new(px + 10.0, py + 7.0, 24.0, 24.0),
+                    BuddyStyle {
+                        hat: BuddyHat::Auto,
+                        accessory: BuddyAccessory::None,
+                        badge: BuddyBadge::None,
+                        biome_id: &theme.palette_id,
+                        flip_x: false,
+                        z_layer: Z_PANEL,
+                    },
+                );
+                px + 42.0
+            } else {
+                let dot_color = match self.speak_status {
+                    SpeakStatus::Idle => t.ok,
+                    SpeakStatus::Listening => t.accent,
+                    SpeakStatus::Transcribing => t.warn,
+                };
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "right_speak_status_dot",
+                        "decoration",
+                        px + 12.0,
+                        py + 16.0,
+                        6.0,
+                        6.0,
+                        dot_color,
+                    )
+                    .with_radius(3.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                push_px_icon_themed(
+                    sink.scene,
+                    theme.mode,
+                    "right_speak_pill_mic",
+                    PxIcon::Mic,
+                    Rect::new(px + 22.0, py + 13.5, 11.0, 11.0),
+                    Some(t.accent),
+                    Z_PANEL,
+                );
+                px + 39.0
+            };
+
+            // 8-bar pixel waveform
+            let max_bar_h = 16.0;
+            let bar_base_y = py + pill_h - 10.0;
+            for (bi, &raw_amp) in self.speak_bars.iter().enumerate() {
+                let eff_amp = if active {
+                    if self.reduce_motion {
+                        raw_amp.clamp(25, 95)
+                    } else {
+                        let phase = ((sink.scene.frame_time_ms / 210) as usize + bi * 3) % 8;
+                        let wave = [34u8, 68, 92, 54, 86, 62, 40, 74][phase];
+                        ((u16::from(raw_amp) + u16::from(wave)) / 2).clamp(22, 100) as u8
+                    }
+                } else {
+                    20
+                };
+                let bh = (max_bar_h * (f64::from(eff_amp) / 100.0)).clamp(3.0, max_bar_h);
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("right_speak_wave_bar_{bi}"),
+                        "decoration",
+                        wave_x + (bi as f64) * 5.0,
+                        bar_base_y - bh,
+                        3.0,
+                        bh,
+                        t.accent,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+
+            // Stacked Speak status headline + biome/encryption subtitle
+            let txt_x = wave_x + 44.0;
+            let txt_w = (px + pill_w - txt_x - 8.0).max(40.0);
+            let headline = match self.speak_status {
+                SpeakStatus::Idle => "SPEAK READY",
+                SpeakStatus::Listening => "SPEAK LIVE",
+                SpeakStatus::Transcribing => "TRANSCRIBING",
+            };
+            let enc_tag = if self.speak_encrypted {
+                ".owoe · keychain"
+            } else {
+                "0600 · local"
+            };
+            let subtitle = format!("{} · {}", theme.short_label, enc_tag);
+            sink.scene.push_text(SceneText {
+                id: "right_speak_pill_headline".into(),
+                x: txt_x,
+                y: py + 5.0,
+                width: txt_w,
+                height: 14.0,
+                text: headline.into(),
+                font_size: 10.5,
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                z_layer: Z_PANEL,
             });
-            let badge_txt = self.speak_status.label();
-            let max_badge_w = (inner_w - 24.0).max(24.0);
-            let badge_w = (badge_txt.len() as f64 * 6.2 + 14.0)
-                .clamp(24.0, 108.0)
-                .min(max_badge_w);
-            let badge_x = (rx + inner_w - 8.0 - badge_w).max(rx + 8.0);
-            scene.push_quad(
-                SceneQuad::new(
-                    "right_speak_pill",
-                    "decoration",
-                    badge_x,
-                    row_y + 8.0,
-                    badge_w,
-                    20.0,
-                    t.panel,
-                )
-                .with_border(if active { t.accent } else { t.border }, 1.0),
-            );
-            scene.push_text(SceneText {
-                id: "right_speak_pill_txt".into(),
-                x: badge_x + 2.0,
-                y: row_y + 9.0,
-                width: (badge_w - 4.0).max(8.0),
-                height: 18.0,
-                text: badge_txt.to_owned(),
-                font_size: 9.0,
-                bold: true,
-                color: status_color,
-                align: TextAlign::Center,
-                z_layer: crate::render_target::Z_PANEL,
+            sink.scene.push_text(SceneText {
+                id: "right_speak_pill_sub".into(),
+                x: txt_x,
+                y: py + 20.0,
+                width: txt_w,
+                height: 12.0,
+                text: subtitle,
+                font_size: 8.5,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
             });
-            row_y += pill_h + 8.0;
+
+            row_y += stage_h + 10.0;
         }
 
-        // Dictation cards with timestamp, duration pill, transcript, and Insert into Terminal button
-        let card_h = 94.0;
-        let max_chars = ((inner_w - 18.0) / 6.5).floor().max(12.0) as usize;
+        // Section 2: OWO SPEAK TRANSCRIPTS | N RECENT
+        row_y = append_section_header(
+            sink,
+            "right_speak_list_sec",
+            rx,
+            row_y,
+            inner_w,
+            "OWO SPEAK TRANSCRIPTS",
+            &format!("{} RECENT", self.dictations.len()),
+        );
+
+        let max_chars = ((inner_w - 18.0) / 6.6).floor().max(12.0) as usize;
         for (idx, dict) in self.dictations.iter().enumerate() {
+            let lines = wrap_multiline_text(&dict.text, max_chars, 4);
+            let text_h = (lines.len().max(1) as f64) * 15.0;
+            let card_h = 26.0 + text_h + 32.0;
             if row_y + card_h > max_y {
                 break;
             }
             let card_id = format!("right_dict_{idx}");
-            scene.push_quad(
-                SceneQuad::new(
-                    &card_id,
-                    "panel_item",
-                    rx,
-                    row_y,
-                    inner_w,
-                    card_h,
-                    t.surface,
-                )
-                .with_border(t.border, border_w),
+            let is_kb = self.focused_item_idx == Some(idx);
+            let card_quad = SceneQuad::new(
+                &card_id,
+                "panel_item",
+                rx,
+                row_y,
+                inner_w,
+                card_h,
+                card_bg(theme),
+            )
+            .with_border(if is_kb { t.accent } else { t.border }, 2.0)
+            .with_z_layer(Z_PANEL);
+            sink.scene.push_quad(card_quad);
+
+            // Meta row: 10x10 PxIcon::Mic + relative time left, duration pill right
+            push_px_icon_themed(
+                sink.scene,
+                theme.mode,
+                &format!("{card_id}_mic"),
+                PxIcon::Mic,
+                Rect::new(rx + 9.0, row_y + 9.0, 10.0, 10.0),
+                Some(t.muted),
+                Z_PANEL,
             );
-            scene.push_text(SceneText {
+            sink.scene.push_text(SceneText {
                 id: format!("{card_id}_time"),
-                x: rx + 9.0,
-                y: row_y + 6.0,
-                width: inner_w * 0.6,
+                x: rx + 23.0,
+                y: row_y + 7.0,
+                width: inner_w * 0.52,
                 height: 15.0,
                 text: dict.time_label.clone(),
                 font_size: 9.5,
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                z_layer: Z_PANEL,
             });
+
             let max_dur_w = (inner_w - 24.0).max(20.0);
-            let dur_w = (dict.duration_label.len() as f64 * 6.0 + 12.0)
-                .clamp(20.0, 72.0)
+            let dur_w = (dict.duration_label.len() as f64 * 5.8 + 12.0)
+                .clamp(22.0, 68.0)
                 .min(max_dur_w);
             let dur_x = (rx + inner_w - 9.0 - dur_w).max(rx + 9.0);
-            let mut dur_sink = SceneSink {
-                theme,
-                scene,
-                hit_rects,
-            };
-            push_pill(
-                &mut dur_sink,
-                format!("{card_id}_dur_pill"),
-                format!("{card_id}_dur_txt"),
-                [dur_x, row_y + 6.0, dur_w, 15.0],
+            let dur_id = format!("{card_id}_dur_pill");
+            let dur_txt_id = format!("{card_id}_dur_txt");
+            push_pill_at_z(
+                sink,
+                [dur_id.as_str(), dur_txt_id.as_str()],
+                [dur_x, row_y + 6.0, dur_w, 16.0],
                 &dict.duration_label,
-                t.text,
-                t.border,
+                [t.muted, t.border],
+                Z_PANEL,
             );
 
-            let lines = wrap_text_lines(&dict.text, max_chars, 2);
+            // Multi-line transcript text (preserving explicit newlines)
+            let mut ty = row_y + 25.0;
             for (li, line) in lines.into_iter().enumerate() {
-                scene.push_text(SceneText {
+                sink.scene.push_text(SceneText {
                     id: format!("{card_id}_txt_{li}"),
                     x: rx + 9.0,
-                    y: row_y + 24.0 + (li as f64) * 16.0,
+                    y: ty,
                     width: (inner_w - 18.0).max(16.0),
-                    height: 16.0,
+                    height: 15.0,
                     text: line,
-                    font_size: 10.0,
+                    font_size: 10.5,
                     bold: false,
                     color: t.text,
                     align: TextAlign::Left,
-                    z_layer: crate::render_target::Z_PANEL,
+                    z_layer: Z_PANEL,
                 });
+                ty += 15.0;
             }
 
-            let btn_id = format!("right_speak_insert_{idx}");
-            let btn_w = 166.0_f64.min((inner_w - 18.0).max(16.0));
-            let btn_y = row_y + card_h - 28.0;
+            // Amber-bordered [← Insert into Terminal] button with hit target `speak_insert_<idx>`
+            let btn_id = format!("speak_insert_{idx}");
+            let btn_w = 160.0_f64.min((inner_w - 18.0).max(24.0));
+            let btn_h = 22.0;
+            let btn_y = row_y + card_h - btn_h - 7.0;
+            let btn_hov = self.hovered_id.as_deref() == Some(btn_id.as_str());
+            let btn_fg = if btn_hov {
+                contrast_on_accent(theme)
+            } else {
+                t.accent
+            };
             let btn = SceneQuad::new(
                 &btn_id,
                 "panel_button",
                 rx + 9.0,
                 btn_y,
                 btn_w,
-                21.0,
-                t.panel_2,
+                btn_h,
+                if btn_hov { t.accent } else { t.panel_2 },
             )
-            .with_border(t.accent, 1.0);
-            hit_rects.push(btn.to_layout_rect());
-            scene.push_quad(btn);
-            scene.push_text(SceneText {
+            .with_border(t.accent, 1.0)
+            .with_z_layer(Z_PANEL);
+            let btn_rect = btn.to_layout_rect();
+            // Emit `speak_insert_<idx>` plus trailing `right_speak_insert_<idx>` alias for shell.rs reverse hit-test.
+            let mut compat_rect = btn_rect.clone();
+            compat_rect.id = format!("right_speak_insert_{idx}");
+            sink.hit_rects.push(btn_rect);
+            sink.hit_rects.push(compat_rect);
+            sink.scene.push_quad(btn);
+            push_px_icon_themed(
+                sink.scene,
+                theme.mode,
+                &format!("{btn_id}_icon"),
+                PxIcon::Insert,
+                Rect::new(rx + 16.0, btn_y + 5.5, 11.0, 11.0),
+                Some(btn_fg),
+                Z_PANEL,
+            );
+            sink.scene.push_text(SceneText {
                 id: format!("{btn_id}_txt"),
-                x: rx + 13.0,
-                y: btn_y + 2.0,
-                width: (btn_w - 8.0).max(20.0),
-                height: 17.0,
+                x: rx + 31.0,
+                y: btn_y + 3.0,
+                width: (btn_w - 36.0).max(20.0),
+                height: 16.0,
                 text: "Insert into Terminal".into(),
                 font_size: 9.5,
                 bold: true,
-                color: t.accent,
-                align: TextAlign::Center,
-                z_layer: crate::render_target::Z_PANEL,
+                color: btn_fg,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
             });
 
             row_y += card_h + 7.0;
@@ -615,74 +1217,355 @@ impl RightPanelState {
         sink: &mut SceneSink<'_>,
     ) {
         let theme = sink.theme;
-        let scene = &mut sink.scene;
-        let hit_rects = &mut sink.hit_rects;
         let t = &theme.tokens;
-        let border_w = t.border_px.max(1.5);
-        let row_h = 52.0;
 
         for (idx, art) in self.artifacts.iter().enumerate() {
+            let kind_w = (art.kind.len() as f64 * 5.4 + 12.0).clamp(32.0, 88.0);
+            let ts_w = (art.updated_label.len() as f64 * 5.4 + 12.0).clamp(36.0, 68.0);
+            let badges_w = kind_w + ts_w + 5.0;
+            let title_avail = (inner_w - 28.0 - badges_w - 8.0).max(48.0);
+            let max_title_chars = (title_avail / 6.4).floor().max(8.0) as usize;
+            let title_lines = wrap_text_lines(&art.title, max_title_chars, 2);
+            let row_h = if title_lines.len() > 1 { 46.0 } else { 34.0 };
+
             if row_y + row_h > max_y {
                 break;
             }
             let rect_id = format!("right_artifact_{idx}");
-            let row_quad =
-                SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, t.surface)
-                    .with_border(t.border, border_w);
-            hit_rects.push(row_quad.to_layout_rect());
-            scene.push_quad(row_quad);
-
-            let max_title_chars = ((inner_w - 18.0) / 6.8).floor().max(10.0) as usize;
-            let title_text = truncate_single_line(&art.title, max_title_chars);
-            scene.push_text(SceneText {
-                id: format!("{rect_id}_title"),
-                x: rx + 9.0,
-                y: row_y + 6.0,
-                width: (inner_w - 18.0).max(16.0),
-                height: 17.0,
-                text: title_text,
-                font_size: 10.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
-            });
-
-            let avail_badges = (inner_w - 24.0).max(24.0);
-            let kind_w = (art.kind.len() as f64 * 5.8 + 12.0)
-                .clamp(24.0, 96.0)
-                .min(avail_badges * 0.52);
-            let ts_w = (art.updated_label.len() as f64 * 5.8 + 12.0)
-                .clamp(24.0, 88.0)
-                .min((avail_badges - kind_w).max(16.0));
-            let badge_y = row_y + 27.0;
-            let ts_x = (rx + inner_w - 9.0 - ts_w).max(rx + 12.0 + kind_w);
-            let mut art_sink = SceneSink {
-                theme,
-                scene,
-                hit_rects,
+            let is_selected = self.preview_artifact_idx == Some(idx);
+            let is_kb = self.focused_item_idx == Some(idx);
+            let is_hov = self.hovered_id.as_deref() == Some(rect_id.as_str());
+            let border = if is_selected || is_kb || is_hov {
+                t.accent
+            } else {
+                t.border
             };
-            push_pill(
-                &mut art_sink,
-                format!("{rect_id}_kind_pill"),
-                format!("{rect_id}_kind_txt"),
-                [rx + 9.0, badge_y, kind_w, 16.0],
-                &art.kind,
-                t.accent,
-                t.border,
+            let bg = if is_selected || is_hov {
+                t.panel_2
+            } else {
+                card_bg(theme)
+            };
+
+            let row_quad = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, bg)
+                .with_border(border, 2.0)
+                .with_z_layer(Z_PANEL);
+            sink.hit_rects.push(row_quad.to_layout_rect());
+            sink.scene.push_quad(row_quad);
+
+            // Left: 11x11 PxIcon::Files + bold wrapping filename
+            push_px_icon_themed(
+                sink.scene,
+                theme.mode,
+                &format!("{rect_id}_icon"),
+                PxIcon::Files,
+                Rect::new(rx + 8.0, row_y + (row_h - 11.0) * 0.5, 11.0, 11.0),
+                Some(if is_selected { t.accent } else { t.muted }),
+                Z_PANEL,
             );
-            push_pill(
-                &mut art_sink,
-                format!("{rect_id}_ts_pill"),
-                format!("{rect_id}_ts_txt"),
-                [ts_x, badge_y, ts_w, 16.0],
+            let text_start_y = if title_lines.len() > 1 {
+                row_y + 7.0
+            } else {
+                row_y + 9.0
+            };
+            for (li, line) in title_lines.into_iter().enumerate() {
+                sink.scene.push_text(SceneText {
+                    id: if li == 0 {
+                        format!("{rect_id}_title")
+                    } else {
+                        format!("{rect_id}_title_{li}")
+                    },
+                    x: rx + 24.0,
+                    y: text_start_y + (li as f64) * 15.0,
+                    width: title_avail,
+                    height: 15.0,
+                    text: line,
+                    font_size: 10.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_PANEL,
+                });
+            }
+
+            // Right: type pill + relative time pill side-by-side
+            let pill_y = row_y + (row_h - 16.0) * 0.5;
+            let ts_x = (rx + inner_w - 8.0 - ts_w).max(rx + 26.0);
+            let kind_x = (ts_x - 5.0 - kind_w).max(rx + 26.0);
+            let kind_id = format!("{rect_id}_kind_pill");
+            let kind_txt_id = format!("{rect_id}_kind_txt");
+            let ts_id = format!("{rect_id}_ts_pill");
+            let ts_txt_id = format!("{rect_id}_ts_txt");
+            push_pill_at_z(
+                sink,
+                [kind_id.as_str(), kind_txt_id.as_str()],
+                [kind_x, pill_y, kind_w, 16.0],
+                &art.kind,
+                [t.muted, t.border],
+                Z_PANEL,
+            );
+            push_pill_at_z(
+                sink,
+                [ts_id.as_str(), ts_txt_id.as_str()],
+                [ts_x, pill_y, ts_w, 16.0],
                 &art.updated_label,
-                t.muted,
-                t.border,
+                [t.muted, t.border],
+                Z_PANEL,
             );
 
-            row_y += row_h + 7.0;
+            row_y += row_h + 6.0;
         }
+
+        // Inline artifact preview card when an artifact is clicked/selected
+        if let Some(sel) = self
+            .preview_artifact_idx
+            .and_then(|i| self.artifacts.get(i))
+        {
+            let preview_h = 84.0;
+            if row_y + preview_h <= max_y {
+                let preview_quad = SceneQuad::new(
+                    "right_artifact_preview",
+                    "panel_item",
+                    rx,
+                    row_y + 4.0,
+                    inner_w,
+                    preview_h,
+                    t.panel_2,
+                )
+                .with_border(t.accent, 1.0)
+                .with_z_layer(Z_PANEL);
+                sink.hit_rects.push(preview_quad.to_layout_rect());
+                sink.scene.push_quad(preview_quad);
+
+                sink.scene.push_text(SceneText {
+                    id: "right_artifact_preview_hdr".into(),
+                    x: rx + 9.0,
+                    y: row_y + 10.0,
+                    width: (inner_w - 18.0).max(16.0),
+                    height: 15.0,
+                    text: format!("{} · {} ({})", sel.title, sel.kind, sel.updated_label),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.accent,
+                    align: TextAlign::Left,
+                    z_layer: Z_PANEL,
+                });
+                let max_chars = ((inner_w - 18.0) / 6.3).floor().max(12.0) as usize;
+                for (li, line) in wrap_text_lines(&sel.preview, max_chars, 3)
+                    .into_iter()
+                    .enumerate()
+                {
+                    sink.scene.push_text(SceneText {
+                        id: format!("right_artifact_preview_line_{li}"),
+                        x: rx + 9.0,
+                        y: row_y + 28.0 + (li as f64) * 15.0,
+                        width: (inner_w - 18.0).max(16.0),
+                        height: 15.0,
+                        text: line,
+                        font_size: 10.0,
+                        bold: false,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_PANEL,
+                    });
+                }
+            }
+        }
+    }
+
+    fn append_contextual_agent(
+        &self,
+        agent: &ContextualAgentState,
+        bounds: Rect,
+        sink: &mut SceneSink<'_>,
+    ) {
+        let theme = sink.theme;
+        let t = &theme.tokens;
+        let is_fun = theme.mode == DisplayMode::Fun;
+
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "right_ctx_agent",
+                "panel_item",
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                t.term_bg,
+            )
+            .with_border(t.border_hi, 2.0)
+            .with_z_layer(Z_PANEL),
+        );
+
+        let hdr_h = 42.0;
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "right_ctx_agent_hdr",
+                "decoration",
+                bounds.x + 2.0,
+                bounds.y + 2.0,
+                (bounds.width - 4.0).max(16.0),
+                hdr_h,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_PANEL),
+        );
+
+        if is_fun {
+            let frame_idx = if self.reduce_motion {
+                0
+            } else {
+                ((sink.scene.frame_time_ms / 180) % 8) as u32
+            };
+            BuddyCatalog::global().push_buddy_composite(
+                sink.scene,
+                "right_ctx_agent_buddy",
+                &agent.buddy_id,
+                (BuddyPose::Typing, frame_idx),
+                Rect::new(bounds.x + 10.0, bounds.y + 10.0, 24.0, 24.0),
+                BuddyStyle {
+                    hat: BuddyHat::Auto,
+                    accessory: BuddyAccessory::None,
+                    badge: BuddyBadge::None,
+                    biome_id: &theme.palette_id,
+                    flip_x: false,
+                    z_layer: Z_PANEL,
+                },
+            );
+        } else {
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    "right_ctx_agent_mono",
+                    "decoration",
+                    bounds.x + 10.0,
+                    bounds.y + 10.0,
+                    24.0,
+                    24.0,
+                    t.panel,
+                )
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+            sink.scene.push_text(SceneText {
+                id: "right_ctx_agent_mono_txt".into(),
+                x: bounds.x + 10.0,
+                y: bounds.y + 14.0,
+                width: 24.0,
+                height: 16.0,
+                text: agent.monogram.clone(),
+                font_size: 9.0,
+                bold: true,
+                color: t.accent,
+                align: TextAlign::Center,
+                z_layer: Z_PANEL,
+            });
+        }
+
+        sink.scene.push_text(SceneText {
+            id: "right_ctx_agent_title".into(),
+            x: bounds.x + 42.0,
+            y: bounds.y + 7.0,
+            width: (bounds.width - 52.0).max(20.0),
+            height: 15.0,
+            text: format!("{} agent", agent.session_name),
+            font_size: 11.0,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
+        sink.scene.push_text(SceneText {
+            id: "right_ctx_agent_readout".into(),
+            x: bounds.x + 42.0,
+            y: bounds.y + 23.0,
+            width: (bounds.width - 52.0).max(20.0),
+            height: 14.0,
+            text: truncate_single_line(&agent.readout, 36),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
+
+        let form_h = 56.0;
+        let form_y = (bounds.bottom() - form_h - 2.0).max(bounds.y + hdr_h + 12.0);
+        let mut ly = bounds.y + hdr_h + 10.0;
+        let max_log_chars = ((bounds.width - 20.0) / 6.6).floor().max(12.0) as usize;
+        for (li, entry) in agent.logs.iter().take(40).enumerate() {
+            if ly + 15.0 > form_y - 6.0 {
+                break;
+            }
+            let (col, bold) = match entry.kind {
+                AgentLogKind::Cmd => (t.accent, true),
+                AgentLogKind::Ok => (t.ok, false),
+                AgentLogKind::Sys => (t.muted, false),
+            };
+            sink.scene.push_text(SceneText {
+                id: format!("right_ctx_agent_log_{li}"),
+                x: bounds.x + 10.0,
+                y: ly,
+                width: (bounds.width - 20.0).max(20.0),
+                height: 15.0,
+                text: truncate_single_line(&entry.text, max_log_chars),
+                font_size: 10.5,
+                bold,
+                color: col,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
+            });
+            ly += 16.0;
+        }
+
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "right_ctx_agent_form",
+                "decoration",
+                bounds.x + 2.0,
+                form_y,
+                (bounds.width - 4.0).max(16.0),
+                form_h,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_PANEL),
+        );
+        let input_quad = SceneQuad::new(
+            "ctx_agent_input",
+            "text_input",
+            bounds.x + 10.0,
+            form_y + 8.0,
+            (bounds.width - 20.0).max(20.0),
+            form_h - 16.0,
+            t.bg,
+        )
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_PANEL);
+        sink.hit_rects.push(input_quad.to_layout_rect());
+        sink.scene.push_quad(input_quad);
+
+        let prompt_txt = if agent.draft.is_empty() {
+            format!("Tell {} agent what to do...", agent.session_name)
+        } else {
+            agent.draft.clone()
+        };
+        sink.scene.push_text(SceneText {
+            id: "ctx_agent_input_txt".into(),
+            x: bounds.x + 18.0,
+            y: form_y + 14.0,
+            width: (bounds.width - 36.0).max(16.0),
+            height: form_h - 28.0,
+            text: truncate_single_line(&prompt_txt, max_log_chars),
+            font_size: 10.0,
+            bold: false,
+            color: if agent.draft.is_empty() {
+                t.muted
+            } else {
+                t.text
+            },
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
     }
 
     /// Builds canonical `316px` right-panel quads.
@@ -709,7 +1592,6 @@ impl RightPanelState {
             return quads;
         }
 
-        // Standard right panel tabs (Tickets / Speak / Files) when Monitor/Wire is closed.
         let pad = 10.0;
         let inner_w = (w - pad * 2.0).max(24.0);
         let tab_gap = 6.0;
@@ -813,49 +1695,219 @@ struct SceneSink<'a> {
     hit_rects: &'a mut Vec<LayoutRect>,
 }
 
-fn push_pill(
-    sink: &mut SceneSink<'_>,
-    quad_id: String,
-    text_id: String,
-    rect: [f64; 4],
-    label: &str,
-    fg: ColorRgba,
-    border: ColorRgba,
+pub(crate) fn push_px_icon_themed(
+    scene: &mut RenderScene,
+    mode: DisplayMode,
+    id: &str,
+    icon: PxIcon,
+    rect: Rect,
+    tint: Option<ColorRgba>,
+    z_layer: u8,
 ) {
-    let [px, py, pw, ph] = rect;
+    if mode == DisplayMode::Fun {
+        push_px_icon(scene, id, icon, rect, tint, z_layer);
+        return;
+    }
+    let (tw, th, rgba) = px_icon_rgba(icon, tint);
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let sx = rect.width / f64::from(tw);
+    let sy = rect.height / f64::from(th);
+    let mut span_idx = 0usize;
+    for py in 0..th {
+        let mut px = 0u32;
+        while px < tw {
+            let base = ((py * tw + px) * 4) as usize;
+            let a = rgba[base + 3];
+            if a == 0 {
+                px += 1;
+                continue;
+            }
+            let col = ColorRgba::rgba(rgba[base], rgba[base + 1], rgba[base + 2], a);
+            let start = px;
+            px += 1;
+            while px < tw {
+                let b2 = ((py * tw + px) * 4) as usize;
+                if rgba[b2] == col.r
+                    && rgba[b2 + 1] == col.g
+                    && rgba[b2 + 2] == col.b
+                    && rgba[b2 + 3] == col.a
+                {
+                    px += 1;
+                } else {
+                    break;
+                }
+            }
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{id}_px_{span_idx}"),
+                    "decoration",
+                    rect.x + f64::from(start) * sx,
+                    rect.y + f64::from(py) * sy,
+                    f64::from(px - start) * sx,
+                    sy,
+                    col,
+                )
+                .with_z_layer(z_layer),
+            );
+            span_idx += 1;
+        }
+    }
+}
+
+fn is_light_theme(theme: &ResolvedTheme) -> bool {
+    theme.palette_id == "paper-light"
+}
+
+fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
+    if is_light_theme(theme) {
+        theme.tokens.surface
+    } else {
+        ColorRgba::rgba(0, 0, 0, 87)
+    }
+}
+
+fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
+    if is_light_theme(theme) {
+        theme.tokens.panel_2
+    } else {
+        ColorRgba::rgba(0, 0, 0, 97)
+    }
+}
+
+fn stage_bg(theme: &ResolvedTheme) -> ColorRgba {
+    if is_light_theme(theme) {
+        theme.tokens.surface
+    } else {
+        ColorRgba::rgba(0, 0, 0, 56)
+    }
+}
+
+fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
+    if is_light_theme(theme) {
+        ColorRgba::rgba(16, 24, 40, 82)
+    } else {
+        ColorRgba::rgba(4, 6, 10, 189)
+    }
+}
+
+fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
+    if is_light_theme(theme) {
+        ColorRgba::rgb(0xff, 0xff, 0xff)
+    } else {
+        ColorRgba::rgb(0x0b, 0x0d, 0x12)
+    }
+}
+
+fn append_section_header(
+    sink: &mut SceneSink<'_>,
+    id_prefix: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    title: &str,
+    count_label: &str,
+) -> f64 {
+    let t = &sink.theme.tokens;
+    sink.scene.push_text(SceneText {
+        id: format!("{id_prefix}_title"),
+        x: x + 2.0,
+        y,
+        width: width * 0.68,
+        height: 16.0,
+        text: title.to_owned(),
+        font_size: 9.5,
+        bold: true,
+        color: t.muted,
+        align: TextAlign::Left,
+        z_layer: Z_PANEL,
+    });
+    sink.scene.push_text(SceneText {
+        id: format!("{id_prefix}_count"),
+        x: x + width * 0.68,
+        y,
+        width: (width * 0.32 - 2.0).max(20.0),
+        height: 16.0,
+        text: count_label.to_owned(),
+        font_size: 9.5,
+        bold: true,
+        color: t.muted,
+        align: TextAlign::Right,
+        z_layer: Z_PANEL,
+    });
     sink.scene.push_quad(
         SceneQuad::new(
-            quad_id,
+            format!("{id_prefix}_divider"),
             "decoration",
-            px,
-            py,
-            pw,
-            ph,
-            sink.theme.tokens.panel_2,
+            x,
+            y + 18.0,
+            width,
+            1.0,
+            t.border,
         )
-        .with_border(border, 1.0),
+        .with_z_layer(Z_PANEL),
+    );
+    y + 24.0
+}
+
+fn push_pill_at_z(
+    sink: &mut SceneSink<'_>,
+    ids: [&str; 2],
+    rect: [f64; 4],
+    label: &str,
+    colors: [ColorRgba; 2],
+    z_layer: u8,
+) {
+    let [quad_id, text_id] = ids;
+    let [px, py, pw, ph] = rect;
+    let [fg, border] = colors;
+    sink.scene.push_quad(
+        SceneQuad::new(quad_id, "decoration", px, py, pw, ph, pill_bg(sink.theme))
+            .with_border(border, 1.0)
+            .with_z_layer(z_layer),
     );
     sink.scene.push_text(SceneText {
-        id: text_id,
+        id: text_id.to_owned(),
         x: px + 2.0,
         y: py,
         width: (pw - 4.0).max(8.0),
         height: ph,
         text: label.to_owned(),
         font_size: 8.5,
-        bold: true,
+        bold: false,
         color: fg,
         align: TextAlign::Center,
-        z_layer: crate::render_target::Z_PANEL,
+        z_layer,
     });
 }
 
-fn ticket_status_style(status: &str, theme: &ResolvedTheme) -> (&'static str, ColorRgba) {
-    let norm = status.trim().to_ascii_lowercase();
+fn ticket_status_meta<'a>(
+    status: &'a str,
+    theme: &ResolvedTheme,
+) -> (&'a str, StatusPipKind, ColorRgba) {
+    let trimmed = status.trim();
+    let norm = trimmed.to_ascii_lowercase();
     match norm.as_str() {
-        "done" | "closed" => ("DONE", theme.tokens.ok),
-        "in_progress" | "in progress" | "active" => ("IN PROGRESS", theme.tokens.warn),
-        _ => ("OPEN", theme.tokens.idle),
+        "done" | "closed" => (
+            if trimmed.is_empty() { "done" } else { trimmed },
+            StatusPipKind::Ok,
+            theme.tokens.ok,
+        ),
+        "in_progress" | "in progress" | "active" => (
+            if trimmed.is_empty() {
+                "in_progress"
+            } else {
+                trimmed
+            },
+            StatusPipKind::Warn,
+            theme.tokens.warn,
+        ),
+        _ => (
+            if trimmed.is_empty() { "todo" } else { trimmed },
+            StatusPipKind::Idle,
+            theme.tokens.idle,
+        ),
     }
 }
 
@@ -867,6 +1919,26 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
     }
     let mut out: String = text.chars().take(max_c.saturating_sub(3)).collect();
     out.push_str("...");
+    out
+}
+
+fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        if out.len() >= max_lines {
+            break;
+        }
+        let rem = max_lines - out.len();
+        let wrapped = wrap_text_lines(para, max_chars, rem);
+        if wrapped.is_empty() && !para.is_empty() {
+            out.push(truncate_single_line(para, max_chars));
+        } else {
+            out.extend(wrapped);
+        }
+    }
     out
 }
 
