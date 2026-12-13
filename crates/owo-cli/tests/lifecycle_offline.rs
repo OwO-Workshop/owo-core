@@ -1,32 +1,32 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_cli::daemon_cmd::{
-    CommandOutput, DaemonAction, DaemonEnv, LEGACY_CONTROL_UI_LABEL, LaunchctlRunner,
-    OWOD_LAUNCHD_LABEL, execute_daemon, parse_daemon_args, render_owod_plist,
+    execute_daemon, parse_daemon_args, render_owod_plist, CommandOutput, DaemonAction, DaemonEnv,
+    LaunchctlRunner, LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
     discover_component_dbs, discover_component_manifests, execute_backup, execute_restore,
-    run_doctor,
+    run_doctor, run_doctor_with_options, DoctorOptions,
 };
 use owo_cli::lifecycle::{
-    DB_VERSIONS_FILENAME, DEFAULT_UPDATE_HEALTH_TIMEOUT_MS, DbVersionRecord, HealthChecker,
-    HealthProbe, PollClock, RollbackOptions, SQLITE_MAGIC, SocketHealthChecker, UpdateOptions,
     execute_offline_rollback, execute_update_from_dir, parse_rollback_args, parse_update_args,
     read_db_versions_file, read_sqlite_header_user_version, write_db_versions_file,
+    DbVersionRecord, HealthChecker, HealthProbe, PollClock, RollbackOptions, SocketHealthChecker,
+    UpdateOptions, DB_VERSIONS_FILENAME, DEFAULT_UPDATE_HEALTH_TIMEOUT_MS, SQLITE_MAGIC,
 };
-use owo_cli::{LOCAL_BOOTSTRAP_COMMANDS, Route, parse_route};
+use owo_cli::{parse_route, Route, LOCAL_BOOTSTRAP_COMMANDS};
 use owo_ctl::{
     CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, PeerAuthPolicy, ServerConfig,
     ThemePreset,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -289,7 +289,11 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
     assert!(!xml.contains("<key>Sockets</key>"));
 
     let mut dry_runner = FakeLaunchctl::new(Vec::new());
-    let dry_report = execute_daemon(&DaemonAction::Install { dry_run: true }, &env, &mut dry_runner)?;
+    let dry_report = execute_daemon(
+        &DaemonAction::Install { dry_run: true },
+        &env,
+        &mut dry_runner,
+    )?;
     assert!(dry_report.dry_run);
     assert!(!dry_report.plist_installed);
     assert!(dry_runner.calls.is_empty());
@@ -301,7 +305,8 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
         stdout: String::new(),
         stderr: String::new(),
     }]);
-    let install_report = execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner)?;
+    let install_report =
+        execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner)?;
     assert!(install_report.plist_installed);
     assert!(install_report.legacy_removed);
     assert!(!legacy_plist.exists());
@@ -379,7 +384,8 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
 }
 
 #[test]
-fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_failure() -> TestResult {
+fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_failure() -> TestResult
+{
     let tmp = TempTestDir::new("update")?;
     let owo_home = tmp.path().join("owo-home");
     setup_base_owo_home(&owo_home)?;
@@ -476,15 +482,13 @@ fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_fai
     assert_eq!(installed_mode, 0o700);
 
     // Reject timeout > 5000ms.
-    assert!(
-        parse_update_args(&[
-            "--from-dir".to_owned(),
-            "/tmp/x".to_owned(),
-            "--timeout-ms".to_owned(),
-            "9000".to_owned(),
-        ])
-        .is_err()
-    );
+    assert!(parse_update_args(&[
+        "--from-dir".to_owned(),
+        "/tmp/x".to_owned(),
+        "--timeout-ms".to_owned(),
+        "9000".to_owned(),
+    ])
+    .is_err());
 
     Ok(())
 }
@@ -558,7 +562,10 @@ fn offline_rollback_inspects_sqlite_header_bytes_60_to_64_without_rusqlite() -> 
 
     let mut global_ledger = BTreeMap::new();
     let mut global_extra = Map::new();
-    global_extra.insert("x_forward_tag".to_owned(), Value::String("keep-me".to_owned()));
+    global_extra.insert(
+        "x_forward_tag".to_owned(),
+        Value::String("keep-me".to_owned()),
+    );
     global_ledger.insert(
         "owo.db".to_owned(),
         DbVersionRecord {
@@ -707,17 +714,15 @@ fn offline_rollback_fails_closed_on_bad_headers_version_mismatch_and_symlinks() 
     );
     write_db_versions_file(&db_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
 
-    assert!(
-        execute_offline_rollback(
-            &owo_home,
-            &RollbackOptions {
-                to_release: None,
-                db_dir: None,
-                dry_run: false,
-            }
-        )
-        .is_err()
-    );
+    assert!(execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: false,
+        }
+    )
+    .is_err());
 
     // Path traversal inside db-versions.json pre_migration_backup must fail closed on read/rollback.
     fs::write(
@@ -730,17 +735,15 @@ fn offline_rollback_fails_closed_on_bad_headers_version_mismatch_and_symlinks() 
             }
         }))?,
     )?;
-    assert!(
-        execute_offline_rollback(
-            &owo_home,
-            &RollbackOptions {
-                to_release: None,
-                db_dir: None,
-                dry_run: false,
-            }
-        )
-        .is_err()
-    );
+    assert!(execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: None,
+            dry_run: false,
+        }
+    )
+    .is_err());
 
     Ok(())
 }
@@ -755,7 +758,10 @@ fn doctor_detects_and_fixes_layout_permissions_and_component_probes() -> TestRes
 
     // Deliberately loosen permissions on dirs and buddy.db.
     fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o755))?;
-    fs::set_permissions(owo_home.join("global/db"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(
+        owo_home.join("global/db"),
+        fs::Permissions::from_mode(0o755),
+    )?;
     let buddy_db = owo_home.join("buddy/buddy.db");
     write_synthetic_sqlite(&buddy_db, 1, b"buddy-v1")?;
     fs::set_permissions(&buddy_db, fs::Permissions::from_mode(0o644))?;
@@ -909,7 +915,10 @@ fn backup_and_restore_roundtrip_discovers_dbs_from_component_manifests_only() ->
     write_synthetic_sqlite(&buddy_db, 9, b"buddy-mutated")?;
     write_synthetic_sqlite(&synth_db, 9, b"synth-mutated")?;
     fs::write(owo_home.join("buddy/buddy.db-wal"), b"dirty-wal")?;
-    fs::write(owo_home.join("products/synth/data/synth.db-shm"), b"dirty-shm")?;
+    fs::write(
+        owo_home.join("products/synth/data/synth.db-shm"),
+        b"dirty-shm",
+    )?;
 
     // Restore from backup.
     let restore_report = execute_restore(&owo_home, &backup_dir)?;
@@ -1081,7 +1090,10 @@ fn doctor_restore_daemon_and_update_refuse_symlinks_and_tampered_manifests() -> 
     // 3. Daemon install refuses symlink at dev.owo.owod.plist.
     let plist_dir = tmp.path().join("LaunchAgents");
     fs::create_dir_all(&plist_dir)?;
-    symlink(&outside, plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist")))?;
+    symlink(
+        &outside,
+        plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist")),
+    )?;
     let env = DaemonEnv {
         owo_home: owo_home.clone(),
         plist_dir,
@@ -1279,17 +1291,15 @@ fn review_ratchet_mid_migration_crash_atomic_prevalidation_and_rollback_false() 
     write_db_versions_file(&synth_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
 
     // Typo in --to-release must fail pre-validation BEFORE mutating main.db.
-    assert!(
-        execute_offline_rollback(
-            &owo_home,
-            &RollbackOptions {
-                to_release: Some("does-not-exist".to_owned()),
-                db_dir: None,
-                dry_run: false,
-            }
-        )
-        .is_err()
-    );
+    assert!(execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: Some("does-not-exist".to_owned()),
+            db_dir: None,
+            dry_run: false,
+        }
+    )
+    .is_err());
     assert_eq!(read_sqlite_header_user_version(&main_db)?, 2);
 
     // Valid rollback recovers crashed main.db (2 -> 1) and leaves rollback=false cache.db untouched (2).
@@ -1311,7 +1321,8 @@ fn review_ratchet_mid_migration_crash_atomic_prevalidation_and_rollback_false() 
 }
 
 #[test]
-fn review_ratchet_failed_update_quarantined_and_double_rollback_never_rolls_forward() -> TestResult {
+fn review_ratchet_failed_update_quarantined_and_double_rollback_never_rolls_forward() -> TestResult
+{
     let tmp = TempTestDir::new("ratchet-rel")?;
     let owo_home = tmp.path().join("owo-home");
     setup_base_owo_home(&owo_home)?;
@@ -1457,7 +1468,10 @@ fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests
     // 3. Non-empty WAL sidecar blocks raw offline backup (prevents silent WAL transaction loss).
     let real_synth_db = owo_home.join("products/synth/data/synth.db");
     write_synthetic_sqlite(&real_synth_db, 1, b"live")?;
-    fs::write(owo_home.join("products/synth/data/synth.db-wal"), b"uncheckpointed-wal-frame")?;
+    fs::write(
+        owo_home.join("products/synth/data/synth.db-wal"),
+        b"uncheckpointed-wal-frame",
+    )?;
     assert!(execute_backup(&owo_home, Some(&tmp.path().join("wal-bak"))).is_err());
 
     // 4. Duplicate service_id manifests fail closed instead of silently overwriting.
@@ -1607,6 +1621,427 @@ fn doctor_fix_fails_closed_on_group_and_world_writable_dirs_and_files() -> TestR
         fs::symlink_metadata(&backups_dir)?.permissions().mode() & 0o777,
         0o775
     );
+
+    Ok(())
+}
+
+#[test]
+fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode() -> TestResult {
+    let tmp = TempTestDir::new("doctor-manifests")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?
+        .to_path_buf();
+
+    // Load all 6 real workspace `crates/*/owo-component.json` manifests.
+    let manifest_sources = [
+        ("stats.json", "crates/owo-stats/owo-component.json"),
+        ("hw.json", "crates/owo-hw-broker/owo-component.json"),
+        ("auth.json", "crates/owo-authd/owo-component.json"),
+        ("ptyd.json", "crates/owo-ptyd/owo-component.json"),
+        ("buddy.json", "crates/owo-buddyd/owo-component.json"),
+        ("mux.json", "crates/owo-mux/owo-component.json"),
+    ];
+    for (dest_name, rel_src) in manifest_sources {
+        let src_path = workspace_root.join(rel_src);
+        let raw = fs::read(&src_path).map_err(|e| {
+            format!(
+                "failed to read workspace manifest '{}': {e}",
+                src_path.display()
+            )
+        })?;
+        let dest = owo_home.join("global/components").join(dest_name);
+        fs::write(&dest, raw)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+    }
+
+    // Seed prefix binaries under an isolated install prefix (NOT under products/<service_id>/).
+    let prefix = tmp.path().join("prefix");
+    let libexec = prefix.join("libexec");
+    fs::create_dir_all(&libexec)?;
+    for bin_name in ["owo-stats", "owo-hw-broker", "owo-mux"] {
+        let bin_path = libexec.join(bin_name);
+        fs::write(&bin_path, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))?;
+    }
+
+    // Seed real component SQLite DBs at their canonical runtime locations.
+    let authd_db = owo_home.join("products/authd/authd.db");
+    let ptyd_db = owo_home.join("products/ptyd/ptyd.db");
+    let buddy_db = owo_home.join("buddy/buddy.db");
+    write_synthetic_sqlite(&authd_db, 1, b"authd-v1")?;
+    write_synthetic_sqlite(&ptyd_db, 1, b"ptyd-v1")?;
+    write_synthetic_sqlite(&buddy_db, 1, b"buddy-v1")?;
+
+    // Verify discover_component_dbs resolves authd.db without double `products/` nesting.
+    let discovered = discover_component_dbs(&owo_home)?;
+    let auth_entry = discovered
+        .iter()
+        .find(|d| d.service_id == "auth" && d.name == "authd.db")
+        .ok_or("missing discovered authd.db")?;
+    assert_eq!(auth_entry.full_path, authd_db);
+    assert!(
+        !auth_entry
+            .full_path
+            .display()
+            .to_string()
+            .contains("products/auth/products/authd"),
+        "unexpected double-nested authd path: {}",
+        auth_entry.full_path.display()
+    );
+
+    let sock_path = owo_home.join("global/run/owod.sock");
+
+    // Non-strict doctor passes with all 6 manifests; socket.owod is warn because owod is offline.
+    let report = run_doctor_with_options(
+        &owo_home,
+        &sock_path,
+        DoctorOptions {
+            fix: false,
+            strict: false,
+            prefix: Some(prefix.clone()),
+        },
+    )?;
+    assert!(
+        report.ok,
+        "non-strict doctor should pass with prefix & real DBs, failed checks: {:?}",
+        report
+            .checks
+            .iter()
+            .filter(|c| c.status == "failed")
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.components_scanned, 6);
+    assert_eq!(report.failed_count, 0);
+    assert!(report.warn_count >= 1, "expected offline socket warning");
+
+    for (probe_id, expected_suffix) in [
+        ("component.stats.probe.stats-bin", "libexec/owo-stats"),
+        ("component.hw.probe.hw-broker-bin", "libexec/owo-hw-broker"),
+        ("component.mux.probe.mux-bin", "libexec/owo-mux"),
+        (
+            "component.auth.probe.authd-db-header",
+            "products/authd/authd.db",
+        ),
+    ] {
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == probe_id)
+            .ok_or_else(|| format!("missing doctor check '{probe_id}'"))?;
+        assert_eq!(check.status, "ok", "check {probe_id} was not ok: {check:?}");
+        let target = check
+            .target
+            .as_deref()
+            .ok_or_else(|| format!("check {probe_id} missing target"))?;
+        assert!(
+            target.ends_with(expected_suffix),
+            "check {probe_id} target '{target}' did not end with '{expected_suffix}'"
+        );
+        assert!(
+            !target.contains("products/auth/products/authd"),
+            "double-nested authd path in check {probe_id}: {target}"
+        );
+    }
+
+    // Strict mode fails when socket.owod returns warn (daemon offline).
+    let strict_offline = run_doctor_with_options(
+        &owo_home,
+        &sock_path,
+        DoctorOptions {
+            fix: false,
+            strict: true,
+            prefix: Some(prefix.clone()),
+        },
+    )?;
+    assert!(!strict_offline.ok);
+    assert!(strict_offline.strict_mode);
+    assert!(strict_offline.warn_count >= 1);
+
+    // CLI binary `owo doctor --strict` exits non-zero when offline.
+    let bin = env!("CARGO_BIN_EXE_owo");
+    let cli_offline = std::process::Command::new(bin)
+        .args(["doctor", "--strict"])
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .env("OWO_PREFIX", &prefix)
+        .output()?;
+    assert!(
+        !cli_offline.status.success(),
+        "owo doctor --strict must exit non-zero when warnings exist"
+    );
+    let offline_json: Value = serde_json::from_slice(&cli_offline.stdout)?;
+    assert_eq!(offline_json.get("ok"), Some(&Value::Bool(false)));
+    assert_eq!(offline_json.get("strict_mode"), Some(&Value::Bool(true)));
+
+    // Bind a live 0600 owod.sock -> `owo doctor --strict` exits 0 with zero warnings!
+    let _listener = CtlUnixListener::bind(&sock_path)?;
+    let cli_online = std::process::Command::new(bin)
+        .args(["doctor", "--strict"])
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .env("OWO_PREFIX", &prefix)
+        .output()?;
+    assert!(
+        cli_online.status.success(),
+        "owo doctor --strict with live socket failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_online.stdout),
+        String::from_utf8_lossy(&cli_online.stderr)
+    );
+    let online_json: Value = serde_json::from_slice(&cli_online.stdout)?;
+    assert_eq!(online_json.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(online_json.get("warn_count"), Some(&Value::from(0)));
+    assert_eq!(online_json.get("failed_count"), Some(&Value::from(0)));
+
+    // Removing a required prefix binary fails the prefix-resolved path_exists check.
+    fs::remove_file(libexec.join("owo-stats"))?;
+    let missing_bin_report = run_doctor_with_options(
+        &owo_home,
+        &sock_path,
+        DoctorOptions {
+            fix: false,
+            strict: false,
+            prefix: Some(prefix),
+        },
+    )?;
+    assert!(!missing_bin_report.ok);
+    let stats_check = missing_bin_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.stats.probe.stats-bin")
+        .ok_or("missing stats-bin check")?;
+    assert_eq!(stats_check.status, "failed");
+
+    Ok(())
+}
+
+#[test]
+fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() -> TestResult {
+    assert!(LOCAL_BOOTSTRAP_COMMANDS.contains(&"replay"));
+    assert_eq!(
+        parse_route(&["replay", "--input", "events.jsonl"]),
+        Route::LocalBootstrap {
+            command: "replay".to_owned(),
+            args: vec!["--input".to_owned(), "events.jsonl".to_owned()],
+        }
+    );
+
+    let tmp = TempTestDir::new("replay")?;
+    let events_path = tmp.path().join("events.jsonl");
+    let stream = [
+        json!({
+            "seq": 101,
+            "ts_ms": 1_000,
+            "src": "owo-mux",
+            "dst": "owod",
+            "method": "hello.peer",
+            "latency_us": 110,
+            "bytes": 180,
+            "payload": {
+                "mode": "clean-studio",
+                "config_rev": 7,
+                "token": "ghp_super_secret_should_never_leak"
+            }
+        }),
+        json!({
+            "seq": 102,
+            "ts_ms": 1_050,
+            "src": "owo-cli",
+            "dst": "owod",
+            "method": "config.set",
+            "latency_us": 90,
+            "bytes": 120,
+            "payload": {
+                "display_mode": "fun",
+                "config_rev": 8
+            }
+        }),
+        json!({
+            "seq": 103,
+            "ts_ms": 1_100,
+            "src": "owo-ptyd",
+            "dst": "owo-mux",
+            "method": "pty.attach_fd",
+            "latency_us": 140,
+            "bytes": 96,
+            "payload": {
+                "session": "prod-box",
+                "link_state": "degraded"
+            }
+        }),
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n");
+    fs::write(&events_path, format!("{stream}\n"))?;
+
+    let bin = env!("CARGO_BIN_EXE_owo");
+
+    // 1. Full deterministic file replay.
+    let out1 = std::process::Command::new(bin)
+        .args(["replay", "--input"])
+        .arg(&events_path)
+        .output()?;
+    assert!(
+        out1.status.success(),
+        "owo replay failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let out1_text = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        !out1_text.contains("ghp_super_secret_should_never_leak"),
+        "owo replay output leaked sensitive token"
+    );
+    let rep1: Value = serde_json::from_slice(&out1.stdout)?;
+    assert_eq!(rep1.get("seq"), Some(&Value::from(103)));
+    assert_eq!(rep1.get("mode"), Some(&Value::String("fun".to_owned())));
+    assert_eq!(rep1.get("config_rev"), Some(&Value::from(8)));
+    assert_eq!(
+        rep1.get("active_session"),
+        Some(&Value::String("prod-box".to_owned()))
+    );
+    assert_eq!(
+        rep1.get("link_state"),
+        Some(&Value::String("degraded".to_owned()))
+    );
+    assert_eq!(
+        rep1.get("last_method"),
+        Some(&Value::String("pty.attach_fd".to_owned()))
+    );
+    assert_eq!(rep1.get("frame_count"), Some(&Value::from(3)));
+
+    // 2. Identical output on repeat run + `--until-seq 102` stops deterministically before seq 103.
+    let out2 = std::process::Command::new(bin)
+        .args(["replay", "--input"])
+        .arg(&events_path)
+        .output()?;
+    assert_eq!(out1.stdout, out2.stdout);
+
+    let out_until = std::process::Command::new(bin)
+        .args(["replay", "--input"])
+        .arg(&events_path)
+        .args(["--until-seq", "102"])
+        .output()?;
+    assert!(out_until.status.success());
+    let rep_until: Value = serde_json::from_slice(&out_until.stdout)?;
+    assert_eq!(rep_until.get("seq"), Some(&Value::from(102)));
+    assert_eq!(rep_until.get("frame_count"), Some(&Value::from(2)));
+    assert_eq!(
+        rep_until.get("last_method"),
+        Some(&Value::String("config.set".to_owned()))
+    );
+    assert_eq!(
+        rep_until.get("link_state"),
+        Some(&Value::String("connected".to_owned()))
+    );
+
+    // 3. Stdin replay (`--input -`) produces identical result.
+    let mut stdin_child = std::process::Command::new(bin)
+        .args(["replay", "--input", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = stdin_child.stdin.take() {
+        stdin.write_all(format!("{stream}\n").as_bytes())?;
+    }
+    let stdin_out = stdin_child.wait_with_output()?;
+    assert!(
+        stdin_out.status.success(),
+        "stdin replay failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert_eq!(stdin_out.stdout, out1.stdout);
+
+    // 4. Rejects path traversal fail-closed.
+    let bad_trav = std::process::Command::new(bin)
+        .args(["replay", "--input", "/tmp/a/../events.jsonl"])
+        .output()?;
+    assert!(!bad_trav.status.success());
+
+    // 5. Rejects symlink input fail-closed.
+    let sym_path = tmp.path().join("events-link.jsonl");
+    symlink(&events_path, &sym_path)?;
+    let bad_sym = std::process::Command::new(bin)
+        .args(["replay", "--input"])
+        .arg(&sym_path)
+        .output()?;
+    assert!(!bad_sym.status.success());
+
+    // 6. Rejects malformed JSONL input fail-closed.
+    let corrupt_path = tmp.path().join("corrupt.jsonl");
+    fs::write(&corrupt_path, "{not valid json}\n")?;
+    let bad_json = std::process::Command::new(bin)
+        .args(["replay", "--input"])
+        .arg(&corrupt_path)
+        .output()?;
+    assert!(!bad_json.status.success());
+
+    // 7. Live `owod.sock` RPC replay (`log.query`) works when `--input` is omitted.
+    let sock_path = tmp.path().join("replay-owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        let mut session = CtlServerSession::new(stream, peer);
+        let cfg = ServerConfig::default();
+        let snapshot = HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        };
+        let _ = session
+            .accept_hello(&cfg, "ses_0000000000000002".to_owned(), snapshot)
+            .map_err(|e| e.to_string())?;
+        let env = session.recv_envelope().map_err(|e| e.to_string())?;
+        if let Envelope::Req { id, method, .. } = env {
+            assert_eq!(method, "log.query");
+            let mut result = Map::new();
+            result.insert(
+                "records".to_owned(),
+                json!([
+                    {
+                        "id": 10,
+                        "ts_ms": 2_000,
+                        "service": "owod",
+                        "message": "config.set",
+                        "payload": { "display_mode": "boring", "config_rev": 12 }
+                    }
+                ]),
+            );
+            session
+                .send_response_ok(id, result)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+
+    let rpc_out = std::process::Command::new(bin)
+        .args(["replay", "--limit", "10"])
+        .env("OWO_CTL_SOCK", &sock_path)
+        .output()?;
+    assert!(
+        rpc_out.status.success(),
+        "live RPC owo replay failed: {}",
+        String::from_utf8_lossy(&rpc_out.stderr)
+    );
+    let rpc_rep: Value = serde_json::from_slice(&rpc_out.stdout)?;
+    assert_eq!(rpc_rep.get("seq"), Some(&Value::from(10)));
+    assert_eq!(
+        rpc_rep.get("mode"),
+        Some(&Value::String("boring".to_owned()))
+    );
+    assert_eq!(rpc_rep.get("config_rev"), Some(&Value::from(12)));
+    assert_eq!(rpc_rep.get("frame_count"), Some(&Value::from(1)));
+
+    let server_res = server
+        .join()
+        .map_err(|_| "mock replay owod server thread panicked")?;
+    server_res.map_err(std::io::Error::other)?;
 
     Ok(())
 }

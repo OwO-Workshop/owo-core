@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "service_id": "mux",
+  "version": "2.0.0",
+  "name": "OwO Mux",
+  "description": "Pure 120Hz GPUI display viewer for The OwO Line v2",
+  "transport": "owod",
+  "executable_rel": "libexec/owo-mux",
+  "bundle_name": "OwO Mux.app",
+  "launch": {
+    "bin_rel": "libexec/owo-mux",
+    "bundle_name": "OwO Mux.app",
+    "label": "dev.owo.mux",
+    "keep_alive": false,
+    "on_demand": true
+  },
+  "doctor": {
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "mux-bin",
+        "kind": "path_exists",
+        "target_rel": "libexec/owo-mux",
+        "fix_hint": "Install or rebuild libexec/owo-mux from owo-core-v2."
+      }
+    ]
+  },
+  "settings_meta": {
+    "category": "Display",
+    "order": 10,
+    "x-owo-scope": "global",
+    "x-owo-widget": "select",
+    "properties": {
+      "display.mode": {
+        "type": "string",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "display.biome": {
+        "type": "string",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "display.theme": {
+        "type": "string",
+        "x-owo-scope": "global",
+        "x-owo-widget": "select"
+      },
+      "display.reduce_motion": {
+        "type": "boolean",
+        "x-owo-scope": "global",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}
