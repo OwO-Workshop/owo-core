@@ -14,7 +14,10 @@ use std::time::Duration;
 use owo_ctl::{wait_ready, DrawCmd, PollInterest};
 use serde::{Deserialize, Serialize};
 
-use crate::cobs::{decode_draw_packet_cobs, encode_draw_batch_cobs, MAX_COBS_PACKET_BYTES};
+use crate::cobs::{
+    encode_draw_batch_cobs, encode_tone_packet_cobs, validate_terminal_packet_cobs, TonePacket,
+    MAX_COBS_PACKET_BYTES,
+};
 use crate::error::HwError;
 
 /// Standalone `OwO Pad` RP2040 QMK/Vial USB Vendor ID (`CHARTER.md` §6).
@@ -32,8 +35,17 @@ pub const RAW_HID_MAGIC: [u8; 2] = [0x4F, 0x57];
 /// Host->Pad heartbeat opcode inside Raw HID `0xFF60` reports.
 pub const RAW_HID_OP_HEARTBEAT: u8 = 0x01;
 
+/// Host->Pad RGB LED state opcode inside Raw HID `0xFF60` reports (`hw.led`).
+pub const RAW_HID_OP_LED: u8 = 0x02;
+
 /// Pad->Host key state report opcode inside Raw HID `0xFF60` reports.
 pub const RAW_HID_OP_KEY_EVENT: u8 = 0x10;
+
+/// Number of addressable RGB LEDs on standalone 3-key `OwO Pad` (`K1`, `K2`, `K3`).
+pub const PAD_LED_COUNT: u8 = 3;
+
+/// Valid bitmask covering all addressable LEDs on `OwO Pad` (`0b111`).
+pub const PAD_LED_MASK_ALL: u8 = (1 << PAD_LED_COUNT) - 1;
 
 /// Host->Pad heartbeat cadence keeping Pad out of keyboard fallback mode (`500 ms`).
 pub const PAD_HEARTBEAT_INTERVAL_MS: u64 = 500;
@@ -213,6 +225,131 @@ pub fn decode_pad_key_report(report: &[u8; RAW_HID_REPORT_LEN]) -> Result<PadKey
     })
 }
 
+/// Animation mode for `OwO Pad` Raw HID `0xFF60` RGB LED commands (`hw.led`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedMode {
+    #[default]
+    Solid,
+    Pulse,
+    Blink,
+    Off,
+}
+
+impl LedMode {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Solid => 0,
+            Self::Pulse => 1,
+            Self::Blink => 2,
+            Self::Off => 3,
+        }
+    }
+
+    pub fn from_u8(raw: u8) -> Result<Self, HwError> {
+        match raw {
+            0 => Ok(Self::Solid),
+            1 => Ok(Self::Pulse),
+            2 => Ok(Self::Blink),
+            3 => Ok(Self::Off),
+            other => Err(HwError::InvalidParams(format!(
+                "unknown OwO Pad LED mode 0x{other:02X}"
+            ))),
+        }
+    }
+}
+
+/// Validated Host->Pad RGB LED command encoded in a 64-byte Raw HID `0xFF60` report (`hw.led`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedCommand {
+    pub mask: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub brightness: u8,
+    pub mode: LedMode,
+}
+
+impl LedCommand {
+    /// Validates the LED target bitmask fail-closed (`0x01..=0x07`).
+    pub fn validate(&self) -> Result<(), HwError> {
+        if self.mask == 0 || (self.mask & !PAD_LED_MASK_ALL) != 0 {
+            return Err(HwError::InvalidParams(format!(
+                "hw.led mask 0x{:02X} outside valid 0x01..=0x{:02X}",
+                self.mask, PAD_LED_MASK_ALL
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of a single addressable `OwO Pad` LED slot exposed via `hw.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedSlotState {
+    pub index: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub brightness: u8,
+    pub mode: LedMode,
+}
+
+impl LedSlotState {
+    #[must_use]
+    pub const fn off(index: u8) -> Self {
+        Self {
+            index,
+            r: 0,
+            g: 0,
+            b: 0,
+            brightness: 0,
+            mode: LedMode::Off,
+        }
+    }
+}
+
+/// Encodes a validated 64-byte Raw HID `0xFF60` Host->Pad RGB LED frame.
+pub fn encode_pad_led_report(cmd: &LedCommand) -> Result<[u8; RAW_HID_REPORT_LEN], HwError> {
+    cmd.validate()?;
+    let mut report = [0u8; RAW_HID_REPORT_LEN];
+    report[0] = RAW_HID_MAGIC[0];
+    report[1] = RAW_HID_MAGIC[1];
+    report[2] = RAW_HID_OP_LED;
+    report[3] = cmd.mask;
+    report[4] = cmd.r;
+    report[5] = cmd.g;
+    report[6] = cmd.b;
+    report[7] = cmd.brightness;
+    report[8] = cmd.mode.as_u8();
+    Ok(report)
+}
+
+/// Decodes and validates a 64-byte Raw HID `0xFF60` Host->Pad RGB LED frame.
+pub fn decode_pad_led_report(report: &[u8; RAW_HID_REPORT_LEN]) -> Result<LedCommand, HwError> {
+    if report[0] != RAW_HID_MAGIC[0] || report[1] != RAW_HID_MAGIC[1] {
+        return Err(HwError::InvalidParams(
+            "invalid OwO Pad Raw HID magic bytes".into(),
+        ));
+    }
+    if report[2] != RAW_HID_OP_LED {
+        return Err(HwError::InvalidParams(format!(
+            "unexpected OwO Pad Raw HID LED opcode 0x{:02X}",
+            report[2]
+        )));
+    }
+    let cmd = LedCommand {
+        mask: report[3],
+        r: report[4],
+        g: report[5],
+        b: report[6],
+        brightness: report[7],
+        mode: LedMode::from_u8(report[8])?,
+    };
+    cmd.validate()?;
+    Ok(cmd)
+}
+
 /// Transport abstraction behind Adapter 1 (Real USB HID `0xFF60`) and Virtual `OwO Pad`.
 pub trait PadTransport: Send {
     fn adapter_name(&self) -> &str;
@@ -220,6 +357,10 @@ pub trait PadTransport: Send {
     /// Polls underlying transport attach/detach state non-blockingly before heartbeats or reads.
     fn poll_connection(&mut self) {}
     fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError>;
+    /// Sends a 64-byte Raw HID `0xFF60` LED report to `OwO Pad`.
+    fn write_led_report(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+        self.write_heartbeat(report)
+    }
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError>;
     fn inject_key_report(&mut self, _report: [u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
         Err(HwError::Forbidden(
@@ -382,6 +523,16 @@ impl PadTransport for VirtualPadTransport {
         Ok(())
     }
 
+    fn write_led_report(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+        if !self.connected {
+            return Err(HwError::DeviceOffline(
+                "virtual OwO Pad is disconnected".into(),
+            ));
+        }
+        let _ = decode_pad_led_report(report)?;
+        Ok(())
+    }
+
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError> {
         if !self.connected {
             return Ok(None);
@@ -409,6 +560,7 @@ pub struct PadActor {
     key_down_ts: [Option<u64>; 3],
     firmware_fallback_expected: bool,
     events_emitted: u64,
+    led_states: [LedSlotState; 3],
 }
 
 impl PadActor {
@@ -422,6 +574,42 @@ impl PadActor {
             key_down_ts: [None; 3],
             firmware_fallback_expected: false,
             events_emitted: 0,
+            led_states: [
+                LedSlotState::off(0),
+                LedSlotState::off(1),
+                LedSlotState::off(2),
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn led_states(&self) -> &[LedSlotState; 3] {
+        &self.led_states
+    }
+
+    /// Validates and updates pad LED state, transmitting a Raw HID `0xFF60` report when connected.
+    ///
+    /// Returns `Ok(true)` when the report was transmitted to an attached pad, or `Ok(false)` when
+    /// running offline (virtual LED state is still recorded for deterministic inspection).
+    pub fn send_led(&mut self, cmd: LedCommand) -> Result<bool, HwError> {
+        let report = encode_pad_led_report(&cmd)?;
+        for (idx, slot) in self.led_states.iter_mut().enumerate() {
+            if (cmd.mask & (1u8 << idx)) != 0 {
+                slot.r = cmd.r;
+                slot.g = cmd.g;
+                slot.b = cmd.b;
+                slot.brightness = cmd.brightness;
+                slot.mode = cmd.mode;
+            }
+        }
+        self.transport.poll_connection();
+        if !self.transport.is_connected() {
+            return Ok(false);
+        }
+        match self.transport.write_led_report(&report) {
+            Ok(()) => Ok(true),
+            Err(HwError::DeviceOffline(_)) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -870,7 +1058,7 @@ impl TerminalTransport for VirtualTerminalTransport {
             ));
         }
         // Validate exact COBS decode + `< 2 KB` ceiling on every virtual transmission.
-        let _ = decode_draw_packet_cobs(packet)?;
+        validate_terminal_packet_cobs(packet)?;
         Ok(())
     }
 }
@@ -997,6 +1185,16 @@ impl TerminalActor {
     ) -> Result<TerminalSubmitOutcome, HwError> {
         let packets = encode_draw_batch_cobs(cmds)?;
         self.submit_encoded_packets(packets, now_mono_ms)
+    }
+
+    /// Encodes one validated buzzer [`TonePacket`] into a `< 2 KB` COBS packet and submits it.
+    pub fn submit_tone(
+        &mut self,
+        tone: &TonePacket,
+        now_mono_ms: u64,
+    ) -> Result<TerminalSubmitOutcome, HwError> {
+        let packet = encode_tone_packet_cobs(tone)?;
+        self.submit_encoded_packets(vec![packet], now_mono_ms)
     }
 
     /// Submits already-encoded `< 2 KB` COBS packets, deferring them if the `250 ms` USB settle
@@ -1732,6 +1930,46 @@ mod tests {
         assert_eq!(oldest[63], 5);
         assert!(!enqueue_hid_report(&mut queue, &[0u8; 4]));
         assert_eq!(queue.len(), MAX_HID_REPORT_QUEUE);
+        Ok(())
+    }
+
+    #[test]
+    fn pad_led_raw_hid_report_round_trips_and_rejects_invalid_masks_and_modes(
+    ) -> Result<(), HwError> {
+        let cmd = LedCommand {
+            mask: 0b101,
+            r: 0x12,
+            g: 0xAB,
+            b: 0xEF,
+            brightness: 220,
+            mode: LedMode::Pulse,
+        };
+        let report = encode_pad_led_report(&cmd)?;
+        assert_eq!(
+            report[0..3],
+            [RAW_HID_MAGIC[0], RAW_HID_MAGIC[1], RAW_HID_OP_LED]
+        );
+        assert_eq!(decode_pad_led_report(&report)?, cmd);
+
+        // Zero mask and out-of-range mask bits fail closed.
+        for bad_mask in [0u8, 0x08, 0xFF] {
+            let bad = LedCommand {
+                mask: bad_mask,
+                ..cmd
+            };
+            assert!(matches!(
+                encode_pad_led_report(&bad),
+                Err(HwError::InvalidParams(_))
+            ));
+        }
+
+        // Corrupt mode byte in report fails closed.
+        let mut corrupt = report;
+        corrupt[8] = 99;
+        assert!(matches!(
+            decode_pad_led_report(&corrupt),
+            Err(HwError::InvalidParams(_))
+        ));
         Ok(())
     }
 }

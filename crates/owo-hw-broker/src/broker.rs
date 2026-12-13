@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::cobs::{
-    encode_draw_batch_cobs, AssetUploadOutcome, PsramAssetCache, DEFAULT_PSRAM_BUDGET_BYTES,
+    encode_draw_batch_cobs, AssetUploadOutcome, PsramAssetCache, TonePacket,
+    DEFAULT_PSRAM_BUDGET_BYTES, DEFAULT_TONE_DUTY, DEFAULT_TONE_VOLUME,
 };
 use crate::error::HwError;
 use crate::framebuffer::{resolve_owo_home, Rgb565Framebuffer, DISPLAY_HEIGHT, DISPLAY_WIDTH};
@@ -36,9 +37,10 @@ use crate::lease::{
 };
 use crate::sim_window::{render_standby_hud_rgba, SimWindowBridge, SimWindowLayout};
 use crate::usb::{
-    PadActor, PadKey, PadKeyEvent, PadTransport, RealUsbPadTransport, RealUsbTerminalTransport,
-    TerminalActor, TerminalSubmitOutcome, TerminalTransport, VirtualPadTransport,
-    VirtualTerminalTransport, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    LedCommand, LedMode, LedSlotState, PadActor, PadKey, PadKeyEvent, PadTransport,
+    RealUsbPadTransport, RealUsbTerminalTransport, TerminalActor, TerminalSubmitOutcome,
+    TerminalTransport, VirtualPadTransport, VirtualTerminalTransport, PAD_LED_COUNT,
+    PAD_LED_MASK_ALL, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 
 /// Registered service identifier on `owod`.
@@ -157,6 +159,75 @@ pub struct AssetUploadParams {
     pub pixels_rgb565: Vec<u16>,
 }
 
+/// Parameters for generic `hw.tone` buzzer/tone RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToneRequestParams {
+    pub freq_hz: u16,
+    pub duration_ms: u16,
+    #[serde(default)]
+    pub duty: Option<u8>,
+    #[serde(default)]
+    pub volume: Option<u8>,
+}
+
+/// Result of `hw.tone` (strictly one-way output; honors Tier 3 audio hard-mute).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToneOutcome {
+    pub freq_hz: u16,
+    pub duration_ms: u16,
+    pub duty: u8,
+    pub volume: u8,
+    pub muted: bool,
+    pub dispatched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalSubmitOutcome>,
+}
+
+/// Snapshot of the last `hw.tone` command recorded by `HwBroker` for `hw.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToneSnapshot {
+    pub freq_hz: u16,
+    pub duration_ms: u16,
+    pub duty: u8,
+    pub volume: u8,
+    pub muted: bool,
+    pub dispatched: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Parameters for generic `hw.led` RGB LED control RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedRequestParams {
+    #[serde(default)]
+    pub index: Option<u8>,
+    #[serde(default)]
+    pub mask: Option<u8>,
+    #[serde(default)]
+    pub r: Option<u8>,
+    #[serde(default)]
+    pub g: Option<u8>,
+    #[serde(default)]
+    pub b: Option<u8>,
+    #[serde(default)]
+    pub rgb8: Option<[u8; 3]>,
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    #[serde(default)]
+    pub mode: Option<LedMode>,
+}
+
+/// Result of `hw.led` (strictly one-way output; never emits `hw.input.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedOutcome {
+    pub mask: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub brightness: u8,
+    pub mode: LedMode,
+    pub dispatched: bool,
+}
+
 /// Result of `hw.inject` batch execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InjectOutcome {
@@ -220,6 +291,10 @@ pub struct HwStatusResult {
     pub psram_asset_count: usize,
     pub display_active: DisplayActiveState,
     pub leases: Vec<SurfaceLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tone: Option<ToneSnapshot>,
+    #[serde(default)]
+    pub led_states: Vec<LedSlotState>,
 }
 
 /// Side effects produced by a single [`HwBroker::dispatch_action`] call for emission to `owod`.
@@ -284,6 +359,18 @@ pub fn build_ability_manifest() -> AbilityManifest {
             cmd(
                 "asset_upload",
                 "Upload an RGB565 asset into the BLAKE3-indexed PSRAM cache.",
+                RiskTier::Write,
+                true,
+            ),
+            cmd(
+                "tone",
+                "Emit a bounded generic buzzer/tone packet (suppressed when Tier 3 audio hard-mute is active; never emits hw.input).",
+                RiskTier::Write,
+                false,
+            ),
+            cmd(
+                "led",
+                "Update addressable OwO Pad RGB LEDs via Raw HID 0xFF60 (one-way output; never emits hw.input).",
                 RiskTier::Write,
                 true,
             ),
@@ -358,6 +445,7 @@ pub struct HwBroker {
     owo_home: Option<PathBuf>,
     socket_path: Option<PathBuf>,
     capture_seq: u64,
+    last_tone: Option<ToneSnapshot>,
     sim_bridge: Option<Arc<SimWindowBridge>>,
     launched_sim_child: Option<Child>,
 }
@@ -445,6 +533,7 @@ impl HwBroker {
             owo_home,
             socket_path: None,
             capture_seq: 0,
+            last_tone: None,
             sim_bridge: None,
             launched_sim_child: None,
         })
@@ -532,6 +621,8 @@ impl HwBroker {
             psram_asset_count: self.psram.len(),
             display_active: self.display_active_state(),
             leases: self.leases.list_leases(),
+            last_tone: self.last_tone,
+            led_states: self.pad.led_states().to_vec(),
         }
     }
 
@@ -650,6 +741,143 @@ impl HwBroker {
     ) -> Result<AssetUploadOutcome, HwError> {
         self.psram
             .upload_rgb565(params.width, params.height, params.pixels_rgb565)
+    }
+
+    /// Validates and dispatches a generic `hw.tone` buzzer packet over COBS, honoring Tier 3
+    /// audio hard-mute (`leases.audio_muted()`) and Infinite-Loop Guardrail #1.
+    pub fn tone(&mut self, params: &ToneRequestParams) -> Result<ToneOutcome, HwError> {
+        let packet = TonePacket {
+            freq_hz: params.freq_hz,
+            duration_ms: params.duration_ms,
+            duty: params.duty.unwrap_or(DEFAULT_TONE_DUTY),
+            volume: params.volume.unwrap_or(DEFAULT_TONE_VOLUME),
+        };
+        packet.validate()?;
+
+        let now = self.now_mono_ms();
+        let _ = self.sweep_expired_and_apply(now)?;
+
+        if self.leases.audio_muted() {
+            self.last_tone = Some(ToneSnapshot {
+                freq_hz: packet.freq_hz,
+                duration_ms: packet.duration_ms,
+                duty: packet.duty,
+                volume: packet.volume,
+                muted: true,
+                dispatched: false,
+                timestamp_ms: now,
+            });
+            return Ok(ToneOutcome {
+                freq_hz: packet.freq_hz,
+                duration_ms: packet.duration_ms,
+                duty: packet.duty,
+                volume: packet.volume,
+                muted: true,
+                dispatched: false,
+                terminal: None,
+            });
+        }
+
+        let terminal_outcome = self.terminal.submit_tone(&packet, now)?;
+        let dispatched =
+            terminal_outcome.packets_sent_now > 0 || terminal_outcome.packets_deferred_settling > 0;
+        self.last_tone = Some(ToneSnapshot {
+            freq_hz: packet.freq_hz,
+            duration_ms: packet.duration_ms,
+            duty: packet.duty,
+            volume: packet.volume,
+            muted: false,
+            dispatched,
+            timestamp_ms: now,
+        });
+        Ok(ToneOutcome {
+            freq_hz: packet.freq_hz,
+            duration_ms: packet.duration_ms,
+            duty: packet.duty,
+            volume: packet.volume,
+            muted: false,
+            dispatched,
+            terminal: Some(terminal_outcome),
+        })
+    }
+
+    /// Validates and dispatches a generic `hw.led` Raw HID `0xFF60` command, preserving
+    /// Infinite-Loop Guardrail #1 (strictly one-way output).
+    pub fn led(&mut self, params: &LedRequestParams) -> Result<LedOutcome, HwError> {
+        let mask = match (params.index, params.mask) {
+            (Some(_), Some(_)) => {
+                return Err(HwError::InvalidParams(
+                    "hw.led accepts either index or mask, not both".into(),
+                ));
+            }
+            (Some(idx), None) => {
+                if idx >= PAD_LED_COUNT {
+                    return Err(HwError::InvalidParams(format!(
+                        "hw.led index {idx} outside 0..={}",
+                        PAD_LED_COUNT - 1
+                    )));
+                }
+                1u8 << idx
+            }
+            (None, Some(m)) => {
+                if m == 0 || (m & !PAD_LED_MASK_ALL) != 0 {
+                    return Err(HwError::InvalidParams(format!(
+                        "hw.led mask 0x{m:02X} outside 0x01..=0x{PAD_LED_MASK_ALL:02X}"
+                    )));
+                }
+                m
+            }
+            (None, None) => PAD_LED_MASK_ALL,
+        };
+
+        let mode = params.mode.unwrap_or_default();
+        let any_channel = params.r.is_some() || params.g.is_some() || params.b.is_some();
+        let (r, g, b) = match (params.rgb8, any_channel) {
+            (Some(_), true) => {
+                return Err(HwError::InvalidParams(
+                    "hw.led accepts either rgb8 or r/g/b channels, not both".into(),
+                ));
+            }
+            (Some([r, g, b]), false) => (r, g, b),
+            (None, true) => match (params.r, params.g, params.b) {
+                (Some(r), Some(g), Some(b)) => (r, g, b),
+                _ => {
+                    return Err(HwError::InvalidParams(
+                        "hw.led requires all three r, g, and b channels when setting RGB".into(),
+                    ));
+                }
+            },
+            (None, false) if mode == LedMode::Off => (0, 0, 0),
+            (None, false) => {
+                return Err(HwError::InvalidParams(
+                    "hw.led requires rgb8 or r/g/b unless mode is 'off'".into(),
+                ));
+            }
+        };
+
+        let brightness = if mode == LedMode::Off {
+            0
+        } else {
+            params.brightness.unwrap_or(u8::MAX)
+        };
+        let cmd = LedCommand {
+            mask,
+            r,
+            g,
+            b,
+            brightness,
+            mode,
+        };
+        let dispatched = self.pad.send_led(cmd)?;
+        Ok(LedOutcome {
+            mask,
+            r,
+            g,
+            b,
+            brightness,
+            mode,
+            dispatched,
+        })
     }
 
     /// Atomically validates, COBS-encodes (`< 2 KB`), rasterizes, and transmits `hw.draw`.
@@ -908,6 +1136,26 @@ impl HwBroker {
             "asset_upload" => {
                 let params: AssetUploadParams = from_json_map(arguments, "hw.asset_upload")?;
                 let outcome = self.asset_upload(params)?;
+                let res = to_json_map(&outcome)?;
+                Ok(ActionDispatchOutcome {
+                    result: res,
+                    state_dirty: false,
+                    emitted_input_events: Vec::new(),
+                })
+            }
+            "tone" => {
+                let params: ToneRequestParams = from_json_map(arguments, "hw.tone")?;
+                let outcome = self.tone(&params)?;
+                let res = to_json_map(&outcome)?;
+                Ok(ActionDispatchOutcome {
+                    result: res,
+                    state_dirty: false,
+                    emitted_input_events: Vec::new(),
+                })
+            }
+            "led" => {
+                let params: LedRequestParams = from_json_map(arguments, "hw.led")?;
+                let outcome = self.led(&params)?;
                 let res = to_json_map(&outcome)?;
                 Ok(ActionDispatchOutcome {
                     result: res,

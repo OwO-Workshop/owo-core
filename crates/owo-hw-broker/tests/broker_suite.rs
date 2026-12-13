@@ -126,6 +126,8 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
         "hw.lease_release",
         "hw.draw",
         "hw.asset_upload",
+        "hw.tone",
+        "hw.led",
         "hw.inject",
         "hw.capture",
         "hw.sim",
@@ -1026,7 +1028,29 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         "expected >= 4 hw.input.key events replayed from live owod EventBus, observed {observed_bus_events}"
     );
 
-    // 6. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata
+    // 6. Verify `hw.tone` and `hw.led` RPCs succeed end-to-end through `owod` `service.call`.
+    let mut tone_args = Map::new();
+    tone_args.insert("freq_hz".into(), json!(880));
+    tone_args.insert("duration_ms".into(), json!(120));
+    tone_args.insert("duty".into(), json!(50));
+    tone_args.insert("volume".into(), json!(80));
+    let tone_res = call_hw(&mut client, "tone", tone_args)?;
+    assert_eq!(tone_res.get("freq_hz").and_then(Value::as_u64), Some(880));
+    assert_eq!(tone_res.get("muted").and_then(Value::as_bool), Some(false));
+
+    let mut led_args = Map::new();
+    led_args.insert("index".into(), json!(1));
+    led_args.insert("rgb8".into(), json!([0, 212, 170]));
+    led_args.insert("brightness".into(), json!(200));
+    led_args.insert("mode".into(), json!("pulse"));
+    let led_res = call_hw(&mut client, "led", led_args)?;
+    assert_eq!(led_res.get("mask").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        led_res.get("dispatched").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 7. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata
     //    and `run_sim_attach_client_loop` forwards K2 clicks through `owod` without Conflict!
     let sim_res = call_hw(&mut client, "sim", Map::new())?;
     assert_eq!(
@@ -1902,5 +1926,268 @@ fn real_usb_terminal_transport_vid_discovery_and_probe_auto_open_are_safe_headle
     assert!(!real_broker.terminal().is_connected());
     let (_, events) = real_broker.tick(Duration::ZERO)?;
     assert!(events.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hw_tone_and_led_dispatch_validate_bounds_honor_tier3_mute_and_emit_zero_input_events(
+) -> TestResult {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    // Advance past mandatory 250 ms USB settle window so terminal transmits immediately.
+    let _ = broker.advance_ms(USB_SETTLE_DELAY_MS);
+
+    // 1. Valid hw.tone succeeds with empty emitted_input_events (Infinite-Loop Guardrail #1).
+    let mut tone_args = Map::new();
+    tone_args.insert("freq_hz".into(), json!(440));
+    tone_args.insert("duration_ms".into(), json!(150));
+    let tone_out = broker.dispatch_action("tone", &tone_args)?;
+    assert!(
+        tone_out.emitted_input_events.is_empty(),
+        "hw.tone must never emit hw.input.* events"
+    );
+    assert_eq!(
+        tone_out.result.get("muted").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        tone_out.result.get("dispatched").and_then(Value::as_bool),
+        Some(true)
+    );
+    let sent_after_first_tone = broker.terminal().packets_sent();
+    assert_eq!(sent_after_first_tone, 1);
+
+    // Boundary checks on both sides for hw.tone (PROG-020).
+    for (label, bad_args) in [
+        ("freq_hz=0", json!({"freq_hz": 0, "duration_ms": 100})),
+        ("freq_hz=19", json!({"freq_hz": 19, "duration_ms": 100})),
+        (
+            "freq_hz=20001",
+            json!({"freq_hz": 20001, "duration_ms": 100}),
+        ),
+        ("duration_ms=0", json!({"freq_hz": 440, "duration_ms": 0})),
+        (
+            "duration_ms=10001",
+            json!({"freq_hz": 440, "duration_ms": 10001}),
+        ),
+        (
+            "duty=0",
+            json!({"freq_hz": 440, "duration_ms": 100, "duty": 0}),
+        ),
+        (
+            "duty=101",
+            json!({"freq_hz": 440, "duration_ms": 100, "duty": 101}),
+        ),
+        (
+            "volume=101",
+            json!({"freq_hz": 440, "duration_ms": 100, "volume": 101}),
+        ),
+    ] {
+        let map = bad_args
+            .as_object()
+            .cloned()
+            .ok_or("expected JSON object")?;
+        let err = broker.dispatch_action("tone", &map);
+        assert!(
+            matches!(err, Err(HwError::InvalidParams(_))),
+            "expected InvalidParams for hw.tone {label}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        broker.terminal().packets_sent(),
+        sent_after_first_tone,
+        "failed hw.tone validation must not transmit any packet"
+    );
+
+    // Valid boundary extremes pass.
+    for ok_args in [
+        json!({"freq_hz": 20, "duration_ms": 1, "duty": 1, "volume": 0}),
+        json!({"freq_hz": 20000, "duration_ms": 10000, "duty": 100, "volume": 100}),
+    ] {
+        let map = ok_args.as_object().cloned().ok_or("expected JSON object")?;
+        let out = broker.dispatch_action("tone", &map)?;
+        assert!(out.emitted_input_events.is_empty());
+        assert_eq!(
+            out.result.get("dispatched").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    // 2. Tier 3 overlay lease with AudioPolicy::Mute suppresses hw.tone output.
+    let (overlay_lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: LeaseTier::Overlay.as_u8(),
+        owner_id: "speak".into(),
+        owner_pid: 4242,
+        pidversion: 7,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Mute,
+    })?;
+    assert!(broker.leases().audio_muted());
+    let packets_before_mute = broker.terminal().packets_sent();
+    let muted_out = broker.dispatch_action("tone", &tone_args)?;
+    assert!(muted_out.emitted_input_events.is_empty());
+    assert_eq!(
+        muted_out.result.get("muted").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        muted_out.result.get("dispatched").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        broker.terminal().packets_sent(),
+        packets_before_mute,
+        "muted hw.tone must not transmit any buzzer packet to terminal"
+    );
+
+    // Releasing Tier 3 mute lease restores hw.tone transmission.
+    let _ = broker.lease_release(&LeaseReleaseParams {
+        lease_id: overlay_lease.lease_id,
+        owner_id: "speak".into(),
+    })?;
+    assert!(!broker.leases().audio_muted());
+    let packets_after_release = broker.terminal().packets_sent();
+    let unmuted_out = broker.dispatch_action("tone", &tone_args)?;
+    assert_eq!(
+        unmuted_out.result.get("muted").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        unmuted_out
+            .result
+            .get("dispatched")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(broker.terminal().packets_sent(), packets_after_release + 1);
+
+    // 3. Valid hw.led payloads (index + r/g/b, mask + rgb8, off mode) succeed with empty input events.
+    let mut led_rgb = Map::new();
+    led_rgb.insert("index".into(), json!(0));
+    led_rgb.insert("r".into(), json!(255));
+    led_rgb.insert("g".into(), json!(128));
+    led_rgb.insert("b".into(), json!(64));
+    led_rgb.insert("brightness".into(), json!(180));
+    led_rgb.insert("mode".into(), json!("solid"));
+    let led_out = broker.dispatch_action("led", &led_rgb)?;
+    assert!(
+        led_out.emitted_input_events.is_empty(),
+        "hw.led must never emit hw.input.* events"
+    );
+    assert_eq!(led_out.result.get("mask").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        led_out.result.get("dispatched").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let mut led_mask = Map::new();
+    led_mask.insert("mask".into(), json!(0b110));
+    led_mask.insert("rgb8".into(), json!([10, 20, 30]));
+    led_mask.insert("mode".into(), json!("blink"));
+    let led_mask_out = broker.dispatch_action("led", &led_mask)?;
+    assert!(led_mask_out.emitted_input_events.is_empty());
+    assert_eq!(
+        led_mask_out.result.get("mask").and_then(Value::as_u64),
+        Some(6)
+    );
+
+    let mut led_off = Map::new();
+    led_off.insert("index".into(), json!(2));
+    led_off.insert("mode".into(), json!("off"));
+    let led_off_out = broker.dispatch_action("led", &led_off)?;
+    assert_eq!(
+        led_off_out.result.get("brightness").and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // Verify virtual state snapshot exposed in hw.status.
+    let status = broker.status();
+    assert!(status.last_tone.is_some());
+    assert_eq!(status.led_states.len(), 3);
+    assert_eq!(status.led_states[0].r, 255);
+    assert_eq!(status.led_states[1].g, 20);
+    assert_eq!(status.led_states[2].brightness, 0);
+
+    // Invalid hw.led payloads fail closed.
+    for (label, bad_args) in [
+        ("index=3", json!({"index": 3, "rgb8": [1, 2, 3]})),
+        ("mask=0", json!({"mask": 0, "rgb8": [1, 2, 3]})),
+        ("mask=0x08", json!({"mask": 8, "rgb8": [1, 2, 3]})),
+        (
+            "both index and mask",
+            json!({"index": 0, "mask": 1, "rgb8": [1, 2, 3]}),
+        ),
+        (
+            "both rgb8 and r",
+            json!({"index": 0, "rgb8": [1, 2, 3], "r": 1}),
+        ),
+        ("partial rgb", json!({"index": 0, "r": 10, "g": 20})),
+        (
+            "missing color for solid",
+            json!({"index": 0, "mode": "solid"}),
+        ),
+    ] {
+        let map = bad_args
+            .as_object()
+            .cloned()
+            .ok_or("expected JSON object")?;
+        let err = broker.dispatch_action("led", &map);
+        assert!(
+            matches!(err, Err(HwError::InvalidParams(_))),
+            "expected InvalidParams for hw.led {label}, got {err:?}"
+        );
+    }
+
+    // Offline RealUsb broker degrades cleanly without hardware attached.
+    let mut offline_broker = HwBroker::new(
+        HwBrokerConfig {
+            live_os_proc_watch: false,
+            ..HwBrokerConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    let off_tone = offline_broker.dispatch_action("tone", &tone_args)?;
+    assert_eq!(
+        off_tone.result.get("dispatched").and_then(Value::as_bool),
+        Some(false)
+    );
+    let off_led = offline_broker.dispatch_action("led", &led_rgb)?;
+    assert_eq!(
+        off_led.result.get("dispatched").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(offline_broker.status().led_states[0].r, 255);
+    Ok(())
+}
+
+#[test]
+fn lease_proc_watcher_verifies_udata_pidversion_on_note_exit() -> TestResult {
+    let mut watcher = owo_hw_broker::LeaseProcWatcher::new(false)?;
+    let owner_v1 = LeaseOwnerIdentity::new(5001, 11);
+    let owner_v2 = LeaseOwnerIdentity::new(5001, 22);
+    assert!(watcher.watch(owner_v1)?);
+    assert!(watcher.watch(owner_v2)?);
+
+    // Stale NOTE_EXIT with mismatched pidversion is ignored and removes nothing.
+    assert_eq!(watcher.apply_note_exit_event(5001, 999), None);
+
+    // Matching NOTE_EXIT for v1 pops ONLY v1 and preserves v2.
+    assert_eq!(watcher.apply_note_exit_event(5001, 11), Some(owner_v1));
+    assert_eq!(watcher.apply_note_exit_event(5001, 11), None);
+
+    // Matching NOTE_EXIT for v2 pops v2.
+    assert_eq!(watcher.apply_note_exit_event(5001, 22), Some(owner_v2));
+    assert_eq!(watcher.apply_note_exit_event(5001, 22), None);
     Ok(())
 }

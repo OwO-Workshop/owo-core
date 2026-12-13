@@ -313,6 +313,68 @@ impl LeaseProcWatcher {
         }
     }
 
+    /// Applies a single `EVFILT_PROC` `NOTE_EXIT` event stamped with `(pid, udata_pidversion)`.
+    ///
+    /// Returns `Some(LeaseOwnerIdentity)` iff `(pid, udata_pidversion)` matches an actively
+    /// watched entry; mismatched `pidversion` events are ignored without disturbing other
+    /// registrations on `pid`.
+    pub fn apply_note_exit_event(
+        &mut self,
+        pid: i32,
+        udata_pidversion: i32,
+    ) -> Option<LeaseOwnerIdentity> {
+        let mut remove_pid = false;
+        let mut next_pv_to_rearm: Option<i32> = None;
+        let mut matched = false;
+        if let Some(versions) = self.watched_by_pid.get_mut(&pid) {
+            if let Some(pos) = versions.iter().position(|&v| v == udata_pidversion) {
+                let _ = versions.remove(pos);
+                matched = true;
+                if versions.is_empty() {
+                    remove_pid = true;
+                } else {
+                    next_pv_to_rearm = versions.first().copied();
+                }
+            }
+        }
+        if !matched {
+            return None;
+        }
+        if remove_pid {
+            let _ = self.watched_by_pid.remove(&pid);
+        }
+        #[cfg(target_os = "macos")]
+        if self.live_os_watch && pid > 0 {
+            if let Some(next_pv) = next_pv_to_rearm {
+                let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+                change.ident = pid as libc::uintptr_t;
+                change.filter = libc::EVFILT_PROC;
+                change.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
+                change.fflags = libc::NOTE_EXIT;
+                change.udata = (next_pv as u32 as usize) as *mut libc::c_void;
+                let changes = [change];
+                let mut empty_out: [libc::kevent; 0] = [];
+                let zero_ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: Re-arming remaining pidversion on oneshot `EVFILT_PROC`; ESRCH ignored.
+                let _ = unsafe {
+                    libc::kevent(
+                        self.kq_fd.as_raw_fd(),
+                        changes.as_ptr(),
+                        1,
+                        empty_out.as_mut_ptr(),
+                        0,
+                        &zero_ts,
+                    )
+                };
+            }
+        }
+        let _ = next_pv_to_rearm;
+        Some(LeaseOwnerIdentity::new(pid, udata_pidversion))
+    }
+
     /// Polls `kqueue` for exited watched owners up to `timeout`.
     pub fn poll_exited(&mut self, timeout: Duration) -> Result<Vec<LeaseOwnerIdentity>, HwError> {
         if !self.live_os_watch {
@@ -352,10 +414,9 @@ impl LeaseProcWatcher {
                 for ev in &events[..count] {
                     if ev.filter == libc::EVFILT_PROC && (ev.fflags & libc::NOTE_EXIT) != 0 {
                         if let Ok(pid) = i32::try_from(ev.ident) {
-                            if let Some(versions) = self.watched_by_pid.remove(&pid) {
-                                for pv in versions {
-                                    exited.push(LeaseOwnerIdentity::new(pid, pv));
-                                }
+                            let pidversion = (ev.udata as usize as u32) as i32;
+                            if let Some(owner) = self.apply_note_exit_event(pid, pidversion) {
+                                exited.push(owner);
                             }
                         }
                     }
