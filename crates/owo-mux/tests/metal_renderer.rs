@@ -3,10 +3,15 @@
 
 #![cfg(target_os = "macos")]
 
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 
+use owo_ctl::CaptureRequest;
+use owo_mux::clock::ManualClock;
 use owo_mux::fps_overlay::{append_fps_overlay, card_rect, FpsHistory};
-use owo_mux::headless::HeadlessCaptureState;
+use owo_mux::headless::{HeadlessCaptureState, HeadlessMuxHost};
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
@@ -16,6 +21,7 @@ use owo_mux::render_target::{
 };
 use owo_mux::shell::BoringShell;
 use owo_mux::DisplayMode;
+use serde_json::{Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -560,6 +566,193 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
         bright_px > 40,
         "post-eviction glyphs must still render crisply, got {bright_px} bright pixels"
     );
+
+    Ok(())
+}
+
+struct TempCaptureDir(PathBuf);
+
+impl TempCaptureDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-mux-metal-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempCaptureDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn headless_mux_host_metal_target_renders_capture_and_matches_raster_parity() -> TestResult {
+    let tmp = TempCaptureDir::new("host")?;
+    let out_png = tmp.0.join("v16-metal.png");
+
+    let mut metal_host = HeadlessMuxHost::new_metal(ManualClock::new(1_000))?;
+    let expected_device = metal_host.target().device_name().to_owned();
+    assert!(!expected_device.is_empty());
+    assert_eq!(metal_host.target().backend_name(), expected_device);
+    assert_ne!(metal_host.target().backend_name(), "CoreText+RGBA8");
+
+    let req = CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(out_png.to_string_lossy().into_owned()),
+        width: None,
+        height: None,
+        scale: Some(2.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: Map::new(),
+    };
+    let cap = metal_host.capture(&req)?;
+    assert_eq!((cap.width, cap.height), (2880, 1800));
+    assert_eq!(
+        cap.extra.get("renderer").and_then(Value::as_str),
+        Some(expected_device.as_str())
+    );
+    let written_png = fs::read(&out_png)?;
+    assert!(
+        written_png.starts_with(b"\x89PNG\r\n\x1a\n") && written_png.len() > 256,
+        "expected valid non-empty PNG written by Metal HeadlessMuxHost"
+    );
+
+    let (scene, _) = metal_host.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
+    let png_bytes = metal_host.capture_png(&scene)?;
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") && png_bytes.len() > 256);
+
+    let gpu_frame = metal_host.target_mut().render_frame(&scene)?;
+    let mut raster_host = HeadlessMuxHost::new_raster(ManualClock::new(1_000))?;
+    let cpu_frame = raster_host.target_mut().render_frame(&scene)?;
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad < 2.5,
+        "HeadlessMuxHost Metal vs CPU raster MAD too high: {mad:.3}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
+    let tmp = TempCaptureDir::new("cli")?;
+    let mux_bin = env!("CARGO_BIN_EXE_owo-mux");
+    let expected_device = MetalSceneRenderer::new()?.device_name().to_owned();
+
+    // 1. Default (`--renderer auto`): uses live MetalSceneRenderer on Apple Silicon.
+    let auto_png = tmp.0.join("auto.png");
+    let auto_out = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(&auto_png)
+        .output()?;
+    assert!(
+        auto_out.status.success(),
+        "default --headless-capture failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_json: Value = serde_json::from_slice(&auto_out.stdout)?;
+    assert_eq!(
+        auto_json.get("renderer").and_then(Value::as_str),
+        Some(expected_device.as_str())
+    );
+    assert!(fs::read(&auto_png)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 2. Explicit `--renderer metal --verify-parity`: runs Metal GPU + CPU parity check.
+    let metal_png = tmp.0.join("metal.png");
+    let metal_out = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(&metal_png)
+        .arg("--renderer")
+        .arg("metal")
+        .arg("--biome")
+        .arg("ancient-temple")
+        .arg("--verify-parity")
+        .output()?;
+    assert!(
+        metal_out.status.success(),
+        "--renderer metal --verify-parity failed: {}",
+        String::from_utf8_lossy(&metal_out.stderr)
+    );
+    let metal_json: Value = serde_json::from_slice(&metal_out.stdout)?;
+    assert_eq!(
+        metal_json.get("renderer").and_then(Value::as_str),
+        Some(expected_device.as_str())
+    );
+    let parity_mad = metal_json
+        .get("parity_mad")
+        .and_then(Value::as_f64)
+        .ok_or("missing parity_mad in --verify-parity JSON output")?;
+    assert!(
+        parity_mad.is_finite() && parity_mad < 3.0,
+        "expected Metal vs CPU parity_mad < 3.0, got {parity_mad}"
+    );
+    assert!(fs::read(&metal_png)?.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 3. Explicit `--renderer raster` and `--renderer=cpu`: forces CPU SceneRasterTarget.
+    let raster_png = tmp.0.join("raster.png");
+    let raster_out = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(&raster_png)
+        .arg("--renderer")
+        .arg("raster")
+        .output()?;
+    assert!(
+        raster_out.status.success(),
+        "--renderer raster failed: {}",
+        String::from_utf8_lossy(&raster_out.stderr)
+    );
+    let raster_json: Value = serde_json::from_slice(&raster_out.stdout)?;
+    assert_eq!(
+        raster_json.get("renderer").and_then(Value::as_str),
+        Some("CoreText+RGBA8")
+    );
+
+    let cpu_png = tmp.0.join("cpu.png");
+    let cpu_out = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(&cpu_png)
+        .arg("--renderer=cpu")
+        .output()?;
+    assert!(
+        cpu_out.status.success(),
+        "--renderer=cpu failed: {}",
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_json: Value = serde_json::from_slice(&cpu_out.stdout)?;
+    assert_eq!(
+        cpu_json.get("renderer").and_then(Value::as_str),
+        Some("CoreText+RGBA8")
+    );
+
+    // 4. Invalid `--renderer` and conflicting `--verify-parity --renderer=cpu` fail cleanly.
+    let bad_renderer = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(tmp.0.join("bad.png"))
+        .arg("--renderer")
+        .arg("vulkan")
+        .output()?;
+    assert!(!bad_renderer.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_renderer.stderr);
+    assert!(
+        bad_stderr.contains("invalid --renderer"),
+        "expected clean --renderer parse error, got: {bad_stderr}"
+    );
+
+    let bad_parity = Command::new(mux_bin)
+        .arg("--headless-capture")
+        .arg(tmp.0.join("bad-parity.png"))
+        .arg("--renderer=cpu")
+        .arg("--verify-parity")
+        .output()?;
+    assert!(!bad_parity.status.success());
 
     Ok(())
 }

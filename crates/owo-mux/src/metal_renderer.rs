@@ -43,8 +43,8 @@ mod macos_gpu {
 
     use crate::raster::{CoreTextCache, MAX_PHYS_FONT_SIZE};
     use crate::render_target::{
-        ActivationPolicy, ColorRgba, RenderBackendInfo, RenderError, RenderScene, RenderedFrame,
-        SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
+        ActivationPolicy, ColorRgba, MuxRenderTarget, RenderBackendInfo, RenderError, RenderScene,
+        RenderedFrame, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
     };
 
     use super::{MetalRendererStats, OffscreenGpuTimings};
@@ -2009,6 +2009,17 @@ fragment float4 text_frag(
         }
     }
 
+    impl MuxRenderTarget for MetalSceneRenderer {
+        fn render_frame(&mut self, scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
+            self.render_to_offscreen_texture(scene)
+                .map(|(frame, _)| frame)
+        }
+
+        fn backend_name(&self) -> &str {
+            self.device_name()
+        }
+    }
+
     fn compile_shader_library(device: NonNull<c_void>) -> Result<OwnedObjc, RenderError> {
         let source_ns = rust_to_nsstring(SCENE_MSL_SOURCE)?;
         let sel_new_lib = get_sel(c"newLibraryWithSource:options:error:")?;
@@ -2725,7 +2736,7 @@ fragment float4 text_frag(
 
 #[cfg(not(target_os = "macos"))]
 mod macos_gpu {
-    use crate::render_target::{RenderError, RenderScene, RenderedFrame};
+    use crate::render_target::{MuxRenderTarget, RenderError, RenderScene, RenderedFrame};
 
     use super::{MetalRendererStats, OffscreenGpuTimings};
 
@@ -2780,6 +2791,18 @@ mod macos_gpu {
             Err(RenderError::MetalUnavailable(
                 "Metal GPU renderer requires macOS Apple Silicon".into(),
             ))
+        }
+    }
+
+    impl MuxRenderTarget for MetalSceneRenderer {
+        fn render_frame(&mut self, _scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
+            Err(RenderError::MetalUnavailable(
+                "Metal GPU renderer requires macOS Apple Silicon".into(),
+            ))
+        }
+
+        fn backend_name(&self) -> &str {
+            self.device_name()
         }
     }
 }
