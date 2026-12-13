@@ -1485,11 +1485,16 @@ impl BoringShell {
         self.hovered_id.as_deref()
     }
 
-    /// Clears pointer hover state across shell panels; returns `true` if hover visibly changed.
+    /// Clears pointer hover state across shell panels; returns `true` if hover or close-hold changed.
     pub fn clear_hover(&mut self) -> bool {
         let changed = self.hovered_id.take().is_some();
         self.right_panel.hovered_id = None;
-        changed
+        let cancelled = self
+            .active_hold_delete
+            .as_ref()
+            .is_some_and(|h| h.trigger == HoldDeleteTrigger::CloseButton)
+            && self.cancel_hold_delete();
+        changed || cancelled
     }
 
     #[must_use]
@@ -1617,6 +1622,13 @@ impl BoringShell {
             || self.buddy_picker_target.is_some()
             || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
+    }
+
+    fn can_escape_hold_delete(&self) -> bool {
+        self.focused_panel == Some(PanelFocus::LeftRail)
+            && !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+            && self.left_rail.sessions().len() > 1
     }
 
     fn delete_session_and_sync(&mut self, sid: &str) -> bool {
@@ -5238,9 +5250,7 @@ impl BoringShell {
                 let key_lower = key.to_ascii_lowercase();
                 if norm.is_empty()
                     && matches!(key_lower.as_str(), "escape" | "esc")
-                    && !self.any_overlay_open()
-                    && self.left_rail.inline_edit().is_none()
-                    && self.left_rail.sessions().len() > 1
+                    && self.can_escape_hold_delete()
                     && self.active_hold_delete.is_none()
                 {
                     let active_sid = self.left_rail.active_session_id().to_owned();
@@ -5335,6 +5345,7 @@ impl BoringShell {
                 let key_lower = key.to_ascii_lowercase();
                 if modifiers.is_empty()
                     && matches!(key_lower.as_str(), "escape" | "esc")
+                    && self.can_escape_hold_delete()
                     && *duration_ms >= HOLD_DELETE_THRESHOLD_MS
                 {
                     self.hold_delete_triggered = true;
@@ -5561,6 +5572,18 @@ impl BoringShell {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 self.hovered_id.clone_from(&hit);
                 self.right_panel.hovered_id.clone_from(&hit);
+                let still_over_close = self
+                    .active_hold_delete
+                    .as_ref()
+                    .filter(|h| h.trigger == HoldDeleteTrigger::CloseButton)
+                    .is_none_or(|h| {
+                        hit.as_deref()
+                            .and_then(|id| id.strip_prefix("session_close_"))
+                            == Some(h.session_id.as_str())
+                    });
+                if !still_over_close {
+                    let _ = self.cancel_hold_delete();
+                }
                 if self.wire_scrub_dragging
                     && self.monitor_wire.mode() == MonitorOverlay::WireInspector
                 {
@@ -6518,20 +6541,16 @@ impl BoringShell {
                     if self.left_rail.cancel_inline_edit() {
                         return "key_tap:escape->cancel_rename".to_owned();
                     }
-                    let had_overlay = self.top_bar.auth_popover_open
-                        || self.top_bar.palette_popover_open
-                        || self.settings.is_open
-                        || self.command_palette_open
-                        || self.helper_modal_open
-                        || self.session_picker_open
-                        || self.buddy_picker_target.is_some()
-                        || self.right_panel.open_ticket_idx.is_some()
-                        || self.monitor_wire.mode() != MonitorOverlay::Closed;
-                    if had_overlay {
+                    if self.any_overlay_open() {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
-                    if self.focused_panel.is_some() {
+                    // LeftRail/RightPanel clear focus (keeping any armed LeftRail Escape hold intact);
+                    // Center Terminal falls through to forward 0x1b immediately to the attached PTY.
+                    if matches!(
+                        self.focused_panel,
+                        Some(PanelFocus::LeftRail | PanelFocus::RightPanel)
+                    ) {
                         self.set_focused_panel(None);
                         return "key_tap:escape->clear_focus".to_owned();
                     }
@@ -6543,6 +6562,10 @@ impl BoringShell {
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(&[0x1b]);
                         return "key_tap:escape->pty".to_owned();
+                    }
+                    if self.focused_panel == Some(PanelFocus::Center) {
+                        self.set_focused_panel(None);
+                        return "key_tap:escape->clear_focus".to_owned();
                     }
                     return "key_tap:escape->close_overlays".to_owned();
                 }
