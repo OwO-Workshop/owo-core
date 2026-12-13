@@ -13,7 +13,7 @@ use crate::px_icon::{
     push_px_icon, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
 };
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign, Z_PANEL,
+    ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign, Z_PANEL,
 };
 use crate::{resolve_display_mode, DisplayMode};
 
@@ -112,6 +112,7 @@ pub struct HabitatState {
     biome_id: String,
     step_phase: u8,
     react_ticks: u8,
+    react_accum_ms: u64,
     wander_seq: u32,
     dialogue_idx: usize,
 }
@@ -130,10 +131,11 @@ impl Default for HabitatState {
             is_alert: false,
             alert_session_id: None,
             last_tick_ms: 0,
-            next_wander_ms: 3_200,
+            next_wander_ms: 1_800,
             biome_id: "ancient-temple".to_owned(),
             step_phase: 0,
             react_ticks: 0,
+            react_accum_ms: 0,
             wander_seq: 0,
             dialogue_idx: 0,
         }
@@ -141,6 +143,11 @@ impl Default for HabitatState {
 }
 
 impl HabitatState {
+    /// Returns `true` while the habitat buddy is actively walking, hopping, or reacting.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        (self.x - self.target_x).abs() > 0.5 || self.hop_y.abs() > 0.1 || self.react_ticks > 0
+    }
     /// Returns the canonical slug of the currently active helper buddy (`ALL_BUDDIES`).
     #[must_use]
     pub fn helper_buddy_id(&self) -> &'static str {
@@ -763,6 +770,13 @@ impl LeftRailState {
     }
 
     #[must_use]
+    pub fn has_blinking_pip(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected())
+    }
+
+    #[must_use]
     pub const fn habitat(&self) -> &HabitatState {
         &self.habitat
     }
@@ -802,6 +816,7 @@ impl LeftRailState {
         if reduce_motion {
             self.habitat.hop_y = 0.0;
             self.habitat.react_ticks = 0;
+            self.habitat.react_accum_ms = 0;
             self.habitat.last_tick_ms = now_ms;
             return;
         }
@@ -819,11 +834,19 @@ impl LeftRailState {
             * HABITAT_WALK_SPEED_PX_PER_TICK;
 
         if self.habitat.react_ticks > 0 {
-            self.habitat.react_ticks = self.habitat.react_ticks.saturating_sub(1);
-            self.habitat.hop_y = if self.habitat.react_ticks % 2 == 1 {
+            self.habitat.react_accum_ms = self.habitat.react_accum_ms.saturating_add(dt_ms);
+            if self.habitat.react_accum_ms >= 90 {
+                let steps = (self.habitat.react_accum_ms / 90)
+                    .min(u64::from(self.habitat.react_ticks)) as u8;
+                self.habitat.react_ticks = self.habitat.react_ticks.saturating_sub(steps.max(1));
+                self.habitat.react_accum_ms %= 90;
+            }
+            self.habitat.hop_y = if self.habitat.react_ticks == 0 {
+                0.0
+            } else if self.habitat.react_ticks % 2 == 1 {
                 -5.0
             } else {
-                0.0
+                -2.0
             };
         } else {
             let clamped_target = self
@@ -843,13 +866,16 @@ impl LeftRailState {
                     self.habitat.hop_y = 0.0;
                     self.habitat.next_wander_ms = now_ms.saturating_add(3_200);
                 } else {
+                    let phase_rad = ((now_ms % 360) as f64 / 360.0) * std::f64::consts::PI;
+                    let arc_hop = -(phase_rad.sin() * 4.0).round();
                     self.habitat.step_phase = (self.habitat.step_phase + 1) % 4;
-                    self.habitat.hop_y =
-                        if self.habitat.step_phase == 1 || self.habitat.step_phase == 3 {
-                            -2.0
-                        } else {
-                            0.0
-                        };
+                    self.habitat.hop_y = if arc_hop < 0.0 {
+                        arc_hop
+                    } else if self.habitat.step_phase == 1 || self.habitat.step_phase == 3 {
+                        -2.0
+                    } else {
+                        0.0
+                    };
                 }
             } else {
                 self.habitat.x = clamped_target;
@@ -865,7 +891,7 @@ impl LeftRailState {
                     }
                     self.habitat.target_x = chosen;
                     self.habitat.facing_right = chosen >= self.habitat.x;
-                    self.habitat.next_wander_ms = now_ms.saturating_add(3_200);
+                    self.habitat.next_wander_ms = now_ms.saturating_add(2_400);
                     if !self.habitat.is_alert {
                         self.habitat.thought =
                             HabitatState::biome_thought(&self.habitat.biome_id).to_owned();
@@ -886,8 +912,9 @@ impl LeftRailState {
         self.habitat.facing_right = target >= self.habitat.x;
         self.habitat.target_x = target;
         self.habitat.react_ticks = 0;
-        self.habitat.hop_y = -1.0;
-        self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(4_000);
+        self.habitat.react_accum_ms = 0;
+        self.habitat.hop_y = -3.0;
+        self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(3_200);
         if !self.habitat.is_alert {
             self.habitat.thought = "on my way!".to_owned();
         }
@@ -899,6 +926,7 @@ impl LeftRailState {
         let spec = ALL_BUDDIES[self.habitat.helper_buddy_idx];
         let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
         self.habitat.react_ticks = 6;
+        self.habitat.react_accum_ms = 0;
         self.habitat.hop_y = -5.0;
         self.habitat.thought = format!("{}: {biome_quip}", spec.id);
     }
@@ -3386,18 +3414,69 @@ impl LeftRailState {
                 }
 
                 // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
+                // Warning / needs-attention / disconnected pips blink 1 Hz (`500ms` on/off)
+                // matching `.v16-pip.is-warn` in `prototype-16.html:1077`.
                 let pip_biome = if is_fun {
                     theme.palette_id.as_str()
                 } else {
                     "boring"
                 };
+                let is_warn_pip =
+                    sess.status == SessionStatus::NeedsAttention || sess.is_disconnected();
+                let blink_on =
+                    !is_warn_pip || opts.reduce_motion || (opts.now_ms / 500).is_multiple_of(2);
+                let base_pip_color = if is_warn_pip {
+                    theme.tokens.warn
+                } else {
+                    sess.status.pip_color(theme)
+                };
+                let pip_color = if blink_on {
+                    base_pip_color
+                } else {
+                    ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 76)
+                };
+                let pip_rect = Rect::new(list_rect.x + 54.0, cursor_y + 15.0, 9.0, 9.0);
+                let pip_z = if is_warn_pip { Z_PANEL + 1 } else { Z_PANEL };
+                if is_warn_pip && blink_on && is_fun {
+                    scene.push_glow(SceneGlow::new(
+                        format!("session_pip_glow_{}", sess.id),
+                        pip_rect.x + pip_rect.width * 0.5,
+                        pip_rect.y + pip_rect.height * 0.5,
+                        8.0,
+                        [
+                            ColorRgba::rgba(
+                                base_pip_color.r,
+                                base_pip_color.g,
+                                base_pip_color.b,
+                                110,
+                            ),
+                            ColorRgba::rgba(
+                                base_pip_color.r,
+                                base_pip_color.g,
+                                base_pip_color.b,
+                                48,
+                            ),
+                            ColorRgba::rgba(
+                                base_pip_color.r,
+                                base_pip_color.g,
+                                base_pip_color.b,
+                                0,
+                            ),
+                        ],
+                        pip_z,
+                    ));
+                }
                 scene.push_sprite(status_pip_sprite(
                     &format!("session_pip_{}", sess.id),
                     pip_biome,
-                    sess.status.pip_kind(),
-                    Rect::new(list_rect.x + 54.0, cursor_y + 15.0, 9.0, 9.0),
-                    sess.status.pip_color(theme),
-                    Z_PANEL,
+                    if is_warn_pip {
+                        StatusPipKind::Warn
+                    } else {
+                        sess.status.pip_kind()
+                    },
+                    pip_rect,
+                    pip_color,
+                    pip_z,
                 ));
 
                 // Bold 11px session title or inline rename draft

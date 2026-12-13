@@ -775,3 +775,140 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
 
     Ok(())
 }
+
+#[test]
+fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestResult {
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    let reg = PaletteRegistry::new();
+    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+
+    // 1. Autonomous roaming begins within 1.8s of startup and sets is_moving() + lively hop_y.
+    let start_x = rail.habitat().x;
+    rail.tick_habitat(0, false);
+    assert!(!rail.habitat().is_moving());
+    rail.tick_habitat(1_850, false);
+    assert!(
+        (rail.habitat().target_x - start_x).abs() > 1.0,
+        "pet must pick a new autonomous wander target by 1.85s"
+    );
+    assert!(rail.habitat().is_moving());
+
+    let mut moved = false;
+    let mut saw_hop = false;
+    for step in 1..=20u64 {
+        rail.tick_habitat(1_850 + step * 50, false);
+        if (rail.habitat().x - start_x).abs() > 2.0 {
+            moved = true;
+        }
+        if rail.habitat().hop_y < 0.0 {
+            saw_hop = true;
+        }
+    }
+    assert!(moved, "autonomous roam must move habitat x smoothly");
+    assert!(saw_hop, "autonomous roam must animate hop_y < 0");
+
+    // 2. Warning/disconnected session pip (`prod-api`) blinks on 500ms cadence and freezes on reduce_motion.
+    assert!(rail.has_blinking_pip());
+    let mut scene_on = RenderScene::new(
+        308,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 740.0),
+        &fun_theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(0, false),
+        &mut scene_on,
+        &mut hits,
+    );
+    assert!(
+        scene_on
+            .glows
+            .iter()
+            .any(|g| g.id == "session_pip_glow_prod-api"),
+        "bright phase (0ms) must emit warm amber glow for prod-api warn pip"
+    );
+    let pip_on = scene_on
+        .sprites
+        .iter()
+        .find(|s| s.id == "session_pip_prod-api")
+        .ok_or("missing bright session_pip_prod-api")?;
+    let max_alpha_on = pip_on
+        .rgba_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_alpha_on, 255);
+
+    let mut scene_off = RenderScene::new(
+        308,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 740.0),
+        &fun_theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, false),
+        &mut scene_off,
+        &mut Vec::new(),
+    );
+    assert!(
+        !scene_off
+            .glows
+            .iter()
+            .any(|g| g.id == "session_pip_glow_prod-api"),
+        "dim phase (500ms) must suppress warn pip glow"
+    );
+    let pip_off = scene_off
+        .sprites
+        .iter()
+        .find(|s| s.id == "session_pip_prod-api")
+        .ok_or("missing dimmed session_pip_prod-api")?;
+    let max_alpha_off = pip_off
+        .rgba_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_alpha_off > 0 && max_alpha_off < 120,
+        "dim phase (500ms) must visibly dim warn pip alpha (got {max_alpha_off})"
+    );
+
+    let mut scene_rm = RenderScene::new(
+        308,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 740.0),
+        &fun_theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, true),
+        &mut scene_rm,
+        &mut Vec::new(),
+    );
+    assert!(
+        scene_rm
+            .glows
+            .iter()
+            .any(|g| g.id == "session_pip_glow_prod-api"),
+        "reduce_motion must freeze warn pip bright with glow even at 500ms"
+    );
+
+    Ok(())
+}

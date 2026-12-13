@@ -52,8 +52,11 @@ use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
     main_frame_rect, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
 };
-use crate::top_bar::{AuthProviderStatus, TopBarState};
+use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
+
+/// Double-tap arrow window for intra-menu sub-navigation (e.g., Right Panel tabs).
+pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
 
 const EMBEDDED_OWO_BOT_SHEET: &[u8] = include_bytes!("../../../spec/buddies/owo_bot/sheet.png");
 const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pincer/sheet.png");
@@ -452,9 +455,11 @@ pub struct BoringShell {
     helper_draft: String,
     helper_walk_x: f64,
     helper_target_x: f64,
+    helper_walk_hop_y: f64,
     helper_facing_right: bool,
     helper_bubble_text: String,
     helper_named_anim: Option<(String, u64)>,
+    helper_focused_chip: Option<usize>,
     session_picker_open: bool,
     session_picker_idx: usize,
     buddy_picker_target: Option<BuddyPickerTarget>,
@@ -467,6 +472,9 @@ pub struct BoringShell {
     wire_scrub_dragging: bool,
     seeded_demo_terminal: bool,
     last_tap: Option<(String, Vec<String>, u64)>,
+    last_arrow_tap: Option<(String, bool, u64)>,
+    prev_panel_before_arrow: Option<(PanelFocus, u64)>,
+    keycap_flash_until_ms: Option<u64>,
     last_click_tap: Option<(String, u64)>,
     pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
@@ -546,9 +554,11 @@ impl BoringShell {
             helper_draft: String::new(),
             helper_walk_x: 0.78,
             helper_target_x: 0.78,
+            helper_walk_hop_y: 0.0,
             helper_facing_right: false,
             helper_bubble_text: "ready when you are!".into(),
             helper_named_anim: None,
+            helper_focused_chip: None,
             session_picker_open: false,
             session_picker_idx: 0,
             buddy_picker_target: None,
@@ -561,6 +571,9 @@ impl BoringShell {
             wire_scrub_dragging: false,
             seeded_demo_terminal: seed_demo_terminal,
             last_tap: None,
+            last_arrow_tap: None,
+            prev_panel_before_arrow: None,
+            keycap_flash_until_ms: None,
             last_click_tap: None,
             pending_cmd_n_deadline: None,
             live_pty_enabled: false,
@@ -973,13 +986,42 @@ impl BoringShell {
         self.pending_cmd_n_deadline.is_some()
     }
 
-    /// Advances habitat patrol, helper hallway walking, and named animation timers.
+    /// Returns `true` when any blinking warning/`in_progress` status pip is currently visible.
+    #[must_use]
+    pub fn has_blinking_status_pip(&self) -> bool {
+        self.right_panel.has_blinking_pip() || self.left_rail.has_blinking_pip()
+    }
+
+    fn set_focused_panel(&mut self, focus: Option<PanelFocus>) {
+        self.focused_panel = focus;
+        self.right_panel.is_focused = focus == Some(PanelFocus::RightPanel);
+        if focus == Some(PanelFocus::RightPanel) {
+            if self.right_panel.focused_item_idx.is_none()
+                && self.right_panel.active_tab_item_len() > 0
+            {
+                self.right_panel.focused_item_idx = Some(0);
+            }
+        } else {
+            self.right_panel.focused_item_idx = None;
+        }
+    }
+
+    /// Advances habitat patrol, helper hallway walking, keycap flash, and named animation timers.
     /// Returns `true` when active high-rate motion (walking/jumping/named anim) is in progress.
     pub fn tick_animations(&mut self, now_ms: u64) -> bool {
         let reduce = self.reduce_motion();
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
         if is_fun {
             self.left_rail.tick_habitat(now_ms, reduce);
+        }
+
+        if let Some(until_ms) = self.keycap_flash_until_ms {
+            if now_ms >= until_ms {
+                self.keycap_flash_until_ms = None;
+                if self.left_rail.pressed_key == Some(KeybarKeyId::CmdNav) {
+                    self.left_rail.pressed_key = None;
+                }
+            }
         }
 
         if let Some((_, expires_at)) = self.helper_named_anim {
@@ -991,8 +1033,7 @@ impl BoringShell {
 
         let mut fast_motion = self.helper_named_anim.is_some();
         if is_fun && !reduce {
-            let hab = self.left_rail.habitat();
-            if (hab.x - hab.target_x).abs() > 0.5 || hab.hop_y.abs() > 0.1 {
+            if self.left_rail.habitat().is_moving() {
                 fast_motion = true;
             }
             if self.helper_modal_open {
@@ -1001,9 +1042,17 @@ impl BoringShell {
                     let step = delta.signum() * delta.abs().min(0.025);
                     self.helper_walk_x = (self.helper_walk_x + step).clamp(0.08, 0.92);
                     self.helper_facing_right = delta > 0.0;
+                    let phase_rad = ((now_ms % 320) as f64 / 320.0) * std::f64::consts::PI;
+                    self.helper_walk_hop_y = -(phase_rad.sin() * 4.0).round();
                     fast_motion = true;
+                } else {
+                    self.helper_walk_hop_y = 0.0;
                 }
+            } else {
+                self.helper_walk_hop_y = 0.0;
             }
+        } else {
+            self.helper_walk_hop_y = 0.0;
         }
         fast_motion
     }
@@ -2398,7 +2447,7 @@ impl BoringShell {
             let hab = self.left_rail.habitat();
             let buddy_x = (hallway_rect.x + self.helper_walk_x * hallway_rect.width - 20.0)
                 .clamp(hallway_rect.x + 12.0, hallway_rect.right() - 52.0);
-            let buddy_y = hallway_rect.bottom() - 12.0 - 40.0;
+            let buddy_y = hallway_rect.bottom() - 12.0 - 40.0 + self.helper_walk_hop_y;
             let (pose, badge) = match self.helper_named_anim.as_ref().map(|(a, _)| a.as_str()) {
                 Some("coffee_sip") => (BuddyPose::Snoozing, BuddyBadge::SleepZz),
                 Some("celebrate") => (BuddyPose::Waving, BuddyBadge::AlertBang),
@@ -2523,8 +2572,23 @@ impl BoringShell {
             ("helper_chip_biome", "/biome"),
             ("helper_chip_buddy", "/buddy"),
         ];
-        for (cid, label) in left_chips {
+        for (chip_idx, (cid, label)) in left_chips.into_iter().enumerate() {
             let cw = ((label.len() as f64) * 6.0 + 14.0).max(52.0);
+            let is_kb = self.helper_focused_chip == Some(chip_idx);
+            if is_kb {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{cid}_kb_glow"),
+                        "glow",
+                        chip_x - 2.0,
+                        cursor_y + 4.0,
+                        cw + 4.0,
+                        26.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+            }
             let q = SceneQuad::new(
                 cid,
                 "modal_action",
@@ -2532,9 +2596,16 @@ impl BoringShell {
                 cursor_y + 6.0,
                 cw,
                 22.0,
-                ColorRgba::rgba(0, 0, 0, 88),
+                if is_kb {
+                    t.panel_2
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 88)
+                },
             )
-            .with_border(t.border, 1.0)
+            .with_border(
+                if is_kb { t.accent } else { t.border },
+                if is_kb { 2.0 } else { 1.0 },
+            )
             .with_z_layer(Z_MODAL);
             hit_rects.push(q.to_layout_rect());
             scene.push_quad(q);
@@ -2547,25 +2618,41 @@ impl BoringShell {
                 text: label.to_owned(),
                 font_size: 9.0,
                 bold: true,
-                color: t.text,
+                color: if is_kb { t.accent } else { t.text },
                 align: TextAlign::Center,
                 z_layer: Z_MODAL,
             });
             chip_x += cw + 6.0;
         }
         if is_fun {
+            // Visual order left-to-right on right side: `celebrate` (idx 4), `coffee_sip` (idx 5).
             let right_chips = [
-                ("helper_chip_coffee_sip", "coffee_sip"),
-                ("helper_chip_celebrate", "celebrate"),
+                (5usize, "helper_chip_coffee_sip", "coffee_sip"),
+                (4usize, "helper_chip_celebrate", "celebrate"),
             ];
             let mut rx = mx + modal_w - 12.0;
-            for (cid, label) in right_chips {
+            for (chip_idx, cid, label) in right_chips {
                 let cw = ((label.len() as f64) * 6.0 + 16.0).max(66.0);
                 rx -= cw;
                 let active_anim = self
                     .helper_named_anim
                     .as_ref()
                     .is_some_and(|(a, _)| a == label);
+                let is_kb = self.helper_focused_chip == Some(chip_idx);
+                if is_kb {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("{cid}_kb_glow"),
+                            "glow",
+                            rx - 2.0,
+                            cursor_y + 4.0,
+                            cw + 4.0,
+                            26.0,
+                            t.glow,
+                        )
+                        .with_z_layer(Z_MODAL),
+                    );
+                }
                 let q = SceneQuad::new(
                     cid,
                     "modal_action",
@@ -2575,11 +2662,20 @@ impl BoringShell {
                     22.0,
                     if active_anim {
                         t.accent
+                    } else if is_kb {
+                        t.panel_2
                     } else {
                         ColorRgba::rgba(0, 0, 0, 88)
                     },
                 )
-                .with_border(if active_anim { t.accent } else { t.border }, 1.0)
+                .with_border(
+                    if active_anim || is_kb {
+                        t.accent
+                    } else {
+                        t.border
+                    },
+                    if is_kb { 2.0 } else { 1.0 },
+                )
                 .with_z_layer(Z_MODAL);
                 hit_rects.push(q.to_layout_rect());
                 scene.push_quad(q);
@@ -3783,53 +3879,78 @@ impl BoringShell {
 
         // Layer 2 (`Z_CHROME_ORNAMENT`): Chrome & Habitat slots + Fun-mode biome frame ornaments.
         for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
-            if let Some(desc) = slot.sync_frame(now_ms, theme.mode)? {
+            if let Some(mut desc) = slot.sync_frame(now_ms, theme.mode)? {
                 let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
-                let replaces_buddy = is_habitat
-                    && (!desc.sprites.is_empty()
-                        || desc.quads.iter().any(|q| q.kind == "shm_quad"));
-                let ambient_buddy_rect =
-                    if is_habitat && !desc.quads.iter().any(|q| q.kind == "shm_quad") {
-                        desc.sprites
-                            .iter()
+                let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
+                if is_habitat && !has_shm_quad {
+                    // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`
+                    // directly with `left_rail.rs`'s live roaming, hopping, flipping,
+                    // 16-species `habitat_buddy_sprite` so the pet runs around & responds to
+                    // clicks while keeping single-draw `buddy_ambient_sprite` parity!
+                    let live_hab = scene
+                        .sprites
+                        .iter()
+                        .find(|s| s.id == "habitat_buddy_sprite")
+                        .cloned();
+                    let mut ambient_buddy_rect: Option<(Rect, u8)> = None;
+                    if let Some(live) = live_hab {
+                        if let Some(amb) = desc
+                            .sprites
+                            .iter_mut()
                             .find(|s| s.id == "buddy_ambient_sprite")
-                            .map(|s| (Rect::new(s.x, s.y, s.width, s.height), s.z_layer))
-                    } else {
-                        None
-                    };
-                if replaces_buddy {
-                    // Prevent double-drawing left_rail buddy composite underneath live SlotCanvas/SHM.
-                    scene.sprites.retain(|s| {
-                        s.id != "habitat_buddy_sprite" && !s.id.starts_with("habitat_buddy_sprite_")
-                    });
-                }
-                scene.quads.extend(desc.quads);
-                scene.sprites.extend(desc.sprites);
-                if let Some((ambient_rect, ambient_z)) = ambient_buddy_rect {
-                    // Re-attach habitat hat (including Christmas Santa / Ocean Scuba auto-hat),
-                    // accessory, and alert `!` badge onto the live ambient SlotCanvas buddy rect.
-                    let hab = self.left_rail.habitat();
-                    let has_alert = hab.is_alert
-                        || self.left_rail.sessions().iter().any(|s| {
-                            s.status == SessionStatus::NeedsAttention || s.is_disconnected()
-                        });
-                    BuddyCatalog::global().push_buddy_overlays(
-                        &mut scene,
-                        "habitat_buddy_sprite",
-                        ambient_rect,
-                        BuddyStyle {
-                            flip_x: !hab.facing_right,
-                            hat: hab.effective_hat(&theme.palette_id),
-                            accessory: hab.accessory,
-                            badge: if has_alert {
-                                BuddyBadge::AlertBang
-                            } else {
-                                BuddyBadge::None
+                        {
+                            amb.x = live.x;
+                            amb.y = live.y;
+                            amb.width = live.width;
+                            amb.height = live.height;
+                            amb.flip_x = live.flip_x;
+                            amb.tex_w = live.tex_w;
+                            amb.tex_h = live.tex_h;
+                            amb.rgba_pixels = live.rgba_pixels;
+                            ambient_buddy_rect =
+                                Some((Rect::new(amb.x, amb.y, amb.width, amb.height), amb.z_layer));
+                            scene.sprites.retain(|s| {
+                                s.id != "habitat_buddy_sprite"
+                                    && !s.id.starts_with("habitat_buddy_sprite_")
+                            });
+                        }
+                    }
+                    scene.quads.extend(desc.quads);
+                    scene.sprites.extend(desc.sprites);
+                    if let Some((ambient_rect, ambient_z)) = ambient_buddy_rect {
+                        let hab = self.left_rail.habitat();
+                        let has_alert = hab.is_alert
+                            || self.left_rail.sessions().iter().any(|s| {
+                                s.status == SessionStatus::NeedsAttention || s.is_disconnected()
+                            });
+                        BuddyCatalog::global().push_buddy_overlays(
+                            &mut scene,
+                            "habitat_buddy_sprite",
+                            ambient_rect,
+                            BuddyStyle {
+                                flip_x: !hab.facing_right,
+                                hat: hab.effective_hat(&theme.palette_id),
+                                accessory: hab.accessory,
+                                badge: if has_alert {
+                                    BuddyBadge::AlertBang
+                                } else {
+                                    BuddyBadge::None
+                                },
+                                biome_id: &theme.palette_id,
+                                z_layer: ambient_z,
                             },
-                            biome_id: &theme.palette_id,
-                            z_layer: ambient_z,
-                        },
-                    );
+                        );
+                    }
+                } else {
+                    let replaces_buddy = is_habitat && (has_shm_quad || !desc.sprites.is_empty());
+                    if replaces_buddy {
+                        scene.sprites.retain(|s| {
+                            s.id != "habitat_buddy_sprite"
+                                && !s.id.starts_with("habitat_buddy_sprite_")
+                        });
+                    }
+                    scene.quads.extend(desc.quads);
+                    scene.sprites.extend(desc.sprites);
                 }
             }
         }
@@ -4097,6 +4218,7 @@ impl BoringShell {
                     self.command_palette_scroll = 0;
                     "text:command_palette".to_owned()
                 } else if self.helper_modal_open {
+                    self.helper_focused_chip = None;
                     self.helper_draft.push_str(text);
                     "text:helper_input".to_owned()
                 } else if self.settings.is_open {
@@ -4158,7 +4280,7 @@ impl BoringShell {
                 let mut action = format!("pointer_click:x{count}");
                 if is_primary {
                     // Mouse click clears keyboard panel focus ring per Variant #16 spec.
-                    self.focused_panel = None;
+                    self.set_focused_panel(None);
                     self.focused_id.clone_from(&hit);
                     if let Some(ref target) = hit {
                         if !is_popover_target(target) {
@@ -4258,7 +4380,7 @@ impl BoringShell {
                 let pt =
                     InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
-                self.focused_panel = None;
+                self.set_focused_panel(None);
                 self.focused_id.clone_from(&hit);
                 if let Some(ref tid) = hit {
                     if let Some(sid) = tid.strip_prefix("session_tile_") {
@@ -4447,6 +4569,7 @@ impl BoringShell {
         self.command_palette_selected_idx = 0;
         self.command_palette_scroll = 0;
         self.helper_modal_open = false;
+        self.helper_focused_chip = None;
         self.session_picker_open = false;
         self.buddy_picker_target = None;
         self.right_panel.close_ticket();
@@ -4779,7 +4902,7 @@ impl BoringShell {
                     if !self.right_panel.is_open
                         && self.focused_panel == Some(PanelFocus::RightPanel)
                     {
-                        self.focused_panel = Some(PanelFocus::Center);
+                        self.set_focused_panel(Some(PanelFocus::Center));
                     }
                     return format!("chord:cmd+b->right_panel:{}", self.right_panel.is_open);
                 }
@@ -4809,38 +4932,21 @@ impl BoringShell {
                     );
                     return "chord:cmd+r->refresh".to_owned();
                 }
-                "arrowleft" | "left" => {
-                    self.focused_panel = Some(match self.focused_panel {
-                        Some(PanelFocus::RightPanel) => PanelFocus::Center,
-                        Some(PanelFocus::Center) => PanelFocus::LeftRail,
-                        Some(PanelFocus::LeftRail) | None => PanelFocus::LeftRail,
-                    });
-                    return format!("chord:cmd+left->focus:{:?}", self.focused_panel);
-                }
-                "arrowright" | "right" => {
-                    self.focused_panel = Some(match self.focused_panel {
-                        Some(PanelFocus::LeftRail) => PanelFocus::Center,
-                        Some(PanelFocus::Center) if self.right_panel.is_open => {
-                            PanelFocus::RightPanel
-                        }
-                        Some(PanelFocus::Center) => PanelFocus::Center,
-                        Some(PanelFocus::RightPanel) => PanelFocus::RightPanel,
-                        None if self.right_panel.is_open => PanelFocus::RightPanel,
-                        None => PanelFocus::Center,
-                    });
-                    return format!("chord:cmd+right->focus:{:?}", self.focused_panel);
-                }
-                "arrowup" | "up" => {
-                    if self.left_rail.cycle_session(-1).is_some() {
-                        self.sync_terminal_session();
+                "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
+                | "down" => {
+                    let dir = canonical_arrow_dir(key);
+                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdNav);
+                    self.keycap_flash_until_ms = Some(now_ms.saturating_add(220));
+                    let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
+                    if let Some(action) = self.handle_menu_arrow(dir, true, is_dbl, now_ms) {
+                        return action;
                     }
-                    return "chord:cmd+up->session_prev".to_owned();
+                    return format!("chord:cmd+{dir}");
                 }
-                "arrowdown" | "down" => {
-                    if self.left_rail.cycle_session(1).is_some() {
-                        self.sync_terminal_session();
+                "enter" | "return" => {
+                    if let Some(action) = self.handle_menu_enter(has_shift, now_ms) {
+                        return action;
                     }
-                    return "chord:cmd+down->session_next".to_owned();
                 }
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     let idx = usize::from(d.as_bytes()[0] - b'0');
@@ -4892,7 +4998,8 @@ impl BoringShell {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
-                    if self.focused_panel.take().is_some() {
+                    if self.focused_panel.is_some() {
+                        self.set_focused_panel(None);
                         return "key_tap:escape->clear_focus".to_owned();
                     }
                     if self.terminal.is_attached() {
@@ -4902,66 +5009,8 @@ impl BoringShell {
                     return "key_tap:escape->close_overlays".to_owned();
                 }
                 "enter" | "return" => {
-                    if let Some(outcome) = self.left_rail.commit_inline_edit() {
-                        let action = match outcome {
-                            crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
-                            crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
-                        };
-                        self.sync_terminal_session();
-                        self.monitor_wire.record_wire_frame(
-                            now_ms,
-                            "owo-mux",
-                            "owod",
-                            "service.call",
-                            34,
-                            72,
-                            json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
-                        );
-                        return "key_tap:enter->commit_rename".to_owned();
-                    }
-                    if self.command_palette_open {
-                        let items = self.filtered_command_palette_items();
-                        if !items.is_empty() {
-                            let idx = self
-                                .command_palette_selected_idx
-                                .min(items.len().saturating_sub(1));
-                            let id = items[idx].id.clone();
-                            return self.execute_command_palette_action(&id, now_ms);
-                        }
-                        return "key_tap:enter->palette_empty".to_owned();
-                    }
-                    if self.helper_modal_open {
-                        if has_shift {
-                            self.helper_draft.push('\n');
-                            return "key_tap:shift+enter->helper_newline".to_owned();
-                        }
-                        let cmd = std::mem::take(&mut self.helper_draft);
-                        self.run_helper_command(&cmd, now_ms);
-                        return "key_tap:enter->helper_submit".to_owned();
-                    }
-                    if self.session_picker_open {
-                        let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
-                        let tpl_id = CORE_V2_SESSIONS[idx].id;
-                        return self.open_core_v2_session(tpl_id, now_ms);
-                    }
-                    if self.buddy_picker_target.is_some() {
-                        match self.buddy_picker_tab {
-                            BuddyPickerTab::Buddy => {
-                                let b = ALL_BUDDIES[self.buddy_picker_idx % ALL_BUDDIES.len()];
-                                self.apply_buddy_picker_selection(Some(b.id), None, None);
-                            }
-                            BuddyPickerTab::Hat => {
-                                let h = BuddyHat::ALL[self.buddy_picker_idx % BuddyHat::ALL.len()];
-                                self.apply_buddy_picker_selection(None, Some(h), None);
-                            }
-                            BuddyPickerTab::Accessory => {
-                                let a = BuddyAccessory::ALL
-                                    [self.buddy_picker_idx % BuddyAccessory::ALL.len()];
-                                self.apply_buddy_picker_selection(None, None, Some(a));
-                            }
-                        }
-                        self.buddy_picker_target = None;
-                        return "key_tap:enter->buddy_confirm".to_owned();
+                    if let Some(action) = self.handle_menu_enter(has_shift, now_ms) {
+                        return action;
                     }
                     // Shift+Enter inserts a newline in multi-line composer!
                     if has_shift
@@ -5044,110 +5093,55 @@ impl BoringShell {
                         return "key_tap:tab->composer".to_owned();
                     }
                 }
-                "arrowup" | "up" => {
-                    if self.command_palette_open {
-                        let len = self.filtered_command_palette_items().len();
-                        if len > 0 {
-                            self.command_palette_selected_idx =
-                                (self.command_palette_selected_idx + len - 1) % len;
-                            if self.command_palette_selected_idx < self.command_palette_scroll {
-                                self.command_palette_scroll = self.command_palette_selected_idx;
+                "arrowup" | "up" | "arrowdown" | "down" | "arrowright" | "right" | "arrowleft"
+                | "left" => {
+                    let dir = canonical_arrow_dir(key);
+                    let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
+                    if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
+                        return action;
+                    }
+                    match dir {
+                        "up" => {
+                            if self.terminal.composer_focused() {
+                                let _ = self.terminal.composer_history_prev();
+                                return "key_tap:up->composer_history".to_owned();
+                            }
+                            if self.terminal.is_attached() {
+                                self.write_pty_or_mark_offline(b"\x1b[A");
+                                return "key_tap:up->pty".to_owned();
                             }
                         }
-                        return "key_tap:up->palette".to_owned();
-                    }
-                    if self.session_picker_open {
-                        let len = CORE_V2_SESSIONS.len();
-                        self.session_picker_idx = (self.session_picker_idx + len - 3) % len;
-                        return "key_tap:up->session_picker".to_owned();
-                    }
-                    if self.buddy_picker_target.is_some() {
-                        let len = self.buddy_picker_tab_len();
-                        self.buddy_picker_idx = (self.buddy_picker_idx + len - 4.min(len)) % len;
-                        return "key_tap:up->buddy_picker".to_owned();
-                    }
-                    if self.terminal.composer_focused() {
-                        let _ = self.terminal.composer_history_prev();
-                        return "key_tap:up->composer_history".to_owned();
-                    }
-                    if self.terminal.is_attached() {
-                        self.write_pty_or_mark_offline(b"\x1b[A");
-                        return "key_tap:up->pty".to_owned();
-                    }
-                }
-                "arrowdown" | "down" => {
-                    if self.command_palette_open {
-                        let len = self.filtered_command_palette_items().len();
-                        if len > 0 {
-                            self.command_palette_selected_idx =
-                                (self.command_palette_selected_idx + 1) % len;
-                            if self.command_palette_selected_idx >= self.command_palette_scroll + 8
-                            {
-                                self.command_palette_scroll =
-                                    self.command_palette_selected_idx.saturating_sub(7);
-                            } else if self.command_palette_selected_idx == 0 {
-                                self.command_palette_scroll = 0;
+                        "down" => {
+                            if self.terminal.composer_focused() {
+                                let _ = self.terminal.composer_history_next();
+                                return "key_tap:down->composer_history".to_owned();
+                            }
+                            if self.terminal.is_attached() {
+                                self.write_pty_or_mark_offline(b"\x1b[B");
+                                return "key_tap:down->pty".to_owned();
                             }
                         }
-                        return "key_tap:down->palette".to_owned();
-                    }
-                    if self.session_picker_open {
-                        let len = CORE_V2_SESSIONS.len();
-                        self.session_picker_idx = (self.session_picker_idx + 3) % len;
-                        return "key_tap:down->session_picker".to_owned();
-                    }
-                    if self.buddy_picker_target.is_some() {
-                        let len = self.buddy_picker_tab_len();
-                        self.buddy_picker_idx = (self.buddy_picker_idx + 4) % len;
-                        return "key_tap:down->buddy_picker".to_owned();
-                    }
-                    if self.terminal.composer_focused() {
-                        let _ = self.terminal.composer_history_next();
-                        return "key_tap:down->composer_history".to_owned();
-                    }
-                    if self.terminal.is_attached() {
-                        self.write_pty_or_mark_offline(b"\x1b[B");
-                        return "key_tap:down->pty".to_owned();
-                    }
-                }
-                "arrowright" | "right" => {
-                    if self.session_picker_open {
-                        let len = CORE_V2_SESSIONS.len();
-                        self.session_picker_idx = (self.session_picker_idx + 1) % len;
-                        return "key_tap:right->session_picker".to_owned();
-                    }
-                    if self.buddy_picker_target.is_some() {
-                        let len = self.buddy_picker_tab_len();
-                        self.buddy_picker_idx = (self.buddy_picker_idx + 1) % len;
-                        return "key_tap:right->buddy_picker".to_owned();
-                    }
-                    if self.terminal.composer_focused() {
-                        self.terminal.composer_move_right();
-                        return "key_tap:right->composer".to_owned();
-                    }
-                    if self.terminal.is_attached() {
-                        self.write_pty_or_mark_offline(b"\x1b[C");
-                        return "key_tap:right->pty".to_owned();
-                    }
-                }
-                "arrowleft" | "left" => {
-                    if self.session_picker_open {
-                        let len = CORE_V2_SESSIONS.len();
-                        self.session_picker_idx = (self.session_picker_idx + len - 1) % len;
-                        return "key_tap:left->session_picker".to_owned();
-                    }
-                    if self.buddy_picker_target.is_some() {
-                        let len = self.buddy_picker_tab_len();
-                        self.buddy_picker_idx = (self.buddy_picker_idx + len - 1) % len;
-                        return "key_tap:left->buddy_picker".to_owned();
-                    }
-                    if self.terminal.composer_focused() {
-                        self.terminal.composer_move_left();
-                        return "key_tap:left->composer".to_owned();
-                    }
-                    if self.terminal.is_attached() {
-                        self.write_pty_or_mark_offline(b"\x1b[D");
-                        return "key_tap:left->pty".to_owned();
+                        "right" => {
+                            if self.terminal.composer_focused() {
+                                self.terminal.composer_move_right();
+                                return "key_tap:right->composer".to_owned();
+                            }
+                            if self.terminal.is_attached() {
+                                self.write_pty_or_mark_offline(b"\x1b[C");
+                                return "key_tap:right->pty".to_owned();
+                            }
+                        }
+                        "left" => {
+                            if self.terminal.composer_focused() {
+                                self.terminal.composer_move_left();
+                                return "key_tap:left->composer".to_owned();
+                            }
+                            if self.terminal.is_attached() {
+                                self.write_pty_or_mark_offline(b"\x1b[D");
+                                return "key_tap:left->pty".to_owned();
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 "pageup" => {
@@ -5170,6 +5164,574 @@ impl BoringShell {
             BuddyPickerTab::Hat => BuddyHat::ALL.len(),
             BuddyPickerTab::Accessory => BuddyAccessory::ALL.len(),
         }
+    }
+
+    fn record_arrow_double_tap(&mut self, dir: &str, has_cmd: bool, now_ms: u64) -> bool {
+        let is_double = self.last_arrow_tap.as_ref().is_some_and(|(ld, lc, lts)| {
+            ld == dir
+                && *lc == has_cmd
+                && is_within_window(*lts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
+        });
+        if is_double {
+            self.last_arrow_tap = None;
+        } else {
+            self.last_arrow_tap = Some((dir.to_owned(), has_cmd, now_ms));
+        }
+        is_double
+    }
+
+    fn cycle_buddy_picker_tab(&mut self, delta: isize) {
+        const TABS: [BuddyPickerTab; 3] = [
+            BuddyPickerTab::Buddy,
+            BuddyPickerTab::Hat,
+            BuddyPickerTab::Accessory,
+        ];
+        let cur = TABS
+            .iter()
+            .position(|&t| t == self.buddy_picker_tab)
+            .unwrap_or(0) as isize;
+        self.buddy_picker_tab = TABS[(cur + delta).rem_euclid(TABS.len() as isize) as usize];
+        self.buddy_picker_idx = self.current_buddy_picker_active_index();
+    }
+
+    fn toggle_active_left_folder(&mut self) -> Option<String> {
+        let folder = self
+            .left_rail
+            .active_session()
+            .map(|s| s.folder.clone())
+            .or_else(|| self.left_rail.folders().first().map(|f| f.name.clone()))?;
+        if self.left_rail.toggle_folder_collapsed(&folder) {
+            Some(folder)
+        } else {
+            None
+        }
+    }
+
+    fn insert_speak_transcript_into_terminal(&mut self, idx: usize) -> Option<String> {
+        let text = self.right_panel.dictations.get(idx)?.text.clone();
+        if !self.terminal.composer_draft().is_empty() {
+            self.terminal.push_composer_text("\n");
+        }
+        self.terminal.push_composer_text(&text);
+        self.terminal.set_composer_focused(true);
+        self.set_focused_panel(None);
+        self.focused_id = Some("terminal_composer".to_owned());
+        self.left_rail.habitat_mut().thought = "transcript inserted!".to_owned();
+        Some(text)
+    }
+
+    fn run_helper_chip(&mut self, chip_idx: usize, now_ms: u64) -> String {
+        match chip_idx {
+            0 => {
+                self.run_helper_command("/status", now_ms);
+                "helper_chip:/status".to_owned()
+            }
+            1 => {
+                self.run_helper_command("/tickets", now_ms);
+                "helper_chip:/tickets".to_owned()
+            }
+            2 => {
+                self.run_helper_command("/biome", now_ms);
+                "helper_chip:/biome".to_owned()
+            }
+            3 => {
+                self.run_helper_command("/buddy", now_ms);
+                "helper_chip:/buddy".to_owned()
+            }
+            4 => {
+                self.trigger_named_buddy_anim("celebrate", now_ms);
+                self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> celebrate");
+                "helper_chip:celebrate".to_owned()
+            }
+            _ => {
+                self.trigger_named_buddy_anim("coffee_sip", now_ms);
+                self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
+                "helper_chip:coffee_sip".to_owned()
+            }
+        }
+    }
+
+    fn handle_menu_arrow(
+        &mut self,
+        dir: &str,
+        has_cmd: bool,
+        is_double: bool,
+        now_ms: u64,
+    ) -> Option<String> {
+        let delta: isize = match dir {
+            "left" | "up" => -1,
+            _ => 1,
+        };
+
+        // 1. Command Palette (`Cmd+K`)
+        if self.command_palette_open {
+            let len = self.filtered_command_palette_items().len();
+            if matches!(dir, "up" | "down") && len > 0 {
+                if dir == "up" {
+                    self.command_palette_selected_idx =
+                        (self.command_palette_selected_idx + len - 1) % len;
+                    if self.command_palette_selected_idx < self.command_palette_scroll {
+                        self.command_palette_scroll = self.command_palette_selected_idx;
+                    }
+                } else {
+                    self.command_palette_selected_idx =
+                        (self.command_palette_selected_idx + 1) % len;
+                    if self.command_palette_selected_idx >= self.command_palette_scroll + 8 {
+                        self.command_palette_scroll =
+                            self.command_palette_selected_idx.saturating_sub(7);
+                    } else if self.command_palette_selected_idx == 0 {
+                        self.command_palette_scroll = 0;
+                    }
+                }
+                return Some(format!("nav:{dir}->palette"));
+            }
+            if has_cmd {
+                return Some(format!("nav:cmd+{dir}->palette"));
+            }
+            return None;
+        }
+
+        // 2. Auth Popover (`Cmd+U`)
+        if self.top_bar.auth_popover_open {
+            if matches!(dir, "up" | "down") {
+                let idx = self.top_bar.step_auth_focus(delta);
+                return Some(format!("nav:{dir}->auth_item:{idx:?}"));
+            }
+            if matches!(dir, "left" | "right") && (has_cmd || is_double) {
+                let prov = self.top_bar.cycle_auth_provider(delta);
+                return Some(format!("nav:{dir}->auth_provider:{prov:?}"));
+            }
+            return Some(format!("nav:{dir}->auth_arm"));
+        }
+
+        // 3. Biome / Palette Popover
+        if self.top_bar.palette_popover_open {
+            let mode = self.effective_display_mode();
+            let cur_id = match mode {
+                DisplayMode::Boring => self.boring_palette_id.clone(),
+                DisplayMode::Fun => self.fun_biome_id.clone(),
+            };
+            let step = match dir {
+                "up" => -2,
+                "down" => 2,
+                "left" => -1,
+                _ => 1,
+            };
+            let idx = self.top_bar.step_palette_focus(mode, &cur_id, step);
+            return Some(format!("nav:{dir}->palette_popover:{idx}"));
+        }
+
+        // 4. Session Picker (`Cmd+N x2` / `Cmd+P`)
+        if self.session_picker_open {
+            let len = CORE_V2_SESSIONS.len();
+            self.session_picker_idx = match dir {
+                "up" => (self.session_picker_idx + len - 3) % len,
+                "down" => (self.session_picker_idx + 3) % len,
+                "left" => (self.session_picker_idx + len - 1) % len,
+                _ => (self.session_picker_idx + 1) % len,
+            };
+            return Some(format!(
+                "nav:{dir}->session_picker:{}",
+                self.session_picker_idx
+            ));
+        }
+
+        // 5. Buddy Customizer
+        if self.buddy_picker_target.is_some() {
+            if is_double && matches!(dir, "left" | "right") {
+                self.cycle_buddy_picker_tab(delta);
+                return Some(format!(
+                    "nav:dbl_{dir}->buddy_tab:{:?}",
+                    self.buddy_picker_tab
+                ));
+            }
+            let len = self.buddy_picker_tab_len();
+            self.buddy_picker_idx = match dir {
+                "up" => (self.buddy_picker_idx + len - 4.min(len)) % len,
+                "down" => (self.buddy_picker_idx + 4) % len,
+                "left" => (self.buddy_picker_idx + len - 1) % len,
+                _ => (self.buddy_picker_idx + 1) % len,
+            };
+            return Some(format!("nav:{dir}->buddy_picker:{}", self.buddy_picker_idx));
+        }
+
+        // 6. Unified Settings (`Cmd+/`)
+        if self.settings.is_open {
+            if is_double && matches!(dir, "left" | "right") {
+                let in_cards = self.settings.toggle_focus_pane();
+                return Some(format!("nav:dbl_{dir}->settings_cards:{in_cards}"));
+            }
+            match dir {
+                "up" | "down" => {
+                    if self.settings.focus_in_cards() {
+                        let key = self.settings.step_focused_card(delta);
+                        return Some(format!("nav:{dir}->settings_card:{key:?}"));
+                    }
+                    let cat = self.settings.step_category(delta);
+                    return Some(format!("nav:{dir}->settings_cat:{cat}"));
+                }
+                "right" if has_cmd || self.settings.search_query().is_empty() => {
+                    if !self.settings.focus_in_cards() {
+                        self.settings.set_focus_in_cards(true);
+                        return Some("nav:right->settings_cards:true".to_owned());
+                    }
+                    if let Some(key) = self.settings.activate_focused_card(now_ms) {
+                        self.sync_shell_from_settings();
+                        return Some(format!("nav:right->settings_cycle:{key}"));
+                    }
+                    return Some("nav:right->settings_noop".to_owned());
+                }
+                "left" if has_cmd || self.settings.search_query().is_empty() => {
+                    if self.settings.focus_in_cards() {
+                        self.settings.set_focus_in_cards(false);
+                        return Some("nav:left->settings_cards:false".to_owned());
+                    }
+                    return Some("nav:left->settings_cat_rail".to_owned());
+                }
+                _ => return None,
+            }
+        }
+
+        // 7. System Monitor (`Cmd+M`) & Control Plane Wire (`Cmd+M x2`)
+        if self.monitor_wire.mode() != MonitorOverlay::Closed {
+            if is_double && matches!(dir, "left" | "right") {
+                let next = self.monitor_wire.flip_overlay_mode();
+                return Some(format!("nav:dbl_{dir}->monitor_mode:{next:?}"));
+            }
+            if has_cmd || self.monitor_wire.wire_filter().is_empty() {
+                match dir {
+                    "up" | "down" => {
+                        let seq = self.monitor_wire.step_selected_frame(delta);
+                        return Some(format!("nav:{dir}->wire_frame:{seq:?}"));
+                    }
+                    "left" => {
+                        self.monitor_wire.scrub_prev();
+                        return Some(format!(
+                            "nav:left->wire_replay:{:?}",
+                            self.monitor_wire.replay_seq()
+                        ));
+                    }
+                    "right" => {
+                        self.monitor_wire.scrub_next();
+                        return Some(format!(
+                            "nav:right->wire_replay:{:?}",
+                            self.monitor_wire.replay_seq()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+
+        // 8. Ticket Detail Modal
+        if self.right_panel.open_ticket_idx.is_some() {
+            let next = self.right_panel.cycle_open_ticket(delta);
+            return Some(format!("nav:{dir}->ticket_modal:{next:?}"));
+        }
+
+        // 9. Master OwO Helper (`Cmd+K x2`)
+        if self.helper_modal_open {
+            if has_cmd || self.helper_draft.is_empty() {
+                let count = if self.effective_display_mode() == DisplayMode::Fun {
+                    6usize
+                } else {
+                    4usize
+                };
+                let next = match self.helper_focused_chip {
+                    Some(cur) => ((cur as isize + delta).rem_euclid(count as isize)) as usize,
+                    None => {
+                        if delta < 0 {
+                            count - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                self.helper_focused_chip = Some(next);
+                return Some(format!("nav:{dir}->helper_chip:{next}"));
+            }
+            return None;
+        }
+
+        // 10. Primary workspace panels (`LeftRail` <-> `Center` <-> `RightPanel`)
+        if has_cmd {
+            match dir {
+                "left" => {
+                    if is_double {
+                        if let Some((PanelFocus::RightPanel, ts)) = self.prev_panel_before_arrow {
+                            if is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS) {
+                                self.prev_panel_before_arrow = None;
+                                self.set_focused_panel(Some(PanelFocus::RightPanel));
+                                let tab = self.right_panel.cycle_tab(-1);
+                                return Some(format!("chord:cmd+leftx2->right_tab:{tab:?}"));
+                            }
+                        }
+                        if self.focused_panel == Some(PanelFocus::LeftRail) {
+                            let toggled = self.toggle_active_left_folder();
+                            return Some(format!("chord:cmd+leftx2->folder_toggle:{toggled:?}"));
+                        }
+                    }
+                    self.prev_panel_before_arrow = self.focused_panel.map(|p| (p, now_ms));
+                    let next = match self.focused_panel {
+                        Some(PanelFocus::RightPanel) => PanelFocus::Center,
+                        Some(PanelFocus::Center) | Some(PanelFocus::LeftRail) | None => {
+                            PanelFocus::LeftRail
+                        }
+                    };
+                    self.set_focused_panel(Some(next));
+                    return Some(format!("chord:cmd+left->focus:{:?}", self.focused_panel));
+                }
+                "right" => {
+                    if is_double && self.focused_panel == Some(PanelFocus::RightPanel) {
+                        let tab = self.right_panel.cycle_tab(1);
+                        return Some(format!("chord:cmd+rightx2->right_tab:{tab:?}"));
+                    }
+                    self.prev_panel_before_arrow = self.focused_panel.map(|p| (p, now_ms));
+                    let next = match self.focused_panel {
+                        Some(PanelFocus::LeftRail) => PanelFocus::Center,
+                        Some(PanelFocus::Center) | None => {
+                            if !self.right_panel.is_open {
+                                self.right_panel.is_open = true;
+                            }
+                            PanelFocus::RightPanel
+                        }
+                        Some(PanelFocus::RightPanel) => PanelFocus::RightPanel,
+                    };
+                    self.set_focused_panel(Some(next));
+                    return Some(format!("chord:cmd+right->focus:{:?}", self.focused_panel));
+                }
+                "up" | "down" => {
+                    if self.focused_panel == Some(PanelFocus::RightPanel) {
+                        let idx = self.right_panel.step_focused_item(delta);
+                        return Some(format!("chord:cmd+{dir}->right_item:{idx:?}"));
+                    }
+                    self.set_focused_panel(Some(PanelFocus::LeftRail));
+                    if self.left_rail.cycle_session(delta).is_some() {
+                        self.sync_terminal_session();
+                    }
+                    return Some(if delta < 0 {
+                        "chord:cmd+up->session_prev".to_owned()
+                    } else {
+                        "chord:cmd+down->session_next".to_owned()
+                    });
+                }
+                _ => return None,
+            }
+        }
+
+        // Plain arrows when a side panel has keyboard focus (`RightPanel` / `LeftRail`)
+        match self.focused_panel {
+            Some(PanelFocus::RightPanel) => match dir {
+                "up" | "down" => {
+                    let idx = self.right_panel.step_focused_item(delta);
+                    Some(format!("nav:{dir}->right_item:{idx:?}"))
+                }
+                "left" | "right" => {
+                    if is_double {
+                        let tab = self.right_panel.cycle_tab(delta);
+                        Some(format!("nav:dbl_{dir}->right_tab:{tab:?}"))
+                    } else {
+                        Some(format!("nav:{dir}->right_panel_arm"))
+                    }
+                }
+                _ => None,
+            },
+            Some(PanelFocus::LeftRail) => match dir {
+                "up" | "down" => {
+                    if self.left_rail.cycle_session(delta).is_some() {
+                        self.sync_terminal_session();
+                    }
+                    Some(format!("nav:{dir}->left_session"))
+                }
+                "left" | "right" => {
+                    if is_double {
+                        let toggled = self.toggle_active_left_folder();
+                        Some(format!("nav:dbl_{dir}->folder_toggle:{toggled:?}"))
+                    } else {
+                        Some(format!("nav:{dir}->left_rail_arm"))
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn handle_menu_enter(&mut self, has_shift: bool, now_ms: u64) -> Option<String> {
+        if let Some(outcome) = self.left_rail.commit_inline_edit() {
+            let action = match outcome {
+                crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
+                crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
+            };
+            self.sync_terminal_session();
+            self.monitor_wire.record_wire_frame(
+                now_ms,
+                "owo-mux",
+                "owod",
+                "service.call",
+                34,
+                72,
+                json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
+            );
+            return Some("key_tap:enter->commit_rename".to_owned());
+        }
+        if self.command_palette_open {
+            let items = self.filtered_command_palette_items();
+            if !items.is_empty() {
+                let idx = self
+                    .command_palette_selected_idx
+                    .min(items.len().saturating_sub(1));
+                let id = items[idx].id.clone();
+                return Some(self.execute_command_palette_action(&id, now_ms));
+            }
+            return Some("key_tap:enter->palette_empty".to_owned());
+        }
+        if self.top_bar.auth_popover_open {
+            if let Some(item) = self.top_bar.focused_auth_item() {
+                return Some(match item {
+                    AuthFocusItem::Profile(prof) => {
+                        let prov_id = self.top_bar.active_auth_provider_id.clone();
+                        let active_sess = self.left_rail.active_session_id().to_owned();
+                        let outcome = self.top_bar.request_profile_switch(
+                            &prov_id,
+                            &prof,
+                            &active_sess,
+                            true,
+                        );
+                        format!("key_tap:enter->auth_profile:{prov_id}:{prof}:{outcome:?}")
+                    }
+                    AuthFocusItem::HandoffConfirm => {
+                        let confirmed = self.top_bar.confirm_pending_handoff();
+                        format!("key_tap:enter->auth_handoff_confirm:{confirmed:?}")
+                    }
+                    AuthFocusItem::HandoffCancel => {
+                        self.top_bar.cancel_pending_handoff();
+                        "key_tap:enter->auth_handoff_cancel".to_owned()
+                    }
+                    AuthFocusItem::Relogin => {
+                        let _ = self.top_bar.relogin_active_provider();
+                        "key_tap:enter->auth_relogin".to_owned()
+                    }
+                    AuthFocusItem::SimulateExpired => {
+                        let _ = self.top_bar.simulate_expired_active_provider();
+                        "key_tap:enter->auth_expire".to_owned()
+                    }
+                    AuthFocusItem::Configure => {
+                        self.close_all_overlays();
+                        self.settings.is_open = true;
+                        self.settings.select_category("auth");
+                        "key_tap:enter->auth_configure".to_owned()
+                    }
+                });
+            }
+            return Some("key_tap:enter->auth_noop".to_owned());
+        }
+        if self.top_bar.palette_popover_open {
+            let mode = self.effective_display_mode();
+            if let Some(opt_id) = self.top_bar.focused_palette_id(mode) {
+                match mode {
+                    DisplayMode::Boring => {
+                        let _ = self.select_boring_palette(&opt_id);
+                    }
+                    DisplayMode::Fun => {
+                        let _ = self.select_fun_biome(&opt_id);
+                    }
+                }
+                self.record_palette_or_biome_in_settings(now_ms);
+                self.top_bar.close_popovers();
+                return Some(format!("key_tap:enter->palette_opt:{opt_id}"));
+            }
+            self.top_bar.close_popovers();
+            return Some("key_tap:enter->palette_close".to_owned());
+        }
+        if self.helper_modal_open {
+            if has_shift {
+                self.helper_draft.push('\n');
+                return Some("key_tap:shift+enter->helper_newline".to_owned());
+            }
+            if !self.helper_draft.is_empty() {
+                let cmd = std::mem::take(&mut self.helper_draft);
+                self.run_helper_command(&cmd, now_ms);
+                return Some("key_tap:enter->helper_submit".to_owned());
+            }
+            if let Some(chip_idx) = self.helper_focused_chip {
+                let res = self.run_helper_chip(chip_idx, now_ms);
+                return Some(format!("key_tap:enter->{res}"));
+            }
+            return Some("key_tap:enter->helper_empty".to_owned());
+        }
+        if self.session_picker_open {
+            let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
+            let tpl_id = CORE_V2_SESSIONS[idx].id;
+            return Some(self.open_core_v2_session(tpl_id, now_ms));
+        }
+        if self.buddy_picker_target.is_some() {
+            match self.buddy_picker_tab {
+                BuddyPickerTab::Buddy => {
+                    let b = ALL_BUDDIES[self.buddy_picker_idx % ALL_BUDDIES.len()];
+                    self.apply_buddy_picker_selection(Some(b.id), None, None);
+                }
+                BuddyPickerTab::Hat => {
+                    let h = BuddyHat::ALL[self.buddy_picker_idx % BuddyHat::ALL.len()];
+                    self.apply_buddy_picker_selection(None, Some(h), None);
+                }
+                BuddyPickerTab::Accessory => {
+                    let a = BuddyAccessory::ALL[self.buddy_picker_idx % BuddyAccessory::ALL.len()];
+                    self.apply_buddy_picker_selection(None, None, Some(a));
+                }
+            }
+            self.buddy_picker_target = None;
+            return Some("key_tap:enter->buddy_confirm".to_owned());
+        }
+        if self.settings.is_open {
+            if !self.settings.focus_in_cards() {
+                self.settings.set_focus_in_cards(true);
+                return Some("key_tap:enter->settings_enter_cards".to_owned());
+            }
+            if let Some(key) = self.settings.activate_focused_card(now_ms) {
+                self.sync_shell_from_settings();
+                return Some(format!("key_tap:enter->settings_activate:{key}"));
+            }
+            return Some("key_tap:enter->settings_noop".to_owned());
+        }
+        if self.monitor_wire.mode() != MonitorOverlay::Closed {
+            self.monitor_wire.toggle_wire_paused();
+            return Some(format!(
+                "key_tap:enter->wire_paused:{}",
+                self.monitor_wire.wire_paused()
+            ));
+        }
+        if self.right_panel.open_ticket_idx.is_some() {
+            self.right_panel.close_ticket();
+            return Some("key_tap:enter->ticket_modal_close".to_owned());
+        }
+        if self.focused_panel == Some(PanelFocus::RightPanel) {
+            let idx = self.right_panel.focused_item_idx.unwrap_or(0);
+            return Some(match self.right_panel.active_tab {
+                RightPanelTab::Tickets => {
+                    self.right_panel.open_ticket(idx);
+                    format!("key_tap:enter->right_ticket:{idx}")
+                }
+                RightPanelTab::Speak => {
+                    let _ = self.insert_speak_transcript_into_terminal(idx);
+                    format!("key_tap:enter->right_speak_insert:{idx}")
+                }
+                RightPanelTab::Files => {
+                    self.right_panel.select_artifact(idx);
+                    format!("key_tap:enter->right_artifact:{idx}")
+                }
+            });
+        }
+        if self.focused_panel == Some(PanelFocus::LeftRail) {
+            self.set_focused_panel(None);
+            self.focused_id = Some("terminal_viewport".to_owned());
+            return Some(format!(
+                "key_tap:enter->left_activate:{}",
+                self.left_rail.active_session_id()
+            ));
+        }
+        None
     }
 
     fn scrub_wire_track_at(&mut self, rects: &[LayoutRect], x: f64) -> bool {
@@ -5279,6 +5841,13 @@ impl BoringShell {
             }
             "habitat_buddy" => {
                 if self.effective_display_mode() == DisplayMode::Fun {
+                    if count >= 2 {
+                        self.close_all_overlays();
+                        self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
+                        self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                        self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                        return "dblclick:habitat_buddy->buddy_picker".to_owned();
+                    }
                     self.left_rail.habitat_click_buddy();
                     return format!(
                         "click:habitat_buddy->{}",
@@ -5889,6 +6458,15 @@ fn hit_test_interactive(layout_rects: &[LayoutRect], x: f64, y: f64) -> Option<&
             && y >= rect.y
             && y < rect.y + rect.height
     })
+}
+
+fn canonical_arrow_dir(key: &str) -> &'static str {
+    match key {
+        "arrowleft" | "left" => "left",
+        "arrowright" | "right" => "right",
+        "arrowup" | "up" => "up",
+        _ => "down",
+    }
 }
 
 fn normalize_mods(modifiers: &[String]) -> Vec<String> {

@@ -829,14 +829,50 @@ mod macos_window {
         }
     }
 
-    unsafe extern "C" fn view_key_down(
-        _this: NonNull<c_void>,
-        _cmd: NonNull<c_void>,
-        event: Option<NonNull<c_void>>,
-    ) {
-        let Some(ev) = event else {
-            return;
-        };
+    pub(super) fn should_intercept_cmd_key_equivalent(
+        key_code: u16,
+        chars_no_mod: &str,
+        has_cmd: bool,
+    ) -> bool {
+        if !has_cmd {
+            return false;
+        }
+        // Let macOS hide the app on Cmd+H.
+        if chars_no_mod.eq_ignore_ascii_case("h") {
+            return false;
+        }
+        if matches!(key_code, 36 | 76 | 123 | 124 | 125 | 126) {
+            return true;
+        }
+        let lower = chars_no_mod.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "q" | "k"
+                | "n"
+                | "m"
+                | "u"
+                | "b"
+                | "\\"
+                | "r"
+                | "/"
+                | "?"
+                | "p"
+                | "f"
+                | "v"
+                | "c"
+                | "1"
+                | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+        )
+    }
+
+    fn handle_key_down_event(ev: NonNull<c_void>) {
         let (Ok(sel_code), Ok(sel_flags), Ok(sel_chars), Ok(sel_chars_no_mod)) = (
             get_sel(c"keyCode"),
             get_sel(c"modifierFlags"),
@@ -939,6 +975,50 @@ mod macos_window {
         if !chars.is_empty() && !chars.chars().all(|c| c.is_control()) {
             dispatch_ui_events(vec![InjectEvent::Text { text: chars }], true);
         }
+    }
+
+    unsafe extern "C" fn view_perform_key_equivalent(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) -> i8 {
+        let Some(ev) = event else {
+            return 0;
+        };
+        let (Ok(sel_code), Ok(sel_flags), Ok(sel_chars_no_mod)) = (
+            get_sel(c"keyCode"),
+            get_sel(c"modifierFlags"),
+            get_sel(c"charactersIgnoringModifiers"),
+        ) else {
+            return 0;
+        };
+        // SAFETY: Valid `NSEvent*` on main thread.
+        let key_code: u16 = unsafe { msg_send!(ev, sel_code => u16) };
+        let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+        let has_cmd = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
+        if !has_cmd {
+            return 0;
+        }
+        let chars_no_mod = unsafe { msg_send!(ev, sel_chars_no_mod => Option<NonNull<c_void>>) }
+            .and_then(nsstring_to_rust)
+            .unwrap_or_default();
+
+        if !should_intercept_cmd_key_equivalent(key_code, &chars_no_mod, has_cmd) {
+            return 0;
+        }
+        handle_key_down_event(ev);
+        1
+    }
+
+    unsafe extern "C" fn view_key_down(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        handle_key_down_event(ev);
     }
 
     unsafe extern "C" fn view_key_up(
@@ -1183,8 +1263,10 @@ mod macos_window {
                         rt.pacer_mut()
                             .set_occluded(occ == WindowOcclusionState::Occluded);
                         // 60Hz while minigame/walking/named-anim active; 6Hz ambient Fun flames/embers;
-                        // DiscreteDirty when dirty, and pure 0 FPS Idle sleep in Boring or reduce_motion.
+                        // 2Hz when blinking `in_progress`/warn pip is visible (Fun or Boring when
+                        // `!reduce_motion`); DiscreteDirty when dirty, and pure 0 FPS Idle otherwise.
                         let reduce_motion = rt.shell().reduce_motion();
+                        let has_blinking_pip = rt.shell().has_blinking_status_pip();
                         let demand = if rt.minigame_active() || fast_motion {
                             owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
                                 desired_hz: 60,
@@ -1192,6 +1274,10 @@ mod macos_window {
                         } else if rt.display_mode() == owo_mux::DisplayMode::Fun && !reduce_motion {
                             owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
                                 desired_hz: 6,
+                            }
+                        } else if !reduce_motion && has_blinking_pip {
+                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
+                                desired_hz: 2,
                             }
                         } else if ui.dirty {
                             owo_mux::frame_pacing::ActivityDemand::DiscreteDirty
@@ -1269,6 +1355,12 @@ mod macos_window {
                 c"drawRect:",
                 view_draw_rect as *const c_void,
                 c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
+            )?;
+            add_objc_method(
+                cls,
+                c"performKeyEquivalent:",
+                view_perform_key_equivalent as *const c_void,
+                c"c@:@",
             )?;
             add_objc_method(cls, c"keyDown:", view_key_down as *const c_void, c"v@:@")?;
             add_objc_method(cls, c"keyUp:", view_key_up as *const c_void, c"v@:@")?;
@@ -1770,5 +1862,32 @@ mod tests {
         assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());
         assert!(parse_args(&["--modal".into(), "bogus".into()]).is_err());
         assert!(parse_args(&["--tab".into(), "bogus".into()]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn perform_key_equivalent_intercepts_cmd_arrows_and_chords_but_passes_cmd_h() {
+        for arrow_code in [123u16, 124, 125, 126] {
+            assert!(
+                macos_window::should_intercept_cmd_key_equivalent(arrow_code, "", true),
+                "Cmd+Arrow keyCode {arrow_code} must be intercepted by OwoMuxView"
+            );
+            assert!(
+                !macos_window::should_intercept_cmd_key_equivalent(arrow_code, "", false),
+                "plain arrow keyCode {arrow_code} must pass through performKeyEquivalent:"
+            );
+        }
+        for key in [
+            "m", "k", "n", "u", "b", "r", "/", "p", "f", "v", "c", "1", "9", "q",
+        ] {
+            assert!(
+                macos_window::should_intercept_cmd_key_equivalent(0, key, true),
+                "Cmd+{key} must be intercepted by OwoMuxView"
+            );
+        }
+        assert!(
+            !macos_window::should_intercept_cmd_key_equivalent(4, "h", true),
+            "Cmd+H must pass through to macOS app hide"
+        );
     }
 }

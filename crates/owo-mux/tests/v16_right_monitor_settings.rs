@@ -926,3 +926,190 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
         );
     }
 }
+
+#[test]
+fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
+    let reg = PaletteRegistry::new();
+    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    let mut panel = RightPanelState::default_seeded();
+    assert!(panel.has_blinking_pip());
+
+    // 1. Fun mode: bright + SceneGlow at now_ms = 0, dimmed + no glow at now_ms = 500.
+    let mut fun_on = RenderScene::new(
+        340,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        &fun_theme.skin,
+        fun_theme.mode,
+    );
+    fun_on.frame_time_ms = 0;
+    panel.append_right_panel_scene(
+        10.0,
+        10.0,
+        316.0,
+        720.0,
+        &fun_theme,
+        &mut fun_on,
+        &mut Vec::new(),
+    );
+    assert!(
+        fun_on
+            .glows
+            .iter()
+            .any(|g| g.id == "right_ticket_141_pip_glow"),
+        "in_progress ticket #141 must emit SceneGlow at 0ms"
+    );
+    let spr_on = fun_on
+        .sprites
+        .iter()
+        .find(|s| s.id == "right_ticket_141_pip")
+        .map(|s| {
+            s.rgba_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    assert_eq!(spr_on, 255);
+
+    let mut fun_off = RenderScene::new(
+        340,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        &fun_theme.skin,
+        fun_theme.mode,
+    );
+    fun_off.frame_time_ms = 500;
+    panel.append_right_panel_scene(
+        10.0,
+        10.0,
+        316.0,
+        720.0,
+        &fun_theme,
+        &mut fun_off,
+        &mut Vec::new(),
+    );
+    assert!(
+        !fun_off
+            .glows
+            .iter()
+            .any(|g| g.id == "right_ticket_141_pip_glow"),
+        "in_progress ticket #141 must suppress SceneGlow during 500ms dim phase"
+    );
+    let spr_off = fun_off
+        .sprites
+        .iter()
+        .find(|s| s.id == "right_ticket_141_pip")
+        .map(|s| {
+            s.rgba_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    assert!(
+        spr_off > 0 && spr_off < 120,
+        "in_progress ticket #141 pip sprite must dim during 500ms phase (got {spr_off})"
+    );
+
+    // 2. Boring mode: SceneQuad pip alpha is 255 at 0ms and dimmed (~76) at 500ms.
+    let mut boring_on = RenderScene::new(
+        340,
+        760,
+        1.0,
+        boring_theme.tokens.bg,
+        &boring_theme.skin,
+        boring_theme.mode,
+    );
+    boring_on.frame_time_ms = 0;
+    panel.append_right_panel_scene(
+        10.0,
+        10.0,
+        316.0,
+        720.0,
+        &boring_theme,
+        &mut boring_on,
+        &mut Vec::new(),
+    );
+    let quad_on_a = boring_on
+        .quads
+        .iter()
+        .find(|q| q.id == "right_ticket_141_pip")
+        .map(|q| q.color.a)
+        .unwrap_or(0);
+    assert_eq!(quad_on_a, 255);
+
+    let mut boring_off = RenderScene::new(
+        340,
+        760,
+        1.0,
+        boring_theme.tokens.bg,
+        &boring_theme.skin,
+        boring_theme.mode,
+    );
+    boring_off.frame_time_ms = 500;
+    panel.append_right_panel_scene(
+        10.0,
+        10.0,
+        316.0,
+        720.0,
+        &boring_theme,
+        &mut boring_off,
+        &mut Vec::new(),
+    );
+    let quad_off_a = boring_off
+        .quads
+        .iter()
+        .find(|q| q.id == "right_ticket_141_pip")
+        .map(|q| q.color.a)
+        .unwrap_or(0);
+    assert!(
+        quad_off_a > 0 && quad_off_a < 120,
+        "Boring mode in_progress pip must dim at 500ms (got {quad_off_a})"
+    );
+
+    // 3. reduce_motion freezes bright + glow even at 500ms.
+    panel.reduce_motion = true;
+    let mut fun_rm = RenderScene::new(
+        340,
+        760,
+        1.0,
+        fun_theme.tokens.bg,
+        &fun_theme.skin,
+        fun_theme.mode,
+    );
+    fun_rm.frame_time_ms = 500;
+    panel.append_right_panel_scene(
+        10.0,
+        10.0,
+        316.0,
+        720.0,
+        &fun_theme,
+        &mut fun_rm,
+        &mut Vec::new(),
+    );
+    assert!(
+        fun_rm
+            .glows
+            .iter()
+            .any(|g| g.id == "right_ticket_141_pip_glow"),
+        "reduce_motion must freeze in_progress pip bright + glow"
+    );
+
+    // Switching away from Tickets or closing panel turns off has_blinking_pip().
+    panel.set_tab(RightPanelTab::Files);
+    assert!(!panel.has_blinking_pip());
+    panel.set_tab(RightPanelTab::Tickets);
+    panel.toggle_open();
+    assert!(!panel.has_blinking_pip());
+}

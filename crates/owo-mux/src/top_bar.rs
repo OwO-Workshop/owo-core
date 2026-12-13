@@ -105,6 +105,17 @@ pub enum AuthSwitchOutcome {
     AwaitingHandoffConfirm(PendingHandoff),
 }
 
+/// Keyboard-focusable item inside the Auth Popover (`Cmd+U`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthFocusItem {
+    Profile(String),
+    HandoffConfirm,
+    HandoffCancel,
+    Relogin,
+    SimulateExpired,
+    Configure,
+}
+
 /// State for the strictly 3-item Variant `#16` top bar and its popovers.
 #[derive(Debug, Clone)]
 pub struct TopBarState {
@@ -113,6 +124,8 @@ pub struct TopBarState {
     pub active_auth_provider_id: String,
     pub auth_providers: Vec<AuthProviderSummary>,
     pub pending_handoff: Option<PendingHandoff>,
+    pub auth_focused_idx: Option<usize>,
+    pub palette_focused_idx: Option<usize>,
 }
 
 impl Default for TopBarState {
@@ -199,6 +212,8 @@ impl TopBarState {
                 },
             ],
             pending_handoff: None,
+            auth_focused_idx: None,
+            palette_focused_idx: None,
         }
     }
 
@@ -288,15 +303,132 @@ impl TopBarState {
     pub fn close_popovers(&mut self) {
         self.auth_popover_open = false;
         self.palette_popover_open = false;
+        self.auth_focused_idx = None;
+        self.palette_focused_idx = None;
     }
 
     pub fn select_auth_provider(&mut self, id: &str) -> bool {
         if self.auth_providers.iter().any(|p| p.id == id && p.enabled) {
             self.active_auth_provider_id = id.to_owned();
+            if self.auth_focused_idx.is_some() {
+                self.auth_focused_idx = Some(0);
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Steps across enabled auth provider tabs (`GH`..`Codex`) and focuses the first profile row.
+    pub fn cycle_auth_provider(&mut self, delta: isize) -> Option<String> {
+        let enabled_ids: Vec<String> = self
+            .auth_providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect();
+        if enabled_ids.is_empty() {
+            return None;
+        }
+        let cur = enabled_ids
+            .iter()
+            .position(|id| id == &self.active_auth_provider_id)
+            .unwrap_or(0) as isize;
+        let next_id =
+            enabled_ids[(cur + delta).rem_euclid(enabled_ids.len() as isize) as usize].clone();
+        self.active_auth_provider_id = next_id.clone();
+        self.auth_focused_idx = Some(0);
+        Some(next_id)
+    }
+
+    /// Ordered keyboard-focusable items inside the currently active Auth Popover provider view.
+    #[must_use]
+    pub fn auth_focusable_items(&self) -> Vec<AuthFocusItem> {
+        let mut items = Vec::new();
+        if let Some(prov) = self
+            .auth_providers
+            .iter()
+            .find(|p| p.id == self.active_auth_provider_id)
+        {
+            for prof in &prov.profiles {
+                items.push(AuthFocusItem::Profile(prof.clone()));
+            }
+            if self
+                .pending_handoff
+                .as_ref()
+                .is_some_and(|h| h.provider_id == prov.id)
+            {
+                items.push(AuthFocusItem::HandoffConfirm);
+                items.push(AuthFocusItem::HandoffCancel);
+            }
+        }
+        items.push(AuthFocusItem::Relogin);
+        items.push(AuthFocusItem::SimulateExpired);
+        items.push(AuthFocusItem::Configure);
+        items
+    }
+
+    /// Moves keyboard focus inside the Auth Popover by `delta` (wrapping).
+    pub fn step_auth_focus(&mut self, delta: isize) -> Option<usize> {
+        let len = self.auth_focusable_items().len();
+        if len == 0 {
+            self.auth_focused_idx = None;
+            return None;
+        }
+        let next = match self.auth_focused_idx {
+            Some(cur) => ((cur as isize + delta).rem_euclid(len as isize)) as usize,
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.auth_focused_idx = Some(next);
+        Some(next)
+    }
+
+    /// Returns the currently keyboard-focused item inside the Auth Popover.
+    #[must_use]
+    pub fn focused_auth_item(&self) -> Option<AuthFocusItem> {
+        let items = self.auth_focusable_items();
+        let idx = self.auth_focused_idx.unwrap_or(0);
+        items.get(idx).cloned()
+    }
+
+    /// Moves keyboard focus inside the Biome / Palette Popover grid by `delta` (wrapping).
+    pub fn step_palette_focus(
+        &mut self,
+        mode: DisplayMode,
+        current_id: &str,
+        delta: isize,
+    ) -> usize {
+        let options = match mode {
+            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
+            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
+        };
+        if options.is_empty() {
+            self.palette_focused_idx = None;
+            return 0;
+        }
+        let base = self
+            .palette_focused_idx
+            .unwrap_or_else(|| options.iter().position(|o| o.id == current_id).unwrap_or(0));
+        let next = ((base as isize + delta).rem_euclid(options.len() as isize)) as usize;
+        self.palette_focused_idx = Some(next);
+        next
+    }
+
+    /// Returns the biome/palette ID currently keyboard-focused in the Biome / Palette Popover.
+    #[must_use]
+    pub fn focused_palette_id(&self, mode: DisplayMode) -> Option<String> {
+        let options = match mode {
+            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
+            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
+        };
+        let idx = self.palette_focused_idx?;
+        options.get(idx).map(|o| o.id.clone())
     }
 
     /// Marks `provider_id` fresh with refreshed TTL and clears any matching pending handoff.
@@ -1494,6 +1626,10 @@ impl TopBarState {
         }
 
         if let Some(prov) = active_prov {
+            let focused_item = self.auth_focused_idx.and_then(|idx| {
+                let items = self.auth_focusable_items();
+                items.get(idx).cloned()
+            });
             // Selected provider detail strip (`AWS · AWS SSO / STS session` + `TIER 1 INSTANT` badge)
             if cy + 20.0 <= body_limit_y {
                 let tier_text = if prov.tier == 1 {
@@ -1612,6 +1748,9 @@ impl TopBarState {
                     break;
                 }
                 let is_cur = prof == &prov.profile;
+                let is_kb = focused_item
+                    .as_ref()
+                    .is_some_and(|it| matches!(it, AuthFocusItem::Profile(p) if p == prof));
                 let prof_id = format!("auth_profile_{}_{}", prov.id, prof);
                 let action_tag = if is_cur {
                     "ACTIVE"
@@ -1620,6 +1759,20 @@ impl TopBarState {
                 } else {
                     "PREP HANDOFF"
                 };
+                if is_kb {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("{prof_id}_kb_glow"),
+                            "glow",
+                            lx - 2.0,
+                            cy - 2.0,
+                            inner_w + 4.0,
+                            row_h + 4.0,
+                            t.glow,
+                        )
+                        .with_z_layer(Z_POPOVER),
+                    );
+                }
                 scene.push_quad(
                     SceneQuad::new(
                         &prof_id,
@@ -1628,9 +1781,16 @@ impl TopBarState {
                         cy,
                         inner_w,
                         row_h,
-                        if is_cur { t.panel_2 } else { row_inactive_bg },
+                        if is_cur || is_kb {
+                            t.panel_2
+                        } else {
+                            row_inactive_bg
+                        },
                     )
-                    .with_border(if is_cur { t.accent } else { t.border }, 1.0)
+                    .with_border(
+                        if is_cur || is_kb { t.accent } else { t.border },
+                        if is_kb { 2.0 } else { 1.0 },
+                    )
                     .with_z_layer(Z_POPOVER),
                 );
                 let tag_w = 98.0_f64.min((inner_w * 0.45).max(32.0));
@@ -1752,6 +1912,22 @@ impl TopBarState {
                     let cancel_w = 72.0_f64.min((avail_btns - confirm_w - 6.0).max(16.0));
                     let confirm_x = lx + inner_w - 8.0 - confirm_w;
                     let cancel_x = (confirm_x - 6.0 - cancel_w).max(lx + 8.0);
+                    let cancel_kb = focused_item == Some(AuthFocusItem::HandoffCancel);
+                    let confirm_kb = focused_item == Some(AuthFocusItem::HandoffConfirm);
+                    if cancel_kb {
+                        scene.push_quad(
+                            SceneQuad::new(
+                                "auth_handoff_cancel_kb_glow",
+                                "glow",
+                                cancel_x - 2.0,
+                                btn_y - 2.0,
+                                cancel_w + 4.0,
+                                26.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_POPOVER),
+                        );
+                    }
                     scene.push_quad(
                         SceneQuad::new(
                             "auth_handoff_cancel",
@@ -1762,7 +1938,10 @@ impl TopBarState {
                             22.0,
                             t.panel_2,
                         )
-                        .with_border(t.border, 1.0)
+                        .with_border(
+                            if cancel_kb { t.accent } else { t.border },
+                            if cancel_kb { 2.0 } else { 1.0 },
+                        )
                         .with_z_layer(Z_POPOVER),
                     );
                     push_text(
@@ -1786,6 +1965,20 @@ impl TopBarState {
                         22.0,
                     );
 
+                    if confirm_kb {
+                        scene.push_quad(
+                            SceneQuad::new(
+                                "auth_handoff_confirm_kb_glow",
+                                "glow",
+                                confirm_x - 2.0,
+                                btn_y - 2.0,
+                                confirm_w + 4.0,
+                                26.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_POPOVER),
+                        );
+                    }
                     scene.push_quad(
                         SceneQuad::new(
                             "auth_handoff_confirm",
@@ -1796,7 +1989,7 @@ impl TopBarState {
                             22.0,
                             t.accent,
                         )
-                        .with_border(t.accent, 1.0)
+                        .with_border(t.accent, if confirm_kb { 2.0 } else { 1.0 })
                         .with_z_layer(Z_POPOVER),
                     );
                     push_text(
@@ -1839,12 +2032,46 @@ impl TopBarState {
         let btn_h = 26.0;
         let btn_rects = layout_auth_footer_buttons(lx, inner_w);
         let footer_btns = [
-            ("auth_action_relogin", "Re-Login", true),
-            ("auth_action_expire", "Simulate Expired", false),
-            ("auth_action_configure", "Configure...", false),
+            (
+                "auth_action_relogin",
+                "Re-Login",
+                true,
+                AuthFocusItem::Relogin,
+            ),
+            (
+                "auth_action_expire",
+                "Simulate Expired",
+                false,
+                AuthFocusItem::SimulateExpired,
+            ),
+            (
+                "auth_action_configure",
+                "Configure...",
+                false,
+                AuthFocusItem::Configure,
+            ),
         ];
-        for (idx, (id, label, primary)) in footer_btns.iter().enumerate() {
+        let focused_footer = self.auth_focused_idx.and_then(|idx| {
+            let items = self.auth_focusable_items();
+            items.get(idx).cloned()
+        });
+        for (idx, (id, label, primary, focus_kind)) in footer_btns.iter().enumerate() {
             let (bx, bw) = btn_rects[idx];
+            let is_kb = focused_footer.as_ref() == Some(focus_kind);
+            if is_kb {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{id}_kb_glow"),
+                        "glow",
+                        bx - 2.0,
+                        foot_y - 2.0,
+                        bw + 4.0,
+                        btn_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+            }
             scene.push_quad(
                 SceneQuad::new(
                     *id,
@@ -1855,7 +2082,14 @@ impl TopBarState {
                     btn_h,
                     if *primary { t.accent } else { chip_inactive_bg },
                 )
-                .with_border(if *primary { t.accent } else { t.border }, 2.0)
+                .with_border(
+                    if *primary || is_kb {
+                        t.accent
+                    } else {
+                        t.border
+                    },
+                    2.0,
+                )
                 .with_z_layer(Z_POPOVER),
             );
             push_text(
@@ -1971,7 +2205,22 @@ impl TopBarState {
                 break;
             }
             let is_active = opt.id == theme.palette_id;
+            let is_kb = self.palette_focused_idx == Some(idx);
             let opt_id = format!("palette_opt_{}", opt.id);
+            if is_kb {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{opt_id}_kb_glow"),
+                        "glow",
+                        ox - 2.0,
+                        oy - 2.0,
+                        col_w + 4.0,
+                        card_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+            }
             scene.push_quad(
                 SceneQuad::new(
                     &opt_id,
@@ -1980,13 +2229,20 @@ impl TopBarState {
                     oy,
                     col_w,
                     card_h,
-                    if is_active {
+                    if is_active || is_kb {
                         t.panel_2
                     } else {
                         inactive_card_bg
                     },
                 )
-                .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                .with_border(
+                    if is_active || is_kb {
+                        t.accent
+                    } else {
+                        t.border
+                    },
+                    2.0,
+                )
                 .with_z_layer(Z_POPOVER),
             );
             let title_x = if is_fun {

@@ -449,6 +449,32 @@ impl MonitorWireState {
         self.mode = MonitorOverlay::Closed;
     }
 
+    /// Flips intra-menu between `System Monitor` and `Control Plane Wire` when either is open.
+    pub fn flip_overlay_mode(&mut self) -> MonitorOverlay {
+        self.mode = match self.mode {
+            MonitorOverlay::Monitor => MonitorOverlay::WireInspector,
+            MonitorOverlay::WireInspector => MonitorOverlay::Monitor,
+            MonitorOverlay::Closed => MonitorOverlay::Closed,
+        };
+        self.mode
+    }
+
+    /// Moves the selected Wire Inspector frame cursor by `delta` across filtered frames.
+    pub fn step_selected_frame(&mut self, delta: isize) -> Option<u64> {
+        let seqs: Vec<u64> = self.filtered_frames().into_iter().map(|f| f.seq).collect();
+        if seqs.is_empty() {
+            return None;
+        }
+        let cur = self
+            .selected_seq
+            .and_then(|s| seqs.iter().position(|&q| q == s))
+            .unwrap_or(seqs.len() - 1) as isize;
+        let next_idx = (cur + delta).rem_euclid(seqs.len() as isize) as usize;
+        let seq = seqs[next_idx];
+        self.selected_seq = Some(seq);
+        Some(seq)
+    }
+
     /// Appends a scrubbed control-plane frame to the bounded wire ring.
     // Why: public 8-arg wire-recorder signature preserved for shell.rs compatibility.
     #[allow(clippy::too_many_arguments)]

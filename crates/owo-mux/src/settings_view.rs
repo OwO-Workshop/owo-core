@@ -215,6 +215,8 @@ pub struct SettingsViewState {
     categories: Vec<SettingCategory>,
     entries: Vec<SettingEntry>,
     history: Vec<ConfigHistoryEntry>,
+    focus_in_cards: bool,
+    focused_card_idx: usize,
 }
 
 impl Default for SettingsViewState {
@@ -238,6 +240,8 @@ impl SettingsViewState {
             categories: Vec::new(),
             entries: Vec::new(),
             history: Vec::new(),
+            focus_in_cards: false,
+            focused_card_idx: 0,
         };
 
         let core_schema = json!({
@@ -450,6 +454,119 @@ impl SettingsViewState {
         self.search_query.clear();
         self.active_category = category.into().to_ascii_lowercase();
         self.scroll_offset = 0;
+        self.focused_card_idx = 0;
+    }
+
+    #[must_use]
+    pub const fn focus_in_cards(&self) -> bool {
+        self.focus_in_cards
+    }
+
+    #[must_use]
+    pub const fn focused_card_idx(&self) -> usize {
+        self.focused_card_idx
+    }
+
+    pub fn set_focus_in_cards(&mut self, in_cards: bool) {
+        self.focus_in_cards = in_cards;
+        let len = self.visible_entries().len();
+        if len == 0 {
+            self.focused_card_idx = 0;
+        } else if self.focused_card_idx >= len {
+            self.focused_card_idx = len - 1;
+        }
+    }
+
+    /// Toggles keyboard focus between Left Categories rail and Right Setting Cards.
+    pub fn toggle_focus_pane(&mut self) -> bool {
+        let next = !self.focus_in_cards;
+        self.set_focus_in_cards(next);
+        self.focus_in_cards
+    }
+
+    /// Cycles the active category across `["all", cat_0..cat_7]` by `delta`.
+    pub fn step_category(&mut self, delta: isize) -> String {
+        let mut ids = Vec::with_capacity(1 + self.categories.len().min(8));
+        ids.push("all".to_owned());
+        for cat in self.categories.iter().take(8) {
+            ids.push(cat.id.clone());
+        }
+        let cur = ids
+            .iter()
+            .position(|id| id == &self.active_category)
+            .unwrap_or(0) as isize;
+        let next = ids[(cur + delta).rem_euclid(ids.len() as isize) as usize].clone();
+        self.select_category(next.clone());
+        next
+    }
+
+    /// Moves keyboard focus across the visible right-hand setting cards and keeps the card scrolled into view.
+    pub fn step_focused_card(&mut self, delta: isize) -> Option<String> {
+        let keys: Vec<String> = self
+            .visible_entries()
+            .into_iter()
+            .map(|e| e.key.clone())
+            .collect();
+        let len = keys.len();
+        if len == 0 {
+            self.focused_card_idx = 0;
+            return None;
+        }
+        let cur = self.focused_card_idx.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.focused_card_idx = next;
+        if next < self.scroll_offset {
+            self.scroll_offset = next;
+        } else if next >= self.scroll_offset + 5 {
+            self.scroll_offset = next.saturating_sub(4);
+        }
+        Some(keys[next].clone())
+    }
+
+    /// Toggles or cycles the currently focused setting card (`Enter` / `Cmd+Right` on a card).
+    /// Returns `Some(key)` when a setting changed.
+    pub fn activate_focused_card(&mut self, ts_ms: u64) -> Option<String> {
+        let (key, val_type, current_val, options, read_only) = {
+            let entries = self.visible_entries();
+            let entry = entries.get(self.focused_card_idx)?;
+            (
+                entry.key.clone(),
+                entry.value_type.clone(),
+                entry.current_value.clone(),
+                entry.options.clone(),
+                entry.read_only,
+            )
+        };
+        if read_only {
+            return None;
+        }
+        if key == "display.biome" {
+            return self.cycle_biome(ts_ms).ok().map(|_| key);
+        }
+        if key == "display.mode" {
+            let next = if current_val.as_str() == Some("fun") {
+                "boring"
+            } else if self.buddy_installed {
+                "fun"
+            } else {
+                return None;
+            };
+            return self.set_value(&key, json!(next), ts_ms).ok().map(|_| key);
+        }
+        if val_type == "bool" || current_val.is_boolean() {
+            let next = !current_val.as_bool().unwrap_or(false);
+            return self.set_value(&key, json!(next), ts_ms).ok().map(|_| key);
+        }
+        if !options.is_empty() {
+            let cur_str = current_val.as_str().unwrap_or("");
+            let cur_idx = options.iter().position(|o| o == cur_str).unwrap_or(0);
+            let next_opt = options[(cur_idx + 1) % options.len()].clone();
+            return self
+                .set_value(&key, json!(next_opt), ts_ms)
+                .ok()
+                .map(|_| key);
+        }
+        None
     }
 
     /// Selects a category by `1..=9` shortcut (`Cmd+1`..`Cmd+8`, `Cmd+9` -> `all`).
@@ -511,6 +628,7 @@ impl SettingsViewState {
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.focus_in_cards = false;
     }
 
     /// Cycles `display.biome` across all 10 Fun biomes, bumping `config_rev`.
@@ -1687,13 +1805,20 @@ impl SettingsViewState {
             scene,
             hit_rects,
         };
-        for entry in entries.into_iter().skip(start_idx) {
+        for (offset, entry) in entries.into_iter().skip(start_idx).enumerate() {
+            let abs_idx = start_idx + offset;
+            let is_focused = self.focus_in_cards && abs_idx == self.focused_card_idx;
             let is_full_width = entry.key == "auth.enabled_providers";
             let card_h = if is_full_width { 104.0 } else { 78.0 };
             if ry + card_h > max_body_y {
                 break;
             }
-            self.append_setting_card(entry, Rect::new(main_x, ry, main_w, card_h), &mut sink);
+            self.append_setting_card(
+                entry,
+                Rect::new(main_x, ry, main_w, card_h),
+                is_focused,
+                &mut sink,
+            );
             ry += card_h + 8.0;
         }
 
@@ -1708,9 +1833,29 @@ impl SettingsViewState {
         }
     }
 
-    fn append_setting_card(&self, entry: &SettingEntry, rect: Rect, sink: &mut SettingsSink<'_>) {
+    fn append_setting_card(
+        &self,
+        entry: &SettingEntry,
+        rect: Rect,
+        is_focused: bool,
+        sink: &mut SettingsSink<'_>,
+    ) {
         let t = &sink.theme.tokens;
         let row_id = format!("settings_row_{}", entry.key);
+        if is_focused {
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("{row_id}_kb_glow"),
+                    "glow",
+                    rect.x - 2.0,
+                    rect.y - 2.0,
+                    rect.width + 4.0,
+                    rect.height + 4.0,
+                    t.glow,
+                )
+                .with_z_layer(Z_MODAL),
+            );
+        }
         let row_quad = SceneQuad::new(
             &row_id,
             "settings_row",
@@ -1718,9 +1863,16 @@ impl SettingsViewState {
             rect.y,
             rect.width,
             rect.height,
-            card_bg(sink.theme),
+            if is_focused {
+                t.panel_2
+            } else {
+                card_bg(sink.theme)
+            },
         )
-        .with_border(t.border, 1.0)
+        .with_border(
+            if is_focused { t.accent } else { t.border },
+            if is_focused { 2.0 } else { 1.0 },
+        )
         .with_z_layer(Z_MODAL);
         sink.hit_rects.push(row_quad.to_layout_rect());
         sink.scene.push_quad(row_quad);
