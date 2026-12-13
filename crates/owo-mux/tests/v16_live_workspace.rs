@@ -544,7 +544,7 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
     Ok(())
 }
 
-fn assert_auth_summary_has_no_secrets(summary: &AuthProviderSummary, forbidden: &[&str]) {
+fn assert_auth_summary_omits_markers(summary: &AuthProviderSummary, forbidden_markers: &[&str]) {
     let joined = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         summary.id,
@@ -554,10 +554,10 @@ fn assert_auth_summary_has_no_secrets(summary: &AuthProviderSummary, forbidden: 
         summary.profiles.join(","),
         summary.ttl_label
     );
-    for needle in forbidden {
+    for (idx, forbidden_marker) in forbidden_markers.iter().enumerate() {
         assert!(
-            !joined.contains(needle),
-            "AuthProviderSummary leaked sensitive text '{needle}': {summary:?}"
+            !joined.contains(forbidden_marker),
+            "AuthProviderSummary leaked forbidden fixture #{idx}"
         );
     }
 }
@@ -577,12 +577,15 @@ fn cli_auth_parsers_handle_signed_in_logged_out_missing_malformed_and_zero_token
     assert_eq!(agy_fallback.status, AuthProviderStatus::Fresh);
     assert_eq!(agy_fallback.profile, "signed in");
 
-    let agy_secret = parse_agy_auth_status(
+    let agy_redacted = parse_agy_auth_status(
         true,
-        "Signed in as dev@example.com (Google OAuth).\nToken: ya29.super_secret_oauth_token\n",
+        "Signed in as dev@example.com (Google OAuth).\nToken: ya29.placeholder_oauth_fixture\n",
     );
-    assert_eq!(agy_secret.profile, "dev@example.com");
-    assert_auth_summary_has_no_secrets(&agy_secret, &["ya29.", "super_secret", "Token:"]);
+    assert_eq!(agy_redacted.profile, "dev@example.com");
+    assert_auth_summary_omits_markers(
+        &agy_redacted,
+        &["ya29.", "placeholder_oauth_fixture", "Token:"],
+    );
 
     let agy_out = parse_agy_auth_status(false, "Not signed in.\n");
     assert_eq!(agy_out.status, AuthProviderStatus::NeedsLogin);
@@ -607,7 +610,7 @@ github.com
     assert_eq!(gh_ok.status, AuthProviderStatus::Fresh);
     assert_eq!(gh_ok.profile, "octocat");
     assert_eq!(gh_ok.profiles, vec!["octocat"]);
-    assert_auth_summary_has_no_secrets(&gh_ok, &["gho_", "SUPERSECRETTOKEN", "Token:"]);
+    assert_auth_summary_omits_markers(&gh_ok, &["gho_", "SUPERSECRETTOKEN", "Token:"]);
 
     let gh_multi = "\
 github.com
@@ -622,7 +625,7 @@ github.com
     assert_eq!(gh_multi_ok.status, AuthProviderStatus::Fresh);
     assert_eq!(gh_multi_ok.profile, "personal-dev");
     assert_eq!(gh_multi_ok.profiles, vec!["work-bot", "personal-dev"]);
-    assert_auth_summary_has_no_secrets(
+    assert_auth_summary_omits_markers(
         &gh_multi_ok,
         &["ghp_", "gho_", "LEAKED_WORK", "LEAKED_PERSONAL"],
     );
@@ -659,7 +662,7 @@ github.com
     assert_eq!(ts_ok.status, AuthProviderStatus::Fresh);
     assert_eq!(ts_ok.profile, "mbp · dev.ts.net");
     assert_eq!(ts_ok.profiles, vec!["mbp · dev.ts.net"]);
-    assert_auth_summary_has_no_secrets(
+    assert_auth_summary_omits_markers(
         &ts_ok,
         &[
             "nodekey:",
