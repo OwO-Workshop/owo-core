@@ -3,8 +3,10 @@
 //! Boring-mode zero-footprint WAL checkpoint exit, and outbound-only `owod.sock` runner.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +33,8 @@ use crate::db::{BUDDY_DB_FILENAME, BuddyDb, BuddyProfileRow, NewLedgerEntry};
 use crate::error::BuddyError;
 use crate::hash::rgb8_to_rgb565;
 use crate::hw_push::{
-    HW_TIER_AMBIENT, HW_TIER_INTERACTIVE, HwDisplayPusher, HwPushStatus, OutboundHwCall,
+    AMBIENT_BG_RGB, DecodedPng, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE, HwDisplayPusher,
+    HwPushStatus, OutboundHwCall, decode_png_rgba8, extract_pose_frame_rgb565,
 };
 use crate::minigame::{
     CRABBY_JUMP_ID, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, create_minigame,
@@ -327,14 +330,23 @@ pub fn build_ability_manifest() -> AbilityManifest {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedBuddySheet {
+    buddy_id: String,
+    sheet_blake3: String,
+    decoded: DecodedPng,
+}
+
 /// Authoritative in-process state machine for `owo-buddyd` (`service_id = "buddy"`).
 pub struct BuddyService {
     clock: Arc<dyn Clock + Send + Sync>,
+    buddy_root: PathBuf,
     db: Option<BuddyDb>,
     watcher: PackWatcher,
     brain: BuddyBrainRuntime,
     audio: AudioController,
     hw: HwDisplayPusher,
+    cached_sheet: Option<CachedBuddySheet>,
     display_mode: String,
     display_biome: String,
     buddy_enabled: bool,
@@ -382,11 +394,13 @@ impl BuddyService {
 
         let mut svc = Self {
             clock,
+            buddy_root: config.buddy_root,
             db: Some(db),
             watcher,
             brain: BuddyBrainRuntime::new(config.initial_brain),
             audio,
             hw: HwDisplayPusher::default(),
+            cached_sheet: None,
             display_mode: config.display_mode,
             display_biome: config.display_biome,
             buddy_enabled: config.buddy_enabled,
@@ -546,7 +560,11 @@ impl BuddyService {
         let mut effects = BuddyEffects::default();
         if let Some(ref game) = self.active_minigame {
             let frame = game.render_frame();
-            if let Some(draw_call) = self.hw.plan_interactive_draw(&frame)? {
+            let sprite_hash = self.plan_minigame_sprite_upload(&frame, &mut effects)?;
+            if let Some(draw_call) = self
+                .hw
+                .plan_interactive_draw_with_sprite(&frame, sprite_hash.as_deref())?
+            {
                 effects.hw_calls.push(draw_call);
             }
         }
@@ -1391,20 +1409,119 @@ impl BuddyService {
                 let _ = self.shm_streams.remove(&id);
             }
         }
-        if let Some(draw_call) = self.hw.plan_interactive_draw(frame)? {
+        let sprite_hash = self.plan_minigame_sprite_upload(frame, effects)?;
+        if let Some(draw_call) = self
+            .hw
+            .plan_interactive_draw_with_sprite(frame, sprite_hash.as_deref())?
+        {
             effects.hw_calls.push(draw_call);
         }
         Ok(())
+    }
+
+    fn plan_minigame_sprite_upload(
+        &mut self,
+        frame: &MiniGameFrame,
+        effects: &mut BuddyEffects,
+    ) -> Result<Option<String>, BuddyError> {
+        if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
+            return Ok(None);
+        }
+        let (pose, anim) = if frame.jumping || frame.game_over {
+            ("alarmed", "alarmed")
+        } else {
+            ("working", "typing")
+        };
+        let Some((w, h, pixels)) = self.extract_active_buddy_frame(pose, anim, (16, 22, 34)) else {
+            return Ok(None);
+        };
+        let Some((digest, upload_opt)) = self.hw.plan_asset_upload(w, h, &pixels)? else {
+            return Ok(None);
+        };
+        if let Some(upload_call) = upload_opt {
+            effects.hw_calls.push(upload_call);
+        }
+        Ok(Some(digest))
+    }
+
+    fn extract_active_buddy_frame(
+        &mut self,
+        pose: &str,
+        animation: &str,
+        bg_rgb: (u8, u8, u8),
+    ) -> Option<(u16, u16, Vec<u16>)> {
+        let (sheet_rel, sheet_path, asset_blake3, row_override, frame_w, frame_h) = {
+            let snap = self.watcher.snapshot();
+            let buddy = snap.buddies.get(&self.active_buddy_id)?;
+            let dir_rel = snap
+                .dir_to_pack
+                .iter()
+                .find_map(|(rel, (kind, id))| {
+                    (*kind == owo_packs::PackKind::Buddy && id == &self.active_buddy_id)
+                        .then_some(rel.as_str())
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("global/buddies/{}", self.active_buddy_id));
+            let rel_asset = format!("{dir_rel}/{}", buddy.sprite.sheet_path);
+            let digest = snap
+                .assets
+                .get(&rel_asset)
+                .map(|e| e.blake3.clone())
+                .unwrap_or_default();
+            let row = buddy
+                .sprite
+                .animations
+                .get(animation)
+                .and_then(|a| u16::try_from(a.row).ok());
+            let fw = u16::try_from(buddy.sprite.frame_w).unwrap_or(64).max(1);
+            let fh = u16::try_from(buddy.sprite.frame_h).unwrap_or(64).max(1);
+            (
+                rel_asset,
+                self.buddy_root.join(&dir_rel).join(&buddy.sprite.sheet_path),
+                digest,
+                row,
+                fw,
+                fh,
+            )
+        };
+
+        let cache_key = if asset_blake3.is_empty() {
+            sheet_rel
+        } else {
+            asset_blake3
+        };
+        let cache_hit = self
+            .cached_sheet
+            .as_ref()
+            .is_some_and(|c| c.buddy_id == self.active_buddy_id && c.sheet_blake3 == cache_key);
+        if !cache_hit {
+            let bytes = read_regular_file_nofollow(&sheet_path, 16 * 1024 * 1024)?;
+            let decoded = decode_png_rgba8(&bytes).ok()?;
+            self.cached_sheet = Some(CachedBuddySheet {
+                buddy_id: self.active_buddy_id.clone(),
+                sheet_blake3: cache_key,
+                decoded,
+            });
+        }
+        let cached = self.cached_sheet.as_ref()?;
+        extract_pose_frame_rgb565(&cached.decoded, pose, animation, row_override, frame_w, frame_h, bg_rgb)
+            .ok()
     }
 
     fn maybe_plan_ambient_hw_push(&mut self, effects: &mut BuddyEffects) -> Result<(), BuddyError> {
         if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
             return Ok(());
         }
-        let accent = rgb8_to_rgb565(255, 106, 92);
-        let badge = [accent; 16 * 16];
+        let pose = self.pose.clone();
+        let anim = self.animation.clone();
+        let (w, h, pixels) = self
+            .extract_active_buddy_frame(&pose, &anim, AMBIENT_BG_RGB)
+            .unwrap_or_else(|| {
+                let accent = rgb8_to_rgb565(255, 106, 92);
+                (16, 16, vec![accent; 16 * 16])
+            });
         let mut badge_hash = None;
-        if let Some((digest, upload_opt)) = self.hw.plan_asset_upload(16, 16, &badge)? {
+        if let Some((digest, upload_opt)) = self.hw.plan_asset_upload(w, h, &pixels)? {
             badge_hash = Some(digest);
             if let Some(upload_call) = upload_opt {
                 effects.hw_calls.push(upload_call);
@@ -2323,6 +2440,24 @@ fn publish_all_states<W: io::Write>(
     )?;
 
     Ok(())
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > u64::try_from(max_bytes).ok()? {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let n = file
+        .take(u64::try_from(max_bytes).ok()?.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    (n <= max_bytes).then_some(buf)
 }
 
 fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError> {

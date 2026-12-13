@@ -74,14 +74,74 @@ impl MiniGameFrame {
     /// Converts this frame into a compact (`< 2 KB` COBS) `600x450` RGB565 `DrawCmd` batch.
     #[must_use]
     pub fn to_hw_draw_cmds(&self) -> Vec<DrawCmd> {
+        self.to_hw_draw_cmds_with_sprite(None)
+    }
+
+    /// Converts this frame into a crisp `600x450` RGB565 `DrawCmd` batch, optionally blitting an
+    /// uploaded `64x64` buddy sprite via `DrawCmd::BlitAsset` instead of the silhouette.
+    #[must_use]
+    pub fn to_hw_draw_cmds_with_sprite(&self, sprite_blake3: Option<&str>) -> Vec<DrawCmd> {
         let bg = rgb8_to_rgb565(16, 22, 34);
-        let ground = rgb8_to_rgb565(46, 60, 82);
+        let panel = rgb8_to_rgb565(26, 32, 48);
+        let ground = rgb8_to_rgb565(34, 46, 68);
+        let ground_trim = rgb8_to_rgb565(56, 74, 106);
+        let horizon = rgb8_to_rgb565(94, 234, 212);
         let crab = rgb8_to_rgb565(255, 106, 92);
+        let crab_dark = rgb8_to_rgb565(214, 72, 62);
+        let eye_white = rgb8_to_rgb565(248, 250, 252);
         let coral = rgb8_to_rgb565(94, 234, 212);
+        let coral_dark = rgb8_to_rgb565(45, 178, 160);
+        let amber = rgb8_to_rgb565(251, 191, 36);
         let text = rgb8_to_rgb565(241, 245, 249);
 
-        let mut cmds = Vec::with_capacity(6 + self.obstacles.len());
+        let mut cmds = Vec::with_capacity(22 + self.obstacles.len() * 3);
         cmds.push(DrawCmd::Clear { color_rgb565: bg });
+
+        // Score HUD bar at top.
+        cmds.push(DrawCmd::FillRect {
+            x: 16,
+            y: 12,
+            width: 568,
+            height: 44,
+            color_rgb565: panel,
+        });
+        cmds.push(DrawCmd::DrawRect {
+            x: 16,
+            y: 12,
+            width: 568,
+            height: 44,
+            color_rgb565: if self.game_over { crab } else { horizon },
+            stroke_px: 2,
+        });
+        cmds.push(DrawCmd::DrawText {
+            x: 30,
+            y: 26,
+            text: format!("{}  SCORE {:05}", self.game_id.to_ascii_uppercase(), self.score),
+            color_rgb565: text,
+            scale: Some(2),
+        });
+        cmds.push(DrawCmd::DrawText {
+            x: 468,
+            y: 26,
+            text: if self.game_over {
+                "GAME OVER".to_owned()
+            } else if !self.running {
+                "PAUSED".to_owned()
+            } else {
+                "LIVE".to_owned()
+            },
+            color_rgb565: if self.game_over { crab } else { amber },
+            scale: Some(2),
+        });
+
+        // Sky-ground horizon line & layered seabed ground.
+        cmds.push(DrawCmd::FillRect {
+            x: 0,
+            y: 358,
+            width: 600,
+            height: 2,
+            color_rgb565: horizon,
+        });
         cmds.push(DrawCmd::FillRect {
             x: 0,
             y: 360,
@@ -90,35 +150,112 @@ impl MiniGameFrame {
             color_rgb565: ground,
         });
         cmds.push(DrawCmd::FillRect {
-            x: self.player_x.clamp(0, 560),
-            y: self.player_y.clamp(40, 328),
-            width: 32,
-            height: 32,
-            color_rgb565: crab,
+            x: 0,
+            y: 372,
+            width: 600,
+            height: 2,
+            color_rgb565: ground_trim,
         });
+
+        // Player crab: real BlitAsset 64x64 sprite when provided, else pixel-detailed silhouette.
+        let px = self.player_x.clamp(0, 560);
+        let py = self.player_y.clamp(60, 328);
+        if let Some(hash) = sprite_blake3 {
+            cmds.push(DrawCmd::BlitAsset {
+                asset_blake3: hash.to_owned(),
+                x: px.saturating_sub(16),
+                y: py.saturating_sub(32).max(60),
+                src_x: None,
+                src_y: None,
+                width: None,
+                height: None,
+            });
+        } else {
+            // Crab claws, shell, eyes, and legs.
+            cmds.push(DrawCmd::FillRect {
+                x: px + 4,
+                y: py + 10,
+                width: 24,
+                height: 14,
+                color_rgb565: crab,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px,
+                y: py + 2,
+                width: 8,
+                height: 10,
+                color_rgb565: crab_dark,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px + 24,
+                y: py + 2,
+                width: 8,
+                height: 10,
+                color_rgb565: crab_dark,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px + 9,
+                y: py + 6,
+                width: 4,
+                height: 5,
+                color_rgb565: eye_white,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px + 19,
+                y: py + 6,
+                width: 4,
+                height: 5,
+                color_rgb565: eye_white,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px + 4,
+                y: py + 24,
+                width: 6,
+                height: 8,
+                color_rgb565: crab_dark,
+            });
+            cmds.push(DrawCmd::FillRect {
+                x: px + 22,
+                y: py + 24,
+                width: 6,
+                height: 8,
+                color_rgb565: crab_dark,
+            });
+        }
+
+        // Pixel-detailed coral obstacles (bounded to 4 active obstacles).
         for obs in self.obstacles.iter().take(4) {
             if obs.x >= 0 && obs.x < 600 {
+                let stalk_w = obs.width.max(8);
+                let branch_offset = i16::try_from(obs.height / 3).unwrap_or(i16::MAX);
+                let branch_y = obs.y.saturating_add(branch_offset);
+                let right_branch_x = obs
+                    .x
+                    .saturating_add(i16::try_from(stalk_w).unwrap_or(i16::MAX))
+                    .saturating_sub(2);
                 cmds.push(DrawCmd::FillRect {
                     x: obs.x,
                     y: obs.y,
-                    width: obs.width,
+                    width: stalk_w,
                     height: obs.height,
                     color_rgb565: coral,
                 });
+                cmds.push(DrawCmd::FillRect {
+                    x: obs.x.saturating_sub(4).max(0),
+                    y: branch_y,
+                    width: 6,
+                    height: 6,
+                    color_rgb565: coral_dark,
+                });
+                cmds.push(DrawCmd::FillRect {
+                    x: right_branch_x,
+                    y: branch_y.saturating_sub(4),
+                    width: 6,
+                    height: 6,
+                    color_rgb565: coral_dark,
+                });
             }
         }
-        cmds.push(DrawCmd::DrawText {
-            x: 20,
-            y: 20,
-            text: format!(
-                "{} SCORE {} {}",
-                self.game_id.to_ascii_uppercase(),
-                self.score,
-                if self.game_over { "OVER" } else { "LIVE" }
-            ),
-            color_rgb565: text,
-            scale: Some(2),
-        });
         cmds.push(DrawCmd::Present);
         cmds
     }
@@ -406,5 +543,59 @@ pub fn create_minigame(game_id: &str) -> Result<Box<dyn MiniGame>, BuddyError> {
         other => Err(BuddyError::NotFound(format!(
             "unknown mini-game '{other}' (available: {CRABBY_JUMP_ID})"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crabby_jump_draw_cmds_include_hud_horizon_and_detailed_silhouettes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut game = CrabbyJump::default();
+        game.reset(42);
+        let _ = game.tick(1_000, 1_000);
+        let frame = game.render_frame();
+
+        let cmds = frame.to_hw_draw_cmds();
+        for cmd in &cmds {
+            cmd.validate()?;
+        }
+        let fill_count = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillRect { .. }))
+            .count();
+        let rect_count = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::DrawRect { .. }))
+            .count();
+        assert!(fill_count >= 6, "expected sky/horizon/ground + multi-part crab silhouette");
+        assert!(rect_count >= 1, "expected HUD card border");
+        assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
+
+        let fake_hash = "a".repeat(64);
+        let sprite_cmds = frame.to_hw_draw_cmds_with_sprite(Some(&fake_hash));
+        for cmd in &sprite_cmds {
+            cmd.validate()?;
+        }
+        assert!(sprite_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &fake_hash
+        )));
+
+        // Extreme obstacle dimensions must saturate cleanly without signed i16 overflow.
+        let mut extreme = frame;
+        extreme.obstacles.push(MiniGameObstacle {
+            x: 590,
+            y: 300,
+            width: u16::MAX,
+            height: u16::MAX,
+            scored: false,
+        });
+        for cmd in extreme.to_hw_draw_cmds() {
+            cmd.validate()?;
+        }
+        Ok(())
     }
 }

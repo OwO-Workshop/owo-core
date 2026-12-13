@@ -1054,3 +1054,86 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     assert_eq!(row.equipped_gear.get("hat").map(String::as_str), Some("scuba"));
     Ok(())
 }
+
+#[test]
+fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("real_png32_blit");
+    let buddy_root = tmp.path().join("buddy");
+    let pincer_dir = buddy_root.join("global").join("buddies").join("pincer");
+    fs::create_dir_all(&pincer_dir)?;
+    let spec_dir = workspace_root().join("spec/buddies/pincer");
+    fs::copy(spec_dir.join("buddy.json"), pincer_dir.join("buddy.json"))?;
+    fs::copy(spec_dir.join("sheet.png"), pincer_dir.join("sheet.png"))?;
+
+    let clock = FakeClock::new(10_000);
+    let (mut svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+
+    // Zero PNG decode / upload / draw when `hw.display_active == false`.
+    let (_, inactive_eff) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(inactive_eff.hw_calls.is_empty());
+    assert_eq!(svc.hw_status().upload_calls, 0);
+
+    // Enable hardware display & confirm Tier 1 lease.
+    let lease_eff = svc.set_hw_display_active(true, false);
+    assert_eq!(lease_eff.hw_calls.len(), 1);
+    assert_eq!(lease_eff.hw_calls[0].action, "lease_acquire");
+    svc.record_hw_lease_acquired(1, "lease_t1_real_png".to_owned());
+
+    // First `build_green` uploads 64x64 (4096 u16 RGB565 pixels) from row 1 (`waving`) and draws BlitAsset.
+    let (_, eff1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert_eq!(eff1.hw_calls.len(), 2);
+    assert_eq!(eff1.hw_calls[0].action, "asset_upload");
+    assert_eq!(eff1.hw_calls[0].arguments["width"], json!(64));
+    assert_eq!(eff1.hw_calls[0].arguments["height"], json!(64));
+    let uploaded_pixels = eff1.hw_calls[0].arguments["pixels_rgb565"]
+        .as_array()
+        .ok_or("missing pixels_rgb565 array")?;
+    assert_eq!(uploaded_pixels.len(), 64 * 64);
+    let first_digest = eff1.hw_calls[0]
+        .asset_digest
+        .clone()
+        .ok_or("missing asset_digest")?;
+    assert_eq!(eff1.hw_calls[1].action, "draw");
+    let draw1_json = serde_json::to_string(&eff1.hw_calls[1].arguments["commands"])?;
+    assert!(draw1_json.contains(&first_digest));
+    assert_eq!(svc.hw_status().upload_calls, 1);
+
+    // Repeating `build_green` reuses cached 64x64 frame with ZERO duplicate `asset_upload`.
+    let (_, eff2) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert_eq!(eff2.hw_calls.len(), 1);
+    assert_eq!(eff2.hw_calls[0].action, "draw");
+    assert_eq!(svc.hw_status().upload_calls, 1);
+
+    // Switching pose to `build_fail` (`alarmed`, row 3) uploads the distinct 64x64 alarmed frame.
+    let (_, eff3) = svc.observe_log_event(&BrainEvent::new("owod", "build_fail"))?;
+    assert_eq!(eff3.hw_calls.len(), 2);
+    assert_eq!(eff3.hw_calls[0].action, "asset_upload");
+    let alarmed_digest = eff3.hw_calls[0]
+        .asset_digest
+        .clone()
+        .ok_or("missing alarmed digest")?;
+    assert_ne!(alarmed_digest, first_digest);
+    assert_eq!(svc.hw_status().upload_calls, 2);
+
+    // Verify CrabbyJump interactive frame with real sheet also validates and uses BlitAsset.
+    let start_out = svc.dispatch_action("minigame_start", &Map::new())?;
+    assert_eq!(start_out.effects.hw_calls[0].action, "lease_acquire");
+    svc.record_hw_lease_acquired(2, "lease_t2_real_png".to_owned());
+    let mut jump_args = Map::new();
+    jump_args.insert("input".into(), json!("jump"));
+    let jump_out = svc.dispatch_action("minigame_input", &jump_args)?;
+    let has_draw = jump_out
+        .effects
+        .hw_calls
+        .iter()
+        .find(|c| c.action == "draw")
+        .ok_or("expected interactive hw.draw")?;
+    let jump_json = serde_json::to_string(&has_draw.arguments["commands"])?;
+    assert!(jump_json.contains("blit_asset"));
+
+    Ok(())
+}

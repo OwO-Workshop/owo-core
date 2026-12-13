@@ -24,6 +24,42 @@ pub const SIM_WINDOW_WIDTH: f64 = 640.0;
 /// Simulator window logical height (`450 px` canvas + `54 px` buttons + margins).
 pub const SIM_WINDOW_HEIGHT: f64 = 560.0;
 
+/// Dark hardware chassis, AMOLED bezel, and tactile keycap color palette (`RGB8` + dimensions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimChassisPalette {
+    pub chassis_bg_rgb8: (u8, u8, u8),
+    pub amoled_bg_rgb8: (u8, u8, u8),
+    pub bezel_border_rgb8: (u8, u8, u8),
+    pub bezel_border_width: f64,
+    pub keycap_bg_rgb8: (u8, u8, u8),
+    pub keycap_border_rgb8: (u8, u8, u8),
+    pub keycap_label_rgb8: (u8, u8, u8),
+    pub keycap_accent_rgb8: (u8, u8, u8),
+}
+
+impl Default for SimChassisPalette {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+impl SimChassisPalette {
+    /// Returns the canonical dark OwO Hardware Simulator chassis & tactile keycap palette.
+    #[must_use]
+    pub const fn canonical() -> Self {
+        Self {
+            chassis_bg_rgb8: (0x12, 0x0f, 0x0d),
+            amoled_bg_rgb8: (0x14, 0x18, 0x20),
+            bezel_border_rgb8: (0x5c, 0x49, 0x38),
+            bezel_border_width: 2.0,
+            keycap_bg_rgb8: (0x1f, 0x19, 0x16),
+            keycap_border_rgb8: (0x5c, 0x49, 0x38),
+            keycap_label_rgb8: (0xf3, 0xea, 0xdc),
+            keycap_accent_rgb8: (0xf5, 0x9e, 0x0b),
+        }
+    }
+}
+
 /// Canonical single-source-of-truth geometry & hit-test layout shared across `hw.capture`
 /// `layout_rects`, `hw.inject` `PointerClick`, and Adapter 3's AppKit `NSWindow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,7 +279,7 @@ mod macos_appkit {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use super::{SIM_WINDOW_HEIGHT, SIM_WINDOW_WIDTH, SimWindowBridge};
+    use super::{SIM_WINDOW_HEIGHT, SIM_WINDOW_WIDTH, SimChassisPalette, SimWindowBridge};
     use crate::error::HwError;
     use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
     use crate::usb::PadKey;
@@ -253,7 +289,6 @@ mod macos_appkit {
     const NS_WINDOW_STYLE_CLOSABLE: usize = 1 << 1;
     const NS_WINDOW_STYLE_MINIATURIZABLE: usize = 1 << 2;
     const NS_BACKING_STORE_BUFFERED: usize = 2;
-    const NS_BEZEL_STYLE_ROUNDED: usize = 1;
     const NS_EVENT_TYPE_APPLICATION_DEFINED: usize = 15;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const K_CG_RENDERING_INTENT_DEFAULT: u32 = 0;
@@ -305,6 +340,13 @@ mod macos_appkit {
     unsafe extern "C" {}
 
     #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSForegroundColorAttributeName: Option<NonNull<c_void>>;
+        static NSFontAttributeName: Option<NonNull<c_void>>;
+        static NSAppearanceNameDarkAqua: Option<NonNull<c_void>>;
+    }
+
+    #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -428,6 +470,66 @@ mod macos_appkit {
         // SAFETY: `NSString` class and NUL-terminated UTF-8 pointer.
         unsafe { msg_send!(cls, sel, (c_text.as_ptr(), *const c_char) => Option<NonNull<c_void>>) }
             .ok_or_else(|| HwError::SimWindow("NSString stringWithUTF8String: returned nil".into()))
+    }
+
+    fn rgb8_to_nscolor(rgb: (u8, u8, u8)) -> Result<NonNull<c_void>, HwError> {
+        let cls = get_class(c"NSColor")?;
+        let sel = get_sel(c"colorWithRed:green:blue:alpha:")?;
+        let r = f64::from(rgb.0) / 255.0;
+        let g = f64::from(rgb.1) / 255.0;
+        let b = f64::from(rgb.2) / 255.0;
+        // SAFETY: `+[NSColor colorWithRed:green:blue:alpha:]` returns an autoreleased sRGB NSColor.
+        unsafe { msg_send!(cls, sel, (r, f64), (g, f64), (b, f64), (1.0f64, f64) => Option<NonNull<c_void>>) }
+            .ok_or_else(|| HwError::SimWindow("NSColor colorWithRed:green:blue:alpha: returned nil".into()))
+    }
+
+    fn nscolor_to_cgcolor(ns_color: NonNull<c_void>) -> Result<NonNull<c_void>, HwError> {
+        let sel = get_sel(c"CGColor")?;
+        // SAFETY: `ns_color` is a valid sRGB `NSColor` responding to `-CGColor`.
+        unsafe { msg_send!(ns_color, sel => Option<NonNull<c_void>>) }
+            .ok_or_else(|| HwError::SimWindow("NSColor CGColor returned nil".into()))
+    }
+
+    fn style_keycap_title(label: &str, text_rgb: (u8, u8, u8)) -> Result<OwnedObjc, HwError> {
+        let ns_label = rust_to_nsstring(label)?;
+        let ns_color = rgb8_to_nscolor(text_rgb)?;
+        let font_cls = get_class(c"NSFont")?;
+        let sel_bold = get_sel(c"boldSystemFontOfSize:")?;
+        // SAFETY: `+[NSFont boldSystemFontOfSize:]` returns an autoreleased `NSFont*`.
+        let font = unsafe { msg_send!(font_cls, sel_bold, (15.0f64, f64) => Option<NonNull<c_void>>) }
+            .ok_or_else(|| HwError::SimWindow("NSFont boldSystemFontOfSize: returned nil".into()))?;
+
+        let dict_cls = get_class(c"NSMutableDictionary")?;
+        let sel_dict = get_sel(c"dictionary")?;
+        let sel_set_obj = get_sel(c"setObject:forKey:")?;
+        // SAFETY: Creates an autoreleased `NSMutableDictionary` and populates font & color keys.
+        let attrs = unsafe { msg_send!(dict_cls, sel_dict => Option<NonNull<c_void>>) }
+            .ok_or_else(|| HwError::SimWindow("NSMutableDictionary dictionary returned nil".into()))?;
+        // SAFETY: AppKit global string constants (`NSForegroundColorAttributeName`, `NSFontAttributeName`).
+        unsafe {
+            if let Some(fg_key) = NSForegroundColorAttributeName {
+                msg_send!(attrs, sel_set_obj, (ns_color, NonNull<c_void>), (fg_key, NonNull<c_void>) => ());
+            }
+            if let Some(font_key) = NSFontAttributeName {
+                msg_send!(attrs, sel_set_obj, (font, NonNull<c_void>), (font_key, NonNull<c_void>) => ());
+            }
+        }
+
+        let attr_cls = get_class(c"NSAttributedString")?;
+        let sel_alloc = get_sel(c"alloc")?;
+        let sel_init_str = get_sel(c"initWithString:attributes:")?;
+        let alloc = unsafe { msg_send!(attr_cls, sel_alloc => Option<NonNull<c_void>>) }
+            .ok_or_else(|| HwError::SimWindow("NSAttributedString alloc failed".into()))?;
+        let attr_raw = unsafe {
+            msg_send!(
+                alloc,
+                sel_init_str,
+                (ns_label, NonNull<c_void>),
+                (attrs, NonNull<c_void>) => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| HwError::SimWindow("NSAttributedString initWithString:attributes: failed".into()))?;
+        Ok(OwnedObjc::from_owned(attr_raw))
     }
 
     /// Stops `[NSApp run]` cleanly without calling `exit(0)` and without holding `ACTIVE_UI`.
@@ -779,11 +881,28 @@ mod macos_appkit {
         .ok_or_else(|| HwError::SimWindow("NSWindow init failed".into()))?;
         let window = OwnedObjc::from_owned(win_raw);
 
+        let palette = SimChassisPalette::canonical();
         let title = rust_to_nsstring("OwO Virtual Hardware Simulator (600x450 + Pad)")?;
+        let chassis_bg = rgb8_to_nscolor(palette.chassis_bg_rgb8)?;
+        let sel_set_bg = get_sel(c"setBackgroundColor:")?;
+        let sel_set_titlebar_trans = get_sel(c"setTitlebarAppearsTransparent:")?;
+        let sel_set_appearance = get_sel(c"setAppearance:")?;
+        let dark_appearance = unsafe {
+            NSAppearanceNameDarkAqua.and_then(|name| {
+                let cls = get_class(c"NSAppearance").ok()?;
+                let sel = get_sel(c"appearanceNamed:").ok()?;
+                msg_send!(cls, sel, (name, NonNull<c_void>) => Option<NonNull<c_void>>)
+            })
+        };
         // SAFETY: Valid NSWindow and NSString pointers; disabling releasedWhenClosed prevents double-free.
         unsafe {
             msg_send!(window.as_non_null(), sel_set_released, (0i8, i8) => ());
             msg_send!(window.as_non_null(), sel_set_title, (title, NonNull<c_void>) => ());
+            msg_send!(window.as_non_null(), sel_set_bg, (chassis_bg, NonNull<c_void>) => ());
+            msg_send!(window.as_non_null(), sel_set_titlebar_trans, (1i8, i8) => ());
+            if let Some(app_dark) = dark_appearance {
+                msg_send!(window.as_non_null(), sel_set_appearance, (app_dark, NonNull<c_void>) => ());
+            }
             msg_send!(window.as_non_null(), sel_center => ());
             msg_send!(
                 window.as_non_null(),
@@ -795,10 +914,17 @@ mod macos_appkit {
             unsafe { msg_send!(window.as_non_null(), sel_content_view => Option<NonNull<c_void>>) }
                 .ok_or_else(|| HwError::SimWindow("NSWindow contentView nil".into()))?;
 
-        // Create `600x450` NSImageView at top (`y = 90` in AppKit bottom-left coordinates).
+        // Create `600x450` NSImageView at top (`y = 90` in AppKit bottom-left coordinates) with dark bezel.
         let ns_iv_cls = get_class(c"NSImageView")?;
         let sel_init_frame = get_sel(c"initWithFrame:")?;
         let sel_add_subview = get_sel(c"addSubview:")?;
+        let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
+        let sel_layer = get_sel(c"layer")?;
+        let sel_set_border_width = get_sel(c"setBorderWidth:")?;
+        let sel_set_border_color = get_sel(c"setBorderColor:")?;
+        let sel_set_corner_radius = get_sel(c"setCornerRadius:")?;
+        let sel_set_masks_to_bounds = get_sel(c"setMasksToBounds:")?;
+
         let screen_rect = NSRect {
             origin: NSPoint { x: 20.0, y: 90.0 },
             size: NSSize {
@@ -813,8 +939,18 @@ mod macos_appkit {
         }
         .ok_or_else(|| HwError::SimWindow("NSImageView initWithFrame failed".into()))?;
         let image_view = OwnedObjc::from_owned(iv_raw);
-        // SAFETY: Adds image view to window's content view.
+        let bezel_cg = nscolor_to_cgcolor(rgb8_to_nscolor(palette.bezel_border_rgb8)?)?;
+        let amoled_cg = nscolor_to_cgcolor(rgb8_to_nscolor(palette.amoled_bg_rgb8)?)?;
+        // SAFETY: Adds image view to content view and configures its dark bezel CALayer.
         unsafe {
+            msg_send!(image_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+            if let Some(layer) = msg_send!(image_view.as_non_null(), sel_layer => Option<NonNull<c_void>>) {
+                msg_send!(layer, sel_set_border_width, (palette.bezel_border_width, f64) => ());
+                msg_send!(layer, sel_set_border_color, (bezel_cg, NonNull<c_void>) => ());
+                msg_send!(layer, sel_set_bg, (amoled_cg, NonNull<c_void>) => ());
+                msg_send!(layer, sel_set_corner_radius, (4.0f64, f64) => ());
+                msg_send!(layer, sel_set_masks_to_bounds, (1i8, i8) => ());
+            }
             msg_send!(
                 content_view,
                 sel_add_subview,
@@ -822,20 +958,25 @@ mod macos_appkit {
             );
         }
 
-        // Create 3 clickable `NSButton` controls (`K1`, `K2`, `K3`) matching `SimWindowLayout`.
+        // Create 3 clickable tactile `NSButton` keycaps (`K1`, `K2`, `K3`) matching `SimWindowLayout`.
         let ns_btn_cls = get_class(c"NSButton")?;
-        let sel_set_bezel = get_sel(c"setBezelStyle:")?;
+        let sel_set_bordered = get_sel(c"setBordered:")?;
+        let sel_set_attr_title = get_sel(c"setAttributedTitle:")?;
         let sel_set_tag = get_sel(c"setTag:")?;
         let sel_set_target = get_sel(c"setTarget:")?;
         let sel_set_action = get_sel(c"setAction:")?;
         let sel_click = get_sel(c"onPadClick:")?;
 
+        let keycap_bg_cg = nscolor_to_cgcolor(rgb8_to_nscolor(palette.keycap_bg_rgb8)?)?;
+        let keycap_border_cg = nscolor_to_cgcolor(rgb8_to_nscolor(palette.keycap_border_rgb8)?)?;
+        let keycap_accent_cg = nscolor_to_cgcolor(rgb8_to_nscolor(palette.keycap_accent_rgb8)?)?;
+
         let button_specs = [
-            ("K1", 0isize, 20.0),
-            ("K2", 1isize, 227.0),
-            ("K3", 2isize, 434.0),
+            ("K1", 0isize, 20.0, true),
+            ("K2", 1isize, 227.0, false),
+            ("K3", 2isize, 434.0, false),
         ];
-        for (label, tag, x) in button_specs {
+        for (label, tag, x, is_accent) in button_specs {
             let btn_rect = NSRect {
                 origin: NSPoint { x, y: 20.0 },
                 size: NSSize {
@@ -850,11 +991,35 @@ mod macos_appkit {
             }
             .ok_or_else(|| HwError::SimWindow("NSButton initWithFrame failed".into()))?;
             let btn = OwnedObjc::from_owned(btn_raw);
-            let ns_label = rust_to_nsstring(label)?;
-            // SAFETY: Configures button title, bezel, tag, target/action, and adds to content view.
+            let attr_title = style_keycap_title(
+                label,
+                if is_accent {
+                    palette.keycap_accent_rgb8
+                } else {
+                    palette.keycap_label_rgb8
+                },
+            )?;
+            let border_cg = if is_accent {
+                keycap_accent_cg
+            } else {
+                keycap_border_cg
+            };
+            // SAFETY: Configures tactile dark keycap styling, attributed title, tag, and action.
             unsafe {
-                msg_send!(btn.as_non_null(), sel_set_title, (ns_label, NonNull<c_void>) => ());
-                msg_send!(btn.as_non_null(), sel_set_bezel, (NS_BEZEL_STYLE_ROUNDED, usize) => ());
+                msg_send!(
+                    btn.as_non_null(),
+                    sel_set_attr_title,
+                    (attr_title.as_non_null(), NonNull<c_void>) => ()
+                );
+                msg_send!(btn.as_non_null(), sel_set_bordered, (0i8, i8) => ());
+                msg_send!(btn.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+                if let Some(layer) = msg_send!(btn.as_non_null(), sel_layer => Option<NonNull<c_void>>) {
+                    msg_send!(layer, sel_set_bg, (keycap_bg_cg, NonNull<c_void>) => ());
+                    msg_send!(layer, sel_set_border_color, (border_cg, NonNull<c_void>) => ());
+                    msg_send!(layer, sel_set_border_width, (1.5f64, f64) => ());
+                    msg_send!(layer, sel_set_corner_radius, (8.0f64, f64) => ());
+                    msg_send!(layer, sel_set_masks_to_bounds, (1i8, i8) => ());
+                }
                 msg_send!(btn.as_non_null(), sel_set_tag, (tag, isize) => ());
                 msg_send!(
                     btn.as_non_null(),
@@ -927,5 +1092,27 @@ mod macos_appkit {
         }
         bridge.request_shutdown();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_chassis_palette_and_canonical_layout_match_spec() {
+        let palette = SimChassisPalette::default();
+        assert_eq!(palette.chassis_bg_rgb8, (0x12, 0x0f, 0x0d));
+        assert_eq!(palette.bezel_border_rgb8, (0x5c, 0x49, 0x38));
+        assert!((palette.bezel_border_width - 2.0).abs() < f64::EPSILON);
+        assert_eq!(palette.keycap_label_rgb8, (0xf3, 0xea, 0xdc));
+        assert_eq!(palette.keycap_accent_rgb8, (0xf5, 0x9e, 0x0b));
+
+        let layout = SimWindowLayout::canonical();
+        assert_eq!(layout.display_rect.width, 600.0);
+        assert_eq!(layout.display_rect.height, 450.0);
+        assert_eq!(layout.hit_test_pad_key(30.0, 500.0), Some(PadKey::K1));
+        assert_eq!(layout.hit_test_pad_key(240.0, 500.0), Some(PadKey::K2));
+        assert_eq!(layout.hit_test_pad_key(450.0, 500.0), Some(PadKey::K3));
     }
 }
