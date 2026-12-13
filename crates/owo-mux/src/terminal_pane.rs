@@ -14,8 +14,72 @@ use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
-use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::render_target::{
+    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
+};
 use crate::DisplayMode;
+
+/// Exact height of the standalone `.v16-telemetry.v16-frame` strip in logical points.
+pub const TELEMETRY_STRIP_HEIGHT: f64 = 30.0;
+
+/// Exact backdrop-visible vertical gap between `.v16-main.v16-frame` and `.v16-telemetry.v16-frame`.
+pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
+
+/// Maximum retained composer history entries per terminal pane.
+const MAX_COMPOSER_HISTORY: usize = 256;
+
+/// Built-in core v2 `/slash` command hints offered by the multi-line composer.
+const COMPOSER_SLASH_COMMANDS: [&str; 5] = ["/clear", "/help", "/reconnect", "/reset", "/status"];
+
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_pane(pane: Rect) -> Rect {
+    Rect::new(
+        finite_or_zero(pane.x),
+        finite_or_zero(pane.y),
+        finite_or_zero(pane.width).max(0.0),
+        finite_or_zero(pane.height).max(0.0),
+    )
+}
+
+fn clamp_utf8_cursor(s: &str, idx: usize) -> usize {
+    let mut clamped = idx.min(s.len());
+    while clamped > 0 && !s.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+/// Computes the flush `.v16-main.v16-frame` rectangle inside the center terminal column.
+///
+/// Exposed for Wave 3 biome ornament mounting (corner vines, snow caps, brass screws) with
+/// pixel accuracy. Layout is identical across Boring and Fun modes (`CHARTER.md` §3.4).
+#[must_use]
+pub fn main_frame_rect(pane: Rect) -> Rect {
+    let p = sanitize_pane(pane);
+    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
+    let gap = if p.height > tele_h {
+        TELEMETRY_STRIP_GAP.min(p.height - tele_h)
+    } else {
+        0.0
+    };
+    Rect::new(p.x, p.y, p.width, (p.height - tele_h - gap).max(0.0))
+}
+
+/// Computes the flush `.v16-telemetry.v16-frame` rectangle (`height: 30px`) positioned
+/// `8px` below [`main_frame_rect`] and flush with the bottom of the center column.
+#[must_use]
+pub fn telemetry_frame_rect(pane: Rect) -> Rect {
+    let p = sanitize_pane(pane);
+    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
+    Rect::new(p.x, p.y + p.height - tele_h, p.width, tele_h)
+}
 
 /// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
 pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
@@ -731,12 +795,19 @@ impl Vt100Screen {
 #[derive(Debug)]
 pub struct PtyStreamTerminal {
     session_id: String,
+    session_name: String,
     screen: Vt100Screen,
     stream: Option<UnixStream>,
     link_state: SessionLinkState,
     composer_draft: String,
+    composer_cursor: usize,
+    composer_focused: bool,
+    composer_history: Vec<String>,
+    composer_history_idx: Option<usize>,
+    composer_stashed_draft: Option<String>,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
+    show_agent_gauges: bool,
 }
 
 impl PtyStreamTerminal {
@@ -752,13 +823,20 @@ impl PtyStreamTerminal {
             .as_bytes(),
         );
         Self {
+            session_name: session_id.clone(),
             session_id,
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
             composer_draft: String::new(),
+            composer_cursor: 0,
+            composer_focused: false,
+            composer_history: Vec::new(),
+            composer_history_idx: None,
+            composer_stashed_draft: None,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            show_agent_gauges: false,
         }
     }
 
@@ -772,13 +850,20 @@ impl PtyStreamTerminal {
             .as_bytes(),
         );
         Ok(Self {
+            session_name: session_id.clone(),
             session_id,
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
             composer_draft: String::new(),
+            composer_cursor: 0,
+            composer_focused: false,
+            composer_history: Vec::new(),
+            composer_history_idx: None,
+            composer_stashed_draft: None,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            show_agent_gauges: false,
         })
     }
 
@@ -788,7 +873,26 @@ impl PtyStreamTerminal {
     }
 
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
-        self.session_id = session_id.into();
+        let next = session_id.into();
+        if self.session_name == self.session_id {
+            self.session_name.clone_from(&next);
+        }
+        self.session_id = next;
+    }
+
+    /// Display name of the active session used in the composer placeholder.
+    #[must_use]
+    pub fn session_name(&self) -> &str {
+        if self.session_name.trim().is_empty() {
+            &self.session_id
+        } else {
+            &self.session_name
+        }
+    }
+
+    /// Sets the active session display name shown in the multi-line composer placeholder.
+    pub fn set_session_name(&mut self, name: impl Into<String>) {
+        self.session_name = name.into();
     }
 
     /// Attaches a `stream.open` `socketpair` `UnixStream` in non-blocking mode for raw VT100 I/O.
@@ -833,16 +937,169 @@ impl PtyStreamTerminal {
         &self.composer_draft
     }
 
+    #[must_use]
+    pub const fn composer_cursor(&self) -> usize {
+        self.composer_cursor
+    }
+
+    pub fn set_composer_cursor(&mut self, byte_offset: usize) {
+        self.composer_cursor = self.clamp_composer_cursor(byte_offset);
+    }
+
+    pub fn composer_move_left(&mut self) {
+        let cur = self.clamp_composer_cursor(self.composer_cursor);
+        if let Some((prev, _)) = self.composer_draft[..cur].char_indices().next_back() {
+            self.composer_cursor = prev;
+        }
+    }
+
+    pub fn composer_move_right(&mut self) {
+        let cur = self.clamp_composer_cursor(self.composer_cursor);
+        if let Some(ch) = self.composer_draft[cur..].chars().next() {
+            self.composer_cursor = cur + ch.len_utf8();
+        }
+    }
+
+    #[must_use]
+    pub const fn composer_focused(&self) -> bool {
+        self.composer_focused
+    }
+
+    pub fn set_composer_focused(&mut self, focused: bool) {
+        self.composer_focused = focused;
+    }
+
+    #[must_use]
+    pub fn composer_history(&self) -> &[String] {
+        &self.composer_history
+    }
+
+    /// Inserts a single character at the composer cursor (`composer_cursor`).
+    pub fn composer_insert_char(&mut self, ch: char) {
+        let pos = self.clamp_composer_cursor(self.composer_cursor);
+        self.composer_draft.insert(pos, ch);
+        self.composer_cursor = pos + ch.len_utf8();
+        self.composer_history_idx = None;
+        self.composer_stashed_draft = None;
+    }
+
+    /// Inserts a newline (`\n`) at the composer cursor (`Shift+Enter`).
+    pub fn composer_newline(&mut self) {
+        self.composer_insert_char('\n');
+    }
+
+    /// Inserts a 2-space indent at the composer cursor (`Tab`).
+    pub fn composer_insert_tab(&mut self) {
+        self.push_composer_text("  ");
+    }
+
+    /// Deletes the UTF-8 character immediately before the composer cursor (`Backspace`).
+    pub fn composer_backspace(&mut self) {
+        let pos = self.clamp_composer_cursor(self.composer_cursor);
+        if let Some((prev, _)) = self.composer_draft[..pos].char_indices().next_back() {
+            self.composer_draft.drain(prev..pos);
+            self.composer_cursor = prev;
+            self.composer_history_idx = None;
+            self.composer_stashed_draft = None;
+        }
+    }
+
+    /// Submits the current non-blank composer draft (`Enter`), pushing it into `composer_history`.
+    /// Returns `None` without modifying history when the draft is empty or whitespace-only.
+    pub fn composer_submit(&mut self) -> Option<String> {
+        if self.composer_draft.trim().is_empty() {
+            return None;
+        }
+        let submitted = std::mem::take(&mut self.composer_draft);
+        self.composer_cursor = 0;
+        self.composer_history_idx = None;
+        self.composer_stashed_draft = None;
+        if self.composer_history.len() >= MAX_COMPOSER_HISTORY {
+            self.composer_history.remove(0);
+        }
+        self.composer_history.push(submitted.clone());
+        Some(submitted)
+    }
+
+    /// Recalls the previous entry in `composer_history` (`Up`), stashing any live draft first.
+    pub fn composer_history_prev(&mut self) -> bool {
+        if self.composer_history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.composer_history_idx {
+            None => {
+                self.composer_stashed_draft = Some(self.composer_draft.clone());
+                self.composer_history.len() - 1
+            }
+            Some(0) => return false,
+            Some(idx) => idx - 1,
+        };
+        if let Some(entry) = self.composer_history.get(next_idx) {
+            self.composer_history_idx = Some(next_idx);
+            self.composer_draft.clone_from(entry);
+            self.composer_cursor = self.composer_draft.len();
+            return true;
+        }
+        false
+    }
+
+    /// Moves forward in `composer_history` (`Down`), restoring the stashed live draft past the end.
+    pub fn composer_history_next(&mut self) -> bool {
+        let Some(idx) = self.composer_history_idx else {
+            return false;
+        };
+        let next_idx = idx + 1;
+        if let Some(entry) = self.composer_history.get(next_idx) {
+            self.composer_history_idx = Some(next_idx);
+            self.composer_draft.clone_from(entry);
+            self.composer_cursor = self.composer_draft.len();
+        } else {
+            self.composer_history_idx = None;
+            self.composer_draft = self.composer_stashed_draft.take().unwrap_or_default();
+            self.composer_cursor = self.composer_draft.len();
+        }
+        true
+    }
+
+    /// Returns matching built-in `/slash` command hints when the composer starts with `/`.
+    #[must_use]
+    pub fn composer_slash_hints(&self) -> Vec<&'static str> {
+        let trimmed = self.composer_draft.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains(['\n', '\r', ' ']) {
+            return Vec::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        COMPOSER_SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.starts_with(lower.as_str()))
+            .collect()
+    }
+
     pub fn push_composer_text(&mut self, text: &str) {
-        self.composer_draft.push_str(text);
+        if text.is_empty() {
+            return;
+        }
+        let pos = self.clamp_composer_cursor(self.composer_cursor);
+        self.composer_draft.insert_str(pos, text);
+        self.composer_cursor = pos + text.len();
+        self.composer_history_idx = None;
+        self.composer_stashed_draft = None;
     }
 
     pub fn pop_composer_char(&mut self) {
-        self.composer_draft.pop();
+        self.composer_backspace();
     }
 
     pub fn take_composer_draft(&mut self) -> String {
+        self.composer_cursor = 0;
+        self.composer_history_idx = None;
+        self.composer_stashed_draft = None;
         std::mem::take(&mut self.composer_draft)
+    }
+
+    fn clamp_composer_cursor(&self, idx: usize) -> usize {
+        clamp_utf8_cursor(&self.composer_draft, idx)
     }
 
     #[must_use]
@@ -855,9 +1112,21 @@ impl PtyStreamTerminal {
         &self.telemetry
     }
 
-    /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar).
+    /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar
+    /// unless `show_agent_gauges` is enabled).
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         self.telemetry = snapshot;
+    }
+
+    /// Whether the telemetry strip displays all 6 agent gauges (`CTX`/`5H`/`7D`/`CPU`/`RAM`/`SSD`).
+    #[must_use]
+    pub const fn show_agent_gauges(&self) -> bool {
+        self.show_agent_gauges
+    }
+
+    /// Enables or disables 6-gauge agent telemetry mode (plain shell sessions keep 3 gauges).
+    pub fn set_show_agent_gauges(&mut self, show: bool) {
+        self.show_agent_gauges = show;
     }
 
     #[must_use]
@@ -980,8 +1249,8 @@ impl PtyStreamTerminal {
         Ok(req)
     }
 
-    /// Builds canonical center column quads: terminal viewport, optional link banner,
-    /// visual VT100 text lines + cursor, composer box, and bottom telemetry strip.
+    /// Builds canonical center column quads by delegating to [`Self::append_terminal_scene`],
+    /// preserving backwards compatibility with zero layout drift.
     #[must_use]
     pub fn build_quads(
         &self,
@@ -992,161 +1261,31 @@ impl PtyStreamTerminal {
         theme: &ResolvedTheme,
         monitor_open: bool,
     ) -> Vec<SceneQuad> {
-        let t = &theme.tokens;
-        let tele_h = 40.0_f64.min(h * 0.15);
-        let composer_h = 56.0_f64.min((h - tele_h) * 0.25);
-        let term_h = (h - tele_h - composer_h - 16.0).max(32.0);
-        let banner_h = if self.link_state == SessionLinkState::Connected {
-            0.0
-        } else {
-            28.0
-        };
-
-        let mut quads = vec![
-            SceneQuad::new("terminal_pane", "terminal", x, y, w, h, t.bg),
-            SceneQuad::new(
-                "terminal_viewport",
-                "terminal_viewport",
-                x + 10.0,
-                y + 10.0,
-                (w - 20.0).max(16.0),
-                term_h,
-                t.term_bg,
-            ),
-        ];
-
-        if banner_h > 0.0 {
-            let banner_color = if self.link_state == SessionLinkState::Reconnecting {
-                t.accent
-            } else {
-                t.warn
-            };
-            quads.push(SceneQuad::new(
-                "terminal_link_banner",
-                "decoration",
-                x + 10.0,
-                y + 10.0,
-                (w - 20.0).max(16.0),
-                banner_h,
-                banner_color,
-            ));
-        }
-
-        // Visual representation of non-empty VT100 lines inside the viewport for offscreen captures.
-        let line_top = y + 20.0 + banner_h;
-        let max_line_w = (w - 44.0).max(20.0);
-        let lines = self.screen.visible_lines();
-        for (idx, line) in lines.iter().take(24).enumerate() {
-            if line.is_empty() {
-                continue;
+        let mut scene = RenderScene::new(
+            (x + w).max(1.0).ceil() as u32,
+            (y + h).max(1.0).ceil() as u32,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.mode,
+        );
+        let mut hits = Vec::new();
+        self.append_terminal_scene(x, y, w, h, theme, &mut scene, &mut hits);
+        if monitor_open {
+            for quad in &mut scene.quads {
+                if quad.id == "telemetry_bar" {
+                    quad.color = theme.tokens.panel_2;
+                    quad.border_color = Some(theme.tokens.accent);
+                }
             }
-            let ly = line_top + (idx as f64) * 16.0;
-            if ly + 8.0 >= y + 10.0 + term_h {
-                break;
-            }
-            let bar_w = ((line.chars().count() as f64) * 7.2)
-                .min(max_line_w)
-                .max(14.0);
-            let color = if line.starts_with("$ ") || line.starts_with("> ") {
-                t.accent
-            } else if line.starts_with("[OK]") || line.starts_with("PASS") {
-                t.ok
-            } else {
-                t.text
-            };
-            quads.push(SceneQuad::new(
-                format!("term_line_{idx}"),
-                "decoration",
-                x + 22.0,
-                ly,
-                bar_w,
-                7.0,
-                color,
-            ));
         }
-
-        // Terminal cursor block
-        let (cur_r, cur_c) = self.screen.cursor();
-        let cx = (x + 22.0 + f64::from(cur_c) * 7.2).min(x + w - 24.0);
-        let cy = (line_top + f64::from(cur_r) * 16.0).min(y + term_h - 4.0);
-        quads.push(SceneQuad::new(
-            "terminal_cursor",
-            "decoration",
-            cx,
-            cy,
-            7.0,
-            12.0,
-            t.accent,
-        ));
-
-        // Multi-line composer box
-        let comp_y = y + 10.0 + term_h + 6.0;
-        quads.push(SceneQuad::new(
-            "terminal_composer",
-            "composer",
-            x + 10.0,
-            comp_y,
-            (w - 20.0).max(16.0),
-            composer_h,
-            t.panel,
-        ));
-        quads.push(SceneQuad::new(
-            "terminal_composer_input",
-            "decoration",
-            x + 18.0,
-            comp_y + 8.0,
-            (w - 36.0).max(16.0),
-            (composer_h - 16.0).max(12.0),
-            t.bg,
-        ));
-
-        // Standalone bottom telemetry strip (`Cmd+M` / `Cmd+M x2` trigger)
-        let tele_y = y + h - tele_h;
-        quads.push(SceneQuad::new(
-            "telemetry_bar",
-            "telemetry_bar",
-            x + 10.0,
-            tele_y,
-            (w - 20.0).max(16.0),
-            tele_h - 6.0,
-            if monitor_open { t.panel_2 } else { t.panel },
-        ));
-        let cell_count = 6usize;
-        let cell_w =
-            (((w - 36.0) - (cell_count as f64 - 1.0) * 8.0) / (cell_count as f64)).max(16.0);
-        let fill_pcts = [0.34, 0.28, 0.46, 0.18, 0.44, 0.62];
-        for (idx, pct) in fill_pcts.iter().enumerate() {
-            let tx = x + 18.0 + (idx as f64) * (cell_w + 8.0);
-            quads.push(SceneQuad::new(
-                format!("telemetry_cell_{idx}"),
-                "decoration",
-                tx,
-                tele_y + 18.0,
-                cell_w,
-                5.0,
-                t.surface,
-            ));
-            quads.push(SceneQuad::new(
-                format!("telemetry_fill_{idx}"),
-                "decoration",
-                tx,
-                tele_y + 18.0,
-                (cell_w * pct).max(4.0),
-                5.0,
-                if idx == 1 || idx == 2 || idx == 3 {
-                    t.ok
-                } else {
-                    t.accent
-                },
-            ));
-        }
-
-        quads
+        scene.quads
     }
 
-    /// Appends the full Variant `#16` Center Terminal, Composer, and `#v16Telemetry` Strip scene
-    /// (`0xProto` VT100 ANSI grid, cursor, scrollback view, offline banner, and telemetry bars).
-    // Public 8-parameter signature locked for Wave C (#65) shell integration.
+    /// Appends the full Variant `#16` Center Terminal, Multi-Line Composer, and `#v16Telemetry`
+    /// Strip scene: flush `.v16-main.v16-frame`, `8px` backdrop-visible gap, and flush `30px`
+    /// `.v16-telemetry.v16-frame` with 6 agent gauges or 3 shell gauges.
+    // Pre-existing 8-parameter public signature locked for shell.rs compatibility.
     #[allow(clippy::too_many_arguments)]
     pub fn append_terminal_scene(
         &self,
@@ -1160,93 +1299,112 @@ impl PtyStreamTerminal {
     ) {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let pad_x = 10.0;
-        let pad_y = 10.0;
-        let inner_x = x + pad_x;
-        let inner_w = (width - pad_x * 2.0).max(32.0);
-
-        let tele_h = 28.0;
-        let composer_h = 42.0;
-        let gap = 8.0;
-        let term_y = y + pad_y;
-        let term_h = (height - pad_y * 2.0 - tele_h - composer_h - gap * 2.0).max(40.0);
-        let comp_y = term_y + term_h + gap;
-        let tele_y = comp_y + composer_h + gap;
-
-        let pane_rect = SceneQuad::new("terminal_pane", "terminal", x, y, width, height, t.bg);
-        hit_rects.push(pane_rect.to_layout_rect());
-        scene.push_quad(pane_rect);
-
-        let mut frame_quad = SceneQuad::new(
-            "terminal_viewport",
-            "terminal_viewport",
-            inner_x,
-            term_y,
-            inner_w,
-            term_h,
-            t.term_bg,
-        )
-        .with_border(t.border, t.border_px);
-        if is_fun {
-            frame_quad = frame_quad.with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha);
+        let pane = sanitize_pane(Rect::new(x, y, width, height));
+        if pane.width <= 0.0 || pane.height <= 0.0 {
+            return;
         }
-        hit_rects.push(frame_quad.to_layout_rect());
-        scene.push_quad(frame_quad);
+        let main_rect = main_frame_rect(pane);
+        let tele_rect = telemetry_frame_rect(pane);
 
-        // Fixed 2px banner inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
-        let banner_inset = 2.0;
-        let show_offline =
-            self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
-        let banner_h = if show_offline {
-            append_offline_banner(
-                PaneRect {
-                    x: inner_x + banner_inset,
-                    y: term_y + banner_inset,
-                    w: (inner_w - banner_inset * 2.0).max(16.0),
-                    h: (term_h - banner_inset * 2.0).max(0.0),
-                },
+        // Export full center-column hit_rect without painting an opaque quad over the 8px gap.
+        hit_rects.push(LayoutRect {
+            id: "terminal_pane".into(),
+            x: pane.x,
+            y: pane.y,
+            width: pane.width,
+            height: pane.height,
+            kind: Some("terminal".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        if main_rect.height > 0.0 {
+            let main_frame = SceneQuad::v16_frame(
+                "terminal_main_frame",
+                main_rect,
+                t.term_bg,
+                t.border,
+                is_fun,
+            )
+            .with_z_layer(Z_PANEL);
+            scene.push_quad(main_frame);
+
+            let composer_h = composer_height_for_draft(&self.composer_draft, main_rect.height);
+            let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
+            let viewport_rect = Rect::new(
+                main_rect.x,
+                main_rect.y,
+                main_rect.width,
+                (composer_top - main_rect.y).max(0.0),
+            );
+            let composer_rect = Rect::new(
+                main_rect.x,
+                composer_top,
+                main_rect.width,
+                (main_rect.bottom() - composer_top).max(0.0),
+            );
+
+            hit_rects.push(LayoutRect {
+                id: "terminal_viewport".into(),
+                x: viewport_rect.x,
+                y: viewport_rect.y,
+                width: viewport_rect.width,
+                height: viewport_rect.height,
+                kind: Some("terminal_viewport".into()),
+                extra: serde_json::Map::new(),
+            });
+
+            // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
+            let frame_content_inset = 2.0;
+            let content_w = (viewport_rect.width - frame_content_inset * 2.0).max(0.0);
+            let show_offline =
+                self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
+            let banner_h = if show_offline && content_w > 0.0 {
+                append_offline_banner(
+                    Rect::new(
+                        viewport_rect.x + frame_content_inset,
+                        viewport_rect.y + frame_content_inset,
+                        content_w,
+                        (viewport_rect.height - frame_content_inset).max(0.0),
+                    ),
+                    self.link_state,
+                    theme,
+                    scene,
+                    hit_rects,
+                )
+            } else {
+                0.0
+            };
+
+            if content_w > 0.0 {
+                append_vt100_grid(
+                    &self.screen,
+                    Rect::new(
+                        viewport_rect.x + frame_content_inset,
+                        viewport_rect.y + frame_content_inset + banner_h,
+                        content_w,
+                        (viewport_rect.height - frame_content_inset - banner_h).max(0.0),
+                    ),
+                    theme,
+                    scene,
+                );
+            }
+
+            append_composer(
+                self,
+                composer_rect,
+                main_rect,
+                is_fun,
                 theme,
                 scene,
                 hit_rects,
-            )
-        } else {
-            0.0
-        };
-
-        let content_inset = t.border_px.max(banner_inset);
-        append_vt100_grid(
-            &self.screen,
-            PaneRect {
-                x: inner_x,
-                y: term_y + content_inset + banner_h,
-                w: inner_w,
-                h: (term_h - content_inset * 2.0 - banner_h).max(0.0),
-            },
-            theme,
-            scene,
-        );
-
-        append_composer(
-            &self.composer_draft,
-            PaneRect {
-                x: inner_x,
-                y: comp_y,
-                w: inner_w,
-                h: composer_h,
-            },
-            theme,
-            scene,
-            hit_rects,
-        );
+            );
+        }
 
         append_telemetry_strip(
             &self.telemetry,
-            PaneRect {
-                x: inner_x,
-                y: tele_y,
-                w: inner_w,
-                h: tele_h,
-            },
+            self.show_agent_gauges,
+            tele_rect,
+            is_fun,
             theme,
             scene,
             hit_rects,
@@ -1255,48 +1413,119 @@ impl PtyStreamTerminal {
 }
 
 const TERM_FONT_SIZE: f64 = 13.0;
-const TERM_LINE_HEIGHT: f64 = 19.0;
+const TERM_LINE_HEIGHT: f64 = 21.0;
 // Exact `0xProto` monospace advance (`620 / 1000` em * `13.0px`) so cell bg quads and cursor align with CoreText glyphs.
 const TERM_CELL_WIDTH: f64 = 8.06;
+const TERM_PAD_X: f64 = 16.0;
+const TERM_PAD_Y: f64 = 14.0;
 
-#[derive(Clone, Copy)]
-struct PaneRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+const COMPOSER_FONT_SIZE: f64 = 12.0;
+const COMPOSER_LINE_HEIGHT: f64 = 18.0;
+// Exact `0xProto` monospace advance (`620 / 1000` em * `12.0px`) for live caret placement.
+const COMPOSER_CELL_WIDTH: f64 = 7.44;
+const COMPOSER_MIN_LINES: usize = 2;
+const COMPOSER_MAX_LINES: usize = 4;
+const COMPOSER_DIVIDER_H: f64 = 2.0;
+const COMPOSER_PAD_X: f64 = 10.0;
+const COMPOSER_PAD_Y: f64 = 8.0;
+const TEXTAREA_BORDER: f64 = 2.0;
+const TEXTAREA_PAD_X: f64 = 10.0;
+const TEXTAREA_PAD_Y: f64 = 8.0;
+
+fn count_draft_lines(draft: &str) -> usize {
+    let mut lines = 1usize;
+    let mut prev_cr = false;
+    for b in draft.bytes() {
+        match b {
+            b'\r' => {
+                lines += 1;
+                prev_cr = true;
+            }
+            b'\n' => {
+                if !prev_cr {
+                    lines += 1;
+                }
+                prev_cr = false;
+            }
+            _ => prev_cr = false,
+        }
+    }
+    lines
+}
+
+fn composer_height_for_draft(draft: &str, main_height: f64) -> f64 {
+    let line_count = if draft.is_empty() {
+        COMPOSER_MIN_LINES
+    } else {
+        count_draft_lines(draft).clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
+    };
+    let desired = COMPOSER_DIVIDER_H
+        + COMPOSER_PAD_Y * 2.0
+        + TEXTAREA_BORDER * 2.0
+        + TEXTAREA_PAD_Y * 2.0
+        + (line_count as f64) * COMPOSER_LINE_HEIGHT
+        + 2.0;
+    let available = (main_height - 4.0).max(0.0);
+    let max_h = (available * 0.45).max(36.0).min(available);
+    desired.min(max_h)
 }
 
 fn append_offline_banner(
-    rect: PaneRect,
+    rect: Rect,
+    link_state: SessionLinkState,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) -> f64 {
-    let PaneRect { x, y, w, h: max_h } = rect;
+    let Rect {
+        x,
+        y,
+        width: w,
+        height: max_h,
+    } = rect;
     let banner_h = 28.0_f64.min(max_h);
     if banner_h < 18.0 {
         return 0.0;
     }
     let t = &theme.tokens;
-    scene.push_quad(SceneQuad::new(
-        "terminal_link_banner",
-        "decoration",
-        x,
-        y,
-        w,
-        banner_h,
-        t.warn,
-    ));
+    let (bg_color, accent_color) = if link_state == SessionLinkState::Reconnecting {
+        (ColorRgba::rgba(56, 189, 248, 31), t.accent)
+    } else {
+        (ColorRgba::rgba(245, 158, 11, 31), t.warn)
+    };
+    scene.push_quad(
+        SceneQuad::new(
+            "terminal_link_banner",
+            "decoration",
+            x,
+            y,
+            w,
+            banner_h,
+            bg_color,
+        )
+        .with_z_layer(Z_PANEL),
+    );
+    scene.push_quad(
+        SceneQuad::new(
+            "terminal_link_banner_border",
+            "decoration",
+            x,
+            y + banner_h - 2.0,
+            w,
+            2.0,
+            accent_color,
+        )
+        .with_z_layer(Z_PANEL),
+    );
 
     if w < 64.0 {
         return banner_h;
     }
 
     let btn_w = 88.0_f64.min((w * 0.3).max(48.0)).min((w - 16.0).max(0.0));
-    let btn_h = (banner_h - 6.0).max(16.0);
+    let btn_h = (banner_h - 8.0).max(16.0);
     let btn_x = (x + w - btn_w - 8.0).max(x + 8.0);
-    let btn_y = y + (banner_h - btn_h) * 0.5;
+    let btn_y = y + (banner_h - 2.0 - btn_h) * 0.5;
     let btn_quad = SceneQuad::new(
         "terminal_reconnect",
         "button",
@@ -1306,7 +1535,8 @@ fn append_offline_banner(
         btn_h,
         t.panel,
     )
-    .with_border(t.border_hi, 1.0);
+    .with_border(accent_color, 1.0)
+    .with_z_layer(Z_PANEL);
     hit_rects.push(btn_quad.to_layout_rect());
     scene.push_quad(btn_quad);
 
@@ -1321,9 +1551,9 @@ fn append_offline_banner(
             text: "LINK DISCONNECTED · RECONNECTING".into(),
             font_size: 11.0,
             bold: true,
-            color: contrast_on(t.warn),
+            color: accent_color,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_PANEL,
         });
     }
     scene.push_text(SceneText {
@@ -1337,7 +1567,7 @@ fn append_offline_banner(
         bold: true,
         color: t.text,
         align: TextAlign::Center,
-        z_layer: crate::render_target::Z_PANEL,
+        z_layer: Z_PANEL,
     });
 
     banner_h
@@ -1389,37 +1619,40 @@ fn push_cursor_quad(
     accent: ColorRgba,
 ) {
     if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
-        scene.push_quad(SceneQuad::new(
-            "terminal_cursor",
-            "decoration",
-            cursor_x,
-            cursor_y,
-            TERM_CELL_WIDTH,
-            TERM_LINE_HEIGHT,
-            accent,
-        ));
+        scene.push_quad(
+            SceneQuad::new(
+                "terminal_cursor",
+                "decoration",
+                cursor_x,
+                cursor_y,
+                TERM_CELL_WIDTH,
+                TERM_LINE_HEIGHT,
+                accent,
+            )
+            .with_z_layer(Z_PANEL),
+        );
     }
 }
 
 fn append_vt100_grid(
     screen: &Vt100Screen,
-    rect: PaneRect,
+    rect: Rect,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
 ) {
-    let PaneRect {
+    let Rect {
         x: inner_x,
         y: content_y,
-        w: inner_w,
-        h: content_h,
+        width: inner_w,
+        height: content_h,
     } = rect;
     let t = &theme.tokens;
-    let grid_x = inner_x + 12.0;
-    let grid_y = content_y + 8.0;
-    let grid_w = (inner_w - 24.0).max(16.0);
+    let grid_x = inner_x + TERM_PAD_X;
+    let grid_y = content_y + TERM_PAD_Y;
+    let grid_w = inner_w - TERM_PAD_X * 2.0;
     let grid_right = grid_x + grid_w;
-    let grid_bottom = content_y + content_h - 6.0;
-    if grid_y + TERM_LINE_HEIGHT > grid_bottom {
+    let grid_bottom = content_y + content_h - TERM_PAD_Y;
+    if grid_w < TERM_CELL_WIDTH || grid_y + TERM_LINE_HEIGHT > grid_bottom {
         return;
     }
 
@@ -1451,7 +1684,7 @@ fn append_vt100_grid(
             bold: false,
             color: t.muted,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_PANEL,
         });
         // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
         push_cursor_quad(
@@ -1512,15 +1745,18 @@ fn append_vt100_grid(
                 let raw_w = ((col - start_col) as f64) * TERM_CELL_WIDTH;
                 let clipped_w = raw_w.min(grid_right - run_x);
                 if clipped_w > 0.0 {
-                    scene.push_quad(SceneQuad::new(
-                        format!("term_bg_{row_idx}_{start_col}"),
-                        "decoration",
-                        run_x,
-                        row_y,
-                        clipped_w,
-                        TERM_LINE_HEIGHT,
-                        bg_color,
-                    ));
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("term_bg_{row_idx}_{start_col}"),
+                            "decoration",
+                            run_x,
+                            row_y,
+                            clipped_w,
+                            TERM_LINE_HEIGHT,
+                            bg_color,
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
                 }
             }
 
@@ -1536,7 +1772,7 @@ fn append_vt100_grid(
                     bold: style.bold,
                     color: style.fg,
                     align: TextAlign::Left,
-                    z_layer: crate::render_target::Z_PANEL,
+                    z_layer: Z_PANEL,
                 });
             }
         }
@@ -1554,148 +1790,338 @@ fn append_vt100_grid(
     }
 }
 
+fn composer_caret_line_col(draft: &str, cursor_byte: usize) -> (usize, usize) {
+    let clamped = clamp_utf8_cursor(draft, cursor_byte);
+    let prefix = &draft[..clamped];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut prev_cr = false;
+    for ch in prefix.chars() {
+        match ch {
+            '\r' => {
+                row += 1;
+                col = 0;
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    row += 1;
+                    col = 0;
+                }
+                prev_cr = false;
+            }
+            '\t' => {
+                col += 2;
+                prev_cr = false;
+            }
+            _ => {
+                col += 1;
+                prev_cr = false;
+            }
+        }
+    }
+    (row, col)
+}
+
 fn append_composer(
-    draft: &str,
-    rect: PaneRect,
+    term: &PtyStreamTerminal,
+    composer_rect: Rect,
+    main_rect: Rect,
+    is_fun: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
-    let PaneRect { x, y, w, h } = rect;
     let t = &theme.tokens;
-    let comp_quad = SceneQuad::new("terminal_composer", "composer", x, y, w, h, t.panel_2)
-        .with_border(t.border, 1.0);
-    hit_rects.push(comp_quad.to_layout_rect());
-    scene.push_quad(comp_quad);
+    let frame_inset = if is_fun { 2.0 } else { 1.0 };
+    let inner_x = main_rect.x + frame_inset;
+    let inner_w = (main_rect.width - frame_inset * 2.0).max(0.0);
 
-    scene.push_quad(SceneQuad::new(
-        "terminal_composer_divider",
-        "decoration",
-        x,
-        y,
-        w,
-        2.0,
-        t.border_hi,
-    ));
-
-    let text_y = y + ((h - 18.0) * 0.5).max(2.0);
-    scene.push_text(SceneText {
-        id: "terminal_composer_prompt".into(),
-        x: x + 12.0,
-        y: text_y,
-        width: 18.0,
-        height: 18.0,
-        text: "> ".into(),
-        font_size: 12.0,
-        bold: true,
-        color: t.accent,
-        align: TextAlign::Left,
-        z_layer: crate::render_target::Z_PANEL,
-    });
-
-    if draft.is_empty() {
-        scene.push_text(SceneText {
-            id: "terminal_composer_text".into(),
-            x: x + 28.0,
-            y: text_y,
-            width: (w - 40.0).max(16.0),
-            height: 18.0,
-            text: "Type command or message · Enter to send · Tab to indent".into(),
-            font_size: 12.0,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+    // Export layout-invariant hit_rect covering the entire composer region inside .v16-main (§3.4).
+    if composer_rect.height > 0.0 {
+        hit_rects.push(LayoutRect {
+            id: "terminal_composer".into(),
+            x: composer_rect.x,
+            y: composer_rect.y,
+            width: composer_rect.width,
+            height: composer_rect.height,
+            kind: Some("composer".into()),
+            extra: serde_json::Map::new(),
         });
+    }
+
+    if composer_rect.height < COMPOSER_DIVIDER_H + frame_inset || inner_w <= 0.0 {
         return;
     }
 
-    let normalized = draft
+    // Flush 2px solid theme.tokens.border horizontal divider.
+    scene.push_quad(
+        SceneQuad::new(
+            "terminal_composer_divider",
+            "decoration",
+            inner_x,
+            composer_rect.y,
+            inner_w,
+            COMPOSER_DIVIDER_H,
+            t.border,
+        )
+        .with_z_layer(Z_PANEL),
+    );
+
+    // Multi-line composer container (`panel_2`, flush inside .v16-main outer border).
+    let comp_fill_y = composer_rect.y + COMPOSER_DIVIDER_H;
+    let comp_fill_h = (main_rect.bottom() - frame_inset - comp_fill_y).max(0.0);
+    if comp_fill_h <= 0.0 {
+        return;
+    }
+    scene.push_quad(
+        SceneQuad::new(
+            "terminal_composer",
+            "composer",
+            inner_x,
+            comp_fill_y,
+            inner_w,
+            comp_fill_h,
+            t.panel_2,
+        )
+        .with_z_layer(Z_PANEL),
+    );
+
+    // Inner recessed textarea frame (`8px 10px` padding, `2px solid` border, `theme.tokens.bg` fill).
+    let ta_x = main_rect.x + 2.0 + COMPOSER_PAD_X;
+    let ta_y = comp_fill_y + COMPOSER_PAD_Y;
+    let ta_w = main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0;
+    let ta_h = main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y;
+    if ta_w < 16.0 || ta_h < 16.0 {
+        return;
+    }
+    let ta_border = if term.composer_focused {
+        t.accent
+    } else {
+        t.border
+    };
+    scene.push_quad(
+        SceneQuad::new(
+            "terminal_composer_input",
+            "decoration",
+            ta_x,
+            ta_y,
+            ta_w,
+            ta_h,
+            t.bg,
+        )
+        .with_border(ta_border, TEXTAREA_BORDER)
+        .with_z_layer(Z_PANEL),
+    );
+
+    let text_x = ta_x + TEXTAREA_BORDER + TEXTAREA_PAD_X;
+    let text_y = ta_y + TEXTAREA_BORDER + TEXTAREA_PAD_Y;
+    let text_w = ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0;
+    let text_bottom = ta_y + ta_h - TEXTAREA_BORDER;
+    if text_w < 8.0 || text_y + 10.0 > text_bottom {
+        return;
+    }
+    let text_right = text_x + text_w;
+
+    if term.composer_draft.is_empty() {
+        scene.push_text(SceneText {
+            id: "terminal_composer_text".into(),
+            x: text_x,
+            y: text_y,
+            width: text_w,
+            height: COMPOSER_LINE_HEIGHT,
+            text: format!(
+                "Type command or multi-line prompt for {}...",
+                term.session_name()
+            ),
+            font_size: COMPOSER_FONT_SIZE,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
+        if term.composer_focused {
+            scene.push_quad(
+                SceneQuad::new(
+                    "terminal_composer_caret",
+                    "decoration",
+                    text_x,
+                    text_y + 1.5,
+                    2.0,
+                    15.0,
+                    t.accent,
+                )
+                .with_z_layer(Z_PANEL),
+            );
+        }
+        return;
+    }
+
+    let normalized = term
+        .composer_draft
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\t', "  ");
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let visible: &[&str] = if lines.len() > 2 {
-        &lines[lines.len() - 2..]
+    let (caret_row, caret_col) =
+        composer_caret_line_col(&term.composer_draft, term.composer_cursor);
+
+    let end_row = if lines.len() <= COMPOSER_MAX_LINES {
+        lines.len()
     } else {
-        &lines
+        (caret_row + 1).max(COMPOSER_MAX_LINES).min(lines.len())
     };
-    let start_y = if visible.len() == 1 { text_y } else { y + 6.0 };
+    let start_row = end_row.saturating_sub(COMPOSER_MAX_LINES);
+    let visible = &lines[start_row..end_row];
+
     for (idx, line) in visible.iter().enumerate() {
+        let line_y = text_y + (idx as f64) * COMPOSER_LINE_HEIGHT;
+        if line_y + 10.0 > ta_y + ta_h - TEXTAREA_BORDER {
+            break;
+        }
         scene.push_text(SceneText {
             id: if idx == 0 {
                 "terminal_composer_text".into()
             } else {
                 format!("terminal_composer_text_{idx}")
             },
-            x: x + 28.0,
-            y: start_y + (idx as f64) * 15.0,
-            width: (w - 40.0).max(16.0),
-            height: 16.0,
+            x: text_x,
+            y: line_y,
+            width: text_w,
+            height: COMPOSER_LINE_HEIGHT,
             text: (*line).to_owned(),
-            font_size: 12.0,
+            font_size: COMPOSER_FONT_SIZE,
             bold: false,
             color: t.text,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_PANEL,
         });
     }
+
+    // Live caret inside composer whenever typing or focused.
+    let visible_caret_row = caret_row
+        .saturating_sub(start_row)
+        .min(COMPOSER_MAX_LINES - 1);
+    let caret_x =
+        (text_x + (caret_col as f64) * COMPOSER_CELL_WIDTH).min((text_right - 2.0).max(text_x));
+    let caret_y = text_y + (visible_caret_row as f64) * COMPOSER_LINE_HEIGHT + 1.5;
+    if caret_y + 12.0 <= ta_y + ta_h - TEXTAREA_BORDER {
+        scene.push_quad(
+            SceneQuad::new(
+                "terminal_composer_caret",
+                "decoration",
+                caret_x,
+                caret_y,
+                2.0,
+                15.0,
+                t.accent,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TelemetryTone {
+    Accent,
+    Ok,
 }
 
 fn append_telemetry_strip(
     telemetry: &TelemetryStripData,
-    rect: PaneRect,
+    show_agent_gauges: bool,
+    rect: Rect,
+    is_fun: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
-    let PaneRect { x, y, w, h } = rect;
+    let Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
     let t = &theme.tokens;
-    let bar_quad = SceneQuad::new("telemetry_bar", "telemetry_bar", x, y, w, h, t.panel)
-        .with_border(t.border, 1.0);
+    let mut bar_quad = SceneQuad::v16_frame("telemetry_bar", rect, t.panel, t.border, is_fun)
+        .with_z_layer(Z_PANEL);
+    bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);
 
-    let mut items: Vec<(&'static str, u8)> = Vec::with_capacity(6);
-    if let Some(v) = telemetry.ctx_pct {
-        items.push(("CTX", v));
+    let mut items: Vec<(&'static str, u8, TelemetryTone)> = Vec::with_capacity(6);
+    if show_agent_gauges {
+        items.push(("CTX", telemetry.ctx_pct.unwrap_or(0), TelemetryTone::Accent));
+        items.push(("5H", telemetry.five_h_pct.unwrap_or(0), TelemetryTone::Ok));
+        items.push(("7D", telemetry.seven_d_pct.unwrap_or(0), TelemetryTone::Ok));
+    } else {
+        if let Some(v) = telemetry.ctx_pct {
+            items.push(("CTX", v, TelemetryTone::Accent));
+        }
+        if let Some(v) = telemetry.five_h_pct {
+            items.push(("5H", v, TelemetryTone::Ok));
+        }
+        if let Some(v) = telemetry.seven_d_pct {
+            items.push(("7D", v, TelemetryTone::Ok));
+        }
     }
-    if let Some(v) = telemetry.five_h_pct {
-        items.push(("5H", v));
-    }
-    if let Some(v) = telemetry.seven_d_pct {
-        items.push(("7D", v));
-    }
-    items.push(("CPU", telemetry.cpu_pct));
-    items.push(("RAM", telemetry.ram_pct));
-    items.push(("SSD", telemetry.ssd_pct));
+    items.push(("CPU", telemetry.cpu_pct, TelemetryTone::Ok));
+    items.push(("RAM", telemetry.ram_pct, TelemetryTone::Accent));
+    items.push(("SSD", telemetry.ssd_pct, TelemetryTone::Accent));
 
-    let pad_x = 10.0;
-    let gap = 8.0;
+    let pad_x = 12.0;
+    let gap = 10.0;
     let count = items.len() as f64;
-    let usable_w = (w - pad_x * 2.0 - gap * (count - 1.0)).max(24.0);
-    let col_w = (usable_w / count).max(16.0);
+    let usable_w = w - pad_x * 2.0 - gap * (count - 1.0);
+    let col_w = usable_w / count;
+    if h < 20.0 || col_w < 8.0 {
+        return;
+    }
 
-    for (idx, (label, raw_pct)) in items.iter().enumerate() {
+    let track_bg = if contrast_on(t.panel) == ColorRgba::rgb(0x10, 0x14, 0x1c) {
+        ColorRgba::rgba(16, 24, 40, 28)
+    } else {
+        ColorRgba::rgba(255, 255, 255, 26)
+    };
+
+    for (idx, (label, raw_pct, base_tone)) in items.iter().enumerate() {
         let pct = (*raw_pct).min(100);
         let col_x = x + pad_x + (idx as f64) * (col_w + gap);
         let slug = label.to_ascii_lowercase();
+        let text_y = y + 5.0;
+
         scene.push_text(SceneText {
             id: format!("telemetry_label_{slug}"),
             x: col_x,
-            y: y + 3.0,
+            y: text_y,
             width: col_w,
             height: 12.0,
-            text: format!("{label} {pct}%"),
-            font_size: 9.0,
+            text: (*label).to_owned(),
+            font_size: 10.0,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
+        scene.push_text(SceneText {
+            id: format!("telemetry_value_{slug}"),
+            x: col_x,
+            y: text_y,
+            width: col_w,
+            height: 12.0,
+            text: format!("{pct}%"),
+            font_size: 10.0,
             bold: true,
             color: t.text,
-            align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            align: TextAlign::Right,
+            z_layer: Z_PANEL,
         });
 
-        let track_y = y + 18.0;
-        let track_h = 5.0;
+        let track_y = (y + h - 10.0).max(text_y + 12.0);
+        let track_h = 3.0;
         scene.push_quad(
             SceneQuad::new(
                 format!("telemetry_track_{slug}"),
@@ -1704,39 +2130,44 @@ fn append_telemetry_strip(
                 track_y,
                 col_w,
                 track_h,
-                t.surface,
+                track_bg,
             )
-            .with_border(t.border, 1.0),
+            .with_z_layer(Z_PANEL),
         );
 
-        let inner_w = (col_w - 2.0).max(0.0);
         let frac = f64::from(pct) / 100.0;
         let fill_w = if pct == 0 {
             0.0
         } else {
-            (inner_w * frac).max(2.0).min(inner_w)
+            (col_w * frac).max(2.0).min(col_w)
         };
         if fill_w > 0.0 {
-            scene.push_quad(SceneQuad::new(
-                format!("telemetry_fill_{slug}"),
-                "decoration",
-                col_x + 1.0,
-                track_y + 1.0,
-                fill_w,
-                3.0,
-                telemetry_threshold_color(pct, theme),
-            ));
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("telemetry_fill_{slug}"),
+                    "decoration",
+                    col_x,
+                    track_y,
+                    fill_w,
+                    track_h,
+                    telemetry_gauge_color(pct, *base_tone, theme),
+                )
+                .with_z_layer(Z_PANEL),
+            );
         }
     }
 }
 
-fn telemetry_threshold_color(pct: u8, theme: &ResolvedTheme) -> ColorRgba {
-    if pct >= 90 {
+fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedTheme) -> ColorRgba {
+    if pct > 85 {
         theme.tokens.err
-    } else if pct >= 70 {
+    } else if pct > 70 {
         theme.tokens.warn
     } else {
-        theme.tokens.ok
+        match base_tone {
+            TelemetryTone::Accent => theme.tokens.accent,
+            TelemetryTone::Ok => theme.tokens.ok,
+        }
     }
 }
 
