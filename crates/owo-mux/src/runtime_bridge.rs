@@ -518,6 +518,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     pacer: FramePacer,
     host: HeadlessMuxHost<T, ArcClock<C>>,
     owo_home: Option<PathBuf>,
+    loaded_buddy_sheet: Option<(String, u64, bool)>,
     live_pty_session_id: Option<String>,
     pty_id_by_session: HashMap<String, String>,
     minigame_active: bool,
@@ -617,6 +618,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             pacer: FramePacer::new_promotion(),
             host,
             owo_home: None,
+            loaded_buddy_sheet: None,
             live_pty_session_id: None,
             pty_id_by_session: HashMap::new(),
             minigame_active: false,
@@ -631,6 +633,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.bridge.set_owo_home(root.clone());
         self.host = self.host.with_owo_home(root.clone());
         self.owo_home = Some(root);
+        self.loaded_buddy_sheet = None;
         self
     }
 
@@ -773,6 +776,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if !installed {
             self.skin = MuxSkin::boring_default();
             self.custom_skin_override = false;
+            self.loaded_buddy_sheet = None;
             self.audio.set_display_mode(DisplayMode::Boring);
             self.bridge.detach_shm();
         }
@@ -782,10 +786,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if self.shell.effective_display_mode() == DisplayMode::Fun {
             let buddy_id = self.bridge.active_buddy_id();
             let rev = self.bridge.pack_rev();
-            if let Ok(sheet) = load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev) {
-                self.shell.set_buddy_sheet(Some(sheet));
+            if let Some((ref cached_id, cached_rev, loaded_ok)) = self.loaded_buddy_sheet {
+                if cached_id == &buddy_id
+                    && cached_rev == rev
+                    && (!loaded_ok || self.shell.buddy_sheet().is_some())
+                {
+                    return;
+                }
             }
-        } else {
+            match load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev) {
+                Ok(sheet) => {
+                    self.shell.set_buddy_sheet(Some(sheet));
+                    self.loaded_buddy_sheet = Some((buddy_id, rev, true));
+                }
+                Err(_) => {
+                    self.shell.set_buddy_sheet(None);
+                    self.loaded_buddy_sheet = Some((buddy_id, rev, false));
+                }
+            }
+        } else if self.loaded_buddy_sheet.is_some() || self.shell.buddy_sheet().is_some() {
+            self.loaded_buddy_sheet = None;
             self.shell.set_buddy_sheet(None);
         }
     }
@@ -806,6 +826,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 DEFAULT_FUN_BIOME,
                 self.shell.buddy_installed(),
             );
+            self.refresh_buddy_sheet_if_fun();
         } else {
             self.skin = MuxSkin::from_registry(
                 self.shell.palette_registry(),
@@ -1025,6 +1046,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if effective == DisplayMode::Boring {
                 self.skin = MuxSkin::boring_default();
                 self.skin_fallback_notice = None;
+                self.refresh_buddy_sheet_if_fun();
             } else {
                 let palette_id = self.shell.palette_id().to_owned();
                 self.skin = MuxSkin::from_registry(
@@ -2721,6 +2743,121 @@ mod tests {
                 .ok_or("obj")?,
         )?;
         assert!(rt.is_audio_disposed());
+        Ok(())
+    }
+
+    #[test]
+    fn buddy_sprite_sheet_cache_skips_redundant_loads_and_reloads_on_key_change(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "owo-mux-102-buddy-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let buddy_dir = root
+            .join("buddy")
+            .join("global")
+            .join("buddies")
+            .join("owo_bot");
+        std::fs::create_dir_all(&buddy_dir)?;
+        let spec_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("spec")
+            .join("buddies");
+        let pincer_png = spec_dir.join("pincer").join("sheet.png");
+        let owo_bot_png = spec_dir.join("owo_bot").join("sheet.png");
+        let sheet_path = buddy_dir.join("sheet.png");
+        std::fs::copy(&pincer_png, &sheet_path)?;
+
+        let expected_pincer = load_buddy_sprite_sheet(None, "pincer", 1)?;
+        let expected_owo_bot = load_buddy_sprite_sheet(None, "owo_bot", 2)?;
+        assert_ne!(
+            expected_pincer.extract_frame_rgba(0),
+            expected_owo_bot.extract_frame_rgba(0)
+        );
+
+        let target = MetalOffscreenTarget::new()?;
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            target,
+            MockAudioBackend::new(),
+            true,
+        )?
+        .with_owo_home(root);
+
+        let _ = rt.apply_config_map(
+            json!({ "display.mode": "fun" })
+                .as_object()
+                .ok_or("fun cfg")?,
+        )?;
+        let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let first = rt.shell().buddy_sheet().ok_or("expected loaded sheet")?;
+        assert_eq!(first.pack_rev(), 1);
+        assert_eq!(
+            first.extract_frame_rgba(0),
+            expected_pincer.extract_frame_rgba(0),
+            "initial Fun build_scene must load disk override sheet"
+        );
+
+        // Overwrite sheet.png on disk without changing (buddy_id, pack_rev): repeated frames
+        // must hit the cache and NOT re-read or re-decode from disk.
+        std::fs::copy(&owo_bot_png, &sheet_path)?;
+        for _ in 0..5 {
+            let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        }
+        let cached = rt.shell().buddy_sheet().ok_or("expected cached sheet")?;
+        assert_eq!(
+            cached.extract_frame_rgba(0),
+            expected_pincer.extract_frame_rgba(0),
+            "repeated build_scene with unchanged (buddy_id, pack_rev) must not reload disk PNG"
+        );
+
+        // Changing pack_rev must invalidate the cache and load the updated sheet from disk.
+        rt.notify_pack_rev(2);
+        let reloaded_rev = rt.shell().buddy_sheet().ok_or("expected reloaded sheet")?;
+        assert_eq!(reloaded_rev.pack_rev(), 2);
+        assert_eq!(
+            reloaded_rev.extract_frame_rgba(0),
+            expected_owo_bot.extract_frame_rgba(0),
+            "pack_rev change must reload buddy sheet"
+        );
+
+        // Changing buddy_id via buddy.ambient state delta must reload for the new buddy.
+        let ambient = json!({ "buddy_id": "pincer", "pack_rev": 2 });
+        rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
+        let reloaded_buddy = rt.shell().buddy_sheet().ok_or("expected pincer sheet")?;
+        assert_eq!(reloaded_buddy.key(), "pincer");
+        assert_eq!(
+            reloaded_buddy.extract_frame_rgba(0),
+            expected_pincer.extract_frame_rgba(0)
+        );
+
+        // Switching to Boring clears the sheet; switching back to Fun reloads it.
+        let _ = rt.apply_config_map(
+            json!({ "display.mode": "boring" })
+                .as_object()
+                .ok_or("boring cfg")?,
+        )?;
+        assert!(rt.shell().buddy_sheet().is_none());
+        let _ = rt.apply_config_map(
+            json!({ "display.mode": "fun" })
+                .as_object()
+                .ok_or("fun cfg 2")?,
+        )?;
+        assert!(rt.shell().buddy_sheet().is_some());
         Ok(())
     }
 }

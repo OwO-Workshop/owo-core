@@ -1135,6 +1135,12 @@ impl BoringShell {
         }
     }
 
+    /// Returns the currently loaded Fun-mode buddy sprite sheet, if any.
+    #[must_use]
+    pub const fn buddy_sheet(&self) -> Option<&AtlasSpriteSheet> {
+        self.buddy_sheet.as_ref()
+    }
+
     /// Live `Command` modifier hold state for left-rail keybar highlight.
     #[must_use]
     pub const fn cmd_held(&self) -> bool {
