@@ -11,23 +11,24 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
 
 use crate::monitor_wire::DaemonHealthRow;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
 
-/// Default bounded byte cap when reading inline file previews in the Right Panel Files tab.
+/// Default bounded byte cap when reading inline previews in the Right Panel Artifacts tab.
 pub const DEFAULT_FILE_PREVIEW_MAX_BYTES: usize = 6 * 1024;
 
-/// Maximum number of workspace files returned for the Right Panel Files tab.
-pub const DEFAULT_MAX_WORKSPACE_FILES: usize = 25;
+/// Maximum number of OwO artifacts returned for the Right Panel Artifacts tab.
+pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
@@ -706,36 +707,50 @@ pub fn fetch_github_issues(cwd: &Path) -> IssuesRefresh {
     }
 }
 
-/// Parses `git status --short` output into `(relative_path, kind_label)` entries.
+/// Resolves the OwO artifacts directory (`$OWO_HOME/artifacts`, defaulting to `$HOME/.owo/artifacts`).
 #[must_use]
-pub fn parse_git_status_short(stdout: &str) -> Vec<(String, &'static str)> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let code = &line[..2];
-        let raw_path = line[3..].trim();
-        if raw_path.is_empty() {
-            continue;
-        }
-        let target = raw_path
-            .rsplit_once(" -> ")
-            .map_or(raw_path, |(_, dst)| dst)
-            .trim_matches('"');
-        if target.is_empty() {
-            continue;
-        }
-        let kind = if code == "??" {
-            "Untracked"
-        } else if !code.starts_with(' ') && !code.starts_with('?') {
-            "Staged"
-        } else {
-            "Modified"
-        };
-        out.push((target.to_owned(), kind));
+pub fn resolve_artifacts_dir(owo_home_override: Option<&Path>) -> Option<PathBuf> {
+    let base = owo_home_override
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("OWO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| user_home_dir().map(|h| h.join(".owo")))?;
+    Some(base.join("artifacts"))
+}
+
+/// Returns a display kind for supported OwO artifact files, or `None` for non-artifact files.
+#[must_use]
+pub fn artifact_kind_from_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => Some("HTML"),
+        Some("md" | "markdown") => Some("Markdown"),
+        Some("txt") => Some("Text"),
+        Some("png") => Some("PNG"),
+        Some("json") => Some("JSON"),
+        Some("pdf") => Some("PDF"),
+        _ => None,
     }
-    out
+}
+
+/// Returns `true` when clicking `path` should trigger an external open action (`.html`/`.png`/`.pdf`)
+/// rather than an inline UTF-8 text preview (`.md`/`.txt`/`.json`).
+#[must_use]
+pub fn is_external_open_artifact(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("html" | "htm" | "png" | "pdf")
+    )
 }
 
 /// Reads a bounded, binary-safe UTF-8 lossy preview of `path` (capped at `max_bytes`).
@@ -769,112 +784,235 @@ pub fn read_file_preview(path: &Path, max_bytes: usize) -> String {
     text
 }
 
-fn file_kind_from_path(path: &Path) -> String {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("rs") => "Rust".to_owned(),
-        Some("md" | "markdown") => "Markdown".to_owned(),
-        Some("toml") => "TOML".to_owned(),
-        Some("json") => "JSON".to_owned(),
-        Some("yaml" | "yml") => "YAML".to_owned(),
-        Some("sh" | "zsh" | "bash") => "Shell".to_owned(),
-        Some("ts" | "tsx" | "js" | "jsx") => "Script".to_owned(),
-        _ => "File".to_owned(),
-    }
-}
-
-fn relative_age_for_path(path: &Path, now: SystemTime) -> String {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|mtime| now.duration_since(mtime).ok())
-        .map_or_else(|| "—".to_owned(), |d| format_relative_age(d.as_secs()))
-}
-
-/// Scans `cwd` for `git status --short` modified files plus top-level workspace files sorted by
-/// recency, returning real [`ArtifactEntry`] rows with real relative ages and file paths.
+/// Scans an OwO artifacts directory (`$OWO_HOME/artifacts/`) for real artifact files
+/// (`.html`, `.md`, `.txt`, `.png`, `.json`, `.pdf`), skipping dotfiles, directories, symlinks,
+/// and non-artifact files, sorted newest-first with real relative ages.
 #[must_use]
-pub fn scan_workspace_files(cwd: &Path, max_items: usize) -> Vec<ArtifactEntry> {
-    let limit = max_items.max(1);
+pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<ArtifactEntry> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(artifacts_dir) else {
+        return Vec::new();
+    };
     let now = SystemTime::now();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut entries: Vec<ArtifactEntry> = Vec::new();
-
-    if let Ok(out) = Command::new("git")
-        .args(["status", "--short"])
-        .current_dir(cwd)
-        .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for (rel, kind) in parse_git_status_short(&stdout) {
-                if entries.len() >= limit {
-                    break;
-                }
-                let full = cwd.join(&rel);
-                if !full.is_file() || !seen.insert(full.clone()) {
-                    continue;
-                }
-                entries.push(ArtifactEntry {
-                    title: rel,
-                    kind: kind.to_owned(),
-                    updated_label: relative_age_for_path(&full, now),
-                    preview: String::new(),
-                    path: Some(full),
-                });
-            }
+    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || name_str.starts_with('.') {
+            continue;
         }
+        let full = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        // Skip symlinks (e.g. `latest.html`), subdirectories, and special files.
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(kind) = artifact_kind_from_path(&full) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        items.push((mtime, name_str.to_owned(), kind, full));
     }
 
-    if entries.len() < limit {
-        let mut dir_files: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(cwd) {
-            for item in rd.flatten() {
-                let name = item.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                if name_str.is_empty()
-                    || name_str.starts_with('.')
-                    || matches!(name_str, "target" | "node_modules")
-                {
-                    continue;
-                }
-                let full = item.path();
-                if !full.is_file() || seen.contains(&full) {
-                    continue;
-                }
-                let mtime = fs::metadata(&full)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(UNIX_EPOCH);
-                dir_files.push((mtime, name_str.to_owned(), full));
-            }
-        }
-        dir_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (mtime, name, full) in dir_files {
-            if entries.len() >= limit {
-                break;
-            }
-            let age = now
-                .duration_since(mtime)
-                .ok()
-                .map_or_else(|| "—".to_owned(), |d| format_relative_age(d.as_secs()));
-            entries.push(ArtifactEntry {
-                title: name,
-                kind: file_kind_from_path(&full),
-                updated_label: age,
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items
+        .into_iter()
+        .take(max_items)
+        .map(|(mtime, title, kind, path)| {
+            let updated_label = if mtime == UNIX_EPOCH {
+                "—".to_owned()
+            } else {
+                now.duration_since(mtime).ok().map_or_else(
+                    || "just now".to_owned(),
+                    |d| format_relative_age(d.as_secs()),
+                )
+            };
+            ArtifactEntry {
+                title,
+                kind: kind.to_owned(),
+                updated_label,
                 preview: String::new(),
-                path: Some(full),
-            });
+                path: Some(path),
+            }
+        })
+        .collect()
+}
+
+fn artifact_kind_from_ref(artifact: &ArtifactRef, path: &Path) -> String {
+    if let Some(kind) = artifact_kind_from_path(path) {
+        return kind.to_owned();
+    }
+    let mime = artifact.mime_type.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "text/html" => "HTML".to_owned(),
+        "text/markdown" => "Markdown".to_owned(),
+        "text/plain" => "Text".to_owned(),
+        "application/json" => "JSON".to_owned(),
+        "application/pdf" => "PDF".to_owned(),
+        "image/png" => "PNG".to_owned(),
+        m if m.starts_with("image/") => "Image".to_owned(),
+        m if m.starts_with("audio/") => "Audio".to_owned(),
+        _ => match artifact.kind {
+            Some(ArtifactKind::Screenshot) => "PNG".to_owned(),
+            Some(ArtifactKind::Log) => "Log".to_owned(),
+            Some(ArtifactKind::Audio) => "Audio".to_owned(),
+            Some(ArtifactKind::Model) => "Model".to_owned(),
+            _ => "Artifact".to_owned(),
+        },
+    }
+}
+
+/// Converts a validated `owo-ctl` [`ArtifactRef`] into a Right Panel [`ArtifactEntry`].
+/// Returns `None` fail-closed if [`ArtifactRef::validate`] rejects the handle.
+#[must_use]
+pub fn artifact_entry_from_ref(
+    artifact: &ArtifactRef,
+    updated_unix_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> Option<ArtifactEntry> {
+    if artifact.validate().is_err() {
+        return None;
+    }
+    let path = PathBuf::from(&artifact.path);
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&artifact.artifact_id)
+        .to_owned();
+    let kind = artifact_kind_from_ref(artifact, &path);
+    let updated_label = match updated_unix_ms {
+        Some(ts) => format_relative_age(now_unix_ms.saturating_sub(ts) / 1_000),
+        None => fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .map_or_else(
+                || "just now".to_owned(),
+                |d| format_relative_age(d.as_secs()),
+            ),
+    };
+    Some(ArtifactEntry {
+        title,
+        kind,
+        updated_label,
+        preview: String::new(),
+        path: Some(path),
+    })
+}
+
+/// Extracts and validates any [`ArtifactRef`] payloads embedded in an `owod` state or event map.
+#[must_use]
+pub fn extract_artifact_refs(payload: &Map<String, Value>) -> Vec<ArtifactRef> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut push_value = |val: &Value| {
+        if let Ok(art) = serde_json::from_value::<ArtifactRef>(val.clone()) {
+            if art.validate().is_ok() && seen.insert((art.artifact_id.clone(), art.path.clone())) {
+                out.push(art);
+            }
+        }
+    };
+
+    if payload.contains_key("artifact_id") && payload.contains_key("path") {
+        push_value(&Value::Object(payload.clone()));
+    }
+    for key in ["artifact", "result_ref"] {
+        if let Some(val) = payload.get(key) {
+            push_value(val);
         }
     }
+    for key in ["artifacts", "items"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for val in arr {
+                push_value(val);
+            }
+        }
+    }
+    out
+}
 
-    entries
+/// Merges live `owod` [`ArtifactRef`] entries (newest first) with `$OWO_HOME/artifacts/` entries,
+/// deduplicating by path (or title when path is absent) and capping at `max_items`.
+#[must_use]
+pub fn merge_artifacts(
+    dir_artifacts: &[ArtifactEntry],
+    live_refs: &[ArtifactEntry],
+    max_items: usize,
+) -> Vec<ArtifactEntry> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let mut merged = Vec::with_capacity(
+        dir_artifacts
+            .len()
+            .saturating_add(live_refs.len())
+            .min(max_items),
+    );
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+
+    for entry in live_refs.iter().chain(dir_artifacts.iter()) {
+        if merged.len() >= max_items {
+            break;
+        }
+        let is_new = match entry.path {
+            Some(ref p) => seen_paths.insert(p.clone()),
+            None => seen_titles.insert(entry.title.clone()),
+        };
+        if is_new {
+            merged.push(entry.clone());
+        }
+    }
+    merged
+}
+
+/// Opens a validated external artifact file (`.html`, `.png`, `.pdf`) non-blockingly via the OS
+/// viewer, failing closed on relative paths, `..` traversal, symlinks, or non-artifact extensions.
+pub fn open_artifact_externally(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("artifact path must be absolute".to_owned());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("artifact path must not contain relative segments".to_owned());
+    }
+    if !is_external_open_artifact(path) {
+        return Err("unsupported external artifact extension".to_owned());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("artifact unavailable: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("artifact path must be a regular non-symlink file".to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg("--").arg(path);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch artifact opener: {e}"))
 }
 
 /// Maps an `owod` `service.health` (or `service.list`) JSON result onto the canonical OwO v2
@@ -1540,7 +1678,7 @@ pub struct LiveDataProbes {
 }
 
 impl LiveDataProbes {
-    fn system_default() -> Self {
+    fn system_default_with_owo_home(owo_home: Option<PathBuf>) -> Self {
         let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
         Self {
             sample_metrics: Box::new(move || {
@@ -1550,7 +1688,11 @@ impl LiveDataProbes {
                     sample_volumes(),
                 )
             }),
-            scan_files: Box::new(|cwd| scan_workspace_files(cwd, DEFAULT_MAX_WORKSPACE_FILES)),
+            scan_files: Box::new(move |_cwd| {
+                resolve_artifacts_dir(owo_home.as_deref()).map_or_else(Vec::new, |dir| {
+                    scan_artifacts_dir(&dir, DEFAULT_MAX_ARTIFACTS)
+                })
+            }),
             probe_auth: Box::new(probe_cli_auth_providers),
             fetch_issues: Box::new(fetch_github_issues),
         }
@@ -1577,7 +1719,16 @@ impl LiveDataPoller {
     /// Spawns the background live-data sampler rooted at `initial_cwd`.
     #[must_use]
     pub fn spawn(initial_cwd: PathBuf) -> Self {
-        Self::spawn_with_probes(initial_cwd, LiveDataProbes::system_default())
+        Self::spawn_with_owo_home(initial_cwd, None)
+    }
+
+    /// Spawns the background live-data sampler rooted at `initial_cwd` and `$OWO_HOME` override.
+    #[must_use]
+    pub fn spawn_with_owo_home(initial_cwd: PathBuf, owo_home: Option<PathBuf>) -> Self {
+        Self::spawn_with_probes(
+            initial_cwd,
+            LiveDataProbes::system_default_with_owo_home(owo_home),
+        )
     }
 
     /// Spawns the background live-data sampler with explicit probe callbacks (used by tests).

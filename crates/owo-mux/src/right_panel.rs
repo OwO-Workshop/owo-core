@@ -1,11 +1,11 @@
 //! Variant `#16` `316px` Right Panel (`OwO-Workshop/owo-core-v2#10`, `#64`, `#76`).
 //!
 //! Renders:
-//! - Crisp `.v16-frame` outer panel at `Z_PANEL` with mixed-case `PxIcon` tabs (`Tickets`, `Speak`, `Files`)
+//! - Crisp `.v16-frame` outer panel at `Z_PANEL` with mixed-case `PxIcon` tabs (`Tickets`, `Speak`, `Artifacts`)
 //! - **Tickets tab** + biome-overgrown **Ticket Detail Modal** (`Z_MODAL_SCRIM` / `Z_MODAL` / `Z_MODAL_ORNAMENT`)
 //! - **Speak tab** with live Floating Pill preview (`BuddyCatalog` sprite + 8-bar pixel waveform) and 4 transcripts
 //!   with `[← Insert into Terminal]` buttons (`speak_insert_<idx>`)
-//! - **Files tab** with single-row workspace artifacts and clickable inline preview state
+//! - **Artifacts tab** with single-row OwO artifacts and clickable inline preview / external open state
 //! - **Contextual Agent** tab-less mode for non-terminal product sessions
 
 use std::path::PathBuf;
@@ -33,6 +33,18 @@ pub enum RightPanelTab {
     Tickets,
     Speak,
     Files,
+}
+
+impl RightPanelTab {
+    /// Human-facing tab label rendered in the Right Panel tab strip.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tickets => "Tickets",
+            Self::Speak => "Speak",
+            Self::Files => "Artifacts",
+        }
+    }
 }
 
 /// Live OwO Speak capture status displayed in the Right Panel `Speak` tab.
@@ -131,6 +143,8 @@ pub struct RightPanelState {
     pub open_ticket_idx: Option<usize>,
     /// Index into `artifacts` for the active inline preview state (`26-right-tab-files.png`).
     pub preview_artifact_idx: Option<usize>,
+    /// Queued external open request for `.html`/`.png`/`.pdf` artifacts clicked by the user.
+    pub pending_artifact_open: Option<PathBuf>,
     /// 8-bar normalized waveform amplitudes (`0..=100`) rendered in the Speak Floating Pill.
     pub speak_bars: [u8; 8],
     /// Whether `speak.encrypt` (`.owoe · keychain`) is enabled vs `0600 · local`.
@@ -244,6 +258,7 @@ impl RightPanelState {
             ],
             open_ticket_idx: None,
             preview_artifact_idx: None,
+            pending_artifact_open: None,
             speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
@@ -270,6 +285,7 @@ impl RightPanelState {
             artifacts: Vec::new(),
             open_ticket_idx: None,
             preview_artifact_idx: None,
+            pending_artifact_open: None,
             speak_bars: [16, 16, 16, 16, 16, 16, 16, 16],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
@@ -396,15 +412,45 @@ impl RightPanelState {
             } else {
                 if let Some(art) = self.artifacts.get_mut(idx) {
                     if let Some(ref path) = art.path {
-                        art.preview = crate::live_data::read_file_preview(
-                            path,
-                            crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
-                        );
+                        if crate::live_data::is_external_open_artifact(path) {
+                            art.preview =
+                                format!("Opening {} externally ({})", art.title, art.kind);
+                            self.pending_artifact_open = Some(path.clone());
+                        } else {
+                            art.preview = crate::live_data::read_file_preview(
+                                path,
+                                crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
+                            );
+                            self.pending_artifact_open = None;
+                        }
                     }
                 }
                 self.preview_artifact_idx = Some(idx);
             }
         }
+    }
+
+    /// Refreshes the selected artifact preview in place during background refreshes without
+    /// re-triggering external open actions.
+    pub fn refresh_selected_artifact_preview(&mut self, idx: usize) {
+        if let Some(art) = self.artifacts.get_mut(idx) {
+            if let Some(ref path) = art.path {
+                if crate::live_data::is_external_open_artifact(path) {
+                    art.preview = format!("External {} artifact ({})", art.kind, art.title);
+                } else {
+                    art.preview = crate::live_data::read_file_preview(
+                        path,
+                        crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
+                    );
+                }
+            }
+            self.preview_artifact_idx = Some(idx);
+        }
+    }
+
+    /// Drains any pending external open action queued by clicking an `.html`/`.png`/`.pdf` artifact.
+    pub fn take_pending_artifact_open(&mut self) -> Option<PathBuf> {
+        self.pending_artifact_open.take()
     }
 
     pub fn clear_artifact_preview(&mut self) {
@@ -477,7 +523,7 @@ impl RightPanelState {
             return;
         }
 
-        // Top 3 mixed-case tab buttons with real 10x10 PxIcons: Tickets / Speak / Files
+        // Top 3 mixed-case tab buttons with real 10x10 PxIcons: Tickets / Speak / Artifacts
         let tab_gap = 4.0;
         let tab_w = ((inner_w - tab_gap * 2.0) / 3.0).max(16.0);
         let tab_h = 26.0;
@@ -491,19 +537,19 @@ impl RightPanelState {
             (
                 RightPanelTab::Tickets,
                 "right_tab_tickets",
-                "Tickets",
+                RightPanelTab::Tickets.label(),
                 PxIcon::Ticket,
             ),
             (
                 RightPanelTab::Speak,
                 "right_tab_speak",
-                "Speak",
+                RightPanelTab::Speak.label(),
                 PxIcon::Mic,
             ),
             (
                 RightPanelTab::Files,
                 "right_tab_files",
-                "Files",
+                RightPanelTab::Files.label(),
                 PxIcon::Files,
             ),
         ];
@@ -582,8 +628,8 @@ impl RightPanelState {
                     x + pad,
                     body_top,
                     inner_w,
-                    "WORKSPACE ARTIFACTS",
-                    &format!("{} FILES", self.artifacts.len()),
+                    "ARTIFACTS",
+                    &format!("{} ITEMS", self.artifacts.len()),
                 );
                 self.append_files_tab(x + pad, next_y, inner_w, max_y, &mut sink);
             }
@@ -1544,7 +1590,7 @@ impl RightPanelState {
                     y: row_y + 14.0,
                     width: (inner_w - 20.0).max(16.0),
                     height: 18.0,
-                    text: "No workspace files".into(),
+                    text: "No artifacts yet".into(),
                     font_size: 10.0,
                     bold: false,
                     color: t.muted,

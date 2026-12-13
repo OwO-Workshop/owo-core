@@ -107,7 +107,9 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     assert!(scene.sprites.iter().any(|s| s.id == "right_tab_files_icon"));
     assert!(scene.texts.iter().any(|t| t.text == "Tickets"));
     assert!(scene.texts.iter().any(|t| t.text == "Speak"));
-    assert!(scene.texts.iter().any(|t| t.text == "Files"));
+    assert!(scene.texts.iter().any(|t| t.text == "Artifacts"));
+    assert!(!scene.texts.iter().any(|t| t.text == "Files"));
+    assert_eq!(RightPanelTab::Files.label(), "Artifacts");
     assert!(scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"));
     assert!(scene.texts.iter().any(|t| t.text == "3 ITEMS"));
     assert!(find_rect(&hits, "right_ticket_140").is_some());
@@ -332,8 +334,8 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
     let mut hits = Vec::new();
     panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
 
-    assert!(scene.texts.iter().any(|t| t.text == "WORKSPACE ARTIFACTS"));
-    assert!(scene.texts.iter().any(|t| t.text == "3 FILES"));
+    assert!(scene.texts.iter().any(|t| t.text == "ARTIFACTS"));
+    assert!(scene.texts.iter().any(|t| t.text == "3 ITEMS"));
     assert!(scene.texts.iter().any(|t| t.text == "plan.md"));
     assert!(scene
         .texts
