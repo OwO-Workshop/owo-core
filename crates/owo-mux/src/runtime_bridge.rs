@@ -128,7 +128,10 @@ impl HabitatBridgeState {
         };
         let mut canvas = SlotCanvas::new(MuxSlotId::HabitatStrip.as_str(), bounds);
         let active_buddy_id = "owo_bot".to_owned();
-        let _ = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1);
+        if let Err(err) = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1)
+        {
+            eprintln!("owo-mux habitat atlas init warning: {err}");
+        }
         Self {
             canvas,
             pack_rev: 1,
@@ -171,9 +174,9 @@ impl HabitatBridgeState {
                 id: "habitat_biome_bar".into(),
                 kind: "habitat_ambient".into(),
                 x: 8.0,
-                y: HABITAT_H - 8.0,
+                y: HABITAT_H - 4.0,
                 width: (HABITAT_W - 16.0).max(16.0),
-                height: 4.0,
+                height: 2.0,
                 color: marker_color,
             }],
         };
@@ -290,6 +293,8 @@ fn load_habitat_atlas(
 ) -> Result<AtlasSpriteSheet, SlotCanvasError> {
     let decoded = load_buddy_sprite_sheet(owo_home, buddy_id, pack_rev)
         .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
+    // Advance `AtlasCache::active_pack_rev` before inserting so rev 1+ sheets never hit `StalePackRev`.
+    let _ = canvas.sync_pack_rev(pack_rev, None);
     let habitat_sheet = AtlasSpriteSheet::new_grid(
         "buddy_habitat",
         pack_rev,
@@ -1250,11 +1255,14 @@ fn request_pty_session_create<W: io::Write>(
     next_req_id: &mut u64,
     pending: &mut HashMap<u64, PendingMuxReq>,
     max_frame_bytes: usize,
+    session_id: Option<&str>,
     title: &str,
-    cols: u16,
-    rows: u16,
+    (cols, rows): (u16, u16),
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        args.insert("session_id".into(), Value::String(sid.to_owned()));
+    }
     args.insert("title".into(), Value::String(title.to_owned()));
     args.insert("program".into(), Value::String(default_user_shell()));
     args.insert("cols".into(), Value::from(cols.max(20)));
@@ -1533,7 +1541,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut pty_retry_after: Option<Instant> = None;
 
     // Best-effort live `log.subscribe` so `metric.*` spans & control-plane logs stream into Wire Inspector.
-    let _ = send_req(
+    if let Err(err) = send_req(
         &mut stream,
         &mut next_req_id,
         &mut pending,
@@ -1541,7 +1549,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         "log.subscribe",
         Map::new(),
         PendingMuxReq::LogSubscribe,
-    );
+    ) {
+        eprintln!("owo-mux log.subscribe send warning: {err}");
+    }
 
     for (method, params) in queued_notifies {
         if method == "hub.draining" {
@@ -1639,25 +1649,31 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         // 2. Live `owo-ptyd` initial zsh session attach when `ptyd` is registered.
         let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
         if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
-            pty_bootstrap_pending = true;
-            if let Some(ref sid) = live_pty_id {
-                let _ = request_pty_stream_open(
+            let res = if let Some(ref sid) = live_pty_id {
+                request_pty_stream_open(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
                     sid,
-                );
+                )
             } else {
-                let _ = request_pty_session_create(
+                request_pty_session_create(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
+                    None,
                     "zsh",
-                    cols,
-                    rows,
-                );
+                    (cols, rows),
+                )
+            };
+            match res {
+                Ok(()) => pty_bootstrap_pending = true,
+                Err(err) => {
+                    eprintln!("owo-mux pty bootstrap request failed: {err}");
+                    pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                }
             }
         }
 
@@ -1665,22 +1681,27 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         for action in actions {
             match action {
                 PtyShellAction::CreateSession {
-                    title, cols, rows, ..
+                    session_id,
+                    title,
+                    cols,
+                    rows,
                 } => {
-                    pty_bootstrap_pending = true;
-                    let _ = request_pty_session_create(
+                    match request_pty_session_create(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
+                        Some(&session_id),
                         &title,
-                        cols,
-                        rows,
-                    );
+                        (cols, rows),
+                    ) {
+                        Ok(()) => pty_bootstrap_pending = true,
+                        Err(err) => eprintln!("owo-mux pty session_create failed: {err}"),
+                    }
                 }
                 PtyShellAction::ResizeSession { cols, rows, .. } => {
                     if let Some(ref sid) = live_pty_id {
-                        let _ = request_pty_session_resize(
+                        if let Err(err) = request_pty_session_resize(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
@@ -1688,29 +1709,39 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             sid,
                             cols,
                             rows,
-                        );
+                        ) {
+                            eprintln!("owo-mux pty session_resize failed: {err}");
+                        }
                     }
                 }
-                PtyShellAction::ReconnectActive { .. } => {
-                    pty_bootstrap_pending = true;
-                    if let Some(ref sid) = live_pty_id {
-                        let _ = request_pty_stream_open(
+                PtyShellAction::ReconnectActive { session_id } => {
+                    let target_sid = live_pty_id.as_deref().or(if session_id.is_empty() {
+                        None
+                    } else {
+                        Some(session_id.as_str())
+                    });
+                    let res = if let Some(sid) = target_sid {
+                        request_pty_stream_open(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
                             sid,
-                        );
+                        )
                     } else {
-                        let _ = request_pty_session_create(
+                        request_pty_session_create(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
+                            None,
                             "zsh",
-                            cols,
-                            rows,
-                        );
+                            (cols, rows),
+                        )
+                    };
+                    match res {
+                        Ok(()) => pty_bootstrap_pending = true,
+                        Err(err) => eprintln!("owo-mux pty reconnect failed: {err}"),
                     }
                 }
             }

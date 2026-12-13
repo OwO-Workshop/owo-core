@@ -747,6 +747,7 @@ impl BoringShell {
             inner_w,
             keybar_h,
         ));
+        let lr_hit_start = hit_rects.len();
         self.left_rail.append_left_rail_scene(
             lx,
             ly,
@@ -761,6 +762,19 @@ impl BoringShell {
             scene,
             hit_rects,
         );
+        // Ensure clickable `habitat_bubble` sits above its parent `habitat_stage` in reverse hit-testing.
+        if let (Some(b_rel), Some(s_rel)) = (
+            hit_rects[lr_hit_start..]
+                .iter()
+                .position(|r| r.id == "habitat_bubble"),
+            hit_rects[lr_hit_start..]
+                .iter()
+                .position(|r| r.id == "habitat_stage"),
+        ) {
+            if b_rel < s_rel {
+                hit_rects.swap(lr_hit_start + b_rel, lr_hit_start + s_rel);
+            }
+        }
 
         // 3. Center Terminal + Composer + #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
@@ -792,6 +806,16 @@ impl BoringShell {
         // Top Bar Popovers (Auth Cmd+U / Palette & Biome)
         self.top_bar
             .append_popover_scene(tx, pop_y, tw, pop_h, theme, scene, hit_rects);
+
+        let any_modal_open = self.command_palette_open
+            || self.helper_modal_open
+            || self.session_picker_open
+            || self.monitor_wire.mode() != MonitorOverlay::Closed
+            || self.settings.is_open;
+        if any_modal_open {
+            // Scrim hit target absorbs and dismisses clicks outside open centered modals.
+            hit_rects.push(make_rect("modal_scrim", "modal_scrim", 0.0, 0.0, w, h));
+        }
 
         // Rich 0xProto Command Palette (Cmd+K)
         if self.command_palette_open {
@@ -1357,21 +1381,60 @@ impl BoringShell {
         );
 
         // Layer 2: Chrome & Habitat slots (e.g. live SHM minigame frames) beneath modals.
-        for slot in &mut self.slots[1..] {
+        for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
             if let Some(desc) = slot.sync_frame(now_ms, theme.mode)? {
+                let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
+                let replaces_buddy = is_habitat
+                    && (!desc.sprites.is_empty()
+                        || desc.quads.iter().any(|q| q.kind == "shm_quad"));
+                if replaces_buddy {
+                    // Prevent double-drawing a static left_rail buddy sprite underneath live SlotCanvas/SHM.
+                    scene.sprites.retain(|s| s.id != "habitat_buddy_sprite");
+                }
                 scene.quads.extend(desc.quads);
                 scene.sprites.extend(desc.sprites);
             }
         }
 
         // Layer 3: Popovers & centered modals strictly on top.
+        // Build overlays into a scratch layer first so primary-pane texts/sprites occluded by
+        // opaque modal/popover panels are pruned before flat-pass rasterization.
+        let mut overlay_scene = RenderScene::new(
+            logical_width,
+            logical_height,
+            scale,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.mode,
+        );
         self.append_overlays_and_modals(
             logical_width,
             logical_height,
             &theme,
-            &mut scene,
+            &mut overlay_scene,
             &mut hit_rects,
         );
+        let occluders: Vec<[f64; 4]> = overlay_scene
+            .quads
+            .iter()
+            .filter(|q| matches!(q.kind.as_str(), "overlay" | "popover") && q.color.a >= 240)
+            .map(|q| [q.x, q.y, q.width, q.height])
+            .collect();
+        if !occluders.is_empty() {
+            scene.texts.retain(|t| {
+                !occluders
+                    .iter()
+                    .any(|o| rects_overlap([t.x, t.y, t.width, t.height], *o))
+            });
+            scene.sprites.retain(|s| {
+                !occluders
+                    .iter()
+                    .any(|o| rects_overlap([s.x, s.y, s.width, s.height], *o))
+            });
+        }
+        scene.quads.extend(overlay_scene.quads);
+        scene.sprites.extend(overlay_scene.sprites);
+        scene.texts.extend(overlay_scene.texts);
 
         let canonical_rects = normalize_canonical_rects(hit_rects);
         Ok((scene, canonical_rects))
@@ -1747,10 +1810,35 @@ impl BoringShell {
         }
     }
 
+    fn write_pty_or_mark_offline(&mut self, bytes: &[u8]) {
+        if let Err(err) = self.terminal.send_input(bytes) {
+            eprintln!("owo-mux pty write error: {err}");
+            if !self.terminal.is_attached() {
+                let mut tele = *self.terminal.telemetry();
+                tele.link_offline = true;
+                self.terminal.set_telemetry(tele);
+            }
+        }
+    }
+
+    fn close_all_overlays(&mut self) {
+        self.top_bar.close_popovers();
+        self.settings.close();
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.helper_modal_open = false;
+        self.session_picker_open = false;
+        self.monitor_wire.close();
+    }
+
     fn sync_terminal_session(&mut self) {
         let active = self.left_rail.active_session_id().to_owned();
-        if !active.is_empty() {
-            self.terminal.set_session_id(active);
+        if !active.is_empty() && self.terminal.session_id() != active {
+            self.terminal.set_session_id(active.clone());
+            if self.terminal.is_attached() {
+                self.pending_pty_actions
+                    .push(PtyShellAction::ReconnectActive { session_id: active });
+            }
         }
     }
 
@@ -1938,7 +2026,7 @@ impl BoringShell {
                     let ctrl_byte = b - b'a' + 1;
                     if self.terminal.is_attached() {
                         self.terminal.scroll_to_bottom();
-                        let _ = self.terminal.send_input(&[ctrl_byte]);
+                        self.write_pty_or_mark_offline(&[ctrl_byte]);
                         return format!("ctrl:{key}->pty");
                     }
                 }
@@ -1957,17 +2045,11 @@ impl BoringShell {
                         || self.session_picker_open
                         || self.monitor_wire.mode() != MonitorOverlay::Closed;
                     if had_overlay {
-                        self.top_bar.close_popovers();
-                        self.settings.close();
-                        self.command_palette_open = false;
-                        self.command_palette_query.clear();
-                        self.helper_modal_open = false;
-                        self.session_picker_open = false;
-                        self.monitor_wire.close();
+                        self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(&[0x1b]);
+                        self.write_pty_or_mark_offline(&[0x1b]);
                         return "key_tap:escape->pty".to_owned();
                     }
                     return "key_tap:escape->close_overlays".to_owned();
@@ -2003,9 +2085,9 @@ impl BoringShell {
                         self.terminal.scroll_to_bottom();
                         let draft = self.terminal.take_composer_draft();
                         if !draft.is_empty() {
-                            let _ = self.terminal.send_input(draft.as_bytes());
+                            self.write_pty_or_mark_offline(draft.as_bytes());
                         }
-                        let _ = self.terminal.send_input(b"\r");
+                        self.write_pty_or_mark_offline(b"\r");
                         return "key_tap:enter->pty".to_owned();
                     }
                     let draft = self.terminal.take_composer_draft();
@@ -2037,7 +2119,7 @@ impl BoringShell {
                         && self.focused_id.as_deref() != Some("terminal_composer")
                     {
                         self.terminal.scroll_to_bottom();
-                        let _ = self.terminal.send_input(&[0x7f]);
+                        self.write_pty_or_mark_offline(&[0x7f]);
                         return "key_tap:backspace->pty".to_owned();
                     }
                     self.terminal.pop_composer_char();
@@ -2046,31 +2128,31 @@ impl BoringShell {
                 "tab" => {
                     if self.terminal.is_attached() {
                         self.terminal.scroll_to_bottom();
-                        let _ = self.terminal.send_input(b"\t");
+                        self.write_pty_or_mark_offline(b"\t");
                         return "key_tap:tab->pty".to_owned();
                     }
                 }
                 "arrowup" | "up" => {
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(b"\x1b[A");
+                        self.write_pty_or_mark_offline(b"\x1b[A");
                         return "key_tap:up->pty".to_owned();
                     }
                 }
                 "arrowdown" | "down" => {
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(b"\x1b[B");
+                        self.write_pty_or_mark_offline(b"\x1b[B");
                         return "key_tap:down->pty".to_owned();
                     }
                 }
                 "arrowright" | "right" => {
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(b"\x1b[C");
+                        self.write_pty_or_mark_offline(b"\x1b[C");
                         return "key_tap:right->pty".to_owned();
                     }
                 }
                 "arrowleft" | "left" => {
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(b"\x1b[D");
+                        self.write_pty_or_mark_offline(b"\x1b[D");
                         return "key_tap:left->pty".to_owned();
                     }
                 }
@@ -2090,6 +2172,10 @@ impl BoringShell {
 
     fn apply_pointer_click(&mut self, target_id: &str, count: u8, now_ms: u64) -> String {
         match target_id {
+            "modal_scrim" => {
+                self.close_all_overlays();
+                "click:modal_scrim->close".to_owned()
+            }
             "top_bar_brand" | "mux_badge" => {
                 let next = match self.effective_display_mode() {
                     DisplayMode::Boring => self.set_display_mode(DisplayMode::Fun),
@@ -2389,7 +2475,7 @@ impl BoringShell {
                 if let Some(dict) = self.right_panel.dictations.get(idx) {
                     let text = dict.text.clone();
                     if self.terminal.is_attached() {
-                        let _ = self.terminal.send_input(text.as_bytes());
+                        self.write_pty_or_mark_offline(text.as_bytes());
                     } else {
                         self.terminal.push_composer_text(&text);
                     }
@@ -2413,11 +2499,15 @@ fn make_rect(id: &str, kind: &str, x: f64, y: f64, width: f64, height: f64) -> L
     }
 }
 
+fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
 /// Normalizes exported `canonical_rects` so Boring and Fun modes remain 100% bit-for-bit identical (§3.4).
 fn normalize_canonical_rects(hit_rects: Vec<LayoutRect>) -> Vec<LayoutRect> {
     hit_rects
         .into_iter()
-        .filter(|r| r.id != "habitat_bubble")
+        .filter(|r| r.id != "habitat_bubble" && r.id != "modal_scrim")
         .map(|mut r| {
             if r.id == "habitat_stage" {
                 r.kind = Some("status_strip".to_owned());

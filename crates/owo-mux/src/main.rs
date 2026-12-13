@@ -192,6 +192,8 @@ mod macos_window {
         ) -> i8;
         fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
         fn objc_msgSend();
+        #[cfg(target_arch = "x86_64")]
+        fn objc_msgSend_stret();
     }
 
     #[link(name = "Foundation", kind = "framework")]
@@ -243,6 +245,46 @@ mod macos_window {
             ) -> $ret = std::mem::transmute(objc_msgSend as *const c_void);
             f($target, $sel $(, $arg)*)
         }};
+    }
+
+    /// Queries `-[NSView bounds]` using the architecture-appropriate `objc_msgSend` ABI.
+    unsafe fn query_view_bounds(view: NonNull<c_void>, sel_bounds: NonNull<c_void>) -> NSRect {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut out = NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            let f: unsafe extern "C" fn(*mut NSRect, NonNull<c_void>, NonNull<c_void>) =
+                unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+            unsafe { f(&raw mut out, view, sel_bounds) };
+            out
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            unsafe { msg_send!(view, sel_bounds => NSRect) }
+        }
+    }
+
+    fn add_objc_method(
+        cls: NonNull<c_void>,
+        sel_name: &CStr,
+        imp: *const c_void,
+        types: &CStr,
+    ) -> Result<(), String> {
+        let sel = get_sel(sel_name).map_err(|e| e.to_string())?;
+        // SAFETY: Valid un-registered ObjC class pair, selector, function pointer, and type encoding.
+        let ok = unsafe { class_addMethod(cls, sel, imp, types.as_ptr()) };
+        if ok == 0 {
+            return Err(format!(
+                "class_addMethod('{}') failed",
+                sel_name.to_string_lossy()
+            ));
+        }
+        Ok(())
     }
 
     struct AutoreleasePool {
@@ -407,7 +449,7 @@ mod macos_window {
                 return false;
             };
             // SAFETY: Main-thread queries on valid retained `NSView*` and `NSWindow*`.
-            let bounds: NSRect = unsafe { msg_send!(view, sel_bounds => NSRect) };
+            let bounds = unsafe { query_view_bounds(view, sel_bounds) };
             let raw_scale: f64 = unsafe { msg_send!(win, sel_scale => f64) };
             let new_w = if bounds.size.width.is_finite() {
                 bounds.size.width.round().clamp(320.0, 8192.0) as u32
@@ -572,6 +614,26 @@ mod macos_window {
         }
     }
 
+    fn request_window_shutdown() {
+        let mut stop_info: Option<(NonNull<c_void>, Option<NonNull<c_void>>)> = None;
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.shutdown.store(true, Ordering::Release);
+                    let app = NonNull::new(ui.app_ptr as *mut c_void);
+                    let timer = NonNull::new(ui.timer_ptr as *mut c_void);
+                    ui.timer_ptr = 0;
+                    if let Some(a) = app {
+                        stop_info = Some((a, timer));
+                    }
+                }
+            }
+        }
+        if let Some((app, timer)) = stop_info {
+            stop_runloop(app, timer);
+        }
+    }
+
     fn dispatch_ui_events(events: Vec<InjectEvent>, render_now: bool) {
         if events.is_empty() {
             return;
@@ -588,9 +650,13 @@ mod macos_window {
                     extra: Map::new(),
                 };
                 if let Ok(mut rt) = ui.runtime.lock() {
-                    let _ = rt.inject_in_viewport(&batch, w, h);
+                    if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
+                        eprintln!("owo-mux ui input dispatch warning: {err}");
+                    }
                     if render_now {
-                        let _ = rt.render_window_frame(&mut ui.surface);
+                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            eprintln!("owo-mux ui render warning: {err}");
+                        }
                         ui.dirty = false;
                     } else {
                         ui.dirty = true;
@@ -656,7 +722,7 @@ mod macos_window {
 
         // SAFETY: Valid AppKit drawing context during `drawRect:` on main thread.
         unsafe {
-            let bounds: NSRect = msg_send!(this, sel_bounds => NSRect);
+            let bounds = query_view_bounds(this, sel_bounds);
             if let Some(ns_ctx) = msg_send!(ctx_cls, sel_cur => Option<NonNull<c_void>>) {
                 if let Some(cg_ctx) = msg_send!(ns_ctx, sel_cg => Option<NonNull<c_void>>) {
                     CGContextSaveGState(cg_ctx);
@@ -693,7 +759,9 @@ mod macos_window {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell().cmd_held() != cmd_down {
                             rt.shell_mut().set_cmd_held(cmd_down);
-                            let _ = rt.render_window_frame(&mut ui.surface);
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux flagsChanged render warning: {err}");
+                            }
                             ui.dirty = false;
                         }
                     }
@@ -735,23 +803,7 @@ mod macos_window {
 
         // Cmd+Q quits cleanly.
         if has_cmd && chars_no_mod.eq_ignore_ascii_case("q") {
-            let mut stop_info = None;
-            if let Some(slot) = ACTIVE_MUX_UI.get() {
-                if let Ok(mut guard) = slot.lock() {
-                    if let Some(ref mut ui) = *guard {
-                        ui.shutdown.store(true, Ordering::Release);
-                        let app = NonNull::new(ui.app_ptr as *mut c_void);
-                        let timer = NonNull::new(ui.timer_ptr as *mut c_void);
-                        ui.timer_ptr = 0;
-                        if let Some(a) = app {
-                            stop_info = Some((a, timer));
-                        }
-                    }
-                }
-            }
-            if let Some((app, timer)) = stop_info {
-                stop_runloop(app, timer);
-            }
+            request_window_shutdown();
             return;
         }
 
@@ -951,23 +1003,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let mut stop_info: Option<(NonNull<c_void>, Option<NonNull<c_void>>)> = None;
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    ui.shutdown.store(true, Ordering::Release);
-                    let app = NonNull::new(ui.app_ptr as *mut c_void);
-                    let timer = NonNull::new(ui.timer_ptr as *mut c_void);
-                    ui.timer_ptr = 0;
-                    if let Some(a) = app {
-                        stop_info = Some((a, timer));
-                    }
-                }
-            }
-        }
-        if let Some((app, timer)) = stop_info {
-            stop_runloop(app, timer);
-        }
+        request_window_shutdown();
     }
 
     unsafe extern "C" fn on_window_resize(
@@ -985,8 +1021,12 @@ mod macos_window {
                         if let Ok(mut rt) = ui.runtime.lock() {
                             let (cols, rows) =
                                 terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
-                            let _ = rt.resize_active_terminal(cols, rows);
-                            let _ = rt.render_window_frame(&mut ui.surface);
+                            if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                                eprintln!("owo-mux resize warning: {err}");
+                            }
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux resize render warning: {err}");
+                            }
                             ui.dirty = false;
                         }
                     }
@@ -1001,76 +1041,79 @@ mod macos_window {
         _timer: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
-        let mut stop_info: Option<(NonNull<c_void>, Option<NonNull<c_void>>)> = None;
+        let should_stop = ACTIVE_MUX_UI
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(|ui| ui.shutdown.load(Ordering::Acquire))
+            });
+        if should_stop {
+            request_window_shutdown();
+            return;
+        }
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    if ui.shutdown.load(Ordering::Acquire) {
-                        let app = NonNull::new(ui.app_ptr as *mut c_void);
-                        let timer = NonNull::new(ui.timer_ptr as *mut c_void);
-                        ui.timer_ptr = 0;
-                        if let Some(a) = app {
-                            stop_info = Some((a, timer));
+                    let resized = ui.surface.sync_bounds_and_scale();
+                    let occ = ui.surface.query_occlusion();
+                    let now_ns =
+                        u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let sample_metrics = ui.last_metrics_at.elapsed() >= Duration::from_secs(1);
+                    if sample_metrics {
+                        ui.last_metrics_at = Instant::now();
+                    }
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if resized {
+                            let (w, h) = ui.surface.logical_size();
+                            let (cols, rows) =
+                                terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
+                            if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                                eprintln!("owo-mux tick resize warning: {err}");
+                            }
+                            ui.dirty = true;
                         }
-                    } else {
-                        let resized = ui.surface.sync_bounds_and_scale();
-                        let occ = ui.surface.query_occlusion();
-                        let now_ns =
-                            u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        let sample_metrics = ui.last_metrics_at.elapsed() >= Duration::from_secs(1);
+                        if let Ok(bytes_read) = rt.poll_active_terminal() {
+                            if bytes_read > 0 {
+                                ui.dirty = true;
+                            }
+                        }
                         if sample_metrics {
-                            ui.last_metrics_at = Instant::now();
+                            rt.sample_local_telemetry();
+                            ui.dirty = true;
                         }
-                        if let Ok(mut rt) = ui.runtime.lock() {
-                            if resized {
-                                let (w, h) = ui.surface.logical_size();
-                                let (cols, rows) = terminal_grid_for_viewport(
-                                    w,
-                                    h,
-                                    rt.shell().right_panel().is_open,
-                                );
-                                let _ = rt.resize_active_terminal(cols, rows);
-                                ui.dirty = true;
+                        rt.pacer_mut()
+                            .set_occluded(occ == WindowOcclusionState::Occluded);
+                        // Full 60 Hz for active minigames; 6 Hz (~166ms) for idle Fun buddy sprite;
+                        // pure DiscreteDirty (0 FPS idle) for Boring mode.
+                        let demand = if rt.minigame_active() {
+                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
+                                desired_hz: 60,
                             }
-                            if let Ok(bytes_read) = rt.poll_active_terminal() {
-                                if bytes_read > 0 {
-                                    ui.dirty = true;
-                                }
+                        } else if rt.display_mode() == owo_mux::DisplayMode::Fun {
+                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
+                                desired_hz: 6,
                             }
-                            if sample_metrics {
-                                rt.sample_local_telemetry();
-                                ui.dirty = true;
+                        } else {
+                            owo_mux::frame_pacing::ActivityDemand::DiscreteDirty
+                        };
+                        let should_render = ui.dirty
+                            || matches!(
+                                rt.pacer_mut().poll_frame(now_ns, demand),
+                                FrameAction::RenderNow { .. }
+                            );
+                        if should_render && occ != WindowOcclusionState::Occluded {
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux tick render warning: {err}");
                             }
-                            rt.pacer_mut()
-                                .set_occluded(occ == WindowOcclusionState::Occluded);
-                            let demand = if rt.minigame_active()
-                                || rt.display_mode() == owo_mux::DisplayMode::Fun
-                            {
-                                owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
-                                    desired_hz: 60,
-                                }
-                            } else {
-                                owo_mux::frame_pacing::ActivityDemand::DiscreteDirty
-                            };
-                            let should_render = ui.dirty
-                                || matches!(
-                                    rt.pacer_mut().poll_frame(now_ns, demand),
-                                    FrameAction::RenderNow { .. }
-                                );
-                            if should_render && occ != WindowOcclusionState::Occluded {
-                                let _ = rt.render_window_frame(&mut ui.surface);
-                                ui.dirty = false;
-                                let done_ns = u64::try_from(ui.started_at.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
-                                let _ = rt.pacer_mut().finish_frame(done_ns);
-                            }
+                            ui.dirty = false;
+                            let done_ns = u64::try_from(ui.started_at.elapsed().as_nanos())
+                                .unwrap_or(u64::MAX);
+                            let _ = rt.pacer_mut().finish_frame(done_ns);
                         }
                     }
                 }
             }
-        }
-        if let Some((app, timer)) = stop_info {
-            stop_runloop(app, timer);
         }
     }
 
@@ -1079,30 +1122,26 @@ mod macos_window {
             let root = get_class(c"NSObject").map_err(|e| e.to_string())?;
             let cls = unsafe { objc_allocateClassPair(root, c"OwoMuxWindowTarget".as_ptr(), 0) }
                 .ok_or_else(|| "objc_allocateClassPair(OwoMuxWindowTarget) failed".to_owned())?;
-            let sel_tick = get_sel(c"onFrameTimer:").map_err(|e| e.to_string())?;
-            let sel_close = get_sel(c"windowWillClose:").map_err(|e| e.to_string())?;
-            let sel_resize = get_sel(c"windowDidResize:").map_err(|e| e.to_string())?;
-            unsafe {
-                let _ = class_addMethod(
-                    cls,
-                    sel_tick,
-                    on_frame_timer as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_close,
-                    on_window_close as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_resize,
-                    on_window_resize as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                objc_registerClassPair(cls);
-            }
+            add_objc_method(
+                cls,
+                c"onFrameTimer:",
+                on_frame_timer as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowWillClose:",
+                on_window_close as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidResize:",
+                on_window_resize as *const c_void,
+                c"v@:@",
+            )?;
+            // SAFETY: Class pair allocated above with all methods registered cleanly.
+            unsafe { objc_registerClassPair(cls) };
             Ok(cls.as_ptr() as usize)
         });
         match cached {
@@ -1117,78 +1156,75 @@ mod macos_window {
             let root = get_class(c"NSView").map_err(|e| e.to_string())?;
             let cls = unsafe { objc_allocateClassPair(root, c"OwoMuxView".as_ptr(), 0) }
                 .ok_or_else(|| "objc_allocateClassPair(OwoMuxView) failed".to_owned())?;
-            let sel_accept = get_sel(c"acceptsFirstResponder").map_err(|e| e.to_string())?;
-            let sel_flip = get_sel(c"isFlipped").map_err(|e| e.to_string())?;
-            let sel_draw = get_sel(c"drawRect:").map_err(|e| e.to_string())?;
-            let sel_key = get_sel(c"keyDown:").map_err(|e| e.to_string())?;
-            let sel_flags = get_sel(c"flagsChanged:").map_err(|e| e.to_string())?;
-            let sel_mdown = get_sel(c"mouseDown:").map_err(|e| e.to_string())?;
-            let sel_mdrag = get_sel(c"mouseDragged:").map_err(|e| e.to_string())?;
-            let sel_mup = get_sel(c"mouseUp:").map_err(|e| e.to_string())?;
-            let sel_scroll = get_sel(c"scrollWheel:").map_err(|e| e.to_string())?;
-            unsafe {
-                let _ = class_addMethod(
-                    cls,
-                    sel_accept,
-                    view_accepts_first_responder as *const c_void,
-                    c"c@:".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_flip,
-                    view_is_flipped as *const c_void,
-                    c"c@:".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_draw,
-                    view_draw_rect as *const c_void,
-                    c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_key,
-                    view_key_down as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_flags,
-                    view_flags_changed as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_mdown,
-                    view_mouse_down as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_mdrag,
-                    view_mouse_dragged as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_mup,
-                    view_mouse_up as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                let _ = class_addMethod(
-                    cls,
-                    sel_scroll,
-                    view_scroll_wheel as *const c_void,
-                    c"v@:@".as_ptr(),
-                );
-                objc_registerClassPair(cls);
-            }
+            add_objc_method(
+                cls,
+                c"acceptsFirstResponder",
+                view_accepts_first_responder as *const c_void,
+                c"c@:",
+            )?;
+            add_objc_method(cls, c"isFlipped", view_is_flipped as *const c_void, c"c@:")?;
+            add_objc_method(
+                cls,
+                c"drawRect:",
+                view_draw_rect as *const c_void,
+                c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
+            )?;
+            add_objc_method(cls, c"keyDown:", view_key_down as *const c_void, c"v@:@")?;
+            add_objc_method(
+                cls,
+                c"flagsChanged:",
+                view_flags_changed as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"mouseDown:",
+                view_mouse_down as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"mouseDragged:",
+                view_mouse_dragged as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(cls, c"mouseUp:", view_mouse_up as *const c_void, c"v@:@")?;
+            add_objc_method(
+                cls,
+                c"scrollWheel:",
+                view_scroll_wheel as *const c_void,
+                c"v@:@",
+            )?;
+            // SAFETY: Class pair allocated above with all methods registered cleanly.
+            unsafe { objc_registerClassPair(cls) };
             Ok(cls.as_ptr() as usize)
         });
         match cached {
             Ok(raw) => NonNull::new(*raw as *mut c_void)
                 .ok_or_else(|| RenderError::CommandExecution("null OwoMuxView class".into())),
             Err(msg) => Err(RenderError::CommandExecution(msg.clone())),
+        }
+    }
+
+    /// RAII guard guaranteeing `window.setDelegate(nil)` and `timer.invalidate()` run even on early `?`.
+    struct WindowDelegateGuard {
+        window: NonNull<c_void>,
+        sel_set_del: NonNull<c_void>,
+        timer: Option<NonNull<c_void>>,
+    }
+
+    impl Drop for WindowDelegateGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.timer.take() {
+                if let Ok(sel_inv) = get_sel(c"invalidate") {
+                    // SAFETY: Breaks timer retain cycle.
+                    unsafe { msg_send!(t, sel_inv => ()) };
+                }
+            }
+            // SAFETY: Detaches window delegate before target drops.
+            unsafe {
+                msg_send!(self.window, self.sel_set_del, (None, Option<NonNull<c_void>>) => ());
+            }
         }
     }
 
@@ -1255,6 +1291,13 @@ mod macos_window {
             msg_send!(window.as_non_null(), sel_set_title, (title, NonNull<c_void>) => ());
             msg_send!(window.as_non_null(), sel_set_rel, (0i8, i8) => ());
             msg_send!(window.as_non_null(), sel_set_del, (target.as_non_null(), NonNull<c_void>) => ());
+        }
+        let mut _delegate_guard = WindowDelegateGuard {
+            window: window.as_non_null(),
+            sel_set_del,
+            timer: None,
+        };
+        unsafe {
             if let (Ok(color_cls), Ok(sel_rgba)) = (
                 get_class(c"NSColor"),
                 get_sel(c"colorWithSRGBRed:green:blue:alpha:"),
@@ -1313,8 +1356,12 @@ mod macos_window {
         if let Ok(mut rt) = runtime.lock() {
             rt.sample_local_telemetry();
             let (cols, rows) = terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
-            let _ = rt.resize_active_terminal(cols, rows);
-            let _ = rt.render_window_frame(&mut surface);
+            if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                eprintln!("owo-mux initial resize warning: {err}");
+            }
+            if let Err(err) = rt.render_window_frame(&mut surface) {
+                eprintln!("owo-mux initial render warning: {err}");
+            }
         }
 
         let sel_timer =
@@ -1333,6 +1380,7 @@ mod macos_window {
             )
         }
         .ok_or_else(|| RenderError::CommandExecution("NSTimer schedule failed".into()))?;
+        _delegate_guard.timer = Some(timer);
 
         let slot = ACTIVE_MUX_UI.get_or_init(|| Mutex::new(None));
         {
@@ -1367,21 +1415,12 @@ mod macos_window {
         }
 
         shutdown.store(true, Ordering::Release);
-        let mut leftover_timer: Option<NonNull<c_void>> = None;
         if let Ok(mut guard) = slot.lock() {
             if let Some(ui) = guard.take() {
-                leftover_timer = NonNull::new(ui.timer_ptr as *mut c_void);
+                if ui.timer_ptr == 0 {
+                    _delegate_guard.timer = None;
+                }
             }
-        }
-        if let Some(t) = leftover_timer {
-            if let Ok(sel_inv) = get_sel(c"invalidate") {
-                // SAFETY: Breaks timer retain cycle if run loop exited without `stop_runloop`.
-                unsafe { msg_send!(t, sel_inv => ()) };
-            }
-        }
-        // SAFETY: Detach window delegate before `target` drops.
-        unsafe {
-            msg_send!(window.as_non_null(), sel_set_del, (None, Option<NonNull<c_void>>) => ());
         }
         Ok(())
     }
@@ -1519,12 +1558,19 @@ fn main() -> ExitCode {
             }
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let explicit_sock = opts.socket.is_some();
             let worker = opts
                 .socket
                 .clone()
                 .or_else(|| resolve_socket_path().ok())
                 .and_then(|sock| {
                     if !sock.exists() {
+                        if explicit_sock {
+                            eprintln!(
+                                "owo-mux: requested socket '{}' does not exist; starting offline",
+                                sock.display()
+                            );
+                        }
                         return None;
                     }
                     let worker_rt = Arc::clone(&rt_arc);
@@ -1532,7 +1578,9 @@ fn main() -> ExitCode {
                     thread::Builder::new()
                         .name("owo-mux-owod".to_owned())
                         .spawn(move || {
-                            let _ = run_owod_mux_loop(&sock, worker_rt, worker_stop);
+                            if let Err(err) = run_owod_mux_loop(&sock, worker_rt, worker_stop) {
+                                eprintln!("owo-mux owod loop exited: {err}");
+                            }
                         })
                         .ok()
                 });

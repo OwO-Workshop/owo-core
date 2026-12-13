@@ -438,7 +438,7 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     shell.scroll_terminal(-100);
     assert_eq!(shell.terminal().scroll_offset(), 0);
 
-    // 8. Command Palette click executes action cleanly.
+    // 8. Command Palette click executes action cleanly, and modal scrim click dismisses modal.
     let _ = shell.inject_batch(
         &batch(vec![
             key_tap("k", &["cmd"], 1),
@@ -446,8 +446,75 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
         ]),
         &clock,
     )?;
-    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(find_rect(&rects, "session_picker").is_some());
+    let (picker_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let picker_rect = find_rect(&rects, "session_picker").ok_or("missing session_picker")?;
+    // Verify occluded base terminal texts inside modal rect were pruned (zero bleed-through).
+    assert!(
+        !picker_scene.texts.iter().any(|t| {
+            t.id.starts_with("term_")
+                && t.x < picker_rect.x + picker_rect.width
+                && t.x + t.width > picker_rect.x
+                && t.y < picker_rect.y + picker_rect.height
+                && t.y + t.height > picker_rect.y
+        }),
+        "modal panel must prune occluded underlying terminal texts"
+    );
+    // Clicking outside modal (top-left corner) hits modal_scrim and closes session_picker.
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 6.0,
+            y: 6.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        &clock,
+    )?;
+    assert!(
+        !res.session_picker_open,
+        "clicking modal scrim must dismiss active modal"
+    );
+
+    // 9. Clicking `habitat_bubble` in Fun mode hits bubble (not shadowed by habitat_stage)
+    //    and jumps directly to the session needing attention (`spec-ci`).
+    let _ = shell.inject_batch(&batch(vec![click_target("session_tile_mux-dev")]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), "mux-dev");
+    let bubble_res = shell.inject_batch(&batch(vec![click_target("habitat_bubble")]), &clock)?;
+    assert_eq!(
+        bubble_res.dispatched[0].hit_target_id.as_deref(),
+        Some("habitat_bubble")
+    );
+    assert_eq!(shell.left_rail().active_session_id(), "spec-ci");
+
+    // 10. WiredHabitatSlotBridge in Fun mode renders real 64x64 buddy sprite with zero fallback quad
+    //     and zero duplicate `habitat_buddy_sprite`.
+    let target = SceneRasterTarget::new()?;
+    let mut rt = MuxRuntime::new(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+    )?;
+    let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
+    let (rt_fun_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
+    assert!(
+        !rt_fun_scene
+            .quads
+            .iter()
+            .any(|q| q.kind.starts_with("slot_sprite_frame_")),
+        "WiredHabitatSlotBridge must decode real 512x256 buddy atlas (zero fallback quad)"
+    );
+    assert!(
+        !rt_fun_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "habitat_buddy_sprite")
+            && rt_fun_scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "buddy_ambient_sprite" && s.tex_w == 64 && s.tex_h == 64),
+        "Live SlotCanvas ambient sprite must replace static left_rail buddy sprite cleanly"
+    );
     Ok(())
 }
 
