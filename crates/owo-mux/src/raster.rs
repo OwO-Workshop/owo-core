@@ -1504,6 +1504,9 @@ fn blend_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use macos_text::{CoreTextCache, MAX_PHYS_FONT_SIZE};
+
+#[cfg(target_os = "macos")]
 mod macos_text {
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -1527,7 +1530,7 @@ mod macos_text {
     const MAX_TEXT_CACHE_BYTES: usize = 16 * 1024 * 1024;
     const MAX_TEXT_BITMAP_WIDTH: i32 = 4096;
     const MAX_TEXT_BITMAP_HEIGHT: i32 = 512;
-    const MAX_PHYS_FONT_SIZE: f64 = 256.0;
+    pub(crate) const MAX_PHYS_FONT_SIZE: f64 = 256.0;
     const GLYPH_PAD_PX: i32 = 4;
 
     #[repr(C)]
@@ -1720,8 +1723,21 @@ mod macos_text {
         last_used: u64,
     }
 
+    /// Tightly cropped `R8Unorm` alpha mask and typographic metrics for GPU glyph-atlas upload.
     #[derive(Debug)]
-    pub(super) struct CoreTextCache {
+    pub(crate) struct TextAlphaMaskRun {
+        pub width: u32,
+        pub height: u32,
+        pub pad_x: i32,
+        pub baseline_from_top: i32,
+        pub line_width: f64,
+        pub ascent: f64,
+        pub descent: f64,
+        pub alpha: Vec<u8>,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct CoreTextCache {
         fonts: HashMap<(bool, u32), CfRef>,
         /// Two-level map enables zero-allocation `&str` lookups on cache hits.
         runs: HashMap<TextStyleKey, HashMap<String, CachedTextRun>>,
@@ -1731,7 +1747,7 @@ mod macos_text {
     }
 
     impl CoreTextCache {
-        pub(super) fn new() -> Result<Self, RenderError> {
+        pub(crate) fn new() -> Result<Self, RenderError> {
             let _ = global_font_assets()?;
             Ok(Self {
                 fonts: HashMap::new(),
@@ -1739,6 +1755,34 @@ mod macos_text {
                 run_entries: 0,
                 run_bytes: 0,
                 tick: 0,
+            })
+        }
+
+        /// Rasterizes a tightly cropped color-independent `R8Unorm` alpha mask via CoreText
+        /// without inserting into the CPU RGBA8 run cache.
+        pub(crate) fn rasterize_alpha_mask(
+            &mut self,
+            bold: bool,
+            phys_size_tenths: u32,
+            text: &str,
+        ) -> Result<TextAlphaMaskRun, RenderError> {
+            let white = crate::render_target::ColorRgba::rgb(255, 255, 255);
+            let style = TextStyleKey {
+                phys_size_tenths,
+                bold,
+                color_rgba: pack_rgba(white),
+            };
+            let run = self.rasterize_text_run(style, white, text)?;
+            let alpha = run.rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+            Ok(TextAlphaMaskRun {
+                width: run.width,
+                height: run.height,
+                pad_x: run.pad_x,
+                baseline_from_top: run.baseline_from_top,
+                line_width: run.line_width,
+                ascent: run.ascent,
+                descent: run.descent,
+                alpha,
             })
         }
 

@@ -10,6 +10,7 @@ pub mod frame_pacing;
 pub mod headless;
 pub mod left_rail;
 pub mod live_data;
+pub mod metal_renderer;
 pub mod monitor_wire;
 pub mod mux_skin;
 pub mod palette;

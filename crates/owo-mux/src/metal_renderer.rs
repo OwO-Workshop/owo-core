@@ -1,0 +1,2808 @@
+//! Unified Apple Silicon Metal (`CAMetalLayer` + offscreen `MTLTexture`) GPU renderer for
+//! `owo-mux` (`OwO-Workshop/owo-core-v2#103`, `CHARTER.md` §§6, 9).
+//!
+//! Compiles a single embedded MSL shader library once per renderer with four instanced
+//! premultiplied-alpha pipelines targeting `MTLPixelFormatBGRA8Unorm` (80):
+//! 1. `SceneGlow`: analytical 3-stop radial falloff evaluated per-pixel in the fragment shader.
+//! 2. `SceneQuad`: analytical SDF rounded corners, crisp borders, outer outlines, TL/BR inset
+//!    bevels, hard pixel offset shadows, and smooth analytical soft drop shadows.
+//! 3. `SceneSprite`: nearest-neighbor pixel-art blits backed by a bounded `RGBA8Unorm` GPU
+//!    shelf atlas (plus a bounded LRU fallback for oversized sprites), supporting `flip_x`,
+//!    sub-rects, and color tint.
+//! 4. `SceneText`: `0xProto` CoreText tight-cropped `R8Unorm` alpha-mask GPU shelf atlas
+//!    (color-independent reuse, 4x smaller VRAM) with exact physical-pixel clipping.
+
+/// Read-only residency and frame telemetry snapshot exposed by [`MetalSceneRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetalRendererStats {
+    pub text_atlas_entries: usize,
+    pub text_atlas_resets: u64,
+    pub sprite_atlas_entries: usize,
+    pub sprite_atlas_resets: u64,
+    pub dedicated_sprite_entries: usize,
+    pub last_draw_calls: usize,
+    pub last_gpu_ms: Option<f32>,
+}
+
+/// GPU frame timing metrics returned by [`MetalSceneRenderer::render_to_offscreen_texture`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffscreenGpuTimings {
+    pub encode_submit_us: u64,
+    pub gpu_wait_us: u64,
+    pub gpu_hardware_ms: Option<f32>,
+    pub draw_calls: usize,
+}
+
+#[cfg(target_os = "macos")]
+mod macos_gpu {
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::ptr::NonNull;
+    use std::sync::{Arc, Weak};
+    use std::time::Instant;
+
+    use crate::raster::{CoreTextCache, MAX_PHYS_FONT_SIZE};
+    use crate::render_target::{
+        ActivationPolicy, ColorRgba, RenderBackendInfo, RenderError, RenderScene, RenderedFrame,
+        SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
+    };
+
+    use super::{MetalRendererStats, OffscreenGpuTimings};
+
+    /// `MTLPixelFormatR8Unorm` (alpha mask glyph atlas: 2048x2048 = 4 MiB).
+    const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
+    /// `MTLPixelFormatRGBA8Unorm` (pixel-art sprite atlas: 2048x2048 = 16 MiB).
+    const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
+    /// `MTLPixelFormatBGRA8Unorm` (native `CAMetalLayer` presentation format, zero CPU swizzle).
+    pub const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+
+    const MTL_TEXTURE_USAGE_SHADER_READ: usize = 0x0001;
+    const MTL_TEXTURE_USAGE_RENDER_TARGET: usize = 0x0004;
+    const MTL_STORAGE_MODE_SHARED: usize = 0;
+    const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
+    const MTL_LOAD_ACTION_CLEAR: usize = 2;
+    const MTL_STORE_ACTION_STORE: usize = 1;
+    const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
+    const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
+    const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
+    const MTL_BLEND_OPERATION_ADD: usize = 0;
+    const MTL_BLEND_FACTOR_ONE: usize = 1;
+    const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA: usize = 5;
+    const MTL_SAMPLER_FILTER_NEAREST: usize = 0;
+    const MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE: usize = 0;
+
+    /// Square dimension for both the `R8Unorm` glyph atlas (4 MiB) and `RGBA8Unorm` sprite atlas (16 MiB).
+    const ATLAS_DIM: u32 = 2048;
+    /// Gutter pixels between packed shelf tiles to prevent edge bleed.
+    const ATLAS_GUTTER: u32 = 1;
+    /// Maximum cached glyph entries before evicting and resetting the shelf atlas.
+    const MAX_TEXT_ATLAS_ENTRIES: usize = 2048;
+    /// Maximum cached sprite entries in the shelf atlas before reset.
+    const MAX_SPRITE_ATLAS_ENTRIES: usize = 1024;
+    /// Sprites larger than this threshold use the bounded dedicated `MTLTexture` LRU instead of the shelf atlas.
+    const MAX_SHELF_SPRITE_DIM: u32 = 512;
+    /// Bounded LRU capacity for oversized dedicated sprite textures.
+    const MAX_DEDICATED_SPRITE_TEXTURES: usize = 16;
+    /// Maximum in-flight command buffers retained for non-blocking `GPUStartTime`/`GPUEndTime` readback.
+    const MAX_PENDING_CMD_BUFS: usize = 4;
+    /// Metal buffer offset alignment (256 bytes satisfies both Apple Silicon and Intel `constant`/`device` rules).
+    const BUFFER_OFFSET_ALIGN: usize = 256;
+
+    const SCENE_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct FrameUniforms {
+    float2 viewport_size;
+    float2 inv_viewport;
+};
+
+struct GlowInstance {
+    float4 center_rad;
+    float4 inner_color;
+    float4 mid_color;
+    float4 outer_color;
+};
+
+struct QuadInstance {
+    float4 bounds;
+    float4 rect;
+    float4 geom;
+    float4 shadow;
+    float4 shadow_extra;
+    float4 fill_color;
+    float4 border_color;
+    float4 outer_outline_color;
+    float4 bevel_tl_color;
+    float4 bevel_br_color;
+    float4 soft_shadow_color;
+};
+
+struct SpriteInstance {
+    float4 dst_rect;
+    float4 uv_rect;
+    float4 uv_clamp;
+    float4 tint;
+};
+
+struct TextInstance {
+    float4 dst_rect;
+    float4 uv_rect;
+    float4 color;
+};
+
+constant float2 UNIT_QUAD[6] = {
+    float2(0.0, 0.0),
+    float2(1.0, 0.0),
+    float2(0.0, 1.0),
+    float2(1.0, 0.0),
+    float2(1.0, 1.0),
+    float2(0.0, 1.0)
+};
+
+inline float4 px_to_clip(float2 px, constant FrameUniforms& u) {
+    return float4(px.x * u.inv_viewport.x - 1.0, 1.0 - px.y * u.inv_viewport.y, 0.0, 1.0);
+}
+
+inline float4 over_straight(float4 dst_pm, float4 src) {
+    if (src.a <= 0.0) {
+        return dst_pm;
+    }
+    float a = clamp(src.a, 0.0, 1.0);
+    float4 src_pm = float4(src.rgb * a, a);
+    return src_pm + dst_pm * (1.0 - a);
+}
+
+inline float sd_rounded_box(float2 p, float2 half_size, float r) {
+    float rr = min(r, min(half_size.x, half_size.y));
+    float2 q = abs(p) - (half_size - float2(rr));
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rr;
+}
+
+// --- 1. Analytical Radial Glow ---
+
+struct GlowOut {
+    float4 position [[position]];
+    float4 center_rad [[flat]];
+    float4 inner_color [[flat]];
+    float4 mid_color [[flat]];
+    float4 outer_color [[flat]];
+};
+
+vertex GlowOut glow_vert(
+    constant FrameUniforms& u [[buffer(0)]],
+    const device GlowInstance* instances [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    GlowInstance inst = instances[iid];
+    float2 c = inst.center_rad.xy;
+    float rad = inst.center_rad.z;
+    float2 corner = UNIT_QUAD[vid];
+    float2 px = mix(c - float2(rad), c + float2(rad), corner);
+    GlowOut out;
+    out.position = px_to_clip(px, u);
+    out.center_rad = inst.center_rad;
+    out.inner_color = inst.inner_color;
+    out.mid_color = inst.mid_color;
+    out.outer_color = inst.outer_color;
+    return out;
+}
+
+fragment float4 glow_frag(GlowOut in [[stage_in]]) {
+    float rad = in.center_rad.z;
+    if (rad <= 0.0) {
+        discard_fragment();
+    }
+    float dist = length(in.position.xy - in.center_rad.xy);
+    if (dist >= rad) {
+        discard_fragment();
+    }
+    float t = clamp(dist / rad, 0.0, 1.0);
+    float4 col = (t < 0.5)
+        ? mix(in.inner_color, in.mid_color, t * 2.0)
+        : mix(in.mid_color, in.outer_color, (t - 0.5) * 2.0);
+    if (col.a <= 0.0001) {
+        discard_fragment();
+    }
+    return float4(col.rgb * col.a, col.a);
+}
+
+// --- 2. Analytical SDF Quad (rounded corners, border, outline, bevels, hard+soft shadows) ---
+
+struct QuadOut {
+    float4 position [[position]];
+    uint instance_idx [[flat]];
+};
+
+vertex QuadOut quad_vert(
+    constant FrameUniforms& u [[buffer(0)]],
+    const device QuadInstance* instances [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    QuadInstance inst = instances[iid];
+    float2 px = mix(inst.bounds.xy, inst.bounds.zw, UNIT_QUAD[vid]);
+    QuadOut out;
+    out.position = px_to_clip(px, u);
+    out.instance_idx = iid;
+    return out;
+}
+
+fragment float4 quad_frag(
+    QuadOut in [[stage_in]],
+    const device QuadInstance* instances [[buffer(1)]]
+) {
+    QuadInstance inst = instances[in.instance_idx];
+    float2 p = in.position.xy;
+    float qx0 = inst.rect.x;
+    float qy0 = inst.rect.y;
+    float qx1 = inst.rect.z;
+    float qy1 = inst.rect.w;
+    float2 center = 0.5 * (inst.rect.xy + inst.rect.zw);
+    float2 half_size = 0.5 * (inst.rect.zw - inst.rect.xy);
+
+    float r = min(inst.geom.x, min(half_size.x, half_size.y));
+    float bw = inst.geom.y;
+    float ow = inst.geom.z;
+    float bevel_px = inst.geom.w;
+
+    float sdx = inst.shadow.x;
+    float sdy = inst.shadow.y;
+    float hard_alpha = inst.shadow.z;
+    float soft_blur = inst.shadow.w;
+    float soft_y_off = inst.shadow_extra.x;
+
+    bool inside_rect = (p.x >= qx0 && p.x < qx1 && p.y >= qy0 && p.y < qy1);
+    bool opaque_square = (inst.fill_color.a >= 0.999 && r <= 0.0);
+
+    float4 acc = float4(0.0);
+
+    // 1. Soft diffused drop shadow
+    if (soft_blur > 0.0 && inst.soft_shadow_color.a > 0.0 && !(opaque_square && inside_rect)) {
+        float2 scenter = center + float2(0.0, soft_y_off);
+        float d_soft = sd_rounded_box(p - scenter, half_size, r);
+        float max_pad = max(soft_blur * 0.55, 1.0);
+        if (d_soft < max_pad) {
+            float t = clamp(d_soft / max_pad, 0.0, 1.0);
+            float one_minus = 1.0 - t;
+            float falloff = one_minus * one_minus * (1.0 - 0.35 * t);
+            float a = inst.soft_shadow_color.a * 0.52 * falloff;
+            acc = over_straight(acc, float4(inst.soft_shadow_color.rgb, a));
+        }
+    }
+
+    // 2. Hard pixel offset shadow
+    if (hard_alpha > 0.0 && (sdx != 0.0 || sdy != 0.0) && !(opaque_square && inside_rect)) {
+        if (p.x >= qx0 + sdx && p.x < qx1 + sdx && p.y >= qy0 + sdy && p.y < qy1 + sdy) {
+            acc = over_straight(acc, float4(0.0, 0.0, 0.0, hard_alpha));
+        }
+    }
+
+    // 3. Outer outline
+    if (ow > 0.0 && inst.outer_outline_color.a > 0.0 && !inside_rect) {
+        if (p.x >= qx0 - ow && p.x < qx1 + ow && p.y >= qy0 - ow && p.y < qy1 + ow) {
+            acc = over_straight(acc, inst.outer_outline_color);
+        }
+    }
+
+    // 4. Fill
+    float outer_cov = 0.0;
+    if (r > 0.0) {
+        float d_out = sd_rounded_box(p - center, half_size, r);
+        outer_cov = clamp(0.5 - d_out, 0.0, 1.0);
+        if (inst.fill_color.a > 0.0 && outer_cov > 0.0) {
+            acc = over_straight(acc, float4(inst.fill_color.rgb, inst.fill_color.a * outer_cov));
+        }
+    } else if (inst.fill_color.a > 0.0 && inside_rect) {
+        acc = over_straight(acc, inst.fill_color);
+    }
+
+    // 5. Border
+    if (bw > 0.0 && inst.border_color.a > 0.0) {
+        if (r > 0.0) {
+            float2 inner_hs = half_size - float2(bw);
+            float inner_cov = (inner_hs.x > 0.0 && inner_hs.y > 0.0)
+                ? clamp(0.5 - sd_rounded_box(p - center, inner_hs, max(r - bw, 0.0)), 0.0, 1.0)
+                : 0.0;
+            float b_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
+            if (b_cov > 0.0) {
+                acc = over_straight(acc, float4(inst.border_color.rgb, inst.border_color.a * b_cov));
+            }
+        } else if (inside_rect && (p.x < qx0 + bw || p.x >= qx1 - bw || p.y < qy0 + bw || p.y >= qy1 - bw)) {
+            acc = over_straight(acc, inst.border_color);
+        }
+    }
+
+    // 6. Inset top-left and bottom-right bevel strips
+    if (bevel_px > 0.0 && (inst.bevel_tl_color.a > 0.0 || inst.bevel_br_color.a > 0.0)) {
+        float ix0 = qx0 + bw;
+        float iy0 = qy0 + bw;
+        float ix1 = qx1 - bw;
+        float iy1 = qy1 - bw;
+        if (ix1 > ix0 && iy1 > iy0 && p.x >= ix0 && p.x < ix1 && p.y >= iy0 && p.y < iy1) {
+            float bx = min(bevel_px, floor((ix1 - ix0) * 0.5));
+            float by = min(bevel_px, floor((iy1 - iy0) * 0.5));
+            if (bx > 0.0 && by > 0.0) {
+                if (inst.bevel_tl_color.a > 0.0 && (p.y < iy0 + by || p.x < ix0 + bx)) {
+                    acc = over_straight(acc, inst.bevel_tl_color);
+                }
+                if (inst.bevel_br_color.a > 0.0 && (p.y >= iy1 - by || p.x >= ix1 - bx)) {
+                    acc = over_straight(acc, inst.bevel_br_color);
+                }
+            }
+        }
+    }
+
+    if (acc.a <= 0.0001) {
+        discard_fragment();
+    }
+    return acc;
+}
+
+// --- 3. Nearest-Neighbor Pixel-Art Sprite ---
+
+struct SpriteOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 uv_clamp [[flat]];
+    float4 tint [[flat]];
+};
+
+vertex SpriteOut sprite_vert(
+    constant FrameUniforms& u [[buffer(0)]],
+    const device SpriteInstance* instances [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    SpriteInstance inst = instances[iid];
+    float2 corner = UNIT_QUAD[vid];
+    float2 px = mix(inst.dst_rect.xy, inst.dst_rect.zw, corner);
+    SpriteOut out;
+    out.position = px_to_clip(px, u);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.uv_clamp = inst.uv_clamp;
+    out.tint = inst.tint;
+    return out;
+}
+
+fragment float4 sprite_frag(
+    SpriteOut in [[stage_in]],
+    texture2d<float> sprite_tex [[texture(0)]],
+    sampler nearest_sampler [[sampler(0)]]
+) {
+    float2 uv = clamp(in.uv, in.uv_clamp.xy, in.uv_clamp.zw);
+    float4 texel = sprite_tex.sample(nearest_sampler, uv);
+    float4 tinted = texel * in.tint;
+    if (tinted.a <= 0.0001) {
+        discard_fragment();
+    }
+    return float4(tinted.rgb * tinted.a, tinted.a);
+}
+
+// --- 4. CoreText R8Unorm Alpha-Mask Glyph Run ---
+
+struct TextOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color [[flat]];
+};
+
+vertex TextOut text_vert(
+    constant FrameUniforms& u [[buffer(0)]],
+    const device TextInstance* instances [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    TextInstance inst = instances[iid];
+    float2 corner = UNIT_QUAD[vid];
+    float2 px = mix(inst.dst_rect.xy, inst.dst_rect.zw, corner);
+    TextOut out;
+    out.position = px_to_clip(px, u);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.color = inst.color;
+    return out;
+}
+
+fragment float4 text_frag(
+    TextOut in [[stage_in]],
+    texture2d<float> text_atlas [[texture(0)]],
+    sampler nearest_sampler [[sampler(0)]]
+) {
+    float mask = text_atlas.sample(nearest_sampler, in.uv).r;
+    float a = in.color.a * mask;
+    if (a <= 0.0001) {
+        discard_fragment();
+    }
+    return float4(in.color.rgb * a, a);
+}
+"#;
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct FrameUniforms {
+        viewport_size: [f32; 2],
+        inv_viewport: [f32; 2],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct GlowInstance {
+        center_rad: [f32; 4],
+        inner_color: [f32; 4],
+        mid_color: [f32; 4],
+        outer_color: [f32; 4],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct QuadInstance {
+        bounds: [f32; 4],
+        rect: [f32; 4],
+        geom: [f32; 4],
+        shadow: [f32; 4],
+        shadow_extra: [f32; 4],
+        fill_color: [f32; 4],
+        border_color: [f32; 4],
+        outer_outline_color: [f32; 4],
+        bevel_tl_color: [f32; 4],
+        bevel_br_color: [f32; 4],
+        soft_shadow_color: [f32; 4],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct SpriteInstance {
+        dst_rect: [f32; 4],
+        uv_rect: [f32; 4],
+        uv_clamp: [f32; 4],
+        tint: [f32; 4],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct TextInstance {
+        dst_rect: [f32; 4],
+        uv_rect: [f32; 4],
+        color: [f32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlClearColor {
+        red: f64,
+        green: f64,
+        blue: f64,
+        alpha: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlViewport {
+        origin_x: f64,
+        origin_y: f64,
+        width: f64,
+        height: f64,
+        znear: f64,
+        zfar: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlOrigin {
+        x: usize,
+        y: usize,
+        z: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlSize {
+        width: usize,
+        height: usize,
+        depth: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlRegion {
+        origin: MtlOrigin,
+        size: MtlSize,
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_autoreleasePoolPush() -> Option<NonNull<c_void>>;
+        fn objc_autoreleasePoolPop(pool: NonNull<c_void>);
+        fn objc_retain(obj: NonNull<c_void>) -> Option<NonNull<c_void>>;
+        fn objc_release(obj: NonNull<c_void>);
+        fn objc_getClass(name: *const c_char) -> Option<NonNull<c_void>>;
+        fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> Option<NonNull<c_void>>;
+    }
+
+    macro_rules! msg_send {
+        ($target:expr, $sel:expr $(, ($arg:expr, $arg_ty:ty))* => $ret:ty) => {{
+            let f: unsafe extern "C" fn(
+                NonNull<c_void>,
+                NonNull<c_void>
+                $(, $arg_ty)*
+            ) -> $ret = std::mem::transmute(objc_msgSend as *const c_void);
+            f($target, $sel $(, $arg)*)
+        }};
+    }
+
+    struct AutoreleasePool {
+        token: Option<NonNull<c_void>>,
+    }
+
+    impl AutoreleasePool {
+        fn push() -> Self {
+            // SAFETY: Paired with `objc_autoreleasePoolPop` on drop in LIFO order.
+            Self {
+                token: unsafe { objc_autoreleasePoolPush() },
+            }
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            if let Some(token) = self.token.take() {
+                // SAFETY: `token` came from `objc_autoreleasePoolPush` on this thread.
+                unsafe { objc_autoreleasePoolPop(token) };
+            }
+        }
+    }
+
+    struct OwnedObjc {
+        ptr: NonNull<c_void>,
+    }
+
+    impl OwnedObjc {
+        const fn from_owned(ptr: NonNull<c_void>) -> Self {
+            Self { ptr }
+        }
+
+        fn retain(ptr: NonNull<c_void>) -> Option<Self> {
+            // SAFETY: Valid ObjC object pointer; increments retain count by +1.
+            unsafe { objc_retain(ptr) }.map(Self::from_owned)
+        }
+
+        const fn as_non_null(&self) -> NonNull<c_void> {
+            self.ptr
+        }
+    }
+
+    impl Drop for OwnedObjc {
+        fn drop(&mut self) {
+            // SAFETY: Releases owned +1 ObjC object once.
+            unsafe { objc_release(self.ptr) };
+        }
+    }
+
+    // SAFETY: Metal devices, command queues, pipelines, textures, samplers, and command buffers
+    // are documented by Apple as thread-safe to move across threads.
+    unsafe impl Send for OwnedObjc {}
+
+    /// RAII guard guaranteeing `-[MTLRenderCommandEncoder endEncoding]` runs even on early error.
+    struct RenderEncoderGuard {
+        encoder: NonNull<c_void>,
+        sel_end: NonNull<c_void>,
+        ended: bool,
+    }
+
+    impl RenderEncoderGuard {
+        const fn new(encoder: NonNull<c_void>, sel_end: NonNull<c_void>) -> Self {
+            Self {
+                encoder,
+                sel_end,
+                ended: false,
+            }
+        }
+
+        const fn as_non_null(&self) -> NonNull<c_void> {
+            self.encoder
+        }
+
+        fn finish(mut self) {
+            // SAFETY: Ends encoding exactly once while encoder is active.
+            unsafe { msg_send!(self.encoder, self.sel_end => ()) };
+            self.ended = true;
+        }
+    }
+
+    impl Drop for RenderEncoderGuard {
+        fn drop(&mut self) {
+            if !self.ended {
+                // SAFETY: Guarantees Metal never deallocates an active un-ended command encoder.
+                unsafe { msg_send!(self.encoder, self.sel_end => ()) };
+                self.ended = true;
+            }
+        }
+    }
+
+    fn get_class(name: &CStr) -> Result<NonNull<c_void>, RenderError> {
+        // SAFETY: Valid NUL-terminated C string.
+        unsafe { objc_getClass(name.as_ptr()) }.ok_or_else(|| {
+            RenderError::MetalUnavailable(format!(
+                "Objective-C class '{}' not found",
+                name.to_string_lossy()
+            ))
+        })
+    }
+
+    fn get_sel(name: &CStr) -> Result<NonNull<c_void>, RenderError> {
+        // SAFETY: Valid NUL-terminated C string.
+        unsafe { sel_registerName(name.as_ptr()) }.ok_or_else(|| {
+            RenderError::MetalUnavailable(format!(
+                "Objective-C selector '{}' registration failed",
+                name.to_string_lossy()
+            ))
+        })
+    }
+
+    fn nsstring_to_rust(ns_str: NonNull<c_void>) -> Result<String, RenderError> {
+        let sel_utf8 = get_sel(c"UTF8String")?;
+        // SAFETY: `ns_str` is a valid `NSString*`.
+        let c_ptr = unsafe { msg_send!(ns_str, sel_utf8 => *const c_char) };
+        if c_ptr.is_null() {
+            return Ok(String::new());
+        }
+        // SAFETY: `UTF8String` returns NUL-terminated UTF-8 alive for the autorelease pool.
+        Ok(unsafe { CStr::from_ptr(c_ptr) }
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    fn rust_to_nsstring(text: &str) -> Result<NonNull<c_void>, RenderError> {
+        let c_text = CString::new(text).map_err(|_| {
+            RenderError::ShaderCompilation("string contains interior NUL byte".into())
+        })?;
+        let cls = get_class(c"NSString")?;
+        let sel = get_sel(c"stringWithUTF8String:")?;
+        // SAFETY: `cls` is `NSString`, `c_text` is valid NUL-terminated UTF-8.
+        unsafe { msg_send!(cls, sel, (c_text.as_ptr(), *const c_char) => Option<NonNull<c_void>>) }
+            .ok_or_else(|| {
+                RenderError::MetalUnavailable("NSString stringWithUTF8String: returned nil".into())
+            })
+    }
+
+    fn describe_nserror(err: Option<NonNull<c_void>>) -> String {
+        let Some(err_ptr) = err else {
+            return "unknown Metal error".to_owned();
+        };
+        let Ok(sel_desc) = get_sel(c"localizedDescription") else {
+            return "unknown Metal error".to_owned();
+        };
+        // SAFETY: `err_ptr` is an `NSError*` returned by Metal.
+        let desc = unsafe { msg_send!(err_ptr, sel_desc => Option<NonNull<c_void>>) };
+        desc.and_then(|ns| nsstring_to_rust(ns).ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown Metal error".to_owned())
+    }
+
+    /// Cached ObjC classes and selectors resolved once at renderer initialization so hot frames
+    /// perform zero `objc_getClass` / `sel_registerName` lookups.
+    struct MetalSelectors {
+        pass_desc_cls: NonNull<c_void>,
+        sel_pass_desc: NonNull<c_void>,
+        sel_color_atts: NonNull<c_void>,
+        sel_subscript: NonNull<c_void>,
+        sel_set_tex: NonNull<c_void>,
+        sel_set_load: NonNull<c_void>,
+        sel_set_store: NonNull<c_void>,
+        sel_set_clear: NonNull<c_void>,
+        sel_cmd_buf: NonNull<c_void>,
+        sel_encoder: NonNull<c_void>,
+        sel_set_viewport: NonNull<c_void>,
+        sel_set_pso: NonNull<c_void>,
+        sel_set_vbuf: NonNull<c_void>,
+        sel_set_fbuf: NonNull<c_void>,
+        sel_set_ftex: NonNull<c_void>,
+        sel_set_fsamp: NonNull<c_void>,
+        sel_draw_instanced: NonNull<c_void>,
+        sel_end: NonNull<c_void>,
+        sel_present: NonNull<c_void>,
+        sel_commit: NonNull<c_void>,
+        sel_wait: NonNull<c_void>,
+        sel_status: NonNull<c_void>,
+        sel_error: NonNull<c_void>,
+        sel_gpu_start: NonNull<c_void>,
+        sel_gpu_end: NonNull<c_void>,
+        sel_next_drawable: NonNull<c_void>,
+        sel_drawable_texture: NonNull<c_void>,
+        sel_new_buf: NonNull<c_void>,
+        sel_replace_region: NonNull<c_void>,
+        sel_get_bytes: NonNull<c_void>,
+    }
+
+    // SAFETY: Objective-C Class and SEL pointers are immutable process-global runtime identifiers.
+    unsafe impl Send for MetalSelectors {}
+
+    impl MetalSelectors {
+        fn resolve() -> Result<Self, RenderError> {
+            Ok(Self {
+                pass_desc_cls: get_class(c"MTLRenderPassDescriptor")?,
+                sel_pass_desc: get_sel(c"renderPassDescriptor")?,
+                sel_color_atts: get_sel(c"colorAttachments")?,
+                sel_subscript: get_sel(c"objectAtIndexedSubscript:")?,
+                sel_set_tex: get_sel(c"setTexture:")?,
+                sel_set_load: get_sel(c"setLoadAction:")?,
+                sel_set_store: get_sel(c"setStoreAction:")?,
+                sel_set_clear: get_sel(c"setClearColor:")?,
+                sel_cmd_buf: get_sel(c"commandBuffer")?,
+                sel_encoder: get_sel(c"renderCommandEncoderWithDescriptor:")?,
+                sel_set_viewport: get_sel(c"setViewport:")?,
+                sel_set_pso: get_sel(c"setRenderPipelineState:")?,
+                sel_set_vbuf: get_sel(c"setVertexBuffer:offset:atIndex:")?,
+                sel_set_fbuf: get_sel(c"setFragmentBuffer:offset:atIndex:")?,
+                sel_set_ftex: get_sel(c"setFragmentTexture:atIndex:")?,
+                sel_set_fsamp: get_sel(c"setFragmentSamplerState:atIndex:")?,
+                sel_draw_instanced: get_sel(
+                    c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+                )?,
+                sel_end: get_sel(c"endEncoding")?,
+                sel_present: get_sel(c"presentDrawable:")?,
+                sel_commit: get_sel(c"commit")?,
+                sel_wait: get_sel(c"waitUntilCompleted")?,
+                sel_status: get_sel(c"status")?,
+                sel_error: get_sel(c"error")?,
+                sel_gpu_start: get_sel(c"GPUStartTime")?,
+                sel_gpu_end: get_sel(c"GPUEndTime")?,
+                sel_next_drawable: get_sel(c"nextDrawable")?,
+                sel_drawable_texture: get_sel(c"texture")?,
+                sel_new_buf: get_sel(c"newBufferWithBytes:length:options:")?,
+                sel_replace_region: get_sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")?,
+                sel_get_bytes: get_sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")?,
+            })
+        }
+    }
+
+    /// Bounded 2D shelf atlas allocator with 1px gutters.
+    #[derive(Debug, Clone)]
+    struct ShelfPacker {
+        width: u32,
+        height: u32,
+        gutter: u32,
+        cursor_x: u32,
+        cursor_y: u32,
+        shelf_height: u32,
+    }
+
+    impl ShelfPacker {
+        const fn new(width: u32, height: u32, gutter: u32) -> Self {
+            Self {
+                width,
+                height,
+                gutter,
+                cursor_x: 0,
+                cursor_y: 0,
+                shelf_height: 0,
+            }
+        }
+
+        fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+            if w == 0 || h == 0 || w > self.width || h > self.height {
+                return None;
+            }
+            if self.cursor_x.saturating_add(w) > self.width {
+                self.cursor_y = self
+                    .cursor_y
+                    .saturating_add(self.shelf_height)
+                    .saturating_add(self.gutter);
+                self.cursor_x = 0;
+                self.shelf_height = 0;
+            }
+            if self.cursor_y.saturating_add(h) > self.height {
+                return None;
+            }
+            let pos = (self.cursor_x, self.cursor_y);
+            self.cursor_x = self.cursor_x.saturating_add(w).saturating_add(self.gutter);
+            if h > self.shelf_height {
+                self.shelf_height = h;
+            }
+            Some(pos)
+        }
+
+        fn reset(&mut self) {
+            self.cursor_x = 0;
+            self.cursor_y = 0;
+            self.shelf_height = 0;
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct TextMaskStyleKey {
+        phys_size_tenths: u32,
+        bold: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct CachedGlyphTile {
+        atlas_x: u32,
+        atlas_y: u32,
+        width: u32,
+        height: u32,
+        pad_x: i32,
+        baseline_from_top: i32,
+        line_width: f64,
+        ascent: f64,
+        descent: f64,
+    }
+
+    struct TextGlyphAtlas {
+        texture: OwnedObjc,
+        packer: ShelfPacker,
+        coretext: CoreTextCache,
+        entries: HashMap<TextMaskStyleKey, HashMap<String, CachedGlyphTile>>,
+        entry_count: usize,
+        resets: u64,
+    }
+
+    impl TextGlyphAtlas {
+        fn new(device: NonNull<c_void>) -> Result<Self, RenderError> {
+            let texture = create_2d_texture(
+                device,
+                MTL_PIXEL_FORMAT_R8_UNORM,
+                ATLAS_DIM,
+                ATLAS_DIM,
+                MTL_TEXTURE_USAGE_SHADER_READ,
+            )?;
+            let coretext = CoreTextCache::new()?;
+            Ok(Self {
+                texture,
+                packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER),
+                coretext,
+                entries: HashMap::new(),
+                entry_count: 0,
+                resets: 0,
+            })
+        }
+
+        fn reset(&mut self) {
+            self.entries.clear();
+            self.entry_count = 0;
+            self.packer.reset();
+            self.resets = self.resets.saturating_add(1);
+        }
+
+        /// Looks up or rasterizes and uploads a text run. Returns `(tile, did_reset_atlas)`.
+        fn get_or_upload(
+            &mut self,
+            style: TextMaskStyleKey,
+            text: &str,
+            sel_replace_region: NonNull<c_void>,
+            on_before_reset: &mut impl FnMut(),
+        ) -> Result<(CachedGlyphTile, bool), RenderError> {
+            if let Some(tile) = self.entries.get(&style).and_then(|m| m.get(text)).copied() {
+                return Ok((tile, false));
+            }
+
+            let mask =
+                self.coretext
+                    .rasterize_alpha_mask(style.bold, style.phys_size_tenths, text)?;
+            if mask.width == 0 || mask.height == 0 {
+                let empty_tile = CachedGlyphTile {
+                    atlas_x: 0,
+                    atlas_y: 0,
+                    width: 0,
+                    height: 0,
+                    pad_x: mask.pad_x,
+                    baseline_from_top: mask.baseline_from_top,
+                    line_width: mask.line_width,
+                    ascent: mask.ascent,
+                    descent: mask.descent,
+                };
+                if self.entry_count >= MAX_TEXT_ATLAS_ENTRIES {
+                    on_before_reset();
+                    self.reset();
+                    self.entries
+                        .entry(style)
+                        .or_default()
+                        .insert(text.to_owned(), empty_tile);
+                    self.entry_count = 1;
+                    return Ok((empty_tile, true));
+                }
+                self.entries
+                    .entry(style)
+                    .or_default()
+                    .insert(text.to_owned(), empty_tile);
+                self.entry_count = self.entry_count.saturating_add(1);
+                return Ok((empty_tile, false));
+            }
+
+            let upload_w = mask.width.min(ATLAS_DIM);
+            let upload_h = mask.height.min(ATLAS_DIM);
+            let mut did_reset = false;
+            let pos = if self.entry_count >= MAX_TEXT_ATLAS_ENTRIES {
+                on_before_reset();
+                self.reset();
+                did_reset = true;
+                self.packer.allocate(upload_w, upload_h)
+            } else if let Some(p) = self.packer.allocate(upload_w, upload_h) {
+                Some(p)
+            } else {
+                on_before_reset();
+                self.reset();
+                did_reset = true;
+                self.packer.allocate(upload_w, upload_h)
+            };
+
+            let Some((atlas_x, atlas_y)) = pos else {
+                return Err(RenderError::CommandExecution(format!(
+                    "glyph tile {upload_w}x{upload_h} exceeds {ATLAS_DIM}x{ATLAS_DIM} atlas"
+                )));
+            };
+
+            upload_texture_region(
+                self.texture.as_non_null(),
+                sel_replace_region,
+                TextureUploadRect {
+                    x: atlas_x,
+                    y: atlas_y,
+                    width: upload_w,
+                    height: upload_h,
+                },
+                &mask.alpha,
+                mask.width as usize,
+            );
+
+            let tile = CachedGlyphTile {
+                atlas_x,
+                atlas_y,
+                width: upload_w,
+                height: upload_h,
+                pad_x: mask.pad_x,
+                baseline_from_top: mask.baseline_from_top,
+                line_width: mask.line_width,
+                ascent: mask.ascent,
+                descent: mask.descent,
+            };
+            self.entries
+                .entry(style)
+                .or_default()
+                .insert(text.to_owned(), tile);
+            self.entry_count = self.entry_count.saturating_add(1);
+            Ok((tile, did_reset))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct SpriteContentKey {
+        tex_w: u32,
+        tex_h: u32,
+        byte_len: usize,
+        hash: u64,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct CachedSpriteTile {
+        atlas_x: u32,
+        atlas_y: u32,
+        tex_w: u32,
+        tex_h: u32,
+    }
+
+    struct FastArcSpriteHit {
+        weak: Weak<Vec<u8>>,
+        tile: CachedSpriteTile,
+    }
+
+    struct DedicatedSpriteEntry {
+        texture: OwnedObjc,
+        last_used: u64,
+    }
+
+    enum ResolvedSprite {
+        Atlas(CachedSpriteTile),
+        Dedicated(SpriteContentKey),
+    }
+
+    struct SpriteTextureCache {
+        atlas: OwnedObjc,
+        packer: ShelfPacker,
+        ptr_cache: HashMap<usize, FastArcSpriteHit>,
+        content_cache: HashMap<SpriteContentKey, CachedSpriteTile>,
+        dedicated: HashMap<SpriteContentKey, DedicatedSpriteEntry>,
+        tick: u64,
+        resets: u64,
+    }
+
+    impl SpriteTextureCache {
+        fn new(device: NonNull<c_void>) -> Result<Self, RenderError> {
+            let atlas = create_2d_texture(
+                device,
+                MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                ATLAS_DIM,
+                ATLAS_DIM,
+                MTL_TEXTURE_USAGE_SHADER_READ,
+            )?;
+            Ok(Self {
+                atlas,
+                packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER),
+                ptr_cache: HashMap::new(),
+                content_cache: HashMap::new(),
+                dedicated: HashMap::new(),
+                tick: 0,
+                resets: 0,
+            })
+        }
+
+        fn reset_atlas(&mut self) {
+            self.ptr_cache.clear();
+            self.content_cache.clear();
+            self.packer.reset();
+            self.resets = self.resets.saturating_add(1);
+        }
+
+        fn insert_ptr_hit(
+            &mut self,
+            ptr_key: usize,
+            pixels: &Arc<Vec<u8>>,
+            tile: CachedSpriteTile,
+        ) {
+            if self.ptr_cache.len() >= MAX_SPRITE_ATLAS_ENTRIES * 2 {
+                self.ptr_cache.retain(|_, v| v.weak.strong_count() > 0);
+                if self.ptr_cache.len() >= MAX_SPRITE_ATLAS_ENTRIES * 2 {
+                    self.ptr_cache.clear();
+                }
+            }
+            self.ptr_cache.insert(
+                ptr_key,
+                FastArcSpriteHit {
+                    weak: Arc::downgrade(pixels),
+                    tile,
+                },
+            );
+        }
+
+        fn resolve_or_upload(
+            &mut self,
+            device: NonNull<c_void>,
+            sel_replace_region: NonNull<c_void>,
+            sprite: &SceneSprite,
+            on_before_reset: &mut impl FnMut(),
+        ) -> Result<(ResolvedSprite, bool), RenderError> {
+            let ptr_key = Arc::as_ptr(&sprite.rgba_pixels) as usize;
+            if let Some(hit) = self.ptr_cache.get(&ptr_key) {
+                if hit.weak.strong_count() > 0
+                    && hit.weak.as_ptr() as usize == ptr_key
+                    && hit.tile.tex_w == sprite.tex_w
+                    && hit.tile.tex_h == sprite.tex_h
+                {
+                    return Ok((ResolvedSprite::Atlas(hit.tile), false));
+                }
+            }
+
+            let expected_len = (sprite.tex_w as usize)
+                .saturating_mul(sprite.tex_h as usize)
+                .saturating_mul(4);
+            let pixels = &sprite.rgba_pixels[..expected_len];
+            let content_key = SpriteContentKey {
+                tex_w: sprite.tex_w,
+                tex_h: sprite.tex_h,
+                byte_len: expected_len,
+                hash: fnv1a_64_fast(pixels),
+            };
+
+            if sprite.tex_w <= MAX_SHELF_SPRITE_DIM && sprite.tex_h <= MAX_SHELF_SPRITE_DIM {
+                if let Some(&tile) = self.content_cache.get(&content_key) {
+                    self.insert_ptr_hit(ptr_key, &sprite.rgba_pixels, tile);
+                    return Ok((ResolvedSprite::Atlas(tile), false));
+                }
+
+                let mut did_reset = false;
+                let pos = if self.content_cache.len() >= MAX_SPRITE_ATLAS_ENTRIES {
+                    on_before_reset();
+                    self.reset_atlas();
+                    did_reset = true;
+                    self.packer.allocate(sprite.tex_w, sprite.tex_h)
+                } else if let Some(p) = self.packer.allocate(sprite.tex_w, sprite.tex_h) {
+                    Some(p)
+                } else {
+                    on_before_reset();
+                    self.reset_atlas();
+                    did_reset = true;
+                    self.packer.allocate(sprite.tex_w, sprite.tex_h)
+                };
+
+                let Some((atlas_x, atlas_y)) = pos else {
+                    return Err(RenderError::CommandExecution(format!(
+                        "sprite {}x{} exceeds {}x{} atlas",
+                        sprite.tex_w, sprite.tex_h, ATLAS_DIM, ATLAS_DIM
+                    )));
+                };
+
+                upload_texture_region(
+                    self.atlas.as_non_null(),
+                    sel_replace_region,
+                    TextureUploadRect {
+                        x: atlas_x,
+                        y: atlas_y,
+                        width: sprite.tex_w,
+                        height: sprite.tex_h,
+                    },
+                    pixels,
+                    (sprite.tex_w as usize) * 4,
+                );
+
+                let tile = CachedSpriteTile {
+                    atlas_x,
+                    atlas_y,
+                    tex_w: sprite.tex_w,
+                    tex_h: sprite.tex_h,
+                };
+                self.content_cache.insert(content_key, tile);
+                self.insert_ptr_hit(ptr_key, &sprite.rgba_pixels, tile);
+                return Ok((ResolvedSprite::Atlas(tile), did_reset));
+            }
+
+            // Oversized sprite (>512px): use bounded LRU dedicated `MTLTexture`.
+            self.tick = self.tick.wrapping_add(1);
+            let tick = self.tick;
+            if let Some(entry) = self.dedicated.get_mut(&content_key) {
+                entry.last_used = tick;
+                return Ok((ResolvedSprite::Dedicated(content_key), false));
+            }
+
+            while self.dedicated.len() >= MAX_DEDICATED_SPRITE_TEXTURES {
+                let Some(lru) = self
+                    .dedicated
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.dedicated.remove(&lru);
+            }
+
+            let tex = create_2d_texture(
+                device,
+                MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                sprite.tex_w,
+                sprite.tex_h,
+                MTL_TEXTURE_USAGE_SHADER_READ,
+            )?;
+            upload_texture_region(
+                tex.as_non_null(),
+                sel_replace_region,
+                TextureUploadRect {
+                    x: 0,
+                    y: 0,
+                    width: sprite.tex_w,
+                    height: sprite.tex_h,
+                },
+                pixels,
+                (sprite.tex_w as usize) * 4,
+            );
+            self.dedicated.insert(
+                content_key,
+                DedicatedSpriteEntry {
+                    texture: tex,
+                    last_used: tick,
+                },
+            );
+            Ok((ResolvedSprite::Dedicated(content_key), false))
+        }
+    }
+
+    enum DrawBatch {
+        Glows { base: usize, count: usize },
+        Quads { base: usize, count: usize },
+        AtlasSprites { base: usize, count: usize },
+        DedicatedSprite { base: usize, key: SpriteContentKey },
+        Texts { base: usize, count: usize },
+    }
+
+    struct PreparedFrame {
+        glows: Vec<GlowInstance>,
+        quads: Vec<QuadInstance>,
+        sprites: Vec<SpriteInstance>,
+        texts: Vec<TextInstance>,
+        batches: Vec<DrawBatch>,
+        staging: Vec<u8>,
+        glow_offset: usize,
+        quad_offset: usize,
+        sprite_offset: usize,
+        text_offset: usize,
+    }
+
+    impl PreparedFrame {
+        fn new() -> Self {
+            Self {
+                glows: Vec::with_capacity(64),
+                quads: Vec::with_capacity(512),
+                sprites: Vec::with_capacity(128),
+                texts: Vec::with_capacity(512),
+                batches: Vec::with_capacity(32),
+                staging: Vec::with_capacity(128 * 1024),
+                glow_offset: 0,
+                quad_offset: 0,
+                sprite_offset: 0,
+                text_offset: 0,
+            }
+        }
+
+        fn clear(&mut self) {
+            self.glows.clear();
+            self.quads.clear();
+            self.sprites.clear();
+            self.texts.clear();
+            self.batches.clear();
+            self.staging.clear();
+            self.glow_offset = 0;
+            self.quad_offset = 0;
+            self.sprite_offset = 0;
+            self.text_offset = 0;
+        }
+
+        fn pack_staging_buffer(&mut self, phys_w: u32, phys_h: u32) {
+            self.staging.clear();
+            let uniforms = FrameUniforms {
+                viewport_size: [phys_w as f32, phys_h as f32],
+                inv_viewport: [2.0 / (phys_w as f32), 2.0 / (phys_h as f32)],
+            };
+            push_struct_bytes(&mut self.staging, &uniforms);
+
+            self.glow_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.glows);
+
+            self.quad_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.quads);
+
+            self.sprite_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.sprites);
+
+            self.text_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.texts);
+
+            if self.staging.len() < BUFFER_OFFSET_ALIGN {
+                self.staging.resize(BUFFER_OFFSET_ALIGN, 0);
+            }
+        }
+    }
+
+    /// Apple Silicon Metal GPU renderer supporting both live `CAMetalLayer` presentation
+    /// (`present_to_metal_layer`) and headless offscreen `MTLTexture` capture
+    /// (`render_to_offscreen_texture`).
+    pub struct MetalSceneRenderer {
+        device: OwnedObjc,
+        command_queue: OwnedObjc,
+        glow_pso: OwnedObjc,
+        quad_pso: OwnedObjc,
+        sprite_pso: OwnedObjc,
+        text_pso: OwnedObjc,
+        nearest_sampler: OwnedObjc,
+        text_atlas: TextGlyphAtlas,
+        sprite_cache: SpriteTextureCache,
+        selectors: MetalSelectors,
+        prepared: PreparedFrame,
+        pending_cmd_bufs: VecDeque<OwnedObjc>,
+        offscreen_texture: Option<(u32, u32, OwnedObjc)>,
+        device_name: String,
+        last_draw_calls: usize,
+        last_gpu_ms: Option<f32>,
+    }
+
+    impl std::fmt::Debug for MetalSceneRenderer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MetalSceneRenderer")
+                .field("device_name", &self.device_name)
+                .field("last_draw_calls", &self.last_draw_calls)
+                .field("last_gpu_ms", &self.last_gpu_ms)
+                .finish()
+        }
+    }
+
+    impl MetalSceneRenderer {
+        /// Initializes the Metal device, command queue, unified MSL shader library, four
+        /// instanced pipelines (`MTLPixelFormatBGRA8Unorm`), nearest sampler, and GPU atlases.
+        pub fn new() -> Result<Self, RenderError> {
+            let _pool = AutoreleasePool::push();
+
+            // SAFETY: Returns an owned (+1) `id<MTLDevice>` or `None` if no Metal GPU exists.
+            let device_ptr = unsafe { MTLCreateSystemDefaultDevice() }.ok_or_else(|| {
+                RenderError::MetalUnavailable("MTLCreateSystemDefaultDevice returned nil".into())
+            })?;
+            let device = OwnedObjc::from_owned(device_ptr);
+
+            let sel_name = get_sel(c"name")?;
+            // SAFETY: `-[id<MTLDevice> name]` returns an autoreleased `NSString*`.
+            let device_name =
+                unsafe { msg_send!(device.as_non_null(), sel_name => Option<NonNull<c_void>>) }
+                    .map(nsstring_to_rust)
+                    .transpose()?
+                    .unwrap_or_else(|| "Apple Metal Device".to_owned());
+
+            let sel_queue = get_sel(c"newCommandQueue")?;
+            // SAFETY: `newCommandQueue` returns an owned (+1) `id<MTLCommandQueue>`.
+            let queue_ptr =
+                unsafe { msg_send!(device.as_non_null(), sel_queue => Option<NonNull<c_void>>) }
+                    .ok_or_else(|| {
+                        RenderError::MetalUnavailable(
+                            "MTLDevice newCommandQueue returned nil".into(),
+                        )
+                    })?;
+            let command_queue = OwnedObjc::from_owned(queue_ptr);
+
+            let library = compile_shader_library(device.as_non_null())?;
+            let glow_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "glow_vert",
+                "glow_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
+            let quad_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "quad_vert",
+                "quad_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
+            let sprite_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "sprite_vert",
+                "sprite_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
+            let text_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "text_vert",
+                "text_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
+            let nearest_sampler = create_nearest_sampler(device.as_non_null())?;
+            let text_atlas = TextGlyphAtlas::new(device.as_non_null())?;
+            let sprite_cache = SpriteTextureCache::new(device.as_non_null())?;
+            let selectors = MetalSelectors::resolve()?;
+
+            Ok(Self {
+                device,
+                command_queue,
+                glow_pso,
+                quad_pso,
+                sprite_pso,
+                text_pso,
+                nearest_sampler,
+                text_atlas,
+                sprite_cache,
+                selectors,
+                prepared: PreparedFrame::new(),
+                pending_cmd_bufs: VecDeque::with_capacity(MAX_PENDING_CMD_BUFS),
+                offscreen_texture: None,
+                device_name,
+                last_draw_calls: 0,
+                last_gpu_ms: None,
+            })
+        }
+
+        /// Returns the raw `id<MTLDevice>` pointer for configuring `CAMetalLayer.device`.
+        #[must_use]
+        pub const fn device_ptr(&self) -> NonNull<c_void> {
+            self.device.as_non_null()
+        }
+
+        #[must_use]
+        pub fn device_name(&self) -> &str {
+            &self.device_name
+        }
+
+        /// Returns the most recently completed hardware Metal GPU frame duration in milliseconds
+        /// (`GPUEndTime - GPUStartTime`), or `None` if no command buffer has completed yet.
+        #[must_use]
+        pub const fn last_gpu_ms(&self) -> Option<f32> {
+            self.last_gpu_ms
+        }
+
+        /// Returns current GPU atlas residency, reset counts, draw call count, and GPU duration.
+        #[must_use]
+        pub fn stats(&self) -> MetalRendererStats {
+            MetalRendererStats {
+                text_atlas_entries: self.text_atlas.entry_count,
+                text_atlas_resets: self.text_atlas.resets,
+                sprite_atlas_entries: self.sprite_cache.content_cache.len(),
+                sprite_atlas_resets: self.sprite_cache.resets,
+                dedicated_sprite_entries: self.sprite_cache.dedicated.len(),
+                last_draw_calls: self.last_draw_calls,
+                last_gpu_ms: self.last_gpu_ms,
+            }
+        }
+
+        /// Drains any completed in-flight command buffers to update [`Self::last_gpu_ms`] without blocking.
+        fn poll_completed_gpu_timings(&mut self) {
+            while let Some(front) = self.pending_cmd_bufs.front() {
+                // SAFETY: `front` is a retained `id<MTLCommandBuffer>`.
+                let status: usize =
+                    unsafe { msg_send!(front.as_non_null(), self.selectors.sel_status => usize) };
+                if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED
+                    && status != MTL_COMMAND_BUFFER_STATUS_ERROR
+                {
+                    break;
+                }
+                if let Some(done) = self.pending_cmd_bufs.pop_front() {
+                    if status == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+                        self.record_cmd_buf_gpu_time(done.as_non_null());
+                    }
+                }
+            }
+        }
+
+        fn record_cmd_buf_gpu_time(&mut self, cmd_buf: NonNull<c_void>) {
+            // SAFETY: Valid completed `id<MTLCommandBuffer>` exposing `GPUStartTime`/`GPUEndTime`.
+            let start: f64 = unsafe { msg_send!(cmd_buf, self.selectors.sel_gpu_start => f64) };
+            let end: f64 = unsafe { msg_send!(cmd_buf, self.selectors.sel_gpu_end => f64) };
+            let delta = end - start;
+            if start > 0.0 && delta.is_finite() && delta > 0.0 {
+                self.last_gpu_ms = Some((delta * 1000.0) as f32);
+            }
+        }
+
+        /// Prepares all instanced batches for `scene`. Retries once cleanly if a glyph or sprite
+        /// atlas resets mid-frame so every batch references valid live atlas tiles.
+        fn prepare_scene(
+            &mut self,
+            scene: &RenderScene,
+            phys_w: u32,
+            phys_h: u32,
+        ) -> Result<(), RenderError> {
+            for attempt in 0..2 {
+                self.prepared.clear();
+                let mut atlas_reset = false;
+                let scale = scene.scale;
+
+                let mut active_layers = [false; 256];
+                for g in &scene.glows {
+                    active_layers[usize::from(g.z_layer)] = true;
+                }
+                for q in &scene.quads {
+                    active_layers[usize::from(q.z_layer)] = true;
+                }
+                for s in &scene.sprites {
+                    active_layers[usize::from(s.z_layer)] = true;
+                }
+                for t in &scene.texts {
+                    active_layers[usize::from(t.z_layer)] = true;
+                }
+
+                for (layer_idx, &is_active) in active_layers.iter().enumerate() {
+                    if !is_active {
+                        continue;
+                    }
+                    let z = layer_idx as u8;
+
+                    // 1. Glows
+                    let glow_base = self.prepared.glows.len();
+                    for glow in scene.glows.iter().filter(|g| g.z_layer == z) {
+                        if let Some(inst) = build_glow_instance(glow, scale, phys_w, phys_h) {
+                            self.prepared.glows.push(inst);
+                        }
+                    }
+                    let glow_count = self.prepared.glows.len() - glow_base;
+                    if glow_count > 0 {
+                        self.prepared.batches.push(DrawBatch::Glows {
+                            base: glow_base,
+                            count: glow_count,
+                        });
+                    }
+
+                    // 2. Quads
+                    let quad_base = self.prepared.quads.len();
+                    for quad in scene.quads.iter().filter(|q| q.z_layer == z) {
+                        if let Some(inst) = build_quad_instance(quad, scale, phys_w, phys_h) {
+                            self.prepared.quads.push(inst);
+                        }
+                    }
+                    let quad_count = self.prepared.quads.len() - quad_base;
+                    if quad_count > 0 {
+                        self.prepared.batches.push(DrawBatch::Quads {
+                            base: quad_base,
+                            count: quad_count,
+                        });
+                    }
+
+                    // 3. Sprites (batch consecutive atlas sprites; dedicated oversized sprites break batch cleanly)
+                    let pending_bufs = &mut self.pending_cmd_bufs;
+                    let last_gpu_ms = &mut self.last_gpu_ms;
+                    let sel_wait = self.selectors.sel_wait;
+                    let sel_status = self.selectors.sel_status;
+                    let sel_gpu_start = self.selectors.sel_gpu_start;
+                    let sel_gpu_end = self.selectors.sel_gpu_end;
+                    let mut drain_in_flight = || {
+                        while let Some(cmd) = pending_bufs.pop_front() {
+                            // SAFETY: Waits for prior GPU reads before overwriting atlas `(0, 0)` on reset.
+                            unsafe { msg_send!(cmd.as_non_null(), sel_wait => ()) };
+                            let st: usize =
+                                unsafe { msg_send!(cmd.as_non_null(), sel_status => usize) };
+                            if st == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+                                let s: f64 =
+                                    unsafe { msg_send!(cmd.as_non_null(), sel_gpu_start => f64) };
+                                let e: f64 =
+                                    unsafe { msg_send!(cmd.as_non_null(), sel_gpu_end => f64) };
+                                let delta = e - s;
+                                if s > 0.0 && delta.is_finite() && delta > 0.0 {
+                                    *last_gpu_ms = Some((delta * 1000.0) as f32);
+                                }
+                            }
+                        }
+                    };
+
+                    let mut atlas_batch_start: Option<usize> = None;
+                    for sprite in scene.sprites.iter().filter(|s| s.z_layer == z) {
+                        let Some(dst_rect) = compute_sprite_dst_rect(sprite, scale, phys_w, phys_h)
+                        else {
+                            continue;
+                        };
+                        let (resolved, reset) = self.sprite_cache.resolve_or_upload(
+                            self.device.as_non_null(),
+                            self.selectors.sel_replace_region,
+                            sprite,
+                            &mut drain_in_flight,
+                        )?;
+                        if reset {
+                            atlas_reset = true;
+                        }
+                        match resolved {
+                            ResolvedSprite::Atlas(tile) => {
+                                if atlas_batch_start.is_none() {
+                                    atlas_batch_start = Some(self.prepared.sprites.len());
+                                }
+                                self.prepared.sprites.push(build_atlas_sprite_instance(
+                                    dst_rect,
+                                    tile,
+                                    sprite.flip_x,
+                                ));
+                            }
+                            ResolvedSprite::Dedicated(key) => {
+                                if let Some(base) = atlas_batch_start.take() {
+                                    let count = self.prepared.sprites.len() - base;
+                                    if count > 0 {
+                                        self.prepared
+                                            .batches
+                                            .push(DrawBatch::AtlasSprites { base, count });
+                                    }
+                                }
+                                let base = self.prepared.sprites.len();
+                                self.prepared.sprites.push(build_dedicated_sprite_instance(
+                                    dst_rect,
+                                    sprite.tex_w,
+                                    sprite.tex_h,
+                                    sprite.flip_x,
+                                ));
+                                self.prepared
+                                    .batches
+                                    .push(DrawBatch::DedicatedSprite { base, key });
+                            }
+                        }
+                    }
+                    if let Some(base) = atlas_batch_start {
+                        let count = self.prepared.sprites.len() - base;
+                        if count > 0 {
+                            self.prepared
+                                .batches
+                                .push(DrawBatch::AtlasSprites { base, count });
+                        }
+                    }
+
+                    // 4. Texts
+                    let text_base = self.prepared.texts.len();
+                    for item in scene.texts.iter().filter(|t| t.z_layer == z) {
+                        let Some((style, text_box)) =
+                            validate_text_item(item, scale, phys_w, phys_h)
+                        else {
+                            continue;
+                        };
+                        let (tile, reset) = self.text_atlas.get_or_upload(
+                            style,
+                            &item.text,
+                            self.selectors.sel_replace_region,
+                            &mut drain_in_flight,
+                        )?;
+                        if reset {
+                            atlas_reset = true;
+                        }
+                        if let Some(inst) = build_text_instance(item, &tile, text_box) {
+                            self.prepared.texts.push(inst);
+                        }
+                    }
+                    let text_count = self.prepared.texts.len() - text_base;
+                    if text_count > 0 {
+                        self.prepared.batches.push(DrawBatch::Texts {
+                            base: text_base,
+                            count: text_count,
+                        });
+                    }
+                }
+
+                if !atlas_reset || attempt == 1 {
+                    break;
+                }
+            }
+
+            self.prepared.pack_staging_buffer(phys_w, phys_h);
+            self.last_draw_calls = self.prepared.batches.len();
+            Ok(())
+        }
+
+        fn encode_pass_into_texture(
+            &self,
+            cmd_buf: NonNull<c_void>,
+            target_texture: NonNull<c_void>,
+            phys_w: u32,
+            phys_h: u32,
+            clear_color: ColorRgba,
+        ) -> Result<OwnedObjc, RenderError> {
+            let sel = &self.selectors;
+            let byte_len = self.prepared.staging.len();
+            // SAFETY: Allocates one shared-memory `MTLBuffer` containing all per-frame uniforms & instances.
+            let frame_buf_ptr = unsafe {
+                msg_send!(
+                    self.device.as_non_null(),
+                    sel.sel_new_buf,
+                    (self.prepared.staging.as_ptr().cast::<c_void>(), *const c_void),
+                    (byte_len, usize),
+                    (MTL_RESOURCE_STORAGE_MODE_SHARED, usize)
+                    => Option<NonNull<c_void>>
+                )
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("MTLDevice newBufferWithBytes failed".into())
+            })?;
+            let frame_buf = OwnedObjc::from_owned(frame_buf_ptr);
+
+            // SAFETY: Creates autoreleased render pass descriptor and color attachment 0.
+            let pass_desc = unsafe {
+                msg_send!(sel.pass_desc_cls, sel.sel_pass_desc => Option<NonNull<c_void>>)
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("MTLRenderPassDescriptor returned nil".into())
+            })?;
+            let pass_atts =
+                unsafe { msg_send!(pass_desc, sel.sel_color_atts => Option<NonNull<c_void>>) }
+                    .ok_or_else(|| {
+                        RenderError::CommandExecution(
+                            "render pass colorAttachments returned nil".into(),
+                        )
+                    })?;
+            let pass_att0 = unsafe {
+                msg_send!(pass_atts, sel.sel_subscript, (0usize, usize) => Option<NonNull<c_void>>)
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("render pass colorAttachments[0] returned nil".into())
+            })?;
+
+            let ca = f64::from(clear_color.a) / 255.0;
+            let clear = MtlClearColor {
+                red: (f64::from(clear_color.r) / 255.0) * ca,
+                green: (f64::from(clear_color.g) / 255.0) * ca,
+                blue: (f64::from(clear_color.b) / 255.0) * ca,
+                alpha: ca,
+            };
+            // SAFETY: Valid color attachment descriptor and target `MTLTexture`.
+            unsafe {
+                msg_send!(pass_att0, sel.sel_set_tex, (target_texture, NonNull<c_void>) => ());
+                msg_send!(pass_att0, sel.sel_set_load, (MTL_LOAD_ACTION_CLEAR, usize) => ());
+                msg_send!(pass_att0, sel.sel_set_store, (MTL_STORE_ACTION_STORE, usize) => ());
+                msg_send!(pass_att0, sel.sel_set_clear, (clear, MtlClearColor) => ());
+            }
+
+            // SAFETY: Creates autoreleased `MTLRenderCommandEncoder` wrapped by RAII `endEncoding` guard.
+            let encoder_ptr = unsafe {
+                msg_send!(cmd_buf, sel.sel_encoder, (pass_desc, NonNull<c_void>) => Option<NonNull<c_void>>)
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("renderCommandEncoderWithDescriptor nil".into())
+            })?;
+            let encoder = RenderEncoderGuard::new(encoder_ptr, sel.sel_end);
+
+            let viewport = MtlViewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: f64::from(phys_w),
+                height: f64::from(phys_h),
+                znear: 0.0,
+                zfar: 1.0,
+            };
+
+            let enc = encoder.as_non_null();
+            let buf_ptr = frame_buf.as_non_null();
+            // SAFETY: Valid encoder, pipeline states, textures, sampler, and 256-byte-aligned buffer offsets.
+            unsafe {
+                msg_send!(enc, sel.sel_set_viewport, (viewport, MtlViewport) => ());
+                msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (0usize, usize), (0usize, usize) => ());
+                msg_send!(enc, sel.sel_set_fsamp, (self.nearest_sampler.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+
+                for batch in &self.prepared.batches {
+                    match *batch {
+                        DrawBatch::Glows { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.glow_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.glow_offset, usize), (1usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                        DrawBatch::Quads { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.quad_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.quad_offset, usize), (1usize, usize) => ());
+                            msg_send!(enc, sel.sel_set_fbuf, (buf_ptr, NonNull<c_void>), (self.prepared.quad_offset, usize), (1usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                        DrawBatch::AtlasSprites { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.sprite_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.sprite_offset, usize), (1usize, usize) => ());
+                            msg_send!(enc, sel.sel_set_ftex, (self.sprite_cache.atlas.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                        DrawBatch::DedicatedSprite { base, key } => {
+                            if let Some(entry) = self.sprite_cache.dedicated.get(&key) {
+                                msg_send!(enc, sel.sel_set_pso, (self.sprite_pso.as_non_null(), NonNull<c_void>) => ());
+                                msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.sprite_offset, usize), (1usize, usize) => ());
+                                msg_send!(enc, sel.sel_set_ftex, (entry.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                                msg_send!(
+                                    enc,
+                                    sel.sel_draw_instanced,
+                                    (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                    (0usize, usize),
+                                    (6usize, usize),
+                                    (1usize, usize),
+                                    (base, usize)
+                                    => ()
+                                );
+                            }
+                        }
+                        DrawBatch::Texts { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.text_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.text_offset, usize), (1usize, usize) => ());
+                            msg_send!(enc, sel.sel_set_ftex, (self.text_atlas.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                    }
+                }
+            }
+
+            encoder.finish();
+            Ok(frame_buf)
+        }
+
+        /// Encodes and presents `scene` directly onto a live `CAMetalLayer` without blocking on
+        /// GPU completion (`nextDrawable` -> encode -> `presentDrawable:` -> `commit`).
+        ///
+        /// Returns `Ok(true)` if a drawable was presented, or `Ok(false)` if `nextDrawable`
+        /// returned `nil` (e.g., transient drawable exhaustion or minimized window).
+        pub fn present_to_metal_layer(
+            &mut self,
+            metal_layer: NonNull<c_void>,
+            scene: &RenderScene,
+        ) -> Result<bool, RenderError> {
+            let (phys_w, phys_h) = scene.physical_dimensions()?;
+            let _pool = AutoreleasePool::push();
+
+            self.poll_completed_gpu_timings();
+
+            // SAFETY: `metal_layer` is a valid `CAMetalLayer*`; `nextDrawable` is autoreleased inside `_pool`.
+            let Some(drawable) = (unsafe {
+                msg_send!(metal_layer, self.selectors.sel_next_drawable => Option<NonNull<c_void>>)
+            }) else {
+                return Ok(false);
+            };
+            // SAFETY: `-[id<CAMetalDrawable> texture]` returns the drawable's `id<MTLTexture>`.
+            let target_texture = unsafe {
+                msg_send!(drawable, self.selectors.sel_drawable_texture => Option<NonNull<c_void>>)
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("CAMetalDrawable texture returned nil".into())
+            })?;
+
+            self.prepare_scene(scene, phys_w, phys_h)?;
+
+            // SAFETY: Creates an autoreleased `MTLCommandBuffer` on the owned queue.
+            let cmd_buf = unsafe {
+                msg_send!(
+                    self.command_queue.as_non_null(),
+                    self.selectors.sel_cmd_buf => Option<NonNull<c_void>>
+                )
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("MTLCommandQueue commandBuffer returned nil".into())
+            })?;
+
+            let _frame_buf = self.encode_pass_into_texture(
+                cmd_buf,
+                target_texture,
+                phys_w,
+                phys_h,
+                scene.clear_color,
+            )?;
+
+            // Retain command buffer in bounded ring to read hardware GPUStartTime/GPUEndTime once completed.
+            if self.pending_cmd_bufs.len() >= MAX_PENDING_CMD_BUFS {
+                let _ = self.pending_cmd_bufs.pop_front();
+            }
+            if let Some(retained_cmd) = OwnedObjc::retain(cmd_buf) {
+                self.pending_cmd_bufs.push_back(retained_cmd);
+            }
+
+            // SAFETY: Schedules async presentation and non-blocking GPU submission.
+            unsafe {
+                msg_send!(cmd_buf, self.selectors.sel_present, (drawable, NonNull<c_void>) => ());
+                msg_send!(cmd_buf, self.selectors.sel_commit => ());
+            }
+
+            Ok(true)
+        }
+
+        /// Renders `scene` into a reusable offscreen `MTLTexture` (`BGRA8Unorm`) on the real
+        /// Apple Silicon GPU, optionally reading back RGBA8 pixels for headless verification.
+        pub fn render_to_offscreen_texture(
+            &mut self,
+            scene: &RenderScene,
+        ) -> Result<(RenderedFrame, OffscreenGpuTimings), RenderError> {
+            let (phys_w, phys_h) = scene.physical_dimensions()?;
+            let _pool = AutoreleasePool::push();
+
+            let timings = self.render_to_offscreen_texture_no_readback(scene)?;
+            let texture = self
+                .offscreen_texture
+                .as_ref()
+                .map(|(_, _, tex)| tex.as_non_null())
+                .ok_or_else(|| {
+                    RenderError::CommandExecution("offscreen texture missing after render".into())
+                })?;
+
+            let rgba_pixels =
+                readback_bgra_as_rgba(texture, self.selectors.sel_get_bytes, phys_w, phys_h);
+            let render_ms = (timings.encode_submit_us + timings.gpu_wait_us) / 1000;
+
+            Ok((
+                RenderedFrame {
+                    width: phys_w,
+                    height: phys_h,
+                    logical_width: scene.logical_width,
+                    logical_height: scene.logical_height,
+                    scale: scene.scale,
+                    rgba_pixels,
+                    render_ms,
+                    backend: RenderBackendInfo {
+                        device_name: self.device_name.clone(),
+                        activation_policy: ActivationPolicy::Prohibited,
+                    },
+                },
+                timings,
+            ))
+        }
+
+        /// Renders `scene` onto the reusable offscreen `MTLTexture` and waits for GPU completion
+        /// without performing CPU pixel readback, returning separate CPU encode+submit and GPU wait timings.
+        pub fn render_to_offscreen_texture_no_readback(
+            &mut self,
+            scene: &RenderScene,
+        ) -> Result<OffscreenGpuTimings, RenderError> {
+            let (phys_w, phys_h) = scene.physical_dimensions()?;
+            let _pool = AutoreleasePool::push();
+
+            let needs_new_tex = !matches!(
+                self.offscreen_texture,
+                Some((w, h, _)) if w == phys_w && h == phys_h
+            );
+            if needs_new_tex {
+                let tex = create_2d_texture(
+                    self.device.as_non_null(),
+                    MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                    phys_w,
+                    phys_h,
+                    MTL_TEXTURE_USAGE_RENDER_TARGET | MTL_TEXTURE_USAGE_SHADER_READ,
+                )?;
+                self.offscreen_texture = Some((phys_w, phys_h, tex));
+            }
+            let target_texture = self
+                .offscreen_texture
+                .as_ref()
+                .map(|(_, _, tex)| tex.as_non_null())
+                .ok_or_else(|| {
+                    RenderError::CommandExecution("offscreen texture allocation missing".into())
+                })?;
+
+            let encode_started = Instant::now();
+            self.prepare_scene(scene, phys_w, phys_h)?;
+
+            // SAFETY: Creates autoreleased `MTLCommandBuffer`.
+            let cmd_buf = unsafe {
+                msg_send!(
+                    self.command_queue.as_non_null(),
+                    self.selectors.sel_cmd_buf => Option<NonNull<c_void>>
+                )
+            }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("MTLCommandQueue commandBuffer returned nil".into())
+            })?;
+
+            let _frame_buf = self.encode_pass_into_texture(
+                cmd_buf,
+                target_texture,
+                phys_w,
+                phys_h,
+                scene.clear_color,
+            )?;
+
+            // SAFETY: Commits command buffer to the Metal queue.
+            unsafe {
+                msg_send!(cmd_buf, self.selectors.sel_commit => ());
+            }
+            let encode_submit_us =
+                u64::try_from(encode_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+            let wait_started = Instant::now();
+            // SAFETY: Blocks until GPU finishes executing offscreen render pass.
+            unsafe {
+                msg_send!(cmd_buf, self.selectors.sel_wait => ());
+            }
+            let gpu_wait_us = u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+            // SAFETY: Reads terminal command buffer status.
+            let status: usize = unsafe { msg_send!(cmd_buf, self.selectors.sel_status => usize) };
+            if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+                // SAFETY: Reads optional `NSError*`.
+                let err = unsafe {
+                    msg_send!(cmd_buf, self.selectors.sel_error => Option<NonNull<c_void>>)
+                };
+                return Err(RenderError::CommandExecution(format!(
+                    "command buffer status {status}: {}",
+                    describe_nserror(err)
+                )));
+            }
+            self.record_cmd_buf_gpu_time(cmd_buf);
+
+            Ok(OffscreenGpuTimings {
+                encode_submit_us,
+                gpu_wait_us,
+                gpu_hardware_ms: self.last_gpu_ms,
+                draw_calls: self.last_draw_calls,
+            })
+        }
+    }
+
+    fn compile_shader_library(device: NonNull<c_void>) -> Result<OwnedObjc, RenderError> {
+        let source_ns = rust_to_nsstring(SCENE_MSL_SOURCE)?;
+        let sel_new_lib = get_sel(c"newLibraryWithSource:options:error:")?;
+        let mut lib_err: Option<NonNull<c_void>> = None;
+        // SAFETY: Valid `MTLDevice` and `NSString*` MSL source.
+        let lib_ptr = unsafe {
+            msg_send!(
+                device,
+                sel_new_lib,
+                (source_ns, NonNull<c_void>),
+                (None, Option<NonNull<c_void>>),
+                (&raw mut lib_err, *mut Option<NonNull<c_void>>)
+                => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| RenderError::ShaderCompilation(describe_nserror(lib_err)))?;
+        Ok(OwnedObjc::from_owned(lib_ptr))
+    }
+
+    fn build_pipeline(
+        device: NonNull<c_void>,
+        library: NonNull<c_void>,
+        vert_fn_name: &str,
+        frag_fn_name: &str,
+        pixel_format: usize,
+    ) -> Result<OwnedObjc, RenderError> {
+        let sel_new_fn = get_sel(c"newFunctionWithName:")?;
+        let vert_name = rust_to_nsstring(vert_fn_name)?;
+        let frag_name = rust_to_nsstring(frag_fn_name)?;
+
+        // SAFETY: `newFunctionWithName:` returns owned (+1) `id<MTLFunction>`.
+        let vert_ptr = unsafe {
+            msg_send!(library, sel_new_fn, (vert_name, NonNull<c_void>) => Option<NonNull<c_void>>)
+        }
+        .ok_or_else(|| {
+            RenderError::ShaderCompilation(format!("missing MSL vertex function '{vert_fn_name}'"))
+        })?;
+        let vert_fn = OwnedObjc::from_owned(vert_ptr);
+
+        let frag_ptr = unsafe {
+            msg_send!(library, sel_new_fn, (frag_name, NonNull<c_void>) => Option<NonNull<c_void>>)
+        }
+        .ok_or_else(|| {
+            RenderError::ShaderCompilation(format!(
+                "missing MSL fragment function '{frag_fn_name}'"
+            ))
+        })?;
+        let frag_fn = OwnedObjc::from_owned(frag_ptr);
+
+        let desc_cls = get_class(c"MTLRenderPipelineDescriptor")?;
+        let sel_new = get_sel(c"new")?;
+        let desc_ptr = unsafe { msg_send!(desc_cls, sel_new => Option<NonNull<c_void>>) }
+            .ok_or_else(|| {
+                RenderError::ShaderCompilation(
+                    "MTLRenderPipelineDescriptor new returned nil".into(),
+                )
+            })?;
+        let desc = OwnedObjc::from_owned(desc_ptr);
+
+        let sel_set_vert = get_sel(c"setVertexFunction:")?;
+        let sel_set_frag = get_sel(c"setFragmentFunction:")?;
+        let sel_color_atts = get_sel(c"colorAttachments")?;
+        let sel_subscript = get_sel(c"objectAtIndexedSubscript:")?;
+        let sel_set_pf = get_sel(c"setPixelFormat:")?;
+        let sel_set_blend = get_sel(c"setBlendingEnabled:")?;
+        let sel_rgb_op = get_sel(c"setRgbBlendOperation:")?;
+        let sel_alpha_op = get_sel(c"setAlphaBlendOperation:")?;
+        let sel_src_rgb = get_sel(c"setSourceRGBBlendFactor:")?;
+        let sel_src_alpha = get_sel(c"setSourceAlphaBlendFactor:")?;
+        let sel_dst_rgb = get_sel(c"setDestinationRGBBlendFactor:")?;
+        let sel_dst_alpha = get_sel(c"setDestinationAlphaBlendFactor:")?;
+        let sel_new_pso = get_sel(c"newRenderPipelineStateWithDescriptor:error:")?;
+
+        // SAFETY: Configures premultiplied-alpha blending (`One`, `OneMinusSourceAlpha`) on attachment 0.
+        let att0 = unsafe {
+            msg_send!(desc.as_non_null(), sel_set_vert, (vert_fn.as_non_null(), NonNull<c_void>) => ());
+            msg_send!(desc.as_non_null(), sel_set_frag, (frag_fn.as_non_null(), NonNull<c_void>) => ());
+            let atts = msg_send!(desc.as_non_null(), sel_color_atts => Option<NonNull<c_void>>)
+                .ok_or_else(|| {
+                    RenderError::ShaderCompilation("pipeline colorAttachments returned nil".into())
+                })?;
+            msg_send!(atts, sel_subscript, (0usize, usize) => Option<NonNull<c_void>>).ok_or_else(
+                || {
+                    RenderError::ShaderCompilation(
+                        "pipeline colorAttachments[0] returned nil".into(),
+                    )
+                },
+            )?
+        };
+
+        // SAFETY: Valid `MTLRenderPipelineColorAttachmentDescriptor`.
+        unsafe {
+            msg_send!(att0, sel_set_pf, (pixel_format, usize) => ());
+            msg_send!(att0, sel_set_blend, (1i8, i8) => ());
+            msg_send!(att0, sel_rgb_op, (MTL_BLEND_OPERATION_ADD, usize) => ());
+            msg_send!(att0, sel_alpha_op, (MTL_BLEND_OPERATION_ADD, usize) => ());
+            msg_send!(att0, sel_src_rgb, (MTL_BLEND_FACTOR_ONE, usize) => ());
+            msg_send!(att0, sel_src_alpha, (MTL_BLEND_FACTOR_ONE, usize) => ());
+            msg_send!(att0, sel_dst_rgb, (MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA, usize) => ());
+            msg_send!(att0, sel_dst_alpha, (MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA, usize) => ());
+        }
+
+        let mut pso_err: Option<NonNull<c_void>> = None;
+        // SAFETY: Valid device and pipeline descriptor; returns owned (+1) `id<MTLRenderPipelineState>`.
+        let pso_ptr = unsafe {
+            msg_send!(
+                device,
+                sel_new_pso,
+                (desc.as_non_null(), NonNull<c_void>),
+                (&raw mut pso_err, *mut Option<NonNull<c_void>>)
+                => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| RenderError::ShaderCompilation(describe_nserror(pso_err)))?;
+        Ok(OwnedObjc::from_owned(pso_ptr))
+    }
+
+    fn create_nearest_sampler(device: NonNull<c_void>) -> Result<OwnedObjc, RenderError> {
+        let cls = get_class(c"MTLSamplerDescriptor")?;
+        let sel_new = get_sel(c"new")?;
+        let sel_min = get_sel(c"setMinFilter:")?;
+        let sel_mag = get_sel(c"setMagFilter:")?;
+        let sel_s = get_sel(c"setSAddressMode:")?;
+        let sel_t = get_sel(c"setTAddressMode:")?;
+        let sel_build = get_sel(c"newSamplerStateWithDescriptor:")?;
+
+        // SAFETY: Creates owned `MTLSamplerDescriptor` configured for crisp nearest-neighbor pixel art.
+        let desc_ptr =
+            unsafe { msg_send!(cls, sel_new => Option<NonNull<c_void>>) }.ok_or_else(|| {
+                RenderError::CommandExecution("MTLSamplerDescriptor new returned nil".into())
+            })?;
+        let desc = OwnedObjc::from_owned(desc_ptr);
+        unsafe {
+            msg_send!(desc.as_non_null(), sel_min, (MTL_SAMPLER_FILTER_NEAREST, usize) => ());
+            msg_send!(desc.as_non_null(), sel_mag, (MTL_SAMPLER_FILTER_NEAREST, usize) => ());
+            msg_send!(desc.as_non_null(), sel_s, (MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE, usize) => ());
+            msg_send!(desc.as_non_null(), sel_t, (MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE, usize) => ());
+        }
+        let samp_ptr = unsafe {
+            msg_send!(
+                device,
+                sel_build,
+                (desc.as_non_null(), NonNull<c_void>)
+                => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| {
+            RenderError::CommandExecution("MTLDevice newSamplerStateWithDescriptor nil".into())
+        })?;
+        Ok(OwnedObjc::from_owned(samp_ptr))
+    }
+
+    fn create_2d_texture(
+        device: NonNull<c_void>,
+        pixel_format: usize,
+        width: u32,
+        height: u32,
+        usage: usize,
+    ) -> Result<OwnedObjc, RenderError> {
+        let tex_desc_cls = get_class(c"MTLTextureDescriptor")?;
+        let sel_tex_2d = get_sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")?;
+        let sel_set_usage = get_sel(c"setUsage:")?;
+        let sel_set_storage = get_sel(c"setStorageMode:")?;
+        let sel_new_tex = get_sel(c"newTextureWithDescriptor:")?;
+
+        // SAFETY: Valid non-zero texture descriptor parameters.
+        let tex_desc = unsafe {
+            msg_send!(
+                tex_desc_cls,
+                sel_tex_2d,
+                (pixel_format, usize),
+                (width as usize, usize),
+                (height as usize, usize),
+                (0i8, i8)
+                => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| {
+            RenderError::CommandExecution("MTLTextureDescriptor factory returned nil".into())
+        })?;
+
+        // SAFETY: Unified-memory shared storage allows zero-staging `replaceRegion:` and readback.
+        unsafe {
+            msg_send!(tex_desc, sel_set_usage, (usage, usize) => ());
+            msg_send!(tex_desc, sel_set_storage, (MTL_STORAGE_MODE_SHARED, usize) => ());
+        }
+
+        let tex_ptr = unsafe {
+            msg_send!(
+                device,
+                sel_new_tex,
+                (tex_desc, NonNull<c_void>)
+                => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| {
+            RenderError::CommandExecution("MTLDevice newTextureWithDescriptor failed".into())
+        })?;
+        Ok(OwnedObjc::from_owned(tex_ptr))
+    }
+
+    #[derive(Clone, Copy)]
+    struct TextureUploadRect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    fn upload_texture_region(
+        texture: NonNull<c_void>,
+        sel_replace_region: NonNull<c_void>,
+        rect: TextureUploadRect,
+        bytes: &[u8],
+        bytes_per_row: usize,
+    ) {
+        if rect.width == 0 || rect.height == 0 || bytes.is_empty() {
+            return;
+        }
+        let region = MtlRegion {
+            origin: MtlOrigin {
+                x: rect.x as usize,
+                y: rect.y as usize,
+                z: 0,
+            },
+            size: MtlSize {
+                width: rect.width as usize,
+                height: rect.height as usize,
+                depth: 1,
+            },
+        };
+        // SAFETY: `bytes` covers at least `bytes_per_row * rect.height` valid bytes for `region`.
+        unsafe {
+            msg_send!(
+                texture,
+                sel_replace_region,
+                (region, MtlRegion),
+                (0usize, usize),
+                (bytes.as_ptr().cast::<c_void>(), *const c_void),
+                (bytes_per_row, usize)
+                => ()
+            );
+        }
+    }
+
+    fn readback_bgra_as_rgba(
+        texture: NonNull<c_void>,
+        sel_get_bytes: NonNull<c_void>,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Vec<u8> {
+        let bytes_per_row = (phys_w as usize).saturating_mul(4);
+        let total_bytes = bytes_per_row.saturating_mul(phys_h as usize);
+        let mut pixels = vec![0u8; total_bytes];
+        let region = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize {
+                width: phys_w as usize,
+                height: phys_h as usize,
+                depth: 1,
+            },
+        };
+        // SAFETY: `pixels` holds exact `bytes_per_row * phys_h` bytes matching `region`.
+        unsafe {
+            msg_send!(
+                texture,
+                sel_get_bytes,
+                (pixels.as_mut_ptr().cast::<c_void>(), *mut c_void),
+                (bytes_per_row, usize),
+                (region, MtlRegion),
+                (0usize, usize)
+                => ()
+            );
+        }
+        // Convert BGRA8Unorm -> RGBA8 in place for CPU `RenderedFrame` parity checks.
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        pixels
+    }
+
+    fn build_glow_instance(
+        glow: &SceneGlow,
+        scale: f64,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<GlowInstance> {
+        if !glow.x.is_finite()
+            || !glow.y.is_finite()
+            || !glow.radius.is_finite()
+            || glow.radius <= 0.0
+        {
+            return None;
+        }
+        if glow.inner_color.a == 0 && glow.mid_color.a == 0 && glow.outer_color.a == 0 {
+            return None;
+        }
+        let cx = glow.x * scale;
+        let cy = glow.y * scale;
+        let rad = glow.radius * scale;
+        if !cx.is_finite() || !cy.is_finite() || !rad.is_finite() || rad < 0.5 {
+            return None;
+        }
+        let pw_f = f64::from(phys_w);
+        let ph_f = f64::from(phys_h);
+        if cx + rad <= 0.0 || cy + rad <= 0.0 || cx - rad >= pw_f || cy - rad >= ph_f {
+            return None;
+        }
+        Some(GlowInstance {
+            center_rad: [cx as f32, cy as f32, rad as f32, 0.0],
+            inner_color: glow.inner_color.to_f32_array(),
+            mid_color: glow.mid_color.to_f32_array(),
+            outer_color: glow.outer_color.to_f32_array(),
+        })
+    }
+
+    fn build_quad_instance(
+        quad: &SceneQuad,
+        scale: f64,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<QuadInstance> {
+        if !quad.x.is_finite()
+            || !quad.y.is_finite()
+            || !quad.width.is_finite()
+            || !quad.height.is_finite()
+            || quad.width <= 0.0
+            || quad.height <= 0.0
+        {
+            return None;
+        }
+        let qx0 = (quad.x * scale).round();
+        let qy0 = (quad.y * scale).round();
+        let qx1 = ((quad.x + quad.width) * scale).round();
+        let qy1 = ((quad.y + quad.height) * scale).round();
+        if qx1 <= qx0 || qy1 <= qy0 {
+            return None;
+        }
+
+        let r_px = if quad.corner_radius > 0.0 && quad.corner_radius.is_finite() {
+            (quad.corner_radius * scale).round().max(0.0)
+        } else {
+            0.0
+        };
+
+        let max_bw = (qx1 - qx0).max(qy1 - qy0).max(1.0);
+        let (bw_px, border_color) = if quad.border_width > 0.0 && quad.border_width.is_finite() {
+            if let Some(bc) = quad.border_color.filter(|c| c.a > 0) {
+                (
+                    (quad.border_width * scale).round().clamp(1.0, max_bw),
+                    bc.to_f32_array(),
+                )
+            } else {
+                (0.0, [0.0; 4])
+            }
+        } else {
+            (0.0, [0.0; 4])
+        };
+
+        let (ow_px, outer_outline_color) =
+            if quad.outer_outline_width > 0.0 && quad.outer_outline_width.is_finite() {
+                if let Some(oc) = quad.outer_outline_color.filter(|c| c.a > 0) {
+                    (
+                        (quad.outer_outline_width * scale).round().max(1.0),
+                        oc.to_f32_array(),
+                    )
+                } else {
+                    (0.0, [0.0; 4])
+                }
+            } else {
+                (0.0, [0.0; 4])
+            };
+
+        let sdx_px = if quad.shadow_dx.is_finite() {
+            (quad.shadow_dx * scale).round()
+        } else {
+            0.0
+        };
+        let sdy_px = if quad.shadow_dy.is_finite() {
+            (quad.shadow_dy * scale).round()
+        } else {
+            0.0
+        };
+        let hard_alpha = if quad.shadow_alpha > 0 && (sdx_px != 0.0 || sdy_px != 0.0) {
+            f32::from(quad.shadow_alpha) / 255.0
+        } else {
+            0.0
+        };
+
+        let (soft_blur_px, soft_y_off_px, soft_shadow_color) =
+            if quad.soft_shadow_blur > 0.0 && quad.soft_shadow_blur.is_finite() {
+                if let Some(sc) = quad.soft_shadow_color.filter(|c| c.a > 0) {
+                    let blur_pt = quad.soft_shadow_blur.min(32.0);
+                    let y_off_pt = (blur_pt * 0.3).min(6.0);
+                    (blur_pt * scale, y_off_pt * scale, sc.to_f32_array())
+                } else {
+                    (0.0, 0.0, [0.0; 4])
+                }
+            } else {
+                (0.0, 0.0, [0.0; 4])
+            };
+
+        let bevel_tl_color = quad
+            .bevel_top_left
+            .filter(|c| c.a > 0)
+            .map_or([0.0; 4], ColorRgba::to_f32_array);
+        let bevel_br_color = quad
+            .bevel_bottom_right
+            .filter(|c| c.a > 0)
+            .map_or([0.0; 4], ColorRgba::to_f32_array);
+        let bevel_px = if bevel_tl_color[3] > 0.0 || bevel_br_color[3] > 0.0 {
+            (2.0 * scale).round().max(1.0)
+        } else {
+            0.0
+        };
+
+        let mut bx0 = qx0;
+        let mut by0 = qy0;
+        let mut bx1 = qx1;
+        let mut by1 = qy1;
+
+        if ow_px > 0.0 {
+            bx0 = bx0.min(qx0 - ow_px);
+            by0 = by0.min(qy0 - ow_px);
+            bx1 = bx1.max(qx1 + ow_px);
+            by1 = by1.max(qy1 + ow_px);
+        }
+        if hard_alpha > 0.0 {
+            bx0 = bx0.min(qx0 + sdx_px);
+            by0 = by0.min(qy0 + sdy_px);
+            bx1 = bx1.max(qx1 + sdx_px);
+            by1 = by1.max(qy1 + sdy_px);
+        }
+        if soft_blur_px > 0.0 {
+            let pad = (soft_blur_px * 0.55).ceil() + 1.0;
+            bx0 = bx0.min(qx0 - pad);
+            by0 = by0.min(qy0 + soft_y_off_px - pad);
+            bx1 = bx1.max(qx1 + pad);
+            by1 = by1.max(qy1 + soft_y_off_px + pad);
+        }
+
+        let pw_f = f64::from(phys_w);
+        let ph_f = f64::from(phys_h);
+        bx0 = bx0.clamp(0.0, pw_f);
+        by0 = by0.clamp(0.0, ph_f);
+        bx1 = bx1.clamp(0.0, pw_f);
+        by1 = by1.clamp(0.0, ph_f);
+        if bx1 <= bx0 || by1 <= by0 {
+            return None;
+        }
+
+        Some(QuadInstance {
+            bounds: [bx0 as f32, by0 as f32, bx1 as f32, by1 as f32],
+            rect: [qx0 as f32, qy0 as f32, qx1 as f32, qy1 as f32],
+            geom: [r_px as f32, bw_px as f32, ow_px as f32, bevel_px as f32],
+            shadow: [
+                sdx_px as f32,
+                sdy_px as f32,
+                hard_alpha,
+                soft_blur_px as f32,
+            ],
+            shadow_extra: [soft_y_off_px as f32, 0.0, 0.0, 0.0],
+            fill_color: quad.color.to_f32_array(),
+            border_color,
+            outer_outline_color,
+            bevel_tl_color,
+            bevel_br_color,
+            soft_shadow_color,
+        })
+    }
+
+    fn compute_sprite_dst_rect(
+        sprite: &SceneSprite,
+        scale: f64,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<[f32; 4]> {
+        if sprite.tex_w == 0 || sprite.tex_h == 0 {
+            return None;
+        }
+        let expected_len = (sprite.tex_w as usize)
+            .checked_mul(sprite.tex_h as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if sprite.rgba_pixels.len() < expected_len {
+            return None;
+        }
+        if !sprite.x.is_finite()
+            || !sprite.y.is_finite()
+            || !sprite.width.is_finite()
+            || !sprite.height.is_finite()
+            || sprite.width <= 0.0
+            || sprite.height <= 0.0
+        {
+            return None;
+        }
+        let x0 = (sprite.x * scale).round();
+        let y0 = (sprite.y * scale).round();
+        let x1 = ((sprite.x + sprite.width) * scale).round();
+        let y1 = ((sprite.y + sprite.height) * scale).round();
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let pw_f = f64::from(phys_w);
+        let ph_f = f64::from(phys_h);
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= pw_f || y0 >= ph_f {
+            return None;
+        }
+        Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+    }
+
+    fn build_atlas_sprite_instance(
+        dst_rect: [f32; 4],
+        tile: CachedSpriteTile,
+        flip_x: bool,
+    ) -> SpriteInstance {
+        let inv = 1.0 / (ATLAS_DIM as f32);
+        let u_min = (tile.atlas_x as f32) * inv;
+        let v_min = (tile.atlas_y as f32) * inv;
+        let u_max = ((tile.atlas_x + tile.tex_w) as f32) * inv;
+        let v_max = ((tile.atlas_y + tile.tex_h) as f32) * inv;
+        let clamp_u_max =
+            ((tile.atlas_x + tile.tex_w) as f32 - 0.01).max(tile.atlas_x as f32) * inv;
+        let clamp_v_max =
+            ((tile.atlas_y + tile.tex_h) as f32 - 0.01).max(tile.atlas_y as f32) * inv;
+        let (u0, u1) = if flip_x {
+            (u_max, u_min)
+        } else {
+            (u_min, u_max)
+        };
+        SpriteInstance {
+            dst_rect,
+            uv_rect: [u0, v_min, u1, v_max],
+            uv_clamp: [u_min, v_min, clamp_u_max, clamp_v_max],
+            tint: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    fn build_dedicated_sprite_instance(
+        dst_rect: [f32; 4],
+        tex_w: u32,
+        tex_h: u32,
+        flip_x: bool,
+    ) -> SpriteInstance {
+        let clamp_u_max = ((tex_w as f32 - 0.01) / (tex_w as f32)).clamp(0.0, 1.0);
+        let clamp_v_max = ((tex_h as f32 - 0.01) / (tex_h as f32)).clamp(0.0, 1.0);
+        let (u0, u1) = if flip_x { (1.0, 0.0) } else { (0.0, 1.0) };
+        SpriteInstance {
+            dst_rect,
+            uv_rect: [u0, 0.0, u1, 1.0],
+            uv_clamp: [0.0, 0.0, clamp_u_max, clamp_v_max],
+            tint: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct TextBoxPx {
+        rx: f64,
+        ry: f64,
+        rw: f64,
+        rh: f64,
+        phys_w: u32,
+        phys_h: u32,
+    }
+
+    fn validate_text_item(
+        item: &SceneText,
+        scale: f64,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<(TextMaskStyleKey, TextBoxPx)> {
+        if item.text.is_empty()
+            || !item.x.is_finite()
+            || !item.y.is_finite()
+            || !item.width.is_finite()
+            || !item.height.is_finite()
+            || !item.font_size.is_finite()
+            || item.width <= 0.0
+            || item.height <= 0.0
+            || item.font_size <= 0.0
+            || item.color.a == 0
+        {
+            return None;
+        }
+        let rx = item.x * scale;
+        let ry = item.y * scale;
+        let rw = item.width * scale;
+        let rh = item.height * scale;
+        let phys_font_size = (item.font_size * scale).max(1.0);
+        let pw_f = f64::from(phys_w);
+        let ph_f = f64::from(phys_h);
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || !rw.is_finite()
+            || !rh.is_finite()
+            || !phys_font_size.is_finite()
+            || phys_font_size > MAX_PHYS_FONT_SIZE
+            || rx >= pw_f
+            || ry >= ph_f
+            || rx + rw <= 0.0
+            || ry + rh <= 0.0
+        {
+            return None;
+        }
+        let style = TextMaskStyleKey {
+            phys_size_tenths: (phys_font_size * 10.0).round().max(10.0) as u32,
+            bold: item.bold,
+        };
+        Some((
+            style,
+            TextBoxPx {
+                rx,
+                ry,
+                rw,
+                rh,
+                phys_w,
+                phys_h,
+            },
+        ))
+    }
+
+    fn build_text_instance(
+        item: &SceneText,
+        tile: &CachedGlyphTile,
+        box_px: TextBoxPx,
+    ) -> Option<TextInstance> {
+        if tile.width == 0 || tile.height == 0 {
+            return None;
+        }
+        let line_h = tile.ascent + tile.descent;
+        let y_top_baseline = if box_px.rh > line_h {
+            box_px.ry + (box_px.rh - line_h) * 0.5 + tile.ascent
+        } else {
+            box_px.ry + tile.ascent
+        };
+        let cg_x = match item.align {
+            TextAlign::Left => box_px.rx,
+            TextAlign::Center => box_px.rx + (box_px.rw - tile.line_width) * 0.5,
+            TextAlign::Right => box_px.rx + box_px.rw - tile.line_width,
+        };
+
+        let dst_origin_x = (cg_x.round() as i64) - i64::from(tile.pad_x);
+        let dst_origin_y = (y_top_baseline.round() as i64) - i64::from(tile.baseline_from_top);
+
+        let clip_x0 = (box_px.rx.floor() as i64).clamp(0, i64::from(box_px.phys_w));
+        let clip_y0 = (box_px.ry.floor() as i64).clamp(0, i64::from(box_px.phys_h));
+        let clip_x1 = ((box_px.rx + box_px.rw).ceil() as i64).clamp(0, i64::from(box_px.phys_w));
+        let clip_y1 = ((box_px.ry + box_px.rh).ceil() as i64).clamp(0, i64::from(box_px.phys_h));
+
+        let x_start = dst_origin_x.max(clip_x0);
+        let x_end = (dst_origin_x + i64::from(tile.width)).min(clip_x1);
+        let y_start = dst_origin_y.max(clip_y0);
+        let y_end = (dst_origin_y + i64::from(tile.height)).min(clip_y1);
+        if x_end <= x_start || y_end <= y_start {
+            return None;
+        }
+
+        let inv = 1.0 / (ATLAS_DIM as f32);
+        let sx0 = (x_start - dst_origin_x) as f32;
+        let sy0 = (y_start - dst_origin_y) as f32;
+        let sx1 = (x_end - dst_origin_x) as f32;
+        let sy1 = (y_end - dst_origin_y) as f32;
+
+        Some(TextInstance {
+            dst_rect: [x_start as f32, y_start as f32, x_end as f32, y_end as f32],
+            uv_rect: [
+                (tile.atlas_x as f32 + sx0) * inv,
+                (tile.atlas_y as f32 + sy0) * inv,
+                (tile.atlas_x as f32 + sx1) * inv,
+                (tile.atlas_y as f32 + sy1) * inv,
+            ],
+            color: item.color.to_f32_array(),
+        })
+    }
+
+    fn fnv1a_64_fast(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h ^= u64::from_le_bytes(*chunk);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &b in rem {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn align_vec(buf: &mut Vec<u8>, align: usize) -> usize {
+        let rem = buf.len() % align;
+        if rem != 0 {
+            buf.resize(buf.len() + (align - rem), 0);
+        }
+        buf.len()
+    }
+
+    fn push_struct_bytes<T: Copy>(buf: &mut Vec<u8>, val: &T) {
+        let len = std::mem::size_of::<T>();
+        // SAFETY: `T` is a plain `#[repr(C)]` `Copy` POD struct of `f32` arrays with no uninit padding.
+        let bytes = unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), len) };
+        buf.extend_from_slice(bytes);
+    }
+
+    fn push_slice_bytes<T: Copy>(buf: &mut Vec<u8>, vals: &[T]) {
+        if vals.is_empty() {
+            return;
+        }
+        let byte_len = vals.len().saturating_mul(std::mem::size_of::<T>());
+        // SAFETY: `T` is a plain `#[repr(C)]` `Copy` POD struct of `f32` arrays with no uninit padding.
+        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), byte_len) };
+        buf.extend_from_slice(bytes);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod macos_gpu {
+    use crate::render_target::{RenderError, RenderScene, RenderedFrame};
+
+    use super::{MetalRendererStats, OffscreenGpuTimings};
+
+    pub const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+
+    #[derive(Debug)]
+    pub struct MetalSceneRenderer;
+
+    impl MetalSceneRenderer {
+        pub fn new() -> Result<Self, RenderError> {
+            Err(RenderError::MetalUnavailable(
+                "Metal GPU renderer requires macOS Apple Silicon".into(),
+            ))
+        }
+
+        #[must_use]
+        pub fn device_name(&self) -> &str {
+            "unavailable"
+        }
+
+        #[must_use]
+        pub const fn last_gpu_ms(&self) -> Option<f32> {
+            None
+        }
+
+        #[must_use]
+        pub fn stats(&self) -> MetalRendererStats {
+            MetalRendererStats {
+                text_atlas_entries: 0,
+                text_atlas_resets: 0,
+                sprite_atlas_entries: 0,
+                sprite_atlas_resets: 0,
+                dedicated_sprite_entries: 0,
+                last_draw_calls: 0,
+                last_gpu_ms: None,
+            }
+        }
+
+        pub fn render_to_offscreen_texture(
+            &mut self,
+            _scene: &RenderScene,
+        ) -> Result<(RenderedFrame, OffscreenGpuTimings), RenderError> {
+            Err(RenderError::MetalUnavailable(
+                "Metal GPU renderer requires macOS Apple Silicon".into(),
+            ))
+        }
+
+        pub fn render_to_offscreen_texture_no_readback(
+            &mut self,
+            _scene: &RenderScene,
+        ) -> Result<OffscreenGpuTimings, RenderError> {
+            Err(RenderError::MetalUnavailable(
+                "Metal GPU renderer requires macOS Apple Silicon".into(),
+            ))
+        }
+    }
+}
+
+pub use macos_gpu::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos_gpu::{
+        FrameUniforms, GlowInstance, QuadInstance, SpriteInstance, TextInstance,
+    };
+
+    #[test]
+    fn gpu_instance_structs_match_msl_16_byte_alignment() {
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 16);
+        assert_eq!(std::mem::align_of::<FrameUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<GlowInstance>(), 64);
+        assert_eq!(std::mem::align_of::<GlowInstance>(), 16);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 176);
+        assert_eq!(std::mem::align_of::<QuadInstance>(), 16);
+        assert_eq!(std::mem::size_of::<SpriteInstance>(), 64);
+        assert_eq!(std::mem::align_of::<SpriteInstance>(), 16);
+        assert_eq!(std::mem::size_of::<TextInstance>(), 48);
+        assert_eq!(std::mem::align_of::<TextInstance>(), 16);
+    }
+}

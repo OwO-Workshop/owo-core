@@ -178,6 +178,7 @@ mod macos_window {
         compute_frame_demand, FrameAction, WindowOcclusionState, PROMOTION_MAX_HZ,
         STANDARD_REFRESH_HZ,
     };
+    use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
     use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
         RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -238,6 +239,7 @@ mod macos_window {
     unsafe extern "C" {
         fn objc_autoreleasePoolPush() -> Option<NonNull<c_void>>;
         fn objc_autoreleasePoolPop(pool: NonNull<c_void>);
+        fn objc_retain(obj: NonNull<c_void>) -> Option<NonNull<c_void>>;
         fn objc_release(obj: NonNull<c_void>);
         fn objc_getClass(name: *const c_char) -> Option<NonNull<c_void>>;
         fn objc_allocateClassPair(
@@ -520,18 +522,88 @@ mod macos_window {
             .clamp(STANDARD_REFRESH_HZ, PROMOTION_MAX_HZ)
     }
 
-    /// Live macOS AppKit `OwoMuxView` surface implementing [`WindowSurfaceSeam`] via
-    /// [`SceneRasterTarget`] for 100% pixel parity with `mux.capture`, presenting
-    /// double-buffered `Arc<Vec<u8>>` `CGImage`s directly into `CALayer.contents` without
-    /// a secondary CPU `drawRect:` copy.
+    enum WindowBackend {
+        Metal {
+            renderer: Box<MetalSceneRenderer>,
+            /// Retained (+1) `CAMetalLayer*` attached to `OwoMuxView` (released in `Drop`).
+            metal_layer_ptr: usize,
+            drawable_w: u32,
+            drawable_h: u32,
+            drawable_scale: f64,
+        },
+        RasterFallback {
+            raster: Box<SceneRasterTarget>,
+            layer_ptr: usize,
+            color_space_ptr: usize,
+            frame_buffers: [Arc<Vec<u8>>; 2],
+            next_buf_idx: usize,
+        },
+    }
+
+    impl Drop for WindowBackend {
+        fn drop(&mut self) {
+            match self {
+                Self::Metal {
+                    metal_layer_ptr, ..
+                } => {
+                    if let Some(layer) = NonNull::new(*metal_layer_ptr as *mut c_void) {
+                        // SAFETY: Releases owned +1 `CAMetalLayer*` retained at window setup.
+                        unsafe { objc_release(layer) };
+                        *metal_layer_ptr = 0;
+                    }
+                }
+                Self::RasterFallback {
+                    layer_ptr,
+                    color_space_ptr,
+                    ..
+                } => {
+                    if let Some(layer) = NonNull::new(*layer_ptr as *mut c_void) {
+                        if let Ok(sel_contents) = get_sel(c"setContents:") {
+                            // SAFETY: Releases the presented `CGImageRef` held by `CALayer.contents`.
+                            unsafe {
+                                msg_send!(layer, sel_contents, (None, Option<NonNull<c_void>>) => ());
+                            }
+                        }
+                        *layer_ptr = 0;
+                    }
+                    if let Some(space) = NonNull::new(*color_space_ptr as *mut c_void) {
+                        // SAFETY: Releases owned +1 `CGColorSpaceRef`.
+                        unsafe { CGColorSpaceRelease(space) };
+                        *color_space_ptr = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_metal_layer_drawable(
+        metal_layer: NonNull<c_void>,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f64,
+    ) {
+        if let (Ok(sel_scale), Ok(sel_drawable_size)) =
+            (get_sel(c"setContentsScale:"), get_sel(c"setDrawableSize:"))
+        {
+            let size = NSSize {
+                width: f64::from(phys_w),
+                height: f64::from(phys_h),
+            };
+            // SAFETY: Main-thread configuration on valid retained `CAMetalLayer*`.
+            unsafe {
+                msg_send!(metal_layer, sel_scale, (scale, f64) => ());
+                msg_send!(metal_layer, sel_drawable_size, (size, NSSize) => ());
+            }
+        }
+    }
+
+    /// Live macOS AppKit `OwoMuxView` surface implementing [`WindowSurfaceSeam`], presenting
+    /// directly via Apple Silicon Metal (`CAMetalLayer`, `BGRA8Unorm`) with graceful fallback
+    /// to double-buffered `SceneRasterTarget` + `CALayer.contents` when Metal is unavailable.
     struct AppKitWindowSurface {
-        raster: SceneRasterTarget,
+        backend: WindowBackend,
         view_ptr: usize,
         window_ptr: usize,
-        layer_ptr: usize,
-        color_space_ptr: usize,
-        frame_buffers: [Arc<Vec<u8>>; 2],
-        next_buf_idx: usize,
         render_rollup: owo_ctl::metrics::MetricRollup,
         ewma_render_us: f64,
         last_title_update: Instant,
@@ -540,25 +612,6 @@ mod macos_window {
         logical_w: u32,
         logical_h: u32,
         scale: f64,
-    }
-
-    impl Drop for AppKitWindowSurface {
-        fn drop(&mut self) {
-            if let Some(layer) = NonNull::new(self.layer_ptr as *mut c_void) {
-                if let Ok(sel_contents) = get_sel(c"setContents:") {
-                    // SAFETY: Releases the presented `CGImageRef` held by `CALayer.contents`.
-                    unsafe {
-                        msg_send!(layer, sel_contents, (None, Option<NonNull<c_void>>) => ());
-                    }
-                }
-                self.layer_ptr = 0;
-            }
-            if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
-                // SAFETY: Releases owned +1 `CGColorSpaceRef`.
-                unsafe { CGColorSpaceRelease(space) };
-                self.color_space_ptr = 0;
-            }
-        }
     }
 
     impl AppKitWindowSurface {
@@ -616,35 +669,141 @@ mod macos_window {
             self.logical_w = new_w;
             self.logical_h = new_h;
             self.scale = new_scale;
+            if changed {
+                if let WindowBackend::Metal {
+                    metal_layer_ptr,
+                    drawable_w,
+                    drawable_h,
+                    drawable_scale,
+                    ..
+                } = &mut self.backend
+                {
+                    let phys_w = (f64::from(new_w) * new_scale).round().max(1.0) as u32;
+                    let phys_h = (f64::from(new_h) * new_scale).round().max(1.0) as u32;
+                    if let Some(layer) = NonNull::new(*metal_layer_ptr as *mut c_void) {
+                        sync_metal_layer_drawable(layer, phys_w, phys_h, new_scale);
+                        *drawable_w = phys_w;
+                        *drawable_h = phys_h;
+                        *drawable_scale = new_scale;
+                    }
+                }
+            }
             changed
         }
 
-        fn ensure_color_space(&mut self) -> Result<NonNull<c_void>, RenderError> {
-            if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
-                return Ok(space);
-            }
-            // SAFETY: Standard device RGB color space; released in `Drop`.
-            let Some(space) = (unsafe { CGColorSpaceCreateDeviceRGB() }) else {
-                return Err(RenderError::CommandExecution(
-                    "CGColorSpaceCreateDeviceRGB failed".into(),
-                ));
-            };
-            self.color_space_ptr = space.as_ptr() as usize;
-            Ok(space)
-        }
-
-        fn select_reusable_buffer_slot(&mut self) -> usize {
-            let primary = self.next_buf_idx % 2;
+        fn present_raster_fallback(
+            raster: &mut SceneRasterTarget,
+            layer_ptr: usize,
+            color_space_ptr: &mut usize,
+            frame_buffers: &mut [Arc<Vec<u8>>; 2],
+            next_buf_idx: &mut usize,
+            scale: f64,
+            scene: &RenderScene,
+        ) -> Result<(), RenderError> {
+            let primary = *next_buf_idx % 2;
             let secondary = 1 - primary;
-            if Arc::strong_count(&self.frame_buffers[primary]) == 1 {
+            let slot_idx = if Arc::strong_count(&frame_buffers[primary]) == 1 {
                 primary
-            } else if Arc::strong_count(&self.frame_buffers[secondary]) == 1 {
+            } else if Arc::strong_count(&frame_buffers[secondary]) == 1 {
                 secondary
             } else {
-                // Fallback if AppKit concurrently holds both prior CGImages.
-                self.frame_buffers[primary] = Arc::new(Vec::new());
+                frame_buffers[primary] = Arc::new(Vec::new());
                 primary
+            };
+
+            let timings = {
+                let Some(buf) = Arc::get_mut(&mut frame_buffers[slot_idx]) else {
+                    return Err(RenderError::CommandExecution(
+                        "selected framebuffer slot unexpectedly shared".into(),
+                    ));
+                };
+                raster.render_frame_into(scene, buf)?
+            };
+
+            let phys_w = timings.width;
+            let phys_h = timings.height;
+            let arc_clone = Arc::clone(&frame_buffers[slot_idx]);
+            let len = arc_clone.len();
+            let raw_data = arc_clone.as_ptr().cast::<c_void>();
+            let info_ptr = NonNull::new(Arc::into_raw(arc_clone).cast_mut().cast::<c_void>());
+
+            // SAFETY: `release_arc_rgba_buffer` reclaims the `Arc<Vec<u8>>` clone when CoreGraphics finishes.
+            let Some(provider) = (unsafe {
+                CGDataProviderCreateWithData(info_ptr, raw_data, len, release_arc_rgba_buffer)
+            }) else {
+                unsafe { release_arc_rgba_buffer(info_ptr, raw_data, len) };
+                return Err(RenderError::CommandExecution(
+                    "CGDataProviderCreateWithData failed".into(),
+                ));
+            };
+
+            let space = if let Some(existing) = NonNull::new(*color_space_ptr as *mut c_void) {
+                existing
+            } else {
+                // SAFETY: Standard device RGB color space; released in `Drop`.
+                let Some(created) = (unsafe { CGColorSpaceCreateDeviceRGB() }) else {
+                    unsafe { CGDataProviderRelease(provider) };
+                    return Err(RenderError::CommandExecution(
+                        "CGColorSpaceCreateDeviceRGB failed".into(),
+                    ));
+                };
+                *color_space_ptr = created.as_ptr() as usize;
+                created
+            };
+
+            let bytes_per_row = (phys_w as usize) * 4;
+            // SAFETY: `provider` holds exact `phys_w * phys_h * 4` RGBA8 pixels alive via `Arc`.
+            let cg_image = unsafe {
+                CGImageCreate(
+                    phys_w as usize,
+                    phys_h as usize,
+                    8,
+                    32,
+                    bytes_per_row,
+                    space,
+                    RGBA_BITMAP_INFO,
+                    provider,
+                    None,
+                    false,
+                    K_CG_RENDERING_INTENT_DEFAULT,
+                )
+            };
+            // SAFETY: `CGImageCreate` retains `provider` internally.
+            unsafe { CGDataProviderRelease(provider) };
+            let Some(cg_img) = cg_image else {
+                return Err(RenderError::CommandExecution("CGImageCreate failed".into()));
+            };
+
+            if let (
+                Some(layer),
+                Ok(tx_cls),
+                Ok(sel_begin),
+                Ok(sel_disable),
+                Ok(sel_commit),
+                Ok(sel_contents),
+                Ok(sel_scale),
+            ) = (
+                NonNull::new(layer_ptr as *mut c_void),
+                get_class(c"CATransaction"),
+                get_sel(c"begin"),
+                get_sel(c"setDisableActions:"),
+                get_sel(c"commit"),
+                get_sel(c"setContents:"),
+                get_sel(c"setContentsScale:"),
+            ) {
+                // SAFETY: Main-thread zero-copy `CALayer.contents` swap without implicit animation.
+                unsafe {
+                    msg_send!(tx_cls, sel_begin => ());
+                    msg_send!(tx_cls, sel_disable, (1i8, i8) => ());
+                    msg_send!(layer, sel_contents, (Some(cg_img), Option<NonNull<c_void>>) => ());
+                    msg_send!(layer, sel_scale, (scale, f64) => ());
+                    msg_send!(tx_cls, sel_commit => ());
+                }
             }
+            // SAFETY: `CALayer.setContents:` retains `cg_img` while presenting; drop our local +1 ref.
+            unsafe { CGImageRelease(cg_img) };
+            *next_buf_idx = 1 - slot_idx;
+            Ok(())
         }
 
         fn update_debug_perf_readout(&mut self, render_us: u64) {
@@ -687,117 +846,81 @@ mod macos_window {
         }
 
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
-            let slot_idx = self.select_reusable_buffer_slot();
-            let (timings, present_started) = {
-                let Some(buf) = Arc::get_mut(&mut self.frame_buffers[slot_idx]) else {
-                    return Err(RenderError::CommandExecution(
-                        "selected framebuffer slot unexpectedly shared".into(),
-                    ));
-                };
-                if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
-                    let mut debug_scene = scene.clone();
-                    append_fps_overlay(
-                        &mut debug_scene,
-                        f64::from(scene.logical_width),
-                        f64::from(scene.logical_height),
-                        &self.fps_history,
-                    );
-                    let started = Instant::now();
-                    (
-                        self.raster.render_frame_into(&debug_scene, buf)?,
-                        Some(started),
-                    )
-                } else {
-                    (self.raster.render_frame_into(scene, buf)?, None)
-                }
+            // Measure entire end-to-end main-thread present path (overlay + GPU encode + commit).
+            let present_started = Instant::now();
+            let debug_scene_opt = if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
+                let mut debug_scene = scene.clone();
+                append_fps_overlay(
+                    &mut debug_scene,
+                    f64::from(scene.logical_width),
+                    f64::from(scene.logical_height),
+                    &self.fps_history,
+                );
+                Some(debug_scene)
+            } else {
+                None
             };
-            let phys_w = timings.width;
-            let phys_h = timings.height;
-            let arc_clone = Arc::clone(&self.frame_buffers[slot_idx]);
-            let len = arc_clone.len();
-            let raw_data = arc_clone.as_ptr().cast::<c_void>();
-            let info_ptr = NonNull::new(Arc::into_raw(arc_clone).cast_mut().cast::<c_void>());
+            let active_scene = debug_scene_opt.as_ref().unwrap_or(scene);
 
-            // SAFETY: `release_arc_rgba_buffer` reclaims the `Arc<Vec<u8>>` clone when CoreGraphics finishes.
-            let Some(provider) = (unsafe {
-                CGDataProviderCreateWithData(info_ptr, raw_data, len, release_arc_rgba_buffer)
-            }) else {
-                unsafe { release_arc_rgba_buffer(info_ptr, raw_data, len) };
-                return Err(RenderError::CommandExecution(
-                    "CGDataProviderCreateWithData failed".into(),
-                ));
-            };
-            let space = match self.ensure_color_space() {
-                Ok(s) => s,
-                Err(err) => {
-                    // SAFETY: Releases `provider` (and its retained `Arc`) on color-space failure.
-                    unsafe { CGDataProviderRelease(provider) };
-                    return Err(err);
+            let presented = match &mut self.backend {
+                WindowBackend::Metal {
+                    renderer,
+                    metal_layer_ptr,
+                    drawable_w,
+                    drawable_h,
+                    drawable_scale,
+                } => {
+                    let (phys_w, phys_h) = active_scene.physical_dimensions()?;
+                    let Some(metal_layer) = NonNull::new(*metal_layer_ptr as *mut c_void) else {
+                        return Err(RenderError::CommandExecution(
+                            "CAMetalLayer pointer unexpectedly nil".into(),
+                        ));
+                    };
+                    if phys_w != *drawable_w
+                        || phys_h != *drawable_h
+                        || (active_scene.scale - *drawable_scale).abs() > 0.01
+                    {
+                        sync_metal_layer_drawable(metal_layer, phys_w, phys_h, active_scene.scale);
+                        *drawable_w = phys_w;
+                        *drawable_h = phys_h;
+                        *drawable_scale = active_scene.scale;
+                    }
+                    renderer.present_to_metal_layer(metal_layer, active_scene)?
                 }
-            };
-            let bytes_per_row = (phys_w as usize) * 4;
-            // SAFETY: `provider` holds exact `phys_w * phys_h * 4` RGBA8 pixels alive via `Arc`.
-            let cg_image = unsafe {
-                CGImageCreate(
-                    phys_w as usize,
-                    phys_h as usize,
-                    8,
-                    32,
-                    bytes_per_row,
-                    space,
-                    RGBA_BITMAP_INFO,
-                    provider,
-                    None,
-                    false,
-                    K_CG_RENDERING_INTENT_DEFAULT,
-                )
-            };
-            // SAFETY: `CGImageCreate` retains `provider` internally.
-            unsafe { CGDataProviderRelease(provider) };
-            let Some(cg_img) = cg_image else {
-                return Err(RenderError::CommandExecution("CGImageCreate failed".into()));
+                WindowBackend::RasterFallback {
+                    raster,
+                    layer_ptr,
+                    color_space_ptr,
+                    frame_buffers,
+                    next_buf_idx,
+                } => {
+                    Self::present_raster_fallback(
+                        raster,
+                        *layer_ptr,
+                        color_space_ptr,
+                        frame_buffers,
+                        next_buf_idx,
+                        self.scale,
+                        active_scene,
+                    )?;
+                    true
+                }
             };
 
-            if let (
-                Some(layer),
-                Ok(tx_cls),
-                Ok(sel_begin),
-                Ok(sel_disable),
-                Ok(sel_commit),
-                Ok(sel_contents),
-                Ok(sel_scale),
-            ) = (
-                NonNull::new(self.layer_ptr as *mut c_void),
-                get_class(c"CATransaction"),
-                get_sel(c"begin"),
-                get_sel(c"setDisableActions:"),
-                get_sel(c"commit"),
-                get_sel(c"setContents:"),
-                get_sel(c"setContentsScale:"),
-            ) {
-                // SAFETY: Main-thread zero-copy `CALayer.contents` swap without implicit animation.
-                unsafe {
-                    msg_send!(tx_cls, sel_begin => ());
-                    msg_send!(tx_cls, sel_disable, (1i8, i8) => ());
-                    msg_send!(layer, sel_contents, (Some(cg_img), Option<NonNull<c_void>>) => ());
-                    msg_send!(layer, sel_scale, (self.scale, f64) => ());
-                    msg_send!(tx_cls, sel_commit => ());
-                }
-            }
-            // SAFETY: `CALayer.setContents:` retains `cg_img` while presenting; drop our local +1
-            // ref so the buffer slot returns to `Arc::strong_count == 1` once Core Animation swaps.
-            unsafe { CGImageRelease(cg_img) };
-            self.next_buf_idx = 1 - slot_idx;
-            if let Some(started) = present_started {
+            if presented {
                 let now = Instant::now();
-                let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
-                    now.saturating_duration_since(prev).as_secs_f32() * 1000.0
-                });
-                self.last_frame_at = Some(now);
-                let render_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
-                self.fps_history.record(render_ms, frame_dt_ms);
+                let elapsed = now.saturating_duration_since(present_started);
+                let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
+                    let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
+                        now.saturating_duration_since(prev).as_secs_f32() * 1000.0
+                    });
+                    self.last_frame_at = Some(now);
+                    let render_ms = elapsed.as_secs_f32() * 1000.0;
+                    self.fps_history.record(render_ms, frame_dt_ms);
+                }
+                self.update_debug_perf_readout(elapsed_us);
             }
-            self.update_debug_perf_readout(timings.render_us);
             Ok(())
         }
     }
@@ -2080,25 +2203,110 @@ mod macos_window {
         };
         let display_hz = query_window_display_max_hz(window.as_non_null());
 
-        let layer_cls = get_class(c"CALayer")?;
         let sel_layer = get_sel(c"layer")?;
         let sel_set_opaque = get_sel(c"setOpaque:")?;
-        let sel_set_gravity = get_sel(c"setContentsGravity:")?;
         let sel_set_contents_scale = get_sel(c"setContentsScale:")?;
         let sel_set_layer = get_sel(c"setLayer:")?;
         let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
-        let gravity_resize = rust_to_nsstring("resize")?;
-        // SAFETY: Layer-hosting `OwoMuxView` (`setLayer:` before `setWantsLayer:YES`) keeps
-        // AppKit from invoking `drawRect:` or overwriting `layer.contents` on resize.
-        let layer_ptr = unsafe { msg_send!(layer_cls, sel_layer => Option<NonNull<c_void>>) }
-            .ok_or_else(|| RenderError::CommandExecution("CALayer layer returned nil".into()))?;
-        unsafe {
-            msg_send!(layer_ptr, sel_set_opaque, (1i8, i8) => ());
-            msg_send!(layer_ptr, sel_set_gravity, (gravity_resize, NonNull<c_void>) => ());
-            msg_send!(layer_ptr, sel_set_contents_scale, (scale, f64) => ());
-            msg_send!(mux_view.as_non_null(), sel_set_layer, (layer_ptr, NonNull<c_void>) => ());
-            msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
-        }
+
+        // Prefer direct Apple Silicon Metal (`CAMetalLayer`, BGRA8Unorm, default colorspace);
+        // gracefully fall back to `SceneRasterTarget` + `CALayer` only when Metal is unavailable.
+        let backend = match MetalSceneRenderer::new() {
+            Ok(metal_renderer) => {
+                let metal_layer_cls = get_class(c"CAMetalLayer")?;
+                let sel_set_device = get_sel(c"setDevice:")?;
+                let sel_set_pf = get_sel(c"setPixelFormat:")?;
+                let sel_set_fb_only = get_sel(c"setFramebufferOnly:")?;
+                let sel_set_max_drawables = get_sel(c"setMaximumDrawableCount:")?;
+                let sel_set_display_sync = get_sel(c"setDisplaySyncEnabled:")?;
+                let sel_responds = get_sel(c"respondsToSelector:")?;
+
+                // SAFETY: Allocates autoreleased `CAMetalLayer`, configures BGRA8Unorm + triple
+                // buffering + ProMotion display sync, and attaches before `setWantsLayer:YES`.
+                let metal_layer =
+                    unsafe { msg_send!(metal_layer_cls, sel_layer => Option<NonNull<c_void>>) }
+                        .ok_or_else(|| {
+                            RenderError::CommandExecution("CAMetalLayer layer returned nil".into())
+                        })?;
+                let phys_w = (f64::from(w) * scale).round().max(1.0) as u32;
+                let phys_h = (f64::from(h) * scale).round().max(1.0) as u32;
+                unsafe {
+                    msg_send!(
+                        metal_layer,
+                        sel_set_device,
+                        (metal_renderer.device_ptr(), NonNull<c_void>) => ()
+                    );
+                    msg_send!(
+                        metal_layer,
+                        sel_set_pf,
+                        (MTL_PIXEL_FORMAT_BGRA8_UNORM, usize) => ()
+                    );
+                    msg_send!(metal_layer, sel_set_fb_only, (1i8, i8) => ());
+                    msg_send!(metal_layer, sel_set_opaque, (1i8, i8) => ());
+                    msg_send!(metal_layer, sel_set_max_drawables, (3usize, usize) => ());
+                    let has_sync: i8 = msg_send!(
+                        metal_layer,
+                        sel_responds,
+                        (sel_set_display_sync, NonNull<c_void>) => i8
+                    );
+                    if has_sync != 0 {
+                        msg_send!(metal_layer, sel_set_display_sync, (1i8, i8) => ());
+                    }
+                }
+                sync_metal_layer_drawable(metal_layer, phys_w, phys_h, scale);
+                unsafe {
+                    msg_send!(
+                        mux_view.as_non_null(),
+                        sel_set_layer,
+                        (metal_layer, NonNull<c_void>) => ()
+                    );
+                    msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+                }
+                // SAFETY: Retain +1 reference for `WindowBackend::Metal` (released in `Drop`).
+                let retained = unsafe { objc_retain(metal_layer) }.ok_or_else(|| {
+                    RenderError::CommandExecution("objc_retain(CAMetalLayer) failed".into())
+                })?;
+                WindowBackend::Metal {
+                    renderer: Box::new(metal_renderer),
+                    metal_layer_ptr: retained.as_ptr() as usize,
+                    drawable_w: phys_w,
+                    drawable_h: phys_h,
+                    drawable_scale: scale,
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "owo-mux: Metal GPU unavailable ({err}); falling back to CPU SceneRasterTarget"
+                );
+                let layer_cls = get_class(c"CALayer")?;
+                let sel_set_gravity = get_sel(c"setContentsGravity:")?;
+                let gravity_resize = rust_to_nsstring("resize")?;
+                // SAFETY: Layer-hosting `OwoMuxView` (`setLayer:` before `setWantsLayer:YES`).
+                let layer_ptr =
+                    unsafe { msg_send!(layer_cls, sel_layer => Option<NonNull<c_void>>) }
+                        .ok_or_else(|| {
+                            RenderError::CommandExecution("CALayer layer returned nil".into())
+                        })?;
+                unsafe {
+                    msg_send!(layer_ptr, sel_set_opaque, (1i8, i8) => ());
+                    msg_send!(layer_ptr, sel_set_gravity, (gravity_resize, NonNull<c_void>) => ());
+                    msg_send!(layer_ptr, sel_set_contents_scale, (scale, f64) => ());
+                    msg_send!(
+                        mux_view.as_non_null(),
+                        sel_set_layer,
+                        (layer_ptr, NonNull<c_void>) => ()
+                    );
+                    msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+                }
+                WindowBackend::RasterFallback {
+                    raster: Box::new(SceneRasterTarget::new()?),
+                    layer_ptr: layer_ptr.as_ptr() as usize,
+                    color_space_ptr: 0,
+                    frame_buffers: [Arc::new(Vec::new()), Arc::new(Vec::new())],
+                    next_buf_idx: 0,
+                }
+            }
+        };
 
         let sel_set_content = get_sel(c"setContentView:")?;
         let sel_accepts_move = get_sel(c"setAcceptsMouseMovedEvents:")?;
@@ -2160,13 +2368,9 @@ mod macos_window {
         }
 
         let mut surface = AppKitWindowSurface {
-            raster: SceneRasterTarget::new()?,
+            backend,
             view_ptr: mux_view.as_non_null().as_ptr() as usize,
             window_ptr: window.as_non_null().as_ptr() as usize,
-            layer_ptr: layer_ptr.as_ptr() as usize,
-            color_space_ptr: 0,
-            frame_buffers: [Arc::new(Vec::new()), Arc::new(Vec::new())],
-            next_buf_idx: 0,
             render_rollup: owo_ctl::metrics::MetricRollup::new("mux", "frame_render", 60),
             ewma_render_us: 0.0,
             last_title_update: Instant::now(),
