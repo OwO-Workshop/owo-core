@@ -199,9 +199,8 @@ impl HabitatBridgeState {
         };
         let mut canvas = SlotCanvas::new(MuxSlotId::HabitatStrip.as_str(), bounds);
         let active_buddy_id = "owo_bot".to_owned();
-        if let Err(err) = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1)
-        {
-            eprintln!("owo-mux habitat atlas init warning: {err}");
+        if owo_home.is_some() || cfg!(feature = "embedded-fun-assets") {
+            let _ = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1);
         }
         Self {
             canvas,
@@ -403,7 +402,9 @@ impl WiredHabitatSlotBridge {
             let rev = guard.pack_rev;
             let bid = guard.active_buddy_id.clone();
             let home = guard.owo_home.clone();
-            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
+            if load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev).is_err() {
+                guard.canvas.atlas_mut().clear();
+            }
         }
     }
 
@@ -735,7 +736,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.host = self.host.with_owo_home(root.clone());
         self.owo_home = Some(root);
         self.loaded_buddy_sheet = None;
+        self.reload_runtime_packs();
         self
+    }
+
+    /// Scans `$OWO_HOME/global/palettes/` and (when `buddy_installed`) `$OWO_HOME/packs/` +
+    /// `$OWO_HOME/buddy/` for runtime palettes, biomes, and buddies via `owo-packs`.
+    pub fn reload_runtime_packs(&mut self) -> Option<crate::pack_loader::RuntimePackLoadReport> {
+        let home = self.owo_home.clone()?;
+        let report = self.shell.load_runtime_packs_from(&home);
+        self.sync_skin_from_shell();
+        Some(report)
     }
 
     #[must_use]
@@ -1096,10 +1107,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
         self.shell.notify_pack_rev(pack_rev);
+        if let Some(ref home) = self.owo_home {
+            self.bridge.set_owo_home(home.clone());
+        }
+        let _ = self.reload_runtime_packs();
         self.refresh_buddy_sheet_if_fun();
     }
 
     pub fn set_buddy_installed(&mut self, installed: bool) {
+        let was_installed = self.shell.buddy_installed();
         self.shell.set_buddy_installed(installed);
         if !installed {
             self.skin = MuxSkin::boring_default();
@@ -1107,6 +1123,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.loaded_buddy_sheet = None;
             self.audio.set_display_mode(DisplayMode::Boring);
             self.bridge.detach_shm();
+        } else if !was_installed {
+            let _ = self.reload_runtime_packs();
         }
     }
 
@@ -1122,12 +1140,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     return;
                 }
             }
-            match load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev) {
-                Ok(sheet) => {
+            let loaded = if self.owo_home.is_some() || cfg!(feature = "embedded-fun-assets") {
+                load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev).ok()
+            } else {
+                self.shell.buddy_catalog().sheet_for_id(&buddy_id)
+            };
+            match loaded {
+                Some(sheet) => {
                     self.shell.set_buddy_sheet(Some(sheet));
                     self.loaded_buddy_sheet = Some((buddy_id, rev, true));
                 }
-                Err(_) => {
+                None => {
                     self.shell.set_buddy_sheet(None);
                     self.loaded_buddy_sheet = Some((buddy_id, rev, false));
                 }
@@ -1840,14 +1863,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) {
         if matches!(service_id, None | Some("buddy")) && !removed {
             if !self.shell.buddy_installed() {
-                self.shell.set_buddy_installed(true);
+                self.set_buddy_installed(true);
             }
             if key == "buddy.ambient" {
                 if let Some(obj) = payload {
                     if let Ok(Some(new_rev)) = self.bridge.update_from_ambient_payload(obj) {
-                        self.shell.notify_pack_rev(new_rev);
+                        self.notify_pack_rev(new_rev);
+                    } else {
+                        self.refresh_buddy_sheet_if_fun();
                     }
-                    self.refresh_buddy_sheet_if_fun();
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
                     }
@@ -4242,12 +4266,21 @@ mod tests {
             fun_scene.quads.iter().any(|q| q.kind == "habitat_ambient"),
             "Fun mode must render SlotCanvas ambient descriptor inside HabitatStrip"
         );
+        #[cfg(feature = "embedded-fun-assets")]
         assert!(
             fun_scene
                 .sprites
                 .iter()
                 .any(|s| s.tex_w == 64 && s.tex_h == 64),
             "Fun mode must emit real 64x64 buddy sprites decoded from 512x256 PNG-32 sheets"
+        );
+        #[cfg(not(feature = "embedded-fun-assets"))]
+        assert!(
+            !fun_scene
+                .sprites
+                .iter()
+                .any(|s| s.tex_w == 64 && s.tex_h == 64),
+            "default Boring build without runtime packs must emit 0 embedded buddy sprites"
         );
 
         rt.notify_pack_rev(3);
@@ -4294,10 +4327,19 @@ mod tests {
         let pincer_png = spec_dir.join("pincer").join("sheet.png");
         let owo_bot_png = spec_dir.join("owo_bot").join("sheet.png");
         let sheet_path = buddy_dir.join("sheet.png");
+        let pincer_dir = root
+            .join("buddy")
+            .join("global")
+            .join("buddies")
+            .join("pincer");
+        std::fs::create_dir_all(&pincer_dir)?;
+        std::fs::copy(&pincer_png, pincer_dir.join("sheet.png"))?;
         std::fs::copy(&pincer_png, &sheet_path)?;
 
-        let expected_pincer = load_buddy_sprite_sheet(None, "pincer", 1)?;
-        let expected_owo_bot = load_buddy_sprite_sheet(None, "owo_bot", 2)?;
+        let expected_pincer = load_buddy_sprite_sheet(Some(&root), "pincer", 1)?;
+        let (ow, oh, orgba) = crate::atlas_cache::decode_png_rgba(&std::fs::read(&owo_bot_png)?)?;
+        let expected_owo_bot =
+            crate::atlas_cache::AtlasSpriteSheet::new_grid("owo_bot", 2, ow, oh, 8, 4, orgba)?;
         assert_ne!(
             expected_pincer.extract_frame_rgba(0),
             expected_owo_bot.extract_frame_rgba(0)

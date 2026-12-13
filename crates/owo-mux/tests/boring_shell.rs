@@ -171,11 +171,14 @@ fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Palette registry carries 4 Boring corporate palettes and 10 Fun biome color palettes
-    // while keeping 0 Fun assets loaded in Boring mode.
+    // Palette registry always carries 4 Boring corporate palettes; embedded Fun biomes are
+    // present only when `embedded-fun-assets` is enabled (0 in default Boring base build).
     let reg = PaletteRegistry::new();
     assert_eq!(reg.boring_palettes().len(), 4);
+    #[cfg(feature = "embedded-fun-assets")]
     assert_eq!(reg.fun_biomes().len(), 10);
+    #[cfg(not(feature = "embedded-fun-assets"))]
+    assert_eq!(reg.fun_biomes().len(), 0);
     assert_eq!(reg.loaded_fun_asset_count(DisplayMode::Boring), 0);
 }
 

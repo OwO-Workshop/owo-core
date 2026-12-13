@@ -13,9 +13,10 @@ use owo_mux::left_rail::{
 };
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{
-    ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite, Z_PANEL, Z_POPOVER,
-};
+use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::render_target::{Z_PANEL, Z_POPOVER};
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary, TopBarState};
 use owo_mux::DisplayMode;
 
@@ -94,6 +95,7 @@ fn save_and_roundtrip_png(
     Ok(out_path)
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
@@ -339,6 +341,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> TestResult {
     let mut target = SceneRasterTarget::new()?;

@@ -749,6 +749,31 @@ impl RightPanelState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        self.append_right_panel_scene_with_catalog(
+            x,
+            y,
+            width,
+            height,
+            theme,
+            BuddyCatalog::global(),
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Appends the Variant `#16` Right Panel scene using an explicit [`BuddyCatalog`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_right_panel_scene_with_catalog(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        theme: &ResolvedTheme,
+        buddy_catalog: &BuddyCatalog,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
         if !self.is_open
             || !x.is_finite()
             || !y.is_finite()
@@ -789,6 +814,7 @@ impl RightPanelState {
         if let Some(agent) = &self.ctx_agent {
             let mut sink = SceneSink {
                 theme,
+                buddy_catalog,
                 scene,
                 hit_rects,
             };
@@ -879,6 +905,7 @@ impl RightPanelState {
         let max_y = y + height - pad;
         let mut sink = SceneSink {
             theme,
+            buddy_catalog,
             scene,
             hit_rects,
         };
@@ -1066,6 +1093,7 @@ impl RightPanelState {
         let status_w = (status_raw.len() as f64 * 6.0 + 14.0).clamp(36.0, 108.0);
         let mut modal_sink = SceneSink {
             theme,
+            buddy_catalog: BuddyCatalog::global(),
             scene,
             hit_rects,
         };
@@ -1520,7 +1548,7 @@ impl RightPanelState {
                 let frame_idx =
                     buddy_anim.step(sink.scene.frame_time_ms, buddy_seed, 8, self.reduce_motion)
                         as u32;
-                BuddyCatalog::global().push_buddy_composite(
+                sink.buddy_catalog.push_buddy_composite(
                     sink.scene,
                     "right_speak_pill_buddy",
                     &self.speak_buddy_id,
@@ -2119,7 +2147,7 @@ impl RightPanelState {
             let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
             let frame_idx =
                 ctx_anim.step(sink.scene.frame_time_ms, ctx_seed, 8, self.reduce_motion) as u32;
-            BuddyCatalog::global().push_buddy_composite(
+            sink.buddy_catalog.push_buddy_composite(
                 sink.scene,
                 "right_ctx_agent_buddy",
                 &agent.buddy_id,
@@ -2393,6 +2421,7 @@ impl RightPanelState {
 
 struct SceneSink<'a> {
     theme: &'a ResolvedTheme,
+    buddy_catalog: &'a BuddyCatalog,
     scene: &'a mut RenderScene,
     hit_rects: &'a mut Vec<LayoutRect>,
 }

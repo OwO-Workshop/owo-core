@@ -10,7 +10,9 @@ use std::time::Instant;
 use owo_ctl::LayoutRect;
 use owo_mux::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
 use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{PaletteKind, PaletteRegistry};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::palette::PaletteKind;
+use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
@@ -369,6 +371,7 @@ fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
     let reg = PaletteRegistry::new();
@@ -735,6 +738,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
     Ok(scene)
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn raster_cached_warm_frames_are_pixel_identical_to_fresh_target() -> TestResult {
     let scene = build_fun_ancient_temple_2880x1800_scene(1_000)?;

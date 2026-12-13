@@ -13,7 +13,7 @@ use std::thread;
 
 use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
-use owo_mux::headless::{CaptureModal, CapturePopover, HeadlessCaptureState};
+use owo_mux::headless::{resolve_owo_home, CaptureModal, CapturePopover, HeadlessCaptureState};
 use owo_mux::live_data::{resolve_release_current_binary, BinaryWatch};
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
@@ -2866,10 +2866,14 @@ fn build_capture_runtime<C: Clock>(
         live.start_live_poller();
         live
     };
-    if let Some(ref home) = opts.owo_home {
-        rt = rt.with_owo_home(home.clone());
+    if let Some(home) = opts
+        .owo_home
+        .clone()
+        .or_else(|| resolve_owo_home(None).ok())
+    {
+        rt = rt.with_owo_home(home);
     }
-    if opts.fun_mode {
+    if opts.fun_mode && rt.shell().has_fun_packs() {
         let mut cfg = Map::new();
         cfg.insert("display.mode".into(), Value::String("fun".into()));
         let _ = rt.apply_config_map(&cfg)?;
@@ -3025,10 +3029,14 @@ fn main() -> ExitCode {
                 }
             };
             rt.start_live_poller();
-            if let Some(ref home) = opts.owo_home {
-                rt = rt.with_owo_home(home.clone());
+            if let Some(home) = opts
+                .owo_home
+                .clone()
+                .or_else(|| resolve_owo_home(None).ok())
+            {
+                rt = rt.with_owo_home(home);
             }
-            if opts.fun_mode {
+            if opts.fun_mode && rt.shell().has_fun_packs() {
                 let mut cfg = Map::new();
                 cfg.insert("display.mode".into(), Value::String("fun".into()));
                 if let Err(err) = rt.apply_config_map(&cfg) {
@@ -3147,7 +3155,9 @@ mod tests {
                     && o.capture_state.modal == Some(CaptureModal::Buddy)
                     && o.capture_state.collapse_right
         ));
+        #[cfg(feature = "embedded-fun-assets")]
         assert!(parse_args(&["--biome".into(), "invalid-biome".into()]).is_err());
+        assert!(parse_args(&["--biome".into(), "../traversal".into()]).is_err());
         assert!(parse_args(&["--palette".into(), "invalid-pal".into()]).is_err());
         assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());
         assert!(parse_args(&["--modal".into(), "bogus".into()]).is_err());

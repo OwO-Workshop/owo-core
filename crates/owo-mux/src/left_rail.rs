@@ -113,6 +113,7 @@ pub struct HabitatState {
     pub hop_y: f64,
     pub facing_right: bool,
     pub helper_buddy_idx: usize,
+    helper_buddy_override: Option<String>,
     pub hat: BuddyHat,
     pub accessory: BuddyAccessory,
     pub thought: String,
@@ -136,6 +137,7 @@ impl Default for HabitatState {
             hop_y: 0.0,
             facing_right: true,
             helper_buddy_idx: 1, // owo_bot
+            helper_buddy_override: None,
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
             thought: Self::biome_thought("ancient-temple").to_owned(),
@@ -159,10 +161,23 @@ impl HabitatState {
     pub fn is_moving(&self) -> bool {
         (self.x - self.target_x).abs() > 0.5 || self.hop_y.abs() > 0.1 || self.react_ticks > 0
     }
-    /// Returns the canonical slug of the currently active helper buddy (`ALL_BUDDIES`).
+    /// Returns the slug of the currently active helper buddy (runtime override or canonical).
     #[must_use]
-    pub fn helper_buddy_id(&self) -> &'static str {
+    pub fn helper_buddy_id(&self) -> &str {
+        if let Some(ref custom) = self.helper_buddy_override {
+            return custom.as_str();
+        }
         ALL_BUDDIES[self.helper_buddy_idx % ALL_BUDDIES.len()].id
+    }
+
+    /// Sets the active helper buddy by canonical or runtime-loaded pack slug.
+    pub fn set_helper_buddy_id(&mut self, buddy_id: &str) {
+        if let Some(idx) = BuddyCatalog::index_of(buddy_id) {
+            self.helper_buddy_idx = idx;
+            self.helper_buddy_override = None;
+        } else if !buddy_id.is_empty() {
+            self.helper_buddy_override = Some(buddy_id.to_owned());
+        }
     }
 
     /// Resolves effective hat for `biome_id`, automatically equipping `BuddyHat::Santa` in
@@ -526,7 +541,7 @@ pub enum SessionDropOutcome {
 }
 
 /// Render configuration passed into [`LeftRailState::append_v16_left_rail_scene`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct LeftRailRenderOptions<'a> {
     pub display_mode: DisplayMode,
     pub buddy_installed: bool,
@@ -543,6 +558,7 @@ pub struct LeftRailRenderOptions<'a> {
     pub wire_open: bool,
     pub hovered_id: Option<&'a str>,
     pub hold_delete: Option<(&'a str, u64)>,
+    pub buddy_catalog: Option<&'a BuddyCatalog>,
 }
 
 impl<'a> LeftRailRenderOptions<'a> {
@@ -565,6 +581,7 @@ impl<'a> LeftRailRenderOptions<'a> {
             wire_open: false,
             hovered_id: None,
             hold_delete: None,
+            buddy_catalog: None,
         }
     }
 
@@ -620,6 +637,12 @@ impl<'a> LeftRailRenderOptions<'a> {
     #[must_use]
     pub const fn with_hold_delete(mut self, hold_delete: Option<(&'a str, u64)>) -> Self {
         self.hold_delete = hold_delete;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_buddy_catalog(mut self, catalog: &'a BuddyCatalog) -> Self {
+        self.buddy_catalog = Some(catalog);
         self
     }
 }
@@ -1276,6 +1299,7 @@ impl LeftRailState {
 
     /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`] with a biome-aware reaction thought.
     pub fn habitat_click_buddy(&mut self) {
+        self.habitat.helper_buddy_override = None;
         self.habitat.helper_buddy_idx = (self.habitat.helper_buddy_idx + 1) % ALL_BUDDIES.len();
         let spec = ALL_BUDDIES[self.habitat.helper_buddy_idx];
         let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
@@ -1353,7 +1377,13 @@ impl LeftRailState {
         let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
-        if BuddyCatalog::index_of(buddy_id).is_some() {
+        if BuddyCatalog::index_of(buddy_id).is_some()
+            || (!buddy_id.is_empty()
+                && buddy_id.len() <= 48
+                && buddy_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        {
             sess.buddy_id = buddy_id.to_owned();
         }
         sess.hat = hat;
@@ -3405,7 +3435,11 @@ impl LeftRailState {
         let effective_hat = self.habitat.effective_hat(&theme.palette_id);
         let buddy_rect = Rect::new(buddy_x, buddy_y, 40.0, 40.0);
 
-        BuddyCatalog::global().push_buddy_composite(
+        let catalog: &BuddyCatalog = match opts.buddy_catalog {
+            Some(c) => c,
+            None => BuddyCatalog::global(),
+        };
+        catalog.push_buddy_composite(
             scene,
             "habitat_buddy_sprite",
             self.habitat.helper_buddy_id(),
@@ -4237,7 +4271,11 @@ impl LeftRailState {
             let buddy_seed =
                 derive_anim_seed(scene.anim_seed, &format!("session_buddy_{}", sess.id));
             let col = buddy_anim.step(opts.now_ms, buddy_seed, 8, opts.reduce_motion) as u32;
-            BuddyCatalog::global().push_buddy_composite(
+            let catalog: &BuddyCatalog = match opts.buddy_catalog {
+                Some(c) => c,
+                None => BuddyCatalog::global(),
+            };
+            catalog.push_buddy_composite(
                 scene,
                 &format!("session_sprite_{}", sess.id),
                 &sess.buddy_id,

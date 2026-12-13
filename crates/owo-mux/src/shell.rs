@@ -2,8 +2,8 @@
 //!
 //! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`PtyStreamTerminal`]
 //! (multi-session live PTY map), [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
-//! all 10 living pixel biomes (`biome_art`), all 16 embedded `512x256` PNG-32 buddy sheets
-//! (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
+//! runtime pack-loaded (or opt-in `embedded-fun-assets`) biomes (`biome_art`) and buddy sprite
+//! sheets (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
 //! New OwO Session Picker, 456px Buddy Customizer, Ticket Detail, System Monitor, Wire Inspector,
 //! Unified Settings), true `260ms` double-tap chords, keyboard panel focus ring, and the 6
 //! biome/buddy [`MuxSlotBridge`] slots into a single pure scene builder + interactive input router
@@ -11,7 +11,6 @@
 //! parity and strict §3.4 layout invariance.
 
 use std::collections::HashMap;
-use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
+#[cfg(feature = "embedded-fun-assets")]
+use crate::atlas_cache::decode_png_rgba;
 use crate::atlas_cache::{
-    decode_png_rgba, AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle,
+    AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyEntryMeta, BuddyPose, BuddyStyle,
     ALL_BUDDIES,
 };
 use crate::biome_art::{self, PrimaryFrameRects};
@@ -44,6 +45,7 @@ use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
 };
 use crate::monitor_wire::MonitorWireState;
+use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use crate::px_icon::{
     buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
@@ -104,7 +106,9 @@ pub struct ClickBounce {
     pub duration_ms: u64,
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 const EMBEDDED_OWO_BOT_SHEET: &[u8] = include_bytes!("../../../spec/buddies/owo_bot/sheet.png");
+#[cfg(feature = "embedded-fun-assets")]
 const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pincer/sheet.png");
 const V16_DEMO_TERMINAL_BYTES: &[u8] =
     b"\x1b[2J\x1b[H\x1b[1;33m$ cargo test -p owo-mux-core\x1b[0m\r\n\
@@ -122,11 +126,11 @@ pub const BUDDY_SHEET_ROWS: u32 = 4;
 const HELPER_NAMED_ANIM_DURATION_MS: u64 = 2_600;
 const HELPER_LOG_CAPACITY: usize = 40;
 
-/// Loads a real `512x256` RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames).
+/// Loads a real RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames or custom pack grid).
 ///
 /// Lookup order:
-/// 1. `<owo_home>/buddy/global/buddies/<buddy_id>/sheet.png` (respecting `OWO_HOME` / `$HOME/.owo`)
-/// 2. Embedded workspace fallback (`spec/buddies/owo_bot/sheet.png` or `pincer/sheet.png`).
+/// 1. `<owo_home>/buddy/global/buddies/<buddy_id>/` and `<owo_home>/packs/` (fail-closed `O_NOFOLLOW`)
+/// 2. Embedded workspace fallback ONLY when `feature = "embedded-fun-assets"` is enabled.
 pub fn load_buddy_sprite_sheet(
     owo_home: Option<&Path>,
     buddy_id: &str,
@@ -144,44 +148,35 @@ pub fn load_buddy_sprite_sheet(
     };
 
     if let Ok(root) = resolve_owo_home(owo_home) {
-        let candidate = root
-            .join("buddy")
-            .join("global")
-            .join("buddies")
-            .join(safe_id)
-            .join("sheet.png");
-        if let Ok(bytes) = fs::read(&candidate) {
-            if let Ok((w, h, rgba)) = decode_png_rgba(&bytes) {
-                if let Ok(sheet) = AtlasSpriteSheet::new_grid(
-                    safe_id,
-                    pack_rev,
-                    w,
-                    h,
-                    BUDDY_SHEET_COLS,
-                    BUDDY_SHEET_ROWS,
-                    rgba,
-                ) {
-                    return Ok(sheet);
-                }
-            }
+        if let Some(sheet) = load_buddy_sheet_from_dir(&root, safe_id, pack_rev) {
+            return Ok(sheet);
         }
     }
 
-    let fallback_bytes = if safe_id == "pincer" {
-        EMBEDDED_PINCER_SHEET
-    } else {
-        EMBEDDED_OWO_BOT_SHEET
-    };
-    let (w, h, rgba) = decode_png_rgba(fallback_bytes)?;
-    AtlasSpriteSheet::new_grid(
-        safe_id,
-        pack_rev,
-        w,
-        h,
-        BUDDY_SHEET_COLS,
-        BUDDY_SHEET_ROWS,
-        rgba,
-    )
+    #[cfg(feature = "embedded-fun-assets")]
+    {
+        let fallback_bytes = if safe_id == "pincer" {
+            EMBEDDED_PINCER_SHEET
+        } else {
+            EMBEDDED_OWO_BOT_SHEET
+        };
+        let (w, h, rgba) = decode_png_rgba(fallback_bytes)?;
+        AtlasSpriteSheet::new_grid(
+            safe_id,
+            pack_rev,
+            w,
+            h,
+            BUDDY_SHEET_COLS,
+            BUDDY_SHEET_ROWS,
+            rgba,
+        )
+    }
+    #[cfg(not(feature = "embedded-fun-assets"))]
+    {
+        Err(AtlasError::InvalidPng(format!(
+            "buddy sheet '{safe_id}' not found in runtime packs"
+        )))
+    }
 }
 
 /// Exact Variant `#16` shell pane rectangles (`12px` top/bottom, `14px` left/right, `10px`/`12px` gaps).
@@ -684,6 +679,8 @@ fn point_in_v16_rect(r: [f64; 4], x: f64, y: f64) -> bool {
 /// Variant `#16` GPUI Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
+    buddy_catalog: BuddyCatalog,
+    pack_load_notices: Vec<String>,
     requested_mode: DisplayMode,
     buddy_installed: bool,
     boring_palette_id: String,
@@ -813,6 +810,8 @@ impl BoringShell {
 
         Self {
             palette_registry: PaletteRegistry::new(),
+            buddy_catalog: BuddyCatalog::new_empty(),
+            pack_load_notices: Vec::new(),
             requested_mode: DisplayMode::Boring,
             buddy_installed: false,
             boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
@@ -920,6 +919,8 @@ impl BoringShell {
         }
         Self {
             palette_registry: PaletteRegistry::new(),
+            buddy_catalog: BuddyCatalog::new_empty(),
+            pack_load_notices: Vec::new(),
             requested_mode: DisplayMode::Boring,
             buddy_installed: false,
             boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
@@ -2197,6 +2198,70 @@ impl BoringShell {
         &mut self.palette_registry
     }
 
+    #[must_use]
+    pub const fn buddy_catalog(&self) -> &BuddyCatalog {
+        &self.buddy_catalog
+    }
+
+    pub fn buddy_catalog_mut(&mut self) -> &mut BuddyCatalog {
+        &mut self.buddy_catalog
+    }
+
+    /// Non-fatal pack/palette validation notices recorded during the latest runtime pack load.
+    #[must_use]
+    pub fn pack_load_notices(&self) -> &[String] {
+        &self.pack_load_notices
+    }
+
+    /// Returns `true` when at least one Fun biome or buddy pack is available (runtime or embedded).
+    #[must_use]
+    pub fn has_fun_packs(&self) -> bool {
+        !self.palette_registry.fun_biomes().is_empty() || !self.buddy_catalog.is_empty()
+    }
+
+    /// Scans `owo_home` for custom Boring palettes (`$OWO_HOME/global/palettes/*.json`) and,
+    /// when `buddy_installed` is true, runtime Fun packs (`$OWO_HOME/packs/`,
+    /// `$OWO_HOME/buddy/global/buddies/`, `$OWO_HOME/buddy/products/mux/`).
+    pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
+        let report = load_runtime_packs(
+            owo_home,
+            self.buddy_installed,
+            self.pack_rev,
+            &mut self.palette_registry,
+            &mut self.buddy_catalog,
+        );
+        self.pack_load_notices = report.notices.clone();
+        let fun_ids: Vec<String> = self
+            .palette_registry
+            .fun_biomes()
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+        self.settings.sync_available_biomes(&fun_ids);
+        if self.buddy_installed
+            && self
+                .palette_registry
+                .get(crate::palette::PaletteKind::Fun, &self.fun_biome_id)
+                .is_none()
+        {
+            if let Some(first_biome) = fun_ids.first() {
+                self.fun_biome_id = first_biome.clone();
+                self.left_rail.set_habitat_biome(first_biome);
+            }
+        }
+        report
+    }
+
+    /// Selects a helper buddy by canonical or runtime-loaded pack ID.
+    pub fn select_helper_buddy(&mut self, buddy_id: &str) -> bool {
+        if self.buddy_catalog.has_buddy(buddy_id) {
+            self.left_rail.habitat_mut().set_helper_buddy_id(buddy_id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns `true` when this shell booted via [`Self::with_v16_live_workspace`].
     #[must_use]
     pub const fn is_live_workspace(&self) -> bool {
@@ -2795,7 +2860,12 @@ impl BoringShell {
     fn current_buddy_picker_active_index(&self) -> usize {
         let (_, buddy_id, hat, acc) = self.current_buddy_picker_state();
         match self.buddy_picker_tab {
-            BuddyPickerTab::Buddy => BuddyCatalog::index_of(&buddy_id).unwrap_or(0),
+            BuddyPickerTab::Buddy => self
+                .buddy_catalog
+                .all_entries()
+                .iter()
+                .position(|e| e.id == buddy_id)
+                .unwrap_or(0),
             BuddyPickerTab::Hat => BuddyHat::ALL.iter().position(|&h| h == hat).unwrap_or(0),
             BuddyPickerTab::Accessory => BuddyAccessory::ALL
                 .iter()
@@ -2822,9 +2892,7 @@ impl BoringShell {
             }
             Some(BuddyPickerTarget::Helper) => {
                 let hab = self.left_rail.habitat_mut();
-                if let Some(idx) = BuddyCatalog::index_of(&next_buddy) {
-                    hab.helper_buddy_idx = idx;
-                }
+                hab.set_helper_buddy_id(&next_buddy);
                 hab.hat = next_hat;
                 hab.accessory = next_acc;
                 hab.thought = format!("looking sharp as {next_buddy}!");
@@ -2985,16 +3053,19 @@ impl BoringShell {
             let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
             let chosen = if arg.is_empty() {
                 self.step_palette(1)
-            } else if let Some(found) = biome_art::ALL_BIOME_IDS
-                .iter()
-                .find(|&&b| b == arg || b.contains(&arg))
+            } else if let Some(found) = self
+                .palette_registry
+                .fun_biomes()
+                .into_iter()
+                .find(|b| b.id == arg || b.id.contains(&arg))
+                .map(|b| b.id.clone())
             {
-                let _ = self.select_fun_biome(found);
-                (*found).to_owned()
+                let _ = self.select_fun_biome(&found);
+                found
             } else {
                 self.push_helper_line(
                     HelperLogKind::Sys,
-                    format!("unknown biome '{arg}' (try space, christmas, sakura-shrine)"),
+                    format!("unknown biome '{arg}' (no matching Fun biome pack loaded)"),
                 );
                 return;
             };
@@ -3007,15 +3078,15 @@ impl BoringShell {
             let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
             if arg.is_empty() {
                 self.left_rail.habitat_click_buddy();
-            } else if let Some(spec) = ALL_BUDDIES.iter().find(|s| {
+            } else if let Some(spec) = self.buddy_catalog.all_entries().into_iter().find(|s| {
                 s.id == arg || s.id.contains(&arg) || s.title.to_ascii_lowercase().contains(&arg)
             }) {
-                self.left_rail.habitat_mut().helper_buddy_idx = spec.index;
+                self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
                 self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
             } else {
                 self.push_helper_line(
                     HelperLogKind::Sys,
-                    format!("unknown buddy '{arg}' (16 buddies: pincer..cloud)"),
+                    format!("unknown buddy '{arg}' (no matching buddy pack loaded)"),
                 );
                 return;
             }
@@ -3274,7 +3345,8 @@ impl BoringShell {
                 self.monitor_wire.mode() == MonitorOverlay::WireInspector,
             )
             .with_hovered_id(self.hovered_id.as_deref())
-            .with_hold_delete(hold_delete_arg);
+            .with_hold_delete(hold_delete_arg)
+            .with_buddy_catalog(&self.buddy_catalog);
 
         self.left_rail.append_v16_left_rail_scene(
             Rect::new(lx, ly, lw, lh),
@@ -3324,8 +3396,16 @@ impl BoringShell {
 
         // 4. Right Panel (316px when open)
         if let Some([rx, ry, rw, rh]) = layout.right_panel {
-            self.right_panel
-                .append_right_panel_scene(rx, ry, rw, rh, theme, scene, hit_rects);
+            self.right_panel.append_right_panel_scene_with_catalog(
+                rx,
+                ry,
+                rw,
+                rh,
+                theme,
+                &self.buddy_catalog,
+                scene,
+                hit_rects,
+            );
         }
 
         // 5. Keyboard Panel Focus Ring (`.v16-panel-focused`, 2px accent inset outline)
@@ -4039,7 +4119,7 @@ impl BoringShell {
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
             let col = helper_anim.step(now_ms, helper_seed, 8, self.reduce_motion()) as u32;
-            BuddyCatalog::global().push_buddy_composite(
+            self.buddy_catalog.push_buddy_composite(
                 scene,
                 "helper_hallway_buddy",
                 hab.helper_buddy_id(),
@@ -4991,7 +5071,14 @@ impl BoringShell {
         let t = &theme.tokens;
         let (title_text, active_buddy_id, active_hat, active_acc) =
             self.current_buddy_picker_state();
-        let spec = BuddyCatalog::spec(&active_buddy_id).unwrap_or(&ALL_BUDDIES[1]);
+        let spec = self
+            .buddy_catalog
+            .entry_meta(&active_buddy_id)
+            .unwrap_or_else(|| BuddyEntryMeta {
+                id: ALL_BUDDIES[1].id.to_owned(),
+                title: ALL_BUDDIES[1].title.to_owned(),
+                tagline: ALL_BUDDIES[1].tagline.to_owned(),
+            });
 
         let modal_w = (viewport_w * 0.92).clamp(280.0, 456.0).min(viewport_w);
         let grid_rows = match self.buddy_picker_tab {
@@ -5143,10 +5230,10 @@ impl BoringShell {
         } else {
             active_hat
         };
-        BuddyCatalog::global().push_buddy_composite(
+        self.buddy_catalog.push_buddy_composite(
             scene,
             "buddy_picker_spotlight_sprite",
-            spec.id,
+            &spec.id,
             (preview_pose, col),
             Rect::new(
                 stage_rect.x + (stage_rect.width - 40.0) * 0.5,
@@ -5479,7 +5566,8 @@ impl BoringShell {
 
         match self.buddy_picker_tab {
             BuddyPickerTab::Buddy => {
-                for (idx, b) in ALL_BUDDIES.iter().enumerate() {
+                let buddy_entries = self.buddy_catalog.all_entries();
+                for (idx, b) in buddy_entries.iter().enumerate() {
                     let cx = grid_x + ((idx % cols) as f64) * (cell_w + grid_gap);
                     let cy = grid_y + ((idx / cols) as f64) * (tile_h + grid_gap);
                     if cy + tile_h > max_y + 2.0 {
@@ -5524,10 +5612,10 @@ impl BoringShell {
                         );
                     }
 
-                    BuddyCatalog::global().push_buddy_composite(
+                    self.buddy_catalog.push_buddy_composite(
                         scene,
                         &format!("{oid}_spr"),
-                        b.id,
+                        &b.id,
                         (BuddyPose::Typing, 0),
                         Rect::new(cx + (cell_w - 32.0) * 0.5, cy + 5.0, 32.0, 32.0),
                         BuddyStyle::plain(&theme.palette_id, Z_MODAL),
@@ -5538,7 +5626,7 @@ impl BoringShell {
                         y: cy + 39.0,
                         width: cell_w - 4.0,
                         height: 14.0,
-                        text: b.id.to_owned(),
+                        text: b.id.clone(),
                         font_size: 9.5,
                         bold: true,
                         color: if is_sel { t.accent } else { t.text },
@@ -5551,7 +5639,7 @@ impl BoringShell {
                         y: cy + 53.0,
                         width: cell_w - 4.0,
                         height: 12.0,
-                        text: b.title.to_owned(),
+                        text: b.title.clone(),
                         font_size: 8.0,
                         bold: false,
                         color: t.muted,
@@ -5841,7 +5929,7 @@ impl BoringShell {
                             || self.left_rail.sessions().iter().any(|s| {
                                 s.status == SessionStatus::NeedsAttention || s.is_disconnected()
                             });
-                        BuddyCatalog::global().push_buddy_overlays(
+                        self.buddy_catalog.push_buddy_overlays(
                             &mut scene,
                             "habitat_buddy_sprite",
                             ambient_rect,
@@ -7793,9 +7881,9 @@ impl BoringShell {
         format!("key_tap:{key}")
     }
 
-    const fn buddy_picker_tab_len(&self) -> usize {
+    fn buddy_picker_tab_len(&self) -> usize {
         match self.buddy_picker_tab {
-            BuddyPickerTab::Buddy => ALL_BUDDIES.len(),
+            BuddyPickerTab::Buddy => self.buddy_catalog.len(),
             BuddyPickerTab::Hat => BuddyHat::ALL.len(),
             BuddyPickerTab::Accessory => BuddyAccessory::ALL.len(),
         }
@@ -7986,6 +8074,9 @@ impl BoringShell {
                 ));
             }
             let len = self.buddy_picker_tab_len();
+            if len == 0 {
+                return Some("nav:buddy_picker_empty".to_owned());
+            }
             self.buddy_picker_idx = match dir {
                 "up" => (self.buddy_picker_idx + len - 4.min(len)) % len,
                 "down" => (self.buddy_picker_idx + 4) % len,
@@ -8372,8 +8463,10 @@ impl BoringShell {
         if self.buddy_picker_target.is_some() {
             match self.buddy_picker_tab {
                 BuddyPickerTab::Buddy => {
-                    let b = ALL_BUDDIES[self.buddy_picker_idx % ALL_BUDDIES.len()];
-                    self.apply_buddy_picker_selection(Some(b.id), None, None);
+                    let entries = self.buddy_catalog.all_entries();
+                    if let Some(b) = entries.get(self.buddy_picker_idx % entries.len().max(1)) {
+                        self.apply_buddy_picker_selection(Some(&b.id), None, None);
+                    }
                 }
                 BuddyPickerTab::Hat => {
                     let h = BuddyHat::ALL[self.buddy_picker_idx % BuddyHat::ALL.len()];

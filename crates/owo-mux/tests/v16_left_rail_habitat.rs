@@ -7,9 +7,11 @@ use std::error::Error;
 use owo_mux::atlas_cache::{BuddyBadge, BuddyPose, ALL_BUDDIES};
 use owo_mux::biome_art::ALL_BIOME_IDS;
 use owo_mux::headless::SESSION_TILE_HEIGHT;
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::left_rail::SessionKind;
 use owo_mux::left_rail::{
-    InlineRenameTarget, LeftRailRenderOptions, LeftRailState, RenameOutcome, SessionKind,
-    SessionLinkState, SessionStatus, HABITAT_STAGE_MAX_X, HABITAT_STAGE_MIN_X, KEYBAR_KEY_COUNT,
+    InlineRenameTarget, LeftRailRenderOptions, LeftRailState, RenameOutcome, SessionLinkState,
+    SessionStatus, HABITAT_STAGE_MAX_X, HABITAT_STAGE_MIN_X, KEYBAR_KEY_COUNT,
 };
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
@@ -260,6 +262,7 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique_creation(
 ) -> TestResult {

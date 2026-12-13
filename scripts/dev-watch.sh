@@ -13,8 +13,10 @@ Options:
   --dev-fast          Build with Cargo `--profile dev-fast` (default; opt-level=2 + incremental)
   --release           Build with Cargo `--release`
   --dev               Build with default unoptimized `dev` profile
-  --debug-metrics     Enable `owo-mux` `debug-metrics` feature (default: enabled)
-  --no-debug-metrics  Disable `debug-metrics` feature
+  --debug-metrics         Enable `owo-mux` `debug-metrics` feature (default: enabled)
+  --no-debug-metrics      Disable `debug-metrics` feature
+  --embedded-fun-assets   Enable `owo-mux` `embedded-fun-assets` feature (default: enabled for local Fun dev)
+  --no-embedded-fun-assets Build pure Boring base `owo-mux` without embedded Fun assets
   --no-sign           Skip macOS codesigning (default for fast hot reload)
   --sign              Codesign `owo-mux` with ${OWO_DEV_CERT:-OwO Dev}
   --interval <sec>    Poll interval in seconds (default: 1)
@@ -36,6 +38,7 @@ die() {
 
 build_profile="dev-fast"
 debug_metrics=1
+embedded_fun_assets=1
 no_sign=1
 interval="1"
 run_once=0
@@ -62,6 +65,14 @@ while [ $# -gt 0 ]; do
       ;;
     --no-debug-metrics)
       debug_metrics=0
+      shift
+      ;;
+    --embedded-fun-assets)
+      embedded_fun_assets=1
+      shift
+      ;;
+    --no-embedded-fun-assets)
+      embedded_fun_assets=0
       shift
       ;;
     --no-sign)
@@ -147,8 +158,16 @@ if [ "$build_profile" = "release" ]; then
 elif [ "$build_profile" = "dev-fast" ]; then
   cargo_args+=(--profile dev-fast)
 fi
+feature_list=()
 if [ "$debug_metrics" -eq 1 ]; then
-  cargo_args+=(--features debug-metrics)
+  feature_list+=(debug-metrics)
+fi
+if [ "$embedded_fun_assets" -eq 1 ]; then
+  feature_list+=(embedded-fun-assets)
+fi
+if [ "${#feature_list[@]}" -gt 0 ]; then
+  joined_features="$(IFS=,; printf '%s' "${feature_list[*]}")"
+  cargo_args+=(--features "$joined_features")
 fi
 
 if [ "$dry_run" -eq 1 ]; then

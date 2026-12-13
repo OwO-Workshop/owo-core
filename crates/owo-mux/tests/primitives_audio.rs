@@ -19,14 +19,18 @@ use owo_mux::frame_pacing::{
     ActivityDemand, FrameAction, FramePacer, WindowOcclusionState,
     NS_WINDOW_OCCLUSION_STATE_VISIBLE, PROMOTION_MAX_HZ, STANDARD_REFRESH_HZ,
 };
-use owo_mux::headless::{
-    DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
-};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::headless::DEFAULT_BORING_SKIN;
+use owo_mux::headless::{LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT};
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::mux_skin::{
     MuxSkin, MuxSkinSpec, SkinError, SkinOrnamentSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX,
 };
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
-use owo_mux::render_target::{ColorRgba, MuxSlotBridge, RenderScene, SceneQuad};
+use owo_mux::render_target::{ColorRgba, MuxSlotBridge};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::render_target::{RenderScene, SceneQuad};
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall, MAX_AMBIENT_DESCRIPTOR_BYTES, MAX_SHM_STREAM_HZ,
@@ -87,6 +91,7 @@ fn make_sheet(
     AtlasSpriteSheet::new(key, pack_rev, width, height, frame_count, 2, rgba)
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_boring() -> TestResult
 {

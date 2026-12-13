@@ -7,6 +7,7 @@
 //! - Real `512x256` PNG-32 buddy sheet loading (`owo_bot`, `pincer`, and `$OWO_HOME` override).
 //! - Live `owo-ptyd` `zsh` PTY stream + `owod` `log.subscribe` (`metric.*` -> `MonitorWireState`) integration.
 
+#[cfg(feature = "embedded-fun-assets")]
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,29 +21,36 @@ use owo_ctl::{
     PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::atlas_cache::{decode_png_rgba, ALL_BUDDIES};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
+use owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::headless::{
-    CaptureModal, CapturePopover, HeadlessCaptureState, HeadlessMuxHost, DOUBLE_TAP_WINDOW_MS,
-    LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y,
-    STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    CaptureModal, CapturePopover, HeadlessCaptureState, HeadlessMuxHost, LEFT_RAIL_WIDTH,
+    RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
+    TOP_BAR_HEIGHT,
 };
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::palette::PaletteRegistry;
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::render_target::{
     MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_CHROME_ORNAMENT,
     Z_MODAL, Z_MODAL_ORNAMENT,
 };
 use owo_mux::right_panel::RightPanelTab;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
-use owo_mux::shell::{
-    compute_v16_layout, load_buddy_sprite_sheet, terminal_grid_for_viewport, BoringShell,
-    BuddyPickerTab, PanelFocus,
-};
+use owo_mux::shell::{compute_v16_layout, terminal_grid_for_viewport, BoringShell, PanelFocus};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::shell::{load_buddy_sprite_sheet, BuddyPickerTab};
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::terminal_pane::TelemetryStripData;
 use owo_mux::DisplayMode;
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -107,6 +115,7 @@ fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
 }
 
 /// Computes `(distinct_rgb_count, horizontal_edge_transitions)` inside a region of decoded RGBA pixels.
+#[cfg(feature = "embedded-fun-assets")]
 fn region_richness(
     rgba: &[u8],
     img_w: u32,
@@ -138,6 +147,7 @@ fn region_richness(
     (colors.len(), edges)
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     let layout_open = compute_v16_layout(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, true);
@@ -272,6 +282,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() -> TestResult {
     let mut host = HeadlessMuxHost::new_raster(ManualClock::new(2_000))?;
@@ -369,6 +380,7 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let clock = ManualClock::new(10_000);
@@ -600,6 +612,7 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn real_512x256_png32_buddy_sheet_loads_embedded_and_owo_home_override() -> TestResult {
     let owo_bot = load_buddy_sprite_sheet(None, "owo_bot", 1)?;
@@ -780,6 +793,7 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_ticket_detail(
 ) -> TestResult {
@@ -1049,7 +1063,7 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
 
     // 1. Habitat buddy single-click cycles buddy & opens Buddy Picker; close it, then ground click walks!
-    let b0 = shell.left_rail().habitat().helper_buddy_id();
+    let b0 = shell.left_rail().habitat().helper_buddy_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert_ne!(shell.left_rail().habitat().helper_buddy_id(), b0);
     assert!(shell.buddy_picker_open());
@@ -1177,6 +1191,7 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> TestResult {
     use std::io::Write;
@@ -1239,6 +1254,7 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> TestResult {
     use owo_mux::left_rail::HabitatState;
@@ -1472,6 +1488,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() -> TestResult {
     let target = SceneRasterTarget::new()?;
@@ -1565,7 +1582,12 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     assert!(!amb_walk.flip_x, "walking right must face right");
 
     // 3. Single-click buddy cycles species, updates rendered pixels, AND opens Buddy Customizer.
-    let before_species = rt.shell().left_rail().habitat().helper_buddy_id();
+    let before_species = rt
+        .shell()
+        .left_rail()
+        .habitat()
+        .helper_buddy_id()
+        .to_owned();
     let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
     let after_species = rt.shell().left_rail().habitat().helper_buddy_id();
     assert_ne!(before_species, after_species);
@@ -1637,6 +1659,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() -> TestResult {
     let clock = ManualClock::new(10_000);
@@ -2411,6 +2434,7 @@ fn ticket_87_drag_to_reorder_within_folder_and_across_folders_respects_6px_thres
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_motion() -> TestResult {
     use owo_mux::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -2478,6 +2502,7 @@ fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_moti
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -> TestResult {
     let clock = ManualClock::new(107_000);
@@ -2487,7 +2512,7 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
     // 1. In Boring mode (Pillar 6), habitat_buddy and session_avatar_* hit targets do not exist,
     //    and clicking them or the habitat area keeps Buddy Picker closed.
     shell.set_display_mode_recorded(DisplayMode::Boring, clock.now_ms());
-    let boring_buddy_before = shell.left_rail().habitat().helper_buddy_id();
+    let boring_buddy_before = shell.left_rail().habitat().helper_buddy_id().to_owned();
     assert!(
         shell
             .inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)
@@ -2513,7 +2538,7 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
     // 2. In Fun mode, a single click on habitat_buddy runs the click reaction AND opens Buddy Picker
     //    targeting the habitat helper buddy on the Buddy tab.
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
-    let before_id = shell.left_rail().habitat().helper_buddy_id();
+    let before_id = shell.left_rail().habitat().helper_buddy_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert!(
         shell.buddy_picker_open(),
@@ -2849,6 +2874,7 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult {
     let registry = PaletteRegistry::new();
