@@ -604,6 +604,7 @@ impl MonitorWireState {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let close_quad = SceneQuad::new(
@@ -629,6 +630,7 @@ impl MonitorWireState {
             bold: true,
             color: t.text,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let mut sink = ModalSink {
@@ -712,6 +714,7 @@ impl MonitorWireState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         sink.scene.push_text(SceneText {
             id: "monitor_compute_summary".into(),
@@ -724,6 +727,7 @@ impl MonitorWireState {
             bold: true,
             color: t.text,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         // 8 vertical core bars C0..C7
@@ -771,6 +775,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -788,6 +793,7 @@ impl MonitorWireState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         sink.scene.push_text(SceneText {
             id: "monitor_ram_val".into(),
@@ -800,6 +806,7 @@ impl MonitorWireState {
             bold: true,
             color: t.text,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
         let track_y = ram_y + 17.0;
         sink.scene.push_quad(
@@ -877,6 +884,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -906,6 +914,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_ssd_val_{si}"),
@@ -918,6 +927,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.text,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_quad(
                 SceneQuad::new(
@@ -980,6 +990,7 @@ impl MonitorWireState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         let pace_x = bx + 10.0;
         let pace_w = ((bw - 40.0) / 3.0).max(24.0);
@@ -1002,6 +1013,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_pace_pct_{pi}"),
@@ -1014,6 +1026,7 @@ impl MonitorWireState {
                 bold: true,
                 color: *col,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_quad(
                 SceneQuad::new(
@@ -1047,6 +1060,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
         cy + pace_h + 10.0
@@ -1089,6 +1103,7 @@ impl MonitorWireState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         sink.scene.push_text(SceneText {
             id: "monitor_fleet_online".into(),
@@ -1101,6 +1116,7 @@ impl MonitorWireState {
             bold: true,
             color: t.ok,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let mut row_y = cy + 28.0;
@@ -1145,6 +1161,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_modal_daemon_state_{}", daemon.name),
@@ -1157,6 +1174,7 @@ impl MonitorWireState {
                 bold: false,
                 color: if daemon.online { t.ok } else { t.muted },
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_modal_daemon_cpu_{}", daemon.name),
@@ -1169,6 +1187,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_modal_daemon_mem_{}", daemon.name),
@@ -1181,6 +1200,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += row_h;
         }
@@ -1242,6 +1262,7 @@ impl MonitorWireState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         sink.scene.push_text(SceneText {
             id: "wire_metrics_hdr".into(),
@@ -1254,6 +1275,7 @@ impl MonitorWireState {
             bold: true,
             color: t.text,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
         cy += 20.0;
 
@@ -1294,6 +1316,7 @@ impl MonitorWireState {
                 t.text
             },
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let pause_x = bx + filter_w + 8.0;
@@ -1412,6 +1435,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.muted,
                 align: *align,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -1457,6 +1481,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.accent,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_route_{}", frame.seq),
@@ -1469,6 +1494,7 @@ impl MonitorWireState {
                 bold: false,
                 color: if is_future { t.muted } else { t.text },
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_method_{}", frame.seq),
@@ -1481,6 +1507,7 @@ impl MonitorWireState {
                 bold: true,
                 color: method_color,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_lat_{}", frame.seq),
@@ -1493,6 +1520,7 @@ impl MonitorWireState {
                 bold: is_metric,
                 color: lat_color,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_bytes_{}", frame.seq),
@@ -1505,6 +1533,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += 22.0;
         }
@@ -1534,6 +1563,7 @@ impl MonitorWireState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             sink.scene.push_text(SceneText {
                 id: "wire_pre_seq".into(),
@@ -1546,6 +1576,7 @@ impl MonitorWireState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             cy += 16.0;
 
@@ -1567,6 +1598,7 @@ impl MonitorWireState {
                     bold: false,
                     color: t.text,
                     align: TextAlign::Left,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             }
             cy += pre_h + 8.0;
@@ -1605,6 +1637,7 @@ impl MonitorWireState {
                     bold: true,
                     color: t.text,
                     align: TextAlign::Left,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
                 sink.scene.push_quad(
                     SceneQuad::new(
@@ -1629,6 +1662,7 @@ impl MonitorWireState {
                     bold: true,
                     color: t.ok,
                     align: TextAlign::Center,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             }
             cy += scm_h + 8.0;
@@ -1674,6 +1708,7 @@ impl MonitorWireState {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         sink.scene.push_text(SceneText {
             id: "wire_replay_counter".into(),
@@ -1693,6 +1728,7 @@ impl MonitorWireState {
             bold: false,
             color: t.muted,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let ctrl_y = cy + 24.0;
@@ -1763,6 +1799,7 @@ impl MonitorWireState {
             bold: false,
             color: t.text,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
     }
 
@@ -2090,6 +2127,7 @@ fn push_wire_button(sink: &mut ModalSink<'_>, id: &str, rect: [f64; 4], label: &
         bold: true,
         color: if active { t.bg } else { t.text },
         align: TextAlign::Center,
+        z_layer: crate::render_target::Z_PANEL,
     });
 }
 

@@ -153,6 +153,7 @@ fn run_bench(iterations: usize) -> Result<(), String> {
         skin: DEFAULT_BORING_SKIN.into(),
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
+        glows: Vec::new(),
         quads: vec![
             SceneQuad::new("top_bar", "chrome", 0.0, 0.0, 1440.0, 40.0, ColorRgba::rgb(0, 0, 0)),
             SceneQuad::new("tile_0", "panel", 0.0, 132.0, 288.0, 62.0, ColorRgba::rgb(0, 0, 0)),

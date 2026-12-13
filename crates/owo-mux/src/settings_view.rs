@@ -825,6 +825,7 @@ impl SettingsViewState {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         if modal_w >= 400.0 {
             scene.push_quad(
@@ -850,6 +851,7 @@ impl SettingsViewState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -876,6 +878,7 @@ impl SettingsViewState {
             bold: true,
             color: t.text,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         // Versioned config bar: SQLite WAL · config_rev #N + Undo + Rollback
@@ -908,6 +911,7 @@ impl SettingsViewState {
             bold: true,
             color: t.text,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let has_hist = !self.history.is_empty();
@@ -939,6 +943,7 @@ impl SettingsViewState {
             bold: true,
             color: if has_hist { t.bg } else { t.muted },
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let rb_quad = SceneQuad::new(
@@ -964,6 +969,7 @@ impl SettingsViewState {
             bold: true,
             color: if has_hist { t.text } else { t.muted },
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         // Search input box
@@ -1001,6 +1007,7 @@ impl SettingsViewState {
                 t.text
             },
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         // Left 170px category rail + Right settings rows
@@ -1047,6 +1054,7 @@ impl SettingsViewState {
             bold: true,
             color: if all_active { t.text } else { t.muted },
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         for (idx, cat) in self.categories.iter().take(9).enumerate() {
@@ -1078,6 +1086,7 @@ impl SettingsViewState {
                 bold: true,
                 color: if is_active { t.text } else { t.muted },
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             scene.push_text(SceneText {
                 id: format!("settings_cat_{}_kb", cat.id),
@@ -1090,6 +1099,7 @@ impl SettingsViewState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -1130,6 +1140,7 @@ impl SettingsViewState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             // Muted 10px description
             scene.push_text(SceneText {
@@ -1143,6 +1154,7 @@ impl SettingsViewState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             // Scope / reversibility badge
@@ -1176,6 +1188,7 @@ impl SettingsViewState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             // Interactive widget pill (ON/OFF toggle, enum cycle chip, or redacted/RO pill)
@@ -1203,6 +1216,7 @@ impl SettingsViewState {
                 bold: true,
                 color: ctrl_fg,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             ry += row_h + 6.0;

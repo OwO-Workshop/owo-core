@@ -1502,6 +1502,7 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             quads,
             texts: Vec::new(),
             sprites,
+            glows: Vec::new(),
         };
         Ok((scene, canonical_rects))
     }

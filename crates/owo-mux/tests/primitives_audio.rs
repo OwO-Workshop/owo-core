@@ -142,6 +142,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         skin: DEFAULT_BORING_SKIN.into(),
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
+        glows: Vec::new(),
         quads: initial_quads.clone(),
         texts: Vec::new(),
         sprites: Vec::new(),

@@ -2,6 +2,7 @@
 
 pub mod atlas_cache;
 pub mod audio_queue;
+pub mod biome_art;
 pub mod clock;
 pub mod frame_pacing;
 pub mod headless;
@@ -9,6 +10,7 @@ pub mod left_rail;
 pub mod monitor_wire;
 pub mod mux_skin;
 pub mod palette;
+pub mod px_icon;
 pub mod raster;
 pub mod render_target;
 pub mod right_panel;

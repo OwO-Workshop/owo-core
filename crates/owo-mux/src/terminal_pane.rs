@@ -1323,6 +1323,7 @@ fn append_offline_banner(
             bold: true,
             color: contrast_on(t.warn),
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
     }
     scene.push_text(SceneText {
@@ -1336,6 +1337,7 @@ fn append_offline_banner(
         bold: true,
         color: t.text,
         align: TextAlign::Center,
+        z_layer: crate::render_target::Z_PANEL,
     });
 
     banner_h
@@ -1449,6 +1451,7 @@ fn append_vt100_grid(
             bold: false,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
         push_cursor_quad(
@@ -1533,6 +1536,7 @@ fn append_vt100_grid(
                     bold: style.bold,
                     color: style.fg,
                     align: TextAlign::Left,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             }
         }
@@ -1586,6 +1590,7 @@ fn append_composer(
         bold: true,
         color: t.accent,
         align: TextAlign::Left,
+        z_layer: crate::render_target::Z_PANEL,
     });
 
     if draft.is_empty() {
@@ -1600,6 +1605,7 @@ fn append_composer(
             bold: false,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         return;
     }
@@ -1631,6 +1637,7 @@ fn append_composer(
             bold: false,
             color: t.text,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
     }
 }
@@ -1684,6 +1691,7 @@ fn append_telemetry_strip(
             bold: true,
             color: t.text,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let track_y = y + 18.0;

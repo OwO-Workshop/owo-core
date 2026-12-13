@@ -1778,5 +1778,6 @@ fn push_text(
         bold,
         color,
         align,
+        z_layer: crate::render_target::Z_PANEL,
     });
 }

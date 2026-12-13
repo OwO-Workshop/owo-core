@@ -42,6 +42,7 @@ fn load_real_buddy_sprite(id: &str) -> Result<SceneSprite, Box<dyn std::error::E
         tex_h: 64,
         flip_x: false,
         rgba_pixels: Arc::new(frame0),
+        z_layer: owo_mux::render_target::Z_PANEL,
     })
 }
 

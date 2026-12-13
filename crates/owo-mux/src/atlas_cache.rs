@@ -8,9 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{c_int, c_ulong};
 use std::fmt;
-use std::sync::Arc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::render_target::{ColorRgba, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM};
+use crate::px_icon::{
+    BuddyAccessory, BuddyHat, PixelCanvas, buddy_accessory_sprite, buddy_hat_sprite,
+};
+use crate::render_target::{
+    ColorRgba, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM, Rect, RenderScene, SceneSprite,
+};
 
 /// Hard 30-day memory ceiling for `OwO Mux` sprite/atlas textures (`64 MiB`, `CHARTER.md` §10.6).
 pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -889,6 +896,431 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
         b as u8
     } else {
         c as u8
+    }
+}
+
+// =========================================================================
+// 16 OwO Buddies Catalog (prototype-16.html:4072-4240 & spec/buddies/*)
+// =========================================================================
+
+/// Canonical metadata for one of the 16 OwO Buddies (`prototype-16.html` order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuddySpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub tagline: &'static str,
+    pub index: usize,
+}
+
+/// All 16 canonical OwO Buddies in exact Variant `#16` picker order.
+pub const ALL_BUDDIES: [BuddySpec; 16] = [
+    BuddySpec {
+        id: "pincer",
+        title: "Snappy Guard",
+        tagline: "Snips stray bugs before they reach main.",
+        index: 0,
+    },
+    BuddySpec {
+        id: "owo_bot",
+        title: "Curious Bot",
+        tagline: "Cheerful desk-bot wired for clean builds.",
+        index: 1,
+    },
+    BuddySpec {
+        id: "neko",
+        title: "Cozy Napper",
+        tagline: "Claims the warmest keycap, ships anyway.",
+        index: 2,
+    },
+    BuddySpec {
+        id: "clack",
+        title: "Tactile Ace",
+        tagline: "Lives for crisp switches and zero latency.",
+        index: 3,
+    },
+    BuddySpec {
+        id: "pip",
+        title: "Tiny Boss",
+        tagline: "Small sprite with huge roadmap energy.",
+        index: 4,
+    },
+    BuddySpec {
+        id: "hex",
+        title: "Arcane Coder",
+        tagline: "Brews cursed one-liners into pure gold.",
+        index: 5,
+    },
+    BuddySpec {
+        id: "spark",
+        title: "Chaos Gremlin",
+        tagline: "Moves fast, breaks lint, fixes it faster.",
+        index: 6,
+    },
+    BuddySpec {
+        id: "wisp",
+        title: "Void Scout",
+        tagline: "Drifts silently through logs and edge cases.",
+        index: 7,
+    },
+    BuddySpec {
+        id: "hoot",
+        title: "Night Owl",
+        tagline: "Sharpest at 2am with fresh coffee and docs.",
+        index: 8,
+    },
+    BuddySpec {
+        id: "squid",
+        title: "Multi-Tasker",
+        tagline: "Eight arms, eight panes, zero dropped tasks.",
+        index: 9,
+    },
+    BuddySpec {
+        id: "sprout",
+        title: "Zen Scholar",
+        tagline: "Grows steady green builds with patient care.",
+        index: 10,
+    },
+    BuddySpec {
+        id: "byte",
+        title: "Snarky Critic",
+        tagline: "Counts every allocation and judges bloat.",
+        index: 11,
+    },
+    BuddySpec {
+        id: "moth",
+        title: "Lamp Seeker",
+        tagline: "Drawn straight to bright terminals and LEDs.",
+        index: 12,
+    },
+    BuddySpec {
+        id: "bolt",
+        title: "Speedrunner",
+        tagline: "Chases sub-second builds and world records.",
+        index: 13,
+    },
+    BuddySpec {
+        id: "shell",
+        title: "Stoic Knight",
+        tagline: "Unshakable guard for prod and flaky tests.",
+        index: 14,
+    },
+    BuddySpec {
+        id: "cloud",
+        title: "Daydreamer",
+        tagline: "Drifts through big ideas and soft landings.",
+        index: 15,
+    },
+];
+
+/// Four canonical animation rows in every `512x256` (`8x4` `64x64`) OwO Buddy sprite sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BuddyPose {
+    #[default]
+    Typing = 0,
+    Waving = 1,
+    Snoozing = 2,
+    Alarmed = 3,
+}
+
+impl BuddyPose {
+    #[must_use]
+    pub const fn row(self) -> u32 {
+        self as u32
+    }
+
+    /// Exact per-frame cadence from `spec/buddies/manifest.json` (`125 / 125 / 500 / 110 ms`).
+    #[must_use]
+    pub const fn frame_duration_ms(self) -> u64 {
+        match self {
+            Self::Typing | Self::Waving => 125,
+            Self::Snoozing => 500,
+            Self::Alarmed => 110,
+        }
+    }
+
+    /// Returns the column frame (`0..8`) for `now_ms`, preserving pose row when `reduce_motion` is true.
+    #[must_use]
+    pub const fn col_index(self, now_ms: u64, reduce_motion: bool) -> u32 {
+        if reduce_motion {
+            0
+        } else {
+            ((now_ms / self.frame_duration_ms()) % 8) as u32
+        }
+    }
+}
+
+/// Optional status marker overlaid on the upper-right corner of a buddy sprite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BuddyBadge {
+    #[default]
+    None,
+    SleepZz,
+    AlertBang,
+    AlarmQuestion,
+}
+
+/// Composite rendering style options passed to [`BuddyCatalog::push_buddy_composite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuddyStyle<'a> {
+    pub flip_x: bool,
+    pub hat: BuddyHat,
+    pub accessory: BuddyAccessory,
+    pub badge: BuddyBadge,
+    pub biome_id: &'a str,
+    pub z_layer: u8,
+}
+
+impl<'a> BuddyStyle<'a> {
+    #[must_use]
+    pub const fn plain(biome_id: &'a str, z_layer: u8) -> Self {
+        Self {
+            flip_x: false,
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+            badge: BuddyBadge::None,
+            biome_id,
+            z_layer,
+        }
+    }
+}
+
+const EMBEDDED_BUDDY_SHEETS: [&[u8]; 16] = [
+    include_bytes!("../../../spec/buddies/pincer/sheet.png"),
+    include_bytes!("../../../spec/buddies/owo_bot/sheet.png"),
+    include_bytes!("../../../spec/buddies/neko/sheet.png"),
+    include_bytes!("../../../spec/buddies/clack/sheet.png"),
+    include_bytes!("../../../spec/buddies/pip/sheet.png"),
+    include_bytes!("../../../spec/buddies/hex/sheet.png"),
+    include_bytes!("../../../spec/buddies/spark/sheet.png"),
+    include_bytes!("../../../spec/buddies/wisp/sheet.png"),
+    include_bytes!("../../../spec/buddies/hoot/sheet.png"),
+    include_bytes!("../../../spec/buddies/squid/sheet.png"),
+    include_bytes!("../../../spec/buddies/sprout/sheet.png"),
+    include_bytes!("../../../spec/buddies/byte/sheet.png"),
+    include_bytes!("../../../spec/buddies/moth/sheet.png"),
+    include_bytes!("../../../spec/buddies/bolt/sheet.png"),
+    include_bytes!("../../../spec/buddies/shell/sheet.png"),
+    include_bytes!("../../../spec/buddies/cloud/sheet.png"),
+];
+
+type BuddyFrameMap = HashMap<(usize, u32), Arc<Vec<u8>>>;
+
+/// Fast cached catalog of all 16 OwO Buddies' `512x256` RGBA8 PNG-32 sheets.
+///
+/// Prefers on-disk overrides at `$OWO_HOME/buddy/global/buddies/<id>/sheet.png` (falling back
+/// cleanly to the embedded `spec/buddies/<id>/sheet.png` sheets so zero personal paths are used).
+#[derive(Debug)]
+pub struct BuddyCatalog {
+    owo_home: Option<PathBuf>,
+    sheets: [OnceLock<Option<AtlasSpriteSheet>>; 16],
+    frames: RwLock<BuddyFrameMap>,
+}
+
+impl BuddyCatalog {
+    /// Returns the process-global cached [`BuddyCatalog`] resolving `$OWO_HOME` or `$HOME/.owo`.
+    #[must_use]
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<BuddyCatalog> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self::load_from_dir(resolve_default_owo_home().as_deref()))
+    }
+
+    /// Constructs a [`BuddyCatalog`] that checks `owo_home/buddy/global/buddies/<id>/sheet.png`
+    /// before falling back to embedded `spec/buddies/<id>/sheet.png`.
+    #[must_use]
+    pub fn load_from_dir(owo_home: Option<&Path>) -> Self {
+        Self {
+            owo_home: owo_home.map(Path::to_path_buf),
+            sheets: std::array::from_fn(|_| OnceLock::new()),
+            frames: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Looks up a [`BuddySpec`] by canonical slug (`"pincer"`..`"cloud"`).
+    #[must_use]
+    pub fn spec(buddy_id: &str) -> Option<&'static BuddySpec> {
+        ALL_BUDDIES.iter().find(|s| s.id == buddy_id)
+    }
+
+    /// Returns a buddy's index (`0..16`) or `None` if unknown.
+    #[must_use]
+    pub fn index_of(buddy_id: &str) -> Option<usize> {
+        Self::spec(buddy_id).map(|s| s.index)
+    }
+
+    fn load_sheet_for_index(&self, idx: usize) -> Option<&AtlasSpriteSheet> {
+        let spec = ALL_BUDDIES.get(idx)?;
+        let cell = self.sheets.get(idx)?;
+        cell.get_or_init(|| {
+            if let Some(root) = &self.owo_home {
+                let candidate = root
+                    .join("buddy")
+                    .join("global")
+                    .join("buddies")
+                    .join(spec.id)
+                    .join("sheet.png");
+                if let Ok(bytes) = fs::read(&candidate) {
+                    if let Ok((w, h, rgba)) = decode_png_rgba(&bytes) {
+                        if let Ok(sheet) =
+                            AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba)
+                        {
+                            return Some(sheet);
+                        }
+                    }
+                }
+            }
+            let embedded = EMBEDDED_BUDDY_SHEETS.get(idx)?;
+            let (w, h, rgba) = decode_png_rgba(embedded).ok()?;
+            AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba).ok()
+        })
+        .as_ref()
+    }
+
+    /// Returns a cached `64x64` RGBA8 frame for `(buddy_id, pose, frame_idx)` (`frame_idx % 8`).
+    #[must_use]
+    pub fn frame_rgba(
+        &self,
+        buddy_id: &str,
+        pose: BuddyPose,
+        frame_idx: u32,
+    ) -> Option<Arc<Vec<u8>>> {
+        let idx = Self::index_of(buddy_id)?;
+        let linear_frame = pose.row() * 8 + (frame_idx % 8);
+        let key = (idx, linear_frame);
+
+        if let Ok(guard) = self.frames.read() {
+            if let Some(cached) = guard.get(&key) {
+                return Some(Arc::clone(cached));
+            }
+        }
+
+        let sheet = self.load_sheet_for_index(idx)?;
+        let extracted = Arc::new(sheet.extract_frame_rgba(linear_frame));
+        if let Ok(mut guard) = self.frames.write() {
+            guard.insert(key, Arc::clone(&extracted));
+        }
+        Some(extracted)
+    }
+
+    /// Pushes a buddy sprite together with optional accessory, hat, and status badge (`zZ` / `!` / `?`).
+    pub fn push_buddy_composite(
+        &self,
+        scene: &mut RenderScene,
+        id: &str,
+        buddy_id: &str,
+        pose_frame: (BuddyPose, u32),
+        rect: Rect,
+        style: BuddyStyle<'_>,
+    ) {
+        let (pose, frame_idx) = pose_frame;
+        let resolved_id = if Self::index_of(buddy_id).is_some() {
+            buddy_id
+        } else {
+            "owo_bot"
+        };
+        if let Some(rgba) = self.frame_rgba(resolved_id, pose, frame_idx) {
+            scene.push_sprite(
+                SceneSprite::new(id, rect, 64, 64, rgba)
+                    .with_flip_x(style.flip_x)
+                    .with_z_layer(style.z_layer),
+            );
+        }
+        if let Some(acc_sprite) = buddy_accessory_sprite(
+            &format!("{id}_acc"),
+            style.accessory,
+            rect,
+            style.flip_x,
+            style.z_layer,
+        ) {
+            scene.push_sprite(acc_sprite);
+        }
+        if let Some(hat_sprite) = buddy_hat_sprite(
+            &format!("{id}_hat"),
+            style.hat,
+            style.biome_id,
+            rect,
+            style.flip_x,
+            style.z_layer,
+        ) {
+            scene.push_sprite(hat_sprite);
+        }
+        if let Some(badge_pixels) = buddy_badge_rgba(style.badge) {
+            let badge_sz = (rect.width * 0.34).clamp(10.0, 16.0);
+            scene.push_sprite(
+                SceneSprite::new(
+                    format!("{id}_badge"),
+                    Rect::new(
+                        rect.right() - badge_sz * 0.75,
+                        rect.y - badge_sz * 0.15,
+                        badge_sz,
+                        badge_sz,
+                    ),
+                    12,
+                    12,
+                    badge_pixels,
+                )
+                .with_z_layer(style.z_layer),
+            );
+        }
+    }
+}
+
+fn resolve_default_owo_home() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("OWO_HOME") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".owo"))
+}
+
+fn buddy_badge_rgba(badge: BuddyBadge) -> Option<Arc<Vec<u8>>> {
+    match badge {
+        BuddyBadge::None => None,
+        BuddyBadge::SleepZz => {
+            static ZZ: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(ZZ.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                let fg = ColorRgba::rgb(0x8d, 0xb4, 0xff);
+                // Small 'z' lower-left.
+                c.rect(1, 6, 4, 1, fg);
+                c.rect(3, 7, 1, 1, fg);
+                c.rect(2, 8, 1, 1, fg);
+                c.rect(1, 9, 4, 1, fg);
+                // Larger 'Z' upper-right.
+                c.rect(6, 1, 5, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.rect(9, 2, 1, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.rect(8, 3, 1, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.rect(7, 4, 1, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.rect(6, 5, 5, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.into_arc()
+            })))
+        }
+        BuddyBadge::AlertBang => {
+            static BANG: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(BANG.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                c.rect(4, 1, 4, 7, ColorRgba::rgb(0xe3, 0xb3, 0x41));
+                c.rect(5, 2, 2, 5, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.rect(4, 9, 4, 3, ColorRgba::rgb(0xe3, 0xb3, 0x41));
+                c.rect(5, 10, 2, 1, ColorRgba::rgb(0xff, 0xff, 0xff));
+                c.into_arc()
+            })))
+        }
+        BuddyBadge::AlarmQuestion => {
+            static QUEST: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(QUEST.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                let red = ColorRgba::rgb(0xff, 0x6a, 0x5c);
+                let white = ColorRgba::rgb(0xff, 0xff, 0xff);
+                c.rect(3, 1, 6, 2, red);
+                c.rect(7, 3, 2, 2, red);
+                c.rect(5, 5, 3, 2, red);
+                c.rect(5, 9, 2, 2, red);
+                c.rect(4, 2, 4, 1, white);
+                c.rect(5, 10, 2, 1, white);
+                c.into_arc()
+            })))
+        }
     }
 }
 

@@ -555,6 +555,7 @@ impl SlotCanvas {
                     tex_h,
                     flip_x: false,
                     rgba_pixels: Arc::new(sheet.extract_frame_rgba(effective_frame)),
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             } else {
                 scene_quads.push(SceneQuad::new(
