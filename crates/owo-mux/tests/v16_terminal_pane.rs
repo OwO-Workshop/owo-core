@@ -5,6 +5,9 @@
 //! auto-grow, session-named placeholder), 6-gauge agent vs 3-gauge shell telemetry bars, §3.4
 //! Boring/Fun layout invariance, and real `0xProto` CoreText PNG rendering (`#75`).
 
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+
 use owo_ctl::LayoutRect;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::SessionLinkState;
@@ -14,8 +17,9 @@ use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, RenderedFrame, TextAlign, Z_PANEL,
 };
 use owo_mux::terminal_pane::{
-    main_frame_rect, telemetry_frame_rect, PtyStreamTerminal, TelemetryStripData, TerminalColor,
-    Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES, TELEMETRY_STRIP_GAP, TELEMETRY_STRIP_HEIGHT,
+    format_pty_paste, main_frame_rect, telemetry_frame_rect, PtyStreamTerminal, TelemetryStripData,
+    TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES, TELEMETRY_STRIP_GAP,
+    TELEMETRY_STRIP_HEIGHT,
 };
 use owo_mux::DisplayMode;
 
@@ -1281,6 +1285,187 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
         "composer must expand Tab and preserve multi-line structure"
     );
     assert!(term.screen().scrollback_bytes() <= MAX_VIEWER_SCROLLBACK_BYTES);
+
+    Ok(())
+}
+
+#[test]
+fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+
+    let mut term = PtyStreamTerminal::new_empty("alt-screen", 40, 3)?;
+    term.screen_mut()
+        .feed_bytes(b"sb-0\r\nsb-1\r\nmain-0\r\n\x1b[32mmain-1\x1b[0m\r\nmain-2");
+    assert!(!term.screen().in_alternate_screen());
+    let sb_before = term.screen().scrollback().len();
+    assert_eq!(sb_before, 2);
+    let main_lines_before = term.screen().visible_lines();
+    let main_cursor_before = term.screen().cursor();
+    assert_eq!(main_cursor_before, (2, 6));
+
+    // Enter alternate screen (?1049h): grid clears, cursor homes, welcome line suppressed.
+    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    assert!(term.screen().in_alternate_screen());
+    assert_eq!(term.screen().cursor(), (0, 0));
+    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+
+    let mut empty_alt_scene =
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut empty_alt_hits = Vec::new();
+    term.append_terminal_scene(
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &theme,
+        &mut empty_alt_scene,
+        &mut empty_alt_hits,
+    );
+    assert!(
+        !empty_alt_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "term_welcome_line"),
+        "empty alternate screen must never paint the shell waiting welcome line"
+    );
+
+    // Nested ?1049h must be ignored (must not overwrite primary snapshot or wipe alt grid).
+    term.screen_mut().feed_bytes(b"VIM_HEADER");
+    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    assert_eq!(term.screen().line_text(0).as_deref(), Some("VIM_HEADER"));
+
+    // Heavy TUI line feeds inside alt screen must NEVER pollute primary scrollback.
+    term.screen_mut()
+        .feed_bytes(b"\r\ntui-1\r\ntui-2\r\ntui-3\r\ntui-4\r\ntui-5\r\n");
+    assert_eq!(term.screen().scrollback().len(), sb_before);
+    term.scroll_lines(5);
+    assert_eq!(
+        term.scroll_offset(),
+        0,
+        "scrollback navigation must be disabled while alternate screen is active"
+    );
+
+    // Resize while in alternate screen, then exit (?1049l): primary content + clamped cursor restore.
+    let _ = term.resize(24, 4)?;
+    term.screen_mut().feed_bytes(b"\x1b[?1049l");
+    assert!(!term.screen().in_alternate_screen());
+    assert_eq!(term.screen().scrollback().len(), sb_before);
+    assert_eq!(term.screen().cursor(), main_cursor_before);
+    assert_eq!(
+        term.screen().line_text(0),
+        main_lines_before.first().cloned()
+    );
+    assert_eq!(
+        term.screen().line_text(1),
+        main_lines_before.get(1).cloned()
+    );
+    assert_eq!(
+        term.screen().line_text(2),
+        main_lines_before.get(2).cloned()
+    );
+    assert_eq!(term.screen().line_text(3).as_deref(), Some(""));
+
+    // Also verify ?1047h/l and ?47h/l enter/leave alt screen cleanly without polluting scrollback.
+    for (enter, leave) in [
+        (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
+        (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
+    ] {
+        term.screen_mut().feed_bytes(enter);
+        assert!(term.screen().in_alternate_screen());
+        term.screen_mut()
+            .feed_bytes(b"alt-a\r\nalt-b\r\nalt-c\r\nalt-d\r\nalt-e\r\n");
+        assert_eq!(term.screen().scrollback().len(), sb_before);
+        term.screen_mut().feed_bytes(leave);
+        assert!(!term.screen().in_alternate_screen());
+        assert_eq!(
+            term.screen().line_text(0),
+            main_lines_before.first().cloned()
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn vt100_cursor_visibility_dec_25_suppresses_and_restores_cursor_quad() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+
+    let mut term = PtyStreamTerminal::new("cursor-vis", 80, 20)?;
+    assert!(term.screen().cursor_visible());
+
+    let has_cursor = |t: &PtyStreamTerminal| {
+        let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut hits = Vec::new();
+        t.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hits);
+        scene.quads.iter().any(|q| q.id == "terminal_cursor")
+    };
+
+    assert!(has_cursor(&term), "default cursor must render");
+
+    term.screen_mut().feed_bytes(b"\x1b[?25l");
+    assert!(!term.screen().cursor_visible());
+    assert!(
+        !has_cursor(&term),
+        "CSI ?25l must suppress terminal_cursor quad"
+    );
+
+    // Compound DEC sequence re-enables cursor and bracketed paste together.
+    term.screen_mut().feed_bytes(b"\x1b[?25;2004h");
+    assert!(term.screen().cursor_visible());
+    assert!(term.bracketed_paste());
+    assert!(
+        has_cursor(&term),
+        "CSI ?25h must restore terminal_cursor quad"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
+    assert_eq!(format_pty_paste("hello", false), b"hello");
+    assert_eq!(
+        format_pty_paste("a\x1b[201~bad\x1b[200~b\x1b[2\x1b[201~01~c", true),
+        b"\x1b[200~abadbc\x1b[201~"
+    );
+
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    let mut term = PtyStreamTerminal::new_empty("paste-test", 80, 20)?;
+    term.attach_stream(client)?;
+    assert!(!term.bracketed_paste());
+
+    // Raw paste when ?2004 is off.
+    let _ = term.send_paste("echo ok\n")?;
+    let mut buf = [0u8; 256];
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"echo ok\n");
+
+    // Enable ?2004h and paste payload with embedded breakout sequence.
+    term.screen_mut().feed_bytes(b"\x1b[?2004h");
+    assert!(term.bracketed_paste());
+    let _ = term.send_paste("line1\x1b[201~evil\nline2")?;
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"\x1b[200~line1evil\nline2\x1b[201~");
+
+    // Disable ?2004l and confirm paste reverts to raw bytes.
+    term.screen_mut().feed_bytes(b"\x1b[?2004l");
+    assert!(!term.bracketed_paste());
+    let _ = term.send_paste("plain")?;
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"plain");
 
     Ok(())
 }

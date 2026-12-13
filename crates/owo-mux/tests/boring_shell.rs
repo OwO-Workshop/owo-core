@@ -1058,3 +1058,253 @@ fn wave3_boring_mode_emits_zero_fun_art_across_all_modals_and_blocks_buddy_picke
     }
     Ok(())
 }
+
+#[test]
+fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let clock = ManualClock::new(50_000);
+    let mut shell = BoringShell::new();
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client)?;
+
+    let (cols, rows) = shell.terminal_grid_for_current_state(1_440, 900);
+    let _ = shell.resize_active_terminal(cols, rows)?;
+
+    // Feed live lines into the attached terminal screen.
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"alpha beta gamma\r\ndelta epsilon\r\nzeta eta");
+
+    let (initial_scene, initial_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let row0_text = initial_scene
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_0_0")
+        .ok_or("missing term_run_0_0 text run")?;
+    let row2_text = initial_scene
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_2_0")
+        .ok_or("missing term_run_2_0 text run")?;
+    let vp_rect = initial_rects
+        .iter()
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing terminal_viewport hit rect")?;
+
+    // Drag from row 0 col 6 ('b' in "beta") to row 2 col 3 ('a' in "zeta").
+    let cell_w = 8.06;
+    let start_x = row0_text.x + 6.5 * cell_w;
+    let start_y = row0_text.y + 10.0;
+    let end_x = row2_text.x + 3.5 * cell_w;
+    let end_y = row2_text.y + 10.0;
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerClick {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+                count: 1,
+                target_id: None,
+            },
+            InjectEvent::PointerMove { x: end_x, y: end_y },
+            InjectEvent::PointerUp {
+                x: end_x,
+                y: end_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+
+    assert_eq!(
+        shell.copy_selection().as_deref(),
+        Some("beta gamma\ndelta epsilon\nzeta")
+    );
+
+    // Reverse drag (bottom-right to top-left) extracts the exact same normalized selection.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: end_x,
+                y: end_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: start_x,
+                y: start_y,
+            },
+            InjectEvent::PointerUp {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.copy_selection().as_deref(),
+        Some("beta gamma\ndelta epsilon\nzeta")
+    );
+
+    // Selection highlight quads render in scene and preserve §3.4 Boring vs Fun layout invariance.
+    let (sel_scene_boring, rects_boring) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let boring_sel_quads: Vec<(String, f64, f64, f64, f64)> = sel_scene_boring
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("terminal_sel_"))
+        .map(|q| (q.id.clone(), q.x, q.y, q.width, q.height))
+        .collect();
+    assert_eq!(
+        boring_sel_quads.len(),
+        3,
+        "expected 3 selection highlight quads covering rows 0..=2"
+    );
+
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+    let (sel_scene_fun, rects_fun) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let fun_sel_quads: Vec<(String, f64, f64, f64, f64)> = sel_scene_fun
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("terminal_sel_"))
+        .map(|q| (q.id.clone(), q.x, q.y, q.width, q.height))
+        .collect();
+    assert_eq!(
+        rects_boring, rects_fun,
+        "§3.4 hit_rects must stay identical"
+    );
+    assert_eq!(
+        boring_sel_quads, fun_sel_quads,
+        "selection highlight geometry must be identical across Boring and Fun modes"
+    );
+    shell.set_display_mode(DisplayMode::Boring);
+
+    // Single click clears terminal selection.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerClick {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+                count: 1,
+                target_id: None,
+            },
+            InjectEvent::PointerUp {
+                x: start_x,
+                y: start_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.copy_selection(), None);
+
+    // Scrollback selection: push enough lines to populate scrollback, scroll up, drag-select.
+    let mut bulk = String::new();
+    for i in 0..(usize::from(rows) + 4) {
+        bulk.push_str(&format!("\r\nsb-line-{i:02}"));
+    }
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(bulk.as_bytes());
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: vp_rect.x + 40.0,
+            y: vp_rect.y + 40.0,
+            dx: 0.0,
+            dy: 4.0,
+        }]),
+        &clock,
+    )?;
+    assert!(shell.terminal().scroll_offset() > 0);
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: row0_text.x + 0.5 * cell_w,
+                y: row0_text.y + 10.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: row0_text.x + 15.5 * cell_w,
+                y: row0_text.y + 10.0,
+            },
+            InjectEvent::PointerUp {
+                x: row0_text.x + 15.5 * cell_w,
+                y: row0_text.y + 10.0,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    let copied_sb = shell
+        .copy_selection()
+        .ok_or("expected scrolled-back selection")?;
+    assert!(
+        copied_sb.starts_with("sb-line-") || copied_sb == "alpha beta gamma",
+        "unexpected scrolled-back selection: {copied_sb:?}"
+    );
+
+    // Bracketed paste through BoringShell::paste_clipboard vs unframed single-key InjectEvent::Text.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?2004h");
+    let _ = shell.paste_clipboard("hello\x1b[201~world")?;
+    let mut buf = [0u8; 256];
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"\x1b[200~helloworld\x1b[201~");
+
+    // Typing single char via InjectEvent::Text remains unframed.
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "x".into() }]), &clock)?;
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"x");
+
+    // Disabling ?2004l returns paste_clipboard to raw bytes.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?2004l");
+    let _ = shell.paste_clipboard("raw-paste")?;
+    let n = peer.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"raw-paste");
+
+    // PTY reset (re-attaching a fresh stream) clears any active terminal selection.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: row0_text.x + 0.5 * cell_w,
+                y: row0_text.y + 10.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: row0_text.x + 10.5 * cell_w,
+                y: row0_text.y + 10.0,
+            },
+            InjectEvent::PointerUp {
+                x: row0_text.x + 10.5 * cell_w,
+                y: row0_text.y + 10.0,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.copy_selection().is_some());
+    let (client2, _peer2) = UnixStream::pair()?;
+    shell.attach_active_pty_stream(client2)?;
+    assert_eq!(shell.copy_selection(), None);
+
+    Ok(())
+}
