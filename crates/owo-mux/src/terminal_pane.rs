@@ -10,12 +10,18 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 
+use owo_ctl::LayoutRect;
+
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
-use crate::render_target::SceneQuad;
+use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::DisplayMode;
 
 /// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
 pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
+
+/// Maximum retained scrollback bytes per terminal session (`CHARTER.md` §10 item 6: `4 MiB`).
+pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by VT100 terminal screen or `socketpair` stream operations.
 #[derive(Debug)]
@@ -52,12 +58,35 @@ impl From<io::Error> for TerminalError {
     }
 }
 
+/// ANSI 16-color, xterm 256-color, or 24-bit truecolor terminal color specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalColor {
+    /// Standard 16-color (`0..=15`) or xterm 256-color palette index (`0..=255`).
+    Indexed(u8),
+    /// 24-bit truecolor RGB (`38;2;R;G;B` / `48;2;R;G;B`).
+    Rgb(u8, u8, u8),
+}
+
+/// Telemetry values displayed in the Variant `#16` `#v16Telemetry` strip.
+///
+/// Missing `ctx_pct`, `five_h_pct`, and `seven_d_pct` are silently omitted per Pillar 6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TelemetryStripData {
+    pub ctx_pct: Option<u8>,
+    pub five_h_pct: Option<u8>,
+    pub seven_d_pct: Option<u8>,
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub ssd_pct: u8,
+    pub link_offline: bool,
+}
+
 /// Single character cell inside the VT100 terminal grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCell {
     pub ch: char,
-    pub fg: Option<u8>,
-    pub bg: Option<u8>,
+    pub fg: Option<TerminalColor>,
+    pub bg: Option<TerminalColor>,
     pub bold: bool,
     pub inverse: bool,
 }
@@ -86,8 +115,15 @@ pub struct ResizeRequest {
 enum ParserState {
     Ground,
     Escape,
-    Csi { params: String, overflowed: bool },
-    Osc { buf: String, esc_seen: bool, overflowed: bool },
+    Csi {
+        params: String,
+        overflowed: bool,
+    },
+    Osc {
+        buf: String,
+        esc_seen: bool,
+        overflowed: bool,
+    },
 }
 
 /// Pure incremental VT100 / ANSI screen grid + bounded scrollback buffer.
@@ -97,11 +133,14 @@ pub struct Vt100Screen {
     rows: u16,
     cells: Vec<Vec<TerminalCell>>,
     scrollback: VecDeque<String>,
+    scrollback_cells: VecDeque<Vec<TerminalCell>>,
+    scrollback_bytes: usize,
+    scroll_offset: usize,
     cursor_row: u16,
     cursor_col: u16,
     saved_cursor: (u16, u16),
-    active_fg: Option<u8>,
-    active_bg: Option<u8>,
+    active_fg: Option<TerminalColor>,
+    active_bg: Option<TerminalColor>,
     active_bold: bool,
     active_inverse: bool,
     title: Option<String>,
@@ -119,6 +158,9 @@ impl Vt100Screen {
             rows: 24,
             cells: vec![vec![TerminalCell::default(); 80]; 24],
             scrollback: VecDeque::new(),
+            scrollback_cells: VecDeque::new(),
+            scrollback_bytes: 0,
+            scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
@@ -143,6 +185,9 @@ impl Vt100Screen {
             rows,
             cells: vec![vec![TerminalCell::default(); usize::from(cols)]; usize::from(rows)],
             scrollback: VecDeque::new(),
+            scrollback_cells: VecDeque::new(),
+            scrollback_bytes: 0,
+            scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
@@ -185,6 +230,72 @@ impl Vt100Screen {
     #[must_use]
     pub fn scrollback(&self) -> &VecDeque<String> {
         &self.scrollback
+    }
+
+    /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
+    #[must_use]
+    pub const fn scrollback_bytes(&self) -> usize {
+        self.scrollback_bytes
+    }
+
+    /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
+    #[must_use]
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
+    pub fn scroll_lines(&mut self, delta: isize) {
+        let max_offset = self.scrollback_cells.len();
+        if delta >= 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_offset);
+        } else {
+            self.scroll_offset = self.scroll_offset.saturating_sub(delta.unsigned_abs());
+        }
+    }
+
+    /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Zero-allocation slice lookup for visible row `row_idx` (`0..self.rows`) at the current `scroll_offset`.
+    #[must_use]
+    pub fn viewport_row(&self, row_idx: usize) -> Option<&[TerminalCell]> {
+        if row_idx >= usize::from(self.rows) {
+            return None;
+        }
+        let total_sb = self.scrollback_cells.len();
+        let offset = self.scroll_offset.min(total_sb);
+        let abs_idx = (total_sb - offset) + row_idx;
+        if abs_idx < total_sb {
+            self.scrollback_cells.get(abs_idx).map(Vec::as_slice)
+        } else {
+            self.cells.get(abs_idx - total_sb).map(Vec::as_slice)
+        }
+    }
+
+    /// Returns the `rows` visible grid rows accounting for `scroll_offset`, normalized to `cols`.
+    #[must_use]
+    pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        let mut out = Vec::with_capacity(rows);
+
+        for i in 0..rows {
+            let mut row = vec![TerminalCell::default(); cols];
+            if let Some(cells) = self.viewport_row(i) {
+                for (c, cell) in cells.iter().take(cols).enumerate() {
+                    row[c] = *cell;
+                }
+            }
+            out.push(row);
+        }
+
+        out
     }
 
     #[must_use]
@@ -239,6 +350,7 @@ impl Vt100Screen {
             self.saved_cursor.0.min(rows.saturating_sub(1)),
             self.saved_cursor.1.min(cols.saturating_sub(1)),
         );
+        self.scroll_offset = self.scroll_offset.min(self.scrollback_cells.len());
         Ok(())
     }
 
@@ -392,11 +504,38 @@ impl Vt100Screen {
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
         } else {
-            let evicted = self.cells.remove(0);
-            let text: String = evicted.iter().map(|c| c.ch).collect();
-            self.scrollback.push_back(text.trim_end().to_owned());
-            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES {
-                let _ = self.scrollback.pop_front();
+            let mut evicted = self.cells.remove(0);
+            let raw_text: String = evicted.iter().map(|c| c.ch).collect();
+            let text = raw_text.trim_end().to_owned();
+            let trimmed_len = evicted
+                .iter()
+                .rposition(|c| *c != TerminalCell::default())
+                .map_or(0, |idx| idx + 1);
+            evicted.truncate(trimmed_len);
+            let line_bytes = text.len()
+                + evicted
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TerminalCell>());
+            self.scrollback.push_back(text);
+            self.scrollback_cells.push_back(evicted);
+            self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
+            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES
+                || (self.scrollback_bytes > MAX_VIEWER_SCROLLBACK_BYTES
+                    && self.scrollback.len() > 1)
+            {
+                let dropped_text = self.scrollback.pop_front();
+                let dropped_cells = self.scrollback_cells.pop_front();
+                let dropped_bytes = dropped_text.map_or(0, |s| s.len())
+                    + dropped_cells.map_or(0, |v| {
+                        v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
+                    });
+                self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
+            }
+            if self.scroll_offset > 0 {
+                self.scroll_offset = self
+                    .scroll_offset
+                    .saturating_add(1)
+                    .min(self.scrollback_cells.len());
             }
             self.cells
                 .push(vec![TerminalCell::default(); usize::from(self.cols)]);
@@ -417,12 +556,18 @@ impl Vt100Screen {
         if raw_params.starts_with(['?', '>', '<', '=']) {
             return;
         }
-        let nums: Vec<u16> = raw_params
+        let nums: Vec<Option<u16>> = raw_params
             .split(';')
-            .map(|part| part.parse::<u16>().unwrap_or(0))
+            .map(|part| {
+                if part.is_empty() {
+                    Some(0)
+                } else {
+                    part.parse::<u16>().ok()
+                }
+            })
             .collect();
-        let p0 = nums.first().copied().unwrap_or(0);
-        let p1 = nums.get(1).copied().unwrap_or(0);
+        let p0 = nums.first().and_then(|v| *v).unwrap_or(0);
+        let p1 = nums.get(1).and_then(|v| *v).unwrap_or(0);
 
         match cmd {
             'A' => self.cursor_row = self.cursor_row.saturating_sub(p0.max(1)),
@@ -502,7 +647,10 @@ impl Vt100Screen {
             'm' => {
                 let mut idx = 0usize;
                 while idx < nums.len() {
-                    let code = nums[idx];
+                    let Some(code) = nums[idx] else {
+                        idx += 1;
+                        continue;
+                    };
                     match code {
                         0 => {
                             self.active_fg = None;
@@ -514,33 +662,60 @@ impl Vt100Screen {
                         7 => self.active_inverse = true,
                         22 => self.active_bold = false,
                         27 => self.active_inverse = false,
-                        30..=37 => self.active_fg = Some((code - 30) as u8),
+                        30..=37 => {
+                            self.active_fg = Some(TerminalColor::Indexed((code - 30) as u8));
+                        }
+                        90..=97 => {
+                            self.active_fg = Some(TerminalColor::Indexed((code - 90 + 8) as u8));
+                        }
                         38 | 48 => {
                             // Consume 256-color (`5;N`) or 24-bit truecolor (`2;R;G;B`) sub-params
-                            // so channel values never execute as SGR commands.
-                            let mode = nums.get(idx + 1).copied();
+                            // so channel values (or unsupported sub-modes) never execute as SGR commands.
+                            let mode = nums.get(idx + 1).copied().flatten();
                             match mode {
                                 Some(5) => {
-                                    if let Some(color_idx) = nums.get(idx + 2).copied() {
-                                        let c = (color_idx & 0xFF) as u8;
+                                    if let Some(color_idx) = nums.get(idx + 2).copied().flatten() {
+                                        let color =
+                                            TerminalColor::Indexed(color_idx.min(255) as u8);
                                         if code == 38 {
-                                            self.active_fg = Some(c);
+                                            self.active_fg = Some(color);
                                         } else {
-                                            self.active_bg = Some(c);
+                                            self.active_bg = Some(color);
                                         }
                                     }
                                     idx += 3;
                                     continue;
                                 }
                                 Some(2) => {
+                                    if let (Some(r), Some(g), Some(b)) = (
+                                        nums.get(idx + 2).copied().flatten(),
+                                        nums.get(idx + 3).copied().flatten(),
+                                        nums.get(idx + 4).copied().flatten(),
+                                    ) {
+                                        let color = TerminalColor::Rgb(
+                                            r.min(255) as u8,
+                                            g.min(255) as u8,
+                                            b.min(255) as u8,
+                                        );
+                                        if code == 38 {
+                                            self.active_fg = Some(color);
+                                        } else {
+                                            self.active_bg = Some(color);
+                                        }
+                                    }
                                     idx += 5;
                                     continue;
                                 }
-                                _ => {}
+                                _ => break,
                             }
                         }
                         39 => self.active_fg = None,
-                        40..=47 => self.active_bg = Some((code - 40) as u8),
+                        40..=47 => {
+                            self.active_bg = Some(TerminalColor::Indexed((code - 40) as u8));
+                        }
+                        100..=107 => {
+                            self.active_bg = Some(TerminalColor::Indexed((code - 100 + 8) as u8));
+                        }
                         49 => self.active_bg = None,
                         _ => {}
                     }
@@ -561,6 +736,7 @@ pub struct PtyStreamTerminal {
     link_state: SessionLinkState,
     composer_draft: String,
     last_resize: Option<ResizeRequest>,
+    telemetry: TelemetryStripData,
 }
 
 impl PtyStreamTerminal {
@@ -582,14 +758,11 @@ impl PtyStreamTerminal {
             link_state: SessionLinkState::Connected,
             composer_draft: String::new(),
             last_resize: None,
+            telemetry: TelemetryStripData::default(),
         }
     }
 
-    pub fn new(
-        session_id: impl Into<String>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Self, TerminalError> {
+    pub fn new(session_id: impl Into<String>, cols: u16, rows: u16) -> Result<Self, TerminalError> {
         let mut screen = Vt100Screen::new(cols, rows)?;
         let session_id = session_id.into();
         screen.feed_bytes(
@@ -605,6 +778,7 @@ impl PtyStreamTerminal {
             link_state: SessionLinkState::Connected,
             composer_draft: String::new(),
             last_resize: None,
+            telemetry: TelemetryStripData::default(),
         })
     }
 
@@ -674,6 +848,34 @@ impl PtyStreamTerminal {
     #[must_use]
     pub fn last_resize(&self) -> Option<&ResizeRequest> {
         self.last_resize.as_ref()
+    }
+
+    #[must_use]
+    pub const fn telemetry(&self) -> &TelemetryStripData {
+        &self.telemetry
+    }
+
+    /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar).
+    pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
+        self.telemetry = snapshot;
+    }
+
+    #[must_use]
+    pub const fn scroll_offset(&self) -> usize {
+        self.screen.scroll_offset()
+    }
+
+    pub fn scroll_lines(&mut self, delta: isize) {
+        self.screen.scroll_lines(delta);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.screen.scroll_to_bottom();
+    }
+
+    #[must_use]
+    pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
+        self.screen.visible_viewport_rows()
     }
 
     /// Writes interactive user keystrokes directly to the attached non-blocking `stream.open` `socketpair`.
@@ -910,7 +1112,8 @@ impl PtyStreamTerminal {
             if monitor_open { t.panel_2 } else { t.panel },
         ));
         let cell_count = 6usize;
-        let cell_w = (((w - 36.0) - (cell_count as f64 - 1.0) * 8.0) / (cell_count as f64)).max(16.0);
+        let cell_w =
+            (((w - 36.0) - (cell_count as f64 - 1.0) * 8.0) / (cell_count as f64)).max(16.0);
         let fill_pcts = [0.34, 0.28, 0.46, 0.18, 0.44, 0.62];
         for (idx, pct) in fill_pcts.iter().enumerate() {
             let tx = x + 18.0 + (idx as f64) * (cell_w + 8.0);
@@ -939,5 +1142,635 @@ impl PtyStreamTerminal {
         }
 
         quads
+    }
+
+    /// Appends the full Variant `#16` Center Terminal, Composer, and `#v16Telemetry` Strip scene
+    /// (`0xProto` VT100 ANSI grid, cursor, scrollback view, offline banner, and telemetry bars).
+    // Public 8-parameter signature locked for Wave C (#65) shell integration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_terminal_scene(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let pad_x = 10.0;
+        let pad_y = 10.0;
+        let inner_x = x + pad_x;
+        let inner_w = (width - pad_x * 2.0).max(32.0);
+
+        let tele_h = 28.0;
+        let composer_h = 42.0;
+        let gap = 8.0;
+        let term_y = y + pad_y;
+        let term_h = (height - pad_y * 2.0 - tele_h - composer_h - gap * 2.0).max(40.0);
+        let comp_y = term_y + term_h + gap;
+        let tele_y = comp_y + composer_h + gap;
+
+        let pane_rect = SceneQuad::new("terminal_pane", "terminal", x, y, width, height, t.bg);
+        hit_rects.push(pane_rect.to_layout_rect());
+        scene.push_quad(pane_rect);
+
+        let mut frame_quad = SceneQuad::new(
+            "terminal_viewport",
+            "terminal_viewport",
+            inner_x,
+            term_y,
+            inner_w,
+            term_h,
+            t.term_bg,
+        )
+        .with_border(t.border, t.border_px);
+        if is_fun {
+            frame_quad = frame_quad.with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha);
+        }
+        hit_rects.push(frame_quad.to_layout_rect());
+        scene.push_quad(frame_quad);
+
+        // Fixed 2px banner inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
+        let banner_inset = 2.0;
+        let show_offline =
+            self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
+        let banner_h = if show_offline {
+            append_offline_banner(
+                PaneRect {
+                    x: inner_x + banner_inset,
+                    y: term_y + banner_inset,
+                    w: (inner_w - banner_inset * 2.0).max(16.0),
+                    h: (term_h - banner_inset * 2.0).max(0.0),
+                },
+                theme,
+                scene,
+                hit_rects,
+            )
+        } else {
+            0.0
+        };
+
+        let content_inset = t.border_px.max(banner_inset);
+        append_vt100_grid(
+            &self.screen,
+            PaneRect {
+                x: inner_x,
+                y: term_y + content_inset + banner_h,
+                w: inner_w,
+                h: (term_h - content_inset * 2.0 - banner_h).max(0.0),
+            },
+            theme,
+            scene,
+        );
+
+        append_composer(
+            &self.composer_draft,
+            PaneRect {
+                x: inner_x,
+                y: comp_y,
+                w: inner_w,
+                h: composer_h,
+            },
+            theme,
+            scene,
+            hit_rects,
+        );
+
+        append_telemetry_strip(
+            &self.telemetry,
+            PaneRect {
+                x: inner_x,
+                y: tele_y,
+                w: inner_w,
+                h: tele_h,
+            },
+            theme,
+            scene,
+            hit_rects,
+        );
+    }
+}
+
+const TERM_FONT_SIZE: f64 = 13.0;
+const TERM_LINE_HEIGHT: f64 = 19.0;
+// Exact `0xProto` monospace advance (`620 / 1000` em * `13.0px`) so cell bg quads and cursor align with CoreText glyphs.
+const TERM_CELL_WIDTH: f64 = 8.06;
+
+#[derive(Clone, Copy)]
+struct PaneRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+fn append_offline_banner(
+    rect: PaneRect,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) -> f64 {
+    let PaneRect { x, y, w, h: max_h } = rect;
+    let banner_h = 28.0_f64.min(max_h);
+    if banner_h < 18.0 {
+        return 0.0;
+    }
+    let t = &theme.tokens;
+    scene.push_quad(SceneQuad::new(
+        "terminal_link_banner",
+        "decoration",
+        x,
+        y,
+        w,
+        banner_h,
+        t.warn,
+    ));
+
+    if w < 64.0 {
+        return banner_h;
+    }
+
+    let btn_w = 88.0_f64.min((w * 0.3).max(48.0)).min((w - 16.0).max(0.0));
+    let btn_h = (banner_h - 6.0).max(16.0);
+    let btn_x = (x + w - btn_w - 8.0).max(x + 8.0);
+    let btn_y = y + (banner_h - btn_h) * 0.5;
+    let btn_quad = SceneQuad::new(
+        "terminal_reconnect",
+        "button",
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        t.panel,
+    )
+    .with_border(t.border_hi, 1.0);
+    hit_rects.push(btn_quad.to_layout_rect());
+    scene.push_quad(btn_quad);
+
+    let msg_w = (btn_x - x - 16.0).max(0.0);
+    if msg_w >= 16.0 {
+        scene.push_text(SceneText {
+            id: "terminal_link_banner_text".into(),
+            x: x + 10.0,
+            y: y + 4.0,
+            width: msg_w,
+            height: (banner_h - 8.0).max(12.0),
+            text: "LINK DISCONNECTED · RECONNECTING".into(),
+            font_size: 11.0,
+            bold: true,
+            color: contrast_on(t.warn),
+            align: TextAlign::Left,
+        });
+    }
+    scene.push_text(SceneText {
+        id: "terminal_reconnect_label".into(),
+        x: btn_x,
+        y: btn_y,
+        width: btn_w,
+        height: btn_h,
+        text: "Reconnect".into(),
+        font_size: 11.0,
+        bold: true,
+        color: t.text,
+        align: TextAlign::Center,
+    });
+
+    banner_h
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResolvedCellStyle {
+    fg: ColorRgba,
+    bg: Option<ColorRgba>,
+    bold: bool,
+}
+
+fn effective_cell_style(
+    cell: &TerminalCell,
+    is_cursor: bool,
+    theme: &ResolvedTheme,
+) -> ResolvedCellStyle {
+    let t = &theme.tokens;
+    if is_cursor {
+        return ResolvedCellStyle {
+            fg: contrast_on(t.accent),
+            bg: None,
+            bold: cell.bold,
+        };
+    }
+    let base_fg = cell.fg.map_or(t.text, |c| resolve_terminal_color(c, theme));
+    let base_bg = cell.bg.map(|c| resolve_terminal_color(c, theme));
+    if cell.inverse {
+        ResolvedCellStyle {
+            fg: base_bg.unwrap_or(t.term_bg),
+            bg: Some(base_fg),
+            bold: cell.bold,
+        }
+    } else {
+        ResolvedCellStyle {
+            fg: base_fg,
+            bg: base_bg,
+            bold: cell.bold,
+        }
+    }
+}
+
+fn push_cursor_quad(
+    scene: &mut RenderScene,
+    cursor_x: f64,
+    cursor_y: f64,
+    grid_right: f64,
+    grid_bottom: f64,
+    accent: ColorRgba,
+) {
+    if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
+        scene.push_quad(SceneQuad::new(
+            "terminal_cursor",
+            "decoration",
+            cursor_x,
+            cursor_y,
+            TERM_CELL_WIDTH,
+            TERM_LINE_HEIGHT,
+            accent,
+        ));
+    }
+}
+
+fn append_vt100_grid(
+    screen: &Vt100Screen,
+    rect: PaneRect,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+) {
+    let PaneRect {
+        x: inner_x,
+        y: content_y,
+        w: inner_w,
+        h: content_h,
+    } = rect;
+    let t = &theme.tokens;
+    let grid_x = inner_x + 12.0;
+    let grid_y = content_y + 8.0;
+    let grid_w = (inner_w - 24.0).max(16.0);
+    let grid_right = grid_x + grid_w;
+    let grid_bottom = content_y + content_h - 6.0;
+    if grid_y + TERM_LINE_HEIGHT > grid_bottom {
+        return;
+    }
+
+    let row_count = usize::from(screen.rows());
+    let (raw_row, raw_col) = screen.cursor();
+    let cur_row = raw_row.min(screen.rows().saturating_sub(1));
+    let cur_col = raw_col.min(screen.cols().saturating_sub(1));
+    let live_cursor = screen.scroll_offset() == 0;
+
+    let is_empty_buffer = live_cursor
+        && screen.scrollback().is_empty()
+        && (0..row_count).all(|idx| {
+            screen.viewport_row(idx).is_none_or(|row| {
+                row.iter().all(|c| {
+                    c.ch == ' ' && c.fg.is_none() && c.bg.is_none() && !c.bold && !c.inverse
+                })
+            })
+        });
+
+    if is_empty_buffer {
+        scene.push_text(SceneText {
+            id: "term_welcome_line".into(),
+            x: grid_x,
+            y: grid_y,
+            width: grid_w,
+            height: TERM_LINE_HEIGHT,
+            text: "$ waiting for owo-ptyd shell...".into(),
+            font_size: TERM_FONT_SIZE,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
+        push_cursor_quad(
+            scene,
+            grid_x,
+            grid_y + TERM_LINE_HEIGHT,
+            grid_right,
+            grid_bottom,
+            t.accent,
+        );
+        return;
+    }
+
+    for row_idx in 0..row_count {
+        let row_y = grid_y + (row_idx as f64) * TERM_LINE_HEIGHT;
+        if row_y + TERM_LINE_HEIGHT > grid_bottom {
+            break;
+        }
+        let Some(row_cells) = screen.viewport_row(row_idx) else {
+            continue;
+        };
+
+        let is_cursor_row = live_cursor && row_idx == usize::from(cur_row);
+        let cursor_col_idx = usize::from(cur_col);
+        let last_non_trivial = row_cells
+            .iter()
+            .rposition(|c| c.ch != ' ' || c.bg.is_some() || c.inverse)
+            .map_or(0, |idx| idx + 1);
+
+        let mut col = 0usize;
+        while col < last_non_trivial {
+            let run_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
+            if run_x >= grid_right {
+                break;
+            }
+            let first_cursor = is_cursor_row && col == cursor_col_idx;
+            let style = effective_cell_style(&row_cells[col], first_cursor, theme);
+            let mut text = String::new();
+            text.push(row_cells[col].ch);
+            let start_col = col;
+            col += 1;
+
+            while col < last_non_trivial {
+                let next_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
+                if next_x >= grid_right {
+                    break;
+                }
+                let next_cursor = is_cursor_row && col == cursor_col_idx;
+                let next_style = effective_cell_style(&row_cells[col], next_cursor, theme);
+                if next_style != style {
+                    break;
+                }
+                text.push(row_cells[col].ch);
+                col += 1;
+            }
+
+            if let Some(bg_color) = style.bg {
+                let raw_w = ((col - start_col) as f64) * TERM_CELL_WIDTH;
+                let clipped_w = raw_w.min(grid_right - run_x);
+                if clipped_w > 0.0 {
+                    scene.push_quad(SceneQuad::new(
+                        format!("term_bg_{row_idx}_{start_col}"),
+                        "decoration",
+                        run_x,
+                        row_y,
+                        clipped_w,
+                        TERM_LINE_HEIGHT,
+                        bg_color,
+                    ));
+                }
+            }
+
+            if text.chars().any(|c| c != ' ') {
+                scene.push_text(SceneText {
+                    id: format!("term_run_{row_idx}_{start_col}"),
+                    x: run_x,
+                    y: row_y,
+                    width: (grid_right - run_x).max(1.0),
+                    height: TERM_LINE_HEIGHT,
+                    text,
+                    font_size: TERM_FONT_SIZE,
+                    bold: style.bold,
+                    color: style.fg,
+                    align: TextAlign::Left,
+                });
+            }
+        }
+
+        if is_cursor_row {
+            push_cursor_quad(
+                scene,
+                grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH,
+                row_y,
+                grid_right,
+                grid_bottom,
+                t.accent,
+            );
+        }
+    }
+}
+
+fn append_composer(
+    draft: &str,
+    rect: PaneRect,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) {
+    let PaneRect { x, y, w, h } = rect;
+    let t = &theme.tokens;
+    let comp_quad = SceneQuad::new("terminal_composer", "composer", x, y, w, h, t.panel_2)
+        .with_border(t.border, 1.0);
+    hit_rects.push(comp_quad.to_layout_rect());
+    scene.push_quad(comp_quad);
+
+    scene.push_quad(SceneQuad::new(
+        "terminal_composer_divider",
+        "decoration",
+        x,
+        y,
+        w,
+        2.0,
+        t.border_hi,
+    ));
+
+    let text_y = y + ((h - 18.0) * 0.5).max(2.0);
+    scene.push_text(SceneText {
+        id: "terminal_composer_prompt".into(),
+        x: x + 12.0,
+        y: text_y,
+        width: 18.0,
+        height: 18.0,
+        text: "> ".into(),
+        font_size: 12.0,
+        bold: true,
+        color: t.accent,
+        align: TextAlign::Left,
+    });
+
+    if draft.is_empty() {
+        scene.push_text(SceneText {
+            id: "terminal_composer_text".into(),
+            x: x + 28.0,
+            y: text_y,
+            width: (w - 40.0).max(16.0),
+            height: 18.0,
+            text: "Type command or message · Enter to send · Tab to indent".into(),
+            font_size: 12.0,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        return;
+    }
+
+    let normalized = draft
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "  ");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let visible: &[&str] = if lines.len() > 2 {
+        &lines[lines.len() - 2..]
+    } else {
+        &lines
+    };
+    let start_y = if visible.len() == 1 { text_y } else { y + 6.0 };
+    for (idx, line) in visible.iter().enumerate() {
+        scene.push_text(SceneText {
+            id: if idx == 0 {
+                "terminal_composer_text".into()
+            } else {
+                format!("terminal_composer_text_{idx}")
+            },
+            x: x + 28.0,
+            y: start_y + (idx as f64) * 15.0,
+            width: (w - 40.0).max(16.0),
+            height: 16.0,
+            text: (*line).to_owned(),
+            font_size: 12.0,
+            bold: false,
+            color: t.text,
+            align: TextAlign::Left,
+        });
+    }
+}
+
+fn append_telemetry_strip(
+    telemetry: &TelemetryStripData,
+    rect: PaneRect,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) {
+    let PaneRect { x, y, w, h } = rect;
+    let t = &theme.tokens;
+    let bar_quad = SceneQuad::new("telemetry_bar", "telemetry_bar", x, y, w, h, t.panel)
+        .with_border(t.border, 1.0);
+    hit_rects.push(bar_quad.to_layout_rect());
+    scene.push_quad(bar_quad);
+
+    let mut items: Vec<(&'static str, u8)> = Vec::with_capacity(6);
+    if let Some(v) = telemetry.ctx_pct {
+        items.push(("CTX", v));
+    }
+    if let Some(v) = telemetry.five_h_pct {
+        items.push(("5H", v));
+    }
+    if let Some(v) = telemetry.seven_d_pct {
+        items.push(("7D", v));
+    }
+    items.push(("CPU", telemetry.cpu_pct));
+    items.push(("RAM", telemetry.ram_pct));
+    items.push(("SSD", telemetry.ssd_pct));
+
+    let pad_x = 10.0;
+    let gap = 8.0;
+    let count = items.len() as f64;
+    let usable_w = (w - pad_x * 2.0 - gap * (count - 1.0)).max(24.0);
+    let col_w = (usable_w / count).max(16.0);
+
+    for (idx, (label, raw_pct)) in items.iter().enumerate() {
+        let pct = (*raw_pct).min(100);
+        let col_x = x + pad_x + (idx as f64) * (col_w + gap);
+        let slug = label.to_ascii_lowercase();
+        scene.push_text(SceneText {
+            id: format!("telemetry_label_{slug}"),
+            x: col_x,
+            y: y + 3.0,
+            width: col_w,
+            height: 12.0,
+            text: format!("{label} {pct}%"),
+            font_size: 9.0,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Left,
+        });
+
+        let track_y = y + 18.0;
+        let track_h = 5.0;
+        scene.push_quad(
+            SceneQuad::new(
+                format!("telemetry_track_{slug}"),
+                "decoration",
+                col_x,
+                track_y,
+                col_w,
+                track_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+
+        let inner_w = (col_w - 2.0).max(0.0);
+        let frac = f64::from(pct) / 100.0;
+        let fill_w = if pct == 0 {
+            0.0
+        } else {
+            (inner_w * frac).max(2.0).min(inner_w)
+        };
+        if fill_w > 0.0 {
+            scene.push_quad(SceneQuad::new(
+                format!("telemetry_fill_{slug}"),
+                "decoration",
+                col_x + 1.0,
+                track_y + 1.0,
+                fill_w,
+                3.0,
+                telemetry_threshold_color(pct, theme),
+            ));
+        }
+    }
+}
+
+fn telemetry_threshold_color(pct: u8, theme: &ResolvedTheme) -> ColorRgba {
+    if pct >= 90 {
+        theme.tokens.err
+    } else if pct >= 70 {
+        theme.tokens.warn
+    } else {
+        theme.tokens.ok
+    }
+}
+
+fn contrast_on(bg: ColorRgba) -> ColorRgba {
+    let luma = 0.299 * f64::from(bg.r) + 0.587 * f64::from(bg.g) + 0.114 * f64::from(bg.b);
+    if luma > 140.0 {
+        ColorRgba::rgb(0x10, 0x14, 0x1c)
+    } else {
+        ColorRgba::rgb(0xff, 0xff, 0xff)
+    }
+}
+
+fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorRgba {
+    let t = &theme.tokens;
+    match color {
+        TerminalColor::Rgb(r, g, b) => ColorRgba::rgb(r, g, b),
+        TerminalColor::Indexed(idx) => match idx {
+            0 => ColorRgba::rgb(0x18, 0x1c, 0x24),
+            1 => t.err,
+            2 => t.ok,
+            3 => t.warn,
+            4 => t.accent,
+            5 => ColorRgba::rgb(0xc0, 0x84, 0xfc),
+            6 => t.accent_2,
+            7 => t.text,
+            8 => t.muted,
+            9 => ColorRgba::rgb(0xff, 0x8a, 0x8a),
+            10 => ColorRgba::rgb(0x6e, 0xe7, 0xb7),
+            11 => ColorRgba::rgb(0xfd, 0xe0, 0x47),
+            12 => ColorRgba::rgb(0x7d, 0xa8, 0xf8),
+            13 => ColorRgba::rgb(0xd8, 0xb4, 0xfe),
+            14 => ColorRgba::rgb(0x67, 0xe8, 0xf9),
+            15 => ColorRgba::rgb(0xff, 0xff, 0xff),
+            16..=231 => {
+                let n = idx - 16;
+                let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
+            }
+            232..=255 => {
+                let v = 8 + (idx - 232) * 10;
+                ColorRgba::rgb(v, v, v)
+            }
+        },
     }
 }
