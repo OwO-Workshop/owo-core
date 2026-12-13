@@ -9,16 +9,18 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use owo_ctl::LayoutRect;
-use owo_mux::DisplayMode;
 use owo_mux::atlas_cache::{AtlasCache, AtlasSpriteSheet};
 use owo_mux::frame_pacing::{ActivityDemand, FramePacer, PROMOTION_MAX_HZ};
-use owo_mux::headless::{DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT};
+use owo_mux::headless::{
+    DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+};
 use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{DEFAULT_BORING_PALETTE, PaletteRegistry};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
 use owo_mux::render_target::{ColorRgba, RenderScene, SceneQuad};
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SpriteDrawCall,
 };
+use owo_mux::DisplayMode;
 
 fn build_test_sheet(
     key: &str,
@@ -72,7 +74,10 @@ fn run_bench(iterations: usize) -> Result<(), String> {
     let mut canvas = SlotCanvas::new("status_strip", bounds);
     let _ = canvas.sync_pack_rev(1, None);
     let strip = build_test_sheet("buddy_strip_0", 1, 256, 64, 4)?;
-    canvas.atlas_mut().insert(strip).map_err(|e| e.to_string())?;
+    canvas
+        .atlas_mut()
+        .insert(strip)
+        .map_err(|e| e.to_string())?;
 
     let ambient = AmbientSlotDescriptor {
         pack_rev: 1,
@@ -153,10 +158,27 @@ fn run_bench(iterations: usize) -> Result<(), String> {
         skin: DEFAULT_BORING_SKIN.into(),
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
+        anim_seed: 0,
         glows: Vec::new(),
         quads: vec![
-            SceneQuad::new("top_bar", "chrome", 0.0, 0.0, 1440.0, 40.0, ColorRgba::rgb(0, 0, 0)),
-            SceneQuad::new("tile_0", "panel", 0.0, 132.0, 288.0, 62.0, ColorRgba::rgb(0, 0, 0)),
+            SceneQuad::new(
+                "top_bar",
+                "chrome",
+                0.0,
+                0.0,
+                1440.0,
+                40.0,
+                ColorRgba::rgb(0, 0, 0),
+            ),
+            SceneQuad::new(
+                "tile_0",
+                "panel",
+                0.0,
+                132.0,
+                288.0,
+                62.0,
+                ColorRgba::rgb(0, 0, 0),
+            ),
         ],
         texts: Vec::new(),
         sprites: Vec::new(),
@@ -173,7 +195,10 @@ fn run_bench(iterations: usize) -> Result<(), String> {
     let t2 = Instant::now();
     let mut now_ns = 0u64;
     for _ in 0..iterations {
-        let act = pacer.poll_frame(now_ns, ActivityDemand::InteractiveStream { desired_hz: 120 });
+        let act = pacer.poll_frame(
+            now_ns,
+            ActivityDemand::InteractiveStream { desired_hz: 120 },
+        );
         let met = pacer.finish_frame(now_ns.saturating_add(1_000_000));
         let _ = black_box((act, met));
         now_ns = now_ns.saturating_add(8_333_333);

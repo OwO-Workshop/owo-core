@@ -195,6 +195,11 @@ mod macos_window {
     const NS_EVENT_MODIFIER_OPTION: usize = 1 << 19;
     const NS_EVENT_MODIFIER_COMMAND: usize = 1 << 20;
 
+    const NS_TRACKING_MOUSE_ENTERED_AND_EXITED: usize = 0x01;
+    const NS_TRACKING_MOUSE_MOVED: usize = 0x02;
+    const NS_TRACKING_ACTIVE_ALWAYS: usize = 0x80;
+    const NS_TRACKING_IN_VISIBLE_RECT: usize = 0x200;
+
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const K_CG_IMAGE_BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const RGBA_BITMAP_INFO: u32 =
@@ -941,6 +946,29 @@ mod macos_window {
         };
 
         if let Some(named) = special_key {
+            if named == "Escape" && mods.is_empty() {
+                let is_repeat = get_sel(c"isARepeat")
+                    .ok()
+                    .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0);
+                if is_repeat {
+                    return;
+                }
+                dispatch_ui_events(
+                    vec![
+                        InjectEvent::KeyDown {
+                            key: "Escape".to_owned(),
+                            modifiers: Vec::new(),
+                        },
+                        InjectEvent::KeyTap {
+                            key: "Escape".to_owned(),
+                            modifiers: Vec::new(),
+                            count: 1,
+                        },
+                    ],
+                    true,
+                );
+                return;
+            }
             dispatch_ui_events(
                 vec![InjectEvent::KeyTap {
                     key: named.to_owned(),
@@ -1029,19 +1057,31 @@ mod macos_window {
         let Some(ev) = event else {
             return;
         };
-        let Ok(sel_flags) = get_sel(c"modifierFlags") else {
+        let Ok(sel_code) = get_sel(c"keyCode") else {
             return;
         };
         // SAFETY: Valid `NSEvent*` on main thread.
-        let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
-        let mut mods = Vec::new();
-        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 {
-            mods.push("cmd".to_owned());
-        }
+        let key_code: u16 = unsafe { msg_send!(ev, sel_code => u16) };
+        let key_name = match key_code {
+            36 | 76 => "Enter".to_owned(),
+            48 => "Tab".to_owned(),
+            51 => "Backspace".to_owned(),
+            53 => "Escape".to_owned(),
+            123 => "ArrowLeft".to_owned(),
+            124 => "ArrowRight".to_owned(),
+            125 => "ArrowDown".to_owned(),
+            126 => "ArrowUp".to_owned(),
+            _ => get_sel(c"charactersIgnoringModifiers")
+                .ok()
+                .and_then(|sel| unsafe { msg_send!(ev, sel => Option<NonNull<c_void>>) })
+                .and_then(nsstring_to_rust)
+                .and_then(|s| s.chars().next().map(|c| c.to_ascii_lowercase().to_string()))
+                .unwrap_or_else(|| "key".to_owned()),
+        };
         dispatch_ui_events(
             vec![InjectEvent::KeyUp {
-                key: "key".into(),
-                modifiers: mods,
+                key: key_name,
+                modifiers: Vec::new(),
             }],
             true,
         );
@@ -1093,6 +1133,68 @@ mod macos_window {
             ],
             true,
         );
+    }
+
+    unsafe extern "C" fn view_mouse_moved(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        let Some(slot) = ACTIVE_MUX_UI.get() else {
+            return;
+        };
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(ref mut ui) = *guard {
+                let (w, h) = ui.surface.logical_size();
+                if let Ok(mut rt) = ui.runtime.lock() {
+                    let prev_hover = rt.shell().hovered_id().map(str::to_owned);
+                    let batch = InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }],
+                        extra: Map::new(),
+                    };
+                    if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
+                        eprintln!("owo-mux mouseMoved warning: {err}");
+                    }
+                    let changed = rt.shell().hovered_id() != prev_hover.as_deref()
+                        || rt.shell().left_rail().dragged_session_id().is_some();
+                    if changed {
+                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            eprintln!("owo-mux mouseMoved render warning: {err}");
+                        }
+                        ui.dirty = false;
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn view_mouse_exited(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _event: Option<NonNull<c_void>>,
+    ) {
+        let Some(slot) = ACTIVE_MUX_UI.get() else {
+            return;
+        };
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(ref mut ui) = *guard {
+                if let Ok(mut rt) = ui.runtime.lock() {
+                    if rt.shell_mut().clear_hover() {
+                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            eprintln!("owo-mux mouseExited render warning: {err}");
+                        }
+                        ui.dirty = false;
+                    }
+                }
+            }
+        }
     }
 
     unsafe extern "C" fn view_mouse_dragged(
@@ -1179,6 +1281,28 @@ mod macos_window {
         request_window_shutdown();
     }
 
+    unsafe extern "C" fn on_window_resign_key(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if rt.shell_mut().on_window_blur() {
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux resignKey render warning: {err}");
+                            }
+                            ui.dirty = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     unsafe extern "C" fn on_window_resize(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -1242,6 +1366,9 @@ mod macos_window {
                             ui.dirty = true;
                         }
                         let fast_motion = rt.shell_mut().tick_animations(now_ms);
+                        if rt.shell_mut().take_animation_dirty() {
+                            ui.dirty = true;
+                        }
                         if resized {
                             let (w, h) = ui.surface.logical_size();
                             let (cols, rows) =
@@ -1327,6 +1454,12 @@ mod macos_window {
                 on_window_resize as *const c_void,
                 c"v@:@",
             )?;
+            add_objc_method(
+                cls,
+                c"windowDidResignKey:",
+                on_window_resign_key as *const c_void,
+                c"v@:@",
+            )?;
             // SAFETY: Class pair allocated above with all methods registered cleanly.
             unsafe { objc_registerClassPair(cls) };
             Ok(cls.as_ptr() as usize)
@@ -1374,6 +1507,18 @@ mod macos_window {
                 cls,
                 c"mouseDown:",
                 view_mouse_down as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"mouseMoved:",
+                view_mouse_moved as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"mouseExited:",
+                view_mouse_exited as *const c_void,
                 c"v@:@",
             )?;
             add_objc_method(
@@ -1526,8 +1671,41 @@ mod macos_window {
         let mux_view = OwnedObjc::from_owned(view_ptr);
 
         let sel_set_content = get_sel(c"setContentView:")?;
+        let sel_accepts_move = get_sel(c"setAcceptsMouseMovedEvents:")?;
         unsafe {
             msg_send!(window.as_non_null(), sel_set_content, (mux_view.as_non_null(), NonNull<c_void>) => ());
+            msg_send!(window.as_non_null(), sel_accepts_move, (1i8, i8) => ());
+        }
+        if let (Ok(track_cls), Ok(sel_init_track), Ok(sel_add_track)) = (
+            get_class(c"NSTrackingArea"),
+            get_sel(c"initWithRect:options:owner:userInfo:"),
+            get_sel(c"addTrackingArea:"),
+        ) {
+            let tracking_opts = NS_TRACKING_MOUSE_ENTERED_AND_EXITED
+                | NS_TRACKING_MOUSE_MOVED
+                | NS_TRACKING_ACTIVE_ALWAYS
+                | NS_TRACKING_IN_VISIBLE_RECT;
+            // SAFETY: Allocates & attaches an `NSTrackingArea` covering visible rect of `mux_view`.
+            unsafe {
+                if let Some(raw_alloc) = msg_send!(track_cls, sel_alloc => Option<NonNull<c_void>>)
+                {
+                    if let Some(area_ptr) = msg_send!(
+                        raw_alloc,
+                        sel_init_track,
+                        (content_rect, NSRect),
+                        (tracking_opts, usize),
+                        (mux_view.as_non_null(), NonNull<c_void>),
+                        (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
+                    ) {
+                        let area = OwnedObjc::from_owned(area_ptr);
+                        msg_send!(
+                            mux_view.as_non_null(),
+                            sel_add_track,
+                            (area.as_non_null(), NonNull<c_void>) => ()
+                        );
+                    }
+                }
+            }
         }
 
         let sel_scale = get_sel(c"backingScaleFactor")?;
@@ -1760,6 +1938,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            rt.shell_mut()
+                .set_anim_boot_seed(owo_mux::anim::boot_random_seed());
             rt.shell_mut()
                 .apply_capture_state(&opts.capture_state, init_ms);
             let rt_arc = Arc::new(Mutex::new(rt));

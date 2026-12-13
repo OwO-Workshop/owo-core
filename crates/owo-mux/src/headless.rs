@@ -1499,6 +1499,7 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             skin: self.skin.clone(),
             display_mode: mode,
             frame_time_ms: now_ms,
+            anim_seed: 0,
             quads,
             texts: Vec::new(),
             sprites,

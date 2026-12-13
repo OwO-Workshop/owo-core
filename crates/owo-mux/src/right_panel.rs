@@ -10,6 +10,7 @@
 
 use owo_ctl::LayoutRect;
 
+use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
 use crate::biome_art;
 use crate::monitor_wire::MonitorWireState;
@@ -876,9 +877,10 @@ impl RightPanelState {
                 Z_PANEL,
             );
             let is_blinking_pip = pip_kind == StatusPipKind::Warn;
+            let pip_anim = OrganicAnim::new(1_000, 10);
+            let pip_seed = derive_anim_seed(sink.scene.anim_seed, &format!("ticket_pip_{slug}"));
             let blink_on = !is_blinking_pip
-                || self.reduce_motion
-                || (sink.scene.frame_time_ms / 500).is_multiple_of(2);
+                || pip_anim.step(sink.scene.frame_time_ms, pip_seed, 2, self.reduce_motion) == 0;
             let effective_pip_color = if blink_on {
                 pip_color
             } else {
@@ -1052,11 +1054,11 @@ impl RightPanelState {
                 } else {
                     BuddyPose::Typing
                 };
-                let frame_idx = if self.reduce_motion {
-                    0
-                } else {
-                    ((sink.scene.frame_time_ms / 180) % 8) as u32
-                };
+                let buddy_anim = OrganicAnim::new(1_440, 10);
+                let buddy_seed = derive_anim_seed(sink.scene.anim_seed, "speak_pill_buddy");
+                let frame_idx =
+                    buddy_anim.step(sink.scene.frame_time_ms, buddy_seed, 8, self.reduce_motion)
+                        as u32;
                 BuddyCatalog::global().push_buddy_composite(
                     sink.scene,
                     "right_speak_pill_buddy",
@@ -1107,12 +1109,16 @@ impl RightPanelState {
             // 8-bar pixel waveform
             let max_bar_h = 16.0;
             let bar_base_y = py + pill_h - 10.0;
+            let wave_anim = OrganicAnim::new(1_680, 12);
             for (bi, &raw_amp) in self.speak_bars.iter().enumerate() {
                 let eff_amp = if active {
                     if self.reduce_motion {
                         raw_amp.clamp(25, 95)
                     } else {
-                        let phase = ((sink.scene.frame_time_ms / 210) as usize + bi * 3) % 8;
+                        let w_seed =
+                            derive_anim_seed(sink.scene.anim_seed, &format!("speak_wave_{bi}"));
+                        let phase =
+                            wave_anim.step(sink.scene.frame_time_ms, w_seed, 8, false) as usize;
                         let wave = [34u8, 68, 92, 54, 86, 62, 40, 74][phase];
                         ((u16::from(raw_amp) + u16::from(wave)) / 2).clamp(22, 100) as u8
                     }
@@ -1559,11 +1565,10 @@ impl RightPanelState {
         );
 
         if is_fun {
-            let frame_idx = if self.reduce_motion {
-                0
-            } else {
-                ((sink.scene.frame_time_ms / 180) % 8) as u32
-            };
+            let ctx_anim = OrganicAnim::new(1_440, 10);
+            let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
+            let frame_idx =
+                ctx_anim.step(sink.scene.frame_time_ms, ctx_seed, 8, self.reduce_motion) as u32;
             BuddyCatalog::global().push_buddy_composite(
                 sink.scene,
                 "right_ctx_agent_buddy",

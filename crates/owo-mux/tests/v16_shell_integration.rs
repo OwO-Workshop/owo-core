@@ -1839,3 +1839,608 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     );
     Ok(())
 }
+
+#[test]
+fn ticket_87_stuck_keycap_regression_clears_after_modal_close_and_flash_expiry() -> TestResult {
+    let clock = ManualClock::new(20_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let accent = shell.resolved_theme().tokens.accent;
+
+    // 1. Open Settings via Cmd+/ -> keycap_slash is lit accent.
+    let _ = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().is_open);
+    let (s_open, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let kc_open = s_open
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_slash")
+        .ok_or("missing keycap_slash while Settings open")?;
+    assert_eq!(kc_open.color, accent);
+
+    // 2. Close Settings via clicking × -> keycap_slash immediately unlit (even without KeyUp!).
+    let _ = shell.inject_batch(&batch(vec![click_target("settings_close")]), &clock)?;
+    assert!(!shell.settings().is_open);
+    assert_eq!(shell.left_rail().pressed_key, None);
+    let (s_closed, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let kc_closed = s_closed
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_slash")
+        .ok_or("missing keycap_slash after settings_close")?;
+    assert_ne!(
+        kc_closed.color, accent,
+        "keycap_slash must never stay lit amber after closing Settings"
+    );
+
+    // 3. Open Settings via clicking keycap_slash, then close via Cmd+/ toggle and Escape.
+    let _ = shell.inject_batch(&batch(vec![click_target("keycap_slash")]), &clock)?;
+    assert!(shell.settings().is_open);
+    let _ = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(!shell.settings().is_open);
+    assert_eq!(shell.left_rail().pressed_key, None);
+    let (s_toggle, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_ne!(
+        s_toggle
+            .quads
+            .iter()
+            .find(|q| q.id == "keycap_slash")
+            .ok_or("missing keycap_slash after toggle")?
+            .color,
+        accent
+    );
+
+    let _ = shell.inject_batch(&batch(vec![click_target("keycap_slash")]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!shell.settings().is_open);
+    assert_eq!(shell.left_rail().pressed_key, None);
+
+    // 4. Flash keycap (Cmd+R) lights briefly (<220ms) and auto-expires cleanly at >=220ms.
+    let _ = shell.inject_batch(&batch(vec![key_tap("r", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        Some(owo_mux::left_rail::KeybarKeyId::CmdR)
+    );
+    assert!(shell.tick_animations(clock.now_ms() + 100));
+    let _ = shell.tick_animations(clock.now_ms() + 225);
+    assert_eq!(shell.left_rail().pressed_key, None);
+    assert!(shell.take_animation_dirty());
+
+    // 5. Window blur clears stuck cmd_held cleanly.
+    shell.set_cmd_held(true);
+    assert!(shell.on_window_blur());
+    assert!(!shell.cmd_held());
+    Ok(())
+}
+
+#[test]
+fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() -> TestResult {
+    let clock = ManualClock::new(30_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let initial_count = shell.left_rail().sessions().len();
+    assert!(initial_count >= 3);
+
+    // 1. Hold close button for 800ms then release -> instant zero-side-effect cancel!
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                target_id: Some("session_close_mini-shell".into()),
+            },
+            InjectEvent::AdvanceMs { ms: 800 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_some());
+    assert!(
+        shell.tick_animations(clock.now_ms()),
+        "active hold-to-delete must demand 60Hz fast motion"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerUp {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+        }]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert_eq!(
+        shell.left_rail().sessions().len(),
+        initial_count,
+        "releasing hold-to-delete at 800ms must delete zero sessions"
+    );
+
+    // 2. Hold Escape for 800ms then KeyUp("Escape") -> instant cancel!
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 800 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_some());
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+        }]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    // 3. All 10 Fun biomes produce pairwise-distinct 140x31 pixel-art delete_fx overlays,
+    //    and Boring / reduce_motion produces static linear bar with zero shake!
+    let mut biome_buffers: Vec<(&str, Vec<u8>)> = Vec::new();
+    let card_rect = owo_mux::render_target::Rect::new(24.0, 180.0, 268.0, 62.0);
+    for &biome_id in &owo_mux::biome_art::ALL_BIOME_IDS {
+        let fx = owo_mux::biome_art::build_delete_fx_overlay(
+            "mini-shell",
+            biome_id,
+            DisplayMode::Fun,
+            false,
+            1_300,
+            card_rect,
+            0xBEEF,
+        );
+        assert_eq!(fx.sprite.tex_w, owo_mux::biome_art::DELETE_FX_WIDTH);
+        assert_eq!(fx.sprite.tex_h, owo_mux::biome_art::DELETE_FX_HEIGHT);
+        assert_eq!(fx.sprite.z_layer, owo_mux::render_target::Z_PANEL + 2);
+        assert!(
+            fx.sprite.rgba_pixels.iter().any(|&b| b != 0),
+            "biome '{biome_id}' delete_fx must draw non-empty pixels"
+        );
+        biome_buffers.push((biome_id, (*fx.sprite.rgba_pixels).clone()));
+    }
+    for i in 0..biome_buffers.len() {
+        for j in (i + 1)..biome_buffers.len() {
+            assert_ne!(
+                biome_buffers[i].1, biome_buffers[j].1,
+                "biomes '{}' and '{}' must have distinct delete_fx visuals",
+                biome_buffers[i].0, biome_buffers[j].0
+            );
+        }
+    }
+    let boring_fx = owo_mux::biome_art::build_delete_fx_overlay(
+        "mini-shell",
+        "ancient-temple",
+        DisplayMode::Boring,
+        false,
+        1_300,
+        card_rect,
+        0xBEEF,
+    );
+    let rm_fx = owo_mux::biome_art::build_delete_fx_overlay(
+        "mini-shell",
+        "ancient-temple",
+        DisplayMode::Fun,
+        true,
+        1_300,
+        card_rect,
+        0xBEEF,
+    );
+    assert_eq!(boring_fx.shake_dx, 0.0);
+    assert_eq!(boring_fx.shake_dy, 0.0);
+    assert_eq!(rm_fx.shake_dx, 0.0);
+    assert_eq!(rm_fx.shake_dy, 0.0);
+    assert_eq!(boring_fx.sprite.rgba_pixels, rm_fx.sprite.rgba_pixels);
+
+    // 4. Holding close button to 1600ms emits delete_fx sprite mid-hold and deletes at 1600ms!
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                target_id: Some("session_close_mini-shell".into()),
+            },
+            InjectEvent::AdvanceMs { ms: 1_200 },
+        ]),
+        &clock,
+    )?;
+    let (mid_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        mid_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "delete_fx_mini-shell" && s.tex_w == 140 && s.tex_h == 31),
+        "live hold at 1200ms must render 140x31 delete_fx_mini-shell sprite"
+    );
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 450 }]), &clock)?;
+    assert!(shell.active_hold_delete().is_none());
+    assert_eq!(shell.left_rail().sessions().len(), initial_count - 1);
+    assert!(!shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .any(|s| s.id == "mini-shell"));
+
+    // 5. Holding Escape on active session to 1600ms deletes active session and switches cleanly!
+    let doomed_active = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 1_650 },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().sessions().len(), initial_count - 2);
+    assert_ne!(shell.left_rail().active_session_id(), doomed_active);
+    Ok(())
+}
+
+#[test]
+fn ticket_87_click_bounce_ripples_clicked_tile_and_tiles_below_and_honors_reduce_motion(
+) -> TestResult {
+    let clock = ManualClock::new(40_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    let (base_scene, base_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let base_y_clicked = base_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mux-dev")
+        .map(|q| q.y)
+        .ok_or("missing session_tile_mux-dev")?;
+    let base_y_below = base_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mini-shell")
+        .map(|q| q.y)
+        .ok_or("missing session_tile_mini-shell")?;
+
+    // Click session_tile_mux-dev -> at t+40ms BOTH clicked tile and tile directly below bounce!
+    let _ = shell.inject_batch(&batch(vec![click_target("session_tile_mux-dev")]), &clock)?;
+    clock.sleep(Duration::from_millis(40));
+    assert!(
+        shell.tick_animations(clock.now_ms()),
+        "active click-bounce must demand 60Hz fast motion"
+    );
+    let (bounce_scene, bounce_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let bounce_y_clicked = bounce_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mux-dev")
+        .map(|q| q.y)
+        .ok_or("missing bounced session_tile_mux-dev")?;
+    let bounce_y_below = bounce_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mini-shell")
+        .map(|q| q.y)
+        .ok_or("missing bounced session_tile_mini-shell")?;
+    assert!(
+        (bounce_y_clicked - base_y_clicked).abs() > 0.5,
+        "clicked tile must bounce at t+40ms ({base_y_clicked} -> {bounce_y_clicked})"
+    );
+    assert!(
+        (bounce_y_below - base_y_below).abs() > 0.5,
+        "tile directly below clicked tile must ripple-bounce at t+40ms ({base_y_below} -> {bounce_y_below})"
+    );
+    assert_eq!(
+        base_rects, bounce_rects,
+        "click-bounce must not mutate canonical LayoutRects (§3.4 invariance)"
+    );
+
+    // By t+250ms, both tiles decay cleanly back to exact baseline y.
+    clock.sleep(Duration::from_millis(210));
+    let _ = shell.tick_animations(clock.now_ms());
+    let (settled_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(
+        settled_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "session_tile_mux-dev")
+            .map(|q| q.y),
+        Some(base_y_clicked)
+    );
+    assert_eq!(
+        settled_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "session_tile_mini-shell")
+            .map(|q| q.y),
+        Some(base_y_below)
+    );
+
+    // With reduce_motion = true, clicking produces exact 0.0 bounce displacement.
+    shell.set_reduce_motion(true, clock.now_ms());
+    let _ = shell.inject_batch(&batch(vec![click_target("session_tile_mux-dev")]), &clock)?;
+    clock.sleep(Duration::from_millis(40));
+    let (rm_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(
+        rm_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "session_tile_mux-dev")
+            .map(|q| q.y),
+        Some(base_y_clicked)
+    );
+    assert_eq!(
+        rm_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "session_tile_mini-shell")
+            .map(|q| q.y),
+        Some(base_y_below)
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_87_universal_hover_sets_clears_and_highlights_tiles() -> TestResult {
+    let clock = ManualClock::new(50_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let accent = shell.resolved_theme().tokens.accent;
+
+    let (base_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let picker =
+        find_rect(&rects, "top_bar_palette_picker").ok_or("missing top_bar_palette_picker")?;
+    let base_picker_color = base_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "top_bar_palette_picker")
+        .map(|q| q.color);
+
+    // Move pointer over top_bar_palette_picker -> sets hovered_id and renders surface lift + accent border.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerMove {
+            x: picker.x + 8.0,
+            y: picker.y + 8.0,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.hovered_id(), Some("top_bar_palette_picker"));
+    let (hov_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let hov_picker = hov_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "top_bar_palette_picker")
+        .ok_or("missing hovered top_bar_palette_picker")?;
+    assert_eq!(hov_picker.border_color, Some(accent));
+    assert_ne!(Some(hov_picker.color), base_picker_color);
+
+    // Move pointer over session tile -> hovered_id updates and highlights border + lifts surface.
+    let base_tile_border = base_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mini-shell")
+        .and_then(|q| q.border_color);
+    let tile =
+        find_rect(&rects, "session_tile_mini-shell").ok_or("missing session_tile_mini-shell")?;
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerMove {
+            x: tile.x + 80.0,
+            y: tile.y + 30.0,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.hovered_id(), Some("session_tile_mini-shell"));
+    let (tile_hov_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let tile_quad = tile_hov_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_tile_mini-shell")
+        .ok_or("missing session_tile_mini-shell quad")?;
+    assert_eq!(tile_quad.border_color, Some(accent));
+    assert_ne!(tile_quad.border_color, base_tile_border);
+
+    // Pointer exit clears hovered_id cleanly.
+    assert!(shell.clear_hover());
+    assert_eq!(shell.hovered_id(), None);
+    assert!(!shell.clear_hover());
+    Ok(())
+}
+
+#[test]
+fn ticket_87_drag_to_reorder_within_folder_and_across_folders_respects_6px_threshold() -> TestResult
+{
+    let clock = ManualClock::new(60_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let mux_rect = find_rect(&rects, "session_tile_mux-dev").ok_or("missing mux-dev")?;
+    let hw_rect = find_rect(&rects, "session_tile_hw-lab").ok_or("missing hw-lab")?;
+    let remote_hdr = find_rect(&rects, "folder_hdr_Remote").ok_or("missing folder_hdr_Remote")?;
+
+    // 1. Movement <= 6px does NOT promote to drag or reorder.
+    let before_ids: Vec<String> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: mux_rect.x + 60.0,
+                y: mux_rect.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: mux_rect.x + 63.0,
+                y: mux_rect.y + 32.0,
+            },
+            InjectEvent::PointerUp {
+                x: mux_rect.x + 63.0,
+                y: mux_rect.y + 32.0,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.left_rail().dragged_session_id().is_none());
+    let after_jitter: Vec<String> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(before_ids, after_jitter);
+
+    // 2. Drag `mux-dev` (`owo-mux`) below `hw-lab` (`owo-hardware`) within `OwO` folder!
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: mux_rect.x + 60.0,
+                y: mux_rect.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: hw_rect.x + 60.0,
+                y: hw_rect.y + hw_rect.height * 0.80,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().dragged_session_id(), Some("mux-dev"));
+    let (drag_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        drag_scene.quads.iter().any(|q| q.id == "session_drop_line"),
+        "active session drag must render crisp horizontal insertion drop line"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerUp {
+            x: hw_rect.x + 60.0,
+            y: hw_rect.y + hw_rect.height * 0.80,
+            button: Some("left".into()),
+        }]),
+        &clock,
+    )?;
+    let owo_ids: Vec<&str> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .filter(|s| s.folder == "OwO")
+        .map(|s| s.id.as_str())
+        .collect();
+    let hw_pos = owo_ids
+        .iter()
+        .position(|&id| id == "hw-lab")
+        .ok_or("hw-lab missing")?;
+    let mux_pos = owo_ids
+        .iter()
+        .position(|&id| id == "mux-dev")
+        .ok_or("mux-dev missing")?;
+    assert_eq!(
+        mux_pos,
+        hw_pos + 1,
+        "mux-dev must be reordered directly below hw-lab in OwO (got {owo_ids:?})"
+    );
+
+    // 3. Drag `mux-dev` into `Remote` folder moves it across folders!
+    let (_, rects2) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let mux_rect2 = find_rect(&rects2, "session_tile_mux-dev").ok_or("missing moved mux-dev")?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: mux_rect2.x + 60.0,
+                y: mux_rect2.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: remote_hdr.x + 20.0,
+                y: remote_hdr.y + 10.0,
+            },
+            InjectEvent::PointerUp {
+                x: remote_hdr.x + 20.0,
+                y: remote_hdr.y + 10.0,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    let moved_folder = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "mux-dev")
+        .map(|s| s.folder.as_str());
+    assert_eq!(moved_folder, Some("Remote"));
+    Ok(())
+}
+
+#[test]
+fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_motion() -> TestResult {
+    use owo_mux::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
+
+    let anim = OrganicAnim::new(450, 12);
+    let seed_l = derive_anim_seed(0x1234_5678, "torch_top_l");
+    let seed_r = derive_anim_seed(0x1234_5678, "torch_top_r");
+    assert_ne!(
+        anim.start_tick_offset_ms(seed_l),
+        anim.start_tick_offset_ms(seed_r)
+    );
+    assert_ne!(
+        anim.phase_ms(5_000, seed_l, false),
+        anim.phase_ms(5_000, seed_r, false)
+    );
+    assert_eq!(anim.phase_ms(5_000, seed_l, true), 0);
+    assert_eq!(anim.phase_ms(5_000, seed_r, true), 0);
+
+    // Verify live Fun scene torches desynchronize across time samples and freeze on reduce_motion.
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    shell.set_anim_boot_seed(0xCAFE_BABE);
+
+    let mut saw_desynced_torches = false;
+    for t in (0u64..1_000).step_by(60) {
+        let (sc, _) = shell.build_scene(1_440, 900, 1.0, t)?;
+        let tl = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "orn_torch_top_l")
+            .ok_or("missing orn_torch_top_l")?;
+        let tr = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "orn_torch_top_r")
+            .ok_or("missing orn_torch_top_r")?;
+        if tl.rgba_pixels != tr.rgba_pixels {
+            saw_desynced_torches = true;
+            break;
+        }
+    }
+    assert!(
+        saw_desynced_torches,
+        "orn_torch_top_l and orn_torch_top_r must tick organically out of lockstep"
+    );
+
+    shell.set_reduce_motion(true, 1_000);
+    let (rm0, _) = shell.build_scene(1_440, 900, 1.0, 0)?;
+    let (rm1, _) = shell.build_scene(1_440, 900, 1.0, 7_777)?;
+    let tl0 = rm0
+        .sprites
+        .iter()
+        .find(|s| s.id == "orn_torch_top_l")
+        .ok_or("missing rm0 torch")?;
+    let tl1 = rm1
+        .sprites
+        .iter()
+        .find(|s| s.id == "orn_torch_top_l")
+        .ok_or("missing rm1 torch")?;
+    assert_eq!(
+        tl0.rgba_pixels, tl1.rgba_pixels,
+        "reduce_motion must freeze torch animation identically across timestamps"
+    );
+    Ok(())
+}

@@ -435,6 +435,7 @@ pub struct RenderScene {
     pub skin: String,
     pub display_mode: DisplayMode,
     pub frame_time_ms: u64,
+    pub anim_seed: u64,
     pub glows: Vec<SceneGlow>,
     pub quads: Vec<SceneQuad>,
     pub texts: Vec<SceneText>,
@@ -460,6 +461,7 @@ impl RenderScene {
             skin: skin.into(),
             display_mode,
             frame_time_ms: 0,
+            anim_seed: 0,
             glows: Vec::new(),
             quads: Vec::new(),
             texts: Vec::new(),
@@ -554,11 +556,7 @@ impl RenderedFrame {
 pub enum RenderError {
     MetalUnavailable(String),
     ActivationPolicyFailed(String),
-    InvalidDimensions {
-        width: u32,
-        height: u32,
-        scale: f64,
-    },
+    InvalidDimensions { width: u32, height: u32, scale: f64 },
     ShaderCompilation(String),
     CommandExecution(String),
     PngEncoding(String),
@@ -578,10 +576,7 @@ impl fmt::Display for RenderError {
                 width,
                 height,
                 scale,
-            } => write!(
-                f,
-                "invalid render dimensions: {width}x{height} @ {scale}x"
-            ),
+            } => write!(f, "invalid render dimensions: {width}x{height} @ {scale}x"),
             Self::ShaderCompilation(msg) => write!(f, "metal shader compilation failed: {msg}"),
             Self::CommandExecution(msg) => write!(f, "metal command buffer failed: {msg}"),
             Self::PngEncoding(msg) => write!(f, "png encoding failed: {msg}"),
@@ -774,14 +769,14 @@ fn build_ndc_vertices(scene: &RenderScene) -> Vec<MetalVertex> {
 
 #[cfg(target_os = "macos")]
 mod macos_metal {
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr, CString};
     use std::ptr::NonNull;
     use std::sync::OnceLock;
     use std::time::Instant;
 
     use super::{
-        ActivationPolicy, MetalVertex, MuxRenderTarget, RenderBackendInfo, RenderError,
-        RenderScene, RenderedFrame, build_ndc_vertices,
+        build_ndc_vertices, ActivationPolicy, MetalVertex, MuxRenderTarget, RenderBackendInfo,
+        RenderError, RenderScene, RenderedFrame,
     };
 
     const NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED: isize = 2;
@@ -1131,7 +1126,9 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             let queue_ptr =
                 unsafe { msg_send!(device.as_non_null(), sel_queue => Option<NonNull<c_void>>) }
                     .ok_or_else(|| {
-                        RenderError::MetalUnavailable("MTLDevice newCommandQueue returned nil".into())
+                        RenderError::MetalUnavailable(
+                            "MTLDevice newCommandQueue returned nil".into(),
+                        )
                     })?;
             let command_queue = OwnedObjc::from_owned(queue_ptr);
             let pipeline_state = compile_quad_pipeline(device.as_non_null())?;
@@ -1156,7 +1153,8 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             phys_h: u32,
         ) -> Result<OwnedObjc, RenderError> {
             let tex_desc_cls = get_class(c"MTLTextureDescriptor")?;
-            let sel_tex_2d = get_sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")?;
+            let sel_tex_2d =
+                get_sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")?;
             let sel_set_usage = get_sel(c"setUsage:")?;
             let sel_set_storage = get_sel(c"setStorageMode:")?;
             let sel_new_tex = get_sel(c"newTextureWithDescriptor:")?;
@@ -1261,14 +1259,17 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             let sel_error = get_sel(c"error")?;
 
             // SAFETY: Autoreleased render pass descriptor and color attachment 0.
-            let pass_desc = unsafe { msg_send!(pass_cls, sel_pass_desc => Option<NonNull<c_void>>) }
-                .ok_or_else(|| {
-                    RenderError::CommandExecution("MTLRenderPassDescriptor returned nil".into())
-                })?;
+            let pass_desc =
+                unsafe { msg_send!(pass_cls, sel_pass_desc => Option<NonNull<c_void>>) }
+                    .ok_or_else(|| {
+                        RenderError::CommandExecution("MTLRenderPassDescriptor returned nil".into())
+                    })?;
             let pass_atts =
                 unsafe { msg_send!(pass_desc, sel_color_atts => Option<NonNull<c_void>>) }
                     .ok_or_else(|| {
-                        RenderError::CommandExecution("render pass colorAttachments returned nil".into())
+                        RenderError::CommandExecution(
+                            "render pass colorAttachments returned nil".into(),
+                        )
                     })?;
             let pass_att0 = unsafe {
                 msg_send!(pass_atts, sel_subscript, (0usize, usize) => Option<NonNull<c_void>>)
@@ -1449,7 +1450,9 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
         // SAFETY: `+[MTLRenderPipelineDescriptor new]` returns an owned (+1) descriptor.
         let desc_ptr = unsafe { msg_send!(desc_cls, sel_new => Option<NonNull<c_void>>) }
             .ok_or_else(|| {
-                RenderError::ShaderCompilation("MTLRenderPipelineDescriptor new returned nil".into())
+                RenderError::ShaderCompilation(
+                    "MTLRenderPipelineDescriptor new returned nil".into(),
+                )
             })?;
         let desc = OwnedObjc::from_owned(desc_ptr);
 
@@ -1583,7 +1586,7 @@ mod macos_metal {
     }
 }
 
-pub use macos_metal::{MetalOffscreenTarget, ensure_prohibited_activation_policy};
+pub use macos_metal::{ensure_prohibited_activation_policy, MetalOffscreenTarget};
 
 #[cfg(test)]
 mod tests {
@@ -1617,6 +1620,7 @@ mod tests {
             skin: "clean-studio".into(),
             display_mode: DisplayMode::Boring,
             frame_time_ms: 0,
+            anim_seed: 0,
             glows: Vec::new(),
             quads: vec![SceneQuad::new(
                 "top_left",
