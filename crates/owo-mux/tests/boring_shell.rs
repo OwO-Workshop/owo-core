@@ -994,3 +994,67 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
     assert!(!rects.is_empty());
     Ok(())
 }
+
+#[test]
+fn wave3_boring_mode_emits_zero_fun_art_across_all_modals_and_blocks_buddy_picker(
+) -> Result<(), RenderError> {
+    use owo_mux::render_target::{Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL_ORNAMENT};
+
+    let clock = ManualClock::new(40_000);
+    let mut shell = BoringShell::new();
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+
+    // Clicking session_avatar in Boring mode must NOT open Buddy Customizer.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "k".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    assert!(!shell.buddy_picker_open());
+
+    for chord in [
+        key_tap("k", &["cmd"], 1),
+        key_tap("k", &["cmd"], 2),
+        key_tap("n", &["cmd"], 2),
+        key_tap("m", &["cmd"], 1),
+        key_tap("m", &["cmd"], 2),
+        key_tap("/", &["cmd"], 1),
+    ] {
+        let _ = shell.inject_batch(
+            &batch(vec![
+                key_tap("escape", &[], 1),
+                InjectEvent::AdvanceMs { ms: 400 },
+                chord,
+            ]),
+            &clock,
+        )?;
+        let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        assert!(
+            scene.glows.is_empty(),
+            "Boring mode must emit zero radial glows across all modals"
+        );
+        assert!(
+            !scene.quads.iter().any(|q| {
+                q.z_layer == Z_BACKDROP
+                    || q.z_layer == Z_CHROME_ORNAMENT
+                    || q.z_layer == Z_MODAL_ORNAMENT
+            }),
+            "Boring mode must emit zero backdrop/ornament quads across all modals"
+        );
+        assert!(
+            !scene.sprites.iter().any(|s| {
+                (s.tex_w == 64 && s.tex_h == 64)
+                    || s.id.contains("buddy")
+                    || s.id.starts_with("hab_")
+                    || s.z_layer == Z_BACKDROP
+                    || s.z_layer == Z_CHROME_ORNAMENT
+                    || s.z_layer == Z_MODAL_ORNAMENT
+            }),
+            "Boring mode must emit zero buddy/habitat/ornament sprites across all modals"
+        );
+    }
+    Ok(())
+}

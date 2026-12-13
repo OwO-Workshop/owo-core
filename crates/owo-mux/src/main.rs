@@ -11,6 +11,7 @@ use std::thread;
 
 use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
+use owo_mux::headless::{CaptureModal, CapturePopover, HeadlessCaptureState};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::RenderError;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
@@ -27,6 +28,7 @@ struct CliOpts {
     buddy_installed: bool,
     fun_mode: bool,
     boring_mode: bool,
+    capture_state: HeadlessCaptureState,
     show_version: bool,
     show_help: bool,
 }
@@ -64,6 +66,49 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
             "--boring" => {
                 opts.boring_mode = true;
                 opts.fun_mode = false;
+                idx += 1;
+            }
+            "--biome" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--biome requires a biome id argument".to_owned());
+                };
+                opts.capture_state.biome = Some(HeadlessCaptureState::validate_biome(val)?);
+                if !opts.boring_mode {
+                    opts.buddy_installed = true;
+                    opts.fun_mode = true;
+                }
+                idx += 2;
+            }
+            "--palette" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--palette requires a palette id argument".to_owned());
+                };
+                opts.capture_state.palette = Some(HeadlessCaptureState::validate_palette(val)?);
+                idx += 2;
+            }
+            "--popover" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--popover requires auth | biome".to_owned());
+                };
+                opts.capture_state.popover = Some(CapturePopover::parse(val)?);
+                idx += 2;
+            }
+            "--modal" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--modal requires a modal name argument".to_owned());
+                };
+                opts.capture_state.modal = Some(CaptureModal::parse(val)?);
+                idx += 2;
+            }
+            "--tab" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--tab requires tickets | speak | files".to_owned());
+                };
+                opts.capture_state.tab = Some(HeadlessCaptureState::parse_tab(val)?);
+                idx += 2;
+            }
+            "--collapse-right" => {
+                opts.capture_state.collapse_right = true;
                 idx += 1;
             }
             "--socket" => {
@@ -104,6 +149,12 @@ Options:
   --headless                    Connect to owod.sock headlessly with SceneRasterTarget + MuxSlotBridge
   --window                      Launch interactive macOS AppKit OwoMuxView NSWindow host
   --headless-capture [out.png]  Render one offscreen Variant #16 PNG via SceneRasterTarget
+  --biome <id>                  Select one of 10 Fun biomes (ancient-temple, space, christmas, ...)
+  --palette <id>                Select one of 4 Boring palettes (slate-dark, graphite, paper-light, nord-clean)
+  --popover <auth|biome>        Open top-bar Auth or Biome/Palette popover before capture
+  --modal <name>                Open modal (palette|helper|picker|sysmon|wire|settings|buddy|ticket)
+  --tab <tickets|speak|files>   Select Right Panel tab before capture
+  --collapse-right              Collapse the 316px Right Panel before capture
   --socket <path>               Path to owod.sock (defaults to resolved owo-ctl socket)
   --owo-home <path>             Override $OWO_HOME for captures & buddy assets
   --buddy-installed             Mark optional owo-buddy component present
@@ -882,6 +933,32 @@ mod macos_window {
         }
     }
 
+    unsafe extern "C" fn view_key_up(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Ok(sel_flags) = get_sel(c"modifierFlags") else {
+            return;
+        };
+        // SAFETY: Valid `NSEvent*` on main thread.
+        let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+        let mut mods = Vec::new();
+        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 {
+            mods.push("cmd".to_owned());
+        }
+        dispatch_ui_events(
+            vec![InjectEvent::KeyUp {
+                key: "key".into(),
+                modifiers: mods,
+            }],
+            true,
+        );
+    }
+
     unsafe extern "C" fn view_mouse_down(
         this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -911,13 +988,21 @@ mod macos_window {
             .unwrap_or(1);
 
         dispatch_ui_events(
-            vec![InjectEvent::PointerClick {
-                x: pt.x,
-                y: pt.y,
-                button: Some("left".into()),
-                count,
-                target_id: None,
-            }],
+            vec![
+                InjectEvent::PointerDown {
+                    x: pt.x,
+                    y: pt.y,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerClick {
+                    x: pt.x,
+                    y: pt.y,
+                    button: Some("left".into()),
+                    count,
+                    target_id: None,
+                },
+            ],
             true,
         );
     }
@@ -933,7 +1018,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
-        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], false);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
     }
 
     unsafe extern "C" fn view_mouse_up(
@@ -953,7 +1038,7 @@ mod macos_window {
                 y: pt.y,
                 button: Some("left".into()),
             }],
-            false,
+            true,
         );
     }
 
@@ -1064,6 +1149,11 @@ mod macos_window {
                         ui.last_metrics_at = Instant::now();
                     }
                     if let Ok(mut rt) = ui.runtime.lock() {
+                        let now_ms = now_ns / 1_000_000;
+                        if rt.shell_mut().poll_pending_chords(now_ms) {
+                            ui.dirty = true;
+                        }
+                        let fast_motion = rt.shell_mut().tick_animations(now_ms);
                         if resized {
                             let (w, h) = ui.surface.logical_size();
                             let (cols, rows) =
@@ -1084,18 +1174,21 @@ mod macos_window {
                         }
                         rt.pacer_mut()
                             .set_occluded(occ == WindowOcclusionState::Occluded);
-                        // Full 60 Hz for active minigames; 6 Hz (~166ms) for idle Fun buddy sprite;
-                        // pure DiscreteDirty (0 FPS idle) for Boring mode.
-                        let demand = if rt.minigame_active() {
+                        // 60Hz while minigame/walking/named-anim active; 6Hz ambient Fun flames/embers;
+                        // DiscreteDirty when dirty, and pure 0 FPS Idle sleep in Boring or reduce_motion.
+                        let reduce_motion = rt.shell().reduce_motion();
+                        let demand = if rt.minigame_active() || fast_motion {
                             owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
                                 desired_hz: 60,
                             }
-                        } else if rt.display_mode() == owo_mux::DisplayMode::Fun {
+                        } else if rt.display_mode() == owo_mux::DisplayMode::Fun && !reduce_motion {
                             owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
                                 desired_hz: 6,
                             }
-                        } else {
+                        } else if ui.dirty {
                             owo_mux::frame_pacing::ActivityDemand::DiscreteDirty
+                        } else {
+                            owo_mux::frame_pacing::ActivityDemand::Idle
                         };
                         let should_render = ui.dirty
                             || matches!(
@@ -1170,6 +1263,7 @@ mod macos_window {
                 c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
             )?;
             add_objc_method(cls, c"keyDown:", view_key_down as *const c_void, c"v@:@")?;
+            add_objc_method(cls, c"keyUp:", view_key_up as *const c_void, c"v@:@")?;
             add_objc_method(
                 cls,
                 c"flagsChanged:",
@@ -1429,9 +1523,15 @@ mod macos_window {
 fn build_capture_runtime<C: Clock>(
     opts: &CliOpts,
     clock: C,
+    use_demo_workspace: bool,
 ) -> Result<MuxRuntime<SceneRasterTarget, C, MockAudioBackend>, RenderError> {
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new(), opts.buddy_installed)?;
+    let now_ms = clock.now_ms();
+    let mut rt = if use_demo_workspace {
+        MuxRuntime::new_demo(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
+    } else {
+        MuxRuntime::new(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
+    };
     if let Some(ref home) = opts.owo_home {
         rt = rt.with_owo_home(home.clone());
     }
@@ -1440,6 +1540,8 @@ fn build_capture_runtime<C: Clock>(
         cfg.insert("display.mode".into(), Value::String("fun".into()));
         let _ = rt.apply_config_map(&cfg)?;
     }
+    rt.shell_mut()
+        .apply_capture_state(&opts.capture_state, now_ms);
     Ok(rt)
 }
 
@@ -1477,7 +1579,7 @@ fn main() -> ExitCode {
             host_id: None,
             extra: Map::new(),
         };
-        let res = build_capture_runtime(&opts, UptimeClock::new())
+        let res = build_capture_runtime(&opts, UptimeClock::new(), true)
             .and_then(|mut rt| rt.capture(&req))
             .and_then(|cap| {
                 serde_json::to_string_pretty(&cap)
@@ -1506,7 +1608,7 @@ fn main() -> ExitCode {
                 }
             },
         };
-        let rt = match build_capture_runtime(&opts, UptimeClock::new()) {
+        let rt = match build_capture_runtime(&opts, UptimeClock::new(), false) {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(err) => {
                 eprintln!("owo-mux headless init error: {err}");
@@ -1533,8 +1635,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut rt = match MuxRuntime::new(
-                UptimeClock::new(),
+            let clock = UptimeClock::new();
+            let init_ms = clock.now_ms();
+            let mut rt = match MuxRuntime::new_demo(
+                clock,
                 target,
                 owo_mux::audio_queue::CoreAudioBackend::new(),
                 opts.buddy_installed,
@@ -1556,6 +1660,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            rt.shell_mut()
+                .apply_capture_state(&opts.capture_state, init_ms);
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));
             let explicit_sock = opts.socket.is_some();
@@ -1630,5 +1736,31 @@ mod tests {
         assert!(matches!(headless, Ok(o) if o.headless && o.buddy_installed && o.fun_mode));
         let windowed = parse_args(&["--window".into()]);
         assert!(matches!(windowed, Ok(o) if o.window && !o.headless));
+
+        let rich_cap = parse_args(&[
+            "--headless-capture".into(),
+            "/tmp/test-v16.png".into(),
+            "--biome".into(),
+            "ancient-temple".into(),
+            "--modal".into(),
+            "buddy".into(),
+            "--tab".into(),
+            "speak".into(),
+            "--collapse-right".into(),
+        ]);
+        assert!(matches!(
+            rich_cap,
+            Ok(ref o)
+                if o.fun_mode
+                    && o.buddy_installed
+                    && o.capture_state.biome.as_deref() == Some("ancient-temple")
+                    && o.capture_state.modal == Some(CaptureModal::Buddy)
+                    && o.capture_state.collapse_right
+        ));
+        assert!(parse_args(&["--biome".into(), "invalid-biome".into()]).is_err());
+        assert!(parse_args(&["--palette".into(), "invalid-pal".into()]).is_err());
+        assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());
+        assert!(parse_args(&["--modal".into(), "bogus".into()]).is_err());
+        assert!(parse_args(&["--tab".into(), "bogus".into()]).is_err());
     }
 }

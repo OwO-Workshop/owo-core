@@ -20,19 +20,25 @@ use owo_ctl::{
     PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use owo_mux::atlas_cache::decode_png_rgba;
+use owo_mux::atlas_cache::{decode_png_rgba, ALL_BUDDIES};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::{
-    HeadlessMuxHost, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X,
-    SHELL_PAD_Y, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    CaptureModal, CapturePopover, HeadlessCaptureState, HeadlessMuxHost, DOUBLE_TAP_WINDOW_MS,
+    LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y,
+    STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
+use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH};
+use owo_mux::render_target::{
+    MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_CHROME_ORNAMENT,
+    Z_MODAL, Z_MODAL_ORNAMENT,
+};
 use owo_mux::right_panel::RightPanelTab;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::{
     compute_v16_layout, load_buddy_sprite_sheet, terminal_grid_for_viewport, BoringShell,
+    BuddyPickerTab, PanelFocus,
 };
 use owo_mux::terminal_pane::TelemetryStripData;
 use owo_mux::DisplayMode;
@@ -191,7 +197,25 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     // Verify §3.4 Strict Layout Invariance on BoringShell::build_scene across Boring & Fun.
     let mut shell = BoringShell::new();
     let (boring_scene, boring_rects) = shell.build_scene(1_440, 900, 1.0, 1_000)?;
-    assert!(boring_scene.sprites.is_empty());
+    assert!(
+        !boring_scene.sprites.iter().any(|s| {
+            (s.tex_w == 64 && s.tex_h == 64)
+                || s.id.contains("buddy")
+                || s.id.starts_with("hab_")
+                || s.z_layer == Z_BACKDROP
+                || s.z_layer == Z_CHROME_ORNAMENT
+                || s.z_layer == Z_MODAL_ORNAMENT
+        }),
+        "Boring mode must emit ZERO buddy, habitat, backdrop, or ornament sprites"
+    );
+    assert!(
+        !boring_scene.quads.iter().any(|q| {
+            q.z_layer == Z_BACKDROP
+                || q.z_layer == Z_CHROME_ORNAMENT
+                || q.z_layer == Z_MODAL_ORNAMENT
+        }) && boring_scene.glows.is_empty(),
+        "Boring mode must emit ZERO Z_BACKDROP / Z_CHROME_ORNAMENT / Z_MODAL_ORNAMENT art"
+    );
     assert_eq!(shell.fun_assets_loaded(), 0);
 
     shell.set_buddy_installed(true);
@@ -202,8 +226,27 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
         "§3.4 Strict Layout Invariant: Boring and Fun canonical layout_rects MUST match bit-for-bit"
     );
     assert!(
-        !fun_scene.sprites.is_empty(),
+        fun_scene
+            .sprites
+            .iter()
+            .any(|s| s.tex_w == 64 && s.tex_h == 64),
         "Fun mode must emit real 64x64 pixel-art buddy sprites on habitat & session cards"
+    );
+    assert!(
+        fun_scene.quads.iter().any(|q| q.z_layer == Z_BACKDROP)
+            || fun_scene.glows.iter().any(|g| g.z_layer == Z_BACKDROP),
+        "Fun mode must emit living biome backdrop art at Z_BACKDROP"
+    );
+    assert!(
+        fun_scene
+            .sprites
+            .iter()
+            .any(|s| s.z_layer == Z_CHROME_ORNAMENT)
+            || fun_scene
+                .quads
+                .iter()
+                .any(|q| q.z_layer == Z_CHROME_ORNAMENT),
+        "Fun mode must emit biome frame ornaments at Z_CHROME_ORNAMENT"
     );
     assert!(
         !boring_scene.texts.is_empty() && !fun_scene.texts.is_empty(),
@@ -298,9 +341,25 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
     ] {
         let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1), chord]), &clock)?;
         let (modal_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        let modal_text_count = modal_scene
+            .texts
+            .iter()
+            .filter(|t| t.z_layer >= Z_MODAL)
+            .count();
         assert!(
-            modal_scene.texts.len() > fun_scene.texts.len() + 4,
-            "Modal must render rich 0xProto title & rows rather than a flat unlabeled box"
+            modal_text_count >= 10,
+            "Modal must render rich 0xProto title & rows rather than a flat unlabeled box (got {modal_text_count})"
+        );
+        assert!(
+            modal_scene
+                .sprites
+                .iter()
+                .any(|s| s.z_layer == Z_MODAL_ORNAMENT)
+                || modal_scene
+                    .quads
+                    .iter()
+                    .any(|q| q.z_layer == Z_MODAL_ORNAMENT),
+            "Fun-mode modal must mount biome ornaments at Z_MODAL_ORNAMENT"
         );
         let modal_png = host.capture_png(&modal_scene)?;
         assert_ne!(modal_png, fun_png);
@@ -419,11 +478,17 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     )?;
     assert!(!shell.settings().is_open);
 
-    // 7. Left-rail session switching via Cmd+2 + terminal scrollback via InjectEvent::Scroll.
+    // 7. Left-rail session switching via Cmd+2 isolates per-session terminals; Cmd+1 restores
+    //    mux-dev's 48-line scrollback cleanly and scrolls via InjectEvent::Scroll.
+    let first_id = shell.left_rail().sessions()[0].id.clone();
     let second_id = shell.left_rail().sessions()[1].id.clone();
     let _ = shell.inject_batch(&batch(vec![key_tap("2", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.left_rail().active_session_id(), second_id);
     assert_eq!(shell.terminal().session_id(), second_id);
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("1", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), first_id);
+    assert_eq!(shell.terminal().session_id(), first_id);
 
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::Scroll {
@@ -438,26 +503,35 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     shell.scroll_terminal(-100);
     assert_eq!(shell.terminal().scroll_offset(), 0);
 
-    // 8. Command Palette click executes action cleanly, and modal scrim click dismisses modal.
+    // 8. Command Palette search + click executes action cleanly, and modal scrim click dismisses modal.
     let _ = shell.inject_batch(
         &batch(vec![
             key_tap("k", &["cmd"], 1),
+            InjectEvent::Text {
+                text: "session picker".into(),
+            },
             click_target("cmd_palette_item_open_session_picker"),
         ]),
         &clock,
     )?;
     let (picker_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let picker_rect = find_rect(&rects, "session_picker").ok_or("missing session_picker")?;
-    // Verify occluded base terminal texts inside modal rect were pruned (zero bleed-through).
+    // Verify strict z-layer ordering prevents underlying Z_PANEL terminal text from bleeding
+    // above the Z_MODAL picker panel (while still letting dimmed lines peek around modal margins).
+    let picker_quad = picker_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "session_picker")
+        .ok_or("missing session_picker quad")?;
+    assert_eq!(picker_quad.z_layer, Z_MODAL);
+    assert!(picker_rect.width >= 240.0);
     assert!(
-        !picker_scene.texts.iter().any(|t| {
-            t.id.starts_with("term_")
-                && t.x < picker_rect.x + picker_rect.width
-                && t.x + t.width > picker_rect.x
-                && t.y < picker_rect.y + picker_rect.height
-                && t.y + t.height > picker_rect.y
-        }),
-        "modal panel must prune occluded underlying terminal texts"
+        picker_scene
+            .texts
+            .iter()
+            .filter(|t| t.id.starts_with("term_"))
+            .all(|t| t.z_layer < Z_MODAL),
+        "underlying terminal texts must remain strictly below Z_MODAL"
     );
     // Clicking outside modal (top-left corner) hits modal_scrim and closes session_picker.
     let res = shell.inject_batch(
@@ -695,5 +769,459 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     let _ = mux_thread.join();
     ptyd_daemon.stop();
     server.stop();
+    Ok(())
+}
+
+#[test]
+fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_ticket_detail(
+) -> TestResult {
+    let clock = ManualClock::new(50_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+
+    // 1. Overgrown Command Palette: search, arrow navigation, Enter execute, Z_MODAL_ORNAMENT.
+    let res = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
+    assert!(res.command_palette_open);
+    let (pal_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(pal_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "COMMAND PALETTE" && t.z_layer == Z_MODAL));
+    assert!(pal_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "navigate" && t.z_layer == Z_MODAL));
+    assert!(pal_scene
+        .sprites
+        .iter()
+        .any(|s| s.z_layer == Z_MODAL_ORNAMENT));
+
+    // Filter to Helper and press Enter -> opens Master OwO Helper Hallway!
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "master owo helper".into(),
+            },
+            key_tap("enter", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(!res.command_palette_open);
+    assert!(res.helper_modal_open);
+
+    // 2. Master OwO Helper Hallway: quick chips + commands + click-to-walk + celebrate/coffee_sip.
+    let (helper_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(helper_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "helper_hallway_bg"));
+    assert!(helper_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "helper_hallway_buddy"));
+    assert!(helper_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "MASTER OWO HELPER"));
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("helper_chip_status"),
+            click_target("helper_chip_celebrate"),
+            click_target("helper_chip_coffee_sip"),
+            InjectEvent::Text {
+                text: "/biome space".into(),
+            },
+            key_tap("enter", &[], 1),
+            InjectEvent::Text {
+                text: "/buddy neko".into(),
+            },
+            key_tap("enter", &[], 1),
+            click_target("helper_hallway_stage"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.palette_id(), "space");
+    assert_eq!(shell.left_rail().habitat().helper_buddy_id(), "neko");
+    assert!(shell
+        .helper_lines()
+        .iter()
+        .any(|l| l.text.contains("owod 0.0% idle")));
+    assert!(shell
+        .monitor_wire()
+        .wire_frames()
+        .iter()
+        .any(|f| f.method == "buddy.animate"));
+
+    // 3. New OwO Session Picker (Core v2 ONLY — 6 built-in sessions, zero parked plugin studios).
+    let res = shell.inject_batch(
+        &batch(vec![key_tap("escape", &[], 1), key_tap("n", &["cmd"], 2)]),
+        &clock,
+    )?;
+    assert!(res.session_picker_open);
+    let (picker_scene, picker_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(picker_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "NEW OWO SESSION"));
+    assert!(picker_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "CORE V2 SESSIONS"));
+    let core_cards: Vec<_> = picker_rects
+        .iter()
+        .filter(|r| r.id.starts_with("session_picker_core_"))
+        .collect();
+    assert_eq!(
+        core_cards.len(),
+        6,
+        "must render strictly 6 Core v2 sessions"
+    );
+    for parked in ["owo-pixel", "owo-engine", "owo-print", "owo-maker"] {
+        assert!(
+            !picker_scene.texts.iter().any(|t| t.text.contains(parked)),
+            "parked plugin studio '{parked}' must NOT appear in Core v2 Session Picker"
+        );
+    }
+    let _ = shell.inject_batch(
+        &batch(vec![click_target("session_picker_core_prod-api")]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), "prod-api");
+
+    // 4. 456px Buddy Customizer: open via session_avatar_<id>, verify 16 buddies + 13 hats + 12 accessories.
+    let res = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
+    assert!(res.buddy_picker_open);
+    assert_eq!(shell.buddy_picker_tab(), BuddyPickerTab::Buddy);
+    let (bp_scene, bp_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(bp_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "buddy_dressing_room"));
+    let buddy_opts: Vec<_> = bp_rects
+        .iter()
+        .filter(|r| r.id.starts_with("buddy_opt_"))
+        .collect();
+    assert_eq!(buddy_opts.len(), ALL_BUDDIES.len());
+
+    // Pick 'moth', switch to HAT tab (13 hats) and pick 'crown', switch to ACCESSORY tab (12) and pick 'shades'.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("buddy_opt_moth"),
+            click_target("buddy_tab_hat"),
+        ]),
+        &clock,
+    )?;
+    let (_, hat_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(
+        hat_rects
+            .iter()
+            .filter(|r| r.id.starts_with("buddy_hat_"))
+            .count(),
+        BuddyHat::ALL.len()
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("buddy_hat_crown"),
+            click_target("buddy_tab_accessory"),
+        ]),
+        &clock,
+    )?;
+    let (_, acc_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(
+        acc_rects
+            .iter()
+            .filter(|r| r.id.starts_with("buddy_acc_"))
+            .count(),
+        BuddyAccessory::ALL.len()
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("buddy_acc_shades"),
+            click_target("buddy_picker_close"),
+        ]),
+        &clock,
+    )?;
+    assert!(!shell.buddy_picker_open());
+    let updated = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "mux-dev")
+        .ok_or("missing mux-dev")?;
+    assert_eq!(updated.buddy_id, "moth");
+    assert_eq!(updated.hat, BuddyHat::Crown);
+    assert_eq!(updated.accessory, BuddyAccessory::Shades);
+
+    // 5. Ticket Detail Modal: clicking right_ticket_140 opens overgrown modal; close dismisses it.
+    let res = shell.inject_batch(&batch(vec![click_target("right_ticket_140")]), &clock)?;
+    assert!(res.ticket_modal_open);
+    let (ticket_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(ticket_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "ticket_detail_modal" && q.z_layer == Z_MODAL));
+    let res = shell.inject_batch(&batch(vec![click_target("ticket_modal_close")]), &clock)?;
+    assert!(!res.ticket_modal_open);
+    Ok(())
+}
+
+#[test]
+fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> TestResult {
+    let clock = ManualClock::new(80_000);
+    let mut shell = BoringShell::new();
+    let count0 = shell.left_rail().sessions().len();
+
+    // 1. Single Cmd+N defers spawn for 260ms; Cmd+N tap-2 within 260ms cancels with zero orphan session!
+    let _ = shell.inject_batch(&batch(vec![key_tap("n", &["cmd"], 1)]), &clock)?;
+    assert!(shell.has_pending_chords());
+    assert_eq!(shell.left_rail().sessions().len(), count0);
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::AdvanceMs { ms: 180 },
+            key_tap("n", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(res.session_picker_open);
+    assert!(!shell.has_pending_chords());
+    assert_eq!(shell.left_rail().sessions().len(), count0);
+    assert!(shell.take_pty_actions().is_empty());
+
+    // 2. Single Cmd+N followed by >= 260ms wait fires poll_pending_chords and spawns one quick session!
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 400 },
+            key_tap("n", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().sessions().len(), count0);
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::AdvanceMs {
+            ms: DOUBLE_TAP_WINDOW_MS + 10,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().sessions().len(), count0 + 1);
+    assert!(!shell.has_pending_chords());
+
+    // 3. Cmd+ArrowLeft/Right sets keyboard panel focus ring; mouse click clears it!
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowleft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    let (focus_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(focus_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "panel_focus_ring_top"));
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::Center));
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+
+    // Clicking any non-popover target clears focus ring AND dismisses open Auth / Palette popovers!
+    let _ = shell.inject_batch(&batch(vec![click_target("top_bar_auth")]), &clock)?;
+    assert!(shell.top_bar().auth_popover_open);
+    assert_eq!(shell.focused_panel(), None);
+    let _ = shell.inject_batch(&batch(vec![click_target("right_tab_files")]), &clock)?;
+    assert!(!shell.top_bar().auth_popover_open);
+    Ok(())
+}
+
+#[test]
+fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder() -> TestResult {
+    let clock = ManualClock::new(90_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+
+    // 1. Habitat buddy click cycles 16 buddies; habitat ground click sets walk target; tick walks!
+    let b0 = shell.left_rail().habitat().helper_buddy_id();
+    let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
+    assert_ne!(shell.left_rail().habitat().helper_buddy_id(), b0);
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: 44.0,
+                y: 120.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: None,
+            },
+            InjectEvent::AdvanceMs { ms: 200 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.left_rail().habitat().target_x < 60.0);
+
+    // 2. Clicking `session_reconnect_prod-api` clears DISCONNECTED cleanly.
+    let _ = shell.inject_batch(
+        &batch(vec![click_target("session_reconnect_prod-api")]),
+        &clock,
+    )?;
+    let prod = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "prod-api")
+        .ok_or("missing prod-api")?;
+    assert!(!prod.is_disconnected());
+
+    // 3. Bidirectional Settings sync + config_rev + Undo & rev rollback + top-bar sync.
+    let rev0 = shell.settings().config_rev();
+    let _ = shell.inject_batch(&batch(vec![click_target("top_bar_palette_next")]), &clock)?;
+    let biome_after_next = shell.palette_id().to_owned();
+    assert!(shell.settings().config_rev() > rev0);
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("/", &["cmd"], 1),
+            click_target("settings_toggle_display.reduce_motion"),
+        ]),
+        &clock,
+    )?;
+    assert!(shell.reduce_motion());
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("settings_val_display.palette_nord-clean"),
+            click_target("settings_val_display.mode_boring"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(shell.palette_id(), "nord-clean");
+
+    // Undo restores Fun mode!
+    let _ = shell.inject_batch(&batch(vec![click_target("settings_undo")]), &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    assert_eq!(shell.palette_id(), biome_after_next);
+    let _ = shell.inject_batch(&batch(vec![click_target("settings_close")]), &clock)?;
+
+    // 4. Multi-line composer (`Shift+Enter`, `Enter` submit, `Up` history) + Speak insert into composer.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text {
+                text: "echo line1".into(),
+            },
+            key_tap("enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "echo line2".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().composer_draft(), "echo line1\necho line2");
+    let _ = shell.inject_batch(&batch(vec![key_tap("enter", &[], 1)]), &clock)?;
+    assert!(shell.terminal().composer_draft().is_empty());
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowup", &[], 1)]), &clock)?;
+    assert_eq!(shell.terminal().composer_draft(), "echo line1\necho line2");
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("right_tab_speak"),
+            click_target("speak_insert_0"),
+        ]),
+        &clock,
+    )?;
+    assert!(shell
+        .terminal()
+        .composer_draft()
+        .contains("cargo test -p owo-mux-core"));
+
+    // 5. Drag session card onto another folder header moves it cleanly.
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let remote_hdr = find_rect(&rects, "folder_hdr_Remote").ok_or("missing folder_hdr_Remote")?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                target_id: Some("session_tile_mini-shell".into()),
+            },
+            InjectEvent::PointerMove {
+                x: remote_hdr.x + 12.0,
+                y: remote_hdr.y + 8.0,
+            },
+            InjectEvent::PointerUp {
+                x: remote_hdr.x + 12.0,
+                y: remote_hdr.y + 8.0,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    let moved = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "mini-shell")
+        .ok_or("missing mini-shell")?;
+    assert_eq!(moved.folder, "Remote");
+    Ok(())
+}
+
+#[test]
+fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> TestResult {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    // 1. Multi-session live PTY map preserves independent VT100 screens across switches.
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (mux_a, mut pty_a) = UnixStream::pair()?;
+    let (mux_b, mut pty_b) = UnixStream::pair()?;
+    shell.attach_pty_stream_for_session("mux-dev", mux_a)?;
+    shell.attach_pty_stream_for_session("mini-shell", mux_b)?;
+
+    pty_a.write_all(b"SESSION_A_MARKER\r\n")?;
+    pty_b.write_all(b"SESSION_B_MARKER\r\n")?;
+    pty_a.flush()?;
+    pty_b.flush()?;
+    let _ = shell.poll_active_terminal()?;
+
+    assert!(shell
+        .terminal()
+        .screen()
+        .visible_lines()
+        .join("\n")
+        .contains("SESSION_A_MARKER"));
+
+    let clock = ManualClock::new(10_000);
+    let _ = shell.inject_batch(
+        &batch(vec![click_target("session_tile_mini-shell")]),
+        &clock,
+    )?;
+    let _ = shell.poll_active_terminal()?;
+    assert!(shell
+        .terminal()
+        .screen()
+        .visible_lines()
+        .join("\n")
+        .contains("SESSION_B_MARKER"));
+    assert!(!shell
+        .terminal()
+        .screen()
+        .visible_lines()
+        .join("\n")
+        .contains("SESSION_A_MARKER"));
+
+    // 2. HeadlessCaptureState presets switch biomes, palettes, popovers, modals, tabs, collapse-right.
+    let state = HeadlessCaptureState {
+        biome: Some(HeadlessCaptureState::validate_biome("christmas")?),
+        palette: None,
+        popover: Some(CapturePopover::Biome),
+        modal: Some(CaptureModal::Settings),
+        tab: Some(HeadlessCaptureState::parse_tab("speak")?),
+        collapse_right: true,
+    };
+    shell.apply_capture_state(&state, 2_000);
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    assert_eq!(shell.palette_id(), "christmas");
+    assert!(shell.settings().is_open);
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+    assert!(!shell.right_panel().is_open);
     Ok(())
 }

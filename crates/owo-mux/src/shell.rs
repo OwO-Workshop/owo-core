@@ -1,43 +1,57 @@
-//! Variant `#16` GPUI Shell coordinator (`OwO-Workshop/owo-core-v2#10`, `#65`).
+//! Variant `#16` GPUI Shell coordinator (`OwO-Workshop/owo-core-v2#10`, `#65`, `#77`).
 //!
-//! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`PtyStreamTerminal`],
-//! [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`], real `512x256` PNG-32
-//! buddy sheets, and the 6 biome/buddy [`MuxSlotBridge`] slots into a single pure scene
-//! builder + interactive input router shared by headless (`mux.capture`) and live AppKit
-//! (`OwoMuxView`) surfaces with 100% pixel parity and strict §3.4 layout invariance.
+//! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`PtyStreamTerminal`]
+//! (multi-session live PTY map), [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
+//! all 10 living pixel biomes (`biome_art`), all 16 embedded `512x256` PNG-32 buddy sheets
+//! (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
+//! New OwO Session Picker, 456px Buddy Customizer, Ticket Detail, System Monitor, Wire Inspector,
+//! Unified Settings), true `260ms` double-tap chords, keyboard panel focus ring, and the 6
+//! biome/buddy [`MuxSlotBridge`] slots into a single pure scene builder + interactive input router
+//! shared by headless (`mux.capture`) and live AppKit (`OwoMuxView`) surfaces with 100% pixel
+//! parity and strict §3.4 layout invariance.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
+use crate::atlas_cache::{
+    decode_png_rgba, AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle,
+    ALL_BUDDIES,
+};
+use crate::biome_art::{self, PrimaryFrameRects};
 use crate::clock::is_within_window;
 use crate::headless::{
-    resolve_owo_home, DispatchedInput, HeadlessMuxHost, InputInjector, DOUBLE_TAP_WINDOW_MS,
-    HOLD_DELETE_THRESHOLD_MS, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y,
-    SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    resolve_owo_home, CaptureModal, CapturePopover, DispatchedInput, HeadlessCaptureState,
+    HeadlessMuxHost, InputInjector, DOUBLE_TAP_WINDOW_MS, HOLD_DELETE_THRESHOLD_MS,
+    LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y,
+    STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    KeybarKeyId, LeftRailState, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP,
-    KEYCAP_HEIGHT,
+    FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionItem, SessionKind,
+    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::monitor_wire::MonitorWireState;
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
-use crate::render_target::{
-    BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene,
-    SceneQuad, SceneSprite, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
-    DEFAULT_CAPTURE_WIDTH,
+use crate::px_icon::{
+    buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
 };
-use crate::right_panel::{RightPanelState, RightPanelTab};
+use crate::render_target::{
+    BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
+    SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
+    DEFAULT_CAPTURE_WIDTH, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL,
+};
+use crate::right_panel::{push_px_icon_themed, RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
-use crate::terminal_pane::{PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError};
+use crate::terminal_pane::{
+    main_frame_rect, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
+};
 use crate::top_bar::{AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
@@ -47,6 +61,9 @@ const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pince
 /// Canonical `512x256` PNG-32 buddy sprite sheet grid (`8` columns x `4` rows of `64x64` frames).
 pub const BUDDY_SHEET_COLS: u32 = 8;
 pub const BUDDY_SHEET_ROWS: u32 = 4;
+
+const HELPER_NAMED_ANIM_DURATION_MS: u64 = 2_600;
+const HELPER_LOG_CAPACITY: usize = 40;
 
 /// Loads a real `512x256` RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames).
 ///
@@ -180,10 +197,8 @@ pub fn terminal_grid_for_viewport(
 ) -> (u16, u16) {
     let layout = compute_v16_layout(logical_width, logical_height, right_panel_open);
     let [_, _, tw, th] = layout.terminal;
-    // Matches `terminal_pane.rs`: 10px pane padding, 10px grid inset, 8.06px cell width, 19px line height,
-    // minus 42px composer + 28px telemetry + 2*8px gaps.
-    let grid_w = (tw - 40.0).max(8.06);
-    let grid_h = (th - 120.0).max(19.0);
+    let grid_w = (tw - 36.0).max(8.06);
+    let grid_h = (th - 116.0).max(19.0);
     let cols = ((grid_w / 8.06).floor() as u32).clamp(20, 320) as u16;
     let rows = ((grid_h / 19.0).floor() as u32).clamp(6, 120) as u16;
     (cols, rows)
@@ -242,6 +257,44 @@ impl MuxSlotId {
     }
 }
 
+/// Keyboard panel focus target (`Cmd+ArrowLeft` / `Cmd+ArrowRight`), cleared on mouse click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFocus {
+    LeftRail,
+    Center,
+    RightPanel,
+}
+
+/// Target entity being customized inside the `456px` Buddy Customizer modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuddyPickerTarget {
+    Helper,
+    Session(String),
+}
+
+/// Active tab inside the `456px` Buddy Customizer modal (`23`, `23b`, `23c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuddyPickerTab {
+    #[default]
+    Buddy,
+    Hat,
+    Accessory,
+}
+
+/// Severity/role of one log line inside the Master OwO Helper modal (`18-modal-helper-hallway.png`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperLogKind {
+    Sys,
+    Cmd,
+    Ok,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperLogLine {
+    pub kind: HelperLogKind,
+    pub text: String,
+}
+
 /// Adapter A live macOS AppKit / `OwoMuxView` window host seam.
 pub trait WindowSurfaceSeam {
     fn logical_size(&self) -> (u32, u32);
@@ -260,58 +313,109 @@ pub struct ShellInjectOutcome {
     pub command_palette_open: bool,
     pub helper_modal_open: bool,
     pub session_picker_open: bool,
+    pub buddy_picker_open: bool,
+    pub ticket_modal_open: bool,
     pub auth_popover_open: bool,
     pub right_panel_open: bool,
     pub hold_delete_triggered: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CommandPaletteEntry {
-    id: &'static str,
-    label: &'static str,
+#[derive(Debug, Clone)]
+struct CommandPaletteItem {
+    id: String,
+    label: String,
+    category: &'static str,
     shortcut: &'static str,
+    icon: PxIcon,
 }
 
-const COMMAND_PALETTE_ENTRIES: &[CommandPaletteEntry] = &[
-    CommandPaletteEntry {
-        id: "new_session",
-        label: "New Terminal Session",
-        shortcut: "⌘N",
+#[derive(Debug, Clone, Copy)]
+struct CoreSessionTemplate {
+    id: &'static str,
+    name: &'static str,
+    folder: &'static str,
+    host: &'static str,
+    workspace: &'static str,
+    agent_type: &'static str,
+    kind: SessionKind,
+    icon: PxIcon,
+    buddy_id: &'static str,
+    default_ctx: Option<u8>,
+}
+
+/// Strictly the 6 Core v2 sessions (`19-modal-session-picker.png`, zero parked plugin studios).
+const CORE_V2_SESSIONS: [CoreSessionTemplate; 6] = [
+    CoreSessionTemplate {
+        id: "mux-dev",
+        name: "owo-mux",
+        folder: "OwO",
+        host: "mbp",
+        workspace: "owo-core-v2",
+        agent_type: "claude",
+        kind: SessionKind::Claude,
+        icon: PxIcon::Terminal,
+        buddy_id: "neko",
+        default_ctx: Some(34),
     },
-    CommandPaletteEntry {
-        id: "toggle_right_panel",
-        label: "Toggle Right Panel (Tickets / Speak / Files)",
-        shortcut: "⌘B",
+    CoreSessionTemplate {
+        id: "prod-api",
+        name: "prod-api",
+        folder: "Remote",
+        host: "aws-ssm",
+        workspace: "prod-api",
+        agent_type: "agy",
+        kind: SessionKind::Agy,
+        icon: PxIcon::Terminal,
+        buddy_id: "spark",
+        default_ctx: Some(52),
     },
-    CommandPaletteEntry {
-        id: "open_monitor",
-        label: "Open System Monitor",
-        shortcut: "⌘M",
+    CoreSessionTemplate {
+        id: "mini-shell",
+        name: "mini-shell",
+        folder: "OwO",
+        host: "mini",
+        workspace: "owo-mux",
+        agent_type: "shell",
+        kind: SessionKind::Shell,
+        icon: PxIcon::Terminal,
+        buddy_id: "pip",
+        default_ctx: None,
     },
-    CommandPaletteEntry {
-        id: "open_wire",
-        label: "Open Control Plane Wire Inspector",
-        shortcut: "⌘M ×2",
+    CoreSessionTemplate {
+        id: "hw-lab",
+        name: "owo-hardware",
+        folder: "OwO",
+        host: "mbp",
+        workspace: "hw-studio",
+        agent_type: "codex",
+        kind: SessionKind::Codex,
+        icon: PxIcon::Hardware,
+        buddy_id: "owo_bot",
+        default_ctx: Some(19),
     },
-    CommandPaletteEntry {
-        id: "open_auth",
-        label: "Switch Auth Profile",
-        shortcut: "⌘U",
+    CoreSessionTemplate {
+        id: "owo-speak",
+        name: "owo-speak",
+        folder: "OwO",
+        host: "mini",
+        workspace: "speak-local",
+        agent_type: "claude",
+        kind: SessionKind::Claude,
+        icon: PxIcon::Mic,
+        buddy_id: "moth",
+        default_ctx: Some(12),
     },
-    CommandPaletteEntry {
-        id: "open_settings",
-        label: "Open Unified OwO Settings",
-        shortcut: "⌘/",
-    },
-    CommandPaletteEntry {
-        id: "open_session_picker",
-        label: "Open Session Picker",
-        shortcut: "⌘P",
-    },
-    CommandPaletteEntry {
-        id: "toggle_display_mode",
-        label: "Toggle Fun / Boring Display Mode",
-        shortcut: "⌘⇧F",
+    CoreSessionTemplate {
+        id: "owo-macros",
+        name: "owo-macros",
+        folder: "OwO",
+        host: "mbp",
+        workspace: "macros-v2",
+        agent_type: "shell",
+        kind: SessionKind::Shell,
+        icon: PxIcon::Macros,
+        buddy_id: "wisp",
+        default_ctx: None,
     },
 ];
 
@@ -327,17 +431,35 @@ pub struct BoringShell {
     top_bar: TopBarState,
     left_rail: LeftRailState,
     terminal: PtyStreamTerminal,
+    session_terminals: HashMap<String, PtyStreamTerminal>,
     right_panel: RightPanelState,
     monitor_wire: MonitorWireState,
     settings: SettingsViewState,
     command_palette_open: bool,
     command_palette_query: String,
+    command_palette_selected_idx: usize,
+    command_palette_scroll: usize,
     helper_modal_open: bool,
+    helper_lines: Vec<HelperLogLine>,
+    helper_draft: String,
+    helper_walk_x: f64,
+    helper_target_x: f64,
+    helper_facing_right: bool,
+    helper_bubble_text: String,
+    helper_named_anim: Option<(String, u64)>,
     session_picker_open: bool,
+    session_picker_idx: usize,
+    buddy_picker_target: Option<BuddyPickerTarget>,
+    buddy_picker_tab: BuddyPickerTab,
+    buddy_picker_idx: usize,
     focused_id: Option<String>,
+    focused_panel: Option<PanelFocus>,
+    hovered_id: Option<String>,
     hold_delete_triggered: bool,
     last_tap: Option<(String, Vec<String>, u64)>,
-    pending_quick_session: Option<(String, String)>,
+    last_click_tap: Option<(String, u64)>,
+    pending_cmd_n_deadline: Option<u64>,
+    live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
@@ -349,12 +471,49 @@ impl Default for BoringShell {
 }
 
 impl BoringShell {
-    /// Boots into 100% Boring Variant `#16` (`clean-studio` / `slate-dark`, `0` Fun assets).
+    /// Boots into 100% Boring Variant `#16` (`clean-studio` / `slate-dark`, `0` Fun assets),
+    /// seeded with baseline integration test folders (`OwO` + `Lab`).
     #[must_use]
     pub fn new() -> Self {
-        let left_rail = LeftRailState::default_seeded();
+        Self::from_left_rail(LeftRailState::default_seeded(), false)
+    }
+
+    /// Boots Variant `#16` with the full 6-session showcase layout (`01-fun-ancient-temple.png` /
+    /// `02-boring-slate-dark.png`: `OWO` 5 sessions + `REMOTE` `prod-api` DISCONNECTED) and rich
+    /// seeded terminal + 6-gauge telemetry for live UX & `--headless-capture`.
+    #[must_use]
+    pub fn with_v16_demo_workspace() -> Self {
+        Self::from_left_rail(LeftRailState::with_v16_demo_sessions(), true)
+    }
+
+    fn from_left_rail(left_rail: LeftRailState, seed_demo_terminal: bool) -> Self {
         let active_id = left_rail.active_session_id().to_owned();
-        let terminal = PtyStreamTerminal::default_80x24(active_id);
+        let active_name = left_rail
+            .active_session()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| active_id.clone());
+        let mut terminal = PtyStreamTerminal::default_80x24(active_id);
+        terminal.set_session_name(active_name);
+        if seed_demo_terminal {
+            terminal.screen_mut().feed_bytes(
+                b"\x1b[2J\x1b[H\x1b[1;33m$ cargo test -p owo-mux-core\x1b[0m\r\n\
+                  \x1b[32mrunning 42 tests ... ok (0.18s)\x1b[0m\r\n\
+                  \x1b[37m\xe2\x9c\x93 0xProto bundled & registered via CoreText\x1b[0m\r\n\
+                  \x1b[37m\xe2\x9c\x93 DEFAULT_TERMINAL_FONT_FAMILY = \"0xProto\"\x1b[0m\r\n\
+                  \x1b[1;33m$ owo status\x1b[0m\r\n\
+                  \x1b[32mowod: online (0.0% idle CPU, warm launchd handoff ok)\x1b[0m\r\n\
+                  ptyd: online \xc2\xb7 authd: online \xc2\xb7 buddyd: online \xc2\xb7 hw-broker: online \xc2\xb7 speak: online \xc2\xb7 macros: online\r\n",
+            );
+            terminal.set_telemetry(TelemetryStripData {
+                ctx_pct: Some(34),
+                five_h_pct: Some(28),
+                seven_d_pct: Some(46),
+                cpu_pct: 18,
+                ram_pct: 44,
+                ssd_pct: 62,
+                link_offline: false,
+            });
+        }
         Self {
             palette_registry: PaletteRegistry::new(),
             requested_mode: DisplayMode::Boring,
@@ -366,17 +525,38 @@ impl BoringShell {
             top_bar: TopBarState::default_boring(),
             left_rail,
             terminal,
+            session_terminals: HashMap::new(),
             right_panel: RightPanelState::default_seeded(),
             monitor_wire: MonitorWireState::new(),
             settings: SettingsViewState::with_core_defaults(),
             command_palette_open: false,
             command_palette_query: String::new(),
+            command_palette_selected_idx: 0,
+            command_palette_scroll: 0,
             helper_modal_open: false,
+            helper_lines: vec![HelperLogLine {
+                kind: HelperLogKind::Sys,
+                text: "OwO Helper v2 | 0xProto online | type /help".into(),
+            }],
+            helper_draft: String::new(),
+            helper_walk_x: 0.78,
+            helper_target_x: 0.78,
+            helper_facing_right: false,
+            helper_bubble_text: "ready when you are!".into(),
+            helper_named_anim: None,
             session_picker_open: false,
+            session_picker_idx: 0,
+            buddy_picker_target: None,
+            buddy_picker_tab: BuddyPickerTab::Buddy,
+            buddy_picker_idx: 0,
             focused_id: Some("terminal_viewport".into()),
+            focused_panel: None,
+            hovered_id: None,
             hold_delete_triggered: false,
             last_tap: None,
-            pending_quick_session: None,
+            last_click_tap: None,
+            pending_cmd_n_deadline: None,
+            live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
             slots: [
                 Box::new(BoringSlotBridge),
@@ -399,12 +579,26 @@ impl BoringShell {
         self.buddy_installed
     }
 
+    #[must_use]
+    pub fn reduce_motion(&self) -> bool {
+        self.settings.reduce_motion()
+    }
+
+    pub fn set_reduce_motion(&mut self, reduce: bool, ts_ms: u64) {
+        let _ = self
+            .settings
+            .set_value("display.reduce_motion", json!(reduce), ts_ms);
+        self.monitor_wire.reduce_motion = reduce;
+        self.right_panel.reduce_motion = reduce;
+    }
+
     pub fn set_buddy_installed(&mut self, installed: bool) {
         self.buddy_installed = installed;
         self.settings.set_buddy_installed(installed);
         if !installed {
             self.requested_mode = DisplayMode::Boring;
             self.buddy_sheet = None;
+            self.buddy_picker_target = None;
         }
     }
 
@@ -414,7 +608,18 @@ impl BoringShell {
         self.requested_mode = effective;
         if effective == DisplayMode::Boring {
             self.buddy_sheet = None;
+            self.buddy_picker_target = None;
         }
+        effective
+    }
+
+    /// Switches display mode AND records the change in [`SettingsViewState`] so `config_rev` and
+    /// Undo/Rollback stay synchronized.
+    pub fn set_display_mode_recorded(&mut self, requested: DisplayMode, ts_ms: u64) -> DisplayMode {
+        let effective = self.set_display_mode(requested);
+        let _ = self
+            .settings
+            .set_value("display.mode", json!(effective.as_str()), ts_ms);
         effective
     }
 
@@ -468,6 +673,7 @@ impl BoringShell {
             .is_some()
         {
             self.fun_biome_id = id.to_owned();
+            self.left_rail.set_habitat_biome(id);
             true
         } else {
             false
@@ -497,11 +703,191 @@ impl BoringShell {
                     .map(|p| p.id.clone())
                     .collect();
                 if let Some(next) = cycle_id(&ids, &self.fun_biome_id, delta) {
-                    self.fun_biome_id = next;
+                    self.fun_biome_id = next.clone();
+                    self.left_rail.set_habitat_biome(&next);
                 }
                 self.fun_biome_id.clone()
             }
         }
+    }
+
+    fn record_palette_or_biome_in_settings(&mut self, ts_ms: u64) {
+        match self.effective_display_mode() {
+            DisplayMode::Boring => {
+                let id = self.boring_palette_id.clone();
+                let _ = self.settings.set_value("display.palette", json!(id), ts_ms);
+            }
+            DisplayMode::Fun => {
+                let id = self.fun_biome_id.clone();
+                let _ = self.settings.set_value("display.biome", json!(id), ts_ms);
+            }
+        }
+    }
+
+    /// Synchronizes shell display mode, palette, biome, reduce-motion, auth providers, and Speak
+    /// encryption flags from [`SettingsViewState`] after any Settings click, Undo, or Rollback.
+    pub fn sync_shell_from_settings(&mut self) {
+        let installed = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "display.buddy_installed")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(self.buddy_installed);
+        if installed != self.buddy_installed {
+            self.set_buddy_installed(installed);
+        }
+
+        if let Some(mode_str) = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "display.mode")
+            .and_then(|e| e.current_value.as_str())
+        {
+            let target = if mode_str == "fun" {
+                DisplayMode::Fun
+            } else {
+                DisplayMode::Boring
+            };
+            self.set_display_mode(target);
+        }
+
+        if let Some(pal) = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "display.palette")
+            .and_then(|e| e.current_value.as_str())
+            .map(str::to_owned)
+        {
+            let _ = self.select_boring_palette(&pal);
+        }
+
+        if let Some(biome) = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "display.biome")
+            .and_then(|e| e.current_value.as_str())
+            .map(str::to_owned)
+        {
+            let _ = self.select_fun_biome(&biome);
+        }
+
+        let reduce = self.settings.reduce_motion();
+        self.monitor_wire.reduce_motion = reduce;
+        self.right_panel.reduce_motion = reduce;
+
+        if let Some(enc) = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "speak.encrypt")
+            .and_then(|e| e.current_value.as_bool())
+        {
+            self.right_panel.speak_encrypted = enc;
+        }
+
+        if let Some(enabled_arr) = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "auth.enabled_providers")
+            .and_then(|e| e.current_value.as_array())
+        {
+            let enabled: Vec<&str> = enabled_arr.iter().filter_map(Value::as_str).collect();
+            for prov in &mut self.top_bar.auth_providers {
+                prov.enabled = enabled.contains(&prov.id.as_str());
+            }
+        }
+    }
+
+    /// Applies validated `--headless-capture` preset flags (`--biome`, `--palette`, `--popover`,
+    /// `--modal`, `--tab`, `--collapse-right`) cleanly before rendering.
+    pub fn apply_capture_state(&mut self, state: &HeadlessCaptureState, now_ms: u64) {
+        if let Some(ref biome) = state.biome {
+            self.set_buddy_installed(true);
+            self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
+            let _ = self.select_fun_biome(biome);
+            self.record_palette_or_biome_in_settings(now_ms);
+        } else if let Some(ref palette) = state.palette {
+            self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
+            let _ = self.select_boring_palette(palette);
+            self.record_palette_or_biome_in_settings(now_ms);
+        }
+
+        if let Some(tab) = state.tab {
+            self.right_panel.set_tab(tab);
+        }
+        if state.collapse_right {
+            self.right_panel.is_open = false;
+        }
+
+        self.close_all_overlays();
+        if let Some(pop) = state.popover {
+            match pop {
+                CapturePopover::Auth => self.top_bar.auth_popover_open = true,
+                CapturePopover::Biome => self.top_bar.palette_popover_open = true,
+            }
+        }
+        if let Some(modal) = state.modal {
+            match modal {
+                CaptureModal::Palette => {
+                    self.command_palette_open = true;
+                    self.command_palette_selected_idx = 0;
+                    self.command_palette_scroll = 0;
+                }
+                CaptureModal::Helper => {
+                    self.helper_modal_open = true;
+                    if self.helper_lines.len() == 1 {
+                        self.run_helper_command("/status", now_ms);
+                    }
+                }
+                CaptureModal::Picker => {
+                    self.session_picker_open = true;
+                    self.session_picker_idx = 0;
+                }
+                CaptureModal::Sysmon => {
+                    self.monitor_wire.close();
+                    let _ = self.monitor_wire.on_cmd_m(false);
+                }
+                CaptureModal::Wire => {
+                    self.monitor_wire.close();
+                    let _ = self.monitor_wire.on_cmd_m(true);
+                }
+                CaptureModal::Settings => {
+                    self.settings.is_open = true;
+                }
+                CaptureModal::Buddy => {
+                    self.open_buddy_picker_for_active(BuddyPickerTab::Buddy);
+                }
+                CaptureModal::BuddyHats => {
+                    self.open_buddy_picker_for_active(BuddyPickerTab::Hat);
+                }
+                CaptureModal::BuddyAccessories => {
+                    self.open_buddy_picker_for_active(BuddyPickerTab::Accessory);
+                }
+                CaptureModal::Ticket => {
+                    self.right_panel.open_ticket(0);
+                }
+            }
+        }
+    }
+
+    fn open_buddy_picker_for_active(&mut self, tab: BuddyPickerTab) {
+        if self.effective_display_mode() != DisplayMode::Fun {
+            return;
+        }
+        let sid = self.left_rail.active_session_id().to_owned();
+        self.close_all_overlays();
+        self.buddy_picker_target = if sid.is_empty() {
+            Some(BuddyPickerTarget::Helper)
+        } else {
+            Some(BuddyPickerTarget::Session(sid))
+        };
+        self.buddy_picker_tab = tab;
+        self.buddy_picker_idx = self.current_buddy_picker_active_index();
     }
 
     /// Plugs a custom [`MuxSlotBridge`] into one of the 6 biome/buddy slots.
@@ -542,6 +928,84 @@ impl BoringShell {
         self.left_rail.cmd_held = held;
     }
 
+    #[must_use]
+    pub const fn focused_panel(&self) -> Option<PanelFocus> {
+        self.focused_panel
+    }
+
+    #[must_use]
+    pub const fn buddy_picker_open(&self) -> bool {
+        self.buddy_picker_target.is_some()
+    }
+
+    #[must_use]
+    pub const fn buddy_picker_tab(&self) -> BuddyPickerTab {
+        self.buddy_picker_tab
+    }
+
+    #[must_use]
+    pub fn helper_lines(&self) -> &[HelperLogLine] {
+        &self.helper_lines
+    }
+
+    #[must_use]
+    pub fn helper_draft(&self) -> &str {
+        &self.helper_draft
+    }
+
+    #[must_use]
+    pub const fn has_pending_chords(&self) -> bool {
+        self.pending_cmd_n_deadline.is_some()
+    }
+
+    /// Advances habitat patrol, helper hallway walking, and named animation timers.
+    /// Returns `true` when active high-rate motion (walking/jumping/named anim) is in progress.
+    pub fn tick_animations(&mut self, now_ms: u64) -> bool {
+        let reduce = self.reduce_motion();
+        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        if is_fun {
+            self.left_rail.tick_habitat(now_ms, reduce);
+        }
+
+        if let Some((_, expires_at)) = self.helper_named_anim {
+            if now_ms >= expires_at {
+                self.helper_named_anim = None;
+                self.helper_bubble_text = "ready when you are!".to_owned();
+            }
+        }
+
+        let mut fast_motion = self.helper_named_anim.is_some();
+        if is_fun && !reduce {
+            let hab = self.left_rail.habitat();
+            if (hab.x - hab.target_x).abs() > 0.5 || hab.hop_y.abs() > 0.1 {
+                fast_motion = true;
+            }
+            if self.helper_modal_open {
+                let delta = self.helper_target_x - self.helper_walk_x;
+                if delta.abs() > 0.005 {
+                    let step = delta.signum() * delta.abs().min(0.025);
+                    self.helper_walk_x = (self.helper_walk_x + step).clamp(0.08, 0.92);
+                    self.helper_facing_right = delta > 0.0;
+                    fast_motion = true;
+                }
+            }
+        }
+        fast_motion
+    }
+
+    /// Flushes any deferred single-tap chord (`Cmd+N` `260ms` window) once its deadline expires.
+    /// Returns `true` if a pending chord fired and dirtied the UI.
+    pub fn poll_pending_chords(&mut self, now_ms: u64) -> bool {
+        if let Some(deadline) = self.pending_cmd_n_deadline {
+            if now_ms >= deadline {
+                self.pending_cmd_n_deadline = None;
+                let _ = self.spawn_quick_session(now_ms);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Scrolls the active terminal scrollback viewport (`delta_lines > 0` scrolls up into history).
     pub fn scroll_terminal(&mut self, delta_lines: isize) {
         self.terminal.scroll_lines(delta_lines);
@@ -553,9 +1017,17 @@ impl BoringShell {
         self.terminal.telemetry()
     }
 
-    /// Updates live `#v16Telemetry` strip values (`CTX/5H/7D/CPU/RAM/SSD`).
+    /// Updates live `#v16Telemetry` strip values (`CTX/5H/7D/CPU/RAM/SSD`) across active & cached
+    /// sessions' host metrics.
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         self.terminal.set_telemetry(snapshot);
+        for term in self.session_terminals.values_mut() {
+            let mut t = *term.telemetry();
+            t.cpu_pct = snapshot.cpu_pct;
+            t.ram_pct = snapshot.ram_pct;
+            t.ssd_pct = snapshot.ssd_pct;
+            term.set_telemetry(t);
+        }
     }
 
     /// Drains queued PTY actions (`session_create`, `session_resize`, `reconnect`) for `owod` dispatch.
@@ -588,6 +1060,15 @@ impl BoringShell {
 
     pub fn terminal_mut(&mut self) -> &mut PtyStreamTerminal {
         &mut self.terminal
+    }
+
+    #[must_use]
+    pub fn terminal_for_session(&self, session_id: &str) -> Option<&PtyStreamTerminal> {
+        if self.terminal.session_id() == session_id {
+            Some(&self.terminal)
+        } else {
+            self.session_terminals.get(session_id)
+        }
     }
 
     #[must_use]
@@ -627,6 +1108,7 @@ impl BoringShell {
     }
 
     pub fn attach_active_pty_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
+        self.live_pty_enabled = true;
         self.terminal.attach_stream(stream)?;
         let mut tele = *self.terminal.telemetry();
         tele.link_offline = false;
@@ -634,8 +1116,62 @@ impl BoringShell {
         Ok(())
     }
 
+    /// Attaches a live `owo-ptyd` `socketpair` stream directly to `session_id` (active or
+    /// background), preserving every session's independent VT100 screen & scrollback.
+    pub fn attach_pty_stream_for_session(
+        &mut self,
+        session_id: &str,
+        stream: UnixStream,
+    ) -> Result<(), TerminalError> {
+        self.live_pty_enabled = true;
+        if self.terminal.session_id() == session_id || session_id.is_empty() {
+            return self.attach_active_pty_stream(stream);
+        }
+        let cols = self.terminal.screen().cols();
+        let rows = self.terminal.screen().rows();
+        let host_tele = *self.terminal.telemetry();
+        let sess_name = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| session_id.to_owned());
+        let entry = self
+            .session_terminals
+            .entry(session_id.to_owned())
+            .or_insert_with(|| {
+                let mut t = PtyStreamTerminal::new(session_id, cols, rows)
+                    .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(session_id));
+                t.set_session_name(sess_name);
+                t.set_telemetry(TelemetryStripData {
+                    ctx_pct: None,
+                    five_h_pct: None,
+                    seven_d_pct: None,
+                    cpu_pct: host_tele.cpu_pct,
+                    ram_pct: host_tele.ram_pct,
+                    ssd_pct: host_tele.ssd_pct,
+                    link_offline: false,
+                });
+                t
+            });
+        entry.attach_stream(stream)?;
+        let mut tele = *entry.telemetry();
+        tele.link_offline = false;
+        entry.set_telemetry(tele);
+        Ok(())
+    }
+
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
-        self.terminal.poll_output()
+        let mut total = self.terminal.poll_output()?;
+        for term in self.session_terminals.values_mut() {
+            if term.is_attached() {
+                if let Ok(n) = term.poll_output() {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
@@ -648,6 +1184,9 @@ impl BoringShell {
         rows: u16,
     ) -> Result<ResizeRequest, TerminalError> {
         let req = self.terminal.resize(cols, rows)?;
+        for term in self.session_terminals.values_mut() {
+            let _ = term.resize(cols, rows);
+        }
         self.pending_pty_actions
             .push(PtyShellAction::ResizeSession {
                 session_id: req.session_id.clone(),
@@ -657,35 +1196,398 @@ impl BoringShell {
         Ok(req)
     }
 
-    /// Lazily resolves a `64x64` buddy sprite frame strictly in Fun mode (`None` in Boring mode).
-    fn active_buddy_sprite(&mut self, mode: DisplayMode, now_ms: u64) -> Option<SceneSprite> {
-        if mode != DisplayMode::Fun {
-            return None;
+    fn current_helper_brain_label(&self) -> (&'static str, &'static str) {
+        let brain = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "buddy.brain")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("code");
+        match brain {
+            "local_llm" => ("LOCAL_LLM · ANE", "local_llm · ANE"),
+            "off" => ("OFF · EXITED", "off · exited"),
+            _ => ("CODE · 0 MB", "code · 0 MB"),
         }
-        if self.buddy_sheet.is_none() {
-            if let Ok(sheet) = load_buddy_sprite_sheet(None, "owo_bot", self.pack_rev) {
-                self.buddy_sheet = Some(sheet);
-            }
-        }
-        let sheet = self.buddy_sheet.as_ref()?;
-        let frame_idx = ((now_ms / 180) % u64::from(sheet.cols().max(1))) as u32;
-        let (_, _, tex_w, tex_h) = sheet.frame_rect(frame_idx);
-        let rgba = sheet.extract_frame_rgba(frame_idx);
-        Some(SceneSprite {
-            id: "buddy_active_frame".into(),
-            x: 0.0,
-            y: 0.0,
-            width: 40.0,
-            height: 40.0,
-            tex_w,
-            tex_h,
-            flip_x: false,
-            rgba_pixels: Arc::new(rgba),
-            z_layer: crate::render_target::Z_PANEL,
-        })
     }
 
-    /// Pure Wave B scene & hit-rect assembly without touching slot bridges (used for hit testing).
+    fn current_buddy_picker_state(&self) -> (String, String, BuddyHat, BuddyAccessory) {
+        match &self.buddy_picker_target {
+            Some(BuddyPickerTarget::Session(sid)) => {
+                if let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == *sid) {
+                    return (
+                        format!("CUSTOMIZE {}", sess.name.to_ascii_uppercase()),
+                        sess.buddy_id.clone(),
+                        sess.hat,
+                        sess.accessory,
+                    );
+                }
+            }
+            Some(BuddyPickerTarget::Helper) | None => {}
+        }
+        let hab = self.left_rail.habitat();
+        (
+            "CUSTOMIZE PET BUDDY".to_owned(),
+            hab.helper_buddy_id().to_owned(),
+            hab.hat,
+            hab.accessory,
+        )
+    }
+
+    fn current_buddy_picker_active_index(&self) -> usize {
+        let (_, buddy_id, hat, acc) = self.current_buddy_picker_state();
+        match self.buddy_picker_tab {
+            BuddyPickerTab::Buddy => BuddyCatalog::index_of(&buddy_id).unwrap_or(0),
+            BuddyPickerTab::Hat => BuddyHat::ALL.iter().position(|&h| h == hat).unwrap_or(0),
+            BuddyPickerTab::Accessory => BuddyAccessory::ALL
+                .iter()
+                .position(|&a| a == acc)
+                .unwrap_or(0),
+        }
+    }
+
+    fn apply_buddy_picker_selection(
+        &mut self,
+        buddy_id: Option<&str>,
+        hat: Option<BuddyHat>,
+        accessory: Option<BuddyAccessory>,
+    ) {
+        let (_, cur_buddy, cur_hat, cur_acc) = self.current_buddy_picker_state();
+        let next_buddy = buddy_id.unwrap_or(&cur_buddy).to_owned();
+        let next_hat = hat.unwrap_or(cur_hat);
+        let next_acc = accessory.unwrap_or(cur_acc);
+        match self.buddy_picker_target.clone() {
+            Some(BuddyPickerTarget::Session(sid)) => {
+                let _ = self
+                    .left_rail
+                    .set_session_buddy(&sid, &next_buddy, next_hat, next_acc);
+            }
+            Some(BuddyPickerTarget::Helper) => {
+                let hab = self.left_rail.habitat_mut();
+                if let Some(idx) = BuddyCatalog::index_of(&next_buddy) {
+                    hab.helper_buddy_idx = idx;
+                }
+                hab.hat = next_hat;
+                hab.accessory = next_acc;
+                hab.thought = format!("looking sharp as {next_buddy}!");
+            }
+            None => {}
+        }
+    }
+
+    fn trigger_named_buddy_anim(&mut self, anim: &str, now_ms: u64) {
+        let quip = match anim {
+            "coffee_sip" => "*sip* warm espresso!",
+            _ => "*confetti!* shipped it!",
+        };
+        self.helper_named_anim = Some((
+            anim.to_owned(),
+            now_ms.saturating_add(HELPER_NAMED_ANIM_DURATION_MS),
+        ));
+        self.helper_bubble_text = quip.to_owned();
+        self.left_rail.habitat_mut().thought = quip.to_owned();
+        let brain = self
+            .settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "buddy.brain")
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("code");
+        self.monitor_wire.record_wire_frame(
+            now_ms,
+            "owo-mux",
+            "owo-buddyd",
+            "buddy.animate",
+            48,
+            96,
+            json!({ "anim": anim, "brain": brain }),
+        );
+    }
+
+    fn push_helper_line(&mut self, kind: HelperLogKind, text: impl Into<String>) {
+        self.helper_lines.push(HelperLogLine {
+            kind,
+            text: text.into(),
+        });
+        if self.helper_lines.len() > HELPER_LOG_CAPACITY {
+            let overflow = self.helper_lines.len() - HELPER_LOG_CAPACITY;
+            self.helper_lines.drain(0..overflow);
+        }
+    }
+
+    fn run_helper_command(&mut self, raw: &str, now_ms: u64) {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        self.push_helper_line(HelperLogKind::Cmd, format!("> {cmd}"));
+        let lower = cmd.to_ascii_lowercase();
+        if lower == "/clear" {
+            self.helper_lines.clear();
+            self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
+            return;
+        }
+        if lower == "/help" {
+            self.push_helper_line(
+                HelperLogKind::Ok,
+                "[OK] /status · /tickets · /biome [name] · /buddy [name] · celebrate · coffee_sip · /clear",
+            );
+            return;
+        }
+        if lower == "/status" {
+            let enabled_auth = self
+                .top_bar
+                .auth_providers
+                .iter()
+                .filter(|p| p.enabled)
+                .count();
+            let degraded = self
+                .left_rail
+                .sessions()
+                .iter()
+                .filter(|s| s.is_disconnected())
+                .count();
+            self.push_helper_line(
+                HelperLogKind::Ok,
+                format!(
+                    "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded"
+                ),
+            );
+            self.helper_bubble_text = "all green!".to_owned();
+            return;
+        }
+        if lower == "/tickets" {
+            self.right_panel.is_open = true;
+            self.right_panel.set_tab(RightPanelTab::Tickets);
+            self.push_helper_line(
+                HelperLogKind::Ok,
+                format!(
+                    "[OK] opened Right Panel -> Tickets ({} active)",
+                    self.right_panel.tickets.len()
+                ),
+            );
+            self.helper_bubble_text = "tickets ready!".to_owned();
+            return;
+        }
+        if lower == "celebrate" || lower == "/celebrate" {
+            self.trigger_named_buddy_anim("celebrate", now_ms);
+            self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> celebrate");
+            return;
+        }
+        if lower == "coffee_sip" || lower == "/coffee_sip" {
+            self.trigger_named_buddy_anim("coffee_sip", now_ms);
+            self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
+            return;
+        }
+        if lower == "/biome" || lower.starts_with("/biome ") {
+            let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
+            let chosen = if arg.is_empty() {
+                self.step_palette(1)
+            } else if let Some(found) = biome_art::ALL_BIOME_IDS
+                .iter()
+                .find(|&&b| b == arg || b.contains(&arg))
+            {
+                let _ = self.select_fun_biome(found);
+                (*found).to_owned()
+            } else {
+                self.push_helper_line(
+                    HelperLogKind::Sys,
+                    format!("unknown biome '{arg}' (try space, christmas, sakura-shrine)"),
+                );
+                return;
+            };
+            self.record_palette_or_biome_in_settings(now_ms);
+            self.helper_bubble_text = format!("ooh, {chosen}!");
+            self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
+            return;
+        }
+        if lower == "/buddy" || lower.starts_with("/buddy ") {
+            let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
+            if arg.is_empty() {
+                self.left_rail.habitat_click_buddy();
+            } else if let Some(spec) = ALL_BUDDIES.iter().find(|s| {
+                s.id == arg || s.id.contains(&arg) || s.title.to_ascii_lowercase().contains(&arg)
+            }) {
+                self.left_rail.habitat_mut().helper_buddy_idx = spec.index;
+                self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
+            } else {
+                self.push_helper_line(
+                    HelperLogKind::Sys,
+                    format!("unknown buddy '{arg}' (16 buddies: pincer..cloud)"),
+                );
+                return;
+            }
+            let active = self.left_rail.habitat().helper_buddy_id().to_owned();
+            self.helper_bubble_text = format!("hi, i'm {active}!");
+            self.push_helper_line(HelperLogKind::Ok, format!("[OK] helper buddy -> {active}"));
+            return;
+        }
+        self.helper_bubble_text = "on it!".to_owned();
+        self.push_helper_line(HelperLogKind::Ok, format!("[OK] Helper queued: {cmd}"));
+    }
+
+    fn command_palette_items(&self) -> Vec<CommandPaletteItem> {
+        let active_name = self
+            .left_rail
+            .active_session()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "owo-mux".to_owned());
+        let active_folder = self
+            .left_rail
+            .active_session()
+            .map(|s| s.folder.clone())
+            .unwrap_or_else(|| "OwO".to_owned());
+        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let theme = self.resolved_theme();
+
+        let mut items = vec![
+            CommandPaletteItem {
+                id: "open_auth".into(),
+                label: "Open Fleet Auth Manager (Switch / Re-Auth)".into(),
+                category: "AUTH",
+                shortcut: "⌘U",
+                icon: PxIcon::Gear,
+            },
+            CommandPaletteItem {
+                id: "open_settings".into(),
+                label: "Open Unified OwO Settings (Searchable, ~/.owo/db/owo.db)".into(),
+                category: "SETTINGS",
+                shortcut: "⌘/",
+                icon: PxIcon::Gear,
+            },
+            CommandPaletteItem {
+                id: "new_folder".into(),
+                label: "New Folder (Zero-Chrome Left Rail Group)".into(),
+                category: "FOLDERS",
+                shortcut: "⌘⇧N",
+                icon: PxIcon::Folder,
+            },
+            CommandPaletteItem {
+                id: "rename_session".into(),
+                label: format!("Rename Active Session ({active_name})"),
+                category: "SESSIONS",
+                shortcut: "INLINE",
+                icon: PxIcon::Terminal,
+            },
+            CommandPaletteItem {
+                id: "rename_folder".into(),
+                label: format!("Rename Active Folder ({active_folder})"),
+                category: "FOLDERS",
+                shortcut: "INLINE",
+                icon: PxIcon::Folder,
+            },
+        ];
+
+        if self.buddy_installed || is_fun {
+            items.push(CommandPaletteItem {
+                id: "toggle_display_mode".into(),
+                label: if is_fun {
+                    "Toggle Identity Mode (Fun -> Boring)".into()
+                } else {
+                    "Toggle Identity Mode (Boring -> Fun)".into()
+                },
+                category: "IDENTITY",
+                shortcut: "⌘⇧F",
+                icon: PxIcon::Gear,
+            });
+        }
+
+        items.extend([
+            CommandPaletteItem {
+                id: "open_wire".into(),
+                label: "Open Control Plane Wire Stream & Replay Scrubber".into(),
+                category: "MONITOR",
+                shortcut: "⌘M x2",
+                icon: PxIcon::Hardware,
+            },
+            CommandPaletteItem {
+                id: "new_session".into(),
+                label: "New Agent Session".into(),
+                category: "ACTION",
+                shortcut: "⌘N",
+                icon: PxIcon::Plus,
+            },
+            CommandPaletteItem {
+                id: "open_helper".into(),
+                label: "Open Master OwO Helper".into(),
+                category: "HELPER",
+                shortcut: "⌘K x2",
+                icon: PxIcon::Helper,
+            },
+        ]);
+
+        if is_fun {
+            items.push(CommandPaletteItem {
+                id: "open_buddy_customizer".into(),
+                label: "Customize Active Buddy".into(),
+                category: "BUDDY",
+                shortcut: "AVATAR",
+                icon: PxIcon::Buddy,
+            });
+            items.push(CommandPaletteItem {
+                id: "cycle_biome".into(),
+                label: format!("Cycle Biome ({})", theme.label),
+                category: "BIOME",
+                shortcut: "NEXT",
+                icon: PxIcon::for_biome(&self.fun_biome_id),
+            });
+        }
+
+        items.extend([
+            CommandPaletteItem {
+                id: "open_monitor".into(),
+                label: "Open System Monitor".into(),
+                category: "MONITOR",
+                shortcut: "⌘M",
+                icon: PxIcon::Hardware,
+            },
+            CommandPaletteItem {
+                id: "open_session_picker".into(),
+                label: "Open New OwO Session Picker".into(),
+                category: "SESSIONS",
+                shortcut: "⌘N x2",
+                icon: PxIcon::Terminal,
+            },
+            CommandPaletteItem {
+                id: "toggle_right_panel".into(),
+                label: "Toggle Right Panel (Tickets / Speak / Files)".into(),
+                category: "LAYOUT",
+                shortcut: "⌘B",
+                icon: PxIcon::Panel,
+            },
+            CommandPaletteItem {
+                id: "right_tab_speak".into(),
+                label: "Right Panel: OwO Speak Transcripts".into(),
+                category: "SPEAK",
+                shortcut: "TAB",
+                icon: PxIcon::Mic,
+            },
+            CommandPaletteItem {
+                id: "right_tab_files".into(),
+                label: "Right Panel: Workspace Files".into(),
+                category: "FILES",
+                shortcut: "TAB",
+                icon: PxIcon::Files,
+            },
+        ]);
+
+        items
+    }
+
+    fn filtered_command_palette_items(&self) -> Vec<CommandPaletteItem> {
+        let q = self.command_palette_query.trim().to_ascii_lowercase();
+        self.command_palette_items()
+            .into_iter()
+            .filter(|e| {
+                q.is_empty()
+                    || e.label.to_ascii_lowercase().contains(&q)
+                    || e.category.to_ascii_lowercase().contains(&q)
+                    || e.id.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Pure scene & hit-rect assembly without touching slot bridges (used for hit testing).
     fn build_hit_rects(&self, logical_width: u32, logical_height: u32) -> Vec<LayoutRect> {
         let theme = self.resolved_theme();
         let mut scratch_scene = RenderScene::new(
@@ -696,12 +1598,12 @@ impl BoringShell {
             theme.skin.clone(),
             theme.mode,
         );
-        let mut hit_rects = Vec::with_capacity(96);
+        let mut hit_rects = Vec::with_capacity(128);
         self.append_primary_panes(
             logical_width,
             logical_height,
             &theme,
-            None,
+            0,
             &mut scratch_scene,
             &mut hit_rects,
         );
@@ -709,6 +1611,7 @@ impl BoringShell {
             logical_width,
             logical_height,
             &theme,
+            0,
             &mut scratch_scene,
             &mut hit_rects,
         );
@@ -720,7 +1623,7 @@ impl BoringShell {
         logical_width: u32,
         logical_height: u32,
         theme: &ResolvedTheme,
-        buddy_sprite: Option<&SceneSprite>,
+        now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
@@ -732,7 +1635,7 @@ impl BoringShell {
         self.top_bar
             .append_top_bar_scene(tx, ty, tw, th, theme, scene, hit_rects);
 
-        // 2. Left Rail (288px)
+        // 2. Left Rail (288px) via Wave 2B full V16 renderer
         let [lx, ly, lw, lh] = layout.left_rail;
         hit_rects.push(make_rect("left_rail", "chrome", lx, ly, lw, lh));
         let pad = 10.0;
@@ -748,36 +1651,31 @@ impl BoringShell {
             inner_w,
             keybar_h,
         ));
-        let lr_hit_start = hit_rects.len();
-        self.left_rail.append_left_rail_scene(
-            lx,
-            ly,
-            lw,
-            lh,
+
+        let display_rev = self.settings.config_rev().max(self.pack_rev);
+        let lr_opts = LeftRailRenderOptions::new(theme.mode, self.buddy_installed)
+            .with_clock(now_ms, self.reduce_motion())
+            .with_pack_rev(display_rev)
+            .with_cmd_held(self.left_rail.cmd_held)
+            .with_modals(self.top_bar.auth_popover_open, self.settings.is_open)
+            .with_overlay_flags(
+                self.command_palette_open,
+                self.helper_modal_open,
+                self.session_picker_open,
+                self.monitor_wire.mode() == MonitorOverlay::Monitor,
+                self.monitor_wire.mode() == MonitorOverlay::WireInspector,
+            )
+            .with_hovered_id(self.hovered_id.as_deref());
+
+        self.left_rail.append_v16_left_rail_scene(
+            Rect::new(lx, ly, lw, lh),
             theme,
-            theme.mode,
-            self.buddy_installed,
-            self.pack_rev,
-            buddy_sprite,
-            self.left_rail.cmd_held,
+            lr_opts,
             scene,
             hit_rects,
         );
-        // Ensure clickable `habitat_bubble` sits above its parent `habitat_stage` in reverse hit-testing.
-        if let (Some(b_rel), Some(s_rel)) = (
-            hit_rects[lr_hit_start..]
-                .iter()
-                .position(|r| r.id == "habitat_bubble"),
-            hit_rects[lr_hit_start..]
-                .iter()
-                .position(|r| r.id == "habitat_stage"),
-        ) {
-            if b_rel < s_rel {
-                hit_rects.swap(lr_hit_start + b_rel, lr_hit_start + s_rel);
-            }
-        }
 
-        // 3. Center Terminal + Composer + #v16Telemetry Strip
+        // 3. Center flush Terminal + Composer + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
         self.terminal
             .append_terminal_scene(cx, cy, cw, ch, theme, scene, hit_rects);
@@ -787,6 +1685,20 @@ impl BoringShell {
             self.right_panel
                 .append_right_panel_scene(rx, ry, rw, rh, theme, scene, hit_rects);
         }
+
+        // 5. Keyboard Panel Focus Ring (`.v16-panel-focused`, 2px accent inset outline)
+        if let Some(focus) = self.focused_panel {
+            let focus_rect = match focus {
+                PanelFocus::LeftRail => Some(Rect::new(lx, ly, lw, lh)),
+                PanelFocus::Center => Some(main_frame_rect(Rect::new(cx, cy, cw, ch))),
+                PanelFocus::RightPanel => layout
+                    .right_panel
+                    .map(|[rx, ry, rw, rh]| Rect::new(rx, ry, rw, rh)),
+            };
+            if let Some(r) = focus_rect {
+                append_inset_focus_ring(scene, "panel_focus_ring", r, theme.tokens.accent, Z_PANEL);
+            }
+        }
     }
 
     fn append_overlays_and_modals(
@@ -794,6 +1706,7 @@ impl BoringShell {
         logical_width: u32,
         logical_height: u32,
         theme: &ResolvedTheme,
+        now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
@@ -804,13 +1717,15 @@ impl BoringShell {
         let pop_y = ty + th;
         let pop_h = (h - pop_y).max(1.0);
 
-        // Top Bar Popovers (Auth Cmd+U / Palette & Biome)
+        // Top Bar Popovers (Auth Cmd+U / Biome & Palette Picker)
         self.top_bar
             .append_popover_scene(tx, pop_y, tw, pop_h, theme, scene, hit_rects);
 
         let any_modal_open = self.command_palette_open
             || self.helper_modal_open
             || self.session_picker_open
+            || self.buddy_picker_target.is_some()
+            || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
             || self.settings.is_open;
         if any_modal_open {
@@ -818,26 +1733,35 @@ impl BoringShell {
             hit_rects.push(make_rect("modal_scrim", "modal_scrim", 0.0, 0.0, w, h));
         }
 
-        // Rich 0xProto Command Palette (Cmd+K)
+        // 1. Overgrown Command Palette (Cmd+K, 17-modal-command-palette.png)
         if self.command_palette_open {
-            self.append_command_palette_modal(w, h, theme, scene, hit_rects);
+            self.append_command_palette_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
-        // Rich 0xProto Keyboard Helper (Cmd+? / Cmd+K x2)
+        // 2. Overgrown Master OwO Helper Hallway (Cmd+K x2, 18-modal-helper-hallway.png)
         if self.helper_modal_open {
-            self.append_helper_modal(w, h, theme, scene, hit_rects);
+            self.append_helper_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
-        // Rich 0xProto Session Picker (Cmd+P / Cmd+N x2)
+        // 3. Overgrown New OwO Session Picker (Cmd+N x2 / Cmd+P, 19-modal-session-picker.png core v2)
         if self.session_picker_open {
-            self.append_session_picker_modal(w, h, theme, scene, hit_rects);
+            self.append_session_picker_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
-        // Centered 680px System Monitor (Cmd+M) / Wire Inspector (Cmd+M x2)
+        // 4. Overgrown 456px Buddy Customizer (23/23b/23c-modal-buddy-*.png, Fun mode only)
+        if self.buddy_picker_target.is_some() && theme.mode == DisplayMode::Fun {
+            self.append_buddy_customizer_modal(w, h, theme, now_ms, scene, hit_rects);
+        }
+
+        // 5. Overgrown Ticket Detail Modal (24-modal-ticket-detail.png)
+        self.right_panel
+            .append_ticket_detail_modal(w, h, theme, scene, hit_rects);
+
+        // 6. Centered 680px System Monitor (Cmd+M) / Wire Inspector (Cmd+M x2)
         self.monitor_wire
             .append_modal_scene(w, h, theme, scene, hit_rects);
 
-        // Centered 780px Unified OwO Settings (Cmd+/)
+        // 7. Centered 780px Unified OwO Settings (Cmd+/)
         self.settings
             .append_settings_modal_scene(w, h, theme, scene, hit_rects);
     }
@@ -847,38 +1771,56 @@ impl BoringShell {
         viewport_w: f64,
         viewport_h: f64,
         theme: &ResolvedTheme,
+        now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let modal_w = 540.0_f64.min((viewport_w - 48.0).max(180.0));
-        let modal_h = 340.0_f64.min((viewport_h - 64.0).max(160.0));
-        let mx = ((viewport_w - modal_w) * 0.5).floor();
-        let my = (SHELL_PAD_Y + TOP_BAR_HEIGHT + 44.0).min((viewport_h - modal_h - 16.0).max(12.0));
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let items = self.filtered_command_palette_items();
+        let row_h = 34.0;
+        let row_gap = 4.0;
+        let max_visible_rows = 8usize;
+        let visible_rows = items.len().clamp(1, max_visible_rows);
+        let list_h = if items.is_empty() {
+            52.0
+        } else {
+            ((visible_rows as f64) * (row_h + row_gap) + 8.0).min(316.0)
+        };
+        let hdr_h = 38.0;
+        let search_h = 38.0;
+        let footer_h = 28.0;
+        let desired_h = hdr_h + search_h + list_h + footer_h + 4.0;
 
-        scene.push_quad(SceneQuad::new(
-            "cmd_palette_scrim",
-            "scrim",
-            0.0,
-            0.0,
-            viewport_w,
-            viewport_h,
-            ColorRgba::rgba(0, 0, 0, 140),
-        ));
-        let modal = SceneQuad::new(
-            "command_palette",
-            "overlay",
-            mx,
-            my,
-            modal_w,
-            modal_h,
-            t.panel,
-        )
-        .with_border(t.border_hi, 2.0)
-        .with_shadow(8.0, 8.0, 190);
+        let modal_w = (viewport_w * 0.92).clamp(220.0, 560.0).min(viewport_w);
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(160.0));
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
+
+        scene.push_quad(
+            SceneQuad::new(
+                "cmd_palette_scrim",
+                "scrim",
+                0.0,
+                0.0,
+                viewport_w,
+                viewport_h,
+                modal_scrim_color(theme),
+            )
+            .with_z_layer(Z_MODAL_SCRIM),
+        );
+
+        let modal_border = if is_fun { t.accent } else { t.border };
+        let mut modal =
+            SceneQuad::v16_frame("command_palette", modal_rect, t.panel, modal_border, is_fun)
+                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
+                .with_z_layer(Z_MODAL);
+        modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
 
+        // Header: PxIcon::Cmd + "COMMAND PALETTE" + 26x26 PxIcon::Close
         scene.push_quad(
             SceneQuad::new(
                 "cmd_palette_hdr",
@@ -886,76 +1828,120 @@ impl BoringShell {
                 mx + 2.0,
                 my + 2.0,
                 modal_w - 4.0,
-                34.0,
+                hdr_h,
                 t.panel_2,
             )
-            .with_border(t.border, 1.0),
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "cmd_palette_hdr_rule",
+                "decoration",
+                mx + 2.0,
+                my + hdr_h + 1.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_hdr_icon",
+            PxIcon::Cmd,
+            Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
+            Some(t.accent),
+            Z_MODAL,
         );
         scene.push_text(SceneText {
             id: "cmd_palette_title".into(),
-            x: mx + 14.0,
-            y: my + 8.0,
-            width: modal_w - 64.0,
+            x: mx + 33.0,
+            y: my + 11.0,
+            width: (modal_w - 78.0).max(40.0),
             height: 20.0,
-            text: "COMMAND PALETTE · ⌘K".into(),
-            font_size: 11.5,
+            text: "COMMAND PALETTE".into(),
+            font_size: 11.0,
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_MODAL,
         });
+
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
+        let close_hovered = self.hovered_id.as_deref() == Some("cmd_palette_close");
         let close = SceneQuad::new(
             "cmd_palette_close",
             "modal_close",
-            mx + modal_w - 32.0,
-            my + 7.0,
-            22.0,
-            22.0,
-            t.surface,
+            close_x,
+            close_y,
+            26.0,
+            26.0,
+            pill_bg(theme),
         )
-        .with_border(t.border, 1.0);
+        .with_border(if close_hovered { t.accent } else { t.border }, 2.0)
+        .with_z_layer(Z_MODAL);
         hit_rects.push(close.to_layout_rect());
         scene.push_quad(close);
-        scene.push_text(SceneText {
-            id: "cmd_palette_close_x".into(),
-            x: mx + modal_w - 32.0,
-            y: my + 7.0,
-            width: 22.0,
-            height: 22.0,
-            text: "×".into(),
-            font_size: 12.0,
-            bold: true,
-            color: t.text,
-            align: TextAlign::Center,
-            z_layer: crate::render_target::Z_PANEL,
-        });
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_close_icon",
+            PxIcon::Close,
+            Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
+            Some(if close_hovered { t.accent } else { t.muted }),
+            Z_MODAL,
+        );
 
-        let search_y = my + 44.0;
+        // Full-bleed search bar with PxIcon::Search
+        let search_y = my + hdr_h + 3.0;
         let search_quad = SceneQuad::new(
             "cmd_palette_search",
             "input",
-            mx + 12.0,
+            mx + 2.0,
             search_y,
-            modal_w - 24.0,
-            28.0,
+            modal_w - 4.0,
+            search_h,
             t.term_bg,
         )
-        .with_border(t.accent, 1.0);
+        .with_z_layer(Z_MODAL);
         hit_rects.push(search_quad.to_layout_rect());
         scene.push_quad(search_quad);
+        scene.push_quad(
+            SceneQuad::new(
+                "cmd_palette_search_rule",
+                "decoration",
+                mx + 2.0,
+                search_y + search_h - 2.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_search_icon",
+            PxIcon::Search,
+            Rect::new(mx + 14.0, search_y + 12.0, 13.0, 13.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
         let query_txt = if self.command_palette_query.is_empty() {
-            "Type a command...".to_owned()
+            "Jump to session, settings, wire, biome, identity, tickets...".to_owned()
         } else {
             self.command_palette_query.clone()
         };
         scene.push_text(SceneText {
             id: "cmd_palette_query".into(),
-            x: mx + 20.0,
-            y: search_y + 5.0,
-            width: modal_w - 40.0,
-            height: 18.0,
+            x: mx + 35.0,
+            y: search_y + 9.0,
+            width: (modal_w - 50.0).max(40.0),
+            height: 20.0,
             text: query_txt,
-            font_size: 10.5,
+            font_size: 12.0,
             bold: false,
             color: if self.command_palette_query.is_empty() {
                 t.muted
@@ -963,62 +1949,255 @@ impl BoringShell {
                 t.text
             },
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_MODAL,
         });
 
-        let q = self.command_palette_query.trim().to_ascii_lowercase();
-        let mut row_y = search_y + 36.0;
-        let max_y = my + modal_h - 10.0;
-        for (idx, item) in COMMAND_PALETTE_ENTRIES
-            .iter()
-            .filter(|e| {
-                q.is_empty() || e.label.to_ascii_lowercase().contains(&q) || e.id.contains(&q)
-            })
-            .enumerate()
-        {
-            if row_y + 28.0 > max_y {
-                break;
+        // Filtered rows
+        let list_top = search_y + search_h + 6.0;
+        let footer_y = my + modal_h - footer_h - 2.0;
+        let list_bottom = (footer_y - 4.0).max(list_top);
+
+        if items.is_empty() {
+            scene.push_text(SceneText {
+                id: "cmd_palette_empty".into(),
+                x: mx + 14.0,
+                y: list_top + 14.0,
+                width: modal_w - 28.0,
+                height: 18.0,
+                text: format!(
+                    "No matching commands for \"{}\"",
+                    self.command_palette_query.trim()
+                ),
+                font_size: 11.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+        } else {
+            let selected = self
+                .command_palette_selected_idx
+                .min(items.len().saturating_sub(1));
+            let scroll = self
+                .command_palette_scroll
+                .min(items.len().saturating_sub(1));
+            let mut row_y = list_top;
+            for (rel_idx, item) in items.iter().enumerate().skip(scroll) {
+                if row_y + row_h > list_bottom {
+                    break;
+                }
+                let is_active = rel_idx == selected;
+                let row_id = format!("cmd_palette_item_{}", item.id);
+                let row_x = mx + 8.0;
+                let row_w = (modal_w - 16.0).max(60.0);
+                let row_bg = if is_active {
+                    t.panel_2
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 66)
+                };
+                let mut row_quad =
+                    SceneQuad::new(&row_id, "modal_item", row_x, row_y, row_w, row_h, row_bg)
+                        .with_z_layer(Z_MODAL);
+                if is_active {
+                    row_quad = row_quad.with_border(t.accent, 2.0);
+                }
+                hit_rects.push(row_quad.to_layout_rect());
+                scene.push_quad(row_quad);
+
+                if is_active {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("{row_id}_stripe"),
+                            "decoration",
+                            row_x + 2.0,
+                            row_y + 2.0,
+                            3.0,
+                            row_h - 4.0,
+                            t.accent,
+                        )
+                        .with_z_layer(Z_MODAL),
+                    );
+                }
+
+                push_px_icon_themed(
+                    scene,
+                    theme.mode,
+                    &format!("{row_id}_icon"),
+                    item.icon,
+                    Rect::new(row_x + 11.0, row_y + 10.0, 14.0, 14.0),
+                    Some(if is_active { t.accent } else { t.text }),
+                    Z_MODAL,
+                );
+
+                let hint_w = ((item.shortcut.len() as f64) * 6.5 + 10.0).clamp(36.0, 68.0);
+                let cat_w = ((item.category.len() as f64) * 5.8 + 12.0).clamp(40.0, 76.0);
+                let max_lbl_w = (row_w - 34.0 - cat_w - hint_w - 30.0).max(40.0);
+                let max_chars = ((max_lbl_w / 7.3).floor() as usize).max(8);
+                let display_lbl = truncate_ellipsis(&item.label, max_chars);
+                let lbl_est_w = ((display_lbl.chars().count() as f64) * 7.3).min(max_lbl_w);
+
+                scene.push_text(SceneText {
+                    id: format!("{row_id}_lbl"),
+                    x: row_x + 32.0,
+                    y: row_y + 8.0,
+                    width: max_lbl_w,
+                    height: 18.0,
+                    text: display_lbl,
+                    font_size: 11.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+
+                let badge_x =
+                    (row_x + 32.0 + lbl_est_w + 10.0).min(row_x + row_w - hint_w - cat_w - 14.0);
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{row_id}_cat_box"),
+                        "decoration",
+                        badge_x,
+                        row_y + 9.0,
+                        cat_w,
+                        16.0,
+                        ColorRgba::rgba(0, 0, 0, 90),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                scene.push_text(SceneText {
+                    id: format!("{row_id}_cat"),
+                    x: badge_x,
+                    y: row_y + 10.0,
+                    width: cat_w,
+                    height: 14.0,
+                    text: item.category.to_owned(),
+                    font_size: 8.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+
+                scene.push_text(SceneText {
+                    id: format!("{row_id}_key"),
+                    x: row_x + row_w - hint_w - 10.0,
+                    y: row_y + 9.0,
+                    width: hint_w,
+                    height: 16.0,
+                    text: item.shortcut.to_owned(),
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+
+                row_y += row_h + row_gap;
             }
-            let row_id = format!("cmd_palette_item_{}", item.id);
-            let row_quad = SceneQuad::new(
-                &row_id,
-                "modal_item",
-                mx + 12.0,
-                row_y,
-                modal_w - 24.0,
-                26.0,
-                if idx == 0 { t.panel_2 } else { t.surface },
+        }
+
+        // Footer bar: ↑↓ navigate | ↵ execute | ESC close
+        scene.push_quad(
+            SceneQuad::new(
+                "cmd_palette_ftr",
+                "decoration",
+                mx + 2.0,
+                footer_y,
+                modal_w - 4.0,
+                footer_h,
+                t.panel_2,
             )
-            .with_border(if idx == 0 { t.accent } else { t.border }, 1.0);
-            hit_rects.push(row_quad.to_layout_rect());
-            scene.push_quad(row_quad);
-            scene.push_text(SceneText {
-                id: format!("{row_id}_lbl"),
-                x: mx + 20.0,
-                y: row_y + 4.0,
-                width: (modal_w - 116.0).max(40.0),
-                height: 18.0,
-                text: item.label.to_owned(),
-                font_size: 10.5,
-                bold: idx == 0,
-                color: t.text,
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
-            });
-            scene.push_text(SceneText {
-                id: format!("{row_id}_key"),
-                x: mx + modal_w - 92.0,
-                y: row_y + 4.0,
-                width: 72.0,
-                height: 18.0,
-                text: item.shortcut.to_owned(),
-                font_size: 9.5,
-                bold: true,
-                color: t.accent,
-                align: TextAlign::Right,
-                z_layer: crate::render_target::Z_PANEL,
-            });
-            row_y += 30.0;
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "cmd_palette_ftr_rule",
+                "decoration",
+                mx + 2.0,
+                footer_y,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_ftr_up",
+            PxIcon::ArrowUp,
+            Rect::new(mx + 14.0, footer_y + 10.0, 9.0, 9.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_ftr_down",
+            PxIcon::ArrowDown,
+            Rect::new(mx + 25.0, footer_y + 10.0, 9.0, 9.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
+        scene.push_text(SceneText {
+            id: "cmd_palette_ftr_nav".into(),
+            x: mx + 38.0,
+            y: footer_y + 7.0,
+            width: 84.0,
+            height: 14.0,
+            text: "navigate".into(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        let exec_x = mx + (modal_w * 0.5) - 34.0;
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "cmd_palette_ftr_enter",
+            PxIcon::Enter,
+            Rect::new(exec_x, footer_y + 9.0, 10.0, 10.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
+        scene.push_text(SceneText {
+            id: "cmd_palette_ftr_exec".into(),
+            x: exec_x + 14.0,
+            y: footer_y + 7.0,
+            width: 72.0,
+            height: 14.0,
+            text: "execute".into(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        scene.push_text(SceneText {
+            id: "cmd_palette_ftr_esc".into(),
+            x: mx + modal_w - 86.0,
+            y: footer_y + 7.0,
+            width: 72.0,
+            height: 14.0,
+            text: "ESC close".into(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Right,
+            z_layer: Z_MODAL,
+        });
+
+        if is_fun {
+            biome_art::append_modal_ornaments(
+                scene,
+                &theme.palette_id,
+                modal_rect,
+                now_ms,
+                self.reduce_motion(),
+            );
         }
     }
 
@@ -1027,30 +2206,44 @@ impl BoringShell {
         viewport_w: f64,
         viewport_h: f64,
         theme: &ResolvedTheme,
+        now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let modal_w = 600.0_f64.min((viewport_w - 48.0).max(200.0));
-        let modal_h = 344.0_f64.min((viewport_h - 64.0).max(180.0));
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let modal_w = (viewport_w * 0.92).clamp(240.0, 600.0).min(viewport_w);
+        let hallway_h = if is_fun { 88.0 } else { 0.0 };
+        let desired_h: f64 = 38.0 + hallway_h + 44.0 + 218.0 + 62.0;
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(220.0));
         let mx = ((viewport_w - modal_w) * 0.5).floor();
-        let my = ((viewport_h - modal_h) * 0.5).floor();
+        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
 
-        scene.push_quad(SceneQuad::new(
-            "helper_modal_scrim",
-            "scrim",
-            0.0,
-            0.0,
-            viewport_w,
-            viewport_h,
-            ColorRgba::rgba(0, 0, 0, 140),
-        ));
-        let modal = SceneQuad::new("helper_modal", "overlay", mx, my, modal_w, modal_h, t.panel)
-            .with_border(t.border_hi, 2.0)
-            .with_shadow(8.0, 8.0, 190);
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_modal_scrim",
+                "scrim",
+                0.0,
+                0.0,
+                viewport_w,
+                viewport_h,
+                modal_scrim_color(theme),
+            )
+            .with_z_layer(Z_MODAL_SCRIM),
+        );
+
+        let modal_border = if is_fun { t.accent } else { t.border };
+        let mut modal =
+            SceneQuad::v16_frame("helper_modal", modal_rect, t.panel, modal_border, is_fun)
+                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
+                .with_z_layer(Z_MODAL);
+        modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
 
+        // Header: PxIcon::Buddy + "MASTER OWO HELPER" + BRAIN pill + PxIcon::Close
+        let hdr_h = 38.0;
         scene.push_quad(
             SceneQuad::new(
                 "helper_modal_hdr",
@@ -1058,108 +2251,461 @@ impl BoringShell {
                 mx + 2.0,
                 my + 2.0,
                 modal_w - 4.0,
-                34.0,
+                hdr_h,
                 t.panel_2,
             )
-            .with_border(t.border, 1.0),
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_modal_hdr_rule",
+                "decoration",
+                mx + 2.0,
+                my + hdr_h + 1.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "helper_modal_icon",
+            PxIcon::Buddy,
+            Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
+            Some(t.accent),
+            Z_MODAL,
         );
         scene.push_text(SceneText {
             id: "helper_modal_title".into(),
-            x: mx + 14.0,
-            y: my + 8.0,
-            width: modal_w - 64.0,
+            x: mx + 32.0,
+            y: my + 11.0,
+            width: 146.0,
             height: 20.0,
-            text: "KEYBOARD SHORTCUTS · ⌘?".into(),
-            font_size: 11.5,
+            text: "MASTER OWO HELPER".into(),
+            font_size: 11.0,
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_MODAL,
         });
+
+        let (brain_upper, _) = self.current_helper_brain_label();
+        let brain_txt = format!("BRAIN: {brain_upper}");
+        let brain_w = ((brain_txt.len() as f64) * 5.8 + 14.0).clamp(90.0, 152.0);
+        let brain_x = mx + 174.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_brain_pill",
+                "decoration",
+                brain_x,
+                my + 11.0,
+                brain_w,
+                18.0,
+                ColorRgba::rgba(0, 0, 0, 96),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_text(SceneText {
+            id: "helper_brain_txt".into(),
+            x: brain_x,
+            y: my + 13.0,
+            width: brain_w,
+            height: 14.0,
+            text: brain_txt,
+            font_size: 8.5,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Center,
+            z_layer: Z_MODAL,
+        });
+
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
         let close = SceneQuad::new(
             "helper_modal_close",
             "modal_close",
-            mx + modal_w - 32.0,
-            my + 7.0,
-            22.0,
-            22.0,
-            t.surface,
+            close_x,
+            close_y,
+            26.0,
+            26.0,
+            pill_bg(theme),
         )
-        .with_border(t.border, 1.0);
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_MODAL);
         hit_rects.push(close.to_layout_rect());
         scene.push_quad(close);
-        scene.push_text(SceneText {
-            id: "helper_modal_close_x".into(),
-            x: mx + modal_w - 32.0,
-            y: my + 7.0,
-            width: 22.0,
-            height: 22.0,
-            text: "×".into(),
-            font_size: 12.0,
-            bold: true,
-            color: t.text,
-            align: TextAlign::Center,
-            z_layer: crate::render_target::Z_PANEL,
-        });
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "helper_modal_close_icon",
+            PxIcon::Close,
+            Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
 
-        let shortcuts = [
-            ("⌘K / ⌘K ×2", "Command Palette / Shortcut Helper"),
-            ("⌘N / ⌘N ×2", "New Session / Session Picker"),
-            ("⌘M / ⌘M ×2", "System Monitor / Wire Inspector"),
-            ("⌘U", "Auth Providers & Profile Handoff"),
-            ("⌘P", "Quick Session Picker"),
-            ("⌘/", "Unified OwO Settings"),
-            ("⌘B / ⌘\\", "Toggle Right Panel"),
-            ("⌘⇧F", "Toggle Fun / Boring Mode"),
-            ("⌘1..9", "Jump to Session 1..9 (or Settings Tab)"),
-            ("⌘↑ / ⌘↓", "Previous / Next Session"),
-            ("Esc", "Close Active Overlay / Cancel Rename"),
-        ];
-        let mut row_y = my + 46.0;
-        let max_y = my + modal_h - 12.0;
-        for (idx, (chord, desc)) in shortcuts.iter().enumerate() {
-            if row_y + 24.0 > max_y {
-                break;
-            }
+        let mut cursor_y = my + hdr_h + 3.0;
+
+        // Interactive 88px Biome Hallway Stage (Fun mode only)
+        if is_fun {
+            let hallway_rect = Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, hallway_h);
+            hit_rects.push(make_rect(
+                "helper_hallway_stage",
+                "button",
+                hallway_rect.x,
+                hallway_rect.y,
+                hallway_rect.width,
+                hallway_rect.height,
+            ));
+            biome_art::append_helper_hallway_scene(
+                scene,
+                &theme.palette_id,
+                hallway_rect,
+                now_ms,
+                self.reduce_motion(),
+            );
             scene.push_quad(
                 SceneQuad::new(
-                    format!("helper_row_{idx}"),
+                    "helper_hallway_rule",
                     "decoration",
-                    mx + 12.0,
-                    row_y,
-                    modal_w - 24.0,
-                    22.0,
-                    if idx % 2 == 0 { t.surface } else { t.panel_2 },
+                    hallway_rect.x,
+                    hallway_rect.bottom() - 2.0,
+                    hallway_rect.width,
+                    2.0,
+                    t.border,
                 )
-                .with_border(t.border, 1.0),
+                .with_z_layer(Z_MODAL + 2),
+            );
+
+            let hab = self.left_rail.habitat();
+            let buddy_x = (hallway_rect.x + self.helper_walk_x * hallway_rect.width - 20.0)
+                .clamp(hallway_rect.x + 12.0, hallway_rect.right() - 52.0);
+            let buddy_y = hallway_rect.bottom() - 12.0 - 40.0;
+            let (pose, badge) = match self.helper_named_anim.as_ref().map(|(a, _)| a.as_str()) {
+                Some("coffee_sip") => (BuddyPose::Snoozing, BuddyBadge::SleepZz),
+                Some("celebrate") => (BuddyPose::Waving, BuddyBadge::AlertBang),
+                _ if (self.helper_target_x - self.helper_walk_x).abs() > 0.01 => {
+                    (BuddyPose::Typing, BuddyBadge::None)
+                }
+                _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
+            };
+            let col = pose.col_index(now_ms, self.reduce_motion());
+            BuddyCatalog::global().push_buddy_composite(
+                scene,
+                "helper_hallway_buddy",
+                hab.helper_buddy_id(),
+                (pose, col),
+                Rect::new(buddy_x, buddy_y, 40.0, 40.0),
+                BuddyStyle {
+                    flip_x: !self.helper_facing_right,
+                    hat: hab.effective_hat(&theme.palette_id),
+                    accessory: hab.accessory,
+                    badge,
+                    biome_id: &theme.palette_id,
+                    z_layer: Z_MODAL + 2,
+                },
+            );
+
+            let bubble_txt = &self.helper_bubble_text;
+            let bubble_w = ((bubble_txt.len() as f64) * 5.8 + 16.0).clamp(80.0, 176.0);
+            let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
+                .clamp(hallway_rect.x + 8.0, hallway_rect.right() - bubble_w - 8.0);
+            let bubble_y = hallway_rect.y + 10.0;
+            scene.push_quad(
+                SceneQuad::new(
+                    "helper_hallway_bubble",
+                    "decoration",
+                    bubble_x,
+                    bubble_y,
+                    bubble_w,
+                    18.0,
+                    ColorRgba::rgba(11, 13, 18, 232),
+                )
+                .with_border(t.accent, 1.0)
+                .with_z_layer(Z_MODAL + 2),
             );
             scene.push_text(SceneText {
-                id: format!("helper_chord_{idx}"),
-                x: mx + 20.0,
-                y: row_y + 3.0,
-                width: 118.0,
-                height: 16.0,
-                text: (*chord).to_owned(),
-                font_size: 10.0,
+                id: "helper_hallway_bubble_txt".into(),
+                x: bubble_x + 4.0,
+                y: bubble_y + 2.0,
+                width: bubble_w - 8.0,
+                height: 14.0,
+                text: bubble_txt.clone(),
+                font_size: 9.0,
                 bold: true,
-                color: t.accent,
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
-            });
-            scene.push_text(SceneText {
-                id: format!("helper_desc_{idx}"),
-                x: mx + 144.0,
-                y: row_y + 3.0,
-                width: (modal_w - 164.0).max(40.0),
-                height: 16.0,
-                text: (*desc).to_owned(),
-                font_size: 10.0,
-                bold: false,
                 color: t.text,
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 2,
             });
-            row_y += 25.0;
+
+            if let Some((ref anim_name, _)) = self.helper_named_anim {
+                let anim_lbl = format!("anim: {anim_name}");
+                let aw = ((anim_lbl.len() as f64) * 5.8 + 14.0).clamp(72.0, 140.0);
+                scene.push_quad(
+                    SceneQuad::new(
+                        "helper_anim_pill",
+                        "decoration",
+                        hallway_rect.x + 10.0,
+                        hallway_rect.y + 10.0,
+                        aw,
+                        18.0,
+                        t.panel_2,
+                    )
+                    .with_border(t.accent, 1.0)
+                    .with_z_layer(Z_MODAL + 2),
+                );
+                scene.push_text(SceneText {
+                    id: "helper_anim_txt".into(),
+                    x: hallway_rect.x + 10.0,
+                    y: hallway_rect.y + 12.0,
+                    width: aw,
+                    height: 14.0,
+                    text: anim_lbl,
+                    font_size: 8.5,
+                    bold: true,
+                    color: t.accent,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL + 2,
+                });
+            }
+
+            cursor_y += hallway_h;
+        }
+
+        // Quick chips bar: /status, /tickets, /biome, /buddy + Fun-only celebrate, coffee_sip
+        let chips_h = 34.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_chips_bar",
+                "decoration",
+                mx + 2.0,
+                cursor_y,
+                modal_w - 4.0,
+                chips_h,
+                ColorRgba::rgba(0, 0, 0, 72),
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_chips_rule",
+                "decoration",
+                mx + 2.0,
+                cursor_y + chips_h - 1.0,
+                modal_w - 4.0,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        let mut chip_x = mx + 12.0;
+        let left_chips = [
+            ("helper_chip_status", "/status"),
+            ("helper_chip_tickets", "/tickets"),
+            ("helper_chip_biome", "/biome"),
+            ("helper_chip_buddy", "/buddy"),
+        ];
+        for (cid, label) in left_chips {
+            let cw = ((label.len() as f64) * 6.0 + 14.0).max(52.0);
+            let q = SceneQuad::new(
+                cid,
+                "modal_action",
+                chip_x,
+                cursor_y + 6.0,
+                cw,
+                22.0,
+                ColorRgba::rgba(0, 0, 0, 88),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(q.to_layout_rect());
+            scene.push_quad(q);
+            scene.push_text(SceneText {
+                id: format!("{cid}_txt"),
+                x: chip_x,
+                y: cursor_y + 9.0,
+                width: cw,
+                height: 16.0,
+                text: label.to_owned(),
+                font_size: 9.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+            chip_x += cw + 6.0;
+        }
+        if is_fun {
+            let right_chips = [
+                ("helper_chip_coffee_sip", "coffee_sip"),
+                ("helper_chip_celebrate", "celebrate"),
+            ];
+            let mut rx = mx + modal_w - 12.0;
+            for (cid, label) in right_chips {
+                let cw = ((label.len() as f64) * 6.0 + 16.0).max(66.0);
+                rx -= cw;
+                let active_anim = self
+                    .helper_named_anim
+                    .as_ref()
+                    .is_some_and(|(a, _)| a == label);
+                let q = SceneQuad::new(
+                    cid,
+                    "modal_action",
+                    rx,
+                    cursor_y + 6.0,
+                    cw,
+                    22.0,
+                    if active_anim {
+                        t.accent
+                    } else {
+                        ColorRgba::rgba(0, 0, 0, 88)
+                    },
+                )
+                .with_border(if active_anim { t.accent } else { t.border }, 1.0)
+                .with_z_layer(Z_MODAL);
+                hit_rects.push(q.to_layout_rect());
+                scene.push_quad(q);
+                scene.push_text(SceneText {
+                    id: format!("{cid}_txt"),
+                    x: rx,
+                    y: cursor_y + 9.0,
+                    width: cw,
+                    height: 16.0,
+                    text: label.to_owned(),
+                    font_size: 9.0,
+                    bold: true,
+                    color: if active_anim {
+                        contrast_on_accent(theme)
+                    } else {
+                        t.text
+                    },
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+                rx -= 6.0;
+            }
+        }
+        cursor_y += chips_h;
+
+        // Helper terminal log body
+        let input_wrap_h = 58.0;
+        let log_h = (my + modal_h - 2.0 - input_wrap_h - cursor_y).max(60.0);
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_log_body",
+                "decoration",
+                mx + 2.0,
+                cursor_y,
+                modal_w - 4.0,
+                log_h,
+                t.panel,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        let line_h = 18.0;
+        let max_lines = ((log_h - 16.0) / line_h).floor().max(1.0) as usize;
+        let start = self.helper_lines.len().saturating_sub(max_lines);
+        let ok_color = if theme.palette_id == "paper-light" {
+            ColorRgba::rgb(0x15, 0x80, 0x3d)
+        } else {
+            ColorRgba::rgb(0x86, 0xef, 0xac)
+        };
+        let mut ly = cursor_y + 10.0;
+        for (idx, line) in self.helper_lines[start..].iter().enumerate() {
+            let (col, bold) = match line.kind {
+                HelperLogKind::Sys => (t.muted, false),
+                HelperLogKind::Cmd => (t.accent, true),
+                HelperLogKind::Ok => (ok_color, false),
+            };
+            scene.push_text(SceneText {
+                id: format!("helper_log_line_{idx}"),
+                x: mx + 14.0,
+                y: ly,
+                width: (modal_w - 28.0).max(40.0),
+                height: line_h,
+                text: line.text.clone(),
+                font_size: 11.0,
+                bold,
+                color: col,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            ly += line_h;
+        }
+
+        // Interactive helper command composer
+        let input_wrap_y = my + modal_h - 2.0 - input_wrap_h;
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_input_wrap",
+                "decoration",
+                mx + 2.0,
+                input_wrap_y,
+                modal_w - 4.0,
+                input_wrap_h,
+                t.panel_2,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "helper_input_rule",
+                "decoration",
+                mx + 2.0,
+                input_wrap_y,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        let input_box = SceneQuad::new(
+            "helper_input",
+            "input",
+            mx + 10.0,
+            input_wrap_y + 8.0,
+            modal_w - 20.0,
+            input_wrap_h - 16.0,
+            t.bg,
+        )
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(input_box.to_layout_rect());
+        scene.push_quad(input_box);
+        let input_txt = if self.helper_draft.is_empty() {
+            "Ask Master OwO Helper or run /status, /tickets, /biome space...".to_owned()
+        } else {
+            self.helper_draft.clone()
+        };
+        scene.push_text(SceneText {
+            id: "helper_input_txt".into(),
+            x: mx + 18.0,
+            y: input_wrap_y + 18.0,
+            width: (modal_w - 36.0).max(40.0),
+            height: 22.0,
+            text: input_txt,
+            font_size: 11.0,
+            bold: false,
+            color: if self.helper_draft.is_empty() {
+                t.muted
+            } else {
+                t.text
+            },
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+
+        if is_fun {
+            biome_art::append_modal_ornaments(
+                scene,
+                &theme.palette_id,
+                modal_rect,
+                now_ms,
+                self.reduce_motion(),
+            );
         }
     }
 
@@ -1168,38 +2714,43 @@ impl BoringShell {
         viewport_w: f64,
         viewport_h: f64,
         theme: &ResolvedTheme,
+        now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let modal_w = 520.0_f64.min((viewport_w - 48.0).max(180.0));
-        let modal_h = 310.0_f64.min((viewport_h - 64.0).max(160.0));
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let modal_w = (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w);
+        let desired_h: f64 = 258.0;
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(180.0));
         let mx = ((viewport_w - modal_w) * 0.5).floor();
-        let my = (SHELL_PAD_Y + TOP_BAR_HEIGHT + 44.0).min((viewport_h - modal_h - 16.0).max(12.0));
+        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
 
-        scene.push_quad(SceneQuad::new(
-            "session_picker_scrim",
-            "scrim",
-            0.0,
-            0.0,
-            viewport_w,
-            viewport_h,
-            ColorRgba::rgba(0, 0, 0, 140),
-        ));
-        let modal = SceneQuad::new(
-            "session_picker",
-            "overlay",
-            mx,
-            my,
-            modal_w,
-            modal_h,
-            t.panel,
-        )
-        .with_border(t.border_hi, 2.0)
-        .with_shadow(8.0, 8.0, 190);
+        scene.push_quad(
+            SceneQuad::new(
+                "session_picker_scrim",
+                "scrim",
+                0.0,
+                0.0,
+                viewport_w,
+                viewport_h,
+                modal_scrim_color(theme),
+            )
+            .with_z_layer(Z_MODAL_SCRIM),
+        );
+
+        let modal_border = if is_fun { t.accent } else { t.border };
+        let mut modal =
+            SceneQuad::v16_frame("session_picker", modal_rect, t.panel, modal_border, is_fun)
+                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
+                .with_z_layer(Z_MODAL);
+        modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
 
+        // Header: PxIcon::Terminal + "NEW OWO SESSION" + "+ New Folder" + 26x26 PxIcon::Close
+        let hdr_h = 38.0;
         scene.push_quad(
             SceneQuad::new(
                 "session_picker_hdr",
@@ -1207,154 +2758,875 @@ impl BoringShell {
                 mx + 2.0,
                 my + 2.0,
                 modal_w - 4.0,
-                34.0,
+                hdr_h,
                 t.panel_2,
             )
-            .with_border(t.border, 1.0),
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "session_picker_hdr_rule",
+                "decoration",
+                mx + 2.0,
+                my + hdr_h + 1.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "session_picker_hdr_icon",
+            PxIcon::Terminal,
+            Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
+            Some(t.accent),
+            Z_MODAL,
         );
         scene.push_text(SceneText {
             id: "session_picker_title".into(),
-            x: mx + 14.0,
-            y: my + 8.0,
-            width: modal_w - 150.0,
+            x: mx + 33.0,
+            y: my + 11.0,
+            width: (modal_w - 178.0).max(40.0),
             height: 20.0,
-            text: "SESSION PICKER · ⌘P".into(),
-            font_size: 11.5,
+            text: "NEW OWO SESSION".into(),
+            font_size: 11.0,
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_MODAL,
         });
 
-        let new_btn = SceneQuad::new(
-            "session_picker_new",
+        let folder_btn = SceneQuad::new(
+            "session_picker_new_folder",
             "modal_action",
             mx + modal_w - 134.0,
-            my + 7.0,
-            96.0,
-            22.0,
-            t.accent,
+            my + 9.0,
+            90.0,
+            24.0,
+            pill_bg(theme),
         )
-        .with_border(t.accent, 1.0);
-        hit_rects.push(new_btn.to_layout_rect());
-        scene.push_quad(new_btn);
+        .with_border(t.border, 1.5)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(folder_btn.to_layout_rect());
+        scene.push_quad(folder_btn);
         scene.push_text(SceneText {
-            id: "session_picker_new_txt".into(),
+            id: "session_picker_new_folder_txt".into(),
             x: mx + modal_w - 134.0,
-            y: my + 8.0,
-            width: 96.0,
-            height: 20.0,
-            text: "+ New Session".into(),
-            font_size: 9.5,
-            bold: true,
-            color: t.bg,
-            align: TextAlign::Center,
-            z_layer: crate::render_target::Z_PANEL,
-        });
-
-        let close = SceneQuad::new(
-            "session_picker_close",
-            "modal_close",
-            mx + modal_w - 32.0,
-            my + 7.0,
-            22.0,
-            22.0,
-            t.surface,
-        )
-        .with_border(t.border, 1.0);
-        hit_rects.push(close.to_layout_rect());
-        scene.push_quad(close);
-        scene.push_text(SceneText {
-            id: "session_picker_close_x".into(),
-            x: mx + modal_w - 32.0,
-            y: my + 7.0,
-            width: 22.0,
-            height: 22.0,
-            text: "×".into(),
-            font_size: 12.0,
+            y: my + 13.0,
+            width: 90.0,
+            height: 16.0,
+            text: "+ New Folder".into(),
+            font_size: 9.0,
             bold: true,
             color: t.text,
             align: TextAlign::Center,
-            z_layer: crate::render_target::Z_PANEL,
+            z_layer: Z_MODAL,
         });
 
-        let mut row_y = my + 46.0;
-        let max_y = my + modal_h - 12.0;
-        for (idx, sess) in self.left_rail.sessions().iter().enumerate() {
-            if row_y + 38.0 > max_y {
-                break;
-            }
-            let is_active = sess.id == self.left_rail.active_session_id();
-            let row_id = format!("session_picker_item_{}", sess.id);
-            let row_quad = SceneQuad::new(
-                &row_id,
-                "modal_item",
-                mx + 12.0,
-                row_y,
-                modal_w - 24.0,
-                34.0,
-                if is_active { t.panel_2 } else { t.surface },
-            )
-            .with_border(if is_active { t.accent } else { t.border }, 1.0);
-            hit_rects.push(row_quad.to_layout_rect());
-            scene.push_quad(row_quad);
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
+        let close = SceneQuad::new(
+            "session_picker_close",
+            "modal_close",
+            close_x,
+            close_y,
+            26.0,
+            26.0,
+            pill_bg(theme),
+        )
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(close.to_layout_rect());
+        scene.push_quad(close);
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "session_picker_close_icon",
+            PxIcon::Close,
+            Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
 
-            scene.push_quad(SceneQuad::new(
-                format!("{row_id}_pip"),
-                "decoration",
-                mx + 22.0,
-                row_y + 13.0,
-                8.0,
-                8.0,
-                sess.status.pip_color(theme),
-            ));
+        // Section Header: CORE V2 SESSIONS · 6 BUILT-IN (NO parked plugin studios!)
+        let sec_y = my + hdr_h + 12.0;
+        scene.push_text(SceneText {
+            id: "session_picker_sec_lbl".into(),
+            x: mx + 14.0,
+            y: sec_y,
+            width: 180.0,
+            height: 16.0,
+            text: "CORE V2 SESSIONS".into(),
+            font_size: 9.5,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        scene.push_text(SceneText {
+            id: "session_picker_sec_cnt".into(),
+            x: mx + modal_w - 114.0,
+            y: sec_y,
+            width: 100.0,
+            height: 16.0,
+            text: "6 BUILT-IN".into(),
+            font_size: 9.5,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Right,
+            z_layer: Z_MODAL,
+        });
+
+        // 3x2 grid of 6 Core v2 sessions
+        let grid_x = mx + 14.0;
+        let grid_y = sec_y + 22.0;
+        let gap = 8.0;
+        let cols = 3usize;
+        let card_w = ((modal_w - 28.0 - gap * ((cols - 1) as f64)) / (cols as f64)).max(64.0);
+        let card_h = 82.0;
+        let selected = self.session_picker_idx % CORE_V2_SESSIONS.len();
+
+        for (idx, tpl) in CORE_V2_SESSIONS.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = grid_x + (col as f64) * (card_w + gap);
+            let cy = grid_y + (row as f64) * (card_h + gap);
+            let is_active = idx == selected;
+            let card_id = format!("session_picker_core_{}", tpl.id);
+            let bg = if is_active {
+                ColorRgba::rgba(255, 255, 255, 16)
+            } else if theme.palette_id == "paper-light" {
+                t.panel_2
+            } else {
+                ColorRgba::rgba(0, 0, 0, 72)
+            };
+            let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
+                .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                .with_z_layer(Z_MODAL);
+            hit_rects.push(card.to_layout_rect());
+            scene.push_quad(card);
+
+            push_px_icon_themed(
+                scene,
+                theme.mode,
+                &format!("{card_id}_icon"),
+                tpl.icon,
+                Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
+                Some(if is_active { t.accent } else { t.text }),
+                Z_MODAL,
+            );
             scene.push_text(SceneText {
-                id: format!("{row_id}_name"),
-                x: mx + 36.0,
-                y: row_y + 3.0,
-                width: (modal_w - 150.0).max(40.0),
-                height: 15.0,
-                text: format!("[{}] {}", idx + 1, sess.name),
+                id: format!("{card_id}_name"),
+                x: cx + 4.0,
+                y: cy + 38.0,
+                width: card_w - 8.0,
+                height: 16.0,
+                text: tpl.name.to_owned(),
                 font_size: 10.5,
                 bold: true,
-                color: if is_active { t.accent } else { t.text },
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                color: t.text,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
             });
             scene.push_text(SceneText {
-                id: format!("{row_id}_addr"),
-                x: mx + 36.0,
-                y: row_y + 18.0,
-                width: (modal_w - 150.0).max(40.0),
+                id: format!("{card_id}_sub"),
+                x: cx + 4.0,
+                y: cy + 56.0,
+                width: card_w - 8.0,
                 height: 14.0,
-                text: sess.address_label(),
-                font_size: 9.0,
+                text: format!("{} · {}", tpl.host, tpl.agent_type),
+                font_size: 8.5,
                 bold: false,
                 color: t.muted,
-                align: TextAlign::Left,
-                z_layer: crate::render_target::Z_PANEL,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
             });
-            scene.push_text(SceneText {
-                id: format!("{row_id}_folder"),
-                x: mx + modal_w - 108.0,
-                y: row_y + 9.0,
-                width: 88.0,
-                height: 16.0,
-                text: sess.folder.to_uppercase(),
-                font_size: 9.0,
-                bold: true,
-                color: t.muted,
-                align: TextAlign::Right,
-                z_layer: crate::render_target::Z_PANEL,
-            });
-            row_y += 38.0;
+        }
+
+        if is_fun {
+            biome_art::append_modal_ornaments(
+                scene,
+                &theme.palette_id,
+                modal_rect,
+                now_ms,
+                self.reduce_motion(),
+            );
         }
     }
 
-    /// Builds a full Variant `#16` [`RenderScene`] (all Wave B builders + sprites + `0xProto` texts)
-    /// and canonical §3.4 invariant [`LayoutRect`]s for the current state.
-    ///
-    /// Draw order: `Backdrop` slot -> primary panes -> chrome/habitat slots -> popovers/modals.
+    fn append_buddy_customizer_modal(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+        theme: &ResolvedTheme,
+        now_ms: u64,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        let (title_text, active_buddy_id, active_hat, active_acc) =
+            self.current_buddy_picker_state();
+        let spec = BuddyCatalog::spec(&active_buddy_id).unwrap_or(&ALL_BUDDIES[1]);
+
+        let modal_w = (viewport_w * 0.92).clamp(280.0, 456.0).min(viewport_w);
+        let grid_rows = match self.buddy_picker_tab {
+            BuddyPickerTab::Buddy => 4usize,
+            BuddyPickerTab::Hat => 4usize,       // 13 hats -> 4x4
+            BuddyPickerTab::Accessory => 3usize, // 12 accessories -> 4x3
+        };
+        let tile_h = match self.buddy_picker_tab {
+            BuddyPickerTab::Buddy => 72.0,
+            BuddyPickerTab::Hat => 56.0,
+            BuddyPickerTab::Accessory => 58.0,
+        };
+        let grid_gap = 6.0;
+        let grid_h = (grid_rows as f64) * tile_h + ((grid_rows - 1) as f64) * grid_gap + 22.0;
+        let desired_h = 38.0 + 82.0 + 30.0 + 28.0 + 30.0 + grid_h + 4.0;
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(240.0));
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
+
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_picker_scrim",
+                "scrim",
+                0.0,
+                0.0,
+                viewport_w,
+                viewport_h,
+                modal_scrim_color(theme),
+            )
+            .with_z_layer(Z_MODAL_SCRIM),
+        );
+
+        let mut modal = SceneQuad::v16_frame("buddy_picker", modal_rect, t.panel, t.accent, true)
+            .with_border(t.accent, 3.0)
+            .with_z_layer(Z_MODAL);
+        modal.kind = "overlay".to_owned();
+        hit_rects.push(modal.to_layout_rect());
+        scene.push_quad(modal);
+
+        // Header: PxIcon::Buddy + "CUSTOMIZE <SESSION>" + 26x26 PxIcon::Close
+        let hdr_h = 38.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_picker_hdr",
+                "decoration",
+                mx + 2.0,
+                my + 2.0,
+                modal_w - 4.0,
+                hdr_h,
+                t.panel_2,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_picker_hdr_rule",
+                "decoration",
+                mx + 2.0,
+                my + hdr_h + 1.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "buddy_picker_hdr_icon",
+            PxIcon::Buddy,
+            Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
+            Some(t.accent),
+            Z_MODAL,
+        );
+        scene.push_text(SceneText {
+            id: "buddy_picker_title".into(),
+            x: mx + 32.0,
+            y: my + 11.0,
+            width: (modal_w - 76.0).max(40.0),
+            height: 20.0,
+            text: title_text,
+            font_size: 11.0,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
+        let close = SceneQuad::new(
+            "buddy_picker_close",
+            "modal_close",
+            close_x,
+            close_y,
+            26.0,
+            26.0,
+            pill_bg(theme),
+        )
+        .with_border(t.border, 2.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(close.to_layout_rect());
+        scene.push_quad(close);
+        push_px_icon_themed(
+            scene,
+            theme.mode,
+            "buddy_picker_close_icon",
+            PxIcon::Close,
+            Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
+            Some(t.muted),
+            Z_MODAL,
+        );
+
+        // 82px Spotlight Dressing Room Stage
+        let stage_y = my + hdr_h + 3.0;
+        let stage_h = 82.0;
+        let stage_rect = Rect::new(mx + 2.0, stage_y, modal_w - 4.0, stage_h);
+        biome_art::append_dressing_room_scene(scene, &theme.palette_id, stage_rect, Z_MODAL);
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_stage_rule",
+                "decoration",
+                stage_rect.x,
+                stage_rect.bottom() - 2.0,
+                stage_rect.width,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL + 1),
+        );
+
+        let preview_pose = match self.helper_named_anim.as_ref().map(|(a, _)| a.as_str()) {
+            Some("coffee_sip") => BuddyPose::Snoozing,
+            _ => BuddyPose::Waving,
+        };
+        let preview_badge = match preview_pose {
+            BuddyPose::Snoozing => BuddyBadge::SleepZz,
+            _ => BuddyBadge::AlertBang,
+        };
+        let col = preview_pose.col_index(now_ms, self.reduce_motion());
+        let resolved_hat = if active_hat == BuddyHat::None && theme.palette_id == "christmas" {
+            BuddyHat::Santa
+        } else {
+            active_hat
+        };
+        BuddyCatalog::global().push_buddy_composite(
+            scene,
+            "buddy_picker_spotlight_sprite",
+            spec.id,
+            (preview_pose, col),
+            Rect::new(
+                stage_rect.x + (stage_rect.width - 40.0) * 0.5,
+                stage_rect.bottom() - 16.0 - 40.0,
+                40.0,
+                40.0,
+            ),
+            BuddyStyle {
+                flip_x: false,
+                hat: resolved_hat,
+                accessory: active_acc,
+                badge: preview_badge,
+                biome_id: &theme.palette_id,
+                z_layer: Z_MODAL + 1,
+            },
+        );
+        if let Some((ref anim_name, _)) = self.helper_named_anim {
+            let lbl = format!("anim: {anim_name}");
+            let pw = ((lbl.len() as f64) * 5.6 + 14.0).clamp(72.0, 140.0);
+            let px = stage_rect.x + (stage_rect.width - pw) * 0.5;
+            scene.push_quad(
+                SceneQuad::new(
+                    "buddy_stage_anim_pill",
+                    "decoration",
+                    px,
+                    stage_rect.y + 6.0,
+                    pw,
+                    16.0,
+                    t.panel_2,
+                )
+                .with_border(t.accent, 1.0)
+                .with_z_layer(Z_MODAL + 1),
+            );
+            scene.push_text(SceneText {
+                id: "buddy_stage_anim_txt".into(),
+                x: px,
+                y: stage_rect.y + 7.0,
+                width: pw,
+                height: 14.0,
+                text: lbl,
+                font_size: 8.5,
+                bold: true,
+                color: t.accent,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 1,
+            });
+        }
+
+        // Persona Row: slug + [TITLE] badge + tagline
+        let persona_y = stage_rect.bottom();
+        let persona_h = 30.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_persona_row",
+                "decoration",
+                mx + 2.0,
+                persona_y,
+                modal_w - 4.0,
+                persona_h,
+                ColorRgba::rgba(0, 0, 0, 88),
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_persona_rule",
+                "decoration",
+                mx + 2.0,
+                persona_y + persona_h - 2.0,
+                modal_w - 4.0,
+                2.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        let slug_w = ((spec.id.len() as f64) * 6.8 + 6.0).clamp(32.0, 64.0);
+        scene.push_text(SceneText {
+            id: "buddy_persona_slug".into(),
+            x: mx + 12.0,
+            y: persona_y + 7.0,
+            width: slug_w,
+            height: 16.0,
+            text: spec.id.to_owned(),
+            font_size: 10.5,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        let trait_txt = format!("[{}]", spec.title.to_ascii_uppercase());
+        let trait_w = ((trait_txt.len() as f64) * 5.6 + 10.0).clamp(64.0, 118.0);
+        let trait_x = mx + 14.0 + slug_w;
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_persona_trait_box",
+                "decoration",
+                trait_x,
+                persona_y + 6.0,
+                trait_w,
+                17.0,
+                ColorRgba::rgba(0, 0, 0, 96),
+            )
+            .with_border(t.accent, 1.0)
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_text(SceneText {
+            id: "buddy_persona_trait".into(),
+            x: trait_x,
+            y: persona_y + 8.0,
+            width: trait_w,
+            height: 14.0,
+            text: trait_txt,
+            font_size: 8.5,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Center,
+            z_layer: Z_MODAL,
+        });
+        let tag_x = trait_x + trait_w + 8.0;
+        scene.push_text(SceneText {
+            id: "buddy_persona_tagline".into(),
+            x: tag_x,
+            y: persona_y + 7.0,
+            width: (mx + modal_w - 10.0 - tag_x).max(40.0),
+            height: 16.0,
+            text: spec.tagline.to_owned(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+
+        // BuddyBrain row + celebrate / coffee_sip buttons
+        let brain_y = persona_y + persona_h;
+        let brain_h = 28.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_brain_row",
+                "decoration",
+                mx + 2.0,
+                brain_y,
+                modal_w - 4.0,
+                brain_h,
+                ColorRgba::rgba(0, 0, 0, 52),
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_brain_rule",
+                "decoration",
+                mx + 2.0,
+                brain_y + brain_h - 1.0,
+                modal_w - 4.0,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_text(SceneText {
+            id: "buddy_brain_lbl".into(),
+            x: mx + 12.0,
+            y: brain_y + 6.0,
+            width: 72.0,
+            height: 16.0,
+            text: "BuddyBrain:".into(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        let (_, brain_lower) = self.current_helper_brain_label();
+        let bpill_w = ((brain_lower.len() as f64) * 5.8 + 14.0).clamp(70.0, 124.0);
+        scene.push_quad(
+            SceneQuad::new(
+                "buddy_brain_val_pill",
+                "decoration",
+                mx + 86.0,
+                brain_y + 5.0,
+                bpill_w,
+                18.0,
+                ColorRgba::rgba(0, 0, 0, 96),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_MODAL),
+        );
+        scene.push_text(SceneText {
+            id: "buddy_brain_val".into(),
+            x: mx + 86.0,
+            y: brain_y + 7.0,
+            width: bpill_w,
+            height: 14.0,
+            text: brain_lower.to_owned(),
+            font_size: 9.0,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Center,
+            z_layer: Z_MODAL,
+        });
+
+        let mut anim_rx = mx + modal_w - 10.0;
+        for (bid, label) in [
+            ("buddy_anim_coffee_sip", "coffee_sip"),
+            ("buddy_anim_celebrate", "celebrate"),
+        ] {
+            let bw = ((label.len() as f64) * 5.8 + 14.0).max(62.0);
+            anim_rx -= bw;
+            let is_on = self
+                .helper_named_anim
+                .as_ref()
+                .is_some_and(|(a, _)| a == label);
+            let btn = SceneQuad::new(
+                bid,
+                "modal_action",
+                anim_rx,
+                brain_y + 4.0,
+                bw,
+                20.0,
+                if is_on {
+                    t.accent
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 88)
+                },
+            )
+            .with_border(if is_on { t.accent } else { t.border }, 1.0)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(btn.to_layout_rect());
+            scene.push_quad(btn);
+            scene.push_text(SceneText {
+                id: format!("{bid}_txt"),
+                x: anim_rx,
+                y: brain_y + 7.0,
+                width: bw,
+                height: 14.0,
+                text: label.to_owned(),
+                font_size: 8.5,
+                bold: true,
+                color: if is_on {
+                    contrast_on_accent(theme)
+                } else {
+                    t.text
+                },
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+            anim_rx -= 5.0;
+        }
+
+        // 3-column BUDDY | HAT | ACCESSORY tab strip
+        let tab_y = brain_y + brain_h;
+        let tab_h = 30.0;
+        let tab_w = (modal_w - 4.0) / 3.0;
+        let tabs = [
+            (BuddyPickerTab::Buddy, "buddy_tab_buddy", "BUDDY"),
+            (BuddyPickerTab::Hat, "buddy_tab_hat", "HAT"),
+            (
+                BuddyPickerTab::Accessory,
+                "buddy_tab_accessory",
+                "ACCESSORY",
+            ),
+        ];
+        for (i, (tab, tid, label)) in tabs.into_iter().enumerate() {
+            let tx = mx + 2.0 + (i as f64) * tab_w;
+            let is_active = self.buddy_picker_tab == tab;
+            let tq = SceneQuad::new(
+                tid,
+                "modal_tab",
+                tx,
+                tab_y,
+                tab_w,
+                tab_h,
+                if is_active {
+                    ColorRgba::rgba(255, 255, 255, 22)
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 48)
+                },
+            )
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(tq.to_layout_rect());
+            scene.push_quad(tq);
+            if i > 0 {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{tid}_div"),
+                        "decoration",
+                        tx,
+                        tab_y,
+                        1.0,
+                        tab_h,
+                        t.border,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+            }
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{tid}_underline"),
+                    "decoration",
+                    tx,
+                    tab_y + tab_h - 2.0,
+                    tab_w,
+                    2.0,
+                    if is_active { t.accent } else { t.border },
+                )
+                .with_z_layer(Z_MODAL),
+            );
+            scene.push_text(SceneText {
+                id: format!("{tid}_txt"),
+                x: tx,
+                y: tab_y + 8.0,
+                width: tab_w,
+                height: 16.0,
+                text: label.to_owned(),
+                font_size: 10.5,
+                bold: true,
+                color: if is_active { t.accent } else { t.muted },
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+        }
+
+        // 4-column grid body
+        let grid_x = mx + 12.0;
+        let grid_y = tab_y + tab_h + 10.0;
+        let cols = 4usize;
+        let cell_w = ((modal_w - 24.0 - grid_gap * ((cols - 1) as f64)) / (cols as f64)).max(56.0);
+        let max_y = my + modal_h - 6.0;
+
+        match self.buddy_picker_tab {
+            BuddyPickerTab::Buddy => {
+                for (idx, b) in ALL_BUDDIES.iter().enumerate() {
+                    let cx = grid_x + ((idx % cols) as f64) * (cell_w + grid_gap);
+                    let cy = grid_y + ((idx / cols) as f64) * (tile_h + grid_gap);
+                    if cy + tile_h > max_y + 2.0 {
+                        break;
+                    }
+                    let is_sel = b.id == active_buddy_id;
+                    let oid = format!("buddy_opt_{}", b.id);
+                    let cell = SceneQuad::new(
+                        &oid,
+                        "modal_item",
+                        cx,
+                        cy,
+                        cell_w,
+                        tile_h,
+                        if is_sel {
+                            ColorRgba::rgba(255, 255, 255, 16)
+                        } else {
+                            ColorRgba::rgba(0, 0, 0, 72)
+                        },
+                    )
+                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_MODAL);
+                    hit_rects.push(cell.to_layout_rect());
+                    scene.push_quad(cell);
+
+                    BuddyCatalog::global().push_buddy_composite(
+                        scene,
+                        &format!("{oid}_spr"),
+                        b.id,
+                        (BuddyPose::Typing, 0),
+                        Rect::new(cx + (cell_w - 32.0) * 0.5, cy + 5.0, 32.0, 32.0),
+                        BuddyStyle::plain(&theme.palette_id, Z_MODAL),
+                    );
+                    scene.push_text(SceneText {
+                        id: format!("{oid}_name"),
+                        x: cx + 2.0,
+                        y: cy + 39.0,
+                        width: cell_w - 4.0,
+                        height: 14.0,
+                        text: b.id.to_owned(),
+                        font_size: 9.5,
+                        bold: true,
+                        color: if is_sel { t.accent } else { t.text },
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                    scene.push_text(SceneText {
+                        id: format!("{oid}_title"),
+                        x: cx + 2.0,
+                        y: cy + 53.0,
+                        width: cell_w - 4.0,
+                        height: 12.0,
+                        text: b.title.to_owned(),
+                        font_size: 8.0,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                }
+            }
+            BuddyPickerTab::Hat => {
+                for (idx, &hat) in BuddyHat::ALL.iter().enumerate() {
+                    let cx = grid_x + ((idx % cols) as f64) * (cell_w + grid_gap);
+                    let cy = grid_y + ((idx / cols) as f64) * (tile_h + grid_gap);
+                    if cy + tile_h > max_y + 2.0 {
+                        break;
+                    }
+                    let is_sel = hat == active_hat;
+                    let hid = format!("buddy_hat_{}", hat.id());
+                    let cell = SceneQuad::new(
+                        &hid,
+                        "modal_item",
+                        cx,
+                        cy,
+                        cell_w,
+                        tile_h,
+                        if is_sel {
+                            ColorRgba::rgba(255, 255, 255, 16)
+                        } else {
+                            ColorRgba::rgba(0, 0, 0, 72)
+                        },
+                    )
+                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_MODAL);
+                    hit_rects.push(cell.to_layout_rect());
+                    scene.push_quad(cell);
+
+                    scene.push_sprite(buddy_hat_preview_sprite(
+                        &format!("{hid}_spr"),
+                        hat,
+                        &theme.palette_id,
+                        cx + (cell_w - 28.0) * 0.5,
+                        cy + 6.0,
+                        28.0,
+                        Z_MODAL,
+                    ));
+                    scene.push_text(SceneText {
+                        id: format!("{hid}_lbl"),
+                        x: cx + 2.0,
+                        y: cy + 37.0,
+                        width: cell_w - 4.0,
+                        height: 14.0,
+                        text: hat.label().to_owned(),
+                        font_size: 8.5,
+                        bold: true,
+                        color: if is_sel { t.accent } else { t.text },
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                }
+            }
+            BuddyPickerTab::Accessory => {
+                for (idx, &acc) in BuddyAccessory::ALL.iter().enumerate() {
+                    let cx = grid_x + ((idx % cols) as f64) * (cell_w + grid_gap);
+                    let cy = grid_y + ((idx / cols) as f64) * (tile_h + grid_gap);
+                    if cy + tile_h > max_y + 2.0 {
+                        break;
+                    }
+                    let is_sel = acc == active_acc;
+                    let aid = format!("buddy_acc_{}", acc.id());
+                    let cell = SceneQuad::new(
+                        &aid,
+                        "modal_item",
+                        cx,
+                        cy,
+                        cell_w,
+                        tile_h,
+                        if is_sel {
+                            ColorRgba::rgba(255, 255, 255, 16)
+                        } else {
+                            ColorRgba::rgba(0, 0, 0, 72)
+                        },
+                    )
+                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_MODAL);
+                    hit_rects.push(cell.to_layout_rect());
+                    scene.push_quad(cell);
+
+                    scene.push_sprite(buddy_accessory_preview_sprite(
+                        &format!("{aid}_spr"),
+                        acc,
+                        cx + (cell_w - 28.0) * 0.5,
+                        cy + 6.0,
+                        28.0,
+                        Z_MODAL,
+                    ));
+                    scene.push_text(SceneText {
+                        id: format!("{aid}_lbl"),
+                        x: cx + 2.0,
+                        y: cy + 38.0,
+                        width: cell_w - 4.0,
+                        height: 14.0,
+                        text: acc.label().to_owned(),
+                        font_size: 8.5,
+                        bold: true,
+                        color: if is_sel { t.accent } else { t.text },
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                }
+            }
+        }
+
+        biome_art::append_modal_ornaments(
+            scene,
+            &theme.palette_id,
+            modal_rect,
+            now_ms,
+            self.reduce_motion(),
+        );
+    }
+
+    /// Builds a full Variant `#16` [`RenderScene`] (biome backdrop + all Wave 2 builders + primary
+    /// frame ornaments + sprites + `0xProto` texts + overgrown modals) and canonical §3.4 invariant
+    /// [`LayoutRect`]s for the current state.
     pub fn build_scene(
         &mut self,
         logical_width: u32,
@@ -1362,7 +3634,34 @@ impl BoringShell {
         scale: f64,
         now_ms: u64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
+        let reduce = self.reduce_motion();
+        self.monitor_wire.reduce_motion = reduce;
+        self.right_panel.reduce_motion = reduce;
+        self.right_panel.speak_buddy_id = self.left_rail.habitat().helper_buddy_id().to_owned();
+        self.right_panel.is_focused = self.focused_panel == Some(PanelFocus::RightPanel);
+
+        // Keep System Monitor agent context & pace synced with live session telemetry.
+        {
+            let tele = *self.terminal.telemetry();
+            let snap = self.monitor_wire.snapshot_mut();
+            if let Some(c) = tele.ctx_pct {
+                snap.ctx_pct = c;
+            }
+            if let Some(h5) = tele.five_h_pct {
+                snap.pace_5h_pct = h5;
+            }
+            if let Some(d7) = tele.seven_d_pct {
+                snap.pace_7d_pct = d7;
+            }
+            snap.ssd_used_pct = tele.ssd_pct;
+            if let Some(sess) = self.left_rail.active_session() {
+                snap.session_label =
+                    format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+            }
+        }
+
         let theme = self.resolved_theme();
+        let is_fun = theme.mode == DisplayMode::Fun;
         let mut scene = RenderScene {
             logical_width,
             logical_height,
@@ -1372,32 +3671,41 @@ impl BoringShell {
             display_mode: theme.mode,
             frame_time_ms: now_ms,
             glows: Vec::new(),
-            quads: Vec::with_capacity(256),
+            quads: Vec::with_capacity(320),
             texts: Vec::with_capacity(256),
-            sprites: Vec::with_capacity(16),
+            sprites: Vec::with_capacity(64),
         };
-        let mut hit_rects = Vec::with_capacity(96);
+        let mut hit_rects = Vec::with_capacity(128);
 
-        // Layer 0: Backdrop slot renders strictly behind chrome.
+        // Layer 0 (`Z_BACKDROP`): Custom Backdrop slot + living pixel biome backdrop (Fun ONLY).
         if let Some(backdrop) =
             self.slots[MuxSlotId::Backdrop as usize].sync_frame(now_ms, theme.mode)?
         {
             scene.quads.extend(backdrop.quads);
             scene.sprites.extend(backdrop.sprites);
         }
+        if is_fun {
+            biome_art::append_biome_backdrop(
+                &mut scene,
+                &theme.palette_id,
+                f64::from(logical_width),
+                f64::from(logical_height),
+                now_ms,
+                reduce,
+            );
+        }
 
-        // Layer 1: Primary Variant #16 panes (with real 512x256 PNG-32 buddy frame in Fun mode).
-        let buddy_sprite = self.active_buddy_sprite(theme.mode, now_ms);
+        // Layer 1 (`Z_PANEL`): Primary Variant #16 panes.
         self.append_primary_panes(
             logical_width,
             logical_height,
             &theme,
-            buddy_sprite.as_ref(),
+            now_ms,
             &mut scene,
             &mut hit_rects,
         );
 
-        // Layer 2: Chrome & Habitat slots (e.g. live SHM minigame frames) beneath modals.
+        // Layer 2 (`Z_CHROME_ORNAMENT`): Chrome & Habitat slots + Fun-mode biome frame ornaments.
         for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
             if let Some(desc) = slot.sync_frame(now_ms, theme.mode)? {
                 let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
@@ -1405,17 +3713,43 @@ impl BoringShell {
                     && (!desc.sprites.is_empty()
                         || desc.quads.iter().any(|q| q.kind == "shm_quad"));
                 if replaces_buddy {
-                    // Prevent double-drawing a static left_rail buddy sprite underneath live SlotCanvas/SHM.
-                    scene.sprites.retain(|s| s.id != "habitat_buddy_sprite");
+                    // Prevent double-drawing left_rail buddy composite underneath live SlotCanvas/SHM.
+                    scene.sprites.retain(|s| {
+                        s.id != "habitat_buddy_sprite" && !s.id.starts_with("habitat_buddy_sprite_")
+                    });
                 }
                 scene.quads.extend(desc.quads);
                 scene.sprites.extend(desc.sprites);
             }
         }
+        if is_fun {
+            let layout =
+                compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+            let [tx, ty, tw, th] = layout.top_bar;
+            let [lx, ly, lw, lh] = layout.left_rail;
+            let [cx, cy, cw, ch] = layout.terminal;
+            let main_term = main_frame_rect(Rect::new(cx, cy, cw, ch));
+            let right_rect = layout
+                .right_panel
+                .map(|[rx, ry, rw, rh]| Rect::new(rx, ry, rw, rh));
+            biome_art::append_primary_frame_ornaments(
+                &mut scene,
+                &theme.palette_id,
+                PrimaryFrameRects::new(
+                    Rect::new(tx, ty, tw, th),
+                    Rect::new(lx, ly, lw, lh),
+                    main_term,
+                    right_rect,
+                ),
+                now_ms,
+                reduce,
+            );
+        }
 
-        // Layer 3: Popovers & centered modals strictly on top.
-        // Build overlays into a scratch layer first so primary-pane texts/sprites occluded by
-        // opaque modal/popover panels are pruned before flat-pass rasterization.
+        // Layer 3 (`Z_POPOVER` / `Z_MODAL_SCRIM` / `Z_MODAL` / `Z_MODAL_ORNAMENT`):
+        // Strict z_layer compositing in `raster.rs` guarantees Z_MODAL_SCRIM (40) & Z_MODAL (50)
+        // composite cleanly above Z_PANEL (10) & Z_CHROME_ORNAMENT (20) while letting dimmed
+        // terminal lines peek naturally around modal margins (matching prototype-16.html).
         let mut overlay_scene = RenderScene::new(
             logical_width,
             logical_height,
@@ -1424,31 +3758,16 @@ impl BoringShell {
             theme.skin.clone(),
             theme.mode,
         );
+        overlay_scene.frame_time_ms = now_ms;
         self.append_overlays_and_modals(
             logical_width,
             logical_height,
             &theme,
+            now_ms,
             &mut overlay_scene,
             &mut hit_rects,
         );
-        let occluders: Vec<[f64; 4]> = overlay_scene
-            .quads
-            .iter()
-            .filter(|q| matches!(q.kind.as_str(), "overlay" | "popover") && q.color.a >= 240)
-            .map(|q| [q.x, q.y, q.width, q.height])
-            .collect();
-        if !occluders.is_empty() {
-            scene.texts.retain(|t| {
-                !occluders
-                    .iter()
-                    .any(|o| rects_overlap([t.x, t.y, t.width, t.height], *o))
-            });
-            scene.sprites.retain(|s| {
-                !occluders
-                    .iter()
-                    .any(|o| rects_overlap([s.x, s.y, s.width, s.height], *o))
-            });
-        }
+        scene.glows.extend(overlay_scene.glows);
         scene.quads.extend(overlay_scene.quads);
         scene.sprites.extend(overlay_scene.sprites);
         scene.texts.extend(overlay_scene.texts);
@@ -1476,6 +3795,7 @@ impl BoringShell {
         let logical_h = req.height.unwrap_or(DEFAULT_CAPTURE_HEIGHT);
         let scale = req.scale.unwrap_or(DEFAULT_CAPTURE_SCALE);
         let now_ms = host.clock().now_ms();
+        let _ = self.poll_pending_chords(now_ms);
         let (scene, layout_rects) = self.build_scene(logical_w, logical_h, scale, now_ms)?;
         host.capture_scene(req, &scene, &layout_rects)
     }
@@ -1488,7 +3808,9 @@ impl BoringShell {
     ) -> Result<Vec<LayoutRect>, RenderError> {
         let (w, h) = window.logical_size();
         let scale = window.backing_scale();
-        let (scene, rects) = self.build_scene(w, h, scale, clock.now_ms())?;
+        let now_ms = clock.now_ms();
+        let _ = self.poll_pending_chords(now_ms);
+        let (scene, rects) = self.build_scene(w, h, scale, now_ms)?;
         window.present_scene(&scene)?;
         Ok(rects)
     }
@@ -1523,7 +3845,13 @@ impl BoringShell {
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
             let rects = self.build_hit_rects(logical_width, logical_height);
-            dispatched.push(self.dispatch_event(event, &rects, clock)?);
+            dispatched.push(self.dispatch_event(
+                event,
+                &rects,
+                clock,
+                logical_width,
+                logical_height,
+            )?);
         }
 
         Ok(ShellInjectOutcome {
@@ -1535,6 +3863,8 @@ impl BoringShell {
             command_palette_open: self.command_palette_open,
             helper_modal_open: self.helper_modal_open,
             session_picker_open: self.session_picker_open,
+            buddy_picker_open: self.buddy_picker_target.is_some(),
+            ticket_modal_open: self.right_panel.open_ticket_idx.is_some(),
             auth_popover_open: self.top_bar.auth_popover_open,
             right_panel_open: self.right_panel.is_open,
             hold_delete_triggered: self.hold_delete_triggered,
@@ -1546,6 +3876,8 @@ impl BoringShell {
         event: &InjectEvent,
         rects: &[LayoutRect],
         clock: &impl Clock,
+        logical_width: u32,
+        logical_height: u32,
     ) -> Result<DispatchedInput, RenderError> {
         event.validate()?;
         match event {
@@ -1582,12 +3914,13 @@ impl BoringShell {
                 let key_lower = key.to_ascii_lowercase();
                 let norm = normalize_mods(modifiers);
                 let now = clock.now_ms();
+                let _ = self.poll_pending_chords(now);
                 let is_double_chord_key = norm.iter().any(|m| m == "cmd")
                     && !norm.iter().any(|m| m == "shift")
                     && matches!(key_lower.as_str(), "k" | "n" | "m");
                 let action = if *count >= 2 && is_double_chord_key {
                     self.last_tap = None;
-                    self.pending_quick_session = None;
+                    self.pending_cmd_n_deadline = None;
                     self.apply_key_tap(&key_lower, &norm, true, now)
                 } else {
                     let mut last_action = String::new();
@@ -1619,6 +3952,7 @@ impl BoringShell {
                 duration_ms,
             } => {
                 clock.sleep(Duration::from_millis(*duration_ms));
+                let _ = self.poll_pending_chords(clock.now_ms());
                 let key_lower = key.to_ascii_lowercase();
                 if modifiers.is_empty()
                     && matches!(key_lower.as_str(), "escape" | "esc")
@@ -1639,7 +3973,12 @@ impl BoringShell {
                     "text:inline_edit".to_owned()
                 } else if self.command_palette_open {
                     self.command_palette_query.push_str(text);
+                    self.command_palette_selected_idx = 0;
+                    self.command_palette_scroll = 0;
                     "text:command_palette".to_owned()
+                } else if self.helper_modal_open {
+                    self.helper_draft.push_str(text);
+                    "text:helper_input".to_owned()
                 } else if self.settings.is_open {
                     self.settings.append_search_text(text);
                     "text:settings_search".to_owned()
@@ -1648,15 +3987,14 @@ impl BoringShell {
                     next.push_str(text);
                     self.monitor_wire.set_wire_filter(next);
                     "text:wire_filter".to_owned()
-                } else if self.terminal.is_attached()
-                    && self.focused_id.as_deref() != Some("terminal_composer")
-                {
+                } else if self.terminal.is_attached() && !self.terminal.composer_focused() {
                     self.terminal.scroll_to_bottom();
                     self.terminal
                         .send_input(text.as_bytes())
                         .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
                     "text:pty_stream".to_owned()
                 } else {
+                    self.terminal.set_composer_focused(true);
                     self.terminal.push_composer_text(text);
                     "text:composer".to_owned()
                 };
@@ -1675,19 +4013,68 @@ impl BoringShell {
                 target_id,
             } => {
                 let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
-                let pt =
-                    InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
-                let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
+                let refreshed_rects;
+                let active_rects = if let Some(ref tid) = resolved_tid {
+                    if tid.starts_with("folder_delete_") && !rects.iter().any(|r| r.id == *tid) {
+                        self.hovered_id = Some(tid.clone());
+                        refreshed_rects = self.build_hit_rects(logical_width, logical_height);
+                        &refreshed_rects[..]
+                    } else {
+                        rects
+                    }
+                } else {
+                    rects
+                };
+                let pt = InputInjector::resolve_target_point(
+                    active_rects,
+                    *x,
+                    *y,
+                    resolved_tid.as_deref(),
+                )?;
+                let hit = hit_test_interactive(active_rects, pt.0, pt.1).map(|r| r.id.clone());
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
+                let now = clock.now_ms();
+                let _ = self.poll_pending_chords(now);
                 let mut action = format!("pointer_click:x{count}");
                 if is_primary {
+                    // Mouse click clears keyboard panel focus ring per Variant #16 spec.
+                    self.focused_panel = None;
                     self.focused_id.clone_from(&hit);
                     if let Some(ref target) = hit {
-                        action = self.apply_pointer_click(target, *count, clock.now_ms());
+                        if !is_popover_target(target) {
+                            self.top_bar.close_popovers();
+                        }
+                        let effective_count = if *count >= 2 {
+                            *count
+                        } else if matches!(target.as_str(), "keycap_k" | "keycap_n" | "keycap_m") {
+                            let rapid = self.last_click_tap.as_ref().is_some_and(|(lt, lts)| {
+                                lt == target && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
+                            });
+                            if rapid {
+                                self.last_click_tap = None;
+                                2
+                            } else {
+                                self.last_click_tap = Some((target.clone(), now));
+                                1
+                            }
+                        } else {
+                            self.last_click_tap = None;
+                            1
+                        };
+                        action = self.apply_pointer_click(
+                            target,
+                            effective_count,
+                            pt,
+                            logical_width,
+                            logical_height,
+                            now,
+                        );
+                    } else {
+                        self.top_bar.close_popovers();
                     }
                 }
                 Ok(DispatchedInput {
-                    timestamp_ms: clock.now_ms(),
+                    timestamp_ms: now,
                     action,
                     hit_target_id: hit,
                     point: Some(pt),
@@ -1705,6 +4092,7 @@ impl BoringShell {
                     InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
                 clock.sleep(Duration::from_millis(*duration_ms));
+                let _ = self.poll_pending_chords(clock.now_ms());
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
                 if is_primary && *duration_ms >= HOLD_DELETE_THRESHOLD_MS {
                     if let Some(ref tid) = hit {
@@ -1715,6 +4103,7 @@ impl BoringShell {
                             let was_active = self.left_rail.active_session_id() == sid;
                             if self.left_rail.delete_session(sid) {
                                 self.hold_delete_triggered = true;
+                                self.session_terminals.remove(sid);
                                 if was_active {
                                     self.terminal.detach_stream();
                                 }
@@ -1732,8 +4121,11 @@ impl BoringShell {
             }
             InjectEvent::AdvanceMs { ms } => {
                 clock.sleep(Duration::from_millis(*ms));
+                let now = clock.now_ms();
+                let _ = self.poll_pending_chords(now);
+                let _ = self.tick_animations(now);
                 Ok(DispatchedInput {
-                    timestamp_ms: clock.now_ms(),
+                    timestamp_ms: now,
                     action: format!("advance_ms:{ms}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
@@ -1746,7 +4138,13 @@ impl BoringShell {
                 let pt =
                     InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
+                self.focused_panel = None;
                 self.focused_id.clone_from(&hit);
+                if let Some(ref tid) = hit {
+                    if let Some(sid) = tid.strip_prefix("session_tile_") {
+                        let _ = self.left_rail.begin_session_drag(sid);
+                    }
+                }
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "pointer_down".into(),
@@ -1754,8 +4152,28 @@ impl BoringShell {
                     point: Some(pt),
                 })
             }
-            InjectEvent::PointerMove { x, y } | InjectEvent::PointerUp { x, y, .. } => {
+            InjectEvent::PointerMove { x, y } => {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
+                self.hovered_id.clone_from(&hit);
+                self.right_panel.hovered_id.clone_from(&hit);
+                if self.command_palette_open {
+                    if let Some(action_id) = hit
+                        .as_deref()
+                        .and_then(|h| h.strip_prefix("cmd_palette_item_"))
+                    {
+                        let items = self.filtered_command_palette_items();
+                        if let Some(idx) = items.iter().position(|it| it.id == action_id) {
+                            self.command_palette_selected_idx = idx;
+                        }
+                    }
+                }
+                if self.left_rail.dragged_session_id().is_some() {
+                    let drop_folder = hit.as_deref().and_then(|h| {
+                        h.strip_prefix("folder_hdr_")
+                            .or_else(|| h.strip_prefix("folder_empty_"))
+                    });
+                    self.left_rail.set_drop_target_folder(drop_folder);
+                }
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: "pointer_motion".into(),
@@ -1763,10 +4181,46 @@ impl BoringShell {
                     point: Some((*x, *y)),
                 })
             }
+            InjectEvent::PointerUp { x, y, .. } => {
+                let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
+                let mut action = "pointer_up".to_owned();
+                if self.left_rail.dragged_session_id().is_some() {
+                    let drop_folder = hit
+                        .as_deref()
+                        .and_then(|h| {
+                            h.strip_prefix("folder_hdr_")
+                                .or_else(|| h.strip_prefix("folder_empty_"))
+                        })
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            hit.as_deref()
+                                .and_then(|h| h.strip_prefix("session_tile_"))
+                                .and_then(|sid| {
+                                    self.left_rail
+                                        .sessions()
+                                        .iter()
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.folder.clone())
+                                })
+                        });
+                    if let Some(folder) = drop_folder {
+                        if self.left_rail.complete_session_drag(&folder) {
+                            action = format!("drag_session->folder:{folder}");
+                        }
+                    } else {
+                        self.left_rail.cancel_session_drag();
+                    }
+                }
+                Ok(DispatchedInput {
+                    timestamp_ms: clock.now_ms(),
+                    action,
+                    hit_target_id: hit,
+                    point: Some((*x, *y)),
+                })
+            }
             InjectEvent::Scroll { x, y, dy, .. } => {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 if dy.is_finite() && *dy != 0.0 {
-                    // Positive `dy` scrolls up into scrollback; negative scrolls down toward live bottom.
                     let lines = if dy.abs() >= 1.0 {
                         dy.round().clamp(-24.0, 24.0) as isize
                     } else if *dy > 0.0 {
@@ -1774,7 +4228,23 @@ impl BoringShell {
                     } else {
                         -1
                     };
-                    self.scroll_terminal(lines);
+                    if self.command_palette_open {
+                        let max_scroll = self
+                            .filtered_command_palette_items()
+                            .len()
+                            .saturating_sub(1);
+                        if lines > 0 {
+                            self.command_palette_scroll =
+                                self.command_palette_scroll.saturating_sub(1);
+                        } else {
+                            self.command_palette_scroll =
+                                (self.command_palette_scroll + 1).min(max_scroll);
+                        }
+                    } else if self.settings.is_open {
+                        self.settings.scroll_by(-lines.signum());
+                    } else {
+                        self.scroll_terminal(lines);
+                    }
                 }
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
@@ -1843,33 +4313,212 @@ impl BoringShell {
         self.settings.close();
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.command_palette_selected_idx = 0;
+        self.command_palette_scroll = 0;
         self.helper_modal_open = false;
         self.session_picker_open = false;
+        self.buddy_picker_target = None;
+        self.right_panel.close_ticket();
         self.monitor_wire.close();
     }
 
     fn sync_terminal_session(&mut self) {
         let active = self.left_rail.active_session_id().to_owned();
-        if !active.is_empty() && self.terminal.session_id() != active {
-            self.terminal.set_session_id(active.clone());
-            if self.terminal.is_attached() {
-                self.pending_pty_actions
-                    .push(PtyShellAction::ReconnectActive { session_id: active });
-            }
+        if active.is_empty() {
+            return;
         }
+        let active_meta = self.left_rail.active_session().cloned();
+        if self.terminal.session_id() == active {
+            if let Some(ref s) = active_meta {
+                self.terminal.set_session_name(s.name.clone());
+                self.terminal.set_link_state(s.link_state);
+            }
+            return;
+        }
+
+        let cols = self.terminal.screen().cols();
+        let rows = self.terminal.screen().rows();
+        let host_tele = *self.terminal.telemetry();
+        let prev_id = self.terminal.session_id().to_owned();
+
+        let next_term = if let Some(mut cached) = self.session_terminals.remove(&active) {
+            let _ = cached.resize(cols, rows);
+            let mut t = *cached.telemetry();
+            t.cpu_pct = host_tele.cpu_pct;
+            t.ram_pct = host_tele.ram_pct;
+            t.ssd_pct = host_tele.ssd_pct;
+            cached.set_telemetry(t);
+            cached
+        } else {
+            let mut fresh = PtyStreamTerminal::new(&active, cols, rows)
+                .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(&active));
+            fresh.set_telemetry(TelemetryStripData {
+                ctx_pct: active_meta.as_ref().and_then(|s| s.ctx_pct),
+                five_h_pct: active_meta
+                    .as_ref()
+                    .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
+                    .map(|_| host_tele.five_h_pct.unwrap_or(28)),
+                seven_d_pct: active_meta
+                    .as_ref()
+                    .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
+                    .map(|_| host_tele.seven_d_pct.unwrap_or(46)),
+                cpu_pct: host_tele.cpu_pct,
+                ram_pct: host_tele.ram_pct,
+                ssd_pct: host_tele.ssd_pct,
+                link_offline: false,
+            });
+            fresh
+        };
+
+        let prev_term = std::mem::replace(&mut self.terminal, next_term);
+        if !prev_id.is_empty() {
+            self.session_terminals.insert(prev_id, prev_term);
+        }
+        if let Some(ref s) = active_meta {
+            self.terminal.set_session_name(s.name.clone());
+            self.terminal.set_link_state(s.link_state);
+        }
+        if self.live_pty_enabled && !self.terminal.is_attached() {
+            self.pending_pty_actions
+                .push(PtyShellAction::ReconnectActive { session_id: active });
+        }
+    }
+
+    fn spawn_quick_session(&mut self, now_ms: u64) -> String {
+        let id = self.left_rail.create_quick_session(None);
+        self.sync_terminal_session();
+        self.pending_pty_actions
+            .push(PtyShellAction::CreateSession {
+                session_id: id.clone(),
+                title: id.clone(),
+                cols: self.terminal.screen().cols(),
+                rows: self.terminal.screen().rows(),
+            });
+        self.monitor_wire.record_wire_frame(
+            now_ms,
+            "owo-mux",
+            "owod",
+            "service.call",
+            68,
+            96,
+            json!({ "service_id": "ptyd", "action": "session_create", "session": id }),
+        );
+        id
+    }
+
+    fn open_core_v2_session(&mut self, template_id: &str, now_ms: u64) -> String {
+        self.session_picker_open = false;
+        let Some(tpl) = CORE_V2_SESSIONS.iter().find(|t| t.id == template_id) else {
+            return format!("session_picker:unknown:{template_id}");
+        };
+        if self.left_rail.select_session(tpl.id) {
+            self.sync_terminal_session();
+            return format!("session_picker:focus:{}", tpl.id);
+        }
+
+        let mut folders = self.left_rail.folders().to_vec();
+        if !folders.iter().any(|f| f.name == tpl.folder) {
+            folders.push(FolderGroup {
+                name: tpl.folder.to_owned(),
+                collapsed: false,
+            });
+        }
+        let mut sessions = self.left_rail.sessions().to_vec();
+        sessions.push(SessionItem {
+            id: tpl.id.to_owned(),
+            name: tpl.name.to_owned(),
+            folder: tpl.folder.to_owned(),
+            host: tpl.host.to_owned(),
+            workspace: tpl.workspace.to_owned(),
+            agent_type: tpl.agent_type.to_owned(),
+            kind: tpl.kind,
+            status: SessionStatus::Running,
+            link_state: SessionLinkState::Connected,
+            disconnected: false,
+            ctx_pct: tpl.default_ctx,
+            buddy_id: tpl.buddy_id.to_owned(),
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+        });
+        self.left_rail
+            .replace_sessions(folders, sessions, Some(tpl.id));
+        self.sync_terminal_session();
+        self.pending_pty_actions
+            .push(PtyShellAction::CreateSession {
+                session_id: tpl.id.to_owned(),
+                title: tpl.name.to_owned(),
+                cols: self.terminal.screen().cols(),
+                rows: self.terminal.screen().rows(),
+            });
+        self.monitor_wire.record_wire_frame(
+            now_ms,
+            "owo-mux",
+            "owod",
+            "service.call",
+            64,
+            96,
+            json!({ "service_id": "ptyd", "action": "session_create", "session": tpl.id }),
+        );
+        format!("session_picker:spawn:{}", tpl.id)
     }
 
     fn execute_command_palette_action(&mut self, action_id: &str, now_ms: u64) -> String {
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.command_palette_selected_idx = 0;
+        self.command_palette_scroll = 0;
         match action_id {
-            "new_session" => self.apply_key_tap("n", &["cmd".into()], false, now_ms),
+            "new_session" => {
+                let id = self.spawn_quick_session(now_ms);
+                format!("cmd_palette:new_session:{id}")
+            }
+            "new_folder" => self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms),
+            "rename_session" => {
+                let sid = self.left_rail.active_session_id().to_owned();
+                let _ = self.left_rail.start_rename_session(&sid);
+                format!("cmd_palette:rename_session:{sid}")
+            }
+            "rename_folder" => {
+                if let Some(folder) = self.left_rail.active_session().map(|s| s.folder.clone()) {
+                    let _ = self.left_rail.start_rename_folder(&folder);
+                    return format!("cmd_palette:rename_folder:{folder}");
+                }
+                "cmd_palette:rename_folder:none".to_owned()
+            }
             "toggle_right_panel" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
+            "right_tab_speak" => {
+                self.right_panel.is_open = true;
+                self.right_panel.set_tab(RightPanelTab::Speak);
+                "cmd_palette:right_tab_speak".to_owned()
+            }
+            "right_tab_files" => {
+                self.right_panel.is_open = true;
+                self.right_panel.set_tab(RightPanelTab::Files);
+                "cmd_palette:right_tab_files".to_owned()
+            }
             "open_monitor" => self.apply_key_tap("m", &["cmd".into()], false, now_ms),
             "open_wire" => self.apply_key_tap("m", &["cmd".into()], true, now_ms),
-            "open_auth" => self.apply_key_tap("u", &["cmd".into()], false, now_ms),
+            "open_auth" => {
+                self.close_all_overlays();
+                self.top_bar.auth_popover_open = true;
+                "cmd_palette:open_auth".to_owned()
+            }
             "open_settings" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "open_session_picker" => self.apply_key_tap("p", &["cmd".into()], false, now_ms),
+            "open_helper" => {
+                self.close_all_overlays();
+                self.helper_modal_open = true;
+                "cmd_palette:open_helper".to_owned()
+            }
+            "open_buddy_customizer" => {
+                self.open_buddy_picker_for_active(BuddyPickerTab::Buddy);
+                "cmd_palette:open_buddy_customizer".to_owned()
+            }
+            "cycle_biome" => {
+                let next = self.step_palette(1);
+                self.record_palette_or_biome_in_settings(now_ms);
+                format!("cmd_palette:cycle_biome:{next}")
+            }
             "toggle_display_mode" => {
                 self.apply_key_tap("f", &["cmd".into(), "shift".into()], false, now_ms)
             }
@@ -1888,7 +4537,11 @@ impl BoringShell {
         let has_shift = mods.iter().any(|m| m == "shift");
         let has_ctrl = mods.iter().any(|m| m == "ctrl" || m == "control");
         if !(has_cmd && key == "n" && !has_shift) {
-            self.pending_quick_session = None;
+            if let Some(deadline) = self.pending_cmd_n_deadline.take() {
+                if now_ms >= deadline {
+                    let _ = self.spawn_quick_session(now_ms);
+                }
+            }
         }
 
         if has_cmd {
@@ -1909,85 +4562,104 @@ impl BoringShell {
                 "n" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdN);
                     if is_double {
-                        if let Some((created_id, prev_active)) = self.pending_quick_session.take() {
-                            let _ = self.left_rail.delete_session(&created_id);
-                            let _ = self.left_rail.select_session(&prev_active);
-                            self.sync_terminal_session();
-                            self.pending_pty_actions.retain(|a| {
-                                !matches!(a, PtyShellAction::CreateSession { session_id, .. } if session_id == &created_id)
-                            });
-                        }
-                        self.session_picker_open = !self.session_picker_open;
+                        // Cancel deferred tap-1 cleanly (zero orphan session / zero stray PTY!).
+                        self.pending_cmd_n_deadline = None;
+                        let was_open = self.session_picker_open;
+                        self.close_all_overlays();
+                        self.session_picker_open = !was_open;
+                        self.session_picker_idx = 0;
                         return format!("chord:cmd+nx2->picker:{}", self.session_picker_open);
                     }
-                    let prev_active = self.left_rail.active_session_id().to_owned();
-                    let id = self.left_rail.create_quick_session(None);
-                    self.pending_quick_session = Some((id.clone(), prev_active));
-                    self.sync_terminal_session();
-                    self.pending_pty_actions
-                        .push(PtyShellAction::CreateSession {
-                            session_id: id.clone(),
-                            title: id.clone(),
-                            cols: self.terminal.screen().cols(),
-                            rows: self.terminal.screen().rows(),
-                        });
-                    self.monitor_wire.record_wire_frame(
-                        now_ms,
-                        "owo-mux",
-                        "owod",
-                        "service.call",
-                        68,
-                        96,
-                        json!({ "service_id": "ptyd", "action": "session_create", "session": id }),
-                    );
-                    return format!("chord:cmd+n->session:{id}");
+                    if self.session_picker_open {
+                        self.session_picker_open = false;
+                        self.pending_cmd_n_deadline = None;
+                        return "chord:cmd+n->picker_close".to_owned();
+                    }
+                    // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (260ms).
+                    self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
+                    return "chord:cmd+n->pending_260ms".to_owned();
                 }
                 "k" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdK);
                     if is_double {
-                        self.command_palette_open = false;
-                        self.command_palette_query.clear();
-                        self.helper_modal_open = !self.helper_modal_open;
+                        let was_helper = self.helper_modal_open;
+                        self.close_all_overlays();
+                        self.helper_modal_open = !was_helper;
                         return format!("chord:cmd+kx2->helper:{}", self.helper_modal_open);
                     }
-                    self.command_palette_open = !self.command_palette_open;
-                    if !self.command_palette_open {
-                        self.command_palette_query.clear();
+                    if self.helper_modal_open {
+                        self.helper_modal_open = false;
+                        return "chord:cmd+k->helper_close".to_owned();
                     }
+                    let was_open = self.command_palette_open;
+                    self.close_all_overlays();
+                    self.command_palette_open = !was_open;
                     return format!("chord:cmd+k->palette:{}", self.command_palette_open);
                 }
                 "?" | "/" if has_shift => {
-                    self.helper_modal_open = !self.helper_modal_open;
+                    let was = self.helper_modal_open;
+                    self.close_all_overlays();
+                    self.helper_modal_open = !was;
                     return format!("chord:cmd+?->helper:{}", self.helper_modal_open);
                 }
                 "p" => {
-                    self.session_picker_open = !self.session_picker_open;
+                    let was = self.session_picker_open;
+                    self.close_all_overlays();
+                    self.session_picker_open = !was;
+                    self.session_picker_idx = 0;
                     return format!("chord:cmd+p->picker:{}", self.session_picker_open);
                 }
                 "m" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdM);
-                    let next = self.monitor_wire.on_cmd_m(is_double);
+                    if is_double {
+                        let was_wire = self.monitor_wire.mode() == MonitorOverlay::WireInspector;
+                        self.close_all_overlays();
+                        if !was_wire {
+                            let _ = self.monitor_wire.on_cmd_m(true);
+                        }
+                        return format!("chord:cmd+m->mode:{:?}", self.monitor_wire.mode());
+                    }
+                    if self.monitor_wire.mode() != MonitorOverlay::Closed {
+                        self.monitor_wire.close();
+                        return "chord:cmd+m->mode:Closed".to_owned();
+                    }
+                    self.close_all_overlays();
+                    let next = self.monitor_wire.on_cmd_m(false);
                     return format!("chord:cmd+m->mode:{next:?}");
                 }
                 "u" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdU);
-                    self.top_bar.toggle_auth_popover();
+                    let was = self.top_bar.auth_popover_open;
+                    self.close_all_overlays();
+                    self.top_bar.auth_popover_open = !was;
                     return format!("chord:cmd+u->auth:{}", self.top_bar.auth_popover_open);
                 }
                 "/" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdSlash);
-                    self.settings.toggle_open();
+                    let was = self.settings.is_open;
+                    self.close_all_overlays();
+                    self.settings.is_open = !was;
                     return format!("chord:cmd+/->settings:{}", self.settings.is_open);
                 }
                 "b" | "\\" => {
                     self.left_rail.pressed_key = Some(KeybarKeyId::CmdB);
                     self.right_panel.toggle_open();
+                    if !self.right_panel.is_open
+                        && self.focused_panel == Some(PanelFocus::RightPanel)
+                    {
+                        self.focused_panel = Some(PanelFocus::Center);
+                    }
                     return format!("chord:cmd+b->right_panel:{}", self.right_panel.is_open);
                 }
                 "f" if has_shift => {
+                    self.top_bar.close_popovers();
                     let next = match self.effective_display_mode() {
-                        DisplayMode::Boring => self.set_display_mode(DisplayMode::Fun),
-                        DisplayMode::Fun => self.set_display_mode(DisplayMode::Boring),
+                        DisplayMode::Boring => {
+                            self.set_display_mode_recorded(DisplayMode::Fun, now_ms)
+                        }
+                        DisplayMode::Fun => {
+                            self.set_display_mode_recorded(DisplayMode::Boring, now_ms)
+                        }
                     };
                     return format!("chord:cmd+shift+f->mode:{next:?}");
                 }
@@ -2004,6 +4676,27 @@ impl BoringShell {
                         json!({ "service_id": "ptyd", "action": "session_refresh", "session": sid }),
                     );
                     return "chord:cmd+r->refresh".to_owned();
+                }
+                "arrowleft" | "left" => {
+                    self.focused_panel = Some(match self.focused_panel {
+                        Some(PanelFocus::RightPanel) => PanelFocus::Center,
+                        Some(PanelFocus::Center) => PanelFocus::LeftRail,
+                        Some(PanelFocus::LeftRail) | None => PanelFocus::LeftRail,
+                    });
+                    return format!("chord:cmd+left->focus:{:?}", self.focused_panel);
+                }
+                "arrowright" | "right" => {
+                    self.focused_panel = Some(match self.focused_panel {
+                        Some(PanelFocus::LeftRail) => PanelFocus::Center,
+                        Some(PanelFocus::Center) if self.right_panel.is_open => {
+                            PanelFocus::RightPanel
+                        }
+                        Some(PanelFocus::Center) => PanelFocus::Center,
+                        Some(PanelFocus::RightPanel) => PanelFocus::RightPanel,
+                        None if self.right_panel.is_open => PanelFocus::RightPanel,
+                        None => PanelFocus::Center,
+                    });
+                    return format!("chord:cmd+right->focus:{:?}", self.focused_panel);
                 }
                 "arrowup" | "up" => {
                     if self.left_rail.cycle_session(-1).is_some() {
@@ -2060,10 +4753,15 @@ impl BoringShell {
                         || self.command_palette_open
                         || self.helper_modal_open
                         || self.session_picker_open
+                        || self.buddy_picker_target.is_some()
+                        || self.right_panel.open_ticket_idx.is_some()
                         || self.monitor_wire.mode() != MonitorOverlay::Closed;
                     if had_overlay {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
+                    }
+                    if self.focused_panel.take().is_some() {
+                        return "key_tap:escape->clear_focus".to_owned();
                     }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(&[0x1b]);
@@ -2077,6 +4775,7 @@ impl BoringShell {
                             crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
                             crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
                         };
+                        self.sync_terminal_session();
                         self.monitor_wire.record_wire_frame(
                             now_ms,
                             "owo-mux",
@@ -2089,30 +4788,77 @@ impl BoringShell {
                         return "key_tap:enter->commit_rename".to_owned();
                     }
                     if self.command_palette_open {
-                        let q = self.command_palette_query.trim().to_ascii_lowercase();
-                        if let Some(top) = COMMAND_PALETTE_ENTRIES.iter().find(|e| {
-                            q.is_empty()
-                                || e.label.to_ascii_lowercase().contains(&q)
-                                || e.id.contains(&q)
-                        }) {
-                            return self.execute_command_palette_action(top.id, now_ms);
+                        let items = self.filtered_command_palette_items();
+                        if !items.is_empty() {
+                            let idx = self
+                                .command_palette_selected_idx
+                                .min(items.len().saturating_sub(1));
+                            let id = items[idx].id.clone();
+                            return self.execute_command_palette_action(&id, now_ms);
+                        }
+                        return "key_tap:enter->palette_empty".to_owned();
+                    }
+                    if self.helper_modal_open {
+                        if has_shift {
+                            self.helper_draft.push('\n');
+                            return "key_tap:shift+enter->helper_newline".to_owned();
+                        }
+                        let cmd = std::mem::take(&mut self.helper_draft);
+                        self.run_helper_command(&cmd, now_ms);
+                        return "key_tap:enter->helper_submit".to_owned();
+                    }
+                    if self.session_picker_open {
+                        let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
+                        let tpl_id = CORE_V2_SESSIONS[idx].id;
+                        return self.open_core_v2_session(tpl_id, now_ms);
+                    }
+                    if self.buddy_picker_target.is_some() {
+                        match self.buddy_picker_tab {
+                            BuddyPickerTab::Buddy => {
+                                let b = ALL_BUDDIES[self.buddy_picker_idx % ALL_BUDDIES.len()];
+                                self.apply_buddy_picker_selection(Some(b.id), None, None);
+                            }
+                            BuddyPickerTab::Hat => {
+                                let h = BuddyHat::ALL[self.buddy_picker_idx % BuddyHat::ALL.len()];
+                                self.apply_buddy_picker_selection(None, Some(h), None);
+                            }
+                            BuddyPickerTab::Accessory => {
+                                let a = BuddyAccessory::ALL
+                                    [self.buddy_picker_idx % BuddyAccessory::ALL.len()];
+                                self.apply_buddy_picker_selection(None, None, Some(a));
+                            }
+                        }
+                        self.buddy_picker_target = None;
+                        return "key_tap:enter->buddy_confirm".to_owned();
+                    }
+                    // Shift+Enter inserts a newline in multi-line composer!
+                    if has_shift
+                        && (self.terminal.composer_focused() || !self.terminal.is_attached())
+                    {
+                        self.terminal.set_composer_focused(true);
+                        self.terminal.composer_newline();
+                        return "key_tap:shift+enter->composer_newline".to_owned();
+                    }
+                    if self.terminal.composer_focused()
+                        || !self.terminal.composer_draft().is_empty()
+                    {
+                        if let Some(submitted) = self.terminal.composer_submit() {
+                            if self.terminal.is_attached() {
+                                self.terminal.scroll_to_bottom();
+                                self.write_pty_or_mark_offline(submitted.as_bytes());
+                                self.write_pty_or_mark_offline(b"\r");
+                                return "key_tap:enter->composer_to_pty".to_owned();
+                            }
+                            self.terminal
+                                .screen_mut()
+                                .feed_bytes(format!("$ {submitted}\r\n").as_bytes());
+                            return "key_tap:enter->composer_echo".to_owned();
                         }
                     }
                     if self.terminal.is_attached() {
                         self.terminal.scroll_to_bottom();
-                        let draft = self.terminal.take_composer_draft();
-                        if !draft.is_empty() {
-                            self.write_pty_or_mark_offline(draft.as_bytes());
-                        }
                         self.write_pty_or_mark_offline(b"\r");
                         return "key_tap:enter->pty".to_owned();
-                    }
-                    let draft = self.terminal.take_composer_draft();
-                    if !draft.is_empty() {
-                        self.terminal
-                            .screen_mut()
-                            .feed_bytes(format!("$ {draft}\r\n").as_bytes());
-                        return "key_tap:enter->composer_echo".to_owned();
                     }
                 }
                 "backspace" => {
@@ -2122,7 +4868,13 @@ impl BoringShell {
                     }
                     if self.command_palette_open {
                         self.command_palette_query.pop();
+                        self.command_palette_selected_idx = 0;
+                        self.command_palette_scroll = 0;
                         return "key_tap:backspace->command_palette".to_owned();
+                    }
+                    if self.helper_modal_open {
+                        self.helper_draft.pop();
+                        return "key_tap:backspace->helper_input".to_owned();
                     }
                     if self.settings.is_open {
                         self.settings.backspace_search();
@@ -2132,42 +4884,135 @@ impl BoringShell {
                         self.monitor_wire.pop_wire_filter_char();
                         return "key_tap:backspace->wire_filter".to_owned();
                     }
-                    if self.terminal.is_attached()
-                        && self.focused_id.as_deref() != Some("terminal_composer")
-                    {
+                    if self.terminal.is_attached() && !self.terminal.composer_focused() {
                         self.terminal.scroll_to_bottom();
                         self.write_pty_or_mark_offline(&[0x7f]);
                         return "key_tap:backspace->pty".to_owned();
                     }
-                    self.terminal.pop_composer_char();
+                    self.terminal.composer_backspace();
                     return "key_tap:backspace->composer".to_owned();
                 }
                 "tab" => {
-                    if self.terminal.is_attached() {
+                    if self.buddy_picker_target.is_some() {
+                        self.buddy_picker_tab = match self.buddy_picker_tab {
+                            BuddyPickerTab::Buddy => BuddyPickerTab::Hat,
+                            BuddyPickerTab::Hat => BuddyPickerTab::Accessory,
+                            BuddyPickerTab::Accessory => BuddyPickerTab::Buddy,
+                        };
+                        self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                        return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
+                    }
+                    if self.terminal.is_attached() && !self.terminal.composer_focused() {
                         self.terminal.scroll_to_bottom();
                         self.write_pty_or_mark_offline(b"\t");
                         return "key_tap:tab->pty".to_owned();
                     }
+                    if self.terminal.composer_focused() {
+                        self.terminal.composer_insert_tab();
+                        return "key_tap:tab->composer".to_owned();
+                    }
                 }
                 "arrowup" | "up" => {
+                    if self.command_palette_open {
+                        let len = self.filtered_command_palette_items().len();
+                        if len > 0 {
+                            self.command_palette_selected_idx =
+                                (self.command_palette_selected_idx + len - 1) % len;
+                            if self.command_palette_selected_idx < self.command_palette_scroll {
+                                self.command_palette_scroll = self.command_palette_selected_idx;
+                            }
+                        }
+                        return "key_tap:up->palette".to_owned();
+                    }
+                    if self.session_picker_open {
+                        let len = CORE_V2_SESSIONS.len();
+                        self.session_picker_idx = (self.session_picker_idx + len - 3) % len;
+                        return "key_tap:up->session_picker".to_owned();
+                    }
+                    if self.buddy_picker_target.is_some() {
+                        let len = self.buddy_picker_tab_len();
+                        self.buddy_picker_idx = (self.buddy_picker_idx + len - 4.min(len)) % len;
+                        return "key_tap:up->buddy_picker".to_owned();
+                    }
+                    if self.terminal.composer_focused() {
+                        let _ = self.terminal.composer_history_prev();
+                        return "key_tap:up->composer_history".to_owned();
+                    }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(b"\x1b[A");
                         return "key_tap:up->pty".to_owned();
                     }
                 }
                 "arrowdown" | "down" => {
+                    if self.command_palette_open {
+                        let len = self.filtered_command_palette_items().len();
+                        if len > 0 {
+                            self.command_palette_selected_idx =
+                                (self.command_palette_selected_idx + 1) % len;
+                            if self.command_palette_selected_idx >= self.command_palette_scroll + 8
+                            {
+                                self.command_palette_scroll =
+                                    self.command_palette_selected_idx.saturating_sub(7);
+                            } else if self.command_palette_selected_idx == 0 {
+                                self.command_palette_scroll = 0;
+                            }
+                        }
+                        return "key_tap:down->palette".to_owned();
+                    }
+                    if self.session_picker_open {
+                        let len = CORE_V2_SESSIONS.len();
+                        self.session_picker_idx = (self.session_picker_idx + 3) % len;
+                        return "key_tap:down->session_picker".to_owned();
+                    }
+                    if self.buddy_picker_target.is_some() {
+                        let len = self.buddy_picker_tab_len();
+                        self.buddy_picker_idx = (self.buddy_picker_idx + 4) % len;
+                        return "key_tap:down->buddy_picker".to_owned();
+                    }
+                    if self.terminal.composer_focused() {
+                        let _ = self.terminal.composer_history_next();
+                        return "key_tap:down->composer_history".to_owned();
+                    }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(b"\x1b[B");
                         return "key_tap:down->pty".to_owned();
                     }
                 }
                 "arrowright" | "right" => {
+                    if self.session_picker_open {
+                        let len = CORE_V2_SESSIONS.len();
+                        self.session_picker_idx = (self.session_picker_idx + 1) % len;
+                        return "key_tap:right->session_picker".to_owned();
+                    }
+                    if self.buddy_picker_target.is_some() {
+                        let len = self.buddy_picker_tab_len();
+                        self.buddy_picker_idx = (self.buddy_picker_idx + 1) % len;
+                        return "key_tap:right->buddy_picker".to_owned();
+                    }
+                    if self.terminal.composer_focused() {
+                        self.terminal.composer_move_right();
+                        return "key_tap:right->composer".to_owned();
+                    }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(b"\x1b[C");
                         return "key_tap:right->pty".to_owned();
                     }
                 }
                 "arrowleft" | "left" => {
+                    if self.session_picker_open {
+                        let len = CORE_V2_SESSIONS.len();
+                        self.session_picker_idx = (self.session_picker_idx + len - 1) % len;
+                        return "key_tap:left->session_picker".to_owned();
+                    }
+                    if self.buddy_picker_target.is_some() {
+                        let len = self.buddy_picker_tab_len();
+                        self.buddy_picker_idx = (self.buddy_picker_idx + len - 1) % len;
+                        return "key_tap:left->buddy_picker".to_owned();
+                    }
+                    if self.terminal.composer_focused() {
+                        self.terminal.composer_move_left();
+                        return "key_tap:left->composer".to_owned();
+                    }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(b"\x1b[D");
                         return "key_tap:left->pty".to_owned();
@@ -2187,16 +5032,32 @@ impl BoringShell {
         format!("key_tap:{key}")
     }
 
-    fn apply_pointer_click(&mut self, target_id: &str, count: u8, now_ms: u64) -> String {
+    const fn buddy_picker_tab_len(&self) -> usize {
+        match self.buddy_picker_tab {
+            BuddyPickerTab::Buddy => ALL_BUDDIES.len(),
+            BuddyPickerTab::Hat => BuddyHat::ALL.len(),
+            BuddyPickerTab::Accessory => BuddyAccessory::ALL.len(),
+        }
+    }
+
+    fn apply_pointer_click(
+        &mut self,
+        target_id: &str,
+        count: u8,
+        pt: (f64, f64),
+        logical_width: u32,
+        logical_height: u32,
+        now_ms: u64,
+    ) -> String {
         match target_id {
-            "modal_scrim" => {
+            "modal_scrim" | "ticket_modal_scrim" => {
                 self.close_all_overlays();
                 "click:modal_scrim->close".to_owned()
             }
             "top_bar_brand" | "mux_badge" => {
                 let next = match self.effective_display_mode() {
-                    DisplayMode::Boring => self.set_display_mode(DisplayMode::Fun),
-                    DisplayMode::Fun => self.set_display_mode(DisplayMode::Boring),
+                    DisplayMode::Boring => self.set_display_mode_recorded(DisplayMode::Fun, now_ms),
+                    DisplayMode::Fun => self.set_display_mode_recorded(DisplayMode::Boring, now_ms),
                 };
                 format!("click:top_bar_brand->mode:{next:?}")
             }
@@ -2216,10 +5077,12 @@ impl BoringShell {
             }
             "top_bar_palette_prev" => {
                 let next = self.step_palette(-1);
+                self.record_palette_or_biome_in_settings(now_ms);
                 format!("click:top_bar_palette_prev->{next}")
             }
             "top_bar_palette_next" => {
                 let next = self.step_palette(1);
+                self.record_palette_or_biome_in_settings(now_ms);
                 format!("click:top_bar_palette_next->{next}")
             }
             "auth_handoff_confirm" => {
@@ -2257,24 +5120,116 @@ impl BoringShell {
                 format!("click:auth_action_expire:{active_id}")
             }
             "auth_action_configure" => {
-                self.top_bar.close_popovers();
+                self.close_all_overlays();
                 self.settings.is_open = true;
                 self.settings.select_category("auth");
                 "click:auth_action_configure->settings".to_owned()
             }
             "habitat_bubble" => {
-                if let Some(sid) = self
-                    .left_rail
-                    .sessions()
-                    .iter()
-                    .find(|s| s.status == SessionStatus::NeedsAttention)
-                    .map(|s| s.id.clone())
-                {
-                    let _ = self.left_rail.select_session(&sid);
+                if let Some(sid) = self.left_rail.habitat_click_bubble() {
                     self.sync_terminal_session();
                     return format!("click:habitat_bubble->session:{sid}");
                 }
                 "click:habitat_bubble".to_owned()
+            }
+            "habitat_buddy" => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    self.left_rail.habitat_click_buddy();
+                    return format!(
+                        "click:habitat_buddy->{}",
+                        self.left_rail.habitat().helper_buddy_id()
+                    );
+                }
+                "click:habitat_buddy".to_owned()
+            }
+            "habitat_stage" | "habitat_prop_left" | "habitat_prop_right" => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    let layout =
+                        compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+                    let local_x = (pt.0 - layout.habitat[0]).clamp(0.0, layout.habitat[2]);
+                    self.left_rail.habitat_click_ground(local_x);
+                    return format!("click:habitat_stage->walk:{local_x:.1}");
+                }
+                "click:habitat_stage".to_owned()
+            }
+            "helper_hallway_stage" => {
+                let modal_w = (f64::from(logical_width) * 0.92).min(600.0);
+                let mx = ((f64::from(logical_width) - modal_w) * 0.5).floor();
+                let frac = ((pt.0 - (mx + 2.0)) / (modal_w - 4.0)).clamp(0.08, 0.92);
+                self.helper_target_x = frac;
+                self.helper_facing_right = frac >= self.helper_walk_x;
+                self.helper_bubble_text = "walking over!".to_owned();
+                format!("click:helper_hallway->walk:{frac:.2}")
+            }
+            "helper_chip_status" => {
+                self.run_helper_command("/status", now_ms);
+                "click:helper_chip:/status".to_owned()
+            }
+            "helper_chip_tickets" => {
+                self.run_helper_command("/tickets", now_ms);
+                "click:helper_chip:/tickets".to_owned()
+            }
+            "helper_chip_biome" => {
+                self.run_helper_command("/biome", now_ms);
+                "click:helper_chip:/biome".to_owned()
+            }
+            "helper_chip_buddy" => {
+                self.run_helper_command("/buddy", now_ms);
+                "click:helper_chip:/buddy".to_owned()
+            }
+            "helper_chip_celebrate" | "buddy_anim_celebrate" => {
+                self.trigger_named_buddy_anim("celebrate", now_ms);
+                if self.helper_modal_open {
+                    self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> celebrate");
+                }
+                "click:anim:celebrate".to_owned()
+            }
+            "helper_chip_coffee_sip" | "buddy_anim_coffee_sip" => {
+                self.trigger_named_buddy_anim("coffee_sip", now_ms);
+                if self.helper_modal_open {
+                    self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
+                }
+                "click:anim:coffee_sip".to_owned()
+            }
+            "buddy_picker_close" => {
+                self.buddy_picker_target = None;
+                "click:buddy_picker_close".to_owned()
+            }
+            "buddy_tab_buddy" => {
+                self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                "click:buddy_tab:buddy".to_owned()
+            }
+            "buddy_tab_hat" => {
+                self.buddy_picker_tab = BuddyPickerTab::Hat;
+                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                "click:buddy_tab:hat".to_owned()
+            }
+            "buddy_tab_accessory" => {
+                self.buddy_picker_tab = BuddyPickerTab::Accessory;
+                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                "click:buddy_tab:accessory".to_owned()
+            }
+            "ticket_modal_close" => {
+                self.right_panel.close_ticket();
+                "click:ticket_modal_close".to_owned()
+            }
+            "ticket_modal_open_github" => {
+                if let Some(idx) = self.right_panel.open_ticket_idx {
+                    if let Some(t) = self.right_panel.tickets.get(idx) {
+                        self.monitor_wire.record_wire_frame(
+                            now_ms,
+                            "owo-mux",
+                            "owod",
+                            "ticket.open_url",
+                            18,
+                            64,
+                            json!({ "repo": t.repo, "id": t.id }),
+                        );
+                    }
+                }
+                self.right_panel.close_ticket();
+                "click:ticket_modal_open_github".to_owned()
             }
             "keycap_k" => self.apply_key_tap("k", &["cmd".into()], count >= 2, now_ms),
             "keycap_n" => self.apply_key_tap("n", &["cmd".into()], count >= 2, now_ms),
@@ -2298,8 +5253,12 @@ impl BoringShell {
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
             }
-            "terminal_viewport" | "terminal_pane" | "terminal_composer" => {
-                self.top_bar.close_popovers();
+            "terminal_composer" => {
+                self.terminal.set_composer_focused(true);
+                "click:terminal_composer".to_owned()
+            }
+            "terminal_viewport" | "terminal_pane" => {
+                self.terminal.set_composer_focused(false);
                 format!("click:{target_id}")
             }
             "right_tab_tickets" => {
@@ -2352,11 +5311,16 @@ impl BoringShell {
             }
             "settings_undo" | "settings_rollback" => {
                 let undone = self.settings.undo_last().is_some();
+                if undone {
+                    self.sync_shell_from_settings();
+                }
                 format!("click:{target_id}->undone:{undone}")
             }
             "cmd_palette_close" => {
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
+                self.command_palette_selected_idx = 0;
+                self.command_palette_scroll = 0;
                 "click:cmd_palette_close".to_owned()
             }
             "helper_modal_close" => {
@@ -2367,15 +5331,86 @@ impl BoringShell {
                 self.session_picker_open = false;
                 "click:session_picker_close".to_owned()
             }
+            "session_picker_new_folder" => {
+                self.session_picker_open = false;
+                self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms)
+            }
             "session_picker_new" => {
                 self.session_picker_open = false;
-                self.apply_key_tap("n", &["cmd".into()], false, now_ms)
+                let id = self.spawn_quick_session(now_ms);
+                format!("click:session_picker_new:{id}")
             }
             other => self.apply_prefixed_click(other, count, now_ms),
         }
     }
 
     fn apply_prefixed_click(&mut self, other: &str, count: u8, now_ms: u64) -> String {
+        // Unified Settings Wave 2D direct widgets (`settings_val_*`, `settings_toggle_*`,
+        // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`).
+        if other.starts_with("settings_") && self.settings.apply_click(other, now_ms) {
+            self.sync_shell_from_settings();
+            return format!("click:settings:{other}");
+        }
+
+        if let Some(sid) = other.strip_prefix("session_avatar_") {
+            if self.effective_display_mode() == DisplayMode::Fun {
+                self.close_all_overlays();
+                self.buddy_picker_target = Some(BuddyPickerTarget::Session(sid.to_owned()));
+                self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                return format!("click:session_avatar:{sid}->buddy_picker");
+            }
+        }
+        if let Some(sid) = other.strip_prefix("session_reconnect_") {
+            let folders = self.left_rail.folders().to_vec();
+            let mut sessions = self.left_rail.sessions().to_vec();
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == sid) {
+                s.disconnected = false;
+                s.link_state = SessionLinkState::Connected;
+                s.status = SessionStatus::Running;
+                self.left_rail
+                    .replace_sessions(folders, sessions, Some(sid));
+                self.sync_terminal_session();
+                if self.live_pty_enabled {
+                    self.pending_pty_actions
+                        .push(PtyShellAction::ReconnectActive {
+                            session_id: sid.to_owned(),
+                        });
+                }
+                return format!("click:session_reconnect:{sid}");
+            }
+        }
+        if let Some(bid) = other.strip_prefix("buddy_opt_") {
+            self.apply_buddy_picker_selection(Some(bid), None, None);
+            self.buddy_picker_idx = self.current_buddy_picker_active_index();
+            return format!("click:buddy_opt:{bid}");
+        }
+        if let Some(hid) = other.strip_prefix("buddy_hat_") {
+            let hat = BuddyHat::from_id(hid);
+            self.apply_buddy_picker_selection(None, Some(hat), None);
+            self.buddy_picker_idx = self.current_buddy_picker_active_index();
+            return format!("click:buddy_hat:{hid}");
+        }
+        if let Some(aid) = other.strip_prefix("buddy_acc_") {
+            let acc = BuddyAccessory::from_id(aid);
+            self.apply_buddy_picker_selection(None, None, Some(acc));
+            self.buddy_picker_idx = self.current_buddy_picker_active_index();
+            return format!("click:buddy_acc:{aid}");
+        }
+        if let Some(tpl_id) = other.strip_prefix("session_picker_core_") {
+            return self.open_core_v2_session(tpl_id, now_ms);
+        }
+        if let Some(slug) = other.strip_prefix("right_ticket_") {
+            if self.right_panel.open_ticket_by_id(slug) {
+                return format!("click:right_ticket:{slug}");
+            }
+        }
+        if let Some(idx_str) = other.strip_prefix("right_artifact_") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.right_panel.select_artifact(idx);
+                return format!("click:right_artifact:{idx}");
+            }
+        }
         if let Some(folder) = other
             .strip_prefix("folder_delete_")
             .or_else(|| other.strip_prefix("folder_del_"))
@@ -2461,47 +5496,174 @@ impl BoringShell {
                     let _ = self.select_fun_biome(opt_id);
                 }
             }
+            self.record_palette_or_biome_in_settings(now_ms);
             self.top_bar.palette_popover_open = false;
             return format!("click:palette_opt:{opt_id}");
-        }
-        if let Some(cat_id) = other.strip_prefix("settings_cat_") {
-            self.settings.select_category(cat_id);
-            return format!("click:settings_cat:{cat_id}");
         }
         if let Some(key) = other.strip_prefix("settings_row_") {
             if let Some(entry) = self.settings.entries().iter().find(|e| e.key == key) {
                 if let Some(cur) = entry.current_value.as_bool() {
                     let _ = self.settings.set_value(key, json!(!cur), now_ms);
+                    self.sync_shell_from_settings();
                     return format!("click:settings_toggle:{key}");
                 }
                 if key == "display.mode" {
                     let next = match self.effective_display_mode() {
-                        DisplayMode::Boring => self.set_display_mode(DisplayMode::Fun),
-                        DisplayMode::Fun => self.set_display_mode(DisplayMode::Boring),
+                        DisplayMode::Boring => {
+                            self.set_display_mode_recorded(DisplayMode::Fun, now_ms)
+                        }
+                        DisplayMode::Fun => {
+                            self.set_display_mode_recorded(DisplayMode::Boring, now_ms)
+                        }
                     };
-                    let _ = self.settings.set_value(key, json!(next.as_str()), now_ms);
                     return format!("click:settings_toggle:{key}->{}", next.as_str());
+                }
+                if key == "display.biome" {
+                    let _ = self.settings.cycle_biome(now_ms);
+                    self.sync_shell_from_settings();
+                    return format!("click:settings_cycle:{key}");
                 }
             }
         }
         if let Some(action_id) = other.strip_prefix("cmd_palette_item_") {
             return self.execute_command_palette_action(action_id, now_ms);
         }
-        if let Some(idx_str) = other.strip_prefix("right_speak_insert_") {
+        if let Some(idx_str) = other
+            .strip_prefix("speak_insert_")
+            .or_else(|| other.strip_prefix("right_speak_insert_"))
+        {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if let Some(dict) = self.right_panel.dictations.get(idx) {
                     let text = dict.text.clone();
-                    if self.terminal.is_attached() {
-                        self.write_pty_or_mark_offline(text.as_bytes());
-                    } else {
-                        self.terminal.push_composer_text(&text);
+                    if !self.terminal.composer_draft().is_empty() {
+                        self.terminal.push_composer_text("\n");
                     }
-                    return format!("click:right_speak_insert:{idx}");
+                    self.terminal.push_composer_text(&text);
+                    self.terminal.set_composer_focused(true);
+                    self.focused_id = Some("terminal_composer".to_owned());
+                    self.left_rail.habitat_mut().thought = "transcript inserted!".to_owned();
+                    return format!("click:speak_insert:{idx}");
                 }
             }
         }
         format!("click:{other}")
     }
+}
+
+fn is_popover_target(target_id: &str) -> bool {
+    matches!(
+        target_id,
+        "top_bar_auth"
+            | "auth_pill"
+            | "auth_popover"
+            | "auth_handoff_confirm"
+            | "auth_handoff_cancel"
+            | "auth_action_relogin"
+            | "auth_action_expire"
+            | "auth_action_configure"
+            | "top_bar_palette_picker"
+            | "palette_picker"
+            | "palette_popover"
+    ) || target_id.starts_with("auth_tab_")
+        || target_id.starts_with("auth_provider_")
+        || target_id.starts_with("auth_profile_")
+        || target_id.starts_with("palette_opt_")
+}
+
+fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
+    if theme.palette_id == "paper-light" {
+        ColorRgba::rgba(16, 24, 40, 82)
+    } else {
+        ColorRgba::rgba(4, 6, 10, 189)
+    }
+}
+
+fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
+    if theme.palette_id == "paper-light" {
+        theme.tokens.panel_2
+    } else {
+        ColorRgba::rgba(0, 0, 0, 96)
+    }
+}
+
+fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
+    if theme.palette_id == "paper-light" {
+        ColorRgba::rgb(255, 255, 255)
+    } else {
+        ColorRgba::rgb(11, 13, 18)
+    }
+}
+
+fn append_inset_focus_ring(
+    scene: &mut RenderScene,
+    id: &str,
+    rect: Rect,
+    color: ColorRgba,
+    z_layer: u8,
+) {
+    let t = 2.0;
+    if rect.width <= t * 2.0 || rect.height <= t * 2.0 {
+        return;
+    }
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id}_top"),
+            "decoration",
+            rect.x,
+            rect.y,
+            rect.width,
+            t,
+            color,
+        )
+        .with_z_layer(z_layer),
+    );
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id}_bot"),
+            "decoration",
+            rect.x,
+            rect.bottom() - t,
+            rect.width,
+            t,
+            color,
+        )
+        .with_z_layer(z_layer),
+    );
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id}_left"),
+            "decoration",
+            rect.x,
+            rect.y + t,
+            t,
+            rect.height - t * 2.0,
+            color,
+        )
+        .with_z_layer(z_layer),
+    );
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id}_right"),
+            "decoration",
+            rect.right() - t,
+            rect.y + t,
+            t,
+            rect.height - t * 2.0,
+            color,
+        )
+        .with_z_layer(z_layer),
+    );
+}
+
+fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
 }
 
 fn make_rect(id: &str, kind: &str, x: f64, y: f64, width: f64, height: f64) -> LayoutRect {
@@ -2516,15 +5678,18 @@ fn make_rect(id: &str, kind: &str, x: f64, y: f64, width: f64, height: f64) -> L
     }
 }
 
-fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
-}
-
 /// Normalizes exported `canonical_rects` so Boring and Fun modes remain 100% bit-for-bit identical (§3.4).
 fn normalize_canonical_rects(hit_rects: Vec<LayoutRect>) -> Vec<LayoutRect> {
     hit_rects
         .into_iter()
-        .filter(|r| r.id != "habitat_bubble" && r.id != "modal_scrim")
+        .filter(|r| {
+            r.id != "habitat_bubble"
+                && r.id != "habitat_buddy"
+                && r.id != "habitat_prop_left"
+                && r.id != "habitat_prop_right"
+                && !r.id.starts_with("session_avatar_")
+                && r.id != "modal_scrim"
+        })
         .map(|mut r| {
             if r.id == "habitat_stage" {
                 r.kind = Some("status_strip".to_owned());
