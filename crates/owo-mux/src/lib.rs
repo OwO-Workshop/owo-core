@@ -8,6 +8,7 @@ pub mod clock;
 pub mod frame_pacing;
 pub mod headless;
 pub mod left_rail;
+pub mod live_data;
 pub mod monitor_wire;
 pub mod mux_skin;
 pub mod palette;

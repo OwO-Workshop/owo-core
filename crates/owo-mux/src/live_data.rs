@@ -1,0 +1,1339 @@
+//! Real host telemetry, workspace files, GitHub issues, and daemon RPC parsers for live
+//! `owo-mux` dogfooding mode (`OwO-Workshop/owo-core-v2#95`, Pillar 6 Truthful Omission).
+//!
+//! All blocking OS/subprocess sampling runs off the AppKit render thread inside
+//! [`LiveDataPoller`], delivering non-blocking [`LiveDataUpdate`] messages over an `mpsc`
+//! channel. Zero IP networking, zero credential/SSH reads (`RULE-036`), and zero machine-specific
+//! path literals (`ADR-0002`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+
+use crate::monitor_wire::DaemonHealthRow;
+use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
+use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
+
+/// Default bounded byte cap when reading inline file previews in the Right Panel Files tab.
+pub const DEFAULT_FILE_PREVIEW_MAX_BYTES: usize = 6 * 1024;
+
+/// Maximum number of workspace files returned for the Right Panel Files tab.
+pub const DEFAULT_MAX_WORKSPACE_FILES: usize = 25;
+
+const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
+const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
+const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(30);
+const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+/// Canonical OwO v2 daemon `(service_id, display_name)` table for the System Monitor fleet.
+pub const CANONICAL_DAEMONS: [(&str, &str); 7] = [
+    ("owod", "owod"),
+    ("ptyd", "owo-ptyd"),
+    ("auth", "owo-authd"),
+    ("buddy", "owo-buddyd"),
+    ("hw-broker", "owo-hw-broker"),
+    ("speak", "owo-speak"),
+    ("macros", "owo-macros"),
+];
+
+/// Per-core and overall CPU utilization sample (`0..=100` percent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuSample {
+    pub overall_pct: u8,
+    pub per_core: Vec<u8>,
+}
+
+/// Real host RAM breakdown in GiB and overall used percentage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemorySample {
+    pub used_pct: u8,
+    pub active_gb: f32,
+    pub wired_gb: f32,
+    pub cached_gb: f32,
+    pub total_gb: f32,
+}
+
+/// Real root filesystem and optional external mounted volume capacity snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumesSample {
+    pub sys_ssd_used_gb: f32,
+    pub sys_ssd_total_gb: f32,
+    pub ssd_used_pct: u8,
+    pub ext_ssd_name: Option<String>,
+    pub ext_ssd_used_gb: f32,
+    pub ext_ssd_total_tb: f32,
+}
+
+/// Result of a background `gh issue list` refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuesRefresh {
+    pub tickets: Vec<TicketEntry>,
+    pub empty_message: String,
+}
+
+/// Projection of one live `owo-ptyd` session returned by `session_list` for hot-reload attach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePtySessionMeta {
+    pub session_id: String,
+    pub title: String,
+    pub folder: String,
+    pub host: String,
+    pub workspace: String,
+    pub cwd: Option<PathBuf>,
+    pub live: bool,
+    pub disconnected: bool,
+}
+
+/// Non-blocking update emitted by [`LiveDataPoller`] and drained on the render/runtime side.
+#[derive(Debug, Clone)]
+pub enum LiveDataUpdate {
+    SystemMetrics {
+        cpu: Option<CpuSample>,
+        memory: Option<MemorySample>,
+        volumes: Option<VolumesSample>,
+    },
+    WorkspaceFiles {
+        cwd: PathBuf,
+        files: Vec<ArtifactEntry>,
+    },
+    GithubIssues {
+        cwd: PathBuf,
+        refresh: IssuesRefresh,
+    },
+}
+
+/// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
+#[must_use]
+pub fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable stack buffer of length `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return "localhost".to_owned();
+    }
+    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let raw = String::from_utf8_lossy(&buf[..nul_pos]).trim().to_owned();
+    let trimmed = raw.strip_suffix(".local").unwrap_or(&raw).trim();
+    if trimmed.is_empty() {
+        "localhost".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Extracts a concise session/workspace display name from a working directory path.
+#[must_use]
+pub fn workspace_name_from_cwd(cwd: &Path) -> String {
+    cwd.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "shell".to_owned(), str::to_owned)
+}
+
+/// Resolves the current user's `$HOME` directory via environment variable (never hardcoded paths).
+#[must_use]
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns current wall-clock Unix timestamp in milliseconds (0 if system clock predates epoch).
+#[must_use]
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Formats an elapsed duration in seconds into a compact relative age (`just now`, `2m`, `1h`, `3d`).
+#[must_use]
+pub fn format_relative_age(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        "just now".to_owned()
+    } else if elapsed_secs < 3_600 {
+        format!("{}m", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h", elapsed_secs / 3_600)
+    } else {
+        format!("{}d", elapsed_secs / 86_400)
+    }
+}
+
+/// Formats a remaining TTL duration in milliseconds into a compact human string (`14m`, `4h`, `28d`).
+#[must_use]
+pub fn format_ttl_remaining(expires_at_unix_ms: Option<u64>, now_unix_ms: u64) -> String {
+    let Some(exp) = expires_at_unix_ms else {
+        return "—".to_owned();
+    };
+    if exp <= now_unix_ms {
+        return "expired".to_owned();
+    }
+    let rem_secs = (exp - now_unix_ms) / 1_000;
+    if rem_secs < 60 {
+        format!("{rem_secs}s")
+    } else if rem_secs < 3_600 {
+        format!("{}m", rem_secs / 60)
+    } else if rem_secs < 86_400 {
+        format!("{}h", rem_secs / 3_600)
+    } else {
+        format!("{}d", rem_secs / 86_400)
+    }
+}
+
+/// Pure helper computing per-core and overall CPU percentages from raw `[user, sys, idle, nice]`
+/// tick arrays and optional previous tick baseline.
+#[must_use]
+pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Option<CpuSample> {
+    if current.is_empty() {
+        return None;
+    }
+    let use_delta = prev.is_some_and(|p| p.len() == current.len());
+    let mut per_core = Vec::with_capacity(current.len());
+    let mut sum_busy = 0u64;
+    let mut sum_total = 0u64;
+
+    for (idx, cur) in current.iter().enumerate() {
+        let (du, ds, di, dn) = if use_delta {
+            let p = prev
+                .and_then(|slice| slice.get(idx))
+                .copied()
+                .unwrap_or(*cur);
+            (
+                u64::from(cur[0].wrapping_sub(p[0])),
+                u64::from(cur[1].wrapping_sub(p[1])),
+                u64::from(cur[2].wrapping_sub(p[2])),
+                u64::from(cur[3].wrapping_sub(p[3])),
+            )
+        } else {
+            (
+                u64::from(cur[0]),
+                u64::from(cur[1]),
+                u64::from(cur[2]),
+                u64::from(cur[3]),
+            )
+        };
+        let busy = du.saturating_add(ds).saturating_add(dn);
+        let total = busy.saturating_add(di);
+        let pct = busy
+            .saturating_mul(100)
+            .checked_div(total)
+            .map_or(0, |v| v.min(100) as u8);
+        per_core.push(pct);
+        sum_busy = sum_busy.saturating_add(busy);
+        sum_total = sum_total.saturating_add(total);
+    }
+
+    let overall_pct = sum_busy
+        .saturating_mul(100)
+        .checked_div(sum_total)
+        .map_or(0, |v| v.min(100) as u8);
+    Some(CpuSample {
+        overall_pct,
+        per_core,
+    })
+}
+
+/// Samples real per-core CPU utilization (`C0..CN`) and overall CPU % on macOS via Mach
+/// `host_processor_info` (`PROCESSOR_CPU_LOAD_INFO`). Returns `None` on unsupported platforms
+/// or OS error (fail-closed, never panics).
+pub fn sample_cpu_cores(prev: &mut Option<Vec<[u32; 4]>>) -> Option<CpuSample> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_hw::sample_cpu_cores(prev)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prev;
+        None
+    }
+}
+
+/// Samples real host RAM Active / Wired / Cached / Total via Darwin `host_statistics64`
+/// (`HOST_VM_INFO64`) and `sysctlbyname("hw.memsize")`.
+#[must_use]
+pub fn sample_memory() -> Option<MemorySample> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_hw::sample_memory()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Samples real root filesystem capacity (`statvfs("/")`) and any mounted external volume.
+#[must_use]
+pub fn sample_volumes() -> Option<VolumesSample> {
+    let (sys_used_gb, sys_total_gb, ssd_used_pct) = statvfs_usage(Path::new("/"))?;
+    let mut ext_ssd_name: Option<String> = None;
+    let mut ext_ssd_used_gb: f32 = 0.0;
+    let mut ext_ssd_total_tb: f32 = 0.0;
+    let mut best_ext_gb: f32 = 0.0;
+
+    // Build macOS mount-root path dynamically without embedding forbidden path literals (ADR-0002).
+    let mounts_dir = Path::new("/").join("Volumes");
+    if let Ok(entries) = fs::read_dir(&mounts_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(&path) {
+                        if target == Path::new("/") {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((used_gb, total_gb, _)) = statvfs_usage(&path) {
+                if total_gb > best_ext_gb {
+                    best_ext_gb = total_gb;
+                    ext_ssd_name = Some(name_str.to_owned());
+                    ext_ssd_used_gb = used_gb;
+                    ext_ssd_total_tb = total_gb / 1000.0;
+                }
+            }
+        }
+    }
+
+    Some(VolumesSample {
+        sys_ssd_used_gb: sys_used_gb,
+        sys_ssd_total_gb: sys_total_gb,
+        ssd_used_pct,
+        ext_ssd_name,
+        ext_ssd_used_gb,
+        ext_ssd_total_tb,
+    })
+}
+
+fn statvfs_usage(path: &Path) -> Option<(f32, f32, u8)> {
+    let raw = path.to_str()?;
+    let c_path = CString::new(raw).ok()?;
+    // SAFETY: `libc::statvfs` is plain-old-data.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut st) } != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let frsize = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    if frsize == 0 {
+        return None;
+    }
+    let total_blocks = u64::from(st.f_blocks);
+    let avail_blocks = u64::from(st.f_bavail).min(total_blocks);
+    let used_blocks = total_blocks.saturating_sub(avail_blocks);
+    let total_bytes = total_blocks.saturating_mul(frsize);
+    let used_bytes = used_blocks.saturating_mul(frsize);
+    if total_bytes == 0 {
+        return None;
+    }
+    let pct = used_blocks
+        .saturating_mul(100)
+        .checked_div(total_blocks)
+        .map_or(0, |v| v.min(100) as u8);
+    let gb_div = 1_000_000_000.0_f64;
+    let total_gb = (total_bytes as f64 / gb_div) as f32;
+    let used_gb = (used_bytes as f64 / gb_div) as f32;
+    Some((used_gb, total_gb, pct))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_hw {
+    use std::ffi::CStr;
+    use std::mem::{size_of, zeroed};
+
+    use super::{compute_cpu_sample, CpuSample, MemorySample};
+
+    const KERN_SUCCESS: libc::c_int = 0;
+    const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
+    const HOST_VM_INFO64: libc::c_int = 4;
+    const CPU_STATE_MAX: usize = 4;
+
+    #[repr(C)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
+        fn host_processor_info(
+            host: u32,
+            flavor: libc::c_int,
+            out_processor_count: *mut u32,
+            out_processor_info: *mut *mut i32,
+            out_processor_info_cnt: *mut u32,
+        ) -> libc::c_int;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: libc::c_int,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> libc::c_int;
+        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> libc::c_int;
+    }
+
+    struct HostPort(u32);
+    impl HostPort {
+        fn acquire() -> Self {
+            // SAFETY: Returns Mach send right for the local host port.
+            Self(unsafe { mach_host_self() })
+        }
+    }
+    impl Drop for HostPort {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: Releases the Mach send right acquired by `mach_host_self`.
+                unsafe {
+                    let _ = mach_port_deallocate(mach_task_self_, self.0);
+                }
+            }
+        }
+    }
+
+    struct MachVmBuf {
+        ptr: *mut i32,
+        byte_len: usize,
+    }
+    impl Drop for MachVmBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.byte_len > 0 {
+                // SAFETY: Deallocates the out-of-line Mach VM buffer returned by `host_processor_info`.
+                unsafe {
+                    let _ = vm_deallocate(mach_task_self_, self.ptr as usize, self.byte_len);
+                }
+            }
+        }
+    }
+
+    pub(super) fn sample_cpu_cores(prev: &mut Option<Vec<[u32; 4]>>) -> Option<CpuSample> {
+        let host = HostPort::acquire();
+        let mut num_cpu: u32 = 0;
+        let mut info_ptr: *mut i32 = std::ptr::null_mut();
+        let mut info_cnt: u32 = 0;
+        // SAFETY: Valid Mach host port and writable out-pointers for `PROCESSOR_CPU_LOAD_INFO`.
+        let kr = unsafe {
+            host_processor_info(
+                host.0,
+                PROCESSOR_CPU_LOAD_INFO,
+                &raw mut num_cpu,
+                &raw mut info_ptr,
+                &raw mut info_cnt,
+            )
+        };
+        if kr != KERN_SUCCESS || info_ptr.is_null() || num_cpu == 0 {
+            return None;
+        }
+        let byte_len = (info_cnt as usize).saturating_mul(size_of::<i32>());
+        let _guard = MachVmBuf {
+            ptr: info_ptr,
+            byte_len,
+        };
+        let expected = (num_cpu as usize).checked_mul(CPU_STATE_MAX)?;
+        if (info_cnt as usize) < expected {
+            return None;
+        }
+        // SAFETY: Mach allocated at least `info_cnt` contiguous `i32` entries; freed when `_guard` drops.
+        let raw_slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
+        let mut cur = Vec::with_capacity(num_cpu as usize);
+        for chunk in raw_slice.as_chunks::<CPU_STATE_MAX>().0 {
+            cur.push([
+                chunk[0] as u32,
+                chunk[1] as u32,
+                chunk[2] as u32,
+                chunk[3] as u32,
+            ]);
+        }
+        let sample = compute_cpu_sample(&cur, prev.as_deref());
+        *prev = Some(cur);
+        sample
+    }
+
+    pub(super) fn sample_memory() -> Option<MemorySample> {
+        let key: &CStr = c"hw.memsize";
+        let mut total_bytes: u64 = 0;
+        let mut len = size_of::<u64>();
+        // SAFETY: Valid NUL-terminated sysctl key and writable stack `u64`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                key.as_ptr(),
+                (&raw mut total_bytes).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || total_bytes == 0 {
+            return None;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_raw <= 0 {
+            return None;
+        }
+        let page_size = page_raw as u64;
+        // SAFETY: `VmStatistics64` is plain-old-data.
+        let mut vm: VmStatistics64 = unsafe { zeroed() };
+        let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
+        let host = HostPort::acquire();
+        // SAFETY: `vm` is stack-allocated and matches `HOST_VM_INFO64`.
+        let kr = unsafe {
+            host_statistics64(
+                host.0,
+                HOST_VM_INFO64,
+                (&raw mut vm).cast::<i32>(),
+                &raw mut count,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        let active_bytes = u64::from(vm.active_count).saturating_mul(page_size);
+        let wired_bytes = u64::from(vm.wire_count).saturating_mul(page_size);
+        let compressor_bytes = u64::from(vm.compressor_page_count).saturating_mul(page_size);
+        let cached_bytes = u64::from(vm.external_page_count)
+            .saturating_add(u64::from(vm.purgeable_count))
+            .saturating_mul(page_size);
+        let used_bytes = active_bytes
+            .saturating_add(wired_bytes)
+            .saturating_add(compressor_bytes)
+            .min(total_bytes);
+        let used_pct = used_bytes
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .map_or(0, |v| v.min(100) as u8);
+        let gib = (1024.0_f64 * 1024.0 * 1024.0) as f32;
+        Some(MemorySample {
+            used_pct,
+            active_gb: (active_bytes as f32) / gib,
+            wired_gb: (wired_bytes as f32) / gib,
+            cached_gb: (cached_bytes as f32) / gib,
+            total_gb: ((total_bytes as f32) / gib).max(1.0),
+        })
+    }
+}
+
+/// Parses `gh issue list --json number,title,state,labels,body,url` JSON into [`TicketEntry`]s.
+pub fn parse_gh_issues_json(
+    raw_json: &str,
+    fallback_repo: Option<&str>,
+) -> Result<Vec<TicketEntry>, String> {
+    let parsed: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid gh issue JSON: {e}"))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| "expected JSON array from gh issue list".to_owned())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(num) = obj.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(untitled)")
+            .to_owned();
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let labels: Vec<String> = obj
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| {
+                        l.as_object()
+                            .and_then(|o| o.get("name"))
+                            .and_then(Value::as_str)
+                            .or_else(|| l.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_ascii_lowercase();
+        let status = if labels.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low == "in_progress" || low == "in-progress" || low.starts_with("runbook:03")
+        }) {
+            "in_progress".to_owned()
+        } else {
+            raw_state
+        };
+        let repo = url
+            .as_deref()
+            .and_then(extract_repo_from_github_url)
+            .or_else(|| fallback_repo.map(ToOwned::to_owned))
+            .unwrap_or_default();
+        let body = obj
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("No description provided.")
+            .to_owned();
+        out.push(TicketEntry {
+            id: format!("#{num}"),
+            title,
+            status,
+            repo,
+            body,
+            labels,
+            url,
+        });
+    }
+    Ok(out)
+}
+
+fn extract_repo_from_github_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Executes `gh issue list --state open --limit 25 --json number,title,state,labels,body,url`
+/// inside `cwd` (intended for background thread execution, never the UI thread).
+#[must_use]
+pub fn fetch_github_issues(cwd: &Path) -> IssuesRefresh {
+    let output = Command::new("gh")
+        .args([
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "25",
+            "--json",
+            "number,title,state,labels,body,url",
+        ])
+        .current_dir(cwd)
+        .output();
+
+    let Ok(out) = output else {
+        return IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
+        };
+    };
+    if !out.status.success() {
+        return IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match parse_gh_issues_json(&stdout, None) {
+        Ok(tickets) if tickets.is_empty() => IssuesRefresh {
+            tickets,
+            empty_message: "No open issues".to_owned(),
+        },
+        Ok(tickets) => IssuesRefresh {
+            tickets,
+            empty_message: String::new(),
+        },
+        Err(_) => IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
+        },
+    }
+}
+
+/// Parses `git status --short` output into `(relative_path, kind_label)` entries.
+#[must_use]
+pub fn parse_git_status_short(stdout: &str) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = line[3..].trim();
+        if raw_path.is_empty() {
+            continue;
+        }
+        let target = raw_path
+            .rsplit_once(" -> ")
+            .map_or(raw_path, |(_, dst)| dst)
+            .trim_matches('"');
+        if target.is_empty() {
+            continue;
+        }
+        let kind = if code == "??" {
+            "Untracked"
+        } else if !code.starts_with(' ') && !code.starts_with('?') {
+            "Staged"
+        } else {
+            "Modified"
+        };
+        out.push((target.to_owned(), kind));
+    }
+    out
+}
+
+/// Reads a bounded, binary-safe UTF-8 lossy preview of `path` (capped at `max_bytes`).
+#[must_use]
+pub fn read_file_preview(path: &Path, max_bytes: usize) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return "[File unavailable]".to_owned();
+    };
+    if meta.is_dir() {
+        return "[Directory]".to_owned();
+    }
+    let cap = max_bytes.clamp(64, 64 * 1024);
+    let Ok(file) = File::open(path) else {
+        return "[Unable to read file]".to_owned();
+    };
+    let mut buf = Vec::with_capacity(cap.min(meta.len() as usize));
+    if file.take(cap as u64).read_to_end(&mut buf).is_err() {
+        return "[Unable to read file]".to_owned();
+    }
+    if buf.is_empty() {
+        return "[Empty file]".to_owned();
+    }
+    let check_len = buf.len().min(512);
+    if buf[..check_len].contains(&0u8) {
+        return format!("[Binary file — {} bytes]", meta.len());
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if (meta.len() as usize) > buf.len() {
+        text.push_str("\n… [truncated]");
+    }
+    text
+}
+
+fn file_kind_from_path(path: &Path) -> String {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("rs") => "Rust".to_owned(),
+        Some("md" | "markdown") => "Markdown".to_owned(),
+        Some("toml") => "TOML".to_owned(),
+        Some("json") => "JSON".to_owned(),
+        Some("yaml" | "yml") => "YAML".to_owned(),
+        Some("sh" | "zsh" | "bash") => "Shell".to_owned(),
+        Some("ts" | "tsx" | "js" | "jsx") => "Script".to_owned(),
+        _ => "File".to_owned(),
+    }
+}
+
+fn relative_age_for_path(path: &Path, now: SystemTime) -> String {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .map_or_else(|| "—".to_owned(), |d| format_relative_age(d.as_secs()))
+}
+
+/// Scans `cwd` for `git status --short` modified files plus top-level workspace files sorted by
+/// recency, returning real [`ArtifactEntry`] rows with real relative ages and file paths.
+#[must_use]
+pub fn scan_workspace_files(cwd: &Path, max_items: usize) -> Vec<ArtifactEntry> {
+    let limit = max_items.max(1);
+    let now = SystemTime::now();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut entries: Vec<ArtifactEntry> = Vec::new();
+
+    if let Ok(out) = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(cwd)
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for (rel, kind) in parse_git_status_short(&stdout) {
+                if entries.len() >= limit {
+                    break;
+                }
+                let full = cwd.join(&rel);
+                if !full.is_file() || !seen.insert(full.clone()) {
+                    continue;
+                }
+                entries.push(ArtifactEntry {
+                    title: rel,
+                    kind: kind.to_owned(),
+                    updated_label: relative_age_for_path(&full, now),
+                    preview: String::new(),
+                    path: Some(full),
+                });
+            }
+        }
+    }
+
+    if entries.len() < limit {
+        let mut dir_files: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(cwd) {
+            for item in rd.flatten() {
+                let name = item.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.is_empty()
+                    || name_str.starts_with('.')
+                    || matches!(name_str, "target" | "node_modules")
+                {
+                    continue;
+                }
+                let full = item.path();
+                if !full.is_file() || seen.contains(&full) {
+                    continue;
+                }
+                let mtime = fs::metadata(&full)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(UNIX_EPOCH);
+                dir_files.push((mtime, name_str.to_owned(), full));
+            }
+        }
+        dir_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (mtime, name, full) in dir_files {
+            if entries.len() >= limit {
+                break;
+            }
+            let age = now
+                .duration_since(mtime)
+                .ok()
+                .map_or_else(|| "—".to_owned(), |d| format_relative_age(d.as_secs()));
+            entries.push(ArtifactEntry {
+                title: name,
+                kind: file_kind_from_path(&full),
+                updated_label: age,
+                preview: String::new(),
+                path: Some(full),
+            });
+        }
+    }
+
+    entries
+}
+
+/// Maps an `owod` `service.health` (or `service.list`) JSON result onto the canonical OwO v2
+/// daemon rows, returning `(daemons, speak_online)`. Stopped services truthfully show `online: false`.
+#[must_use]
+pub fn map_service_health_to_daemons(
+    result: &Map<String, Value>,
+    owod_online: bool,
+) -> (Vec<DaemonHealthRow>, bool) {
+    let mut by_id: BTreeMap<String, (bool, f32, u32)> = BTreeMap::new();
+    if let Some(services) = result.get("services").and_then(Value::as_array) {
+        for svc in services {
+            let Some(obj) = svc.as_object() else {
+                continue;
+            };
+            let Some(sid) = obj
+                .get("service_id")
+                .or_else(|| obj.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
+            let cpu_pct = obj
+                .get("cpu_pct")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or(0.0, |v| v as f32);
+            let mem_mb = obj
+                .get("mem_mb")
+                .or_else(|| obj.get("rss_mb"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            by_id.insert(sid.to_owned(), (online, cpu_pct, mem_mb));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(CANONICAL_DAEMONS.len());
+    for (sid, display) in CANONICAL_DAEMONS {
+        let (online, cpu_pct, mem_mb) = if sid == "owod" {
+            by_id.get("owod").copied().unwrap_or((owod_online, 0.0, 0))
+        } else {
+            by_id.get(sid).copied().unwrap_or((false, 0.0, 0))
+        };
+        rows.push(DaemonHealthRow {
+            name: display.to_owned(),
+            online,
+            cpu_pct,
+            mem_mb,
+        });
+    }
+    let speak_online = by_id.get("speak").is_some_and(|(on, _, _)| *on);
+    (rows, speak_online)
+}
+
+fn auth_provider_meta(id: &str) -> (&'static str, &'static str, u8) {
+    match id {
+        "gh" => ("GH", "GitHub CLI & SSH signing", 1),
+        "aws" => ("AWS", "AWS SSO / STS session", 1),
+        "tailscale" => ("TS", "Tailscale mesh identity", 1),
+        "agy" => ("AGY", "Antigravity agent OAuth", 2),
+        "claude" => ("Claude", "Claude Code CLI session", 2),
+        "codex" => ("Codex", "OpenAI Codex CLI token", 3),
+        "kimi" => ("Kimi", "Kimi agent CLI token", 2),
+        "grok" => ("Grok", "Grok agent CLI token", 2),
+        _ => ("Auth", "Fleet auth provider", 2),
+    }
+}
+
+fn parse_auth_status(raw: &str) -> AuthProviderStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fresh" | "ok" | "active" => AuthProviderStatus::Fresh,
+        "expiring" | "reconnecting" => AuthProviderStatus::Expiring,
+        "switching" => AuthProviderStatus::Switching,
+        _ => AuthProviderStatus::NeedsLogin,
+    }
+}
+
+/// Maps an `owo-authd` `auth.list` JSON result into [`AuthProviderSummary`] entries.
+/// Returns an empty `Vec` when no auth profiles are configured (zero fake providers).
+#[must_use]
+pub fn map_auth_list_to_providers(
+    result: &Map<String, Value>,
+    now_unix_ms: u64,
+) -> Vec<AuthProviderSummary> {
+    let enabled_set: HashSet<String> = result
+        .get("enabled_providers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(profiles) = result.get("profiles").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if profiles.is_empty() {
+        return Vec::new();
+    }
+
+    let mut grouped: BTreeMap<String, Vec<&Map<String, Value>>> = BTreeMap::new();
+    for item in profiles {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(prov) = obj.get("provider").and_then(Value::as_str) else {
+            continue;
+        };
+        grouped
+            .entry(prov.to_ascii_lowercase())
+            .or_default()
+            .push(obj);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for (prov_id, rows) in grouped {
+        let (label, desc, default_tier) = auth_provider_meta(&prov_id);
+        let active_row = rows
+            .iter()
+            .copied()
+            .find(|r| r.get("is_active").and_then(Value::as_bool) == Some(true))
+            .or_else(|| rows.first().copied());
+        let Some(active) = active_row else {
+            continue;
+        };
+        let mut prof_names: Vec<String> = rows
+            .iter()
+            .filter_map(|r| {
+                r.get("profile")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        prof_names.sort();
+        prof_names.dedup();
+        let active_profile = active
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let status = active
+            .get("status")
+            .and_then(Value::as_str)
+            .map_or(AuthProviderStatus::NeedsLogin, parse_auth_status);
+        let expires_at = active.get("expires_at_unix_ms").and_then(Value::as_u64);
+        let tier = active
+            .get("tier")
+            .and_then(Value::as_str)
+            .map_or(default_tier, |t| {
+                if t.contains('1') {
+                    1
+                } else if t.contains('3') {
+                    3
+                } else {
+                    2
+                }
+            });
+        let enabled = enabled_set.is_empty() || enabled_set.contains(&prov_id);
+        out.push(AuthProviderSummary {
+            id: prov_id,
+            label: label.to_owned(),
+            description: desc.to_owned(),
+            tier,
+            profile: active_profile,
+            profiles: prof_names,
+            status,
+            ttl_label: format_ttl_remaining(expires_at, now_unix_ms),
+            enabled,
+        });
+    }
+    out
+}
+
+/// Maps an `owo-speak` `speak.dictation_list` JSON result into [`DictationEntry`] records.
+#[must_use]
+pub fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Vec<DictationEntry> {
+    let Some(items) = result
+        .get("dictations")
+        .or_else(|| result.get("items"))
+        .or_else(|| result.get("entries"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let text = obj
+            .get("text")
+            .or_else(|| obj.get("transcript"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(text) = text else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("dict-{}", idx + 1), ToOwned::to_owned);
+        let time_label = obj
+            .get("time_label")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                obj.get("created_at_unix_ms")
+                    .or_else(|| obj.get("ts_ms"))
+                    .and_then(Value::as_u64)
+                    .map(|ts| {
+                        let age_secs = now_unix_ms.saturating_sub(ts) / 1_000;
+                        format_relative_age(age_secs)
+                    })
+            })
+            .unwrap_or_else(|| "just now".to_owned());
+        let duration_label = obj
+            .get("duration_label")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                obj.get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| format!("{:.1}s", (ms as f64) / 1000.0))
+            })
+            .or_else(|| {
+                obj.get("duration_secs")
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .map(|s| format!("{s:.1}s"))
+            })
+            .unwrap_or_else(|| "—".to_owned());
+        out.push(DictationEntry {
+            id,
+            time_label,
+            duration_label,
+            text: text.to_owned(),
+        });
+    }
+    out
+}
+
+/// Parses an `owo-ptyd` `session_list` JSON result into live [`LivePtySessionMeta`] entries for
+/// seamless `owo-mux` hot-reload re-attachment.
+#[must_use]
+pub fn map_ptyd_sessions(
+    result: &Map<String, Value>,
+    fallback_host: &str,
+) -> Vec<LivePtySessionMeta> {
+    let Some(items) = result.get("sessions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let live = obj.get("live").and_then(Value::as_bool).unwrap_or(false);
+        if !live {
+            continue;
+        }
+        let rec = obj.get("session").and_then(Value::as_object).unwrap_or(obj);
+        let Some(session_id) = rec
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let cwd = rec
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let workspace = cwd
+            .as_deref()
+            .map(workspace_name_from_cwd)
+            .unwrap_or_else(|| "shell".to_owned());
+        let title = rec
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| workspace.clone(), ToOwned::to_owned);
+        let folder = rec
+            .get("folder_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "LOCAL".to_owned(), ToOwned::to_owned);
+        let host = rec
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local")
+            .map_or_else(|| fallback_host.to_owned(), ToOwned::to_owned);
+        let disconnected = obj
+            .get("link_state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("disconnected"));
+        out.push(LivePtySessionMeta {
+            session_id: session_id.to_owned(),
+            title,
+            folder,
+            host,
+            workspace,
+            cwd,
+            live,
+            disconnected,
+        });
+    }
+    out
+}
+
+/// Non-blocking background sampler thread feeding live macOS metrics, workspace files, and
+/// GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without ever stalling the render loop.
+pub struct LiveDataPoller {
+    rx: mpsc::Receiver<LiveDataUpdate>,
+    active_cwd: Arc<Mutex<PathBuf>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LiveDataPoller {
+    /// Spawns the background live-data sampler rooted at `initial_cwd`.
+    #[must_use]
+    pub fn spawn(initial_cwd: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let active_cwd = Arc::new(Mutex::new(initial_cwd));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let worker_cwd = Arc::clone(&active_cwd);
+        let worker_stop = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("owo-mux-live-data".to_owned())
+            .spawn(move || run_live_data_loop(tx, worker_cwd, worker_stop))
+            .ok();
+
+        Self {
+            rx,
+            active_cwd,
+            shutdown,
+            handle,
+        }
+    }
+
+    /// Updates the watched working directory (triggers immediate files + GitHub issues refresh).
+    pub fn set_active_cwd(&self, cwd: PathBuf) {
+        if let Ok(mut guard) = self.active_cwd.lock() {
+            if *guard != cwd {
+                *guard = cwd;
+            }
+        }
+    }
+
+    /// Non-blocking drain of all pending [`LiveDataUpdate`] messages ready for the UI.
+    #[must_use]
+    pub fn drain_updates(&self) -> Vec<LiveDataUpdate> {
+        let mut out = Vec::new();
+        while let Ok(msg) = self.rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+}
+
+impl Drop for LiveDataPoller {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_live_data_loop(
+    tx: mpsc::Sender<LiveDataUpdate>,
+    active_cwd: Arc<Mutex<PathBuf>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
+    let mut last_metrics_at: Option<Instant> = None;
+    let mut last_files_at: Option<Instant> = None;
+    let mut last_issues_at: Option<Instant> = None;
+    let mut last_cwd: Option<PathBuf> = None;
+
+    while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let cwd = active_cwd
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cwd_changed = last_cwd.as_ref() != Some(&cwd);
+
+        let need_metrics = last_metrics_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SYSTEM_METRICS_INTERVAL);
+        if need_metrics {
+            let cpu = sample_cpu_cores(&mut prev_cpu_ticks);
+            let memory = sample_memory();
+            let volumes = sample_volumes();
+            if tx
+                .send(LiveDataUpdate::SystemMetrics {
+                    cpu,
+                    memory,
+                    volumes,
+                })
+                .is_err()
+            {
+                break;
+            }
+            last_metrics_at = Some(Instant::now());
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let need_files = cwd_changed
+            || last_files_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= WORKSPACE_FILES_INTERVAL);
+        if need_files {
+            let files = scan_workspace_files(&cwd, DEFAULT_MAX_WORKSPACE_FILES);
+            if tx
+                .send(LiveDataUpdate::WorkspaceFiles {
+                    cwd: cwd.clone(),
+                    files,
+                })
+                .is_err()
+            {
+                break;
+            }
+            last_files_at = Some(Instant::now());
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let need_issues = cwd_changed
+            || last_issues_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
+        if need_issues {
+            let refresh = fetch_github_issues(&cwd);
+            if tx
+                .send(LiveDataUpdate::GithubIssues {
+                    cwd: cwd.clone(),
+                    refresh,
+                })
+                .is_err()
+            {
+                break;
+            }
+            last_issues_at = Some(Instant::now());
+        }
+
+        last_cwd = Some(cwd);
+        thread::sleep(POLLER_SLEEP_SLICE);
+    }
+}

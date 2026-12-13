@@ -8,6 +8,8 @@
 //! - **Files tab** with single-row workspace artifacts and clickable inline preview state
 //! - **Contextual Agent** tab-less mode for non-terminal product sessions
 
+use std::path::PathBuf;
+
 use owo_ctl::LayoutRect;
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -66,6 +68,8 @@ pub struct TicketEntry {
     pub status: String,
     pub repo: String,
     pub body: String,
+    pub labels: Vec<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,7 @@ pub struct ArtifactEntry {
     pub kind: String,
     pub updated_label: String,
     pub preview: String,
+    pub path: Option<PathBuf>,
 }
 
 /// Severity/role of a single line inside Contextual Agent mode.
@@ -115,6 +120,10 @@ pub struct RightPanelState {
     pub is_open: bool,
     pub active_tab: RightPanelTab,
     pub speak_status: SpeakStatus,
+    /// Whether `owo-speak` daemon is currently online (false shows `SPEAK OFFLINE` in live mode).
+    pub speak_online: bool,
+    /// Truthful empty-state message shown in Tickets tab when `tickets.is_empty()`.
+    pub tickets_empty_reason: Option<String>,
     pub tickets: Vec<TicketEntry>,
     pub dictations: Vec<DictationEntry>,
     pub artifacts: Vec<ArtifactEntry>,
@@ -153,6 +162,8 @@ impl RightPanelState {
             is_open: true,
             active_tab: RightPanelTab::Tickets,
             speak_status: SpeakStatus::Idle,
+            speak_online: true,
+            tickets_empty_reason: None,
             tickets: vec![
                 TicketEntry {
                     id: "#140".into(),
@@ -160,6 +171,8 @@ impl RightPanelState {
                     status: "done".into(),
                     repo: "OwO-Workshop/owo-spec".into(),
                     body: "Verify warm launchd socket-activation handoff via LOCAL_PEERTOKEN on macOS so owod.sock never rejects same-UID peers.".into(),
+                    labels: Vec::new(),
+                    url: None,
                 },
                 TicketEntry {
                     id: "#141".into(),
@@ -167,6 +180,8 @@ impl RightPanelState {
                     status: "in_progress".into(),
                     repo: "OwO-Workshop/owo-spec".into(),
                     body: "Adopt OFL-1.1 0xProto across tokens, UI-Kit (<30 KiB), schemas, and propagate to downstream OwO repos.".into(),
+                    labels: Vec::new(),
+                    url: None,
                 },
                 TicketEntry {
                     id: "#139".into(),
@@ -174,6 +189,8 @@ impl RightPanelState {
                     status: "todo".into(),
                     repo: "OwO-Workshop/owo-control".into(),
                     body: "Harden owod reactor offload, .app cold-start paths, auto-bootstrap owo-hw-broker, and clean up legacy launchd plists.".into(),
+                    labels: Vec::new(),
+                    url: None,
                 },
             ],
             dictations: vec![
@@ -208,23 +225,52 @@ impl RightPanelState {
                     kind: "Plan".into(),
                     updated_label: "2m ago".into(),
                     preview: "Wave 2D right-panel, overgrown monitor/wire, and unified settings parity plan.".into(),
+                    path: None,
                 },
                 ArtifactEntry {
                     title: "critique-digest.md".into(),
                     kind: "Design Audit".into(),
                     updated_label: "just now".into(),
                     preview: "Variant #16 visual parity audit across Ancient Temple, Space, and 4 Boring palettes.".into(),
+                    path: None,
                 },
                 ArtifactEntry {
                     title: "0xProto Font Spec".into(),
                     kind: "Tokens".into(),
                     updated_label: "5m ago".into(),
                     preview: "Bundled OFL-1.1 0xProto monospace metrics and tabular numerals specification.".into(),
+                    path: None,
                 },
             ],
             open_ticket_idx: None,
             preview_artifact_idx: None,
             speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
+            speak_encrypted: false,
+            speak_buddy_id: "owo_bot".into(),
+            reduce_motion: false,
+            is_focused: false,
+            focused_item_idx: None,
+            hovered_id: None,
+            ctx_agent: None,
+        }
+    }
+
+    /// Creates a 100% truthful empty right panel for live mode (`OwO-Workshop/owo-core-v2#95`):
+    /// zero fake tickets, zero fake transcripts, zero fake files, `speak_online = false`.
+    #[must_use]
+    pub fn empty_live() -> Self {
+        Self {
+            is_open: true,
+            active_tab: RightPanelTab::Tickets,
+            speak_status: SpeakStatus::Idle,
+            speak_online: false,
+            tickets_empty_reason: Some("No open issues".into()),
+            tickets: Vec::new(),
+            dictations: Vec::new(),
+            artifacts: Vec::new(),
+            open_ticket_idx: None,
+            preview_artifact_idx: None,
+            speak_bars: [16, 16, 16, 16, 16, 16, 16, 16],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
             reduce_motion: false,
@@ -345,11 +391,19 @@ impl RightPanelState {
 
     pub fn select_artifact(&mut self, idx: usize) {
         if idx < self.artifacts.len() {
-            self.preview_artifact_idx = if self.preview_artifact_idx == Some(idx) {
-                None
+            if self.preview_artifact_idx == Some(idx) {
+                self.preview_artifact_idx = None;
             } else {
-                Some(idx)
-            };
+                if let Some(art) = self.artifacts.get_mut(idx) {
+                    if let Some(ref path) = art.path {
+                        art.preview = crate::live_data::read_file_preview(
+                            path,
+                            crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
+                        );
+                    }
+                }
+                self.preview_artifact_idx = Some(idx);
+            }
         }
     }
 
@@ -674,11 +728,11 @@ impl RightPanelState {
             Z_MODAL,
         );
 
-        // Body: repo pill + status badge pill + body text + Open on GitHub CTA
+        // Body: repo pill + status badge pill + labels + body text + optional URL + Open on GitHub CTA
         let bx = mx + 14.0;
         let mut cy = my + hdr_h + 14.0;
         let repo_label = if ticket.repo.is_empty() {
-            "OwO-Workshop/owo-spec"
+            "local"
         } else {
             &ticket.repo
         };
@@ -708,6 +762,25 @@ impl RightPanelState {
             [t.muted, t.border],
             Z_MODAL,
         );
+        let mut lx = bx + repo_w + 6.0 + status_w + 6.0;
+        let right_lim = mx + modal_w - 14.0;
+        for (li, lbl) in ticket.labels.iter().take(3).enumerate() {
+            let lw = (lbl.len() as f64 * 5.6 + 12.0).clamp(28.0, 110.0);
+            if lx + lw > right_lim {
+                break;
+            }
+            let pid = format!("ticket_modal_label_pill_{li}");
+            let tid = format!("ticket_modal_label_txt_{li}");
+            push_pill_at_z(
+                &mut modal_sink,
+                [pid.as_str(), tid.as_str()],
+                [lx, cy, lw, 19.0],
+                lbl,
+                [t.accent, t.border],
+                Z_MODAL,
+            );
+            lx += lw + 5.0;
+        }
         cy += 30.0;
 
         for (li, line) in body_lines.into_iter().enumerate() {
@@ -734,6 +807,24 @@ impl RightPanelState {
         let cta_h = 28.0;
         let cta_x = mx + modal_w - 14.0 - cta_w;
         let cta_y = (my + modal_h - 14.0 - cta_h).max(cy + 6.0);
+        if let Some(ref url) = ticket.url {
+            let url_w = (cta_x - bx - 10.0).max(0.0);
+            if url_w >= 48.0 {
+                scene.push_text(SceneText {
+                    id: "ticket_modal_url".into(),
+                    x: bx,
+                    y: cta_y + 6.0,
+                    width: url_w,
+                    height: 16.0,
+                    text: truncate_single_line(url, (url_w / 5.8).floor().max(12.0) as usize),
+                    font_size: 9.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+            }
+        }
         let cta_fg = contrast_on_accent(theme);
         let cta_quad = SceneQuad::new(
             "ticket_modal_open_github",
@@ -794,6 +885,42 @@ impl RightPanelState {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let max_chars = ((inner_w - 18.0) / 6.7).floor().max(12.0) as usize;
+        if self.tickets.is_empty() {
+            let msg = self
+                .tickets_empty_reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("No open issues");
+            if row_y + 44.0 <= max_y {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "right_tickets_empty",
+                        "decoration",
+                        rx,
+                        row_y,
+                        inner_w,
+                        44.0,
+                        card_bg(theme),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: "right_tickets_empty_txt".into(),
+                    x: rx + 10.0,
+                    y: row_y + 14.0,
+                    width: (inner_w - 20.0).max(16.0),
+                    height: 18.0,
+                    text: msg.to_owned(),
+                    font_size: 10.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_PANEL,
+                });
+            }
+            return;
+        }
 
         for (idx, ticket) in self.tickets.iter().enumerate() {
             let lines = wrap_text_lines(&ticket.title, max_chars, 2);
@@ -1076,10 +1203,14 @@ impl RightPanelState {
                 );
                 px + 42.0
             } else {
-                let dot_color = match self.speak_status {
-                    SpeakStatus::Idle => t.ok,
-                    SpeakStatus::Listening => t.accent,
-                    SpeakStatus::Transcribing => t.warn,
+                let dot_color = if !self.speak_online {
+                    t.idle
+                } else {
+                    match self.speak_status {
+                        SpeakStatus::Idle => t.ok,
+                        SpeakStatus::Listening => t.accent,
+                        SpeakStatus::Transcribing => t.warn,
+                    }
                 };
                 sink.scene.push_quad(
                     SceneQuad::new(
@@ -1143,10 +1274,14 @@ impl RightPanelState {
             // Stacked Speak status headline + biome/encryption subtitle
             let txt_x = wave_x + 44.0;
             let txt_w = (px + pill_w - txt_x - 8.0).max(40.0);
-            let headline = match self.speak_status {
-                SpeakStatus::Idle => "SPEAK READY",
-                SpeakStatus::Listening => "SPEAK LIVE",
-                SpeakStatus::Transcribing => "TRANSCRIBING",
+            let headline = if !self.speak_online {
+                "SPEAK OFFLINE"
+            } else {
+                match self.speak_status {
+                    SpeakStatus::Idle => "SPEAK READY",
+                    SpeakStatus::Listening => "SPEAK LIVE",
+                    SpeakStatus::Transcribing => "TRANSCRIBING",
+                }
             };
             let enc_tag = if self.speak_encrypted {
                 ".owoe · keychain"
@@ -1196,6 +1331,37 @@ impl RightPanelState {
         );
 
         let max_chars = ((inner_w - 18.0) / 6.6).floor().max(12.0) as usize;
+        if self.dictations.is_empty() {
+            if row_y + 44.0 <= max_y {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "right_speak_empty",
+                        "decoration",
+                        rx,
+                        row_y,
+                        inner_w,
+                        44.0,
+                        card_bg(theme),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: "right_speak_empty_txt".into(),
+                    x: rx + 10.0,
+                    y: row_y + 14.0,
+                    width: (inner_w - 20.0).max(16.0),
+                    height: 18.0,
+                    text: "No dictations yet".into(),
+                    font_size: 10.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_PANEL,
+                });
+            }
+            return;
+        }
         for (idx, dict) in self.dictations.iter().enumerate() {
             let lines = wrap_multiline_text(&dict.text, max_chars, 4);
             let text_h = (lines.len().max(1) as f64) * 15.0;
@@ -1357,6 +1523,37 @@ impl RightPanelState {
     ) {
         let theme = sink.theme;
         let t = &theme.tokens;
+        if self.artifacts.is_empty() {
+            if row_y + 44.0 <= max_y {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "right_files_empty",
+                        "decoration",
+                        rx,
+                        row_y,
+                        inner_w,
+                        44.0,
+                        card_bg(theme),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: "right_files_empty_txt".into(),
+                    x: rx + 10.0,
+                    y: row_y + 14.0,
+                    width: (inner_w - 20.0).max(16.0),
+                    height: 18.0,
+                    text: "No workspace files".into(),
+                    font_size: 10.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_PANEL,
+                });
+            }
+            return;
+        }
 
         for (idx, art) in self.artifacts.iter().enumerate() {
             let kind_w = (art.kind.len() as f64 * 5.4 + 12.0).clamp(32.0, 88.0);

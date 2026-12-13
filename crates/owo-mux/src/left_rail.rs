@@ -790,6 +790,117 @@ impl LeftRailState {
         }
     }
 
+    /// Seeds the live dogfooding workspace with 1 real `LOCAL` folder containing 1 real `zsh`
+    /// shell session named after the active working directory and real system hostname
+    /// (`OwO-Workshop/owo-core-v2#95`, zero fake demo cards or fake alert bubbles).
+    #[must_use]
+    pub fn live_local(session_name: &str, host: &str, workspace: &str) -> Self {
+        let safe_name = if session_name.trim().is_empty() {
+            "shell"
+        } else {
+            session_name.trim()
+        };
+        let safe_host = if host.trim().is_empty() {
+            "localhost"
+        } else {
+            host.trim()
+        };
+        let safe_ws = if workspace.trim().is_empty() {
+            safe_name
+        } else {
+            workspace.trim()
+        };
+        let session_id = "local-1".to_owned();
+        Self {
+            folders: vec![FolderGroup {
+                name: "LOCAL".into(),
+                collapsed: false,
+            }],
+            sessions: vec![SessionItem {
+                id: session_id.clone(),
+                name: safe_name.to_owned(),
+                folder: "LOCAL".into(),
+                host: safe_host.to_owned(),
+                workspace: safe_ws.to_owned(),
+                agent_type: "shell".into(),
+                kind: SessionKind::Shell,
+                status: SessionStatus::Running,
+                link_state: SessionLinkState::Connected,
+                disconnected: false,
+                ctx_pct: None,
+                buddy_id: "owo_bot".into(),
+                hat: BuddyHat::None,
+                accessory: BuddyAccessory::None,
+            }],
+            active_session_id: session_id,
+            inline_edit: None,
+            habitat: HabitatState::default(),
+            dragged_session_id: None,
+            drop_target_folder: None,
+            drop_target: None,
+            cmd_held: false,
+            pressed_key: None,
+            next_session_seq: 2,
+        }
+    }
+
+    /// Creates a new real local `zsh` shell session in live mode using the real hostname and
+    /// directory basename (never hardcoded `"mbp"` or `"scratch"`).
+    pub fn create_live_shell_session(
+        &mut self,
+        folder: Option<&str>,
+        name: &str,
+        host: &str,
+        workspace: &str,
+    ) -> String {
+        let seq = self.next_session_seq;
+        self.next_session_seq = self.next_session_seq.saturating_add(1);
+        let raw_folder = folder
+            .map(str::to_owned)
+            .or_else(|| self.active_session().map(|s| s.folder.clone()))
+            .unwrap_or_else(|| "LOCAL".to_owned());
+        let target_folder = self.ensure_folder_exists(&raw_folder);
+        let id = format!("local-{seq}");
+        let base_name = if name.trim().is_empty() {
+            "shell"
+        } else {
+            name.trim()
+        };
+        let display_name = if self.sessions.iter().any(|s| s.name == base_name) {
+            format!("{base_name} #{seq}")
+        } else {
+            base_name.to_owned()
+        };
+        let buddy_id = self.next_unique_buddy_id();
+        let item = SessionItem {
+            id: id.clone(),
+            name: display_name,
+            folder: target_folder,
+            host: if host.trim().is_empty() {
+                "localhost".to_owned()
+            } else {
+                host.trim().to_owned()
+            },
+            workspace: if workspace.trim().is_empty() {
+                base_name.to_owned()
+            } else {
+                workspace.trim().to_owned()
+            },
+            agent_type: "shell".into(),
+            kind: SessionKind::Shell,
+            status: SessionStatus::Running,
+            link_state: SessionLinkState::Connected,
+            disconnected: false,
+            ctx_pct: None,
+            buddy_id,
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+        };
+        self.sessions.push(item);
+        self.active_session_id = id.clone();
+        id
+    }
+
     #[must_use]
     pub fn has_blinking_pip(&self) -> bool {
         self.sessions

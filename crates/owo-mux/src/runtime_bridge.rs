@@ -31,6 +31,11 @@ use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
     TOP_BAR_HEIGHT,
 };
+use crate::live_data::{
+    current_unix_ms, map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
+    map_speak_dictations, sample_cpu_cores, sample_memory, sample_volumes, LiveDataPoller,
+    LiveDataUpdate,
+};
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use crate::render_target::{
@@ -517,8 +522,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     pty_id_by_session: HashMap<String, String>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
-    #[cfg(target_os = "macos")]
-    prev_cpu_ticks: Option<[u32; 4]>,
+    prev_cpu_ticks: Option<Vec<[u32; 4]>>,
+    live_poller: Option<LiveDataPoller>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -552,6 +557,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             target,
             audio_backend,
             BoringShell::with_v16_demo_workspace(),
+            buddy_installed,
+        )
+    }
+
+    /// Constructs a 100% live dogfooding runtime (`OwO-Workshop/owo-core-v2#95`, Pillar 6)
+    /// rooted in `cwd` (defaulting to current working directory) with zero placeholder data.
+    pub fn new_live(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        buddy_installed: bool,
+        cwd: Option<PathBuf>,
+    ) -> Result<Self, RenderError> {
+        Self::from_shell(
+            clock,
+            target,
+            audio_backend,
+            BoringShell::with_v16_live_workspace(cwd, None),
             buddy_installed,
         )
     }
@@ -598,8 +621,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             pty_id_by_session: HashMap::new(),
             minigame_active: false,
             skin_fallback_notice: None,
-            #[cfg(target_os = "macos")]
             prev_cpu_ticks: None,
+            live_poller: None,
         })
     }
 
@@ -726,11 +749,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn attach_shm_fd(&mut self, fd: &OwnedFd) -> Result<(), RenderError> {
         self.bridge
             .attach_shm_fd(fd)
-            .map_err(|e| RenderError::CommandExecution(e.to_string()))
+            .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
+        if self.shell.is_live_workspace() {
+            self.shell.monitor_wire_mut().set_live_shm_attached(true);
+        }
+        Ok(())
     }
 
     pub fn detach_shm(&mut self) {
         self.bridge.detach_shm();
+        if self.shell.is_live_workspace() {
+            self.shell.monitor_wire_mut().set_live_shm_attached(false);
+        }
     }
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
@@ -791,38 +821,180 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .set_display(self.skin.active_id(), mode, self.shell.buddy_installed());
     }
 
+    /// Starts the non-blocking background [`LiveDataPoller`] thread for live system metrics,
+    /// workspace files, and GitHub issues.
+    pub fn start_live_poller(&mut self) {
+        if self.live_poller.is_none() {
+            let cwd = self.shell.active_session_cwd().to_path_buf();
+            self.live_poller = Some(LiveDataPoller::spawn(cwd));
+        }
+    }
+
+    /// Non-blocking drain of background [`LiveDataPoller`] updates into shell state.
+    /// Returns `true` if any metric, file list, or issue list changed.
+    pub fn poll_live_data(&mut self) -> bool {
+        let active_cwd = self.shell.active_session_cwd().to_path_buf();
+        let updates = if let Some(ref poller) = self.live_poller {
+            poller.set_active_cwd(active_cwd);
+            poller.drain_updates()
+        } else {
+            return false;
+        };
+        if updates.is_empty() {
+            return false;
+        }
+        for update in updates {
+            match update {
+                LiveDataUpdate::SystemMetrics {
+                    cpu,
+                    memory,
+                    volumes,
+                } => self.apply_system_metrics(cpu, memory, volumes),
+                LiveDataUpdate::WorkspaceFiles { files, .. } => {
+                    let rp = self.shell.right_panel_mut();
+                    let prev_path = rp
+                        .preview_artifact_idx
+                        .and_then(|i| rp.artifacts.get(i))
+                        .and_then(|a| a.path.clone());
+                    rp.artifacts = files;
+                    if let Some(prev) = prev_path {
+                        if let Some(new_idx) = rp
+                            .artifacts
+                            .iter()
+                            .position(|a| a.path.as_ref() == Some(&prev))
+                        {
+                            rp.preview_artifact_idx = None;
+                            rp.select_artifact(new_idx);
+                        } else {
+                            rp.preview_artifact_idx = None;
+                        }
+                    }
+                }
+                LiveDataUpdate::GithubIssues { refresh, .. } => {
+                    let rp = self.shell.right_panel_mut();
+                    rp.tickets = refresh.tickets;
+                    rp.tickets_empty_reason = if refresh.empty_message.is_empty() {
+                        None
+                    } else {
+                        Some(refresh.empty_message)
+                    };
+                    if let Some(idx) = rp.open_ticket_idx {
+                        if idx >= rp.tickets.len() {
+                            rp.open_ticket_idx = None;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_system_metrics(
+        &mut self,
+        cpu: Option<crate::live_data::CpuSample>,
+        memory: Option<crate::live_data::MemorySample>,
+        volumes: Option<crate::live_data::VolumesSample>,
+    ) {
+        let mut tele = *self.shell.telemetry();
+        let mut changed = false;
+
+        if let Some(cpu_sample) = cpu {
+            tele.cpu_pct = cpu_sample.overall_pct;
+            self.shell.monitor_wire_mut().snapshot_mut().cpu_cores = cpu_sample.per_core;
+            changed = true;
+        }
+        if let Some(ram) = memory {
+            tele.ram_pct = ram.used_pct;
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.ram_active_gb = ram.active_gb;
+            snap.ram_wired_gb = ram.wired_gb;
+            snap.ram_cached_gb = ram.cached_gb;
+            snap.ram_total_gb = ram.total_gb;
+            changed = true;
+        }
+        if let Some(vol) = volumes {
+            tele.ssd_pct = vol.ssd_used_pct;
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.ssd_used_pct = vol.ssd_used_pct;
+            snap.sys_ssd_used_gb = vol.sys_ssd_used_gb;
+            snap.sys_ssd_total_gb = vol.sys_ssd_total_gb;
+            snap.ext_ssd_label = vol.ext_ssd_name;
+            snap.ext_ssd_used_gb = vol.ext_ssd_used_gb;
+            snap.ext_ssd_total_tb = vol.ext_ssd_total_tb;
+            changed = true;
+        }
+        if changed {
+            self.shell.set_telemetry(tele);
+        }
+    }
+
+    /// Applies a live `owod` `service.health` snapshot to the System Monitor daemon fleet,
+    /// Speak online status, and Auth online status. Returns `(auth_online, speak_online, ptyd_online)`.
+    pub fn apply_service_health(
+        &mut self,
+        health_map: &Map<String, Value>,
+        owod_online: bool,
+    ) -> (bool, bool, bool) {
+        let (daemons, speak_online) = map_service_health_to_daemons(health_map, owod_online);
+        let auth_online = daemons.iter().any(|d| d.name == "owo-authd" && d.online);
+        let ptyd_online = daemons.iter().any(|d| d.name == "owo-ptyd" && d.online);
+        let is_live = self.shell.is_live_workspace();
+        self.shell.monitor_wire_mut().snapshot_mut().daemons = daemons;
+        let rp = self.shell.right_panel_mut();
+        rp.speak_online = speak_online;
+        if !speak_online {
+            rp.speak_status = crate::right_panel::SpeakStatus::Idle;
+            if is_live {
+                rp.dictations.clear();
+            }
+        }
+        self.shell.top_bar_mut().auth_online = auth_online;
+        if !auth_online && is_live {
+            self.shell
+                .top_bar_mut()
+                .apply_live_auth_providers(Vec::new(), false);
+        }
+        (auth_online, speak_online, ptyd_online)
+    }
+
+    /// Applies a live `owo-authd` `auth.list` payload into the Top Bar & Fleet Auth popover.
+    pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
+        let providers = map_auth_list_to_providers(auth_map, current_unix_ms());
+        self.shell
+            .top_bar_mut()
+            .apply_live_auth_providers(providers, true);
+    }
+
+    /// Applies a live `owo-speak` `speak.dictation_list` payload into the Right Panel Speak tab.
+    pub fn apply_speak_dictations(&mut self, speak_map: &Map<String, Value>) {
+        let dictations = map_speak_dictations(speak_map, current_unix_ms());
+        let rp = self.shell.right_panel_mut();
+        rp.speak_online = true;
+        rp.dictations = dictations;
+    }
+
+    /// Hydrates existing live `owo-ptyd` sessions from `session_list` for seamless `owo-mux`
+    /// hot-reload without spawning orphan shells. Returns `true` if >= 1 live session was found.
+    pub fn apply_live_ptyd_sessions(&mut self, ptyd_map: &Map<String, Value>) -> bool {
+        let sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
+        if sessions.is_empty() {
+            return false;
+        }
+        for s in &sessions {
+            self.pty_id_by_session
+                .insert(s.session_id.clone(), s.session_id.clone());
+        }
+        self.shell.hydrate_live_pty_sessions(&sessions);
+        true
+    }
+
     /// Safely samples local host CPU, RAM, and SSD telemetry into the `#v16Telemetry` strip and
     /// System Monitor gauges (fail-closed on any OS error; never panics).
     pub fn sample_local_telemetry(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            let mut tele = *self.shell.telemetry();
-            let mut changed = false;
-
-            if let Some(cpu_pct) = macos_metrics::sample_cpu_pct(&mut self.prev_cpu_ticks) {
-                tele.cpu_pct = cpu_pct;
-                let snap = self.shell.monitor_wire_mut().snapshot_mut();
-                snap.cpu_cores.fill(cpu_pct);
-                changed = true;
-            }
-            if let Some(ram) = macos_metrics::sample_ram() {
-                tele.ram_pct = ram.pct;
-                let snap = self.shell.monitor_wire_mut().snapshot_mut();
-                snap.ram_active_gb = ram.active_gb;
-                snap.ram_wired_gb = ram.wired_gb;
-                snap.ram_cached_gb = ram.cached_gb;
-                snap.ram_total_gb = ram.total_gb;
-                changed = true;
-            }
-            if let Some(ssd_pct) = macos_metrics::sample_root_ssd_pct() {
-                tele.ssd_pct = ssd_pct;
-                self.shell.monitor_wire_mut().snapshot_mut().ssd_used_pct = ssd_pct;
-                changed = true;
-            }
-            if changed {
-                self.shell.set_telemetry(tele);
-            }
-        }
+        let cpu = sample_cpu_cores(&mut self.prev_cpu_ticks);
+        let memory = sample_memory();
+        let volumes = sample_volumes();
+        self.apply_system_metrics(cpu, memory, volumes);
     }
 
     /// Applies `config_kv` keys (`display.mode`, `display.biome`, `display.audio`,
@@ -1007,12 +1179,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         if let Some(v) = extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"]) {
             tele.ctx_pct = Some(v);
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.ctx_pct = v;
+            snap.has_agent_telemetry = true;
         }
         if let Some(v) = extract_pct_u8(obj, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]) {
             tele.five_h_pct = Some(v);
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.pace_5h_pct = v;
+            snap.has_agent_telemetry = true;
         }
         if let Some(v) = extract_pct_u8(obj, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]) {
             tele.seven_d_pct = Some(v);
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.pace_7d_pct = v;
+            snap.has_agent_telemetry = true;
         }
         self.shell.set_telemetry(tele);
     }
@@ -1256,6 +1437,10 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
 enum PendingMuxReq {
     ConfigGet,
     LogSubscribe,
+    ServiceHealth,
+    AuthList,
+    SpeakDictationList,
+    PtySessionList,
     StreamOpenBuddyShm,
     PtySessionCreate {
         ui_session_id: String,
@@ -1343,24 +1528,33 @@ fn request_buddy_shm<W: io::Write>(
     )
 }
 
+struct PtyCreateSpec<'a> {
+    ui_session_id: &'a str,
+    session_id: Option<&'a str>,
+    title: &'a str,
+    cols: u16,
+    rows: u16,
+    cwd: Option<&'a str>,
+}
+
 fn request_pty_session_create<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
     pending: &mut HashMap<u64, PendingMuxReq>,
     max_frame_bytes: usize,
-    ui_and_pty_id: (&str, Option<&str>),
-    title: &str,
-    (cols, rows): (u16, u16),
+    spec: PtyCreateSpec<'_>,
 ) -> Result<(), CtlError> {
-    let (ui_session_id, session_id) = ui_and_pty_id;
     let mut args = Map::new();
-    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+    if let Some(sid) = spec.session_id.filter(|s| !s.is_empty()) {
         args.insert("session_id".into(), Value::String(sid.to_owned()));
     }
-    args.insert("title".into(), Value::String(title.to_owned()));
+    args.insert("title".into(), Value::String(spec.title.to_owned()));
     args.insert("program".into(), Value::String(default_user_shell()));
-    args.insert("cols".into(), Value::from(cols.max(20)));
-    args.insert("rows".into(), Value::from(rows.max(6)));
+    if let Some(dir) = spec.cwd.filter(|s| !s.is_empty()) {
+        args.insert("cwd".into(), Value::String(dir.to_owned()));
+    }
+    args.insert("cols".into(), Value::from(spec.cols.max(20)));
+    args.insert("rows".into(), Value::from(spec.rows.max(6)));
     args.insert("spawn_pty".into(), Value::Bool(true));
 
     let mut params = Map::new();
@@ -1376,8 +1570,32 @@ fn request_pty_session_create<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionCreate {
-            ui_session_id: ui_session_id.to_owned(),
+            ui_session_id: spec.ui_session_id.to_owned(),
         },
+    )
+}
+
+fn request_service_call_empty<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    service_id: &str,
+    action: &str,
+    kind: PendingMuxReq,
+) -> Result<(), CtlError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String(service_id.to_owned()));
+    params.insert("action".into(), Value::String(action.to_owned()));
+    params.insert("arguments".into(), Value::Object(Map::new()));
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        kind,
     )
 }
 
@@ -1637,6 +1855,15 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut shm_retry_after: Option<Instant> = None;
     let mut pty_bootstrap_pending = false;
     let mut pty_retry_after: Option<Instant> = None;
+    let mut pty_list_checked = false;
+    let mut health_pending = false;
+    let mut last_health_at: Option<Instant> = None;
+    let mut auth_online = false;
+    let mut auth_pending = false;
+    let mut last_auth_at: Option<Instant> = None;
+    let mut speak_online = false;
+    let mut speak_pending = false;
+    let mut last_speak_at: Option<Instant> = None;
 
     // Best-effort live `log.subscribe` so `metric.*` spans & control-plane logs stream into Wire Inspector.
     if let Err(err) = send_req(
@@ -1705,7 +1932,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             shm_attached,
             buddy_installed,
             pty_attached,
+            is_live_ws,
             active_ui_id,
+            active_cwd,
             live_pty_id,
             pty_map_snapshot,
             cols,
@@ -1720,7 +1949,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
             let pty_attached = guard.shell().terminal().is_attached();
+            let is_live_ws = guard.shell().is_live_workspace();
             let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
+            let active_cwd = guard
+                .shell()
+                .active_session_cwd()
+                .to_string_lossy()
+                .into_owned();
             let live_pty_id = guard
                 .pty_id_for_session(&active_ui_id)
                 .map(ToOwned::to_owned);
@@ -1733,7 +1968,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 shm_attached,
                 buddy_installed,
                 pty_attached,
+                is_live_ws,
                 active_ui_id,
+                active_cwd,
                 live_pty_id,
                 pty_map_snapshot,
                 cols,
@@ -1741,6 +1978,64 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 actions,
             )
         };
+
+        // 0. Live daemon health (`service.health`), Fleet Auth (`auth.list`), and Speak (`speak.dictation_list`).
+        let now_inst = Instant::now();
+        if !health_pending
+            && last_health_at
+                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2))
+            && send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.health",
+                Map::new(),
+                PendingMuxReq::ServiceHealth,
+            )
+            .is_ok()
+        {
+            health_pending = true;
+            last_health_at = Some(now_inst);
+        }
+        if is_live_ws
+            && auth_online
+            && !auth_pending
+            && last_auth_at
+                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(15))
+            && request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "auth",
+                "list",
+                PendingMuxReq::AuthList,
+            )
+            .is_ok()
+        {
+            auth_pending = true;
+            last_auth_at = Some(now_inst);
+        }
+        if is_live_ws
+            && speak_online
+            && !speak_pending
+            && last_speak_at
+                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(10))
+            && request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "speak",
+                "dictation_list",
+                PendingMuxReq::SpeakDictationList,
+            )
+            .is_ok()
+        {
+            speak_pending = true;
+            last_speak_at = Some(now_inst);
+        }
 
         // 1. Buddy SHM stream attach in Fun mode.
         let retry_ready = shm_retry_after.is_none_or(|t| Instant::now() >= t);
@@ -1759,10 +2054,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             )?;
         }
 
-        // 2. Live `owo-ptyd` initial zsh session attach when `ptyd` is registered.
+        // 2. Live `owo-ptyd` attach: in live mode, query `session_list` first so `owo-mux`
+        // hot-reload preserves open user terminals instead of creating orphan shells.
         let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
         if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
-            let res = if let Some(ref sid) = live_pty_id {
+            let res = if is_live_ws && !pty_list_checked && live_pty_id.is_none() {
+                request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "session_list",
+                    PendingMuxReq::PtySessionList,
+                )
+            } else if let Some(ref sid) = live_pty_id {
                 request_pty_stream_open(
                     &mut stream,
                     &mut next_req_id,
@@ -1777,16 +2083,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
-                    (
-                        &active_ui_id,
-                        if active_ui_id.is_empty() {
+                    PtyCreateSpec {
+                        ui_session_id: &active_ui_id,
+                        session_id: if active_ui_id.is_empty() {
                             None
                         } else {
                             Some(active_ui_id.as_str())
                         },
-                    ),
-                    "zsh",
-                    (cols, rows),
+                        title: "zsh",
+                        cols,
+                        rows,
+                        cwd: if is_live_ws {
+                            Some(active_cwd.as_str())
+                        } else {
+                            None
+                        },
+                    },
                 )
             };
             match res {
@@ -1806,15 +2118,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     title,
                     cols,
                     rows,
+                    cwd,
                 } => {
                     match request_pty_session_create(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
-                        (&session_id, Some(&session_id)),
-                        &title,
-                        (cols, rows),
+                        PtyCreateSpec {
+                            ui_session_id: &session_id,
+                            session_id: Some(&session_id),
+                            title: &title,
+                            cols,
+                            rows,
+                            cwd: cwd.as_deref(),
+                        },
                     ) {
                         Ok(()) => pty_bootstrap_pending = true,
                         Err(err) => eprintln!("owo-mux pty session_create failed: {err}"),
@@ -1859,16 +2177,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
-                            (
-                                &session_id,
-                                if session_id.is_empty() {
+                            PtyCreateSpec {
+                                ui_session_id: &session_id,
+                                session_id: if session_id.is_empty() {
                                     None
                                 } else {
                                     Some(session_id.as_str())
                                 },
-                            ),
-                            "zsh",
-                            (cols, rows),
+                                title: "zsh",
+                                cols,
+                                rows,
+                                cwd: if is_live_ws {
+                                    Some(active_cwd.as_str())
+                                } else {
+                                    None
+                                },
+                            },
                         )
                     };
                     match res {
@@ -2043,6 +2367,57 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                 }
                 Some(PendingMuxReq::LogSubscribe | PendingMuxReq::PtySessionResize) => {}
+                Some(PendingMuxReq::ServiceHealth) => {
+                    health_pending = false;
+                    if let Ok(mut guard) = runtime.lock() {
+                        let (auth_on, speak_on, ptyd_on) =
+                            guard.apply_service_health(&result, true);
+                        auth_online = auth_on;
+                        speak_online = speak_on;
+                        if ptyd_on {
+                            ptyd_seen = true;
+                        }
+                    }
+                }
+                Some(PendingMuxReq::AuthList) => {
+                    auth_pending = false;
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.apply_auth_list(&result);
+                    }
+                }
+                Some(PendingMuxReq::SpeakDictationList) => {
+                    speak_pending = false;
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.apply_speak_dictations(&result);
+                    }
+                }
+                Some(PendingMuxReq::PtySessionList) => {
+                    pty_list_checked = true;
+                    pty_bootstrap_pending = false;
+                    let hydrated_active = if let Ok(mut guard) = runtime.lock() {
+                        if guard.apply_live_ptyd_sessions(&result) {
+                            Some(guard.shell().left_rail().active_session_id().to_owned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(sid) = hydrated_active {
+                        if request_pty_stream_open(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            &sid,
+                            &sid,
+                        )
+                        .is_ok()
+                        {
+                            pty_bootstrap_pending = true;
+                        }
+                    }
+                }
                 Some(PendingMuxReq::StreamOpenBuddyShm) => {
                     shm_pending = false;
                     let transport = result.get("transport").and_then(Value::as_str);
@@ -2142,6 +2517,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 Some(PendingMuxReq::StreamOpenBuddyShm) => {
                     shm_pending = false;
                     shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                }
+                Some(PendingMuxReq::ServiceHealth) => {
+                    health_pending = false;
+                }
+                Some(PendingMuxReq::AuthList) => {
+                    auth_pending = false;
+                }
+                Some(PendingMuxReq::SpeakDictationList) => {
+                    speak_pending = false;
+                }
+                Some(PendingMuxReq::PtySessionList) => {
+                    pty_list_checked = true;
+                    pty_bootstrap_pending = false;
                 }
                 Some(
                     PendingMuxReq::PtySessionCreate { .. } | PendingMuxReq::PtyStreamOpen { .. },
@@ -2250,199 +2638,6 @@ fn render_err_to_wire(err: RenderError) -> (ErrorCode, String) {
             format!("invalid dimensions {width}x{height}@{scale}"),
         ),
         other => (ErrorCode::InternalError, other.to_string()),
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod macos_metrics {
-    use std::ffi::CString;
-    use std::mem::{size_of, zeroed};
-
-    const KERN_SUCCESS: libc::c_int = 0;
-    const HOST_CPU_LOAD_INFO: libc::c_int = 3;
-    const HOST_VM_INFO64: libc::c_int = 4;
-
-    #[repr(C)]
-    struct HostCpuLoadInfo {
-        cpu_ticks: [u32; 4],
-    }
-
-    #[repr(C)]
-    struct VmStatistics64 {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
-    }
-
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn mach_host_self() -> u32;
-        fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
-        fn host_statistics(
-            host_priv: u32,
-            flavor: libc::c_int,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> libc::c_int;
-        fn host_statistics64(
-            host_priv: u32,
-            flavor: libc::c_int,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> libc::c_int;
-    }
-
-    struct HostPort(u32);
-    impl HostPort {
-        fn acquire() -> Self {
-            // SAFETY: Returns Mach send right for host port.
-            Self(unsafe { mach_host_self() })
-        }
-    }
-    impl Drop for HostPort {
-        fn drop(&mut self) {
-            if self.0 != 0 {
-                // SAFETY: Releases Mach send right acquired by `mach_host_self`.
-                unsafe {
-                    let _ = mach_port_deallocate(mach_task_self_, self.0);
-                }
-            }
-        }
-    }
-
-    pub(super) fn sample_cpu_pct(prev: &mut Option<[u32; 4]>) -> Option<u8> {
-        let mut info = HostCpuLoadInfo { cpu_ticks: [0; 4] };
-        let mut count = (size_of::<HostCpuLoadInfo>() / size_of::<i32>()) as u32;
-        let host = HostPort::acquire();
-        // SAFETY: `info` is stack-allocated and matches `HOST_CPU_LOAD_INFO`.
-        let kr = unsafe {
-            host_statistics(
-                host.0,
-                HOST_CPU_LOAD_INFO,
-                (&raw mut info).cast::<i32>(),
-                &raw mut count,
-            )
-        };
-        if kr != KERN_SUCCESS {
-            return None;
-        }
-        let cur = info.cpu_ticks;
-        let out = prev.and_then(|p| {
-            let du = u64::from(cur[0].wrapping_sub(p[0]));
-            let ds = u64::from(cur[1].wrapping_sub(p[1]));
-            let di = u64::from(cur[2].wrapping_sub(p[2]));
-            let dn = u64::from(cur[3].wrapping_sub(p[3]));
-            let total = du + ds + di + dn;
-            let busy = du + ds + dn;
-            (busy.saturating_mul(100))
-                .checked_div(total)
-                .map(|pct| pct.min(100) as u8)
-        });
-        *prev = Some(cur);
-        out
-    }
-
-    pub(super) struct RamSample {
-        pub(super) pct: u8,
-        pub(super) active_gb: f32,
-        pub(super) wired_gb: f32,
-        pub(super) cached_gb: f32,
-        pub(super) total_gb: f32,
-    }
-
-    pub(super) fn sample_ram() -> Option<RamSample> {
-        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-        let mut total_bytes: u64 = 0;
-        let mut len = size_of::<u64>();
-        // SAFETY: Valid `sysctl(CTL_HW, HW_MEMSIZE)` stack query.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                2,
-                (&raw mut total_bytes).cast::<libc::c_void>(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 || total_bytes == 0 {
-            return None;
-        }
-        // SAFETY: `sysconf(_SC_PAGESIZE)` is infallible and takes no pointers.
-        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_raw <= 0 {
-            return None;
-        }
-        let page_size = page_raw as u64;
-        // SAFETY: `VmStatistics64` is plain-old-data.
-        let mut vm: VmStatistics64 = unsafe { zeroed() };
-        let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
-        let host = HostPort::acquire();
-        // SAFETY: `vm` is stack-allocated and matches `HOST_VM_INFO64`.
-        let kr = unsafe {
-            host_statistics64(
-                host.0,
-                HOST_VM_INFO64,
-                (&raw mut vm).cast::<i32>(),
-                &raw mut count,
-            )
-        };
-        if kr != KERN_SUCCESS {
-            return None;
-        }
-        let active_bytes = u64::from(vm.active_count).saturating_mul(page_size);
-        let wired_bytes = u64::from(vm.wire_count).saturating_mul(page_size);
-        let cached_bytes = u64::from(vm.compressor_page_count)
-            .saturating_add(u64::from(vm.inactive_count))
-            .saturating_mul(page_size);
-        let used_bytes = active_bytes
-            .saturating_add(wired_bytes)
-            .saturating_add(u64::from(vm.compressor_page_count).saturating_mul(page_size))
-            .min(total_bytes);
-        let pct = ((used_bytes.saturating_mul(100)) / total_bytes).min(100) as u8;
-        let gib = (1024.0_f64 * 1024.0 * 1024.0) as f32;
-        Some(RamSample {
-            pct,
-            active_gb: (active_bytes as f32) / gib,
-            wired_gb: (wired_bytes as f32) / gib,
-            cached_gb: (cached_bytes as f32) / gib,
-            total_gb: ((total_bytes as f32) / gib).max(1.0),
-        })
-    }
-
-    pub(super) fn sample_root_ssd_pct() -> Option<u8> {
-        let root = CString::new("/").ok()?;
-        // SAFETY: `statvfs` is plain-old-data.
-        let mut st: libc::statvfs = unsafe { zeroed() };
-        // SAFETY: Valid NUL-terminated path and writable `statvfs` struct.
-        if unsafe { libc::statvfs(root.as_ptr(), &raw mut st) } != 0 || st.f_blocks == 0 {
-            return None;
-        }
-        let total = u64::from(st.f_blocks);
-        let avail = u64::from(st.f_bavail).min(total);
-        let used = total.saturating_sub(avail);
-        Some(((used.saturating_mul(100)) / total).min(100) as u8)
     }
 }
 

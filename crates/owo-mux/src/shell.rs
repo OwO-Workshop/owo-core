@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::{
@@ -37,6 +37,9 @@ use crate::headless::{
 use crate::left_rail::{
     FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionDropTarget, SessionItem,
     SessionKind, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
+};
+use crate::live_data::{
+    local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
 };
 use crate::monitor_wire::MonitorWireState;
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -258,6 +261,7 @@ pub enum PtyShellAction {
         title: String,
         cols: u16,
         rows: u16,
+        cwd: Option<String>,
     },
     ResizeSession {
         session_id: String,
@@ -465,6 +469,33 @@ const CORE_V2_SESSIONS: [CoreSessionTemplate; 6] = [
     },
 ];
 
+/// Live-mode local shell session templates (`OwO-Workshop/owo-core-v2#95`, zero fake hosts,
+/// zero SSH/credential file reads per `RULE-036`).
+#[derive(Debug, Clone, Copy)]
+struct LiveSessionTemplate {
+    id: &'static str,
+    name: &'static str,
+    icon: PxIcon,
+}
+
+const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 3] = [
+    LiveSessionTemplate {
+        id: "live-local-cwd",
+        name: "Local Shell (zsh)",
+        icon: PxIcon::Terminal,
+    },
+    LiveSessionTemplate {
+        id: "live-workspace",
+        name: "Workspace Shell",
+        icon: PxIcon::Files,
+    },
+    LiveSessionTemplate {
+        id: "live-home",
+        name: "Home Shell (~)",
+        icon: PxIcon::Terminal,
+    },
+];
+
 /// Variant `#16` GPUI Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -511,6 +542,10 @@ pub struct BoringShell {
     anim_dirty: bool,
     wire_scrub_dragging: bool,
     seeded_demo_terminal: bool,
+    live_workspace: bool,
+    local_hostname: String,
+    workspace_root_cwd: PathBuf,
+    session_cwds: HashMap<String, PathBuf>,
     last_tap: Option<(String, Vec<String>, u64)>,
     last_arrow_tap: Option<(String, bool, u64)>,
     prev_panel_before_arrow: Option<(PanelFocus, u64)>,
@@ -542,6 +577,111 @@ impl BoringShell {
     #[must_use]
     pub fn with_v16_demo_workspace() -> Self {
         Self::from_left_rail(LeftRailState::with_v16_demo_sessions(), true)
+    }
+
+    /// Boots Variant `#16` into a 100% real dogfooding workspace (`OwO-Workshop/owo-core-v2#95`,
+    /// Pillar 6 Truthful Omission) with ZERO placeholder sessions, terminal lines, agent gauges,
+    /// tickets, dictations, files, auth providers, or synthetic wire frames.
+    #[must_use]
+    pub fn with_v16_live_workspace(cwd: Option<PathBuf>, hostname: Option<String>) -> Self {
+        let root_cwd = cwd
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+            .or_else(user_home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let host = hostname
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(local_hostname);
+        let ws_name = workspace_name_from_cwd(&root_cwd);
+        let left_rail = LeftRailState::live_local(&ws_name, &host, &ws_name);
+        let active_id = left_rail.active_session_id().to_owned();
+        let mut terminal = PtyStreamTerminal::default_empty_80x24(active_id.clone());
+        terminal.set_session_name(ws_name);
+        terminal.set_show_agent_gauges(false);
+        terminal.set_telemetry(TelemetryStripData {
+            ctx_pct: None,
+            five_h_pct: None,
+            seven_d_pct: None,
+            cpu_pct: 0,
+            ram_pct: 0,
+            ssd_pct: 0,
+            link_offline: false,
+        });
+        let mut session_cwds = HashMap::new();
+        session_cwds.insert(active_id.clone(), root_cwd.clone());
+        let mut monitor_wire = MonitorWireState::new_live();
+        monitor_wire.set_live_scm_info(Some(active_id), None, false);
+
+        Self {
+            palette_registry: PaletteRegistry::new(),
+            requested_mode: DisplayMode::Boring,
+            buddy_installed: false,
+            boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
+            fun_biome_id: DEFAULT_FUN_BIOME.to_owned(),
+            pack_rev: 1,
+            buddy_sheet: None,
+            top_bar: TopBarState::empty_live(),
+            left_rail,
+            terminal,
+            session_terminals: HashMap::new(),
+            right_panel: RightPanelState::empty_live(),
+            monitor_wire,
+            settings: SettingsViewState::with_core_defaults(),
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected_idx: 0,
+            command_palette_scroll: 0,
+            helper_modal_open: false,
+            helper_lines: vec![HelperLogLine {
+                kind: HelperLogKind::Sys,
+                text: "OwO Helper v2 | live workspace | type /status or /help".into(),
+            }],
+            helper_draft: String::new(),
+            helper_walk_x: 0.78,
+            helper_target_x: 0.78,
+            helper_walk_hop_y: 0.0,
+            helper_facing_right: false,
+            helper_bubble_text: "ready when you are!".into(),
+            helper_named_anim: None,
+            helper_focused_chip: None,
+            session_picker_open: false,
+            session_picker_idx: 0,
+            buddy_picker_target: None,
+            buddy_picker_tab: BuddyPickerTab::Buddy,
+            buddy_picker_idx: 0,
+            focused_id: Some("terminal_viewport".into()),
+            focused_panel: None,
+            hovered_id: None,
+            hold_delete_triggered: false,
+            active_hold_delete: None,
+            click_bounces: Vec::new(),
+            drag_origin: None,
+            anim_boot_seed: 0,
+            anim_dirty: false,
+            wire_scrub_dragging: false,
+            seeded_demo_terminal: false,
+            live_workspace: true,
+            local_hostname: host,
+            workspace_root_cwd: root_cwd,
+            session_cwds,
+            last_tap: None,
+            last_arrow_tap: None,
+            prev_panel_before_arrow: None,
+            keycap_flash_until_ms: None,
+            last_click_tap: None,
+            pending_cmd_n_deadline: None,
+            live_pty_enabled: true,
+            pending_pty_actions: Vec::new(),
+            slots: [
+                Box::new(BoringSlotBridge),
+                Box::new(BoringSlotBridge),
+                Box::new(BoringSlotBridge),
+                Box::new(BoringSlotBridge),
+                Box::new(BoringSlotBridge),
+                Box::new(BoringSlotBridge),
+            ],
+        }
     }
 
     fn from_left_rail(left_rail: LeftRailState, seed_demo_terminal: bool) -> Self {
@@ -615,6 +755,10 @@ impl BoringShell {
             anim_dirty: false,
             wire_scrub_dragging: false,
             seeded_demo_terminal: seed_demo_terminal,
+            live_workspace: false,
+            local_hostname: "mbp".to_owned(),
+            workspace_root_cwd: PathBuf::from("."),
+            session_cwds: HashMap::new(),
             last_tap: None,
             last_arrow_tap: None,
             prev_panel_before_arrow: None,
@@ -1407,12 +1551,91 @@ impl BoringShell {
         &mut self.palette_registry
     }
 
+    /// Returns `true` when this shell booted via [`Self::with_v16_live_workspace`].
+    #[must_use]
+    pub const fn is_live_workspace(&self) -> bool {
+        self.live_workspace
+    }
+
+    /// Returns the local machine hostname recorded for live workspace sessions.
+    #[must_use]
+    pub fn local_hostname(&self) -> &str {
+        &self.local_hostname
+    }
+
+    /// Returns the working directory associated with the currently active session.
+    #[must_use]
+    pub fn active_session_cwd(&self) -> &Path {
+        let active_id = self.left_rail.active_session_id();
+        self.session_cwds
+            .get(active_id)
+            .map(PathBuf::as_path)
+            .unwrap_or(self.workspace_root_cwd.as_path())
+    }
+
+    /// Hydrates the left rail from live `owo-ptyd` `session_list` entries during `owo-mux`
+    /// hot-reload so existing user terminals are preserved instead of spawning orphan shells.
+    pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut folders: Vec<FolderGroup> = Vec::new();
+        let mut items: Vec<SessionItem> = Vec::with_capacity(sessions.len());
+        let mut cwds: HashMap<String, PathBuf> = HashMap::new();
+        for (idx, meta) in sessions.iter().enumerate() {
+            if !folders.iter().any(|f| f.name == meta.folder) {
+                folders.push(FolderGroup {
+                    name: meta.folder.clone(),
+                    collapsed: false,
+                });
+            }
+            let buddy_id = ALL_BUDDIES[idx % ALL_BUDDIES.len()].id.to_owned();
+            let link_state = if meta.disconnected {
+                SessionLinkState::Disconnected
+            } else {
+                SessionLinkState::Connected
+            };
+            items.push(SessionItem {
+                id: meta.session_id.clone(),
+                name: meta.title.clone(),
+                folder: meta.folder.clone(),
+                host: meta.host.clone(),
+                workspace: meta.workspace.clone(),
+                agent_type: "shell".into(),
+                kind: SessionKind::Shell,
+                status: SessionStatus::Running,
+                link_state,
+                disconnected: meta.disconnected,
+                ctx_pct: None,
+                buddy_id,
+                hat: BuddyHat::None,
+                accessory: BuddyAccessory::None,
+            });
+            let dir = meta
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.workspace_root_cwd.clone());
+            cwds.insert(meta.session_id.clone(), dir);
+        }
+        let active_id = items.first().map(|s| s.id.clone());
+        self.session_cwds = cwds;
+        self.left_rail
+            .replace_sessions(folders, items, active_id.as_deref());
+        self.sync_terminal_session();
+    }
+
     pub fn attach_active_pty_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         self.terminal.attach_stream(stream)?;
         let mut tele = *self.terminal.telemetry();
         tele.link_offline = false;
         self.terminal.set_telemetry(tele);
+        if self.live_workspace {
+            self.monitor_wire.set_live_pty_info(
+                Some(self.terminal.session_id().to_owned()),
+                self.terminal.attached_fd(),
+            );
+        }
         Ok(())
     }
 
@@ -1437,12 +1660,18 @@ impl BoringShell {
             .find(|s| s.id == session_id)
             .map(|s| s.name.clone())
             .unwrap_or_else(|| session_id.to_owned());
+        let is_live = self.live_workspace;
         let entry = self
             .session_terminals
             .entry(session_id.to_owned())
             .or_insert_with(|| {
-                let mut t = PtyStreamTerminal::new(session_id, cols, rows)
-                    .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(session_id));
+                let mut t = if is_live {
+                    PtyStreamTerminal::new_empty(session_id, cols, rows)
+                        .unwrap_or_else(|_| PtyStreamTerminal::default_empty_80x24(session_id))
+                } else {
+                    PtyStreamTerminal::new(session_id, cols, rows)
+                        .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(session_id))
+                };
                 t.set_session_name(sess_name);
                 t.set_telemetry(TelemetryStripData {
                     ctx_pct: None,
@@ -1593,15 +1822,17 @@ impl BoringShell {
             .find(|e| e.key == "buddy.brain")
             .and_then(|e| e.current_value.as_str())
             .unwrap_or("code");
-        self.monitor_wire.record_wire_frame(
-            now_ms,
-            "owo-mux",
-            "owo-buddyd",
-            "buddy.animate",
-            48,
-            96,
-            json!({ "anim": anim, "brain": brain }),
-        );
+        if !self.live_workspace {
+            self.monitor_wire.record_wire_frame(
+                now_ms,
+                "owo-mux",
+                "owo-buddyd",
+                "buddy.animate",
+                48,
+                96,
+                json!({ "anim": anim, "brain": brain }),
+            );
+        }
     }
 
     fn push_helper_line(&mut self, kind: HelperLogKind, text: impl Into<String>) {
@@ -1635,6 +1866,48 @@ impl BoringShell {
             return;
         }
         if lower == "/status" {
+            if self.live_workspace {
+                let (line, bubble) = {
+                    let snap = self.monitor_wire.snapshot();
+                    let total_daemons = snap.daemons.len();
+                    let online_names: Vec<&str> = snap
+                        .daemons
+                        .iter()
+                        .filter(|d| d.online)
+                        .map(|d| d.name.as_str())
+                        .collect();
+                    let online_cnt = online_names.len();
+                    let online_summary = if online_names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        online_names.join(", ")
+                    };
+                    let tele = self.terminal.telemetry();
+                    let sess_names: Vec<&str> = self
+                        .left_rail
+                        .sessions()
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    let line = format!(
+                        "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({})",
+                        tele.cpu_pct,
+                        tele.ram_pct,
+                        tele.ssd_pct,
+                        sess_names.len(),
+                        sess_names.join(", ")
+                    );
+                    let bubble = if online_cnt == 0 {
+                        "running standalone!".to_owned()
+                    } else {
+                        format!("{online_cnt}/{total_daemons} daemons online!")
+                    };
+                    (line, bubble)
+                };
+                self.push_helper_line(HelperLogKind::Ok, line);
+                self.helper_bubble_text = bubble;
+                return;
+            }
             let enabled_auth = self
                 .top_bar
                 .auth_providers
@@ -3204,15 +3477,21 @@ impl BoringShell {
             Z_MODAL,
         );
 
-        // Section Header: CORE V2 SESSIONS · 6 BUILT-IN (NO parked plugin studios!)
+        // Section Header & template cards: live mode shows 3 real local shell templates;
+        // demo mode preserves the 6 Core v2 showcase cards for visual regression parity.
         let sec_y = my + hdr_h + 12.0;
+        let (sec_lbl, sec_cnt) = if self.live_workspace {
+            ("LOCAL SHELL TEMPLATES", "3 TEMPLATES")
+        } else {
+            ("CORE V2 SESSIONS", "6 BUILT-IN")
+        };
         scene.push_text(SceneText {
             id: "session_picker_sec_lbl".into(),
             x: mx + 14.0,
             y: sec_y,
             width: 180.0,
             height: 16.0,
-            text: "CORE V2 SESSIONS".into(),
+            text: sec_lbl.into(),
             font_size: 9.5,
             bold: true,
             color: t.muted,
@@ -3225,7 +3504,7 @@ impl BoringShell {
             y: sec_y,
             width: 100.0,
             height: 16.0,
-            text: "6 BUILT-IN".into(),
+            text: sec_cnt.into(),
             font_size: 9.5,
             bold: true,
             color: t.muted,
@@ -3233,70 +3512,137 @@ impl BoringShell {
             z_layer: Z_MODAL,
         });
 
-        // 3x2 grid of 6 Core v2 sessions
         let grid_x = mx + 14.0;
         let grid_y = sec_y + 22.0;
         let gap = 8.0;
         let cols = 3usize;
         let card_w = ((modal_w - 28.0 - gap * ((cols - 1) as f64)) / (cols as f64)).max(64.0);
         let card_h = 82.0;
-        let selected = self.session_picker_idx % CORE_V2_SESSIONS.len();
 
-        for (idx, tpl) in CORE_V2_SESSIONS.iter().enumerate() {
-            let col = idx % cols;
-            let row = idx / cols;
-            let cx = grid_x + (col as f64) * (card_w + gap);
-            let cy = grid_y + (row as f64) * (card_h + gap);
-            let is_active = idx == selected;
-            let card_id = format!("session_picker_core_{}", tpl.id);
-            let bg = if is_active {
-                ColorRgba::rgba(255, 255, 255, 16)
-            } else if theme.palette_id == "paper-light" {
-                t.panel_2
-            } else {
-                ColorRgba::rgba(0, 0, 0, 72)
-            };
-            let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
-                .with_border(if is_active { t.accent } else { t.border }, 2.0)
-                .with_z_layer(Z_MODAL);
-            hit_rects.push(card.to_layout_rect());
-            scene.push_quad(card);
+        if self.live_workspace {
+            let selected = self.session_picker_idx % LIVE_SESSION_TEMPLATES.len();
+            let active_dir_name = workspace_name_from_cwd(self.active_session_cwd());
+            let ws_dir_name = workspace_name_from_cwd(&self.workspace_root_cwd);
+            let subtitles = [
+                format!("{} · {}", self.local_hostname, active_dir_name),
+                format!("{} · {}", self.local_hostname, ws_dir_name),
+                format!("{} · ~", self.local_hostname),
+            ];
+            for (idx, tpl) in LIVE_SESSION_TEMPLATES.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let cx = grid_x + (col as f64) * (card_w + gap);
+                let cy = grid_y + (row as f64) * (card_h + gap);
+                let is_active = idx == selected;
+                let card_id = format!("session_picker_core_{}", tpl.id);
+                let bg = if is_active {
+                    ColorRgba::rgba(255, 255, 255, 16)
+                } else if theme.palette_id == "paper-light" {
+                    t.panel_2
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 72)
+                };
+                let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
+                    .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_MODAL);
+                hit_rects.push(card.to_layout_rect());
+                scene.push_quad(card);
 
-            push_px_icon_themed(
-                scene,
-                theme.mode,
-                &format!("{card_id}_icon"),
-                tpl.icon,
-                Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
-                Some(if is_active { t.accent } else { t.text }),
-                Z_MODAL,
-            );
-            scene.push_text(SceneText {
-                id: format!("{card_id}_name"),
-                x: cx + 4.0,
-                y: cy + 38.0,
-                width: card_w - 8.0,
-                height: 16.0,
-                text: tpl.name.to_owned(),
-                font_size: 10.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-                z_layer: Z_MODAL,
-            });
-            scene.push_text(SceneText {
-                id: format!("{card_id}_sub"),
-                x: cx + 4.0,
-                y: cy + 56.0,
-                width: card_w - 8.0,
-                height: 14.0,
-                text: format!("{} · {}", tpl.host, tpl.agent_type),
-                font_size: 8.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Center,
-                z_layer: Z_MODAL,
-            });
+                push_px_icon_themed(
+                    scene,
+                    theme.mode,
+                    &format!("{card_id}_icon"),
+                    tpl.icon,
+                    Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
+                    Some(if is_active { t.accent } else { t.text }),
+                    Z_MODAL,
+                );
+                scene.push_text(SceneText {
+                    id: format!("{card_id}_name"),
+                    x: cx + 4.0,
+                    y: cy + 38.0,
+                    width: card_w - 8.0,
+                    height: 16.0,
+                    text: tpl.name.to_owned(),
+                    font_size: 10.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: format!("{card_id}_sub"),
+                    x: cx + 4.0,
+                    y: cy + 56.0,
+                    width: card_w - 8.0,
+                    height: 14.0,
+                    text: subtitles[idx].clone(),
+                    font_size: 8.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+            }
+        } else {
+            let selected = self.session_picker_idx % CORE_V2_SESSIONS.len();
+
+            for (idx, tpl) in CORE_V2_SESSIONS.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let cx = grid_x + (col as f64) * (card_w + gap);
+                let cy = grid_y + (row as f64) * (card_h + gap);
+                let is_active = idx == selected;
+                let card_id = format!("session_picker_core_{}", tpl.id);
+                let bg = if is_active {
+                    ColorRgba::rgba(255, 255, 255, 16)
+                } else if theme.palette_id == "paper-light" {
+                    t.panel_2
+                } else {
+                    ColorRgba::rgba(0, 0, 0, 72)
+                };
+                let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
+                    .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_MODAL);
+                hit_rects.push(card.to_layout_rect());
+                scene.push_quad(card);
+
+                push_px_icon_themed(
+                    scene,
+                    theme.mode,
+                    &format!("{card_id}_icon"),
+                    tpl.icon,
+                    Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
+                    Some(if is_active { t.accent } else { t.text }),
+                    Z_MODAL,
+                );
+                scene.push_text(SceneText {
+                    id: format!("{card_id}_name"),
+                    x: cx + 4.0,
+                    y: cy + 38.0,
+                    width: card_w - 8.0,
+                    height: 16.0,
+                    text: tpl.name.to_owned(),
+                    font_size: 10.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: format!("{card_id}_sub"),
+                    x: cx + 4.0,
+                    y: cy + 56.0,
+                    width: card_w - 8.0,
+                    height: 14.0,
+                    text: format!("{} · {}", tpl.host, tpl.agent_type),
+                    font_size: 8.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+            }
         }
 
         if is_fun {
@@ -5011,18 +5357,31 @@ impl BoringShell {
             cached.set_telemetry(t);
             cached
         } else {
-            let mut fresh = PtyStreamTerminal::new(&active, cols, rows)
-                .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(&active));
+            let mut fresh = if self.live_workspace {
+                PtyStreamTerminal::new_empty(&active, cols, rows)
+                    .unwrap_or_else(|_| PtyStreamTerminal::default_empty_80x24(&active))
+            } else {
+                PtyStreamTerminal::new(&active, cols, rows)
+                    .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(&active))
+            };
+            let (five_h_pct, seven_d_pct) = if self.live_workspace {
+                (host_tele.five_h_pct, host_tele.seven_d_pct)
+            } else {
+                (
+                    active_meta
+                        .as_ref()
+                        .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
+                        .map(|_| host_tele.five_h_pct.unwrap_or(28)),
+                    active_meta
+                        .as_ref()
+                        .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
+                        .map(|_| host_tele.seven_d_pct.unwrap_or(46)),
+                )
+            };
             fresh.set_telemetry(TelemetryStripData {
                 ctx_pct: active_meta.as_ref().and_then(|s| s.ctx_pct),
-                five_h_pct: active_meta
-                    .as_ref()
-                    .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
-                    .map(|_| host_tele.five_h_pct.unwrap_or(28)),
-                seven_d_pct: active_meta
-                    .as_ref()
-                    .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
-                    .map(|_| host_tele.seven_d_pct.unwrap_or(46)),
+                five_h_pct,
+                seven_d_pct,
                 cpu_pct: host_tele.cpu_pct,
                 ram_pct: host_tele.ram_pct,
                 ssd_pct: host_tele.ssd_pct,
@@ -5039,13 +5398,43 @@ impl BoringShell {
             self.terminal.set_session_name(s.name.clone());
             self.terminal.set_link_state(s.link_state);
         }
+        if self.live_workspace {
+            self.monitor_wire.set_live_pty_info(
+                Some(self.terminal.session_id().to_owned()),
+                self.terminal.attached_fd(),
+            );
+        }
         if self.live_pty_enabled && !self.terminal.is_attached() {
             self.pending_pty_actions
                 .push(PtyShellAction::ReconnectActive { session_id: active });
         }
     }
 
+    fn spawn_live_shell_in_dir(&mut self, dir: PathBuf) -> String {
+        let ws = workspace_name_from_cwd(&dir);
+        let host = self.local_hostname.clone();
+        let id = self
+            .left_rail
+            .create_live_shell_session(None, &ws, &host, &ws);
+        let cwd_str = dir.to_string_lossy().into_owned();
+        self.session_cwds.insert(id.clone(), dir);
+        self.sync_terminal_session();
+        self.pending_pty_actions
+            .push(PtyShellAction::CreateSession {
+                session_id: id.clone(),
+                title: ws,
+                cols: self.terminal.screen().cols(),
+                rows: self.terminal.screen().rows(),
+                cwd: Some(cwd_str),
+            });
+        id
+    }
+
     fn spawn_quick_session(&mut self, now_ms: u64) -> String {
+        if self.live_workspace {
+            let dir = self.active_session_cwd().to_path_buf();
+            return self.spawn_live_shell_in_dir(dir);
+        }
         let id = self.left_rail.create_quick_session(None);
         self.sync_terminal_session();
         self.pending_pty_actions
@@ -5054,6 +5443,7 @@ impl BoringShell {
                 title: id.clone(),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
+                cwd: None,
             });
         self.monitor_wire.record_wire_frame(
             now_ms,
@@ -5069,6 +5459,16 @@ impl BoringShell {
 
     fn open_core_v2_session(&mut self, template_id: &str, now_ms: u64) -> String {
         self.session_picker_open = false;
+        if self.live_workspace {
+            let dir = match template_id {
+                "live-local-cwd" => self.active_session_cwd().to_path_buf(),
+                "live-workspace" => self.workspace_root_cwd.clone(),
+                "live-home" => user_home_dir().unwrap_or_else(|| self.workspace_root_cwd.clone()),
+                _ => return format!("session_picker:unknown:{template_id}"),
+            };
+            let id = self.spawn_live_shell_in_dir(dir);
+            return format!("session_picker:spawn:{id}");
+        }
         let Some(tpl) = CORE_V2_SESSIONS.iter().find(|t| t.id == template_id) else {
             return format!("session_picker:unknown:{template_id}");
         };
@@ -5110,6 +5510,7 @@ impl BoringShell {
                 title: tpl.name.to_owned(),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
+                cwd: None,
             });
         self.monitor_wire.record_wire_frame(
             now_ms,
@@ -5209,15 +5610,17 @@ impl BoringShell {
             match key {
                 "n" if has_shift => {
                     let name = self.left_rail.create_folder(None);
-                    self.monitor_wire.record_wire_frame(
-                        now_ms,
-                        "owo-mux",
-                        "owod",
-                        "service.call",
-                        42,
-                        64,
-                        json!({ "service_id": "ptyd", "action": "folder_create", "name": name }),
-                    );
+                    if !self.live_workspace {
+                        self.monitor_wire.record_wire_frame(
+                            now_ms,
+                            "owo-mux",
+                            "owod",
+                            "service.call",
+                            42,
+                            64,
+                            json!({ "service_id": "ptyd", "action": "folder_create", "name": name }),
+                        );
+                    }
                     return format!("chord:cmd+shift+n->folder:{name}");
                 }
                 "n" => {
@@ -5343,15 +5746,17 @@ impl BoringShell {
                 "r" => {
                     self.flash_keycap(KeybarKeyId::CmdR, now_ms);
                     let sid = self.left_rail.active_session_id().to_owned();
-                    self.monitor_wire.record_wire_frame(
-                        now_ms,
-                        "owo-mux",
-                        "owod",
-                        "service.call",
-                        36,
-                        64,
-                        json!({ "service_id": "ptyd", "action": "session_refresh", "session": sid }),
-                    );
+                    if !self.live_workspace {
+                        self.monitor_wire.record_wire_frame(
+                            now_ms,
+                            "owo-mux",
+                            "owod",
+                            "service.call",
+                            36,
+                            64,
+                            json!({ "service_id": "ptyd", "action": "session_refresh", "session": sid }),
+                        );
+                    }
                     return "chord:cmd+r->refresh".to_owned();
                 }
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
@@ -5744,10 +6149,15 @@ impl BoringShell {
 
         // 4. Session Picker (`Cmd+N x2` / `Cmd+P`)
         if self.session_picker_open {
-            let len = CORE_V2_SESSIONS.len();
+            let len = if self.live_workspace {
+                LIVE_SESSION_TEMPLATES.len()
+            } else {
+                CORE_V2_SESSIONS.len()
+            };
+            let stride = 3usize.min(len);
             self.session_picker_idx = match dir {
-                "up" => (self.session_picker_idx + len - 3) % len,
-                "down" => (self.session_picker_idx + 3) % len,
+                "up" => (self.session_picker_idx + len - stride) % len,
+                "down" => (self.session_picker_idx + stride) % len,
                 "left" => (self.session_picker_idx + len - 1) % len,
                 _ => (self.session_picker_idx + 1) % len,
             };
@@ -5986,15 +6396,17 @@ impl BoringShell {
                 crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
             };
             self.sync_terminal_session();
-            self.monitor_wire.record_wire_frame(
-                now_ms,
-                "owo-mux",
-                "owod",
-                "service.call",
-                34,
-                72,
-                json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
-            );
+            if !self.live_workspace {
+                self.monitor_wire.record_wire_frame(
+                    now_ms,
+                    "owo-mux",
+                    "owod",
+                    "service.call",
+                    34,
+                    72,
+                    json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
+                );
+            }
             return Some("key_tap:enter->commit_rename".to_owned());
         }
         if self.command_palette_open {
@@ -6083,8 +6495,13 @@ impl BoringShell {
             return Some("key_tap:enter->helper_empty".to_owned());
         }
         if self.session_picker_open {
-            let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
-            let tpl_id = CORE_V2_SESSIONS[idx].id;
+            let tpl_id = if self.live_workspace {
+                let idx = self.session_picker_idx % LIVE_SESSION_TEMPLATES.len();
+                LIVE_SESSION_TEMPLATES[idx].id
+            } else {
+                let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
+                CORE_V2_SESSIONS[idx].id
+            };
             return Some(self.open_core_v2_session(tpl_id, now_ms));
         }
         if self.buddy_picker_target.is_some() {
@@ -6353,17 +6770,19 @@ impl BoringShell {
                 "click:ticket_modal_close".to_owned()
             }
             "ticket_modal_open_github" => {
-                if let Some(idx) = self.right_panel.open_ticket_idx {
-                    if let Some(t) = self.right_panel.tickets.get(idx) {
-                        self.monitor_wire.record_wire_frame(
-                            now_ms,
-                            "owo-mux",
-                            "owod",
-                            "ticket.open_url",
-                            18,
-                            64,
-                            json!({ "repo": t.repo, "id": t.id }),
-                        );
+                if !self.live_workspace {
+                    if let Some(idx) = self.right_panel.open_ticket_idx {
+                        if let Some(t) = self.right_panel.tickets.get(idx) {
+                            self.monitor_wire.record_wire_frame(
+                                now_ms,
+                                "owo-mux",
+                                "owod",
+                                "ticket.open_url",
+                                18,
+                                64,
+                                json!({ "repo": t.repo, "id": t.id }),
+                            );
+                        }
                     }
                 }
                 self.right_panel.close_ticket();
@@ -6421,15 +6840,17 @@ impl BoringShell {
                 "click:wire_toggle_pause".to_owned()
             }
             "wire_add_frame" => {
-                self.monitor_wire.record_wire_frame(
-                    now_ms,
-                    "owo-mux",
-                    "owod",
-                    "ping",
-                    18,
-                    32,
-                    json!({ "ts_ms": now_ms }),
-                );
+                if !self.live_workspace {
+                    self.monitor_wire.record_wire_frame(
+                        now_ms,
+                        "owo-mux",
+                        "owod",
+                        "ping",
+                        18,
+                        32,
+                        json!({ "ts_ms": now_ms }),
+                    );
+                }
                 "click:wire_add_frame".to_owned()
             }
             "wire_replay_prev" => {
@@ -6566,22 +6987,24 @@ impl BoringShell {
             .or_else(|| other.strip_prefix("folder_del_"))
         {
             if let Some(outcome) = self.left_rail.delete_folder_safe(folder) {
-                self.monitor_wire.record_wire_frame(
-                    now_ms,
-                    "owo-mux",
-                    "owod",
-                    "service.call",
-                    44,
-                    88,
-                    json!({
-                        "service_id": "ptyd",
-                        "action": "folder_delete",
-                        "folder": outcome.deleted_folder,
-                        "delete_mode": "safe_ungroup",
-                        "moved_to": outcome.fallback_folder,
-                        "moved_count": outcome.moved_session_ids.len(),
-                    }),
-                );
+                if !self.live_workspace {
+                    self.monitor_wire.record_wire_frame(
+                        now_ms,
+                        "owo-mux",
+                        "owod",
+                        "service.call",
+                        44,
+                        88,
+                        json!({
+                            "service_id": "ptyd",
+                            "action": "folder_delete",
+                            "folder": outcome.deleted_folder,
+                            "delete_mode": "safe_ungroup",
+                            "moved_to": outcome.fallback_folder,
+                            "moved_count": outcome.moved_session_ids.len(),
+                        }),
+                    );
+                }
                 return format!("click:folder_del:{folder}->safe_ungroup");
             }
         }
