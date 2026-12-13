@@ -571,7 +571,62 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         assert!((tr.width - agent_tracks[0].width).abs() < 0.01);
     }
 
-    // 3. Threshold overrides (>70% warn, >85% err) & >100% clamping + show_agent_gauges fallback
+    // 3. Pillar 6 truthful omission: show_agent_gauges=false with only ctx_pct omits 5H/7D
+    //    (never fabricates mock numbers); exact boundaries 70 base / 71 warn / 85 warn / 86 err.
+    term.set_show_agent_gauges(false);
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(70),
+        five_h_pct: None,
+        seven_d_pct: None,
+        cpu_pct: 71,
+        ram_pct: 85,
+        ssd_pct: 86,
+        link_offline: false,
+    });
+    let mut scene_p6 = RenderScene::new(
+        800,
+        600,
+        1.0,
+        boring_theme.tokens.bg,
+        &boring_theme.skin,
+        boring_theme.mode,
+    );
+    let mut hits_p6 = Vec::new();
+    term.append_terminal_scene(
+        0.0,
+        0.0,
+        800.0,
+        600.0,
+        &boring_theme,
+        &mut scene_p6,
+        &mut hits_p6,
+    );
+    let p6_labels: Vec<&str> = scene_p6
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("telemetry_label_"))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(p6_labels, vec!["CTX", "CPU", "RAM", "SSD"]);
+    assert_eq!(
+        find_color(&scene_p6, "telemetry_fill_ctx"),
+        Some(boring_theme.tokens.accent)
+    );
+    assert_eq!(
+        find_color(&scene_p6, "telemetry_fill_cpu"),
+        Some(boring_theme.tokens.warn)
+    );
+    assert_eq!(
+        find_color(&scene_p6, "telemetry_fill_ram"),
+        Some(boring_theme.tokens.warn)
+    );
+    assert_eq!(
+        find_color(&scene_p6, "telemetry_fill_ssd"),
+        Some(boring_theme.tokens.err)
+    );
+
+    // 4. show_agent_gauges=true renders all 6 gauges with honest 0% fallback (never mock %)
+    //    and >100% values clamp to 100%.
     term.set_show_agent_gauges(true);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(150),
@@ -607,12 +662,20 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
             .filter(|t| t.id.starts_with("telemetry_label_"))
             .count(),
         6,
-        "show_agent_gauges / ctx_pct.is_some() must render all 6 gauges"
+        "show_agent_gauges=true must render all 6 gauges"
     );
     assert!(scene_thresh
         .texts
         .iter()
         .any(|t| t.id == "telemetry_value_ctx" && t.text == "100%"));
+    assert!(scene_thresh
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_5h" && t.text == "0%"));
+    assert!(scene_thresh
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_7d" && t.text == "0%"));
     assert_eq!(
         find_color(&scene_thresh, "telemetry_fill_cpu"),
         Some(boring_theme.tokens.ok)
@@ -625,6 +688,98 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         find_color(&scene_thresh, "telemetry_fill_ssd"),
         Some(boring_theme.tokens.err)
     );
+
+    Ok(())
+}
+
+#[test]
+fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Fun,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        true,
+    );
+    let mut term = PtyStreamTerminal::new("tiny", 80, 24)?;
+    term.set_show_agent_gauges(true);
+    term.set_composer_focused(true);
+    term.push_composer_text("line1\nline2\nline3");
+
+    let cases = [
+        Rect::new(0.0, 0.0, 0.0, 0.0),
+        Rect::new(10.0, 10.0, 16.0, 24.0),
+        Rect::new(10.0, 10.0, 40.0, 50.0),
+        Rect::new(-5.0, -5.0, -20.0, -30.0),
+        Rect::new(f64::NAN, f64::INFINITY, f64::NAN, f64::NEG_INFINITY),
+    ];
+
+    for pane in cases {
+        let main = main_frame_rect(pane);
+        let tele = telemetry_frame_rect(pane);
+        for r in [main, tele] {
+            assert!(r.x.is_finite() && r.y.is_finite());
+            assert!(r.width.is_finite() && r.height.is_finite());
+            assert!(r.width >= 0.0 && r.height >= 0.0);
+        }
+
+        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut hits = Vec::new();
+        term.append_terminal_scene(
+            pane.x,
+            pane.y,
+            pane.width,
+            pane.height,
+            &theme,
+            &mut scene,
+            &mut hits,
+        );
+        for q in &scene.quads {
+            assert!(
+                q.x.is_finite() && q.y.is_finite() && q.width.is_finite() && q.height.is_finite()
+            );
+            assert!(q.width >= 0.0 && q.height >= 0.0);
+            if pane.width.is_finite()
+                && pane.height.is_finite()
+                && pane.width > 0.0
+                && pane.height > 0.0
+            {
+                assert!(
+                    q.x >= pane.x - 0.01 && q.x + q.width <= pane.right() + 0.01,
+                    "quad {} overflowed horizontally: {:?} vs {:?}",
+                    q.id,
+                    (q.x, q.width),
+                    (pane.x, pane.width)
+                );
+                assert!(
+                    q.y >= pane.y - 0.01 && q.y + q.height <= pane.bottom() + 0.01,
+                    "quad {} overflowed vertically: {:?} vs {:?}",
+                    q.id,
+                    (q.y, q.height),
+                    (pane.y, pane.height)
+                );
+                // When an 8px gap exists between main and tele, no quad may bridge across it.
+                if main.height > 0.0 && tele.y > main.bottom() {
+                    let in_main = q.y + q.height <= main.bottom() + 0.01;
+                    let in_tele = q.y >= tele.y - 0.01;
+                    assert!(
+                        in_main || in_tele,
+                        "quad {} bridged across the 8px gap ({}..{} vs main_bottom={}, tele_y={})",
+                        q.id,
+                        q.y,
+                        q.y + q.height,
+                        main.bottom(),
+                        tele.y
+                    );
+                }
+            }
+        }
+        for r in &hits {
+            assert!(
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+            );
+        }
+    }
 
     Ok(())
 }

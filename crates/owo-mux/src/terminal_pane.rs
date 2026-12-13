@@ -31,37 +31,54 @@ const MAX_COMPOSER_HISTORY: usize = 256;
 /// Built-in core v2 `/slash` command hints offered by the multi-line composer.
 const COMPOSER_SLASH_COMMANDS: [&str; 5] = ["/clear", "/help", "/reconnect", "/reset", "/status"];
 
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_pane(pane: Rect) -> Rect {
+    Rect::new(
+        finite_or_zero(pane.x),
+        finite_or_zero(pane.y),
+        finite_or_zero(pane.width).max(0.0),
+        finite_or_zero(pane.height).max(0.0),
+    )
+}
+
+fn clamp_utf8_cursor(s: &str, idx: usize) -> usize {
+    let mut clamped = idx.min(s.len());
+    while clamped > 0 && !s.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
 /// Computes the flush `.v16-main.v16-frame` rectangle inside the center terminal column.
 ///
 /// Exposed for Wave 3 biome ornament mounting (corner vines, snow caps, brass screws) with
 /// pixel accuracy. Layout is identical across Boring and Fun modes (`CHARTER.md` §3.4).
 #[must_use]
 pub fn main_frame_rect(pane: Rect) -> Rect {
-    let w = pane.width.max(0.0);
-    let h = pane.height.max(0.0);
-    let tele_h = TELEMETRY_STRIP_HEIGHT.min(h);
-    let gap = if h > tele_h {
-        TELEMETRY_STRIP_GAP.min(h - tele_h)
+    let p = sanitize_pane(pane);
+    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
+    let gap = if p.height > tele_h {
+        TELEMETRY_STRIP_GAP.min(p.height - tele_h)
     } else {
         0.0
     };
-    Rect::new(pane.x, pane.y, w, (h - tele_h - gap).max(0.0))
+    Rect::new(p.x, p.y, p.width, (p.height - tele_h - gap).max(0.0))
 }
 
 /// Computes the flush `.v16-telemetry.v16-frame` rectangle (`height: 30px`) positioned
 /// `8px` below [`main_frame_rect`] and flush with the bottom of the center column.
 #[must_use]
 pub fn telemetry_frame_rect(pane: Rect) -> Rect {
-    let w = pane.width.max(0.0);
-    let h = pane.height.max(0.0);
-    let tele_h = TELEMETRY_STRIP_HEIGHT.min(h);
-    let main = main_frame_rect(pane);
-    let gap = if h > tele_h {
-        TELEMETRY_STRIP_GAP.min(h - tele_h)
-    } else {
-        0.0
-    };
-    Rect::new(pane.x, main.y + main.height + gap, w, tele_h)
+    let p = sanitize_pane(pane);
+    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
+    Rect::new(p.x, p.y + p.height - tele_h, p.width, tele_h)
 }
 
 /// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
@@ -1082,11 +1099,7 @@ impl PtyStreamTerminal {
     }
 
     fn clamp_composer_cursor(&self, idx: usize) -> usize {
-        let mut clamped = idx.min(self.composer_draft.len());
-        while clamped > 0 && !self.composer_draft.is_char_boundary(clamped) {
-            clamped -= 1;
-        }
-        clamped
+        clamp_utf8_cursor(&self.composer_draft, idx)
     }
 
     #[must_use]
@@ -1286,7 +1299,10 @@ impl PtyStreamTerminal {
     ) {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let pane = Rect::new(x, y, width, height);
+        let pane = sanitize_pane(Rect::new(x, y, width, height));
+        if pane.width <= 0.0 || pane.height <= 0.0 {
+            return;
+        }
         let main_rect = main_frame_rect(pane);
         let tele_rect = telemetry_frame_rect(pane);
 
@@ -1301,83 +1317,88 @@ impl PtyStreamTerminal {
             extra: serde_json::Map::new(),
         });
 
-        let main_frame = SceneQuad::v16_frame(
-            "terminal_main_frame",
-            main_rect,
-            t.term_bg,
-            t.border,
-            is_fun,
-        )
-        .with_z_layer(Z_PANEL);
-        scene.push_quad(main_frame);
+        if main_rect.height > 0.0 {
+            let main_frame = SceneQuad::v16_frame(
+                "terminal_main_frame",
+                main_rect,
+                t.term_bg,
+                t.border,
+                is_fun,
+            )
+            .with_z_layer(Z_PANEL);
+            scene.push_quad(main_frame);
 
-        let composer_h = composer_height_for_draft(&self.composer_draft, main_rect.height);
-        let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
-        let viewport_rect = Rect::new(
-            main_rect.x,
-            main_rect.y,
-            main_rect.width,
-            (composer_top - main_rect.y).max(0.0),
-        );
-        let composer_rect = Rect::new(
-            main_rect.x,
-            composer_top,
-            main_rect.width,
-            (main_rect.bottom() - composer_top).max(0.0),
-        );
+            let composer_h = composer_height_for_draft(&self.composer_draft, main_rect.height);
+            let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
+            let viewport_rect = Rect::new(
+                main_rect.x,
+                main_rect.y,
+                main_rect.width,
+                (composer_top - main_rect.y).max(0.0),
+            );
+            let composer_rect = Rect::new(
+                main_rect.x,
+                composer_top,
+                main_rect.width,
+                (main_rect.bottom() - composer_top).max(0.0),
+            );
 
-        hit_rects.push(LayoutRect {
-            id: "terminal_viewport".into(),
-            x: viewport_rect.x,
-            y: viewport_rect.y,
-            width: viewport_rect.width,
-            height: viewport_rect.height,
-            kind: Some("terminal_viewport".into()),
-            extra: serde_json::Map::new(),
-        });
+            hit_rects.push(LayoutRect {
+                id: "terminal_viewport".into(),
+                x: viewport_rect.x,
+                y: viewport_rect.y,
+                width: viewport_rect.width,
+                height: viewport_rect.height,
+                kind: Some("terminal_viewport".into()),
+                extra: serde_json::Map::new(),
+            });
 
-        // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
-        let frame_content_inset = 2.0;
-        let show_offline =
-            self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
-        let banner_h = if show_offline {
-            append_offline_banner(
-                Rect::new(
-                    viewport_rect.x + frame_content_inset,
-                    viewport_rect.y + frame_content_inset,
-                    (viewport_rect.width - frame_content_inset * 2.0).max(16.0),
-                    (viewport_rect.height - frame_content_inset).max(0.0),
-                ),
-                self.link_state,
+            // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
+            let frame_content_inset = 2.0;
+            let content_w = (viewport_rect.width - frame_content_inset * 2.0).max(0.0);
+            let show_offline =
+                self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
+            let banner_h = if show_offline && content_w > 0.0 {
+                append_offline_banner(
+                    Rect::new(
+                        viewport_rect.x + frame_content_inset,
+                        viewport_rect.y + frame_content_inset,
+                        content_w,
+                        (viewport_rect.height - frame_content_inset).max(0.0),
+                    ),
+                    self.link_state,
+                    theme,
+                    scene,
+                    hit_rects,
+                )
+            } else {
+                0.0
+            };
+
+            if content_w > 0.0 {
+                append_vt100_grid(
+                    &self.screen,
+                    Rect::new(
+                        viewport_rect.x + frame_content_inset,
+                        viewport_rect.y + frame_content_inset + banner_h,
+                        content_w,
+                        (viewport_rect.height - frame_content_inset - banner_h).max(0.0),
+                    ),
+                    theme,
+                    scene,
+                );
+            }
+
+            append_composer(
+                self,
+                composer_rect,
+                main_rect,
+                is_fun,
                 theme,
                 scene,
                 hit_rects,
-            )
-        } else {
-            0.0
-        };
-
-        append_vt100_grid(
-            &self.screen,
-            Rect::new(
-                viewport_rect.x + frame_content_inset,
-                viewport_rect.y + frame_content_inset + banner_h,
-                (viewport_rect.width - frame_content_inset * 2.0).max(16.0),
-                (viewport_rect.height - frame_content_inset - banner_h).max(0.0),
-            ),
-            theme,
-            scene,
-        );
-
-        append_composer(
-            self,
-            composer_rect,
-            main_rect,
-            is_fun,
-            theme,
-            scene,
-            hit_rects,
-        );
+            );
+        }
 
         append_telemetry_strip(
             &self.telemetry,
@@ -1411,15 +1432,32 @@ const TEXTAREA_BORDER: f64 = 2.0;
 const TEXTAREA_PAD_X: f64 = 10.0;
 const TEXTAREA_PAD_Y: f64 = 8.0;
 
+fn count_draft_lines(draft: &str) -> usize {
+    let mut lines = 1usize;
+    let mut prev_cr = false;
+    for b in draft.bytes() {
+        match b {
+            b'\r' => {
+                lines += 1;
+                prev_cr = true;
+            }
+            b'\n' => {
+                if !prev_cr {
+                    lines += 1;
+                }
+                prev_cr = false;
+            }
+            _ => prev_cr = false,
+        }
+    }
+    lines
+}
+
 fn composer_height_for_draft(draft: &str, main_height: f64) -> f64 {
     let line_count = if draft.is_empty() {
         COMPOSER_MIN_LINES
     } else {
-        let normalized = draft.replace("\r\n", "\n").replace('\r', "\n");
-        normalized
-            .split('\n')
-            .count()
-            .clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
+        count_draft_lines(draft).clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
     };
     let desired = COMPOSER_DIVIDER_H
         + COMPOSER_PAD_Y * 2.0
@@ -1611,10 +1649,10 @@ fn append_vt100_grid(
     let t = &theme.tokens;
     let grid_x = inner_x + TERM_PAD_X;
     let grid_y = content_y + TERM_PAD_Y;
-    let grid_w = (inner_w - TERM_PAD_X * 2.0).max(16.0);
+    let grid_w = inner_w - TERM_PAD_X * 2.0;
     let grid_right = grid_x + grid_w;
     let grid_bottom = content_y + content_h - TERM_PAD_Y;
-    if grid_y + TERM_LINE_HEIGHT > grid_bottom {
+    if grid_w < TERM_CELL_WIDTH || grid_y + TERM_LINE_HEIGHT > grid_bottom {
         return;
     }
 
@@ -1753,10 +1791,7 @@ fn append_vt100_grid(
 }
 
 fn composer_caret_line_col(draft: &str, cursor_byte: usize) -> (usize, usize) {
-    let mut clamped = cursor_byte.min(draft.len());
-    while clamped > 0 && !draft.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
+    let clamped = clamp_utf8_cursor(draft, cursor_byte);
     let prefix = &draft[..clamped];
     let mut row = 0usize;
     let mut col = 0usize;
@@ -1803,15 +1838,21 @@ fn append_composer(
     let inner_w = (main_rect.width - frame_inset * 2.0).max(0.0);
 
     // Export layout-invariant hit_rect covering the entire composer region inside .v16-main (§3.4).
-    hit_rects.push(LayoutRect {
-        id: "terminal_composer".into(),
-        x: composer_rect.x,
-        y: composer_rect.y,
-        width: composer_rect.width,
-        height: composer_rect.height,
-        kind: Some("composer".into()),
-        extra: serde_json::Map::new(),
-    });
+    if composer_rect.height > 0.0 {
+        hit_rects.push(LayoutRect {
+            id: "terminal_composer".into(),
+            x: composer_rect.x,
+            y: composer_rect.y,
+            width: composer_rect.width,
+            height: composer_rect.height,
+            kind: Some("composer".into()),
+            extra: serde_json::Map::new(),
+        });
+    }
+
+    if composer_rect.height < COMPOSER_DIVIDER_H + frame_inset || inner_w <= 0.0 {
+        return;
+    }
 
     // Flush 2px solid theme.tokens.border horizontal divider.
     scene.push_quad(
@@ -1830,6 +1871,9 @@ fn append_composer(
     // Multi-line composer container (`panel_2`, flush inside .v16-main outer border).
     let comp_fill_y = composer_rect.y + COMPOSER_DIVIDER_H;
     let comp_fill_h = (main_rect.bottom() - frame_inset - comp_fill_y).max(0.0);
+    if comp_fill_h <= 0.0 {
+        return;
+    }
     scene.push_quad(
         SceneQuad::new(
             "terminal_composer",
@@ -1846,8 +1890,11 @@ fn append_composer(
     // Inner recessed textarea frame (`8px 10px` padding, `2px solid` border, `theme.tokens.bg` fill).
     let ta_x = main_rect.x + 2.0 + COMPOSER_PAD_X;
     let ta_y = comp_fill_y + COMPOSER_PAD_Y;
-    let ta_w = (main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0).max(16.0);
-    let ta_h = (main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y).max(18.0);
+    let ta_w = main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0;
+    let ta_h = main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y;
+    if ta_w < 16.0 || ta_h < 16.0 {
+        return;
+    }
     let ta_border = if term.composer_focused {
         t.accent
     } else {
@@ -1869,7 +1916,11 @@ fn append_composer(
 
     let text_x = ta_x + TEXTAREA_BORDER + TEXTAREA_PAD_X;
     let text_y = ta_y + TEXTAREA_BORDER + TEXTAREA_PAD_Y;
-    let text_w = (ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0).max(16.0);
+    let text_w = ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0;
+    let text_bottom = ta_y + ta_h - TEXTAREA_BORDER;
+    if text_w < 8.0 || text_y + 10.0 > text_bottom {
+        return;
+    }
     let text_right = text_x + text_w;
 
     if term.composer_draft.is_empty() {
@@ -1991,6 +2042,9 @@ fn append_telemetry_strip(
         width: w,
         height: h,
     } = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
     let t = &theme.tokens;
     let mut bar_quad = SceneQuad::v16_frame("telemetry_bar", rect, t.panel, t.border, is_fun)
         .with_z_layer(Z_PANEL);
@@ -1999,15 +2053,14 @@ fn append_telemetry_strip(
     scene.push_quad(bar_quad);
 
     let mut items: Vec<(&'static str, u8, TelemetryTone)> = Vec::with_capacity(6);
-    if show_agent_gauges || telemetry.ctx_pct.is_some() {
-        items.push((
-            "CTX",
-            telemetry.ctx_pct.unwrap_or(34),
-            TelemetryTone::Accent,
-        ));
-        items.push(("5H", telemetry.five_h_pct.unwrap_or(28), TelemetryTone::Ok));
-        items.push(("7D", telemetry.seven_d_pct.unwrap_or(46), TelemetryTone::Ok));
+    if show_agent_gauges {
+        items.push(("CTX", telemetry.ctx_pct.unwrap_or(0), TelemetryTone::Accent));
+        items.push(("5H", telemetry.five_h_pct.unwrap_or(0), TelemetryTone::Ok));
+        items.push(("7D", telemetry.seven_d_pct.unwrap_or(0), TelemetryTone::Ok));
     } else {
+        if let Some(v) = telemetry.ctx_pct {
+            items.push(("CTX", v, TelemetryTone::Accent));
+        }
         if let Some(v) = telemetry.five_h_pct {
             items.push(("5H", v, TelemetryTone::Ok));
         }
@@ -2022,8 +2075,11 @@ fn append_telemetry_strip(
     let pad_x = 12.0;
     let gap = 10.0;
     let count = items.len() as f64;
-    let usable_w = (w - pad_x * 2.0 - gap * (count - 1.0)).max(24.0);
-    let col_w = (usable_w / count).max(16.0);
+    let usable_w = w - pad_x * 2.0 - gap * (count - 1.0);
+    let col_w = usable_w / count;
+    if h < 20.0 || col_w < 8.0 {
+        return;
+    }
 
     let track_bg = if contrast_on(t.panel) == ColorRgba::rgb(0x10, 0x14, 0x1c) {
         ColorRgba::rgba(16, 24, 40, 28)
