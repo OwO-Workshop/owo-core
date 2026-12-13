@@ -1038,10 +1038,13 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
     shell.set_buddy_installed(true);
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
 
-    // 1. Habitat buddy click cycles 16 buddies; habitat ground click sets walk target; tick walks!
+    // 1. Habitat buddy single-click cycles buddy & opens Buddy Picker; close it, then ground click walks!
     let b0 = shell.left_rail().habitat().helper_buddy_id();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert_ne!(shell.left_rail().habitat().helper_buddy_id(), b0);
+    assert!(shell.buddy_picker_open());
+    let _ = shell.inject_batch(&batch(vec![click_target("buddy_picker_close")]), &clock)?;
+    assert!(!shell.buddy_picker_open());
     let _ = shell.inject_batch(
         &batch(vec![
             InjectEvent::PointerClick {
@@ -1494,6 +1497,11 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
         Some("habitat_buddy"),
         "clicking live moving buddy_ambient_sprite coordinates must hit habitat_buddy"
     );
+    assert!(
+        rt.shell().buddy_picker_open(),
+        "single-clicking live moving habitat_buddy must open Buddy Customizer"
+    );
+    let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
 
     // 2. Clicking ground walks the wired pet toward clicked X and updates facing flip.
     let stage = s1
@@ -1531,11 +1539,15 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     );
     assert!(!amb_walk.flip_x, "walking right must face right");
 
-    // 3. Single-click buddy cycles species & changes rendered pixels; double-click opens Customizer.
+    // 3. Single-click buddy cycles species, updates rendered pixels, AND opens Buddy Customizer.
     let before_species = rt.shell().left_rail().habitat().helper_buddy_id();
     let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
     let after_species = rt.shell().left_rail().habitat().helper_buddy_id();
     assert_ne!(before_species, after_species);
+    assert!(
+        rt.shell().buddy_picker_open(),
+        "single-clicking habitat_buddy must open Buddy Customizer"
+    );
     let (s_cycled, _) = rt.build_scene(1_440, 900, 1.0)?;
     let amb_cycled = s_cycled
         .sprites
@@ -1545,22 +1557,6 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     assert_ne!(
         amb_cycled.rgba_pixels, pixels0,
         "cycling buddy species must update live buddy_ambient_sprite pixels"
-    );
-
-    let _ = rt.inject_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: 0.0,
-            y: 0.0,
-            button: Some("left".into()),
-            count: 2,
-            target_id: Some("habitat_buddy".into()),
-        }]),
-        1_440,
-        900,
-    )?;
-    assert!(
-        rt.shell().buddy_picker_open(),
-        "double-clicking habitat_buddy must open Buddy Customizer"
     );
     let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
 
@@ -2450,5 +2446,71 @@ fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_moti
         tl0.rgba_pixels, tl1.rgba_pixels,
         "reduce_motion must freeze torch animation identically across timestamps"
     );
+    Ok(())
+}
+
+#[test]
+fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -> TestResult {
+    let clock = ManualClock::new(107_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+
+    // 1. In Boring mode (Pillar 6), habitat_buddy and session_avatar_* hit targets do not exist,
+    //    and clicking them or the habitat area keeps Buddy Picker closed.
+    shell.set_display_mode_recorded(DisplayMode::Boring, clock.now_ms());
+    let boring_buddy_before = shell.left_rail().habitat().helper_buddy_id();
+    assert!(
+        shell
+            .inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)
+            .is_err(),
+        "Boring mode must not expose habitat_buddy hit target"
+    );
+    assert!(
+        shell
+            .inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)
+            .is_err(),
+        "Boring mode must not expose session_avatar_* hit target"
+    );
+    assert!(
+        !shell.buddy_picker_open(),
+        "Boring mode must keep Buddy Picker closed"
+    );
+    assert_eq!(
+        shell.left_rail().habitat().helper_buddy_id(),
+        boring_buddy_before,
+        "Boring mode must not mutate habitat helper buddy"
+    );
+
+    // 2. In Fun mode, a single click on habitat_buddy runs the click reaction AND opens Buddy Picker
+    //    targeting the habitat helper buddy on the Buddy tab.
+    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+    let before_id = shell.left_rail().habitat().helper_buddy_id();
+    let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
+    assert!(
+        shell.buddy_picker_open(),
+        "single-clicking habitat_buddy in Fun mode must immediately open Buddy Picker"
+    );
+    assert_eq!(shell.buddy_picker_tab(), BuddyPickerTab::Buddy);
+    assert_ne!(
+        shell.left_rail().habitat().helper_buddy_id(),
+        before_id,
+        "single-clicking habitat_buddy must still trigger habitat_click_buddy() reaction"
+    );
+
+    let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let title = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "buddy_picker_title")
+        .map(|t| t.text.as_str());
+    assert_eq!(
+        title,
+        Some("CUSTOMIZE PET BUDDY"),
+        "Buddy Picker opened via habitat_buddy must target Helper"
+    );
+
+    // Selecting a buddy option updates the habitat helper buddy.
+    let _ = shell.inject_batch(&batch(vec![click_target("buddy_opt_moth")]), &clock)?;
+    assert_eq!(shell.left_rail().habitat().helper_buddy_id(), "moth");
     Ok(())
 }

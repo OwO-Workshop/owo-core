@@ -7026,16 +7026,13 @@ impl BoringShell {
             }
             "habitat_buddy" => {
                 if self.effective_display_mode() == DisplayMode::Fun {
-                    if count >= 2 {
-                        self.close_all_overlays();
-                        self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
-                        self.buddy_picker_tab = BuddyPickerTab::Buddy;
-                        self.buddy_picker_idx = self.current_buddy_picker_active_index();
-                        return "dblclick:habitat_buddy->buddy_picker".to_owned();
-                    }
                     self.left_rail.habitat_click_buddy();
+                    self.close_all_overlays();
+                    self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
+                    self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                    self.buddy_picker_idx = self.current_buddy_picker_active_index();
                     return format!(
-                        "click:habitat_buddy->{}",
+                        "click:habitat_buddy->buddy_picker:{}",
                         self.left_rail.habitat().helper_buddy_id()
                     );
                 }
