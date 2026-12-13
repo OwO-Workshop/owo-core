@@ -30,9 +30,6 @@ pub const MAX_CREDIT_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// Default maximum buffered outbound bytes per stream while waiting for peer `stream.credit`.
 pub const DEFAULT_MAX_QUEUED_BYTES_PER_STREAM: usize = 1024 * 1024;
 
-/// Default chunk size when adapting a local FD stream to `inband` frames (`32 KiB`).
-pub const DEFAULT_INBAND_CHUNK_BYTES: usize = 32 * 1024;
-
 /// Wire parameters for `Notify { method: "stream.credit", params }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,16 +176,20 @@ impl CreditFlowController {
         })
     }
 
+    /// Clamps the maximum emitted `inband` payload size to a negotiated `max_frame_bytes` limit.
+    pub fn clamp_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        let capped = max_frame_bytes.min(MAX_FRAME_BYTES);
+        if capped > INBAND_STREAM_ID_LEN {
+            self.max_inband_payload_bytes = self
+                .max_inband_payload_bytes
+                .min(capped - INBAND_STREAM_ID_LEN);
+        }
+    }
+
     /// Returns the number of currently active bridged `inband` streams.
     #[must_use]
     pub fn active_streams(&self) -> usize {
         self.streams.len()
-    }
-
-    /// Returns the configured initial bidirectional credit window in bytes.
-    #[must_use]
-    pub const fn initial_credit_bytes(&self) -> u64 {
-        self.initial_credit_bytes
     }
 
     /// Returns the current credit snapshot for `stream_id`, if active.
@@ -242,8 +243,8 @@ impl CreditFlowController {
     /// Submits an outbound `inband` payload for `stream_id`, returning ready frames permitted by
     /// `send_credit` and queuing excess bytes up to `max_queued_bytes_per_stream`.
     ///
-    /// Fails closed with [`BridgeError::UnknownStream`] on unregistered streams and
-    /// [`BridgeError::SlowConsumer`] when the bounded backpressure queue would overflow.
+    /// Evaluates the queue cap against post-drain remaining bytes so chunked payloads that fit
+    /// within available `send_credit` never trigger spurious `SlowConsumer` errors.
     pub fn prepare_outbound(
         &mut self,
         stream_id: u32,
@@ -267,15 +268,17 @@ impl CreditFlowController {
             return Ok(vec![InbandFrame { stream_id, payload }]);
         }
 
-        let next_queued = state.pending_outbound_bytes.saturating_add(payload_len);
-        if next_queued > self.max_queued_bytes_per_stream {
+        let total_with_new = state.pending_outbound_bytes.saturating_add(payload_len);
+        let immediate_drain = usize::try_from(state.send_credit).unwrap_or(usize::MAX);
+        let projected_remaining = total_with_new.saturating_sub(immediate_drain);
+        if projected_remaining > self.max_queued_bytes_per_stream {
             return Err(BridgeError::SlowConsumer(format!(
-                "stream {stream_id} outbound backpressure buffer exceeded ({next_queued} > {} B)",
+                "stream {stream_id} outbound backpressure buffer exceeded ({projected_remaining} > {} B)",
                 self.max_queued_bytes_per_stream
             )));
         }
         state.pending_outbound.push_back(payload);
-        state.pending_outbound_bytes = next_queued;
+        state.pending_outbound_bytes = total_with_new;
 
         Ok(drain_outbound_with_credit(
             stream_id,
@@ -320,6 +323,39 @@ impl CreditFlowController {
         ))
     }
 
+    /// Reconciles an explicit locally-originated `stream.credit` grant against local `recv_credit`
+    /// before forwarding it to the remote peer, keeping both sides' windows synchronized.
+    pub fn on_local_credit_grant(
+        &mut self,
+        stream_id: u32,
+        grant_bytes: u64,
+    ) -> Result<(), BridgeError> {
+        if grant_bytes == 0 || grant_bytes > MAX_CREDIT_WINDOW_BYTES {
+            return Err(BridgeError::Ctl(CtlError::InvalidParams(format!(
+                "stream.credit grant_bytes {grant_bytes} outside 1..={MAX_CREDIT_WINDOW_BYTES}"
+            ))));
+        }
+        let state = self
+            .streams
+            .get_mut(&stream_id)
+            .ok_or(BridgeError::UnknownStream(stream_id))?;
+
+        let updated = state.recv_credit.checked_add(grant_bytes).ok_or_else(|| {
+            BridgeError::Ctl(CtlError::InvalidParams(format!(
+                "stream {stream_id} recv_credit overflowed u64"
+            )))
+        })?;
+        if updated > MAX_CREDIT_WINDOW_BYTES {
+            return Err(BridgeError::Ctl(CtlError::InvalidParams(format!(
+                "stream {stream_id} recv_credit {updated} exceeds MAX_CREDIT_WINDOW_BYTES ({MAX_CREDIT_WINDOW_BYTES})"
+            ))));
+        }
+        state.recv_credit = updated;
+        state.recv_consumed_since_grant =
+            state.recv_consumed_since_grant.saturating_sub(grant_bytes);
+        Ok(())
+    }
+
     /// Accounts for an incoming `inband` payload from the remote peer.
     ///
     /// Fails closed with [`BridgeError::SlowConsumer`] if the peer exceeded its advertised
@@ -346,8 +382,12 @@ impl CreditFlowController {
         state.recv_consumed_since_grant = state.recv_consumed_since_grant.saturating_add(len_u64);
 
         if state.recv_consumed_since_grant >= self.replenish_threshold {
-            let grant = state.recv_consumed_since_grant;
-            state.recv_consumed_since_grant = 0;
+            let max_addable = MAX_CREDIT_WINDOW_BYTES.saturating_sub(state.recv_credit);
+            let grant = state.recv_consumed_since_grant.min(max_addable);
+            if grant == 0 {
+                return Ok(None);
+            }
+            state.recv_consumed_since_grant = state.recv_consumed_since_grant.saturating_sub(grant);
             state.recv_credit = state.recv_credit.saturating_add(grant);
             Ok(Some(grant))
         } else {

@@ -341,7 +341,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
         "doctor" => doctor_backup::run_doctor_cli(args, stdout),
         "backup" => doctor_backup::run_backup_cli(args, stdout),
         "restore" => doctor_backup::run_restore_cli(args, stdout),
-        "bridge-stdio" => bridge_cmd::run_bridge_stdio_with_io(args, stdin, stdout),
+        "bridge-stdio" => bridge_cmd::run_bridge_stdio_with_io(args, stdout),
         other => Err(RpcError::InvalidArgument(format!(
             "unsupported local bootstrap command '{other}'"
         ))),

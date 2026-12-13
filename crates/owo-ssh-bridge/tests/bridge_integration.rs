@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     read_wire_frame, write_wire_frame, AuditToken, CallerOrigin, CtlServerSession, CtlUnixListener,
-    Envelope, ErrorCode, HelloParams, HelloResult, HelloSnapshot, InbandFrame,
+    Envelope, ErrorCode, HelloParams, HelloResult, HelloSnapshot, InbandFrame, PeerAuthPolicy,
     PeerCodeSigningIdentity, PeerRole, ServerConfig, ServiceCallParams, StreamFdKind,
     StreamOpenParams, StreamOpenResult, StreamTransport, ThemePreset, VerifiedPeer, WireFrame,
     FEATURE_INBAND_STREAMS, FEATURE_SCM_RIGHTS, INVALID_AUDIT_TOKEN, MAX_FRAME_BYTES,
@@ -16,10 +16,10 @@ use owo_ctl::{
 };
 use owo_ssh_bridge::{
     build_ssh_bridge_args, connect_authenticated_owod, pump_fd_stream_to_inband, run_stdio_bridge,
-    run_stdio_bridge_on_socket, sanitize_host_id_slug, verify_bridge_peer, BridgeAuthConfig,
-    BridgeConfig, BridgeEngine, BridgeError, CreditFlowController, SshBridgeSpec,
-    StreamCreditParams, DEFAULT_CONNECT_TIMEOUT, FEATURE_STREAM_CREDIT, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT,
+    run_stdio_bridge_on_socket, sanitize_host_id_slug, verify_bridge_peer,
+    verify_post_launchd_peer, BridgeAuthConfig, BridgeConfig, BridgeEngine, BridgeError,
+    CreditFlowController, SshBridgeSpec, StreamCreditParams, DEFAULT_CONNECT_TIMEOUT,
+    FEATURE_STREAM_CREDIT, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
 };
 use serde_json::{json, Map, Value};
 
@@ -236,8 +236,12 @@ fn hello_strips_scm_rights_and_fails_closed_when_required() -> TestResult {
     let cfg = BridgeConfig::new("box-a")?.with_peer_host_id("box-b")?;
     let mut engine = BridgeEngine::new(cfg)?;
 
-    // Optional scm_rights in features[] is stripped and replaced with inband + stream_credit.
-    let req = sample_hello_req(1, vec![FEATURE_SCM_RIGHTS, "rpc_cancel"], vec![])?;
+    // Optional scm_rights in features[] is stripped while requested inband_streams is preserved.
+    let req = sample_hello_req(
+        1,
+        vec![FEATURE_SCM_RIGHTS, FEATURE_INBAND_STREAMS, "rpc_cancel"],
+        vec![],
+    )?;
     let actions = engine.on_from_local(WireFrame::Control(req))?;
     assert!(actions.to_local.is_empty());
     assert_eq!(actions.to_stdio.len(), 1);
@@ -945,8 +949,8 @@ fn real_unix_socket_dual_host_bridge_end_to_end() -> TestResult {
 
     // Close cleanly and verify all 48 bytes arrived intact plus credit grants fired.
     drop(local_client);
-    let local_report = local_bridge.join().map_err(|_| "local bridge panicked")??;
-    let remote_report = remote_bridge
+    let local_stats = local_bridge.join().map_err(|_| "local bridge panicked")??;
+    let remote_stats = remote_bridge
         .join()
         .map_err(|_| "remote bridge panicked")??;
     let received_bytes = remote_hub
@@ -955,9 +959,9 @@ fn real_unix_socket_dual_host_bridge_end_to_end() -> TestResult {
         .map_err(|e| format!("remote hub error: {e}"))?;
 
     assert_eq!(received_bytes, expected_payload);
-    assert!(local_report.stats.credit_grants_received >= 1);
-    assert!(remote_report.stats.credit_grants_sent >= 1);
-    assert!(local_report.stats.fd_streams_converted >= 1);
+    assert!(local_stats.credit_grants_received >= 1);
+    assert!(remote_stats.credit_grants_sent >= 1);
+    assert!(local_stats.fd_streams_converted >= 1);
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -991,5 +995,223 @@ fn connect_authenticated_owod_fails_closed_on_insecure_dir_and_symlink() -> Test
     assert_eq!(err.error_code(), ErrorCode::Unauthorized);
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_cold_launchd_hello_subset_duplicate_id_and_credit_edge_cases() -> TestResult {
+    // 1. Cold launchd post-hello re-verification fails closed on pid=1 or missing code signing.
+    let signed_policy = PeerAuthPolicy {
+        verify_code_signing: true,
+        required_team_id: Some("OWOTEAM123".into()),
+        mux_pids: Vec::new(),
+        reject_pty_descendants: false,
+    };
+    let still_launchd = sample_peer(0, 0, 1, None);
+    let err = verify_post_launchd_peer(&still_launchd, &signed_policy)
+        .err()
+        .ok_or("expected still-launchd rejection")?;
+    assert_eq!(err.error_code(), ErrorCode::Unauthorized);
+
+    let unsigned_user = sample_peer(501, 20, 4242, None);
+    let err = verify_post_launchd_peer(&unsigned_user, &signed_policy)
+        .err()
+        .ok_or("expected missing code_signing rejection after launchd handoff")?;
+    assert_eq!(err.error_code(), ErrorCode::Unauthorized);
+
+    let signed_user = sample_peer(
+        501,
+        20,
+        4242,
+        Some(dev_id_sig("com.owo.owod", "OWOTEAM123")),
+    );
+    verify_post_launchd_peer(&signed_user, &signed_policy)?;
+
+    // 2. Hello subset invariant + max_frame_bytes clamping: client omitting `inband_streams`
+    //    must NOT receive unrequested synthesized features back in HelloResult.features.
+    let mut cfg = BridgeConfig::new("box-a")?.with_peer_host_id("box-b")?;
+    cfg.max_frame_bytes = 8_192;
+    cfg.initial_credit_bytes = 32;
+    cfg.max_queued_bytes_per_stream = 16;
+    let mut engine = BridgeEngine::new(cfg)?;
+
+    let req = sample_hello_req(1, vec!["rpc_cancel"], vec![])?;
+    let a = engine.on_from_local(WireFrame::Control(req))?;
+    match &a.to_stdio[0] {
+        WireFrame::Control(Envelope::Req { params, .. }) => {
+            assert_eq!(
+                params.get("max_frame_bytes").and_then(Value::as_u64),
+                Some(8_192)
+            );
+        }
+        other => return Err(format!("expected clamped hello Req, got {other:?}").into()),
+    }
+    let res_obj = HelloResult {
+        protocol: PROTOCOL_NAME.to_owned(),
+        negotiated_protocol_version: PROTOCOL_VERSION,
+        server_protocol_version: PROTOCOL_VERSION,
+        server_min_protocol_version: MIN_PROTOCOL_VERSION,
+        protocol_compat: None,
+        daemon_version: "2.0.0".to_owned(),
+        session_id: "ses_0123456789abcdef".to_owned(),
+        max_frame_bytes: 8_192,
+        ping_interval_ms: 0,
+        idle_timeout_ms: 45_000,
+        capabilities: vec!["events".into()],
+        snapshot: HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+        features: vec![
+            "rpc_cancel".into(),
+            FEATURE_INBAND_STREAMS.into(),
+            FEATURE_STREAM_CREDIT.into(),
+            FEATURE_SCM_RIGHTS.into(),
+        ],
+        client_id: Some("cli_0123456789abcdef".into()),
+        hub_epoch: Some(1),
+    };
+    let Value::Object(res_map) = serde_json::to_value(&res_obj)? else {
+        return Err("serialize hello result".into());
+    };
+    let res_a = engine.on_from_stdio(WireFrame::Control(Envelope::ResOk {
+        id: 1,
+        result: res_map,
+    }))?;
+    match &res_a.to_local[0] {
+        WireFrame::Control(Envelope::ResOk { result, .. }) => {
+            let feats: Vec<&str> = result
+                .get("features")
+                .and_then(Value::as_array)
+                .ok_or("missing features")?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(feats, vec!["rpc_cancel"]);
+        }
+        other => return Err(format!("expected HelloRes, got {other:?}").into()),
+    }
+
+    // 3. Duplicate in-flight req.id fails closed and cannot evict StreamOpen tracking.
+    let open = StreamOpenParams {
+        service_id: "ptyd".to_owned(),
+        purpose: "pty.io".to_owned(),
+        transports: vec![StreamTransport::Fd],
+        fd_kind: Some(StreamFdKind::Socket),
+        max_bytes: None,
+        host_id: Some("box-b".to_owned()),
+        extra: Map::new(),
+    };
+    let Value::Object(open_map) = serde_json::to_value(&open)? else {
+        return Err("serialize stream.open".into());
+    };
+    let _ = engine.on_from_local(WireFrame::Control(Envelope::Req {
+        id: 9,
+        method: "stream.open".to_owned(),
+        params: open_map,
+    }))?;
+    let dup = engine.on_from_local(WireFrame::Control(Envelope::Req {
+        id: 9,
+        method: "service.call".to_owned(),
+        params: Map::new(),
+    }))?;
+    assert!(dup.to_stdio.is_empty());
+    match &dup.to_local[0] {
+        WireFrame::Control(Envelope::ResErr { id, error }) => {
+            assert_eq!(*id, 9);
+            assert_eq!(error.code, ErrorCode::InvalidParams);
+        }
+        other => return Err(format!("expected duplicate-id ResErr, got {other:?}").into()),
+    }
+
+    // Complete stream.open id=9 -> registers stream 12.
+    let ok_open = StreamOpenResult {
+        stream_id: 12,
+        transport: StreamTransport::Inband,
+        fd_kind: None,
+        shm_bytes: None,
+        extra: Map::new(),
+    };
+    let Value::Object(ok_open_map) = serde_json::to_value(&ok_open)? else {
+        return Err("serialize stream.open res".into());
+    };
+    let _ = engine.on_from_stdio(WireFrame::Control(Envelope::ResOk {
+        id: 9,
+        result: ok_open_map,
+    }))?;
+
+    // 4. Post-drain queue cap: sending 32 bytes (= send_credit, > max_queued 16) succeeds cleanly!
+    let drained = engine.on_from_local(WireFrame::Inband(InbandFrame {
+        stream_id: 12,
+        payload: vec![b'a'; 32],
+    }))?;
+    assert_eq!(drained.to_stdio.len(), 1);
+
+    // 5. Looped egress stream.close fails closed with CycleDetected WITHOUT tearing down stream 12!
+    let mut bad_close = Map::new();
+    bad_close.insert("stream_id".into(), Value::from(12u32));
+    bad_close.insert("origin_host".into(), Value::String("box-c".into()));
+    bad_close.insert("hop_count".into(), Value::from(1u8));
+    let err = engine
+        .on_from_local(WireFrame::Control(Envelope::Notify {
+            method: METHOD_STREAM_CLOSE.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: bad_close,
+        }))
+        .err()
+        .ok_or("expected CycleDetected on looped stream.close")?;
+    assert_eq!(err.error_code(), ErrorCode::CycleDetected);
+    assert_eq!(
+        engine.credits().active_streams(),
+        1,
+        "rejected looped stream.close must not close live stream"
+    );
+
+    // 6. Local stream.credit reconciles local recv_credit atomically.
+    let mut local_credit = Map::new();
+    local_credit.insert("stream_id".into(), Value::from(12u32));
+    local_credit.insert("grant_bytes".into(), Value::from(16u64));
+    let _ = engine.on_from_local(WireFrame::Control(Envelope::Notify {
+        method: METHOD_STREAM_CREDIT.to_owned(),
+        seq: None,
+        ts_ms: None,
+        params: local_credit,
+    }))?;
+    let snap = engine.credits().snapshot(12).ok_or("missing stream 12")?;
+    assert_eq!(snap.recv_credit, 48);
+
+    // 7. Inbound events.emit Req preserves origin_host & hop_count into owod!
+    let mut ev_req = Map::new();
+    ev_req.insert("topic".into(), Value::String("ptyd.session.updated".into()));
+    ev_req.insert("source_service".into(), Value::String("ptyd".into()));
+    ev_req.insert("payload".into(), json!({"ok": true}));
+    ev_req.insert("origin_host".into(), Value::String("box-b".into()));
+    ev_req.insert("hop_count".into(), Value::from(1u8));
+    let ev_actions = engine.on_from_stdio(WireFrame::Control(Envelope::Req {
+        id: 51,
+        method: "events.emit".to_owned(),
+        params: ev_req,
+    }))?;
+    match &ev_actions.to_local[0] {
+        WireFrame::Control(Envelope::Req { params, .. }) => {
+            assert_eq!(
+                params.get("origin_host").and_then(Value::as_str),
+                Some("box-b")
+            );
+            assert_eq!(params.get("hop_count").and_then(Value::as_u64), Some(1));
+        }
+        other => return Err(format!("expected events.emit Req, got {other:?}").into()),
+    }
+
+    // 8. SSH target rejects user@-host option smuggling and forwards --max-frame-bytes.
+    assert!(SshBridgeSpec::new("alice@-evil", "box-a", "box-b").is_err());
+    let mut spec = SshBridgeSpec::new("alice@box-b", "box-a", "box-b")?;
+    spec.max_frame_bytes = Some(16_384);
+    let ssh_args = build_ssh_bridge_args(&spec)?;
+    assert!(ssh_args
+        .last()
+        .is_some_and(|cmd| cmd.contains("--max-frame-bytes 16384")));
+
     Ok(())
 }

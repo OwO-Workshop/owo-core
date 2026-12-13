@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use owo_ctl::{
     validate_peering_notification, CtlError, Envelope, ErrorCode, StreamOpenParams,
     StreamOpenResult, StreamTransport, WireFrame, FEATURE_INBAND_STREAMS, FEATURE_SCM_RIGHTS,
-    MAX_INFLIGHT_REQUESTS, MAX_NOTIFICATION_HOP_COUNT, RESERVED_HOST_LOCAL,
+    MAX_INFLIGHT_REQUESTS, MAX_NOTIFICATION_HOP_COUNT, MIN_NEGOTIATED_FRAME_BYTES,
+    RESERVED_HOST_LOCAL,
 };
 use serde_json::{Map, Value};
 
@@ -20,11 +21,13 @@ use crate::{BridgeConfig, BridgeError};
 
 const FIELD_ORIGIN_HOST: &str = "origin_host";
 const FIELD_HOP_COUNT: &str = "hop_count";
+const MAX_HELLO_FEATURES: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingMethod {
-    Hello,
+    Hello { injected_features: Vec<String> },
     StreamOpen,
+    Other,
 }
 
 /// Output frames produced by a single [`BridgeEngine`] state transition.
@@ -106,21 +109,10 @@ impl BridgeEngine {
         })
     }
 
-    /// Returns this endpoint's bridge configuration.
-    #[must_use]
-    pub const fn config(&self) -> &BridgeConfig {
-        &self.config
-    }
-
     /// Returns a read-only reference to the `stream.credit` controller.
     #[must_use]
     pub const fn credits(&self) -> &CreditFlowController {
         &self.credits
-    }
-
-    /// Returns a mutable reference to the `stream.credit` controller (e.g., for local FD pumping).
-    pub fn credits_mut(&mut self) -> &mut CreditFlowController {
-        &mut self.credits
     }
 
     /// Returns cumulative bridge statistics.
@@ -152,13 +144,14 @@ impl BridgeEngine {
         match frame {
             WireFrame::Control(env) => self.handle_stdio_control(env),
             WireFrame::Inband(inband) => {
+                let stream_id = inband.stream_id;
                 let maybe_grant = self
                     .credits
-                    .on_inbound_data(inband.stream_id, inband.payload.len())?;
-                let mut actions = BridgeActions::to_local_one(WireFrame::Inband(inband.clone()));
+                    .on_inbound_data(stream_id, inband.payload.len())?;
+                let mut actions = BridgeActions::to_local_one(WireFrame::Inband(inband));
                 if let Some(grant_bytes) = maybe_grant {
                     let credit_params = StreamCreditParams {
-                        stream_id: inband.stream_id,
+                        stream_id,
                         grant_bytes,
                         origin_host: Some(self.config.local_host_id.clone()),
                         hop_count: Some(1),
@@ -184,11 +177,23 @@ impl BridgeEngine {
                 method,
                 mut params,
             } => {
+                if self.pending_local_requests.contains_key(&id) {
+                    let err = BridgeError::Ctl(CtlError::InvalidParams(format!(
+                        "duplicate in-flight local req.id {id}"
+                    )));
+                    return Ok(BridgeActions::reply_local_err(id, &err));
+                }
+
                 if method == "hello" {
-                    if let Err(err) = self.sanitize_hello_request(&mut params) {
-                        return Ok(BridgeActions::reply_local_err(id, &err));
-                    }
-                    track_pending(&mut self.pending_local_requests, id, PendingMethod::Hello)?;
+                    let injected_features = match self.sanitize_hello_request(&mut params) {
+                        Ok(injected) => injected,
+                        Err(err) => return Ok(BridgeActions::reply_local_err(id, &err)),
+                    };
+                    track_pending(
+                        &mut self.pending_local_requests,
+                        id,
+                        PendingMethod::Hello { injected_features },
+                    )?;
                     return Ok(BridgeActions::to_stdio_one(WireFrame::Control(
                         Envelope::Req { id, method, params },
                     )));
@@ -201,16 +206,15 @@ impl BridgeEngine {
                     return Ok(BridgeActions::reply_local_err(id, &err));
                 }
 
-                if method == "stream.open" {
+                let pending_kind = if method == "stream.open" {
                     if let Err(err) = self.rewrite_stream_open_to_inband(&mut params) {
                         return Ok(BridgeActions::reply_local_err(id, &err));
                     }
-                    track_pending(
-                        &mut self.pending_local_requests,
-                        id,
-                        PendingMethod::StreamOpen,
-                    )?;
-                }
+                    PendingMethod::StreamOpen
+                } else {
+                    PendingMethod::Other
+                };
+                track_pending(&mut self.pending_local_requests, id, pending_kind)?;
 
                 Ok(BridgeActions::to_stdio_one(WireFrame::Control(
                     Envelope::Req { id, method, params },
@@ -218,15 +222,15 @@ impl BridgeEngine {
             }
             Envelope::ResOk { id, mut result } => {
                 match self.pending_stdio_requests.remove(&id) {
-                    Some(PendingMethod::Hello) => {
-                        self.strip_scm_rights_from_hello_result(&mut result);
+                    Some(PendingMethod::Hello { injected_features }) => {
+                        self.sanitize_hello_result(&mut result, &injected_features);
                     }
                     Some(PendingMethod::StreamOpen) => {
                         if let Err(err) = self.validate_and_register_stream_open_result(&result) {
                             return Ok(BridgeActions::reply_stdio_err(id, &err));
                         }
                     }
-                    None => {}
+                    Some(PendingMethod::Other) | None => {}
                 }
                 Ok(BridgeActions::to_stdio_one(WireFrame::Control(
                     Envelope::ResOk { id, result },
@@ -244,6 +248,15 @@ impl BridgeEngine {
                 ts_ms,
                 mut params,
             } => {
+                // Validate and stamp provenance BEFORE mutating any stream/credit state so a
+                // rejected cycle can never tear down an active stream or desync counters.
+                if let Err(err) = self.stamp_egress_provenance(&mut params) {
+                    if matches!(err, BridgeError::CycleDetected(_)) {
+                        self.stats.loops_rejected = self.stats.loops_rejected.saturating_add(1);
+                    }
+                    return Err(err);
+                }
+
                 if method == METHOD_STREAM_CREDIT {
                     let parsed: StreamCreditParams =
                         serde_json::from_value(Value::Object(params.clone())).map_err(|err| {
@@ -252,18 +265,10 @@ impl BridgeEngine {
                             )))
                         })?;
                     parsed.validate()?;
-                    self.stamp_egress_provenance(&mut params)?;
+                    self.credits
+                        .on_local_credit_grant(parsed.stream_id, parsed.grant_bytes)?;
                     self.stats.credit_grants_sent = self.stats.credit_grants_sent.saturating_add(1);
-                    return Ok(BridgeActions::to_stdio_one(WireFrame::Control(
-                        Envelope::Notify {
-                            method,
-                            seq,
-                            ts_ms,
-                            params,
-                        },
-                    )));
-                }
-                if method == METHOD_STREAM_CLOSE {
+                } else if method == METHOD_STREAM_CLOSE {
                     let parsed: StreamCloseParams =
                         serde_json::from_value(Value::Object(params.clone())).map_err(|err| {
                             BridgeError::Ctl(CtlError::InvalidParams(format!(
@@ -272,22 +277,6 @@ impl BridgeEngine {
                         })?;
                     parsed.validate()?;
                     self.credits.close_stream(parsed.stream_id);
-                    self.stamp_egress_provenance(&mut params)?;
-                    return Ok(BridgeActions::to_stdio_one(WireFrame::Control(
-                        Envelope::Notify {
-                            method,
-                            seq,
-                            ts_ms,
-                            params,
-                        },
-                    )));
-                }
-
-                if let Err(err) = self.stamp_egress_provenance(&mut params) {
-                    if matches!(err, BridgeError::CycleDetected(_)) {
-                        self.stats.loops_rejected = self.stats.loops_rejected.saturating_add(1);
-                    }
-                    return Err(err);
                 }
 
                 Ok(BridgeActions::to_stdio_one(WireFrame::Control(
@@ -318,37 +307,56 @@ impl BridgeEngine {
                 method,
                 mut params,
             } => {
+                if self.pending_stdio_requests.contains_key(&id) {
+                    let err = BridgeError::Ctl(CtlError::InvalidParams(format!(
+                        "duplicate in-flight stdio req.id {id}"
+                    )));
+                    return Ok(BridgeActions::reply_stdio_err(id, &err));
+                }
+
                 if method == "hello" {
-                    if let Err(err) = self.sanitize_hello_request(&mut params) {
-                        return Ok(BridgeActions::reply_stdio_err(id, &err));
-                    }
-                    track_pending(&mut self.pending_stdio_requests, id, PendingMethod::Hello)?;
+                    let injected_features = match self.sanitize_hello_request(&mut params) {
+                        Ok(injected) => injected,
+                        Err(err) => return Ok(BridgeActions::reply_stdio_err(id, &err)),
+                    };
+                    track_pending(
+                        &mut self.pending_stdio_requests,
+                        id,
+                        PendingMethod::Hello { injected_features },
+                    )?;
                     return Ok(BridgeActions::to_local_one(WireFrame::Control(
                         Envelope::Req { id, method, params },
                     )));
                 }
 
-                if let Err(err) = self.validate_ingress_provenance(&mut params, false) {
+                let preserves_peering_fields =
+                    matches!(method.as_str(), "events.emit" | "event.emit");
+                if let Err(err) =
+                    self.validate_ingress_provenance(&mut params, preserves_peering_fields)
+                {
                     if matches!(err, BridgeError::CycleDetected(_)) {
                         self.stats.loops_rejected = self.stats.loops_rejected.saturating_add(1);
                     }
                     return Ok(BridgeActions::reply_stdio_err(id, &err));
                 }
-                // Strip bridge transport provenance fields before forwarding strict `Req` DTOs
-                // (such as `ServiceCallParams` with `#[serde(deny_unknown_fields)]`) to `owod`.
-                params.remove(FIELD_ORIGIN_HOST);
-                params.remove(FIELD_HOP_COUNT);
 
-                if method == "stream.open" {
+                // Preserve `origin_host`/`hop_count` on peering-aware requests (`events.emit` /
+                // `event.emit`) so `owod` retains hop provenance on re-broadcast; strip bridge
+                // metadata on strict `#[serde(deny_unknown_fields)]` RPC DTOs (`service.call`).
+                if !preserves_peering_fields {
+                    params.remove(FIELD_ORIGIN_HOST);
+                    params.remove(FIELD_HOP_COUNT);
+                }
+
+                let pending_kind = if method == "stream.open" {
                     if let Err(err) = self.rewrite_stream_open_to_inband(&mut params) {
                         return Ok(BridgeActions::reply_stdio_err(id, &err));
                     }
-                    track_pending(
-                        &mut self.pending_stdio_requests,
-                        id,
-                        PendingMethod::StreamOpen,
-                    )?;
-                }
+                    PendingMethod::StreamOpen
+                } else {
+                    PendingMethod::Other
+                };
+                track_pending(&mut self.pending_stdio_requests, id, pending_kind)?;
 
                 Ok(BridgeActions::to_local_one(WireFrame::Control(
                     Envelope::Req { id, method, params },
@@ -356,15 +364,15 @@ impl BridgeEngine {
             }
             Envelope::ResOk { id, mut result } => {
                 match self.pending_local_requests.remove(&id) {
-                    Some(PendingMethod::Hello) => {
-                        self.strip_scm_rights_from_hello_result(&mut result);
+                    Some(PendingMethod::Hello { injected_features }) => {
+                        self.sanitize_hello_result(&mut result, &injected_features);
                     }
                     Some(PendingMethod::StreamOpen) => {
                         if let Err(err) = self.validate_and_register_stream_open_result(&result) {
                             return Ok(BridgeActions::reply_local_err(id, &err));
                         }
                     }
-                    None => {}
+                    Some(PendingMethod::Other) | None => {}
                 }
                 Ok(BridgeActions::to_local_one(WireFrame::Control(
                     Envelope::ResOk { id, result },
@@ -451,7 +459,7 @@ impl BridgeEngine {
     fn sanitize_hello_request(
         &mut self,
         params: &mut Map<String, Value>,
-    ) -> Result<(), BridgeError> {
+    ) -> Result<Vec<String>, BridgeError> {
         if let Some(Value::Array(req_feats)) = params.get("required_features") {
             if req_feats
                 .iter()
@@ -460,6 +468,15 @@ impl BridgeEngine {
                 return Err(BridgeError::UnsupportedTransport(
                     "required feature 'scm_rights' is forbidden across stdio bridge".into(),
                 ));
+            }
+        }
+
+        // Clamp `max_frame_bytes` down to the bridge's configured cap so the hub never emits
+        // frames larger than this bridge accepts.
+        if let Some(requested_max) = params.get("max_frame_bytes").and_then(Value::as_u64) {
+            let cap_u64 = self.config.max_frame_bytes as u64;
+            if requested_max > cap_u64 {
+                params.insert("max_frame_bytes".to_owned(), Value::from(cap_u64));
             }
         }
 
@@ -491,29 +508,49 @@ impl BridgeEngine {
             None => Vec::new(),
         };
 
-        if !features.iter().any(|f| f == FEATURE_INBAND_STREAMS) {
-            features.push(FEATURE_INBAND_STREAMS.to_owned());
-        }
-        if !features.iter().any(|f| f == FEATURE_STREAM_CREDIT) {
-            features.push(FEATURE_STREAM_CREDIT.to_owned());
+        let mut injected = Vec::new();
+        for synthetic in [FEATURE_INBAND_STREAMS, FEATURE_STREAM_CREDIT] {
+            if !features.iter().any(|f| f == synthetic) && features.len() < MAX_HELLO_FEATURES {
+                features.push(synthetic.to_owned());
+                injected.push(synthetic.to_owned());
+            }
         }
         params.insert(
             "features".to_owned(),
             Value::Array(features.into_iter().map(Value::String).collect()),
         );
-        Ok(())
+        Ok(injected)
     }
 
-    fn strip_scm_rights_from_hello_result(&mut self, result: &mut Map<String, Value>) {
+    fn sanitize_hello_result(
+        &mut self,
+        result: &mut Map<String, Value>,
+        injected_features: &[String],
+    ) {
+        if let Some(negotiated_max) = result.get("max_frame_bytes").and_then(Value::as_u64) {
+            if negotiated_max >= u64::from(MIN_NEGOTIATED_FRAME_BYTES) {
+                if let Ok(cap) = usize::try_from(negotiated_max) {
+                    self.credits.clamp_max_frame_bytes(cap);
+                }
+            }
+        }
         if let Some(Value::Array(arr)) = result.get_mut("features") {
-            let before = arr.len();
+            let before_scm = arr.len();
             arr.retain(|v| v.as_str() != Some(FEATURE_SCM_RIGHTS));
-            let removed = before.saturating_sub(arr.len());
-            if removed > 0 {
+            let removed_scm = before_scm.saturating_sub(arr.len());
+            if removed_scm > 0 {
                 self.stats.scm_rights_stripped = self
                     .stats
                     .scm_rights_stripped
-                    .saturating_add(removed as u64);
+                    .saturating_add(removed_scm as u64);
+            }
+            // Strip any bridge-synthesized features the requester did not originally advertise so
+            // `CtlClient::handshake`'s strict subset check stays intact.
+            if !injected_features.is_empty() {
+                arr.retain(|v| {
+                    v.as_str()
+                        .is_none_or(|s| !injected_features.iter().any(|inj| inj == s))
+                });
             }
         }
     }
@@ -618,9 +655,8 @@ impl BridgeEngine {
     /// Validates provenance on frames arriving from remote stdio into the local host.
     ///
     /// Always fails closed with [`BridgeError::CycleDetected`] when `hop_count > 1` or when
-    /// `origin_host == local_host_id`. On notifications (`require_provenance == true`), enforces
-    /// that a concrete remote `origin_host` and `hop_count == 1` are present (or stamped from
-    /// configured `peer_host_id` when a direct peer omits provenance on hop 0).
+    /// `origin_host == local_host_id`. On notifications and `events.emit` requests
+    /// (`require_provenance == true`), enforces concrete remote `origin_host` and `hop_count == 1`.
     fn validate_ingress_provenance(
         &self,
         params: &mut Map<String, Value>,
@@ -646,17 +682,9 @@ impl BridgeEngine {
         }
 
         match (existing_origin.as_deref(), existing_hops) {
-            (Some(origin), Some(hops)) if hops > 0 => {
+            (origin, Some(hops @ 1..)) => {
                 validate_peering_notification(
-                    Some(origin),
-                    Some(hops),
-                    Some(self.config.local_host_id.as_str()),
-                )?;
-                Ok(())
-            }
-            (None, Some(hops)) if hops > 0 => {
-                validate_peering_notification(
-                    None,
+                    origin,
                     Some(hops),
                     Some(self.config.local_host_id.as_str()),
                 )?;
@@ -698,7 +726,6 @@ impl BridgeEngine {
                     )))
                 }
             }
-            _ => Ok(()),
         }
     }
 }
@@ -708,7 +735,7 @@ fn track_pending(
     id: u64,
     method: PendingMethod,
 ) -> Result<(), BridgeError> {
-    if pending.len() >= MAX_INFLIGHT_REQUESTS && !pending.contains_key(&id) {
+    if pending.len() >= MAX_INFLIGHT_REQUESTS {
         return Err(BridgeError::Ctl(CtlError::stream(
             ErrorCode::TooManyInflight,
             format!("pending bridged control requests exceeded limit ({MAX_INFLIGHT_REQUESTS})"),

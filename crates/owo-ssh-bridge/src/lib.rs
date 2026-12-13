@@ -4,7 +4,8 @@
 //! while preserving four hard security and correctness invariants:
 //!
 //! 1. **Dual-Host Peer Auth (`auth`):** Local `audit_token_t` and Apple Developer ID `Team-ID`
-//!    peer verification are enforced independently on both local and remote `owod.sock` ends.
+//!    peer verification are enforced independently on both local and remote `owod.sock` ends
+//!    (including post-`hello` re-verification after cold macOS `launchd` activation).
 //! 2. **Zero `scm_rights` Leakage (`engine`):** `"scm_rights"` is stripped from `hello`
 //!    negotiation (failing closed with `UNSUPPORTED_TRANSPORT` if required), and `stream.open`
 //!    `fd`/`shm` requests are converted to `inband` framing.
@@ -20,7 +21,9 @@ pub mod credit;
 pub mod engine;
 pub mod relay;
 
+use std::env::VarError;
 use std::fmt;
+use std::path::PathBuf;
 
 use owo_ctl::{
     is_valid_remote_host_id, CtlError, ErrorCode, ErrorObject, MAX_FRAME_BYTES,
@@ -29,20 +32,24 @@ use owo_ctl::{
 
 pub use auth::{
     build_ssh_bridge_args, connect_authenticated_owod, validate_remote_binary, validate_ssh_target,
-    validate_team_id, verify_bridge_peer, BridgeAuthConfig, SshBridgeSpec, DEFAULT_CONNECT_TIMEOUT,
-    MAX_REMOTE_BINARY_LEN, MAX_SSH_TARGET_LEN, MAX_TEAM_ID_LEN,
+    validate_team_id, verify_bridge_peer, verify_post_launchd_peer, BridgeAuthConfig,
+    SshBridgeSpec, DEFAULT_CONNECT_TIMEOUT, MAX_REMOTE_BINARY_LEN, MAX_SSH_TARGET_LEN,
+    MAX_TEAM_ID_LEN,
 };
 pub use credit::{
     pump_fd_stream_to_inband, CreditFlowController, StreamCloseParams, StreamCreditParams,
-    StreamCreditSnapshot, DEFAULT_INBAND_CHUNK_BYTES, DEFAULT_INITIAL_CREDIT_BYTES,
-    DEFAULT_MAX_QUEUED_BYTES_PER_STREAM, FEATURE_STREAM_CREDIT, MAX_CREDIT_WINDOW_BYTES,
-    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
+    StreamCreditSnapshot, DEFAULT_INITIAL_CREDIT_BYTES, DEFAULT_MAX_QUEUED_BYTES_PER_STREAM,
+    FEATURE_STREAM_CREDIT, MAX_CREDIT_WINDOW_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
 };
 pub use engine::{BridgeActions, BridgeEngine, BridgeStats};
 pub use relay::{
-    run_sequential_bridge, run_stdio_bridge, run_stdio_bridge_on_socket, spawn_and_run_ssh_bridge,
-    BridgeRelayReport, StdioWriter,
+    run_stdio_bridge, run_stdio_bridge_on_socket, spawn_and_run_ssh_bridge, ProcessStdoutWriter,
+    StdioWriter,
 };
+
+/// Environment variable enforcing a default Apple Developer ID Team ID on local `owod.sock`
+/// peer authentication for both `owo bridge-stdio` and `owo-ssh-bridge --stdio`.
+pub const ENV_BRIDGE_REQUIRED_TEAM_ID: &str = "OWO_BRIDGE_REQUIRED_TEAM_ID";
 
 /// Configuration for one endpoint of `owo-ssh-bridge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +142,129 @@ impl BridgeConfig {
         self.auth.validate()?;
         Ok(())
     }
+}
+
+/// Parsed CLI action shared by `owo bridge-stdio` and `owo-ssh-bridge --stdio`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StdioCliAction {
+    Help,
+    Run {
+        socket: Option<PathBuf>,
+        config: BridgeConfig,
+    },
+}
+
+/// Reads [`ENV_BRIDGE_REQUIRED_TEAM_ID`] fail-closed: returns `Ok(None)` ONLY when unset;
+/// fails closed on non-Unicode or empty/invalid Team-ID values (never silently disabling auth).
+pub fn read_required_team_id_env() -> Result<Option<String>, BridgeError> {
+    match std::env::var(ENV_BRIDGE_REQUIRED_TEAM_ID) {
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(BridgeError::InvalidConfig(format!(
+            "{ENV_BRIDGE_REQUIRED_TEAM_ID} contains non-UTF-8 bytes"
+        ))),
+        Ok(val) => {
+            validate_team_id(&val)?;
+            Ok(Some(val))
+        }
+    }
+}
+
+/// Shared fail-closed argument parser for stdio bridge endpoints (`owo bridge-stdio` and
+/// `owo-ssh-bridge --stdio`).
+pub fn parse_stdio_cli_args(
+    args: &[String],
+    env_required_team_id: Option<&str>,
+) -> Result<StdioCliAction, BridgeError> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(StdioCliAction::Help);
+    }
+
+    let mut host_id: Option<String> = None;
+    let mut peer_host_id: Option<String> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut require_team_id: Option<String> = env_required_team_id.map(str::to_owned);
+    let mut verify_code_signing = false;
+    let mut initial_credit_bytes: Option<u64> = None;
+    let mut max_frame_bytes: Option<usize> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        match flag {
+            "--verify-code-signing" => {
+                verify_code_signing = true;
+                idx += 1;
+            }
+            "--host-id"
+            | "--peer-host-id"
+            | "--socket"
+            | "--require-team-id"
+            | "--initial-credit-bytes"
+            | "--max-frame-bytes" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err(BridgeError::InvalidConfig(format!(
+                        "missing value for {flag}"
+                    )));
+                };
+                match flag {
+                    "--host-id" => host_id = Some(val.clone()),
+                    "--peer-host-id" => peer_host_id = Some(val.clone()),
+                    "--socket" => socket = Some(PathBuf::from(val)),
+                    "--require-team-id" => require_team_id = Some(val.clone()),
+                    "--initial-credit-bytes" => {
+                        let parsed = val.parse::<u64>().map_err(|err| {
+                            BridgeError::InvalidConfig(format!(
+                                "invalid --initial-credit-bytes '{val}': {err}"
+                            ))
+                        })?;
+                        initial_credit_bytes = Some(parsed);
+                    }
+                    "--max-frame-bytes" => {
+                        let parsed = val.parse::<usize>().map_err(|err| {
+                            BridgeError::InvalidConfig(format!(
+                                "invalid --max-frame-bytes '{val}': {err}"
+                            ))
+                        })?;
+                        max_frame_bytes = Some(parsed);
+                    }
+                    _ => {}
+                }
+                idx += 2;
+            }
+            other => {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "unknown argument '{other}' (run with --help)"
+                )));
+            }
+        }
+    }
+
+    let resolved_host = host_id.unwrap_or_else(default_local_host_id);
+    let mut config = BridgeConfig::new(resolved_host)?;
+    if let Some(peer) = peer_host_id {
+        config = config.with_peer_host_id(peer)?;
+    }
+
+    let auth = match require_team_id {
+        Some(team) => BridgeAuthConfig::with_team_id(team)?,
+        None => BridgeAuthConfig {
+            verify_code_signing,
+            required_team_id: None,
+            mux_pids: Vec::new(),
+            reject_pty_descendants: false,
+        },
+    };
+    config = config.with_auth(auth)?;
+
+    if let Some(credit) = initial_credit_bytes {
+        config.initial_credit_bytes = credit;
+    }
+    if let Some(cap) = max_frame_bytes {
+        config.max_frame_bytes = cap;
+    }
+    config.validate()?;
+
+    Ok(StdioCliAction::Run { socket, config })
 }
 
 /// Derives a sanitized concrete `host_id` slug from the local OS hostname, falling back to

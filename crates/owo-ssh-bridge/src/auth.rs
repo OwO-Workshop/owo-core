@@ -6,9 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    connect_verified_with_policy, is_valid_remote_host_id, validate_audit_token_fields,
-    validate_peer_code_signing, CallerOrigin, CtlError, PeerAuthPolicy, PeerCodeSigningIdentity,
-    VerifiedPeer,
+    connect_verified_with_policy, is_launchd_socket_activation_peer, is_valid_remote_host_id,
+    validate_audit_token_fields, validate_peer_code_signing, CallerOrigin, CtlError,
+    PeerAuthPolicy, PeerCodeSigningIdentity, VerifiedPeer, MAX_FRAME_BYTES,
+    MIN_NEGOTIATED_FRAME_BYTES,
 };
 
 use crate::BridgeError;
@@ -98,10 +99,6 @@ pub fn validate_team_id(team_id: &str) -> Result<(), BridgeError> {
 
 /// Independently verifies a local [`VerifiedPeer`]'s `audit_token_t`, PTY ancestry, and
 /// Developer ID `Team-ID` code signing without weakening local socket trust boundaries.
-///
-/// Cold `launchd` socket activation (`euid == 0 && pid == 1`) is only valid when verified by
-/// `owo_ctl::connect_verified_with_policy` on a client connection before `hello` handoff;
-/// this validator checks direct user peers strictly against `(peer.euid, peer.egid, peer.pid)`.
 pub fn verify_bridge_peer(
     peer: &VerifiedPeer,
     self_identity: Option<&PeerCodeSigningIdentity>,
@@ -147,8 +144,41 @@ pub fn verify_bridge_peer(
     Ok(())
 }
 
+/// Verifies a refreshed [`VerifiedPeer`] after cold macOS `launchd` (`euid == 0, pid == 1`)
+/// socket-activation handoff once the daemon has accepted and responded to `hello`.
+///
+/// Fails closed if the peer still reports `(euid == 0, pid == 1)`, fails `audit_token_t`
+/// validation, or lacks verified code-signing identity when `policy.verify_code_signing` is set.
+pub fn verify_post_launchd_peer(
+    refreshed: &VerifiedPeer,
+    policy: &PeerAuthPolicy,
+) -> Result<(), BridgeError> {
+    if is_launchd_socket_activation_peer(refreshed.euid, refreshed.pid) {
+        return Err(BridgeError::Ctl(CtlError::PeerAuth(
+            "peer still reports cold launchd (uid=0, pid=1) after hello handoff".into(),
+        )));
+    }
+    validate_audit_token_fields(
+        &refreshed.audit_token,
+        refreshed.euid,
+        Some(refreshed.egid),
+        Some(refreshed.pid),
+    )?;
+    if policy.verify_code_signing && refreshed.code_signing.is_none() {
+        return Err(BridgeError::Ctl(CtlError::PeerAuth(
+            "post-launchd peer missing verified code-signing identity".into(),
+        )));
+    }
+    Ok(())
+}
+
 /// Connects to a local `0600` `owod.sock` enforcing `0700`/`0600` path checks, `LOCAL_PEERTOKEN`
 /// (`audit_token_t`), and optional Developer ID `Team-ID` verification.
+///
+/// Callers MUST retain the returned [`VerifiedPeer`]: when
+/// `is_launchd_socket_activation_peer(peer.euid, peer.pid)` is `true`, the relay must re-verify
+/// `verify_client_peer_with_policy` + [`verify_post_launchd_peer`] before forwarding the first
+/// `hello` response.
 pub fn connect_authenticated_owod(
     socket_path: &Path,
     timeout: Duration,
@@ -156,7 +186,7 @@ pub fn connect_authenticated_owod(
 ) -> Result<(UnixStream, VerifiedPeer), BridgeError> {
     let policy = auth.to_peer_auth_policy()?;
     let (stream, peer) = connect_verified_with_policy(socket_path, timeout, &policy)?;
-    if !owo_ctl::is_launchd_socket_activation_peer(peer.euid, peer.pid) {
+    if !is_launchd_socket_activation_peer(peer.euid, peer.pid) {
         validate_audit_token_fields(
             &peer.audit_token,
             peer.euid,
@@ -184,6 +214,8 @@ pub struct SshBridgeSpec {
     pub remote_verify_code_signing: bool,
     /// Optional initial `stream.credit` window passed to remote `owo bridge-stdio`.
     pub initial_credit_bytes: Option<u64>,
+    /// Optional maximum frame byte cap passed to remote `owo bridge-stdio`.
+    pub max_frame_bytes: Option<usize>,
 }
 
 impl SshBridgeSpec {
@@ -201,12 +233,13 @@ impl SshBridgeSpec {
             remote_team_id: None,
             remote_verify_code_signing: false,
             initial_credit_bytes: None,
+            max_frame_bytes: None,
         };
         spec.validate()?;
         Ok(spec)
     }
 
-    /// Validates all SSH target, host ID, binary path, and Team-ID constraints fail-closed.
+    /// Validates all SSH target, host ID, binary path, frame cap, and Team-ID constraints fail-closed.
     pub fn validate(&self) -> Result<(), BridgeError> {
         validate_ssh_target(&self.ssh_target)?;
         if !is_valid_remote_host_id(&self.local_host_id) {
@@ -239,12 +272,19 @@ impl SshBridgeSpec {
                 )));
             }
         }
+        if let Some(cap) = self.max_frame_bytes {
+            if cap < MIN_NEGOTIATED_FRAME_BYTES as usize || cap > MAX_FRAME_BYTES {
+                return Err(BridgeError::InvalidConfig(format!(
+                    "max_frame_bytes {cap} outside {MIN_NEGOTIATED_FRAME_BYTES}..={MAX_FRAME_BYTES}"
+                )));
+            }
+        }
         Ok(())
     }
 }
 
 /// Validates an OpenSSH target string (`[user@]host`) against option injection (`-o...`),
-/// whitespace, control characters, and shell metacharacters.
+/// leading `-` on host after `@`, whitespace, control characters, and shell metacharacters.
 pub fn validate_ssh_target(target: &str) -> Result<(), BridgeError> {
     if target.is_empty() || target.len() > MAX_SSH_TARGET_LEN {
         return Err(BridgeError::InvalidConfig(format!(
@@ -268,6 +308,13 @@ pub fn validate_ssh_target(target: &str) -> Result<(), BridgeError> {
         return Err(BridgeError::InvalidConfig(format!(
             "ssh target '{target}' has malformed user@host syntax"
         )));
+    }
+    if let Some((_, host)) = target.split_once('@') {
+        if host.starts_with('-') {
+            return Err(BridgeError::InvalidConfig(format!(
+                "ssh target host '{host}' must not start with '-'"
+            )));
+        }
     }
     Ok(())
 }
@@ -319,6 +366,10 @@ pub fn build_ssh_bridge_args(spec: &SshBridgeSpec) -> Result<Vec<String>, Bridge
     if let Some(credit) = spec.initial_credit_bytes {
         remote_parts.push("--initial-credit-bytes".to_owned());
         remote_parts.push(credit.to_string());
+    }
+    if let Some(cap) = spec.max_frame_bytes {
+        remote_parts.push("--max-frame-bytes".to_owned());
+        remote_parts.push(cap.to_string());
     }
 
     Ok(vec![

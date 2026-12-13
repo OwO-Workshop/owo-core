@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use owo_cli::bridge_cmd::{parse_bridge_stdio_args, BridgeStdioAction};
 use owo_cli::{parse_route, run_cli_with_io, Route};
 use owo_ctl::{
-    encode_wire_frame, read_wire_frame, ClientIdentity, CtlServerSession, CtlUnixListener,
-    Envelope, ErrorCode, HelloParams, HelloSnapshot, PeerRole, ServerConfig, ServiceCallParams,
+    read_wire_frame, write_wire_frame, ClientIdentity, CtlServerSession, CtlUnixListener, Envelope,
+    ErrorCode, HelloParams, HelloSnapshot, InbandFrame, PeerRole, ServerConfig, ServiceCallParams,
     StreamFdKind, StreamOpenParams, StreamOpenResult, StreamTransport, ThemePreset, WireFrame,
     FEATURE_INBAND_STREAMS, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
     PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
@@ -76,7 +77,8 @@ fn bridge_stdio_route_and_arg_validation() -> TestResult {
         BridgeStdioAction::Help => return Err("expected Run action".into()),
     }
 
-    // Fail-closed invalid inputs.
+    // Fail-closed invalid inputs (including empty env Team-ID, which must never fail open).
+    assert!(parse_bridge_stdio_args(&[], Some("")).is_err());
     assert!(parse_bridge_stdio_args(&["--host-id".into(), "local".into()], None).is_err());
     assert!(parse_bridge_stdio_args(&["--host-id".into(), "all".into()], None).is_err());
     assert!(parse_bridge_stdio_args(
@@ -99,11 +101,11 @@ fn bridge_stdio_route_and_arg_validation() -> TestResult {
 }
 
 #[test]
-fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestResult {
-    let (dir, sock) = unique_test_socket("relay")?;
+fn real_owo_binary_bridge_stdio_relays_frames_strips_scm_rights_and_exits_cleanly() -> TestResult {
+    let (dir, sock) = unique_test_socket("binrelay")?;
     let listener = CtlUnixListener::bind(&sock)?;
 
-    let server = thread::spawn(move || -> Result<(), String> {
+    let server = thread::spawn(move || -> Result<Vec<u8>, String> {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
         let mut session = CtlServerSession::new(stream, peer);
         let cfg = ServerConfig {
@@ -152,7 +154,13 @@ fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestR
             other => return Err(format!("expected stream.open Req, got {other:?}")),
         }
 
-        // Expect service.call stripped of bridge provenance fields.
+        // Expect inband payload on stream 7.
+        let inband_bytes = match session.recv_wire_frame().map_err(|e| e.to_string())? {
+            WireFrame::Inband(frame) if frame.stream_id == 7 => frame.payload,
+            other => return Err(format!("expected Inband frame on stream 7, got {other:?}")),
+        };
+
+        // Expect valid service.call stripped of bridge provenance fields (hop_count=2 never arrives).
         match session.recv_wire_frame().map_err(|e| e.to_string())? {
             WireFrame::Control(Envelope::Req { id, method, params })
                 if method == "service.call" =>
@@ -168,15 +176,30 @@ fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestR
             }
             other => return Err(format!("expected service.call Req, got {other:?}")),
         }
-        Ok(())
+        // Drop session right away to test clean ProcessStdoutWriter EOF shutdown!
+        Ok(inband_bytes)
     });
 
-    // Build scripted stdin containing:
-    // 1. hello (with scm_rights -> stripped)
-    // 2. stream.open (with fd/socket -> converted to inband)
-    // 3. service.call with hop_count=2 (-> immediately rejected CYCLE_DETECTED without hitting hub)
-    // 4. service.call with origin_host="box-a", hop_count=1 (-> succeeds)
-    let mut stdin_bytes = Vec::new();
+    // Spawn the REAL `owo` binary in `bridge-stdio` mode (full-duplex production path).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_owo"))
+        .args([
+            "bridge-stdio",
+            "--host-id",
+            "box-b",
+            "--peer-host-id",
+            "box-a",
+            "--socket",
+            &sock.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_in = child.stdin.take().ok_or("missing child stdin")?;
+    let mut child_out = child.stdout.take().ok_or("missing child stdout")?;
+
+    // 1. hello (with scm_rights -> stripped; without inband_streams -> not leaked back).
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -197,15 +220,28 @@ fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestR
     let Value::Object(hello_map) = serde_json::to_value(&hello)? else {
         return Err("serialize hello".into());
     };
-    stdin_bytes.extend_from_slice(&encode_wire_frame(
+    write_wire_frame(
+        &mut child_in,
         &WireFrame::Control(Envelope::Req {
             id: 1,
             method: "hello".to_owned(),
             params: hello_map,
         }),
         MAX_FRAME_BYTES,
-    )?);
+    )?;
+    match read_wire_frame(&mut child_out, MAX_FRAME_BYTES)? {
+        WireFrame::Control(Envelope::ResOk { id, result }) => {
+            assert_eq!(id, 1);
+            let feats = result
+                .get("features")
+                .and_then(Value::as_array)
+                .ok_or("missing hello features")?;
+            assert!(!feats.iter().any(|v| v.as_str() == Some(FEATURE_SCM_RIGHTS)));
+        }
+        other => return Err(format!("expected hello ResOk, got {other:?}").into()),
+    }
 
+    // 2. stream.open (fd/socket -> inband) + inband payload delivery.
     let open = StreamOpenParams {
         service_id: "ptyd".to_owned(),
         purpose: "pty.io".to_owned(),
@@ -218,78 +254,16 @@ fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestR
     let Value::Object(open_map) = serde_json::to_value(&open)? else {
         return Err("serialize stream.open".into());
     };
-    stdin_bytes.extend_from_slice(&encode_wire_frame(
+    write_wire_frame(
+        &mut child_in,
         &WireFrame::Control(Envelope::Req {
             id: 3,
             method: "stream.open".to_owned(),
             params: open_map,
         }),
         MAX_FRAME_BYTES,
-    )?);
-
-    let mut hop2_call = Map::new();
-    hop2_call.insert("service_id".into(), Value::String("ptyd".into()));
-    hop2_call.insert("action".into(), Value::String("status".into()));
-    hop2_call.insert("origin_host".into(), Value::String("box-c".into()));
-    hop2_call.insert("hop_count".into(), Value::from(2u8));
-    stdin_bytes.extend_from_slice(&encode_wire_frame(
-        &WireFrame::Control(Envelope::Req {
-            id: 5,
-            method: "service.call".to_owned(),
-            params: hop2_call,
-        }),
-        MAX_FRAME_BYTES,
-    )?);
-
-    let mut valid_call = Map::new();
-    valid_call.insert("service_id".into(), Value::String("ptyd".into()));
-    valid_call.insert("action".into(), Value::String("status".into()));
-    valid_call.insert("origin_host".into(), Value::String("box-a".into()));
-    valid_call.insert("hop_count".into(), Value::from(1u8));
-    stdin_bytes.extend_from_slice(&encode_wire_frame(
-        &WireFrame::Control(Envelope::Req {
-            id: 7,
-            method: "service.call".to_owned(),
-            params: valid_call,
-        }),
-        MAX_FRAME_BYTES,
-    )?);
-
-    let mut stdout_bytes = Vec::new();
-    run_cli_with_io(
-        &[
-            "bridge-stdio".to_owned(),
-            "--host-id".to_owned(),
-            "box-b".to_owned(),
-            "--peer-host-id".to_owned(),
-            "box-a".to_owned(),
-            "--socket".to_owned(),
-            sock.display().to_string(),
-        ],
-        Cursor::new(stdin_bytes),
-        &mut stdout_bytes,
     )?;
-
-    server
-        .join()
-        .map_err(|_| "mock owod panicked")?
-        .map_err(|e| format!("mock owod failed: {e}"))?;
-
-    let mut cursor = Cursor::new(stdout_bytes);
-    // Reply 1: hello ResOk with scm_rights stripped.
-    match read_wire_frame(&mut cursor, MAX_FRAME_BYTES)? {
-        WireFrame::Control(Envelope::ResOk { id, result }) => {
-            assert_eq!(id, 1);
-            let feats = result
-                .get("features")
-                .and_then(Value::as_array)
-                .ok_or("missing hello features")?;
-            assert!(!feats.iter().any(|v| v.as_str() == Some(FEATURE_SCM_RIGHTS)));
-        }
-        other => return Err(format!("expected hello ResOk, got {other:?}").into()),
-    }
-    // Reply 2: stream.open ResOk negotiated inband.
-    match read_wire_frame(&mut cursor, MAX_FRAME_BYTES)? {
+    match read_wire_frame(&mut child_out, MAX_FRAME_BYTES)? {
         WireFrame::Control(Envelope::ResOk { id, result }) => {
             assert_eq!(id, 3);
             let res: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
@@ -298,22 +272,76 @@ fn bridge_stdio_cli_relays_frames_strips_scm_rights_and_rejects_loops() -> TestR
         }
         other => return Err(format!("expected stream.open ResOk, got {other:?}").into()),
     }
-    // Reply 3: hop_count=2 rejected fail-closed with CYCLE_DETECTED.
-    match read_wire_frame(&mut cursor, MAX_FRAME_BYTES)? {
+    write_wire_frame(
+        &mut child_in,
+        &WireFrame::Inband(InbandFrame {
+            stream_id: 7,
+            payload: b"hello-inband".to_vec(),
+        }),
+        MAX_FRAME_BYTES,
+    )?;
+
+    // 3. service.call with hop_count=2 fails closed immediately with CYCLE_DETECTED.
+    let mut hop2_call = Map::new();
+    hop2_call.insert("service_id".into(), Value::String("ptyd".into()));
+    hop2_call.insert("action".into(), Value::String("status".into()));
+    hop2_call.insert("origin_host".into(), Value::String("box-c".into()));
+    hop2_call.insert("hop_count".into(), Value::from(2u8));
+    write_wire_frame(
+        &mut child_in,
+        &WireFrame::Control(Envelope::Req {
+            id: 5,
+            method: "service.call".to_owned(),
+            params: hop2_call,
+        }),
+        MAX_FRAME_BYTES,
+    )?;
+    match read_wire_frame(&mut child_out, MAX_FRAME_BYTES)? {
         WireFrame::Control(Envelope::ResErr { id, error }) => {
             assert_eq!(id, 5);
             assert_eq!(error.code, ErrorCode::CycleDetected);
         }
         other => return Err(format!("expected ResErr(CycleDetected), got {other:?}").into()),
     }
-    // Reply 4: valid hop_count=1 service.call succeeded.
-    match read_wire_frame(&mut cursor, MAX_FRAME_BYTES)? {
+
+    // 4. Valid service.call succeeds; then server closes owod.sock.
+    let mut valid_call = Map::new();
+    valid_call.insert("service_id".into(), Value::String("ptyd".into()));
+    valid_call.insert("action".into(), Value::String("status".into()));
+    valid_call.insert("origin_host".into(), Value::String("box-a".into()));
+    valid_call.insert("hop_count".into(), Value::from(1u8));
+    write_wire_frame(
+        &mut child_in,
+        &WireFrame::Control(Envelope::Req {
+            id: 7,
+            method: "service.call".to_owned(),
+            params: valid_call,
+        }),
+        MAX_FRAME_BYTES,
+    )?;
+    match read_wire_frame(&mut child_out, MAX_FRAME_BYTES)? {
         WireFrame::Control(Envelope::ResOk { id, result }) => {
             assert_eq!(id, 7);
             assert_eq!(result.get("ok_host").and_then(Value::as_str), Some("box-b"));
         }
         other => return Err(format!("expected service.call ResOk, got {other:?}").into()),
     }
+
+    // Verify stdout hits EOF cleanly (because ProcessStdoutWriter closed FD 1 on local disconnect),
+    // then close stdin and confirm zero hang and exit status 0!
+    let mut eof_probe = [0u8; 1];
+    let n = std::io::Read::read(&mut child_out, &mut eof_probe)?;
+    assert_eq!(n, 0, "expected stdout EOF after local owod.sock disconnect");
+    drop(child_in);
+
+    let status = child.wait()?;
+    assert!(status.success(), "owo bridge-stdio exited with {status}");
+
+    let received = server
+        .join()
+        .map_err(|_| "mock owod panicked")?
+        .map_err(|e| format!("mock owod failed: {e}"))?;
+    assert_eq!(received, b"hello-inband");
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

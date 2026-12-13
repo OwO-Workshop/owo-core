@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use owo_ctl::resolve_socket_path;
 use owo_ssh_bridge::{
-    default_local_host_id, run_stdio_bridge_on_socket, spawn_and_run_ssh_bridge, BridgeAuthConfig,
-    BridgeConfig, BridgeError, SshBridgeSpec, DEFAULT_CONNECT_TIMEOUT,
+    parse_stdio_cli_args, read_required_team_id_env, run_stdio_bridge_on_socket,
+    spawn_and_run_ssh_bridge, BridgeError, ProcessStdoutWriter, SshBridgeSpec, StdioCliAction,
+    DEFAULT_CONNECT_TIMEOUT,
 };
 
 const USAGE: &str = "\
@@ -21,6 +22,7 @@ Usage:
                          [--socket <path>] [--remote-binary <owo>]
                          [--require-team-id <team>] [--remote-require-team-id <team>]
                          [--verify-code-signing] [--initial-credit-bytes <N>]
+                         [--max-frame-bytes <N>]
   owo-ssh-bridge --version | --help";
 
 enum CliMode {
@@ -28,16 +30,16 @@ enum CliMode {
     Version,
     Stdio {
         socket: Option<PathBuf>,
-        config: BridgeConfig,
+        config: owo_ssh_bridge::BridgeConfig,
     },
     SshClient {
         socket: Option<PathBuf>,
-        config: BridgeConfig,
+        config: owo_ssh_bridge::BridgeConfig,
         spec: SshBridgeSpec,
     },
 }
 
-fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
+fn parse_args(args: &[String], env_required_team_id: Option<&str>) -> Result<CliMode, BridgeError> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(CliMode::Help);
     }
@@ -47,39 +49,22 @@ fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
 
     let mut stdio_mode = false;
     let mut ssh_target: Option<String> = None;
-    let mut local_host_id: Option<String> = None;
     let mut remote_host_id: Option<String> = None;
-    let mut peer_host_id: Option<String> = None;
-    let mut socket: Option<PathBuf> = None;
     let mut remote_binary = "owo".to_owned();
-    let mut local_team_id: Option<String> = None;
     let mut remote_team_id: Option<String> = None;
-    let mut verify_code_signing = false;
-    let mut initial_credit_bytes: Option<u64> = None;
-    let mut max_frame_bytes: Option<usize> = None;
+    let mut shared_args: Vec<String> = Vec::with_capacity(args.len());
 
     let mut idx = 0;
     while idx < args.len() {
-        let flag = args[idx].as_str();
-        match flag {
+        match args[idx].as_str() {
             "--stdio" => {
                 stdio_mode = true;
                 idx += 1;
             }
-            "--verify-code-signing" => {
-                verify_code_signing = true;
-                idx += 1;
-            }
-            "--target"
-            | "--host-id"
+            flag @ ("--target"
             | "--remote-host-id"
-            | "--peer-host-id"
-            | "--socket"
             | "--remote-binary"
-            | "--require-team-id"
-            | "--remote-require-team-id"
-            | "--initial-credit-bytes"
-            | "--max-frame-bytes" => {
+            | "--remote-require-team-id") => {
                 let Some(val) = args.get(idx + 1) else {
                     return Err(BridgeError::InvalidConfig(format!(
                         "missing value for {flag}"
@@ -87,58 +72,18 @@ fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
                 };
                 match flag {
                     "--target" => ssh_target = Some(val.clone()),
-                    "--host-id" => local_host_id = Some(val.clone()),
                     "--remote-host-id" => remote_host_id = Some(val.clone()),
-                    "--peer-host-id" => peer_host_id = Some(val.clone()),
-                    "--socket" => socket = Some(PathBuf::from(val)),
                     "--remote-binary" => remote_binary = val.clone(),
-                    "--require-team-id" => local_team_id = Some(val.clone()),
                     "--remote-require-team-id" => remote_team_id = Some(val.clone()),
-                    "--initial-credit-bytes" => {
-                        let parsed = val.parse::<u64>().map_err(|err| {
-                            BridgeError::InvalidConfig(format!(
-                                "invalid --initial-credit-bytes '{val}': {err}"
-                            ))
-                        })?;
-                        initial_credit_bytes = Some(parsed);
-                    }
-                    "--max-frame-bytes" => {
-                        let parsed = val.parse::<usize>().map_err(|err| {
-                            BridgeError::InvalidConfig(format!(
-                                "invalid --max-frame-bytes '{val}': {err}"
-                            ))
-                        })?;
-                        max_frame_bytes = Some(parsed);
-                    }
                     _ => {}
                 }
                 idx += 2;
             }
-            other => {
-                return Err(BridgeError::InvalidConfig(format!(
-                    "unknown argument '{other}' (run with --help)"
-                )));
+            _ => {
+                shared_args.push(args[idx].clone());
+                idx += 1;
             }
         }
-    }
-
-    let host_id = local_host_id.unwrap_or_else(default_local_host_id);
-    let mut config = BridgeConfig::new(host_id.clone())?;
-    let auth = match local_team_id {
-        Some(team) => BridgeAuthConfig::with_team_id(team)?,
-        None => BridgeAuthConfig {
-            verify_code_signing,
-            required_team_id: None,
-            mux_pids: Vec::new(),
-            reject_pty_descendants: false,
-        },
-    };
-    config = config.with_auth(auth)?;
-    if let Some(credit) = initial_credit_bytes {
-        config.initial_credit_bytes = credit;
-    }
-    if let Some(cap) = max_frame_bytes {
-        config.max_frame_bytes = cap;
     }
 
     if stdio_mode && ssh_target.is_some() {
@@ -147,11 +92,17 @@ fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
         ));
     }
 
+    let (socket, mut config) = match parse_stdio_cli_args(&shared_args, env_required_team_id)? {
+        StdioCliAction::Help => return Ok(CliMode::Help),
+        StdioCliAction::Run { socket, config } => (socket, config),
+    };
+
     if stdio_mode {
-        if let Some(peer) = peer_host_id {
-            config = config.with_peer_host_id(peer)?;
+        if remote_host_id.is_some() || remote_team_id.is_some() {
+            return Err(BridgeError::InvalidConfig(
+                "--remote-host-id and --remote-require-team-id are only valid with --target".into(),
+            ));
         }
-        config.validate()?;
         return Ok(CliMode::Stdio { socket, config });
     }
 
@@ -168,11 +119,12 @@ fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
     config = config.with_peer_host_id(remote_id.clone())?;
     config.validate()?;
 
-    let mut spec = SshBridgeSpec::new(target, host_id, remote_id)?;
+    let mut spec = SshBridgeSpec::new(target, config.local_host_id.clone(), remote_id)?;
     spec.remote_binary = remote_binary;
-    spec.remote_team_id = remote_team_id;
-    spec.remote_verify_code_signing = verify_code_signing;
-    spec.initial_credit_bytes = initial_credit_bytes;
+    spec.remote_team_id = remote_team_id.or_else(|| config.auth.required_team_id.clone());
+    spec.remote_verify_code_signing = config.auth.enforces_code_signing();
+    spec.initial_credit_bytes = Some(config.initial_credit_bytes);
+    spec.max_frame_bytes = Some(config.max_frame_bytes);
     spec.validate()?;
 
     Ok(CliMode::SshClient {
@@ -183,7 +135,8 @@ fn parse_args(args: &[String]) -> Result<CliMode, BridgeError> {
 }
 
 fn run(args: &[String]) -> Result<(), BridgeError> {
-    match parse_args(args)? {
+    let env_team = read_required_team_id_env()?;
+    match parse_args(args, env_team.as_deref())? {
         CliMode::Help => {
             println!("{USAGE}");
             Ok(())
@@ -206,7 +159,7 @@ fn run(args: &[String]) -> Result<(), BridgeError> {
                 DEFAULT_CONNECT_TIMEOUT,
                 config,
                 io::stdin(),
-                io::stdout(),
+                ProcessStdoutWriter::default(),
             )?;
             Ok(())
         }
