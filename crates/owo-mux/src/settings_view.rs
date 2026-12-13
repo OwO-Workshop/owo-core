@@ -8,11 +8,12 @@
 use std::error::Error;
 use std::fmt;
 
+use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::palette::ResolvedTheme;
-use crate::render_target::SceneQuad;
+use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
 
 /// Scope hint from `x-owo-scope` (`owo-component.schema.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +51,13 @@ pub enum SettingWidget {
 }
 
 impl SettingWidget {
-    fn parse(raw: Option<&str>, value_type: &str, has_enum: bool, read_only: bool, secret: bool) -> Self {
+    fn parse(
+        raw: Option<&str>,
+        value_type: &str,
+        has_enum: bool,
+        read_only: bool,
+        secret: bool,
+    ) -> Self {
         if read_only {
             return Self::ReadOnly;
         }
@@ -354,11 +361,18 @@ impl SettingsViewState {
                 .ok_or_else(|| SettingsError::InvalidSchema("schema field missing 'key'".into()))?
                 .to_owned();
             let category = category_from_key(&key);
-            self.ensure_category(&category, &title_case(&category), default_category_order(&category));
+            self.ensure_category(
+                &category,
+                &title_case(&category),
+                default_category_order(&category),
+            );
 
             let (value_type, options, type_min, type_max) =
                 parse_config_value_type(obj.get("value_type"));
-            let read_only = obj.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+            let read_only = obj
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let widget_raw = obj.get("x-owo-widget").and_then(Value::as_str);
             let is_secret = value_type == "secret"
                 || widget_raw == Some("secret")
@@ -375,7 +389,8 @@ impl SettingsViewState {
                 read_only,
                 is_secret,
             );
-            let default_value = sanitize_default_value(obj.get("default_value").cloned(), is_secret);
+            let default_value =
+                sanitize_default_value(obj.get("default_value").cloned(), is_secret);
             let current_value = default_value.clone().unwrap_or(Value::Null);
             let description = obj
                 .get("description")
@@ -412,7 +427,9 @@ impl SettingsViewState {
             .get("settings_meta")
             .and_then(Value::as_object)
             .ok_or_else(|| {
-                SettingsError::InvalidSchema("component manifest missing 'settings_meta' object".into())
+                SettingsError::InvalidSchema(
+                    "component manifest missing 'settings_meta' object".into(),
+                )
             })?;
         let service_id = manifest
             .get("service_id")
@@ -533,9 +550,7 @@ impl SettingsViewState {
         self.entries
             .iter()
             .filter(|e| {
-                if !self.buddy_installed
-                    && (e.category == "buddy" || e.key == "display.biome")
-                {
+                if !self.buddy_installed && (e.category == "buddy" || e.key == "display.biome") {
                     return false;
                 }
                 if !q.is_empty() {
@@ -597,7 +612,8 @@ impl SettingsViewState {
                 label: label.to_owned(),
                 order,
             });
-            self.categories.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
+            self.categories
+                .sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
         }
     }
 
@@ -639,7 +655,15 @@ impl SettingsViewState {
         let rail_w = 196.0_f64.min(modal_w * 0.32);
 
         let mut quads = vec![
-            SceneQuad::new("settings_view", "overlay", mx, my, modal_w, modal_h, t.panel),
+            SceneQuad::new(
+                "settings_view",
+                "overlay",
+                mx,
+                my,
+                modal_w,
+                modal_h,
+                t.panel,
+            ),
             SceneQuad::new(
                 "settings_header",
                 "decoration",
@@ -721,6 +745,525 @@ impl SettingsViewState {
 
         quads
     }
+
+    /// Appends the centered `780px` Unified OwO Settings modal (`Cmd+/`) with `0xProto` text,
+    /// versioned `config_rev` bar (`Undo`/`Rollback`), search box, `170px` category rail,
+    /// and interactive setting rows to `scene` and `hit_rects`.
+    pub fn append_settings_modal_scene(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        if !self.is_open
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w < 120.0
+            || viewport_h < 120.0
+        {
+            return;
+        }
+        let t = &theme.tokens;
+
+        let modal_w = (viewport_w - 48.0).clamp(0.0, 780.0).min(viewport_w);
+        let modal_h = (viewport_h - 64.0).clamp(0.0, 580.0).min(viewport_h);
+        if modal_w < 120.0 || modal_h < 120.0 {
+            return;
+        }
+
+        scene.push_quad(SceneQuad::new(
+            "settings_scrim",
+            "scrim",
+            0.0,
+            0.0,
+            viewport_w,
+            viewport_h,
+            ColorRgba::rgba(0, 0, 0, 150),
+        ));
+
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        let my = ((viewport_h - modal_h) * 0.5).floor();
+
+        let modal_quad = SceneQuad::new(
+            "settings_view",
+            "overlay",
+            mx,
+            my,
+            modal_w,
+            modal_h,
+            t.panel,
+        )
+        .with_border(t.border_hi, 2.0)
+        .with_shadow(8.0, 8.0, 190);
+        hit_rects.push(modal_quad.to_layout_rect());
+        scene.push_quad(modal_quad);
+
+        // Header bar
+        let hdr_h = 36.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "settings_header",
+                "decoration",
+                mx + 2.0,
+                my + 2.0,
+                modal_w - 4.0,
+                hdr_h,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0),
+        );
+        scene.push_text(SceneText {
+            id: "settings_title".into(),
+            x: mx + 14.0,
+            y: my + 8.0,
+            width: (modal_w - 56.0).clamp(40.0, 240.0),
+            height: 22.0,
+            text: "UNIFIED OWO SETTINGS".into(),
+            font_size: 11.5,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Left,
+        });
+        if modal_w >= 400.0 {
+            scene.push_quad(
+                SceneQuad::new(
+                    "settings_shortcut_pill",
+                    "decoration",
+                    mx + 258.0,
+                    my + 10.0,
+                    94.0,
+                    18.0,
+                    t.surface,
+                )
+                .with_border(t.border, 1.0),
+            );
+            scene.push_text(SceneText {
+                id: "settings_shortcut_txt".into(),
+                x: mx + 260.0,
+                y: my + 10.0,
+                width: 90.0,
+                height: 18.0,
+                text: "⌘/ · ⌘1-9".into(),
+                font_size: 9.0,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Center,
+            });
+        }
+
+        let close_quad = SceneQuad::new(
+            "settings_close",
+            "modal_close",
+            mx + modal_w - 34.0,
+            my + 8.0,
+            24.0,
+            24.0,
+            t.surface,
+        )
+        .with_border(t.border, 1.0);
+        hit_rects.push(close_quad.to_layout_rect());
+        scene.push_quad(close_quad);
+        scene.push_text(SceneText {
+            id: "settings_close_glyph".into(),
+            x: mx + modal_w - 34.0,
+            y: my + 8.0,
+            width: 24.0,
+            height: 24.0,
+            text: "×".into(),
+            font_size: 12.0,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Center,
+        });
+
+        // Versioned config bar: SQLite WAL · config_rev #N + Undo + Rollback
+        let db_y = my + hdr_h + 2.0;
+        let db_h = 30.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "settings_dbbar",
+                "decoration",
+                mx + 2.0,
+                db_y,
+                modal_w - 4.0,
+                db_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+        scene.push_text(SceneText {
+            id: "settings_dbbar_txt".into(),
+            x: mx + 14.0,
+            y: db_y + 6.0,
+            width: (modal_w - 190.0).max(20.0),
+            height: 18.0,
+            text: format!(
+                "SQLite WAL · config_rev #{} · {} snapshots",
+                self.config_rev,
+                self.history.len()
+            ),
+            font_size: 9.5,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Left,
+        });
+
+        let has_hist = !self.history.is_empty();
+        let rb_w = 78.0;
+        let undo_w = 60.0;
+        let rb_x = mx + modal_w - 14.0 - rb_w;
+        let undo_x = rb_x - 8.0 - undo_w;
+
+        let undo_quad = SceneQuad::new(
+            "settings_undo",
+            "settings_action",
+            undo_x,
+            db_y + 4.0,
+            undo_w,
+            22.0,
+            if has_hist { t.accent } else { t.panel_2 },
+        )
+        .with_border(if has_hist { t.accent } else { t.border }, 1.0);
+        hit_rects.push(undo_quad.to_layout_rect());
+        scene.push_quad(undo_quad);
+        scene.push_text(SceneText {
+            id: "settings_undo_txt".into(),
+            x: undo_x + 2.0,
+            y: db_y + 5.0,
+            width: undo_w - 4.0,
+            height: 20.0,
+            text: "Undo".into(),
+            font_size: 9.5,
+            bold: true,
+            color: if has_hist { t.bg } else { t.muted },
+            align: TextAlign::Center,
+        });
+
+        let rb_quad = SceneQuad::new(
+            "settings_rollback",
+            "settings_action",
+            rb_x,
+            db_y + 4.0,
+            rb_w,
+            22.0,
+            t.panel_2,
+        )
+        .with_border(t.border, 1.0);
+        hit_rects.push(rb_quad.to_layout_rect());
+        scene.push_quad(rb_quad);
+        scene.push_text(SceneText {
+            id: "settings_rollback_txt".into(),
+            x: rb_x + 2.0,
+            y: db_y + 5.0,
+            width: rb_w - 4.0,
+            height: 20.0,
+            text: "Rollback".into(),
+            font_size: 9.5,
+            bold: true,
+            color: if has_hist { t.text } else { t.muted },
+            align: TextAlign::Center,
+        });
+
+        // Search input box
+        let search_y = db_y + db_h + 8.0;
+        let search_h = 30.0;
+        let search_quad = SceneQuad::new(
+            "settings_search",
+            "settings_search",
+            mx + 12.0,
+            search_y,
+            modal_w - 24.0,
+            search_h,
+            t.term_bg,
+        )
+        .with_border(t.border, 1.0);
+        hit_rects.push(search_quad.to_layout_rect());
+        scene.push_quad(search_quad);
+        let search_text = if self.search_query.is_empty() {
+            "Search settings...".to_owned()
+        } else {
+            self.search_query.clone()
+        };
+        scene.push_text(SceneText {
+            id: "settings_search_txt".into(),
+            x: mx + 22.0,
+            y: search_y + 5.0,
+            width: (modal_w - 44.0).max(20.0),
+            height: 20.0,
+            text: search_text,
+            font_size: 10.0,
+            bold: false,
+            color: if self.search_query.is_empty() {
+                t.muted
+            } else {
+                t.text
+            },
+            align: TextAlign::Left,
+        });
+
+        // Left 170px category rail + Right settings rows
+        let body_y = search_y + search_h + 10.0;
+        let body_h = (my + modal_h - 10.0 - body_y).max(60.0);
+        let rail_w = 170.0_f64.min(modal_w * 0.30);
+        let rail_x = mx + 12.0;
+
+        scene.push_quad(
+            SceneQuad::new(
+                "settings_category_rail",
+                "decoration",
+                rail_x,
+                body_y,
+                rail_w,
+                body_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+
+        let all_active = self.search_query.is_empty() && self.active_category == "all";
+        let cat_h = 26.0;
+        let all_quad = SceneQuad::new(
+            "settings_cat_all",
+            "settings_category",
+            rail_x + 6.0,
+            body_y + 6.0,
+            rail_w - 12.0,
+            cat_h,
+            if all_active { t.panel_2 } else { t.surface },
+        )
+        .with_border(if all_active { t.accent } else { t.border }, 1.0);
+        hit_rects.push(all_quad.to_layout_rect());
+        scene.push_quad(all_quad);
+        scene.push_text(SceneText {
+            id: "settings_cat_all_lbl".into(),
+            x: rail_x + 12.0,
+            y: body_y + 8.0,
+            width: rail_w - 24.0,
+            height: 20.0,
+            text: "All Settings".into(),
+            font_size: 10.0,
+            bold: true,
+            color: if all_active { t.text } else { t.muted },
+            align: TextAlign::Left,
+        });
+
+        for (idx, cat) in self.categories.iter().take(9).enumerate() {
+            let cy = body_y + 6.0 + ((idx + 1) as f64) * (cat_h + 4.0);
+            if cy + cat_h > body_y + body_h - 4.0 {
+                break;
+            }
+            let is_active = self.search_query.is_empty() && self.active_category == cat.id;
+            let cat_quad = SceneQuad::new(
+                format!("settings_cat_{}", cat.id),
+                "settings_category",
+                rail_x + 6.0,
+                cy,
+                rail_w - 12.0,
+                cat_h,
+                if is_active { t.panel_2 } else { t.surface },
+            )
+            .with_border(if is_active { t.accent } else { t.border }, 1.0);
+            hit_rects.push(cat_quad.to_layout_rect());
+            scene.push_quad(cat_quad);
+            scene.push_text(SceneText {
+                id: format!("settings_cat_{}_lbl", cat.id),
+                x: rail_x + 12.0,
+                y: cy + 3.0,
+                width: (rail_w - 52.0).max(16.0),
+                height: 20.0,
+                text: cat.label.clone(),
+                font_size: 10.0,
+                bold: true,
+                color: if is_active { t.text } else { t.muted },
+                align: TextAlign::Left,
+            });
+            scene.push_text(SceneText {
+                id: format!("settings_cat_{}_kb", cat.id),
+                x: rail_x + rail_w - 42.0,
+                y: cy + 3.0,
+                width: 30.0,
+                height: 20.0,
+                text: format!("⌘{}", idx + 1),
+                font_size: 9.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Right,
+            });
+        }
+
+        // Right settings rows
+        let main_x = rail_x + rail_w + 12.0;
+        let main_w = (mx + modal_w - 12.0 - main_x).max(60.0);
+        let row_h = 56.0;
+        let mut ry = body_y;
+        let max_desc_chars = ((main_w - 188.0) / 6.2).floor().max(16.0) as usize;
+
+        for entry in self.visible_entries() {
+            if ry + row_h > body_y + body_h {
+                break;
+            }
+            let row_id = format!("settings_row_{}", entry.key);
+            let row_quad = SceneQuad::new(
+                &row_id,
+                "settings_row",
+                main_x,
+                ry,
+                main_w,
+                row_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0);
+            hit_rects.push(row_quad.to_layout_rect());
+            scene.push_quad(row_quad);
+
+            // Key + bold 11px label
+            scene.push_text(SceneText {
+                id: format!("{row_id}_lbl"),
+                x: main_x + 10.0,
+                y: ry + 6.0,
+                width: (main_w - 196.0).max(80.0),
+                height: 16.0,
+                text: format!("{} ({})", entry.label, entry.key),
+                font_size: 11.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Left,
+            });
+            // Muted 10px description
+            scene.push_text(SceneText {
+                id: format!("{row_id}_desc"),
+                x: main_x + 10.0,
+                y: ry + 26.0,
+                width: (main_w - 196.0).max(80.0),
+                height: 18.0,
+                text: truncate_setting_text(&entry.description, max_desc_chars),
+                font_size: 10.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+            });
+
+            // Scope / reversibility badge
+            let badge_txt = format_scope_badge(entry);
+            let ctrl_w = 92.0_f64.min((main_w - 20.0).max(28.0));
+            let ctrl_x = (main_x + main_w - 10.0 - ctrl_w).max(main_x + 8.0);
+            let badge_w = (badge_txt.len() as f64 * 5.6 + 12.0)
+                .clamp(32.0, 96.0)
+                .min((ctrl_x - main_x - 16.0).max(24.0));
+            let badge_x = (ctrl_x - 8.0 - badge_w).max(main_x + 8.0);
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{row_id}_badge"),
+                    "decoration",
+                    badge_x,
+                    ry + 17.0,
+                    badge_w,
+                    20.0,
+                    t.panel_2,
+                )
+                .with_border(t.border, 1.0),
+            );
+            scene.push_text(SceneText {
+                id: format!("{row_id}_badge_txt"),
+                x: badge_x + 2.0,
+                y: ry + 18.0,
+                width: badge_w - 4.0,
+                height: 18.0,
+                text: badge_txt,
+                font_size: 8.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Center,
+            });
+
+            // Interactive widget pill (ON/OFF toggle, enum cycle chip, or redacted/RO pill)
+            let (ctrl_label, ctrl_bg, ctrl_border, ctrl_fg) = setting_widget_style(entry, theme);
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("settings_ctrl_{}", entry.key),
+                    "decoration",
+                    ctrl_x,
+                    ry + 15.0,
+                    ctrl_w,
+                    24.0,
+                    ctrl_bg,
+                )
+                .with_border(ctrl_border, 1.0),
+            );
+            scene.push_text(SceneText {
+                id: format!("settings_ctrl_txt_{}", entry.key),
+                x: ctrl_x + 4.0,
+                y: ry + 16.0,
+                width: ctrl_w - 8.0,
+                height: 22.0,
+                text: truncate_setting_text(&ctrl_label, 12),
+                font_size: 9.5,
+                bold: true,
+                color: ctrl_fg,
+                align: TextAlign::Center,
+            });
+
+            ry += row_h + 6.0;
+        }
+    }
+}
+
+fn format_scope_badge(entry: &SettingEntry) -> String {
+    let scope = match entry.scope {
+        SettingScope::Global => "GLOBAL",
+        SettingScope::Product => "PRODUCT",
+        SettingScope::Workspace => "WORKSPACE",
+        SettingScope::Session => "SESSION",
+    };
+    if entry.secret || entry.widget == SettingWidget::Secret {
+        format!("{scope} · SEC")
+    } else if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+        format!("{scope} · RO")
+    } else {
+        scope.to_owned()
+    }
+}
+
+fn setting_widget_style(
+    entry: &SettingEntry,
+    theme: &ResolvedTheme,
+) -> (String, ColorRgba, ColorRgba, ColorRgba) {
+    let t = &theme.tokens;
+    if entry.secret || entry.widget == SettingWidget::Secret {
+        return (entry.display_value(), t.panel_2, t.warn, t.warn);
+    }
+    if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+        return (entry.display_value(), t.panel_2, t.border, t.muted);
+    }
+    match entry.widget {
+        SettingWidget::Toggle => {
+            let on = entry.current_value.as_bool().unwrap_or(false);
+            if on {
+                ("ON".to_owned(), t.ok, t.ok, t.bg)
+            } else {
+                ("OFF".to_owned(), t.panel_2, t.border, t.text)
+            }
+        }
+        SettingWidget::Select => (
+            format!("{} ▾", entry.display_value()),
+            t.panel_2,
+            t.accent,
+            t.accent,
+        ),
+        _ => (entry.display_value(), t.panel_2, t.border_hi, t.text),
+    }
+}
+
+fn truncate_setting_text(text: &str, max_chars: usize) -> String {
+    let max_c = max_chars.max(4);
+    if text.chars().count() <= max_c {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_c.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 fn validate_entry_value(entry: &SettingEntry, value: &Value) -> Result<(), SettingsError> {
@@ -796,7 +1339,12 @@ fn validate_entry_value(entry: &SettingEntry, value: &Value) -> Result<(), Setti
     Ok(())
 }
 
-fn check_bounds(key: &str, v: f64, min: Option<f64>, max: Option<f64>) -> Result<(), SettingsError> {
+fn check_bounds(
+    key: &str,
+    v: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Result<(), SettingsError> {
     if !v.is_finite() {
         return Err(SettingsError::InvalidValue(format!(
             "'{key}' must be finite"
