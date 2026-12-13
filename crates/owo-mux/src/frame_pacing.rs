@@ -54,7 +54,7 @@ pub fn query_system_reduce_motion() -> bool {
 
 #[cfg(target_os = "macos")]
 mod macos_reduce_motion {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
 
     #[link(name = "objc")]
@@ -235,6 +235,16 @@ impl FramePacer {
         }
     }
 
+    /// Updates the active display's peak refresh rate (e.g., 60 Hz external vs 120 Hz ProMotion).
+    pub fn set_display_max_hz(&mut self, display_max_hz: u32) {
+        self.display_max_hz = display_max_hz.clamp(1, 240);
+    }
+
+    #[must_use]
+    pub const fn display_max_hz(&self) -> u32 {
+        self.display_max_hz
+    }
+
     /// Updates `NSWindow` occlusion state directly. Becoming occluded clears pending deadlines
     /// so resuming later never triggers a catch-up frame burst.
     pub fn set_occluded(&mut self, occluded: bool) {
@@ -360,7 +370,9 @@ impl FramePacer {
             let next_tick = self
                 .next_tick_ns
                 .map(|prev| prev.saturating_add(interval_ns))
-                .filter(|&candidate| candidate > now_ns && candidate <= now_ns.saturating_add(interval_ns))
+                .filter(|&candidate| {
+                    candidate > now_ns && candidate <= now_ns.saturating_add(interval_ns)
+                })
                 .unwrap_or_else(|| now_ns.saturating_add(interval_ns));
             self.next_tick_ns = Some(next_tick);
             next_tick
@@ -402,15 +414,131 @@ impl FramePacer {
     }
 }
 
+/// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#102`).
+///
+/// - Minigames and active fast animations target full `display_hz` (60–120 Hz).
+/// - Visible Fun mode without `Reduce Motion` runs at a smooth `60 Hz` ambient cadence.
+/// - Blinking status pips without `Reduce Motion` wake at `2 Hz`.
+/// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 FPS` `Idle`).
+#[must_use]
+pub const fn compute_frame_demand(
+    display_mode: crate::DisplayMode,
+    display_hz: u32,
+    reduce_motion: bool,
+    minigame_active: bool,
+    fast_motion: bool,
+    has_blinking_pip: bool,
+    dirty: bool,
+) -> ActivityDemand {
+    let clamped_hz = if display_hz < STANDARD_REFRESH_HZ {
+        STANDARD_REFRESH_HZ
+    } else if display_hz > PROMOTION_MAX_HZ {
+        PROMOTION_MAX_HZ
+    } else {
+        display_hz
+    };
+    if minigame_active || fast_motion {
+        ActivityDemand::InteractiveStream {
+            desired_hz: clamped_hz,
+        }
+    } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
+        ActivityDemand::AmbientAnimation {
+            desired_hz: STANDARD_REFRESH_HZ,
+        }
+    } else if !reduce_motion && has_blinking_pip {
+        ActivityDemand::InteractiveStream { desired_hz: 2 }
+    } else if dirty {
+        ActivityDemand::DiscreteDirty
+    } else {
+        ActivityDemand::Idle
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DisplayMode;
 
     #[test]
     fn frame_interval_handles_zero_and_standard_rates() {
         assert_eq!(FramePacer::frame_interval_ns(0), None);
         assert_eq!(FramePacer::frame_interval_ns(60), Some(16_666_666));
         assert_eq!(FramePacer::frame_interval_ns(120), Some(8_333_333));
+    }
+
+    #[test]
+    fn compute_frame_demand_keeps_fun_ambient_smooth_and_preserves_boring_and_occlusion_idle() {
+        // Fun ambient without Reduce Motion stays smooth at 60 Hz (never 6 Hz crawl).
+        let fun_ambient_60 =
+            compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false);
+        assert_eq!(
+            fun_ambient_60,
+            ActivityDemand::AmbientAnimation { desired_hz: 60 }
+        );
+        let fun_ambient_120 =
+            compute_frame_demand(DisplayMode::Fun, 120, false, false, false, false, false);
+        assert_eq!(
+            fun_ambient_120,
+            ActivityDemand::AmbientAnimation { desired_hz: 60 }
+        );
+
+        // Fast motion and minigames scale up to display refresh (60 Hz or 120 Hz ProMotion).
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 120, false, false, true, false, false),
+            ActivityDemand::InteractiveStream { desired_hz: 120 }
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 120, false, true, false, false, false),
+            ActivityDemand::InteractiveStream { desired_hz: 120 }
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 60, false, false, true, false, false),
+            ActivityDemand::InteractiveStream { desired_hz: 60 }
+        );
+
+        // Boring mode and Reduce Motion stay event-driven (Idle when clean, DiscreteDirty when dirty).
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, false),
+            ActivityDemand::Idle
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, true),
+            ActivityDemand::DiscreteDirty
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, true, false),
+            ActivityDemand::InteractiveStream { desired_hz: 2 }
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, true, false),
+            ActivityDemand::Idle
+        );
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, false, true),
+            ActivityDemand::DiscreteDirty
+        );
+
+        // End-to-end with FramePacer: ProMotion 120 Hz active, 60 Hz Fun ambient, 0 FPS occluded.
+        let mut pacer = FramePacer::new(120, false);
+        assert_eq!(pacer.display_max_hz(), 120);
+        assert!(matches!(
+            pacer.poll_frame(1_000_000, fun_ambient_120),
+            FrameAction::RenderNow { target_hz: 60, .. }
+        ));
+        pacer.set_display_max_hz(60);
+        assert_eq!(pacer.display_max_hz(), 60);
+        assert_eq!(
+            pacer.effective_target_hz(ActivityDemand::InteractiveStream { desired_hz: 120 }),
+            60
+        );
+        pacer.set_occluded(true);
+        assert_eq!(
+            pacer.poll_frame(
+                50_000_000,
+                ActivityDemand::InteractiveStream { desired_hz: 120 }
+            ),
+            FrameAction::PausedOccluded
+        );
     }
 
     #[cfg(target_os = "macos")]

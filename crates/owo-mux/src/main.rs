@@ -174,7 +174,10 @@ mod macos_window {
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
     use owo_mux::audio_queue::CoreAudioBackend;
     use owo_mux::fps_overlay::{append_fps_overlay, FpsHistory};
-    use owo_mux::frame_pacing::{FrameAction, WindowOcclusionState};
+    use owo_mux::frame_pacing::{
+        compute_frame_demand, FrameAction, WindowOcclusionState, PROMOTION_MAX_HZ,
+        STANDARD_REFRESH_HZ,
+    };
     use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
         RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -206,7 +209,6 @@ mod macos_window {
     const RGBA_BITMAP_INFO: u32 =
         K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_IMAGE_BYTE_ORDER_32_BIG;
     const K_CG_RENDERING_INTENT_DEFAULT: u32 = 0;
-    const K_CG_INTERPOLATION_NONE: i32 = 1;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -254,9 +256,14 @@ mod macos_window {
     }
 
     #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        static NSRunLoopCommonModes: Option<NonNull<c_void>>;
+    }
 
     #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -283,14 +290,7 @@ mod macos_window {
             should_interpolate: bool,
             intent: u32,
         ) -> Option<NonNull<c_void>>;
-        fn CGImageRetain(image: NonNull<c_void>) -> Option<NonNull<c_void>>;
         fn CGImageRelease(image: NonNull<c_void>);
-        fn CGContextSaveGState(ctx: NonNull<c_void>);
-        fn CGContextRestoreGState(ctx: NonNull<c_void>);
-        fn CGContextTranslateCTM(ctx: NonNull<c_void>, tx: f64, ty: f64);
-        fn CGContextScaleCTM(ctx: NonNull<c_void>, sx: f64, sy: f64);
-        fn CGContextSetInterpolationQuality(ctx: NonNull<c_void>, quality: i32);
-        fn CGContextDrawImage(ctx: NonNull<c_void>, rect: NSRect, image: NonNull<c_void>);
     }
 
     macro_rules! msg_send {
@@ -456,14 +456,49 @@ mod macos_window {
         }
     }
 
+    fn query_window_display_max_hz(window: NonNull<c_void>) -> u32 {
+        let Ok(sel_screen) = get_sel(c"screen") else {
+            return STANDARD_REFRESH_HZ;
+        };
+        let Ok(sel_max_fps) = get_sel(c"maximumFramesPerSecond") else {
+            return STANDARD_REFRESH_HZ;
+        };
+        let Ok(sel_responds) = get_sel(c"respondsToSelector:") else {
+            return STANDARD_REFRESH_HZ;
+        };
+        // SAFETY: Main-thread query on valid retained `NSWindow*` / `NSScreen*`.
+        let screen =
+            unsafe { msg_send!(window, sel_screen => Option<NonNull<c_void>>) }.or_else(|| {
+                let cls = get_class(c"NSScreen").ok()?;
+                let sel_main = get_sel(c"mainScreen").ok()?;
+                unsafe { msg_send!(cls, sel_main => Option<NonNull<c_void>>) }
+            });
+        let Some(scr) = screen else {
+            return STANDARD_REFRESH_HZ;
+        };
+        let responds: i8 =
+            unsafe { msg_send!(scr, sel_responds, (sel_max_fps, NonNull<c_void>) => i8) };
+        if responds == 0 {
+            return STANDARD_REFRESH_HZ;
+        }
+        let raw_fps: isize = unsafe { msg_send!(scr, sel_max_fps => isize) };
+        if raw_fps <= 0 {
+            return STANDARD_REFRESH_HZ;
+        }
+        u32::try_from(raw_fps)
+            .unwrap_or(STANDARD_REFRESH_HZ)
+            .clamp(STANDARD_REFRESH_HZ, PROMOTION_MAX_HZ)
+    }
+
     /// Live macOS AppKit `OwoMuxView` surface implementing [`WindowSurfaceSeam`] via
-    /// [`SceneRasterTarget`] for 100% pixel parity with `mux.capture`, using double-buffered
-    /// `Arc<Vec<u8>>` zero-copy presentation into `CGDataProviderCreateWithData`.
+    /// [`SceneRasterTarget`] for 100% pixel parity with `mux.capture`, presenting
+    /// double-buffered `Arc<Vec<u8>>` `CGImage`s directly into `CALayer.contents` without
+    /// a secondary CPU `drawRect:` copy.
     struct AppKitWindowSurface {
         raster: SceneRasterTarget,
         view_ptr: usize,
         window_ptr: usize,
-        latest_cg_image: usize,
+        layer_ptr: usize,
         color_space_ptr: usize,
         frame_buffers: [Arc<Vec<u8>>; 2],
         next_buf_idx: usize,
@@ -479,10 +514,14 @@ mod macos_window {
 
     impl Drop for AppKitWindowSurface {
         fn drop(&mut self) {
-            if let Some(img) = NonNull::new(self.latest_cg_image as *mut c_void) {
-                // SAFETY: Releases owned +1 `CGImageRef`.
-                unsafe { CGImageRelease(img) };
-                self.latest_cg_image = 0;
+            if let Some(layer) = NonNull::new(self.layer_ptr as *mut c_void) {
+                if let Ok(sel_contents) = get_sel(c"setContents:") {
+                    // SAFETY: Releases the presented `CGImageRef` held by `CALayer.contents`.
+                    unsafe {
+                        msg_send!(layer, sel_contents, (None, Option<NonNull<c_void>>) => ());
+                    }
+                }
+                self.layer_ptr = 0;
             }
             if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
                 // SAFETY: Releases owned +1 `CGColorSpaceRef`.
@@ -503,6 +542,11 @@ mod macos_window {
             // SAFETY: `self.window_ptr` is a valid retained `NSWindow*` on the main thread.
             let bits: usize = unsafe { msg_send!(win, sel_occ => usize) };
             WindowOcclusionState::from_nswindow_occlusion_state(bits)
+        }
+
+        fn query_display_max_hz(&self) -> u32 {
+            NonNull::new(self.window_ptr as *mut c_void)
+                .map_or(STANDARD_REFRESH_HZ, query_window_display_max_hz)
         }
 
         fn sync_bounds_and_scale(&mut self) -> bool {
@@ -545,11 +589,6 @@ mod macos_window {
             changed
         }
 
-        fn retain_latest_image(&self) -> Option<NonNull<c_void>> {
-            let img = NonNull::new(self.latest_cg_image as *mut c_void)?;
-            // SAFETY: Retains valid `CGImageRef` while lock is held; caller must release.
-            unsafe { CGImageRetain(img) }
-        }
         fn ensure_color_space(&mut self) -> Result<NonNull<c_void>, RenderError> {
             if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
                 return Ok(space);
@@ -689,11 +728,35 @@ mod macos_window {
                 return Err(RenderError::CommandExecution("CGImageCreate failed".into()));
             };
 
-            if let Some(prev) = NonNull::new(self.latest_cg_image as *mut c_void) {
-                // SAFETY: Releases previous owned `CGImageRef` (returning its buffer slot to strong_count == 1).
-                unsafe { CGImageRelease(prev) };
+            if let (
+                Some(layer),
+                Ok(tx_cls),
+                Ok(sel_begin),
+                Ok(sel_disable),
+                Ok(sel_commit),
+                Ok(sel_contents),
+                Ok(sel_scale),
+            ) = (
+                NonNull::new(self.layer_ptr as *mut c_void),
+                get_class(c"CATransaction"),
+                get_sel(c"begin"),
+                get_sel(c"setDisableActions:"),
+                get_sel(c"commit"),
+                get_sel(c"setContents:"),
+                get_sel(c"setContentsScale:"),
+            ) {
+                // SAFETY: Main-thread zero-copy `CALayer.contents` swap without implicit animation.
+                unsafe {
+                    msg_send!(tx_cls, sel_begin => ());
+                    msg_send!(tx_cls, sel_disable, (1i8, i8) => ());
+                    msg_send!(layer, sel_contents, (Some(cg_img), Option<NonNull<c_void>>) => ());
+                    msg_send!(layer, sel_scale, (self.scale, f64) => ());
+                    msg_send!(tx_cls, sel_commit => ());
+                }
             }
-            self.latest_cg_image = cg_img.as_ptr() as usize;
+            // SAFETY: `CALayer.setContents:` retains `cg_img` while presenting; drop our local +1
+            // ref so the buffer slot returns to `Arc::strong_count == 1` once Core Animation swaps.
+            unsafe { CGImageRelease(cg_img) };
             self.next_buf_idx = 1 - slot_idx;
             if let Some(started) = present_started {
                 let now = Instant::now();
@@ -705,13 +768,6 @@ mod macos_window {
                 self.fps_history.record(render_ms, frame_dt_ms);
             }
             self.update_debug_perf_readout(timings.render_us);
-
-            if let Some(view) = NonNull::new(self.view_ptr as *mut c_void) {
-                if let Ok(sel_needs) = get_sel(c"setNeedsDisplay:") {
-                    // SAFETY: Triggers AppKit `drawRect:` on the main thread.
-                    unsafe { msg_send!(view, sel_needs, (1i8, i8) => ()) };
-                }
-            }
             Ok(())
         }
     }
@@ -721,6 +777,7 @@ mod macos_window {
         surface: AppKitWindowSurface,
         app_ptr: usize,
         timer_ptr: usize,
+        display_hz: u32,
         shutdown: Arc<AtomicBool>,
         started_at: Instant,
         dirty: bool,
@@ -833,7 +890,8 @@ mod macos_window {
     fn convert_event_point(view: NonNull<c_void>, event: NonNull<c_void>) -> Option<NSPoint> {
         let sel_loc = get_sel(c"locationInWindow").ok()?;
         let sel_conv = get_sel(c"convertPoint:fromView:").ok()?;
-        // SAFETY: Main-thread NSEvent coordinate conversion into flipped `OwoMuxView`.
+        let sel_bounds = get_sel(c"bounds").ok()?;
+        // SAFETY: Main-thread NSEvent conversion into non-flipped `OwoMuxView`, flipping Y to top-left origin.
         let win_pt: NSPoint = unsafe { msg_send!(event, sel_loc => NSPoint) };
         let view_pt: NSPoint = unsafe {
             msg_send!(
@@ -843,7 +901,11 @@ mod macos_window {
                 (None, Option<NonNull<c_void>>) => NSPoint
             )
         };
-        Some(view_pt)
+        let bounds = unsafe { query_view_bounds(view, sel_bounds) };
+        Some(NSPoint {
+            x: view_pt.x,
+            y: bounds.size.height - view_pt.y,
+        })
     }
 
     unsafe extern "C" fn view_accepts_first_responder(
@@ -851,55 +913,6 @@ mod macos_window {
         _cmd: NonNull<c_void>,
     ) -> i8 {
         1
-    }
-
-    unsafe extern "C" fn view_is_flipped(_this: NonNull<c_void>, _cmd: NonNull<c_void>) -> i8 {
-        1
-    }
-
-    unsafe extern "C" fn view_draw_rect(
-        this: NonNull<c_void>,
-        _cmd: NonNull<c_void>,
-        _dirty_rect: NSRect,
-    ) {
-        let Ok(sel_bounds) = get_sel(c"bounds") else {
-            return;
-        };
-        let Ok(ctx_cls) = get_class(c"NSGraphicsContext") else {
-            return;
-        };
-        let Ok(sel_cur) = get_sel(c"currentContext") else {
-            return;
-        };
-        let Ok(sel_cg) = get_sel(c"CGContext") else {
-            return;
-        };
-
-        let retained_img = ACTIVE_MUX_UI.get().and_then(|slot| {
-            slot.lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|ui| ui.surface.retain_latest_image()))
-        });
-        let Some(cg_img) = retained_img else {
-            return;
-        };
-
-        // SAFETY: Valid AppKit drawing context during `drawRect:` on main thread.
-        unsafe {
-            let bounds = query_view_bounds(this, sel_bounds);
-            if let Some(ns_ctx) = msg_send!(ctx_cls, sel_cur => Option<NonNull<c_void>>) {
-                if let Some(cg_ctx) = msg_send!(ns_ctx, sel_cg => Option<NonNull<c_void>>) {
-                    CGContextSaveGState(cg_ctx);
-                    // Un-flip CoreGraphics draw coordinate inside `isFlipped == YES` NSView.
-                    CGContextTranslateCTM(cg_ctx, 0.0, bounds.size.height);
-                    CGContextScaleCTM(cg_ctx, 1.0, -1.0);
-                    CGContextSetInterpolationQuality(cg_ctx, K_CG_INTERPOLATION_NONE);
-                    CGContextDrawImage(cg_ctx, bounds, cg_img);
-                    CGContextRestoreGState(cg_ctx);
-                }
-            }
-            CGImageRelease(cg_img);
-        }
     }
 
     unsafe extern "C" fn view_flags_changed(
@@ -1414,8 +1427,10 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     let resized = ui.surface.sync_bounds_and_scale();
                     if resized {
+                        ui.display_hz = ui.surface.query_display_max_hz();
                         let (w, h) = ui.surface.logical_size();
                         if let Ok(mut rt) = ui.runtime.lock() {
+                            rt.pacer_mut().set_display_max_hz(ui.display_hz);
                             let (cols, rows) =
                                 terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
                             if let Err(err) = rt.resize_active_terminal(cols, rows) {
@@ -1466,6 +1481,8 @@ mod macos_window {
                             ui.dirty = true;
                         }
                         if resized {
+                            ui.display_hz = ui.surface.query_display_max_hz();
+                            rt.pacer_mut().set_display_max_hz(ui.display_hz);
                             let (w, h) = ui.surface.logical_size();
                             let (cols, rows) =
                                 terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
@@ -1484,28 +1501,15 @@ mod macos_window {
                         }
                         rt.pacer_mut()
                             .set_occluded(occ == WindowOcclusionState::Occluded);
-                        // 60Hz while minigame/walking/named-anim active; 6Hz ambient Fun flames/embers;
-                        // 2Hz when blinking `in_progress`/warn pip is visible (Fun or Boring when
-                        // `!reduce_motion`); DiscreteDirty when dirty, and pure 0 FPS Idle otherwise.
-                        let reduce_motion = rt.shell().reduce_motion();
-                        let has_blinking_pip = rt.shell().has_blinking_status_pip();
-                        let demand = if rt.minigame_active() || fast_motion {
-                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
-                                desired_hz: 60,
-                            }
-                        } else if rt.display_mode() == owo_mux::DisplayMode::Fun && !reduce_motion {
-                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
-                                desired_hz: 6,
-                            }
-                        } else if !reduce_motion && has_blinking_pip {
-                            owo_mux::frame_pacing::ActivityDemand::InteractiveStream {
-                                desired_hz: 2,
-                            }
-                        } else if ui.dirty {
-                            owo_mux::frame_pacing::ActivityDemand::DiscreteDirty
-                        } else {
-                            owo_mux::frame_pacing::ActivityDemand::Idle
-                        };
+                        let demand = compute_frame_demand(
+                            rt.display_mode(),
+                            ui.display_hz,
+                            rt.shell().reduce_motion(),
+                            rt.minigame_active(),
+                            fast_motion,
+                            rt.shell().has_blinking_status_pip(),
+                            ui.dirty,
+                        );
                         let should_render = ui.dirty
                             || matches!(
                                 rt.pacer_mut().poll_frame(now_ns, demand),
@@ -1576,13 +1580,6 @@ mod macos_window {
                 c"acceptsFirstResponder",
                 view_accepts_first_responder as *const c_void,
                 c"c@:",
-            )?;
-            add_objc_method(cls, c"isFlipped", view_is_flipped as *const c_void, c"c@:")?;
-            add_objc_method(
-                cls,
-                c"drawRect:",
-                view_draw_rect as *const c_void,
-                c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
             )?;
             add_objc_method(
                 cls,
@@ -1765,6 +1762,35 @@ mod macos_window {
         .ok_or_else(|| RenderError::CommandExecution("OwoMuxView initWithFrame nil".into()))?;
         let mux_view = OwnedObjc::from_owned(view_ptr);
 
+        let sel_scale = get_sel(c"backingScaleFactor")?;
+        let init_scale: f64 = unsafe { msg_send!(window.as_non_null(), sel_scale => f64) };
+        let scale = if init_scale.is_finite() && init_scale > 0.0 {
+            init_scale.clamp(1.0, 4.0)
+        } else {
+            2.0
+        };
+        let display_hz = query_window_display_max_hz(window.as_non_null());
+
+        let layer_cls = get_class(c"CALayer")?;
+        let sel_layer = get_sel(c"layer")?;
+        let sel_set_opaque = get_sel(c"setOpaque:")?;
+        let sel_set_gravity = get_sel(c"setContentsGravity:")?;
+        let sel_set_contents_scale = get_sel(c"setContentsScale:")?;
+        let sel_set_layer = get_sel(c"setLayer:")?;
+        let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
+        let gravity_resize = rust_to_nsstring("resize")?;
+        // SAFETY: Layer-hosting `OwoMuxView` (`setLayer:` before `setWantsLayer:YES`) keeps
+        // AppKit from invoking `drawRect:` or overwriting `layer.contents` on resize.
+        let layer_ptr = unsafe { msg_send!(layer_cls, sel_layer => Option<NonNull<c_void>>) }
+            .ok_or_else(|| RenderError::CommandExecution("CALayer layer returned nil".into()))?;
+        unsafe {
+            msg_send!(layer_ptr, sel_set_opaque, (1i8, i8) => ());
+            msg_send!(layer_ptr, sel_set_gravity, (gravity_resize, NonNull<c_void>) => ());
+            msg_send!(layer_ptr, sel_set_contents_scale, (scale, f64) => ());
+            msg_send!(mux_view.as_non_null(), sel_set_layer, (layer_ptr, NonNull<c_void>) => ());
+            msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+        }
+
         let sel_set_content = get_sel(c"setContentView:")?;
         let sel_accepts_move = get_sel(c"setAcceptsMouseMovedEvents:")?;
         unsafe {
@@ -1803,19 +1829,11 @@ mod macos_window {
             }
         }
 
-        let sel_scale = get_sel(c"backingScaleFactor")?;
-        let init_scale: f64 = unsafe { msg_send!(window.as_non_null(), sel_scale => f64) };
-        let scale = if init_scale.is_finite() && init_scale > 0.0 {
-            init_scale.clamp(1.0, 4.0)
-        } else {
-            2.0
-        };
-
         let mut surface = AppKitWindowSurface {
             raster: SceneRasterTarget::new()?,
             view_ptr: mux_view.as_non_null().as_ptr() as usize,
             window_ptr: window.as_non_null().as_ptr() as usize,
-            latest_cg_image: 0,
+            layer_ptr: layer_ptr.as_ptr() as usize,
             color_space_ptr: 0,
             frame_buffers: [Arc::new(Vec::new()), Arc::new(Vec::new())],
             next_buf_idx: 0,
@@ -1829,6 +1847,7 @@ mod macos_window {
             scale,
         };
         if let Ok(mut rt) = runtime.lock() {
+            rt.pacer_mut().set_display_max_hz(display_hz);
             rt.sample_local_telemetry();
             let (cols, rows) = terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
             if let Err(err) = rt.resize_active_terminal(cols, rows) {
@@ -1847,7 +1866,7 @@ mod macos_window {
             msg_send!(
                 timer_cls,
                 sel_timer,
-                (1.0 / 60.0, f64),
+                (1.0 / f64::from(display_hz), f64),
                 (target.as_non_null(), NonNull<c_void>),
                 (sel_tick, NonNull<c_void>),
                 (None, Option<NonNull<c_void>>),
@@ -1855,6 +1874,26 @@ mod macos_window {
             )
         }
         .ok_or_else(|| RenderError::CommandExecution("NSTimer schedule failed".into()))?;
+        if let (Ok(rl_cls), Ok(sel_main_rl), Ok(sel_add_timer)) = (
+            get_class(c"NSRunLoop"),
+            get_sel(c"mainRunLoop"),
+            get_sel(c"addTimer:forMode:"),
+        ) {
+            // SAFETY: Adds frame timer to `NSRunLoopCommonModes` so live resize/drag never stalls ticks.
+            unsafe {
+                if let (Some(main_rl), Some(common_modes)) = (
+                    msg_send!(rl_cls, sel_main_rl => Option<NonNull<c_void>>),
+                    NSRunLoopCommonModes,
+                ) {
+                    msg_send!(
+                        main_rl,
+                        sel_add_timer,
+                        (timer, NonNull<c_void>),
+                        (common_modes, NonNull<c_void>) => ()
+                    );
+                }
+            }
+        }
         _delegate_guard.timer = Some(timer);
 
         let slot = ACTIVE_MUX_UI.get_or_init(|| Mutex::new(None));
@@ -1867,6 +1906,7 @@ mod macos_window {
                 surface,
                 app_ptr: app.as_ptr() as usize,
                 timer_ptr: timer.as_ptr() as usize,
+                display_hz,
                 shutdown: Arc::clone(&shutdown),
                 started_at: Instant::now(),
                 dirty: true,
