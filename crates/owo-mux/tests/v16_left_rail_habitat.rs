@@ -1,0 +1,777 @@
+//! Wave 2B TDD integration suite: Living Habitat Diorama, 16-Buddy Session Cards,
+//! Folders, Inline Rename, Drag-Drop & 4x2 Keybar (`OwO-Workshop/owo-core-v2#74`).
+
+use std::collections::HashSet;
+use std::error::Error;
+
+use owo_mux::atlas_cache::ALL_BUDDIES;
+use owo_mux::biome_art::ALL_BIOME_IDS;
+use owo_mux::left_rail::{
+    InlineRenameTarget, LeftRailRenderOptions, LeftRailState, RenameOutcome, SessionKind,
+    SessionLinkState, SessionStatus, HABITAT_STAGE_MAX_X, HABITAT_STAGE_MIN_X, KEYBAR_KEY_COUNT,
+};
+use owo_mux::palette::PaletteRegistry;
+use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+use owo_mux::raster::SceneRasterTarget;
+use owo_mux::render_target::{ColorRgba, MuxRenderTarget, Rect, RenderScene, Z_PANEL};
+use owo_mux::DisplayMode;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn find_hit_pos(hits: &[owo_ctl::LayoutRect], id: &str) -> Option<usize> {
+    hits.iter().position(|r| r.id == id)
+}
+
+#[test]
+fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    // Clear alert so wander/walk thoughts are observable cleanly.
+    let mut sessions = rail.sessions().to_vec();
+    for s in &mut sessions {
+        s.status = SessionStatus::Running;
+        s.link_state = SessionLinkState::Connected;
+        s.disconnected = false;
+    }
+    rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+    rail.tick_habitat(100, false);
+
+    // Click right side of ground -> faces right and walks smoothly with hopping.
+    rail.habitat_click_ground(200.0);
+    assert!(rail.habitat().facing_right);
+    assert!(rail.habitat().target_x > rail.habitat().x);
+    assert!(rail.habitat().target_x <= HABITAT_STAGE_MAX_X);
+
+    let start_x = rail.habitat().x;
+    let mut saw_hop = false;
+    let mut now = 220u64;
+    for _ in 0..40 {
+        rail.tick_habitat(now, false);
+        if rail.habitat().hop_y < 0.0 {
+            saw_hop = true;
+        }
+        now += 120;
+    }
+    assert!(saw_hop, "walking must animate vertical hop_y < 0.0");
+    assert!(
+        rail.habitat().x > start_x,
+        "buddy x must advance toward clicked target"
+    );
+    assert!(
+        (rail.habitat().x - rail.habitat().target_x).abs() <= 0.5,
+        "buddy must arrive at target_x"
+    );
+    assert!(
+        rail.habitat().hop_y.abs() < f64::EPSILON,
+        "hop_y must settle back to 0.0 upon arrival"
+    );
+
+    // Click left side of ground -> flips facing_right = false and clamps to min bound.
+    rail.habitat_click_ground(-50.0);
+    assert!(!rail.habitat().facing_right);
+    assert!((rail.habitat().target_x - HABITAT_STAGE_MIN_X).abs() < f64::EPSILON);
+
+    // Non-finite click fails closed.
+    let prev_target = rail.habitat().target_x;
+    rail.habitat_click_ground(f64::NAN);
+    rail.habitat_click_ground(f64::INFINITY);
+    assert!((rail.habitat().target_x - prev_target).abs() < f64::EPSILON);
+
+    // reduce_motion freezes walking, hopping, and autonomous wander completely.
+    let frozen_x = rail.habitat().x;
+    rail.tick_habitat(now + 120, true);
+    rail.tick_habitat(now + 10_000, true);
+    assert!(
+        (rail.habitat().x - frozen_x).abs() < f64::EPSILON,
+        "reduce_motion must freeze buddy position"
+    );
+    assert!(rail.habitat().hop_y.abs() < f64::EPSILON);
+
+    // Autonomous wander triggers when idle past next_wander_ms with reduce_motion = false.
+    let arrive_x = rail.habitat().x;
+    rail.habitat_mut().target_x = arrive_x;
+    let wander_at = rail.habitat().next_wander_ms.max(now + 10_500) + 500;
+    rail.tick_habitat(wander_at, false);
+    assert!(
+        (rail.habitat().target_x - arrive_x).abs() > 1.0,
+        "autonomous wander must pick a new target_x once idle timer elapses"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult {
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    rail.set_habitat_biome("sakura-shrine");
+
+    // Clicking buddy 16 times visits every single species in ALL_BUDDIES with biome-aware reaction.
+    let mut visited = HashSet::new();
+    for _ in 0..ALL_BUDDIES.len() {
+        rail.habitat_click_buddy();
+        visited.insert(rail.habitat().helper_buddy_idx);
+        assert!(
+            rail.habitat()
+                .thought
+                .contains(rail.habitat().helper_buddy_id()),
+            "buddy reaction thought should reference active buddy"
+        );
+    }
+    assert_eq!(visited.len(), ALL_BUDDIES.len());
+
+    // Clicking bubble when prod-api is disconnected/alert jumps directly to prod-api.
+    rail.tick_habitat(240, false);
+    assert!(rail.habitat().is_alert);
+    assert_eq!(rail.habitat().alert_session_id.as_deref(), Some("prod-api"));
+    assert_eq!(rail.habitat().thought, "prod-api needs you!");
+    assert_eq!(rail.active_session_id(), "mux-dev");
+
+    let jumped = rail.habitat_click_bubble();
+    assert_eq!(jumped.as_deref(), Some("prod-api"));
+    assert_eq!(rail.active_session_id(), "prod-api");
+
+    // Once alert clears, tick updates thought to recovery message and bubble click nudges helper.
+    let mut clear = rail.sessions().to_vec();
+    for s in &mut clear {
+        s.status = SessionStatus::Running;
+        s.link_state = SessionLinkState::Connected;
+        s.disconnected = false;
+    }
+    rail.replace_sessions(rail.folders().to_vec(), clear, Some("mux-dev"));
+    rail.tick_habitat(480, false);
+    assert!(!rail.habitat().is_alert);
+    assert!(rail.habitat().alert_session_id.is_none());
+    assert_eq!(rail.habitat().thought, "all agents clear!");
+
+    let before_nudge = rail.habitat().thought.clone();
+    let nudge_res = rail.habitat_click_bubble();
+    assert!(nudge_res.is_none());
+    assert_ne!(rail.habitat().thought, before_nudge);
+
+    Ok(())
+}
+
+#[test]
+fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa() -> TestResult {
+    let mut target = SceneRasterTarget::new()?;
+    let reg = PaletteRegistry::new();
+    let mut hashes = HashSet::new();
+
+    for biome_id in ALL_BIOME_IDS {
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        rail.set_habitat_biome(biome_id);
+        rail.habitat_mut().hat = BuddyHat::None;
+        rail.habitat_mut().accessory = BuddyAccessory::Scarf;
+        rail.tick_habitat(360, false);
+
+        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", biome_id, true);
+        let mut scene = RenderScene::new(
+            308,
+            760,
+            1.0,
+            theme.tokens.bg,
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        let mut hits = Vec::new();
+        let opts = LeftRailRenderOptions::new(DisplayMode::Fun, true)
+            .with_clock(360, false)
+            .with_pack_rev(12);
+
+        rail.append_v16_left_rail_scene(
+            Rect::new(10.0, 10.0, 288.0, 740.0),
+            &theme,
+            opts,
+            &mut scene,
+            &mut hits,
+        );
+
+        // Biome diorama sprites present: ground + left/right props + habitat buddy sprite + accessory.
+        assert!(
+            scene.sprites.iter().any(|s| s.id == "hab_ground"),
+            "missing hab_ground for {biome_id}"
+        );
+        assert!(
+            scene.sprites.iter().any(|s| s.id == "hab_prop_left"),
+            "missing hab_prop_left for {biome_id}"
+        );
+        assert!(
+            scene.sprites.iter().any(|s| s.id == "hab_prop_right"),
+            "missing hab_prop_right for {biome_id}"
+        );
+        assert!(
+            scene.sprites.iter().any(|s| s.id == "habitat_buddy_sprite"),
+            "missing habitat_buddy_sprite for {biome_id}"
+        );
+        assert!(
+            scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_acc"),
+            "missing habitat accessory sprite for {biome_id}"
+        );
+
+        // Christmas auto-Santa hat when hat == BuddyHat::None!
+        let has_hat = scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "habitat_buddy_sprite_hat");
+        if biome_id == "christmas" {
+            assert!(
+                has_hat,
+                "christmas biome must auto-equip Santa hat when habitat.hat == BuddyHat::None"
+            );
+        } else {
+            assert!(
+                !has_hat,
+                "{biome_id} should not auto-equip hat when habitat.hat == BuddyHat::None"
+            );
+        }
+
+        // Hit target ordering for reverse hit-test: habitat_stage < habitat_buddy < habitat_bubble.
+        let stage_idx = find_hit_pos(&hits, "habitat_stage").ok_or("missing habitat_stage hit")?;
+        let buddy_idx = find_hit_pos(&hits, "habitat_buddy").ok_or("missing habitat_buddy hit")?;
+        let bubble_idx =
+            find_hit_pos(&hits, "habitat_bubble").ok_or("missing habitat_bubble hit")?;
+        assert!(
+            stage_idx < buddy_idx && buddy_idx < bubble_idx,
+            "hit priority must be habitat_bubble > habitat_buddy > habitat_stage"
+        );
+
+        let frame = target.render_frame(&scene)?;
+        hashes.insert(fnv1a_64(&frame.rgba_pixels));
+    }
+
+    assert_eq!(
+        hashes.len(),
+        ALL_BIOME_IDS.len(),
+        "every single one of the 10 biome dioramas must produce a visually distinct framebuffer"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique_creation(
+) -> TestResult {
+    let reg = PaletteRegistry::new();
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+
+    // Verify exact V16 seeded folders & 6 sessions.
+    assert_eq!(rail.folders().len(), 2);
+    assert_eq!(rail.folders()[0].name, "OwO");
+    assert_eq!(rail.folders()[1].name, "Remote");
+    assert_eq!(rail.sessions().len(), 6);
+    assert_eq!(rail.sessions()[0].name, "owo-mux");
+    assert_eq!(rail.sessions()[0].buddy_id, "neko");
+    assert_eq!(rail.sessions()[1].name, "mini-shell");
+    assert_eq!(rail.sessions()[1].buddy_id, "pip");
+    assert_eq!(rail.sessions()[2].name, "owo-hardware");
+    assert_eq!(rail.sessions()[2].buddy_id, "owo_bot");
+    assert_eq!(rail.sessions()[3].name, "owo-speak");
+    assert_eq!(rail.sessions()[3].buddy_id, "moth");
+    assert_eq!(rail.sessions()[4].name, "owo-macros");
+    assert_eq!(rail.sessions()[4].buddy_id, "wisp");
+    assert_eq!(rail.sessions()[5].name, "prod-api");
+    assert_eq!(rail.sessions()[5].buddy_id, "spark");
+    assert!(rail.sessions()[5].disconnected);
+    assert_eq!(rail.sessions()[5].kind, SessionKind::Agy);
+
+    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let mut scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, false),
+        &mut scene,
+        &mut hits,
+    );
+
+    // All 6 session cards emit distinct species pixel buffers (real BuddyCatalog sprites).
+    let mut card_hashes = HashSet::new();
+    for sess in rail.sessions() {
+        let spr_id = format!("session_sprite_{}", sess.id);
+        let spr = scene
+            .sprites
+            .iter()
+            .find(|s| s.id == spr_id)
+            .ok_or_else(|| format!("missing {spr_id}"))?;
+        assert_eq!((spr.tex_w, spr.tex_h), (64, 64));
+        assert!((spr.width - 32.0).abs() < f64::EPSILON);
+        assert!((spr.height - 32.0).abs() < f64::EPSILON);
+        card_hashes.insert(fnv1a_64(&spr.rgba_pixels));
+
+        // Clickable avatar box above session_tile for Buddy Customizer in Fun mode.
+        let tile_idx = find_hit_pos(&hits, &format!("session_tile_{}", sess.id))
+            .ok_or("missing session_tile hit")?;
+        let av_idx = find_hit_pos(&hits, &format!("session_avatar_{}", sess.id))
+            .ok_or("missing session_avatar hit")?;
+        assert!(av_idx > tile_idx);
+
+        // Biome-native 8x8 pixel status pip sprite present on every card.
+        assert!(scene
+            .sprites
+            .iter()
+            .any(|s| s.id == format!("session_pip_{}", sess.id) && s.tex_w == 8 && s.tex_h == 8));
+    }
+    assert_eq!(
+        card_hashes.len(),
+        6,
+        "all 6 demo sessions must render distinct species sprites"
+    );
+
+    // Sleeping sessions emit zZ badge; prod-api emits ! badge + DISCONNECTED pill + reconnect hit.
+    for idle_id in ["mini-shell", "hw-lab", "owo-speak"] {
+        assert!(
+            scene
+                .sprites
+                .iter()
+                .any(|s| s.id == format!("session_sprite_{idle_id}_badge")),
+            "idle session {idle_id} must render zZ badge"
+        );
+    }
+    assert!(
+        scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "session_sprite_prod-api_badge"),
+        "prod-api must render ! alert badge"
+    );
+    assert!(scene.texts.iter().any(|t| t.text == "DISCONNECTED"));
+    let tile_idx = find_hit_pos(&hits, "session_tile_prod-api").ok_or("missing prod-api tile")?;
+    let reconn_idx =
+        find_hit_pos(&hits, "session_reconnect_prod-api").ok_or("missing reconnect hit")?;
+    assert!(reconn_idx > tile_idx);
+
+    // Creating 10 more sessions assigns unique unused species until all 16 ALL_BUDDIES are covered.
+    for _ in 0..10 {
+        let _ = rail.create_quick_session(Some("OwO"));
+    }
+    let unique_species: HashSet<&str> = rail
+        .sessions()
+        .iter()
+        .map(|s| s.buddy_id.as_str())
+        .collect();
+    assert_eq!(
+        unique_species.len(),
+        ALL_BUDDIES.len(),
+        "creating sessions up to 16 must assign every species uniquely"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let rail = LeftRailState::with_v16_demo_sessions();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    // Case A: buddy_installed = true -> "owo-buddy: parked"
+    let mut parked_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
+    let mut parked_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, true).with_pack_rev(43),
+        &mut parked_scene,
+        &mut parked_hits,
+    );
+
+    for expected in [
+        "WORKSPACE STATUS",
+        "Host",
+        "Mode",
+        "clean-studio",
+        "owod",
+        "0.0% idle",
+        "buddyd",
+        "0 MB",
+        "owo-buddy: parked",
+        "rev #43",
+        "CLA",
+        "SHE",
+        "COD",
+        "AGY",
+    ] {
+        assert!(
+            parked_scene.texts.iter().any(|t| t.text == expected),
+            "missing Boring text '{expected}'"
+        );
+    }
+
+    // Zero Fun buddy sprites or habitat room sprites in Boring mode!
+    assert!(
+        !parked_scene
+            .sprites
+            .iter()
+            .any(|s| s.id.starts_with("habitat_buddy")
+                || s.id.starts_with("hab_")
+                || s.id.starts_with("session_sprite_")),
+        "Boring mode must never emit Fun buddy or habitat diorama sprites"
+    );
+    assert!(
+        !parked_hits
+            .iter()
+            .any(|r| r.id.starts_with("session_avatar_") || r.id == "habitat_buddy"),
+        "Boring mode must not emit Fun buddy picker hit targets"
+    );
+
+    // Case B: buddy_installed = false -> "owo-buddy: uninstalled" even when Fun is requested.
+    let mut uninst_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
+    let mut uninst_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, false).with_pack_rev(7),
+        &mut uninst_scene,
+        &mut uninst_hits,
+    );
+    assert!(uninst_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "owo-buddy: uninstalled"));
+    assert!(uninst_scene.texts.iter().any(|t| t.text == "rev #7"));
+
+    Ok(())
+}
+
+#[test]
+fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+
+    // At rest, non-empty folders hide the noisy folder_delete button.
+    let mut rest_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut rest_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut rest_scene,
+        &mut rest_hits,
+    );
+    assert!(find_hit_pos(&rest_hits, "folder_delete_OwO").is_none());
+    assert!(find_hit_pos(&rest_hits, "folder_delete_Remote").is_none());
+    // Folder headers render pixel chevron + pixel folder icon sprites.
+    assert!(rest_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "folder_hdr_OwO_chev"));
+    assert!(rest_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "folder_hdr_OwO_icon"));
+
+    // Hovering folder header reveals folder_delete_<name>.
+    let mut hover_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut hover_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_hovered_id(Some("folder_hdr_OwO")),
+        &mut hover_scene,
+        &mut hover_hits,
+    );
+    assert!(find_hit_pos(&hover_hits, "folder_delete_OwO").is_some());
+
+    // Inline rename: session cancel + commit.
+    assert!(rail.start_inline_rename(InlineRenameTarget::Session("mux-dev".into())));
+    assert_eq!(
+        rail.inline_rename_target(),
+        Some(InlineRenameTarget::Session("mux-dev".into()))
+    );
+    rail.set_inline_rename_draft("temp-ignored");
+    assert!(rail.cancel_inline_rename());
+    assert_eq!(rail.sessions()[0].name, "owo-mux");
+
+    assert!(rail.start_inline_rename(InlineRenameTarget::Session("mux-dev".into())));
+    rail.set_inline_rename_draft("mux-prime");
+    let sess_outcome = rail.commit_inline_rename();
+    assert_eq!(
+        sess_outcome,
+        Some(RenameOutcome::Session {
+            id: "mux-dev".into(),
+            from: "owo-mux".into(),
+            to: "mux-prime".into(),
+        })
+    );
+    assert_eq!(rail.sessions()[0].name, "mux-prime");
+
+    // Inline rename: folder commit updates folder & child sessions.
+    assert!(rail.start_inline_rename(InlineRenameTarget::Folder("Remote".into())));
+    rail.set_inline_rename_draft("Cloud");
+    let folder_outcome = rail.commit_inline_rename();
+    assert_eq!(
+        folder_outcome,
+        Some(RenameOutcome::Folder {
+            from: "Remote".into(),
+            to: "Cloud".into(),
+        })
+    );
+    assert!(rail
+        .sessions()
+        .iter()
+        .any(|s| s.id == "prod-api" && s.folder == "Cloud"));
+
+    // Drag-and-drop move session into another folder (and empty folder shows drop zone).
+    assert!(rail.begin_session_drag("prod-api"));
+    rail.set_drop_target_folder(Some("OwO"));
+    assert_eq!(rail.dragged_session_id(), Some("prod-api"));
+    assert_eq!(rail.drop_target_folder(), Some("OwO"));
+    assert!(rail.complete_session_drag("OwO"));
+    assert!(rail.dragged_session_id().is_none());
+    assert!(rail.drop_target_folder().is_none());
+    assert!(rail
+        .sessions()
+        .iter()
+        .any(|s| s.id == "prod-api" && s.folder == "OwO"));
+
+    // Now Cloud is empty -> renders "Drop session here" and delete button is available.
+    let mut empty_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut empty_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut empty_scene,
+        &mut empty_hits,
+    );
+    assert!(empty_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Drop session here"));
+    assert!(find_hit_pos(&empty_hits, "folder_empty_Cloud").is_some());
+    assert!(find_hit_pos(&empty_hits, "folder_delete_Cloud").is_some());
+
+    // Direct move_session_to_folder into a collapsed folder expands it automatically.
+    assert!(rail.toggle_folder_collapsed("Cloud"));
+    assert!(rail.move_session_to_folder("prod-api", "Cloud"));
+    assert!(rail
+        .folders()
+        .iter()
+        .any(|f| f.name == "Cloud" && !f.collapsed));
+
+    Ok(())
+}
+
+#[test]
+fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let rail = LeftRailState::with_v16_demo_sessions();
+    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+
+    // 1. Auth popover open -> ⌘U lit amber; outer frame uses v16_frame with theme.tokens.border.
+    let mut scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_modals(true, false),
+        &mut scene,
+        &mut hits,
+    );
+
+    let frame = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail")
+        .ok_or("missing left_rail quad")?;
+    assert_eq!(frame.z_layer, Z_PANEL);
+    assert_eq!(
+        frame.border_color,
+        Some(theme.tokens.border),
+        "left_rail v16_frame must use theme.tokens.border (not border_hi)"
+    );
+    assert_eq!(
+        frame.outer_outline_color,
+        Some(ColorRgba::rgb(0x12, 0x0d, 0x0a))
+    );
+    assert!(frame.bevel_top_left.is_some());
+    assert!(frame.bevel_bottom_right.is_some());
+
+    // 8 keycaps, 24px tall, each with PxIcon::Cmd sprite + ASCII key or ArrowUpDown sprite.
+    let keycaps: Vec<_> = scene.quads.iter().filter(|q| q.kind == "keycap").collect();
+    assert_eq!(keycaps.len(), KEYBAR_KEY_COUNT);
+    for kc in &keycaps {
+        assert!((kc.height - 24.0).abs() < f64::EPSILON);
+        assert!(
+            scene
+                .sprites
+                .iter()
+                .any(|s| s.id == format!("{}_cmd_icon", kc.id)),
+            "missing PxIcon::Cmd sprite for {}",
+            kc.id
+        );
+    }
+    assert!(
+        scene.sprites.iter().any(|s| s.id == "keycap_nav_dpad_icon"),
+        "keycap_nav must render PxIcon::ArrowUpDown sprite"
+    );
+    for letter in ["K", "N", "M", "U", "B", "R", "/"] {
+        assert!(
+            scene.texts.iter().any(|t| t.text == letter),
+            "missing keycap letter '{letter}'"
+        );
+    }
+
+    // Twin 3x2 pips ONLY on K, N, M.
+    let pips: Vec<_> = scene
+        .quads
+        .iter()
+        .filter(|q| q.kind == "double_tap_pip")
+        .collect();
+    assert_eq!(pips.len(), 6);
+    assert!(pips
+        .iter()
+        .all(|p| (p.width - 3.0).abs() < f64::EPSILON && (p.height - 2.0).abs() < f64::EPSILON));
+    assert!(!scene.quads.iter().any(|q| q.id == "keycap_u_pip_0"));
+
+    // ⌘U lit amber because auth_open == true; ⌘K not lit.
+    let kc_u = keycaps
+        .iter()
+        .find(|q| q.id == "keycap_u")
+        .ok_or("missing keycap_u")?;
+    let kc_k = keycaps
+        .iter()
+        .find(|q| q.id == "keycap_k")
+        .ok_or("missing keycap_k")?;
+    assert_eq!(kc_u.color, theme.tokens.accent);
+    assert_ne!(kc_k.color, theme.tokens.accent);
+
+    // 2. cmd_held == true -> keycaps light up with accent fill & border.
+    let mut held_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut held_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_cmd_held(true),
+        &mut held_scene,
+        &mut held_hits,
+    );
+    for kc in held_scene.quads.iter().filter(|q| q.kind == "keycap") {
+        assert_eq!(kc.color, theme.tokens.accent);
+        assert_eq!(kc.border_color, Some(theme.tokens.accent));
+    }
+
+    // 3. Non-finite bounds fail closed cleanly.
+    let mut invalid_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut invalid_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(f64::NAN, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut invalid_scene,
+        &mut invalid_hits,
+    );
+    assert!(invalid_scene.quads.is_empty());
+    assert!(invalid_hits.is_empty());
+
+    // 4. Stale drag/drop targets clear on delete_session / delete_folder_safe and narrow viewports clamp cleanly.
+    let mut drag_rail = LeftRailState::with_v16_demo_sessions();
+    assert!(drag_rail.begin_session_drag("prod-api"));
+    drag_rail.set_drop_target_folder(Some("Remote"));
+    assert!(drag_rail.delete_session("prod-api"));
+    assert!(drag_rail.dragged_session_id().is_none());
+    assert!(drag_rail.drop_target_folder().is_none());
+
+    drag_rail.set_drop_target_folder(Some("Remote"));
+    assert!(drag_rail.delete_folder_safe("Remote").is_some());
+    assert!(drag_rail.drop_target_folder().is_none());
+
+    // Narrow 90px rail stays strictly inside bounds with positive text widths.
+    let mut narrow_scene = RenderScene::new(
+        120,
+        200,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut narrow_hits = Vec::new();
+    drag_rail.append_v16_left_rail_scene(
+        Rect::new(0.0, 0.0, 90.0, 180.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut narrow_scene,
+        &mut narrow_hits,
+    );
+    for txt in &narrow_scene.texts {
+        assert!(txt.width > 0.0, "non-positive text width on {}", txt.id);
+    }
+
+    Ok(())
+}

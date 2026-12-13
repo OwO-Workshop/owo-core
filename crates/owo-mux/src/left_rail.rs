@@ -5,9 +5,16 @@
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
+use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
+use crate::biome_art::{append_biome_frame_texture, append_habitat_room_scene};
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
-use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign};
+use crate::px_icon::{
+    push_px_icon, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
+};
+use crate::render_target::{
+    ColorRgba, Rect, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign, Z_PANEL,
+};
 use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
@@ -36,6 +43,139 @@ pub const DEFAULT_FOLDER_NAME: &str = "OwO";
 /// Safe-ungroup fallback folder name when the final folder containing sessions is deleted.
 pub const FALLBACK_UNFILED_FOLDER: &str = "Unfiled";
 
+/// Minimum local X coordinate (in logical points) for the habitat walker inside the `268x92` stage.
+pub const HABITAT_STAGE_MIN_X: f64 = 22.0;
+
+/// Maximum local X coordinate (in logical points) for the habitat walker inside the `268x92` stage.
+pub const HABITAT_STAGE_MAX_X: f64 = 206.0;
+
+/// Smooth pixel walk speed per `120ms` habitat tick (`prototype-16.html:10627`).
+pub const HABITAT_WALK_SPEED_PX_PER_TICK: f64 = 3.5;
+
+/// Canonical habitat simulation cadence in milliseconds (`prototype-16.html:10689`).
+pub const HABITAT_TICK_MS: u64 = 120;
+
+/// Canonical session workload kind mapped to Boring `3`-char monograms (`CLA`/`SHE`/`COD`/`AGY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    #[default]
+    Shell,
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl SessionKind {
+    /// Crisp 3-character Boring monogram (`CLA`, `SHE`, `COD`, `AGY`).
+    #[must_use]
+    pub const fn monogram(self) -> &'static str {
+        match self {
+            Self::Shell => "SHE",
+            Self::Claude => "CLA",
+            Self::Codex => "COD",
+            Self::Agy => "AGY",
+        }
+    }
+
+    /// Infers [`SessionKind`] from a canonical agent type slug.
+    #[must_use]
+    pub fn from_agent_type(agent_type: &str) -> Self {
+        let lower = agent_type.trim().to_ascii_lowercase();
+        if lower.starts_with("cla") {
+            Self::Claude
+        } else if lower.starts_with("cod") {
+            Self::Codex
+        } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
+            Self::Agy
+        } else {
+            Self::Shell
+        }
+    }
+}
+
+/// Interactive living Habitat Diorama state (`prototype-16.html` lines 10454-10689).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HabitatState {
+    pub x: f64,
+    pub target_x: f64,
+    pub hop_y: f64,
+    pub facing_right: bool,
+    pub helper_buddy_idx: usize,
+    pub hat: BuddyHat,
+    pub accessory: BuddyAccessory,
+    pub thought: String,
+    pub is_alert: bool,
+    pub alert_session_id: Option<String>,
+    pub last_tick_ms: u64,
+    pub next_wander_ms: u64,
+    biome_id: String,
+    step_phase: u8,
+    react_ticks: u8,
+    wander_seq: u32,
+    dialogue_idx: usize,
+}
+
+impl Default for HabitatState {
+    fn default() -> Self {
+        Self {
+            x: 110.0,
+            target_x: 110.0,
+            hop_y: 0.0,
+            facing_right: true,
+            helper_buddy_idx: 1, // owo_bot
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+            thought: Self::biome_thought("ancient-temple").to_owned(),
+            is_alert: false,
+            alert_session_id: None,
+            last_tick_ms: 0,
+            next_wander_ms: 3_200,
+            biome_id: "ancient-temple".to_owned(),
+            step_phase: 0,
+            react_ticks: 0,
+            wander_seq: 0,
+            dialogue_idx: 0,
+        }
+    }
+}
+
+impl HabitatState {
+    /// Returns the canonical slug of the currently active helper buddy (`ALL_BUDDIES`).
+    #[must_use]
+    pub fn helper_buddy_id(&self) -> &'static str {
+        ALL_BUDDIES[self.helper_buddy_idx % ALL_BUDDIES.len()].id
+    }
+
+    /// Resolves effective hat for `biome_id`, automatically equipping `BuddyHat::Santa` in
+    /// `"christmas"` when `self.hat` is [`BuddyHat::None`] (matching `07-biome-christmas.png`).
+    #[must_use]
+    pub fn effective_hat(&self, biome_id: &str) -> BuddyHat {
+        if self.hat == BuddyHat::None && biome_id == "christmas" {
+            BuddyHat::Santa
+        } else {
+            self.hat
+        }
+    }
+
+    /// Biome-aware ambient thought quip for all 10 Variant `#16` biomes.
+    #[must_use]
+    pub fn biome_thought(biome_id: &str) -> &'static str {
+        match biome_id {
+            "space" => "ooh, space!",
+            "christmas" => "cozy by the tree!",
+            "cozy-studio" => "warm desk lamp...",
+            "deep-ocean" => "sonar pings look clear!",
+            "sakura-shrine" => "petals drifting by...",
+            "cyber-arcade" => "ready player one!",
+            "enchanted-forest" => "glowing shrooms!",
+            "fourth-of-july" => "fireworks tonight!",
+            "halloween" => "spooky builds ahead!",
+            _ => "ooh, temple!",
+        }
+    }
+}
+
 /// Session execution health pip state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +194,16 @@ impl SessionStatus {
             Self::NeedsAttention => theme.tokens.warn,
             Self::Error => theme.tokens.err,
             Self::Idle => theme.tokens.idle,
+        }
+    }
+
+    #[must_use]
+    pub const fn pip_kind(self) -> StatusPipKind {
+        match self {
+            Self::Running => StatusPipKind::Ok,
+            Self::NeedsAttention => StatusPipKind::Warn,
+            Self::Idle => StatusPipKind::Idle,
+            Self::Error => StatusPipKind::Err,
         }
     }
 }
@@ -77,9 +227,14 @@ pub struct SessionItem {
     pub host: String,
     pub workspace: String,
     pub agent_type: String,
+    pub kind: SessionKind,
     pub status: SessionStatus,
     pub link_state: SessionLinkState,
+    pub disconnected: bool,
     pub ctx_pct: Option<u8>,
+    pub buddy_id: String,
+    pub hat: BuddyHat,
+    pub accessory: BuddyAccessory,
 }
 
 impl SessionItem {
@@ -89,15 +244,41 @@ impl SessionItem {
         format!("{} · {}", self.host, self.workspace)
     }
 
+    /// Returns `true` when the session's transport link is disconnected.
+    #[must_use]
+    pub const fn is_disconnected(&self) -> bool {
+        self.disconnected || matches!(self.link_state, SessionLinkState::Disconnected)
+    }
+
+    /// Maps session execution & link state to canonical buddy sheet pose row and corner badge.
+    #[must_use]
+    pub const fn buddy_pose_and_badge(&self) -> (BuddyPose, BuddyBadge) {
+        if matches!(self.status, SessionStatus::Error) {
+            (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion)
+        } else if matches!(self.status, SessionStatus::NeedsAttention) || self.is_disconnected() {
+            (BuddyPose::Waving, BuddyBadge::AlertBang)
+        } else if matches!(self.status, SessionStatus::Idle) {
+            (BuddyPose::Snoozing, BuddyBadge::SleepZz)
+        } else {
+            (BuddyPose::Typing, BuddyBadge::None)
+        }
+    }
+
     /// Crisp 3-character Boring monogram replacing Fun sprites inside the `38x38` tile slot.
     #[must_use]
     pub fn monogram(&self) -> String {
-        self.agent_type
+        let from_agent: String = self
+            .agent_type
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .take(3)
             .collect::<String>()
-            .to_ascii_uppercase()
+            .to_ascii_uppercase();
+        if from_agent.is_empty() {
+            self.kind.monogram().to_owned()
+        } else {
+            from_agent
+        }
     }
 }
 
@@ -113,6 +294,22 @@ pub struct FolderGroup {
 pub enum InlineEditTarget {
     Session { id: String },
     Folder { original_name: String },
+}
+
+/// Ergonomic V16 inline rename target (`Session(id)` or `Folder(name)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineRenameTarget {
+    Session(String),
+    Folder(String),
+}
+
+impl From<&InlineEditTarget> for InlineRenameTarget {
+    fn from(value: &InlineEditTarget) -> Self {
+        match value {
+            InlineEditTarget::Session { id } => Self::Session(id.clone()),
+            InlineEditTarget::Folder { original_name } => Self::Folder(original_name.clone()),
+        }
+    }
 }
 
 /// In-flight inline rename state.
@@ -237,6 +434,97 @@ pub const KEYBAR_SPECS: [KeycapSpec; KEYBAR_KEY_COUNT] = [
     },
 ];
 
+/// Render configuration passed into [`LeftRailState::append_v16_left_rail_scene`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeftRailRenderOptions<'a> {
+    pub display_mode: DisplayMode,
+    pub buddy_installed: bool,
+    pub pack_rev: u64,
+    pub now_ms: u64,
+    pub reduce_motion: bool,
+    pub cmd_held: bool,
+    pub auth_open: bool,
+    pub settings_open: bool,
+    pub palette_open: bool,
+    pub helper_open: bool,
+    pub session_picker_open: bool,
+    pub monitor_open: bool,
+    pub wire_open: bool,
+    pub hovered_id: Option<&'a str>,
+}
+
+impl<'a> LeftRailRenderOptions<'a> {
+    /// Creates default V16 left-rail render options for `display_mode` and `buddy_installed`.
+    #[must_use]
+    pub const fn new(display_mode: DisplayMode, buddy_installed: bool) -> Self {
+        Self {
+            display_mode,
+            buddy_installed,
+            pack_rev: 1,
+            now_ms: 0,
+            reduce_motion: false,
+            cmd_held: false,
+            auth_open: false,
+            settings_open: false,
+            palette_open: false,
+            helper_open: false,
+            session_picker_open: false,
+            monitor_open: false,
+            wire_open: false,
+            hovered_id: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_clock(mut self, now_ms: u64, reduce_motion: bool) -> Self {
+        self.now_ms = now_ms;
+        self.reduce_motion = reduce_motion;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pack_rev(mut self, pack_rev: u64) -> Self {
+        self.pack_rev = pack_rev;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cmd_held(mut self, cmd_held: bool) -> Self {
+        self.cmd_held = cmd_held;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_modals(mut self, auth_open: bool, settings_open: bool) -> Self {
+        self.auth_open = auth_open;
+        self.settings_open = settings_open;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_overlay_flags(
+        mut self,
+        palette_open: bool,
+        helper_open: bool,
+        session_picker_open: bool,
+        monitor_open: bool,
+        wire_open: bool,
+    ) -> Self {
+        self.palette_open = palette_open;
+        self.helper_open = helper_open;
+        self.session_picker_open = session_picker_open;
+        self.monitor_open = monitor_open;
+        self.wire_open = wire_open;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hovered_id(mut self, hovered_id: Option<&'a str>) -> Self {
+        self.hovered_id = hovered_id;
+        self
+    }
+}
+
 /// State for the Variant `#16` `288px` Left Rail.
 #[derive(Debug, Clone)]
 pub struct LeftRailState {
@@ -244,6 +532,9 @@ pub struct LeftRailState {
     sessions: Vec<SessionItem>,
     active_session_id: String,
     inline_edit: Option<InlineEditState>,
+    habitat: HabitatState,
+    dragged_session_id: Option<String>,
+    drop_target_folder: Option<String>,
     pub cmd_held: bool,
     pub pressed_key: Option<KeybarKeyId>,
     next_session_seq: u64,
@@ -256,7 +547,8 @@ impl Default for LeftRailState {
 }
 
 impl LeftRailState {
-    /// Seeds the left rail with canonical Variant `#16` folders and `<host> · <workspace>` sessions.
+    /// Seeds the left rail with canonical Variant `#16` folders and `<host> · <workspace>` sessions
+    /// (preserves existing baseline integration test expectations).
     #[must_use]
     pub fn default_seeded() -> Self {
         Self {
@@ -278,9 +570,14 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "owo-core-v2".into(),
                     agent_type: "claude".into(),
+                    kind: SessionKind::Claude,
                     status: SessionStatus::Running,
                     link_state: SessionLinkState::Connected,
+                    disconnected: false,
                     ctx_pct: Some(34),
+                    buddy_id: "neko".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
                 },
                 SessionItem {
                     id: "spec-ci".into(),
@@ -289,9 +586,14 @@ impl LeftRailState {
                     host: "mini".into(),
                     workspace: "owo-spec".into(),
                     agent_type: "agy".into(),
+                    kind: SessionKind::Agy,
                     status: SessionStatus::NeedsAttention,
                     link_state: SessionLinkState::Connected,
+                    disconnected: false,
                     ctx_pct: Some(52),
+                    buddy_id: "spark".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
                 },
                 SessionItem {
                     id: "hw-lab".into(),
@@ -300,17 +602,376 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "hw-studio".into(),
                     agent_type: "codex".into(),
+                    kind: SessionKind::Codex,
                     status: SessionStatus::Idle,
                     link_state: SessionLinkState::Connected,
+                    disconnected: false,
                     ctx_pct: Some(19),
+                    buddy_id: "owo_bot".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
                 },
             ],
             active_session_id: "mux-dev".into(),
             inline_edit: None,
+            habitat: HabitatState {
+                thought: "owo-spec needs you!".into(),
+                is_alert: true,
+                alert_session_id: Some("spec-ci".into()),
+                ..HabitatState::default()
+            },
+            dragged_session_id: None,
+            drop_target_folder: None,
             cmd_held: false,
             pressed_key: None,
             next_session_seq: 1,
         }
+    }
+
+    /// Seeds the full Variant `#16` showcase layout matching `01-fun-ancient-temple.png` &
+    /// `02-boring-slate-dark.png` (`OWO`: 5 sessions + `REMOTE`: `prod-api` DISCONNECTED).
+    #[must_use]
+    pub fn with_v16_demo_sessions() -> Self {
+        Self {
+            folders: vec![
+                FolderGroup {
+                    name: DEFAULT_FOLDER_NAME.into(),
+                    collapsed: false,
+                },
+                FolderGroup {
+                    name: "Remote".into(),
+                    collapsed: false,
+                },
+            ],
+            sessions: vec![
+                SessionItem {
+                    id: "mux-dev".into(),
+                    name: "owo-mux".into(),
+                    folder: DEFAULT_FOLDER_NAME.into(),
+                    host: "mbp".into(),
+                    workspace: "owo-core-v2".into(),
+                    agent_type: "claude".into(),
+                    kind: SessionKind::Claude,
+                    status: SessionStatus::Running,
+                    link_state: SessionLinkState::Connected,
+                    disconnected: false,
+                    ctx_pct: Some(34),
+                    buddy_id: "neko".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+                SessionItem {
+                    id: "mini-shell".into(),
+                    name: "mini-shell".into(),
+                    folder: DEFAULT_FOLDER_NAME.into(),
+                    host: "mini".into(),
+                    workspace: "owo-mux".into(),
+                    agent_type: "shell".into(),
+                    kind: SessionKind::Shell,
+                    status: SessionStatus::Idle,
+                    link_state: SessionLinkState::Connected,
+                    disconnected: false,
+                    ctx_pct: None,
+                    buddy_id: "pip".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+                SessionItem {
+                    id: "hw-lab".into(),
+                    name: "owo-hardware".into(),
+                    folder: DEFAULT_FOLDER_NAME.into(),
+                    host: "mbp".into(),
+                    workspace: "hw-studio".into(),
+                    agent_type: "codex".into(),
+                    kind: SessionKind::Codex,
+                    status: SessionStatus::Idle,
+                    link_state: SessionLinkState::Connected,
+                    disconnected: false,
+                    ctx_pct: Some(19),
+                    buddy_id: "owo_bot".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+                SessionItem {
+                    id: "owo-speak".into(),
+                    name: "owo-speak".into(),
+                    folder: DEFAULT_FOLDER_NAME.into(),
+                    host: "mini".into(),
+                    workspace: "speak-local".into(),
+                    agent_type: "claude".into(),
+                    kind: SessionKind::Claude,
+                    status: SessionStatus::Idle,
+                    link_state: SessionLinkState::Connected,
+                    disconnected: false,
+                    ctx_pct: Some(12),
+                    buddy_id: "moth".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+                SessionItem {
+                    id: "owo-macros".into(),
+                    name: "owo-macros".into(),
+                    folder: DEFAULT_FOLDER_NAME.into(),
+                    host: "mbp".into(),
+                    workspace: "macros-v2".into(),
+                    agent_type: "shell".into(),
+                    kind: SessionKind::Shell,
+                    status: SessionStatus::Running,
+                    link_state: SessionLinkState::Connected,
+                    disconnected: false,
+                    ctx_pct: None,
+                    buddy_id: "wisp".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+                SessionItem {
+                    id: "prod-api".into(),
+                    name: "prod-api".into(),
+                    folder: "Remote".into(),
+                    host: "aws-ssm".into(),
+                    workspace: "prod-api".into(),
+                    agent_type: "agy".into(),
+                    kind: SessionKind::Agy,
+                    status: SessionStatus::NeedsAttention,
+                    link_state: SessionLinkState::Disconnected,
+                    disconnected: true,
+                    ctx_pct: Some(52),
+                    buddy_id: "spark".into(),
+                    hat: BuddyHat::None,
+                    accessory: BuddyAccessory::None,
+                },
+            ],
+            active_session_id: "mux-dev".into(),
+            inline_edit: None,
+            habitat: HabitatState {
+                thought: "prod-api needs you!".into(),
+                is_alert: true,
+                alert_session_id: Some("prod-api".into()),
+                ..HabitatState::default()
+            },
+            dragged_session_id: None,
+            drop_target_folder: None,
+            cmd_held: false,
+            pressed_key: None,
+            next_session_seq: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn habitat(&self) -> &HabitatState {
+        &self.habitat
+    }
+
+    pub fn habitat_mut(&mut self) -> &mut HabitatState {
+        &mut self.habitat
+    }
+
+    /// Updates the habitat's active biome context and emits a biome-aware reaction when not alert.
+    pub fn set_habitat_biome(&mut self, biome_id: &str) {
+        self.habitat.biome_id = biome_id.to_owned();
+        if !self.habitat.is_alert {
+            self.habitat.thought = HabitatState::biome_thought(biome_id).to_owned();
+            self.habitat.react_ticks = 4;
+        }
+    }
+
+    /// Advances the living Habitat Diorama walker, hop physics, autonomous wander, and alert sync.
+    /// Completely freezes motion and autonomous wander when `reduce_motion` is `true`.
+    pub fn tick_habitat(&mut self, now_ms: u64, reduce_motion: bool) {
+        let alert = self
+            .sessions
+            .iter()
+            .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected())
+            .map(|s| (s.id.clone(), s.name.clone()));
+
+        if let Some((sid, name)) = alert {
+            self.habitat.is_alert = true;
+            self.habitat.alert_session_id = Some(sid);
+            self.habitat.thought = format!("{name} needs you!");
+        } else if self.habitat.is_alert {
+            self.habitat.is_alert = false;
+            self.habitat.alert_session_id = None;
+            self.habitat.thought = "all agents clear!".to_owned();
+        }
+
+        if reduce_motion {
+            self.habitat.hop_y = 0.0;
+            self.habitat.react_ticks = 0;
+            self.habitat.last_tick_ms = now_ms;
+            return;
+        }
+
+        let dt_ms = if self.habitat.last_tick_ms == 0 && now_ms > 0 {
+            HABITAT_TICK_MS
+        } else {
+            now_ms.saturating_sub(self.habitat.last_tick_ms)
+        };
+        if dt_ms == 0 && self.habitat.last_tick_ms > 0 {
+            return;
+        }
+
+        let step_px = ((dt_ms as f64) / (HABITAT_TICK_MS as f64)).clamp(0.1, 16.0)
+            * HABITAT_WALK_SPEED_PX_PER_TICK;
+
+        if self.habitat.react_ticks > 0 {
+            self.habitat.react_ticks = self.habitat.react_ticks.saturating_sub(1);
+            self.habitat.hop_y = if self.habitat.react_ticks % 2 == 1 {
+                -5.0
+            } else {
+                0.0
+            };
+        } else {
+            let clamped_target = self
+                .habitat
+                .target_x
+                .clamp(HABITAT_STAGE_MIN_X, HABITAT_STAGE_MAX_X);
+            self.habitat.target_x = clamped_target;
+            let dx = clamped_target - self.habitat.x;
+            if dx.abs() > 0.5 {
+                let delta = step_px.min(dx.abs());
+                let next_x = (self.habitat.x + if dx > 0.0 { delta } else { -delta })
+                    .clamp(HABITAT_STAGE_MIN_X, HABITAT_STAGE_MAX_X);
+                self.habitat.x = next_x;
+                self.habitat.facing_right = dx >= 0.0;
+                if (clamped_target - next_x).abs() <= 0.5 {
+                    self.habitat.x = clamped_target;
+                    self.habitat.hop_y = 0.0;
+                    self.habitat.next_wander_ms = now_ms.saturating_add(3_200);
+                } else {
+                    self.habitat.step_phase = (self.habitat.step_phase + 1) % 4;
+                    self.habitat.hop_y =
+                        if self.habitat.step_phase == 1 || self.habitat.step_phase == 3 {
+                            -2.0
+                        } else {
+                            0.0
+                        };
+                }
+            } else {
+                self.habitat.x = clamped_target;
+                self.habitat.hop_y = 0.0;
+                if now_ms >= self.habitat.next_wander_ms {
+                    const WAYPOINTS: [f64; 5] = [34.0, 194.0, 110.0, 64.0, 162.0];
+                    let mut chosen =
+                        WAYPOINTS[(self.habitat.wander_seq as usize) % WAYPOINTS.len()];
+                    self.habitat.wander_seq = self.habitat.wander_seq.wrapping_add(1);
+                    if (chosen - self.habitat.x).abs() < 12.0 {
+                        chosen = WAYPOINTS[(self.habitat.wander_seq as usize) % WAYPOINTS.len()];
+                        self.habitat.wander_seq = self.habitat.wander_seq.wrapping_add(1);
+                    }
+                    self.habitat.target_x = chosen;
+                    self.habitat.facing_right = chosen >= self.habitat.x;
+                    self.habitat.next_wander_ms = now_ms.saturating_add(3_200);
+                    if !self.habitat.is_alert {
+                        self.habitat.thought =
+                            HabitatState::biome_thought(&self.habitat.biome_id).to_owned();
+                    }
+                }
+            }
+        }
+
+        self.habitat.last_tick_ms = now_ms;
+    }
+
+    /// Walks the habitat helper toward `local_x` (relative to habitat stage left) and faces direction.
+    pub fn habitat_click_ground(&mut self, local_x: f64) {
+        if !local_x.is_finite() {
+            return;
+        }
+        let target = (local_x - 20.0).clamp(HABITAT_STAGE_MIN_X, HABITAT_STAGE_MAX_X);
+        self.habitat.facing_right = target >= self.habitat.x;
+        self.habitat.target_x = target;
+        self.habitat.react_ticks = 0;
+        self.habitat.hop_y = -1.0;
+        self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(4_000);
+        if !self.habitat.is_alert {
+            self.habitat.thought = "on my way!".to_owned();
+        }
+    }
+
+    /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`] with a biome-aware reaction thought.
+    pub fn habitat_click_buddy(&mut self) {
+        self.habitat.helper_buddy_idx = (self.habitat.helper_buddy_idx + 1) % ALL_BUDDIES.len();
+        let spec = ALL_BUDDIES[self.habitat.helper_buddy_idx];
+        let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
+        self.habitat.react_ticks = 6;
+        self.habitat.hop_y = -5.0;
+        self.habitat.thought = format!("{}: {biome_quip}", spec.id);
+    }
+
+    /// Jumps to a waiting/disconnected session when alert (returning `Some(session_id)`),
+    /// or nudges the helper buddy with a fresh thought and returns `None`.
+    pub fn habitat_click_bubble(&mut self) -> Option<String> {
+        let alert_id = self
+            .habitat
+            .alert_session_id
+            .clone()
+            .filter(|id| {
+                self.sessions.iter().any(|s| {
+                    s.id == *id
+                        && (s.status == SessionStatus::NeedsAttention || s.is_disconnected())
+                })
+            })
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected())
+                    .map(|s| s.id.clone())
+            });
+
+        if let Some(id) = alert_id {
+            let _ = self.select_session(&id);
+            return Some(id);
+        }
+
+        let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
+        let pool = [
+            biome_quip,
+            "all systems cozy!",
+            "ready to ship!",
+            "builds looking green!",
+        ];
+        self.habitat.dialogue_idx = (self.habitat.dialogue_idx + 1) % pool.len();
+        let next_quip = pool[self.habitat.dialogue_idx];
+        self.habitat.thought = if next_quip == self.habitat.thought {
+            pool[(self.habitat.dialogue_idx + 1) % pool.len()].to_owned()
+        } else {
+            next_quip.to_owned()
+        };
+        self.habitat.react_ticks = 4;
+        self.habitat.hop_y = -3.0;
+        None
+    }
+
+    /// Assigns the first unused species from [`ALL_BUDDIES`], cycling cleanly once all 16 are active.
+    #[must_use]
+    pub fn next_unique_buddy_id(&self) -> String {
+        for spec in ALL_BUDDIES {
+            if !self.sessions.iter().any(|s| s.buddy_id == spec.id) {
+                return spec.id.to_owned();
+            }
+        }
+        ALL_BUDDIES[self.sessions.len() % ALL_BUDDIES.len()]
+            .id
+            .to_owned()
+    }
+
+    /// Updates a session's species buddy, hat, and accessory (used by the Buddy Customizer).
+    pub fn set_session_buddy(
+        &mut self,
+        session_id: &str,
+        buddy_id: &str,
+        hat: BuddyHat,
+        accessory: BuddyAccessory,
+    ) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        if BuddyCatalog::index_of(buddy_id).is_some() {
+            sess.buddy_id = buddy_id.to_owned();
+        }
+        sess.hat = hat;
+        sess.accessory = accessory;
+        true
     }
 
     #[must_use]
@@ -369,6 +1030,8 @@ impl LeftRailState {
             });
         }
         self.inline_edit = None;
+        self.dragged_session_id = None;
+        self.drop_target_folder = None;
         self.active_session_id = active_id
             .filter(|id| self.sessions.iter().any(|s| s.id == *id))
             .map(str::to_owned)
@@ -401,6 +1064,7 @@ impl LeftRailState {
             .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
         let target_folder = self.ensure_folder_exists(&raw_folder);
         let id = format!("scratch-{seq}");
+        let buddy_id = self.next_unique_buddy_id();
         let item = SessionItem {
             id: id.clone(),
             name: id.clone(),
@@ -408,9 +1072,14 @@ impl LeftRailState {
             host: "mbp".into(),
             workspace: format!("scratch-{seq}"),
             agent_type: "shell".into(),
+            kind: SessionKind::Shell,
             status: SessionStatus::Running,
             link_state: SessionLinkState::Connected,
+            disconnected: false,
             ctx_pct: None,
+            buddy_id,
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
         };
         self.sessions.push(item);
         self.active_session_id = id.clone();
@@ -423,6 +1092,10 @@ impl LeftRailState {
             return false;
         };
         self.sessions.remove(pos);
+        if self.dragged_session_id.as_deref() == Some(id) {
+            self.dragged_session_id = None;
+            self.drop_target_folder = None;
+        }
         if matches!(
             self.inline_edit,
             Some(InlineEditState {
@@ -533,6 +1206,9 @@ impl LeftRailState {
             None
         };
 
+        if self.drop_target_folder.as_deref() == Some(folder_name) {
+            self.drop_target_folder = None;
+        }
         if matches!(
             self.inline_edit,
             Some(InlineEditState {
@@ -565,6 +1241,85 @@ impl LeftRailState {
             return true;
         }
         false
+    }
+
+    /// Starts dragging `session_id` for drag-and-drop move into a folder.
+    pub fn begin_session_drag(&mut self, session_id: &str) -> bool {
+        if self.sessions.iter().any(|s| s.id == session_id) {
+            self.dragged_session_id = Some(session_id.to_owned());
+            self.drop_target_folder = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Highlights `folder_name` as the active drop target during a session drag.
+    pub fn set_drop_target_folder(&mut self, folder_name: Option<&str>) {
+        self.drop_target_folder = folder_name.map(str::to_owned);
+    }
+
+    #[must_use]
+    pub fn dragged_session_id(&self) -> Option<&str> {
+        self.dragged_session_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn drop_target_folder(&self) -> Option<&str> {
+        self.drop_target_folder.as_deref()
+    }
+
+    /// Drops the currently dragged session into `folder_name` and clears drag state.
+    pub fn complete_session_drag(&mut self, folder_name: &str) -> bool {
+        let Some(sid) = self.dragged_session_id.take() else {
+            self.drop_target_folder = None;
+            return false;
+        };
+        self.drop_target_folder = None;
+        self.move_session_to_folder(&sid, folder_name)
+    }
+
+    /// Cancels any active session drag without mutating folder assignments.
+    pub fn cancel_session_drag(&mut self) {
+        self.dragged_session_id = None;
+        self.drop_target_folder = None;
+    }
+
+    /// Returns the active [`InlineRenameTarget`] if an inline rename is in progress.
+    #[must_use]
+    pub fn inline_rename_target(&self) -> Option<InlineRenameTarget> {
+        self.inline_edit
+            .as_ref()
+            .map(|e| InlineRenameTarget::from(&e.target))
+    }
+
+    /// Returns the active inline rename draft text if editing.
+    #[must_use]
+    pub fn inline_rename_draft(&self) -> Option<&str> {
+        self.inline_edit.as_ref().map(|e| e.draft.as_str())
+    }
+
+    /// Begins inline rename for a session or folder target.
+    pub fn start_inline_rename(&mut self, target: InlineRenameTarget) -> bool {
+        match target {
+            InlineRenameTarget::Session(id) => self.start_rename_session(&id),
+            InlineRenameTarget::Folder(name) => self.start_rename_folder(&name),
+        }
+    }
+
+    /// Updates the draft string of the active inline rename.
+    pub fn set_inline_rename_draft(&mut self, draft: impl Into<String>) {
+        self.set_edit_draft(draft);
+    }
+
+    /// Commits the active inline rename if valid.
+    pub fn commit_inline_rename(&mut self) -> Option<RenameOutcome> {
+        self.commit_inline_edit()
+    }
+
+    /// Cancels the active inline rename without applying changes.
+    pub fn cancel_inline_rename(&mut self) -> bool {
+        self.cancel_inline_edit()
     }
 
     pub fn start_rename_session(&mut self, id: &str) -> bool {
@@ -1817,6 +2572,1186 @@ impl LeftRailState {
                 "keycap",
                 kx,
                 ky,
+                cell_w,
+                KEYCAP_HEIGHT,
+            );
+        }
+    }
+
+    /// Appends the full Variant `#16` Left Rail scene using Wave 1 primitives:
+    /// - `SceneQuad::v16_frame(..., theme.tokens.border, is_fun)` at `Z_PANEL`
+    /// - Living `268x92` 10-biome Habitat Diorama (`biome_art::append_habitat_room_scene`,
+    ///   walking/hopping `BuddyCatalog` helper with `flip_x`, auto-Santa hat in Christmas,
+    ///   accessory, and alert/biome speech bubble) OR exact Boring `WORKSPACE STATUS` strip
+    /// - Collapsible folders (`PxIcon` chevron + folder, hover/empty-only delete, drag-drop zone)
+    ///   & `62px` session cards with distinct 16-buddy species sprites + `zZ`/`!`/`?` pose badges,
+    ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and Boring monograms
+    /// - `4x2` keybar with `PxIcon::Cmd`, `PxIcon::ArrowUpDown`, twin `3x2` double-tap pips,
+    ///   and amber pressed highlight for active modals/popovers or `cmd_held`.
+    pub fn append_v16_left_rail_scene(
+        &self,
+        bounds: Rect,
+        theme: &ResolvedTheme,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            return;
+        }
+        let effective_mode = resolve_display_mode(opts.display_mode, opts.buddy_installed);
+        let is_fun = effective_mode == DisplayMode::Fun;
+        let t = &theme.tokens;
+
+        scene.push_quad(
+            SceneQuad::v16_frame("left_rail", bounds, t.panel, t.border, is_fun)
+                .with_z_layer(Z_PANEL),
+        );
+        if is_fun {
+            append_biome_frame_texture(scene, &theme.palette_id, bounds, Z_PANEL);
+        }
+
+        let pad = 10.0;
+        let gap = 8.0;
+        let inner_w = (bounds.width - pad * 2.0).max(32.0);
+        let stage_rect = Rect::new(bounds.x + pad, bounds.y + pad, inner_w, STATUS_STRIP_HEIGHT);
+
+        if is_fun {
+            self.append_v16_habitat_diorama(stage_rect, theme, opts, scene, hit_rects);
+        } else {
+            self.append_v16_workspace_status_strip(stage_rect, theme, opts, scene, hit_rects);
+        }
+
+        let keybar_h = (7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 5.0)
+            .min((bounds.height - pad * 2.0).max(24.0));
+        let keybar_rect = Rect::new(
+            bounds.x + pad,
+            (bounds.y + bounds.height - pad - keybar_h).max(bounds.y + pad),
+            inner_w,
+            keybar_h,
+        );
+        let list_rect = Rect::new(
+            bounds.x + pad,
+            stage_rect.bottom() + gap,
+            inner_w,
+            (keybar_rect.y - gap - (stage_rect.bottom() + gap)).max(0.0),
+        );
+
+        self.append_v16_folders_and_sessions(
+            list_rect,
+            theme,
+            effective_mode,
+            opts,
+            scene,
+            hit_rects,
+        );
+        self.append_v16_keybar(keybar_rect, theme, is_fun, opts, scene, hit_rects);
+    }
+
+    fn append_v16_habitat_diorama(
+        &self,
+        stage_rect: Rect,
+        theme: &ResolvedTheme,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        scene.push_quad(
+            SceneQuad::new(
+                "habitat_stage",
+                "habitat",
+                stage_rect.x,
+                stage_rect.y,
+                stage_rect.width,
+                stage_rect.height,
+                t.bg,
+            )
+            .with_border(t.border_hi, 2.0)
+            .with_z_layer(Z_PANEL),
+        );
+
+        let inner_stage = Rect::new(
+            stage_rect.x + 2.0,
+            stage_rect.y + 2.0,
+            (stage_rect.width - 4.0).max(16.0),
+            (stage_rect.height - 4.0).max(16.0),
+        );
+        append_habitat_room_scene(
+            scene,
+            &theme.palette_id,
+            inner_stage,
+            opts.now_ms,
+            opts.reduce_motion,
+        );
+
+        let alert_sess = self
+            .sessions
+            .iter()
+            .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
+        let is_alert = alert_sess.is_some() || self.habitat.is_alert;
+
+        let max_local_x = (stage_rect.width - 62.0).max(HABITAT_STAGE_MIN_X);
+        let clamped_x = self
+            .habitat
+            .x
+            .clamp(HABITAT_STAGE_MIN_X, max_local_x)
+            .min((stage_rect.width - 40.0).max(0.0));
+        let buddy_x = stage_rect.x + clamped_x;
+        let buddy_y = stage_rect.bottom() - 14.0 - 40.0 + self.habitat.hop_y;
+
+        scene.push_quad(
+            SceneQuad::new(
+                "habitat_buddy_shadow",
+                "decoration",
+                buddy_x + 9.0,
+                stage_rect.bottom() - 15.0,
+                22.0,
+                4.0,
+                ColorRgba::rgba(0, 0, 0, 140),
+            )
+            .with_z_layer(Z_PANEL),
+        );
+
+        let (pose, badge) = if is_alert {
+            (BuddyPose::Waving, BuddyBadge::AlertBang)
+        } else if self.habitat.react_ticks > 0 {
+            (BuddyPose::Waving, BuddyBadge::None)
+        } else {
+            (BuddyPose::Typing, BuddyBadge::None)
+        };
+        let frame_col = pose.col_index(opts.now_ms, opts.reduce_motion);
+        let effective_hat = self.habitat.effective_hat(&theme.palette_id);
+        let buddy_rect = Rect::new(buddy_x, buddy_y, 40.0, 40.0);
+
+        BuddyCatalog::global().push_buddy_composite(
+            scene,
+            "habitat_buddy_sprite",
+            self.habitat.helper_buddy_id(),
+            (pose, frame_col),
+            buddy_rect,
+            BuddyStyle {
+                flip_x: !self.habitat.facing_right,
+                hat: effective_hat,
+                accessory: self.habitat.accessory,
+                badge,
+                biome_id: &theme.palette_id,
+                z_layer: Z_PANEL,
+            },
+        );
+
+        let bubble_text = if let Some(sess) = alert_sess {
+            format!("{} needs you!", sess.name)
+        } else if !self.habitat.thought.is_empty() {
+            self.habitat.thought.clone()
+        } else {
+            HabitatState::biome_thought(&theme.palette_id).to_owned()
+        };
+        let bubble_w = ((bubble_text.len() as f64) * 5.8 + 16.0)
+            .clamp(68.0, 160.0)
+            .min((stage_rect.width - 12.0).max(48.0));
+        let bubble_h = 18.0;
+        let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
+            .clamp(stage_rect.x + 6.0, stage_rect.right() - bubble_w - 6.0);
+        let bubble_y = stage_rect.y + 6.0;
+        let bubble_hovered = opts.hovered_id == Some("habitat_bubble");
+        let (bubble_bg, bubble_border, bubble_fg) = if is_alert {
+            (
+                ColorRgba::rgba(245, 158, 11, 56),
+                ColorRgba::rgb(245, 158, 11),
+                ColorRgba::rgb(253, 230, 138),
+            )
+        } else {
+            (
+                ColorRgba::rgba(11, 13, 18, 230),
+                if bubble_hovered {
+                    t.accent
+                } else {
+                    t.border_hi
+                },
+                t.text,
+            )
+        };
+
+        scene.push_quad(
+            SceneQuad::new(
+                "habitat_bubble",
+                "button",
+                bubble_x,
+                bubble_y,
+                bubble_w,
+                bubble_h,
+                bubble_bg,
+            )
+            .with_border(bubble_border, if is_alert { 1.5 } else { 1.0 })
+            .with_shadow(2.0, 2.0, 140)
+            .with_z_layer(Z_PANEL),
+        );
+        push_text(
+            scene,
+            "habitat_bubble_text",
+            bubble_x + 4.0,
+            bubble_y + 2.0,
+            (bubble_w - 8.0).max(8.0),
+            14.0,
+            bubble_text,
+            9.0,
+            true,
+            bubble_fg,
+            TextAlign::Center,
+        );
+
+        // Push parent stage first, then props, buddy, and bubble last so reverse hit-testing
+        // resolves `habitat_bubble` > `habitat_buddy` > `habitat_prop_*` > `habitat_stage`.
+        let prop_y = inner_stage.bottom() - 56.0;
+        push_hit(
+            hit_rects,
+            "habitat_stage",
+            "habitat",
+            stage_rect.x,
+            stage_rect.y,
+            stage_rect.width,
+            stage_rect.height,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_prop_left",
+            "habitat_prop",
+            inner_stage.x + 8.0,
+            prop_y,
+            32.0,
+            40.0,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_prop_right",
+            "habitat_prop",
+            inner_stage.right() - 40.0,
+            prop_y,
+            32.0,
+            40.0,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_buddy",
+            "habitat_buddy",
+            buddy_rect.x,
+            buddy_rect.y,
+            buddy_rect.width,
+            buddy_rect.height,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_bubble",
+            "button",
+            bubble_x,
+            bubble_y,
+            bubble_w,
+            bubble_h,
+        );
+    }
+
+    fn append_v16_workspace_status_strip(
+        &self,
+        stage_rect: Rect,
+        theme: &ResolvedTheme,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        scene.push_quad(
+            SceneQuad::new(
+                "habitat_stage",
+                "status_strip",
+                stage_rect.x,
+                stage_rect.y,
+                stage_rect.width,
+                stage_rect.height,
+                t.panel_2,
+            )
+            .with_border(t.border_hi, 2.0)
+            .with_z_layer(Z_PANEL),
+        );
+
+        let lx = stage_rect.x + 10.0;
+        let iw = (stage_rect.width - 20.0).max(32.0);
+        let pill_w = ((theme.label.len() as f64) * 5.6 + 14.0)
+            .clamp(56.0, 92.0)
+            .min((iw * 0.45).max(20.0));
+
+        push_text(
+            scene,
+            "status_strip_title",
+            lx,
+            stage_rect.y + 7.0,
+            (iw - pill_w - 4.0).max(12.0),
+            14.0,
+            "WORKSPACE STATUS",
+            9.5,
+            true,
+            t.accent,
+            TextAlign::Left,
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                "status_strip_palette_pill",
+                "decoration",
+                lx + iw - pill_w,
+                stage_rect.y + 6.0,
+                pill_w,
+                15.0,
+                ColorRgba::rgba(0, 0, 0, 96),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_PANEL),
+        );
+        push_text(
+            scene,
+            "status_strip_palette_label",
+            lx + iw - pill_w + 2.0,
+            stage_rect.y + 7.0,
+            (pill_w - 4.0).max(8.0),
+            13.0,
+            &theme.label,
+            8.5,
+            true,
+            t.text,
+            TextAlign::Center,
+        );
+
+        let host_value = self
+            .active_session()
+            .map(|s| s.host.as_str())
+            .filter(|h| !h.is_empty())
+            .unwrap_or("local");
+
+        // Borderless 2x2 flex-split KV cells matching `02-boring-slate-dark.png`.
+        let col_w = ((iw - 10.0) * 0.5).max(32.0);
+        let rows = [
+            ("Host", host_value, t.text, 0usize, 0usize),
+            ("Mode", "clean-studio", t.text, 1, 0),
+            ("owod", "0.0% idle", t.ok, 0, 1),
+            ("buddyd", "0 MB", t.text, 1, 1),
+        ];
+        for (idx, (key, val, val_color, col, row)) in rows.into_iter().enumerate() {
+            let kx = lx + (col as f64) * (col_w + 10.0);
+            let ky = stage_rect.y + 27.0 + (row as f64) * 18.0;
+            push_text(
+                scene,
+                format!("status_strip_kv_key_{idx}"),
+                kx,
+                ky,
+                (col_w * 0.45).max(16.0),
+                13.0,
+                key,
+                8.5,
+                false,
+                t.muted,
+                TextAlign::Left,
+            );
+            push_text(
+                scene,
+                format!("status_strip_kv_val_{idx}"),
+                kx + col_w * 0.35,
+                ky,
+                (col_w * 0.65).max(16.0),
+                13.0,
+                val,
+                8.5,
+                true,
+                val_color,
+                TextAlign::Right,
+            );
+        }
+
+        let foot_y = stage_rect.bottom() - 21.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "status_strip_foot_div",
+                "decoration",
+                lx,
+                foot_y,
+                iw,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+        let buddy_text = if opts.buddy_installed {
+            "owo-buddy: parked"
+        } else {
+            "owo-buddy: uninstalled"
+        };
+        push_text(
+            scene,
+            "status_strip_foot_left",
+            lx,
+            foot_y + 4.0,
+            iw * 0.65,
+            13.0,
+            buddy_text,
+            8.5,
+            false,
+            t.muted,
+            TextAlign::Left,
+        );
+        push_text(
+            scene,
+            "status_strip_foot_right",
+            lx + iw * 0.5,
+            foot_y + 4.0,
+            iw * 0.5,
+            13.0,
+            format!("rev #{}", opts.pack_rev),
+            8.5,
+            false,
+            t.muted,
+            TextAlign::Right,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_stage",
+            "status_strip",
+            stage_rect.x,
+            stage_rect.y,
+            stage_rect.width,
+            stage_rect.height,
+        );
+    }
+
+    fn append_v16_folders_and_sessions(
+        &self,
+        list_rect: Rect,
+        theme: &ResolvedTheme,
+        effective_mode: DisplayMode,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        let is_fun = effective_mode == DisplayMode::Fun;
+        let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
+        let mut cursor_y = list_rect.y;
+        let list_bottom = list_rect.bottom();
+        let folder_hdr_h = 24.0;
+
+        for folder in &self.folders {
+            if cursor_y + folder_hdr_h > list_bottom {
+                break;
+            }
+            let editing_folder = matches!(
+                self.inline_edit,
+                Some(InlineEditState {
+                    target: InlineEditTarget::Folder { ref original_name },
+                    ..
+                }) if original_name == &folder.name
+            );
+            let folder_sessions: Vec<&SessionItem> = self
+                .sessions
+                .iter()
+                .filter(|s| s.folder == folder.name)
+                .collect();
+            let hdr_id = format!("folder_hdr_{}", folder.name);
+            let del_id = format!("folder_delete_{}", folder.name);
+            let is_drop_target = self.drop_target_folder.as_deref() == Some(folder.name.as_str());
+            let show_delete = folder_sessions.is_empty()
+                || opts.hovered_id == Some(hdr_id.as_str())
+                || opts.hovered_id == Some(del_id.as_str());
+
+            let hdr_border = if is_drop_target {
+                drop_cyan
+            } else if editing_folder {
+                t.accent
+            } else {
+                t.border
+            };
+            let hdr_bg = if editing_folder {
+                t.panel_2
+            } else if is_fun {
+                ColorRgba::rgba(0, 0, 0, 61)
+            } else {
+                t.surface
+            };
+            scene.push_quad(
+                SceneQuad::new(
+                    &hdr_id,
+                    "folder_header",
+                    list_rect.x,
+                    cursor_y,
+                    list_rect.width,
+                    folder_hdr_h,
+                    hdr_bg,
+                )
+                .with_border(hdr_border, if is_drop_target { 1.5 } else { 1.0 })
+                .with_z_layer(Z_PANEL),
+            );
+
+            push_px_icon(
+                scene,
+                &format!("{hdr_id}_chev"),
+                if folder.collapsed {
+                    PxIcon::ChevronRight
+                } else {
+                    PxIcon::ChevronDown
+                },
+                Rect::new(list_rect.x + 6.0, cursor_y + 8.0, 8.0, 8.0),
+                Some(t.muted),
+                Z_PANEL,
+            );
+            push_px_icon(
+                scene,
+                &format!("{hdr_id}_icon"),
+                if folder.collapsed {
+                    PxIcon::Folder
+                } else {
+                    PxIcon::FolderOpen
+                },
+                Rect::new(list_rect.x + 18.0, cursor_y + 7.0, 10.0, 10.0),
+                Some(t.muted),
+                Z_PANEL,
+            );
+
+            let title_text = match self.inline_edit {
+                Some(InlineEditState {
+                    target: InlineEditTarget::Folder { ref original_name },
+                    ref draft,
+                }) if original_name == &folder.name => draft.to_uppercase(),
+                _ => folder.name.to_uppercase(),
+            };
+            let right_reserve = if show_delete { 46.0 } else { 26.0 };
+            push_text(
+                scene,
+                format!("{hdr_id}_title"),
+                list_rect.x + 33.0,
+                cursor_y + 4.0,
+                (list_rect.width - 33.0 - right_reserve).max(20.0),
+                16.0,
+                title_text,
+                10.0,
+                true,
+                if editing_folder { t.text } else { t.muted },
+                TextAlign::Left,
+            );
+
+            let cnt_str = folder_sessions.len().to_string();
+            let badge_w = ((cnt_str.len() as f64) * 6.0 + 10.0).max(18.0);
+            let badge_x = if show_delete {
+                list_rect.right() - 22.0 - badge_w
+            } else {
+                list_rect.right() - 6.0 - badge_w
+            };
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{hdr_id}_cnt_box"),
+                    "decoration",
+                    badge_x,
+                    cursor_y + 4.0,
+                    badge_w,
+                    16.0,
+                    ColorRgba::rgba(0, 0, 0, 107),
+                )
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+            push_text(
+                scene,
+                format!("{hdr_id}_cnt"),
+                badge_x,
+                cursor_y + 5.0,
+                badge_w,
+                14.0,
+                cnt_str,
+                9.0,
+                true,
+                t.muted,
+                TextAlign::Center,
+            );
+
+            push_hit(
+                hit_rects,
+                &hdr_id,
+                "folder_header",
+                list_rect.x,
+                cursor_y,
+                list_rect.width,
+                folder_hdr_h,
+            );
+            if show_delete {
+                let del_x = list_rect.right() - 20.0;
+                let del_hovered = opts.hovered_id == Some(del_id.as_str());
+                let (del_bg, del_border, del_fg) = if del_hovered {
+                    (
+                        ColorRgba::rgba(248, 113, 113, 31),
+                        ColorRgba::rgb(248, 113, 113),
+                        ColorRgba::rgb(248, 113, 113),
+                    )
+                } else {
+                    (t.panel_2, t.border, t.muted)
+                };
+                scene.push_quad(
+                    SceneQuad::new(
+                        &del_id,
+                        "folder_delete",
+                        del_x,
+                        cursor_y + 4.0,
+                        16.0,
+                        16.0,
+                        del_bg,
+                    )
+                    .with_border(del_border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                push_px_icon(
+                    scene,
+                    &format!("{del_id}_x"),
+                    PxIcon::Close,
+                    Rect::new(del_x + 4.0, cursor_y + 8.0, 8.0, 8.0),
+                    Some(del_fg),
+                    Z_PANEL,
+                );
+                push_hit(
+                    hit_rects,
+                    del_id,
+                    "folder_delete",
+                    del_x,
+                    cursor_y + 4.0,
+                    16.0,
+                    16.0,
+                );
+            }
+
+            cursor_y += folder_hdr_h + 6.0;
+            if folder.collapsed {
+                continue;
+            }
+
+            if folder_sessions.is_empty() {
+                let empty_h = 28.0;
+                if cursor_y + empty_h <= list_bottom {
+                    let empty_id = format!("folder_empty_{}", folder.name);
+                    scene.push_quad(
+                        SceneQuad::new(
+                            &empty_id,
+                            "folder_empty",
+                            list_rect.x,
+                            cursor_y,
+                            list_rect.width,
+                            empty_h,
+                            ColorRgba::rgba(0, 0, 0, 46),
+                        )
+                        .with_border(if is_drop_target { drop_cyan } else { t.border }, 1.0)
+                        .with_z_layer(Z_PANEL),
+                    );
+                    push_text(
+                        scene,
+                        format!("{empty_id}_label"),
+                        list_rect.x + 8.0,
+                        cursor_y + 7.0,
+                        (list_rect.width - 16.0).max(16.0),
+                        14.0,
+                        "Drop session here",
+                        9.5,
+                        false,
+                        if is_drop_target { drop_cyan } else { t.muted },
+                        TextAlign::Center,
+                    );
+                    push_hit(
+                        hit_rects,
+                        empty_id,
+                        "folder_empty",
+                        list_rect.x,
+                        cursor_y,
+                        list_rect.width,
+                        empty_h,
+                    );
+                    cursor_y += empty_h + 7.0;
+                }
+                continue;
+            }
+
+            for sess in folder_sessions {
+                if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
+                    break;
+                }
+                let is_active = sess.id == self.active_session_id;
+                let is_dragged = self.dragged_session_id.as_deref() == Some(sess.id.as_str());
+                let tile_id = format!("session_tile_{}", sess.id);
+                let card_bg = if is_fun {
+                    if is_active {
+                        t.panel_2
+                    } else {
+                        ColorRgba::rgba(0, 0, 0, 71)
+                    }
+                } else if is_active {
+                    t.panel
+                } else {
+                    t.panel_2
+                };
+                let card_border = if is_dragged {
+                    drop_cyan
+                } else if is_active {
+                    t.accent
+                } else {
+                    t.border
+                };
+
+                scene.push_quad(
+                    SceneQuad::new(
+                        &tile_id,
+                        "session_tile",
+                        list_rect.x,
+                        cursor_y,
+                        list_rect.width,
+                        SESSION_TILE_HEIGHT,
+                        card_bg,
+                    )
+                    .with_border(card_border, 2.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                if is_active {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("session_active_bar_{}", sess.id),
+                            "decoration",
+                            list_rect.x + 2.0,
+                            cursor_y + 2.0,
+                            3.0,
+                            SESSION_TILE_HEIGHT - 4.0,
+                            t.accent,
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
+                }
+
+                // 38x38 avatar box (`session_avatar_<id>`)
+                let av_x = list_rect.x + 8.0;
+                let av_y = cursor_y + 12.0;
+                let avatar_id = format!("session_avatar_{}", sess.id);
+                let avatar_bg = if is_fun {
+                    ColorRgba::rgba(0, 0, 0, 107)
+                } else {
+                    t.surface
+                };
+                scene.push_quad(
+                    SceneQuad::new(&avatar_id, "decoration", av_x, av_y, 38.0, 38.0, avatar_bg)
+                        .with_border(t.border, 1.0)
+                        .with_z_layer(Z_PANEL),
+                );
+                if is_fun {
+                    let (pose, badge) = sess.buddy_pose_and_badge();
+                    let col = pose.col_index(opts.now_ms, opts.reduce_motion);
+                    BuddyCatalog::global().push_buddy_composite(
+                        scene,
+                        &format!("session_sprite_{}", sess.id),
+                        &sess.buddy_id,
+                        (pose, col),
+                        Rect::new(av_x + 3.0, av_y + 3.0, 32.0, 32.0),
+                        BuddyStyle {
+                            flip_x: false,
+                            hat: sess.hat,
+                            accessory: sess.accessory,
+                            badge,
+                            biome_id: &theme.palette_id,
+                            z_layer: Z_PANEL,
+                        },
+                    );
+                } else {
+                    push_text(
+                        scene,
+                        format!("session_mono_{}", sess.id),
+                        av_x,
+                        av_y + 11.0,
+                        38.0,
+                        16.0,
+                        sess.monogram(),
+                        10.0,
+                        true,
+                        t.accent,
+                        TextAlign::Center,
+                    );
+                }
+
+                // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
+                let pip_biome = if is_fun {
+                    theme.palette_id.as_str()
+                } else {
+                    "boring"
+                };
+                scene.push_sprite(status_pip_sprite(
+                    &format!("session_pip_{}", sess.id),
+                    pip_biome,
+                    sess.status.pip_kind(),
+                    Rect::new(list_rect.x + 54.0, cursor_y + 15.0, 9.0, 9.0),
+                    sess.status.pip_color(theme),
+                    Z_PANEL,
+                ));
+
+                // Bold 11px session title or inline rename draft
+                let editing_sess = matches!(
+                    self.inline_edit,
+                    Some(InlineEditState {
+                        target: InlineEditTarget::Session { ref id },
+                        ..
+                    }) if id == &sess.id
+                );
+                let sess_title = match self.inline_edit {
+                    Some(InlineEditState {
+                        target: InlineEditTarget::Session { ref id },
+                        ref draft,
+                    }) if id == &sess.id => draft.as_str(),
+                    _ => sess.name.as_str(),
+                };
+                let link_label = if sess.is_disconnected() {
+                    Some("DISCONNECTED")
+                } else if sess.link_state == SessionLinkState::Reconnecting {
+                    Some("RECONNECTING")
+                } else {
+                    None
+                };
+                let link_badge_w = if link_label.is_some() { 70.0 } else { 0.0 };
+                if editing_sess {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("session_edit_box_{}", sess.id),
+                            "decoration",
+                            list_rect.x + 66.0,
+                            cursor_y + 10.0,
+                            (list_rect.width - 102.0 - link_badge_w).max(24.0),
+                            18.0,
+                            t.surface,
+                        )
+                        .with_border(t.accent, 1.0)
+                        .with_z_layer(Z_PANEL),
+                    );
+                }
+                push_text(
+                    scene,
+                    format!("session_title_{}", sess.id),
+                    list_rect.x + 68.0,
+                    cursor_y + 11.0,
+                    (list_rect.width - 104.0 - link_badge_w).max(24.0),
+                    16.0,
+                    sess_title,
+                    11.0,
+                    true,
+                    if editing_sess { t.accent } else { t.text },
+                    TextAlign::Left,
+                );
+
+                // Optional amber DISCONNECTED / RECONNECTING pill (`session_reconnect_<id>`)
+                let mut reconn_rect: Option<(String, Rect)> = None;
+                if let Some(badge_lbl) = link_label {
+                    let lbx = list_rect.right() - 34.0 - link_badge_w;
+                    let r = Rect::new(lbx, cursor_y + 12.0, link_badge_w - 2.0, 14.0);
+                    let reconn_id = format!("session_reconnect_{}", sess.id);
+                    scene.push_quad(
+                        SceneQuad::new(
+                            &reconn_id,
+                            "button",
+                            r.x,
+                            r.y,
+                            r.width,
+                            r.height,
+                            ColorRgba::rgba(0, 0, 0, 90),
+                        )
+                        .with_border(t.warn, 1.0)
+                        .with_z_layer(Z_PANEL),
+                    );
+                    push_text(
+                        scene,
+                        format!("session_link_text_{}", sess.id),
+                        r.x,
+                        r.y + 1.0,
+                        r.width,
+                        12.0,
+                        badge_lbl,
+                        7.5,
+                        true,
+                        t.warn,
+                        TextAlign::Center,
+                    );
+                    reconn_rect = Some((reconn_id, r));
+                }
+
+                // Muted `<host> · <workspace>` subtitle
+                push_text(
+                    scene,
+                    format!("session_addr_{}", sess.id),
+                    list_rect.x + 54.0,
+                    cursor_y + 34.0,
+                    (list_rect.width - 86.0).max(24.0),
+                    15.0,
+                    sess.address_label(),
+                    10.0,
+                    false,
+                    t.muted,
+                    TextAlign::Left,
+                );
+
+                // Crisp right 22x22 pixel `×` close button (`PxIcon::Close`)
+                let close_id = format!("session_close_{}", sess.id);
+                let close_x = list_rect.right() - 28.0;
+                let close_y = cursor_y + 20.0;
+                let close_hovered = opts.hovered_id == Some(close_id.as_str());
+                let (close_bg, close_border, close_fg) = if close_hovered {
+                    (
+                        ColorRgba::rgba(239, 68, 68, 46),
+                        ColorRgba::rgb(239, 68, 68),
+                        ColorRgba::rgb(254, 202, 202),
+                    )
+                } else {
+                    (t.chrome, t.border, t.muted)
+                };
+                scene.push_quad(
+                    SceneQuad::new(
+                        &close_id,
+                        "session_close",
+                        close_x,
+                        close_y,
+                        22.0,
+                        22.0,
+                        close_bg,
+                    )
+                    .with_border(close_border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                push_px_icon(
+                    scene,
+                    &format!("{close_id}_x"),
+                    PxIcon::Close,
+                    Rect::new(close_x + 6.5, close_y + 6.5, 9.0, 9.0),
+                    Some(close_fg),
+                    Z_PANEL,
+                );
+
+                // Push base tile hit first, then child buttons so reverse hit-testing resolves
+                // `session_close_*`, `session_reconnect_*`, and `session_avatar_*` above `session_tile_*`.
+                push_hit(
+                    hit_rects,
+                    tile_id,
+                    "session_tile",
+                    list_rect.x,
+                    cursor_y,
+                    list_rect.width,
+                    SESSION_TILE_HEIGHT,
+                );
+                if is_fun {
+                    push_hit(
+                        hit_rects,
+                        avatar_id,
+                        "session_avatar",
+                        av_x,
+                        av_y,
+                        38.0,
+                        38.0,
+                    );
+                }
+                if let Some((reconn_id, r)) = reconn_rect {
+                    push_hit(hit_rects, reconn_id, "button", r.x, r.y, r.width, r.height);
+                }
+                push_hit(
+                    hit_rects,
+                    close_id,
+                    "session_close",
+                    close_x,
+                    close_y,
+                    22.0,
+                    22.0,
+                );
+
+                cursor_y += SESSION_TILE_HEIGHT + 7.0;
+            }
+        }
+    }
+
+    fn append_v16_keybar(
+        &self,
+        keybar_rect: Rect,
+        theme: &ResolvedTheme,
+        is_fun: bool,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        // Transparent keybar container with crisp 1px top divider matching `01-fun-ancient-temple.png`.
+        scene.push_quad(
+            SceneQuad::new(
+                "keybar_top_border",
+                "decoration",
+                keybar_rect.x,
+                keybar_rect.y,
+                keybar_rect.width,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+
+        let cell_w = ((keybar_rect.width - 12.0 - KEYCAP_GAP * (KEYBAR_COLS as f64 - 1.0))
+            / (KEYBAR_COLS as f64))
+            .max(12.0);
+        let cmd_active = opts.cmd_held || self.cmd_held;
+        let pressed_ink = ColorRgba::rgb(0x11, 0x11, 0x11);
+
+        for spec in KEYBAR_SPECS {
+            let kx = keybar_rect.x + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
+            let base_ky = keybar_rect.y + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
+            let modal_active = match spec.id {
+                KeybarKeyId::CmdK => opts.palette_open || opts.helper_open,
+                KeybarKeyId::CmdN => opts.session_picker_open,
+                KeybarKeyId::CmdM => opts.monitor_open || opts.wire_open,
+                KeybarKeyId::CmdU => opts.auth_open,
+                KeybarKeyId::CmdSlash => opts.settings_open,
+                KeybarKeyId::CmdNav | KeybarKeyId::CmdB | KeybarKeyId::CmdR => false,
+            };
+            let is_pressed = self.pressed_key == Some(spec.id) || modal_active;
+            let is_lit = is_pressed || cmd_active;
+            let is_hovered = opts.hovered_id == Some(spec.rect_id);
+            let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
+
+            let bg = if is_lit {
+                t.accent
+            } else if is_fun {
+                t.panel
+            } else {
+                t.panel_2
+            };
+            let fg = if is_lit {
+                pressed_ink
+            } else if is_hovered {
+                t.text
+            } else {
+                t.muted
+            };
+            let border = if is_lit || is_hovered {
+                t.accent
+            } else {
+                t.border
+            };
+
+            if !is_pressed {
+                // Solid 2px mechanical bottom lip in `t.border` (`box-shadow: 0 2px 0 var(--v16-border)`).
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{}_lip", spec.rect_id),
+                        "decoration",
+                        kx,
+                        ky + KEYCAP_HEIGHT,
+                        cell_w,
+                        2.0,
+                        t.border,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+
+            scene.push_quad(
+                SceneQuad::new(spec.rect_id, "keycap", kx, ky, cell_w, KEYCAP_HEIGHT, bg)
+                    .with_border(border, 1.5)
+                    .with_z_layer(Z_PANEL),
+            );
+
+            // Crisp `PxIcon::Cmd` (9x9) + key letter or `PxIcon::ArrowUpDown` (10x10)
+            let cmd_x = kx + ((cell_w - 22.0) * 0.5).max(4.0);
+            push_px_icon(
+                scene,
+                &format!("{}_cmd_icon", spec.rect_id),
+                PxIcon::Cmd,
+                Rect::new(cmd_x, ky + 7.5, 9.0, 9.0),
+                Some(fg),
+                Z_PANEL,
+            );
+            if spec.id == KeybarKeyId::CmdNav {
+                push_px_icon(
+                    scene,
+                    &format!("{}_dpad_icon", spec.rect_id),
+                    PxIcon::ArrowUpDown,
+                    Rect::new(cmd_x + 12.0, ky + 7.0, 10.0, 10.0),
+                    Some(fg),
+                    Z_PANEL,
+                );
+            } else {
+                let key_char = match spec.id {
+                    KeybarKeyId::CmdK => "K",
+                    KeybarKeyId::CmdN => "N",
+                    KeybarKeyId::CmdM => "M",
+                    KeybarKeyId::CmdU => "U",
+                    KeybarKeyId::CmdB => "B",
+                    KeybarKeyId::CmdR => "R",
+                    KeybarKeyId::CmdSlash => "/",
+                    KeybarKeyId::CmdNav => "",
+                };
+                let label_x = cmd_x + 11.0;
+                let label_w = (kx + cell_w - label_x).clamp(6.0, 14.0);
+                push_text(
+                    scene,
+                    format!("{}_label", spec.rect_id),
+                    label_x,
+                    ky + 4.5,
+                    label_w,
+                    15.0,
+                    key_char,
+                    10.0,
+                    true,
+                    fg,
+                    TextAlign::Left,
+                );
+            }
+
+            if spec.has_double_tap {
+                let pip_alpha = if is_lit {
+                    230
+                } else if is_hovered {
+                    255
+                } else if is_fun {
+                    204
+                } else {
+                    179
+                };
+                let pip_base = if is_lit { pressed_ink } else { t.accent };
+                let pip_color = ColorRgba::rgba(pip_base.r, pip_base.g, pip_base.b, pip_alpha);
+                let pip0_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
+                let pip1_x = pip0_x - TWIN_PIP_STEP_X;
+                let pip_y = ky + 3.0;
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{}_pip_0", spec.rect_id),
+                        "double_tap_pip",
+                        pip0_x,
+                        pip_y,
+                        TWIN_PIP_WIDTH,
+                        TWIN_PIP_HEIGHT,
+                        pip_color,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{}_pip_1", spec.rect_id),
+                        "double_tap_pip",
+                        pip1_x,
+                        pip_y,
+                        TWIN_PIP_WIDTH,
+                        TWIN_PIP_HEIGHT,
+                        pip_color,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+            push_hit(
+                hit_rects,
+                spec.rect_id,
+                "keycap",
+                kx,
+                base_ky,
                 cell_w,
                 KEYCAP_HEIGHT,
             );
