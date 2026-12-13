@@ -127,6 +127,7 @@ dependencies = [
  "owo-ctl",
  "owo-hw-broker",
  "owo-packs",
+ "owo-ptyd",
  "owod",
  "serde",
  "serde_json",

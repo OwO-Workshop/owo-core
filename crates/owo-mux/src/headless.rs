@@ -7,7 +7,7 @@
 //! - [`InputInjector`]: deterministic keyboard/pointer/chord/hold/drop/clock state machine
 //!   routed through real `LayoutRect` hit-testing with zero OS-global `CGEvent` synthesis.
 
-use std::ffi::{CString, c_int, c_ulong};
+use std::ffi::{c_int, c_ulong, CString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -17,15 +17,16 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::{
-    ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams,
-    InjectEvent, LayoutRect, validate_artifact_path,
+    validate_artifact_path, ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, Clock,
+    CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
 
+use crate::raster::SceneRasterTarget;
 use crate::render_target::{
-    BoringSlotBridge, ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
-    DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SceneQuad,
+    BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene,
+    SceneQuad, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE, DEFAULT_CAPTURE_WIDTH,
 };
-use crate::{DisplayMode, MonitorOverlay, resolve_display_mode};
+use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
 /// Canonical double-tap timing window in milliseconds (`CHARTER.md` §9).
 pub const DOUBLE_TAP_WINDOW_MS: u64 = 300;
@@ -33,8 +34,12 @@ pub const DOUBLE_TAP_WINDOW_MS: u64 = 300;
 /// Canonical hold-to-delete duration threshold in milliseconds (`CHARTER.md` §9).
 pub const HOLD_DELETE_THRESHOLD_MS: u64 = 1_600;
 
-/// Canonical Variant `#16` geometry constants (`CHARTER.md` §3.4 / `#10`).
-pub const TOP_BAR_HEIGHT: f64 = 40.0;
+/// Canonical Variant `#16` geometry constants (`CHARTER.md` §3.4 / `#10` / `#65`).
+pub const SHELL_PAD_Y: f64 = 12.0;
+pub const SHELL_PAD_X: f64 = 14.0;
+pub const SHELL_GAP_Y: f64 = 10.0;
+pub const SHELL_GAP_X: f64 = 12.0;
+pub const TOP_BAR_HEIGHT: f64 = 46.0;
 pub const AUTH_PILL_HEIGHT: f64 = 26.0;
 pub const LEFT_RAIL_WIDTH: f64 = 288.0;
 pub const STATUS_STRIP_HEIGHT: f64 = 92.0;
@@ -76,15 +81,69 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
 
 fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -179,8 +238,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<(), RenderError> {
     // ISO/IEC 15948 bounds every PNG chunk length to 2^31 - 1.
-    let len_i32 = i32::try_from(data.len())
-        .map_err(|_| RenderError::PngEncoding("PNG chunk exceeds ISO 2^31-1 length limit".into()))?;
+    let len_i32 = i32::try_from(data.len()).map_err(|_| {
+        RenderError::PngEncoding("PNG chunk exceeds ISO 2^31-1 length limit".into())
+    })?;
     let len = len_i32 as u32;
     out.extend_from_slice(&len.to_be_bytes());
     let crc_start = out.len();
@@ -193,10 +253,7 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result
 
 /// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into a valid compressed PNG.
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    if width == 0
-        || height == 0
-        || i32::try_from(width).is_err()
-        || i32::try_from(height).is_err()
+    if width == 0 || height == 0 || i32::try_from(width).is_err() || i32::try_from(height).is_err()
     {
         return Err(RenderError::PngEncoding(
             "PNG dimensions must be in 1..=2147483647".into(),
@@ -357,9 +414,7 @@ fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, RenderError> {
     };
     if fd < 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP)
-            || err.raw_os_error() == Some(libc::ENOTDIR)
-        {
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
             return Err(RenderError::PathRejected(format!(
                 "directory '{}' is a symlink or not a directory",
                 clean.display()
@@ -483,9 +538,9 @@ fn validate_capture_destination(dest: &Path) -> Result<(PathBuf, CString, String
     let parent = dest.parent().ok_or_else(|| {
         RenderError::PathRejected("capture path must have a parent directory".into())
     })?;
-    let file_name = dest.file_name().ok_or_else(|| {
-        RenderError::PathRejected("capture path must include a file name".into())
-    })?;
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| RenderError::PathRejected("capture path must include a file name".into()))?;
     let file_cstr = CString::new(file_name.as_bytes())
         .map_err(|_| RenderError::PathRejected("capture file name contains NUL byte".into()))?;
 
@@ -1138,7 +1193,15 @@ fn build_shell_quads(
     let tile_w = (left_w - 16.0).max(16.0);
 
     let mut quads = vec![
-        SceneQuad::new("top_bar", "chrome", 0.0, 0.0, w, TOP_BAR_HEIGHT, pal.top_bar),
+        SceneQuad::new(
+            "top_bar",
+            "chrome",
+            0.0,
+            0.0,
+            w,
+            TOP_BAR_HEIGHT,
+            pal.top_bar,
+        ),
         SceneQuad::new(
             "mux_badge",
             "badge",
@@ -1203,13 +1266,7 @@ fn build_shell_quads(
             pal.session_tile_alt,
         ),
         SceneQuad::new(
-            "keybar",
-            "keybar",
-            8.0,
-            keybar_y,
-            tile_w,
-            keybar_h,
-            pal.keybar,
+            "keybar", "keybar", 8.0, keybar_y, tile_w, keybar_h, pal.keybar,
         ),
         SceneQuad::new(
             "terminal_pane",
@@ -1306,6 +1363,14 @@ pub struct HeadlessMuxHost<T: MuxRenderTarget, C: Clock> {
     buddy_installed: bool,
     owo_home: Option<PathBuf>,
     capture_seq: u64,
+}
+
+impl<C: Clock> HeadlessMuxHost<SceneRasterTarget, C> {
+    /// Creates a [`HeadlessMuxHost`] backed by [`SceneRasterTarget`] for 100% pixel parity with
+    /// the live macOS `OwoMuxView` window.
+    pub fn new_raster(clock: C) -> Result<Self, RenderError> {
+        Ok(Self::new(SceneRasterTarget::new()?, clock))
+    }
 }
 
 impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
@@ -1480,6 +1545,12 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         validate_mux_surface(req.surface.as_deref())?;
         let dest_path = self.resolve_and_validate_capture_dest(req)?;
         self.render_and_write_capture(req, scene, layout_rects, &dest_path)
+    }
+
+    /// Renders `scene` through the host's [`MuxRenderTarget`] and encodes RGBA8 PNG bytes in memory.
+    pub fn capture_png(&mut self, scene: &RenderScene) -> Result<Vec<u8>, RenderError> {
+        let frame = self.target.render_frame(scene)?;
+        encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)
     }
 
     fn resolve_and_validate_capture_dest(
@@ -1747,34 +1818,30 @@ mod tests {
         assert!(injector.auth_popover_open);
 
         // Unknown target_id and wrong surface fail closed.
-        assert!(
-            injector
-                .inject_event(
-                    &InjectEvent::PointerClick {
-                        x: 0.0,
-                        y: 0.0,
-                        button: Some("left".into()),
-                        count: 1,
-                        target_id: Some("missing_target".into()),
-                    },
-                    &rects,
-                    &clock,
-                )
-                .is_err()
-        );
-        assert!(
-            injector
-                .inject_batch(
-                    &InjectBatchParams {
-                        surface: Some("hw".into()),
-                        events: vec![InjectEvent::AdvanceMs { ms: 10 }],
-                        extra: serde_json::Map::new(),
-                    },
-                    &rects,
-                    &clock,
-                )
-                .is_err()
-        );
+        assert!(injector
+            .inject_event(
+                &InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("missing_target".into()),
+                },
+                &rects,
+                &clock,
+            )
+            .is_err());
+        assert!(injector
+            .inject_batch(
+                &InjectBatchParams {
+                    surface: Some("hw".into()),
+                    events: vec![InjectEvent::AdvanceMs { ms: 10 }],
+                    extra: serde_json::Map::new(),
+                },
+                &rects,
+                &clock,
+            )
+            .is_err());
 
         // Cmd+Escape hold or PointerHold on empty space / right button must NOT trigger delete.
         let _ = injector.inject_event(
