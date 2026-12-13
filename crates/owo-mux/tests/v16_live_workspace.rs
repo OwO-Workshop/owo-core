@@ -2500,14 +2500,14 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
                 .texts
                 .iter()
                 .any(|t| t.id == format!("session_status_tag_{sid}")),
-            "Boring mode must render compact status tag for {sid}"
+            "Boring mode must render compact status tag"
         );
         assert!(
             fun_scene
                 .texts
                 .iter()
                 .any(|t| t.id == format!("session_status_tag_{sid}")),
-            "Fun mode must render compact status tag for {sid}"
+            "Fun mode must render compact status tag"
         );
     }
 
