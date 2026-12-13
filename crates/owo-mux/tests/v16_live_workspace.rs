@@ -1518,7 +1518,7 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
                             idle_timeout_ms: 60_000,
                             capabilities: vec!["commands".into(), "state".into(), "events".into()],
                             snapshot: HelloSnapshot {
-                                theme_preset: ThemePreset::OwoBrass,
+                                theme_preset: Some(ThemePreset::OwoBrass),
                                 config_rev: 1,
                             },
                             features: vec!["scm_rights".into()],

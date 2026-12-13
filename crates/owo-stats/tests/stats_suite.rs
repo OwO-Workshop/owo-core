@@ -1019,7 +1019,7 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
         let (stream1, peer1) = listener.accept_verified().map_err(|e| e.to_string())?;
         let mut sess1 = CtlServerSession::new(stream1, peer1);
         let snap = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 0,
         };
         let _ = sess1

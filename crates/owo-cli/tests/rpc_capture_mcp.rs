@@ -15,7 +15,8 @@ use owo_cli::mcp::{
     MAX_MCP_DESCRIPTION_CHARS, MAX_MCP_SCHEMA_STRING_CHARS,
 };
 use owo_cli::rpc_client::{
-    parse_cli_arguments, validate_plugin_id, RpcClient, RpcError, PLUGINS_ENABLED_CONFIG_KEY,
+    parse_cli_arguments, parse_service_call_arguments, validate_plugin_id, RpcClient, RpcError,
+    PLUGINS_ENABLED_CONFIG_KEY,
 };
 use owo_cli::{
     execute_log_cmd, parse_log_emit_options, parse_log_query_options, parse_route, LogExportFormat,
@@ -195,7 +196,7 @@ impl MockHubServer {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut session = CtlServerSession::new(stream, peer);
                     let snapshot = HelloSnapshot {
-                        theme_preset: ThemePreset::OwoBrass,
+                        theme_preset: Some(ThemePreset::OwoBrass),
                         config_rev: 1,
                     };
                     let cfg = ServerConfig::default();
@@ -1426,5 +1427,90 @@ fn mcp_schema_depth_cap_and_cli_fail_closed_validation() -> TestResult {
     // `parse_cli_arguments` rejects non-object `--json` and invalid argument keys.
     assert!(parse_cli_arguments(&["--json".to_owned(), "[1,2,3]".to_owned()]).is_err());
     assert!(parse_cli_arguments(&["bad key=1".to_owned()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn ticket_147_capture_include_layout_flag_and_positional_auth_switch() -> TestResult {
+    // 1. `--include-layout` CLI flag enables `include_layout_rects` alongside existing flags.
+    let req = parse_capture_options(&["--include-layout".to_owned()])?;
+    assert!(req.include_layout_rects);
+
+    // 2. Positional `owo auth switch <provider> <profile>` maps to provider/profile keys.
+    let positional =
+        parse_service_call_arguments("auth", "switch", &["gh".to_owned(), "personal".to_owned()])?;
+    assert_eq!(positional.get("provider"), Some(&json!("gh")));
+    assert_eq!(positional.get("profile"), Some(&json!("personal")));
+    assert_eq!(positional.len(), 2);
+
+    // Numeric-looking profile stays a string (not coerced to integer).
+    let numeric_profile =
+        parse_service_call_arguments("auth", "switch", &["gh".to_owned(), "123".to_owned()])?;
+    assert_eq!(numeric_profile.get("profile"), Some(&json!("123")));
+
+    // Positional + trailing `--host` / `key=value` / boolean flag / `--json`.
+    let with_trailing = parse_service_call_arguments(
+        "auth",
+        "switch",
+        &[
+            "gh".to_owned(),
+            "personal".to_owned(),
+            "--host".to_owned(),
+            "mac-studio".to_owned(),
+            "require_immediate=true".to_owned(),
+        ],
+    )?;
+    assert_eq!(with_trailing.get("provider"), Some(&json!("gh")));
+    assert_eq!(with_trailing.get("profile"), Some(&json!("personal")));
+    assert_eq!(with_trailing.get("host"), Some(&json!("mac-studio")));
+    assert_eq!(with_trailing.get("require_immediate"), Some(&json!(true)));
+
+    // Named `--provider` / `--profile` form continues to work unchanged.
+    let named = parse_service_call_arguments(
+        "auth",
+        "switch",
+        &[
+            "--provider".to_owned(),
+            "aws".to_owned(),
+            "--profile".to_owned(),
+            "prod".to_owned(),
+        ],
+    )?;
+    assert_eq!(named.get("provider"), Some(&json!("aws")));
+    assert_eq!(named.get("profile"), Some(&json!("prod")));
+
+    // Mixed positional provider + named `--profile` works cleanly.
+    let mixed = parse_service_call_arguments(
+        "auth",
+        "switch",
+        &["gh".to_owned(), "--profile".to_owned(), "work".to_owned()],
+    )?;
+    assert_eq!(mixed.get("provider"), Some(&json!("gh")));
+    assert_eq!(mixed.get("profile"), Some(&json!("work")));
+
+    // Duplicate provider/profile (positional + flag) and 3rd extra positional fail closed.
+    assert!(parse_service_call_arguments(
+        "auth",
+        "switch",
+        &[
+            "gh".to_owned(),
+            "personal".to_owned(),
+            "--provider".to_owned(),
+            "aws".to_owned(),
+        ],
+    )
+    .is_err());
+    assert!(parse_service_call_arguments(
+        "auth",
+        "switch",
+        &["gh".to_owned(), "personal".to_owned(), "extra".to_owned()],
+    )
+    .is_err());
+
+    // Unrelated dynamic `owo <svc> <cmd>` calls still reject bare positional arguments.
+    assert!(parse_service_call_arguments("auth", "status", &["gh".to_owned()]).is_err());
+    assert!(
+        parse_service_call_arguments("mux", "switch", &["gh".to_owned(), "p".to_owned()]).is_err()
+    );
     Ok(())
 }

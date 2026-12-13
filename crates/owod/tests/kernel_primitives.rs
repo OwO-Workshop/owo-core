@@ -712,8 +712,8 @@ fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm(
             }))?,
         )
         .err()
-        .ok_or("expected TooManyInflight on 33rd stream")?;
-    assert_eq!(quota_err.error_code(), ErrorCode::TooManyInflight);
+        .ok_or("expected ResourceExhausted on 33rd stream")?;
+    assert_eq!(quota_err.error_code(), ErrorCode::ResourceExhausted);
 
     // Real kernel `MSG_CTRUNC` test: send 16 FDs (> MAX_RECV_CMSG_FDS = 8) in a single
     // `sendmsg(SCM_RIGHTS)` so Darwin sets `MSG_CTRUNC` on `recvmsg(2)` -> fail-closed
@@ -2172,7 +2172,7 @@ fn live_stream_credit_and_stream_close_routing_and_quota_release(
         assert!(matches!(notify, Envelope::Notify { ref method, .. } if method == "stream.open"));
     }
 
-    // 33rd stream fails with TooManyInflight.
+    // 33rd stream fails with ResourceExhausted.
     write_frame(
         &mut caller_io,
         &Envelope::Req {
@@ -2190,7 +2190,7 @@ fn live_stream_credit_and_stream_close_routing_and_quota_release(
     let overflow_res = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
     assert!(matches!(
         overflow_res,
-        Envelope::ResErr { ref error, .. } if error.code == ErrorCode::TooManyInflight
+        Envelope::ResErr { ref error, .. } if error.code == ErrorCode::ResourceExhausted
     ));
 
     let sid = stream_ids[0];
@@ -2935,6 +2935,85 @@ fn release_policy_builder_enforces_team_id_on_reserved_namespace_and_shm(
         }))?,
     )?;
     assert_eq!(shm_ok["transport"], json!("shm"));
+
+    Ok(())
+}
+
+#[test]
+fn ticket_147_hello_snapshot_omits_legacy_theme_preset_and_open_stream_transport_negotiates_fail_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+
+    // 1. MicrokernelHub::hello_snapshot() returns theme_preset: None and omits it on the wire.
+    let snap = hub.hello_snapshot();
+    assert_eq!(snap.theme_preset, None);
+    let snap_wire = serde_json::to_value(&snap)?;
+    assert!(snap_wire.get("theme_preset").is_none());
+    assert_eq!(snap_wire.get("config_rev"), Some(&json!(snap.config_rev)));
+
+    // 2. Register a target service and test reserved/future StreamTransport negotiation.
+    let mut svc_ctx = make_session(
+        "t147-svc",
+        PeerRole::Product,
+        Some("ptyd"),
+        7001,
+        1,
+        1,
+        true,
+    );
+    hub.dispatch_request(
+        &mut svc_ctx,
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params("ptyd", 7001))?)?,
+    )?;
+
+    let mut caller_ctx = make_session("t147-caller", PeerRole::Client, None, 7002, 1, 2, true);
+
+    // Reserved/future transports without a supported fallback fail closed with UnsupportedTransport.
+    for token in ["shm_ring", "mach_port", "future_rdma"] {
+        let err = hub
+            .dispatch_request(
+                &mut caller_ctx,
+                "stream.open",
+                to_map(json!({
+                    "service_id": "ptyd",
+                    "purpose": "pty.io",
+                    "transports": [token]
+                }))?,
+            )
+            .err()
+            .ok_or_else(|| format!("expected UnsupportedTransport for '{token}'"))?;
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedTransport);
+    }
+
+    // Reserved/future transport paired with inband cleanly falls back to inband.
+    let fallback = hub.dispatch_request(
+        &mut caller_ctx,
+        "stream.open",
+        to_map(json!({
+            "service_id": "ptyd",
+            "purpose": "pty.io",
+            "transports": ["shm_ring", "mach_port", "inband"]
+        }))?,
+    )?;
+    assert_eq!(fallback["transport"], json!("inband"));
+
+    // Legacy side-socket transport keys in `stream.open` fail closed with UnsupportedTransport.
+    let smuggled_err = hub
+        .dispatch_request(
+            &mut caller_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "ptyd",
+                "purpose": "pty.io",
+                "transports": ["inband"],
+                "unix_path": "/tmp/legacy.sock"
+            }))?,
+        )
+        .err()
+        .ok_or("expected UnsupportedTransport for legacy unix_path")?;
+    assert_eq!(smuggled_err.error_code(), ErrorCode::UnsupportedTransport);
 
     Ok(())
 }

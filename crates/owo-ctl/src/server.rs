@@ -125,7 +125,8 @@ struct LegacyV1HelloParams {
 /// - When `direct_local_socket` is `false`, `"scm_rights"` is excluded from the effective server
 ///   feature set even if listed in `server_features`.
 /// - Every feature in `client_required_features` MUST survive negotiation; requiring `"scm_rights"`
-///   over a non-local socket fails closed with [`ErrorCode::UnsupportedTransport`].
+///   over a non-local socket fails closed with [`ErrorCode::UnsupportedTransport`], and any other
+///   unsupported required feature fails closed with [`ErrorCode::UnsupportedFeature`].
 pub fn negotiate_features(
     client_features: &[String],
     client_required_features: &[String],
@@ -167,9 +168,10 @@ pub fn negotiate_features(
             ));
         }
         if !seen.contains(req.as_str()) {
-            return Err(CtlError::InvalidParams(format!(
-                "unsupported required feature '{req}'"
-            )));
+            return Err(CtlError::stream(
+                ErrorCode::UnsupportedFeature,
+                format!("unsupported required feature '{req}'"),
+            ));
         }
     }
 
@@ -915,7 +917,7 @@ impl<S: Read + Write> CtlServerSession<S> {
         params.validate()?;
         if self.open_streams >= MAX_OPEN_STREAMS_PER_PEER {
             return Err(CtlError::stream(
-                ErrorCode::TooManyInflight,
+                ErrorCode::ResourceExhausted,
                 format!("open stream quota ({MAX_OPEN_STREAMS_PER_PEER}) exhausted for peer"),
             ));
         }
@@ -933,11 +935,18 @@ impl<S: Read + Write> CtlServerSession<S> {
                             !req.is_empty() && sig.team_identifier.as_deref() == Some(req)
                         })
                 }));
-        let selected = params.transports.iter().copied().find(|t| match t {
-            StreamTransport::Fd => allow_scm,
-            StreamTransport::Shm => allow_shm,
-            StreamTransport::Inband => true,
-        });
+        let selected = params
+            .transports
+            .iter()
+            .find(|t| match t {
+                StreamTransport::Fd => allow_scm,
+                StreamTransport::Shm => allow_shm,
+                StreamTransport::Inband => true,
+                StreamTransport::ShmRing
+                | StreamTransport::MachPort
+                | StreamTransport::Unknown(_) => false,
+            })
+            .cloned();
         let Some(transport) = selected else {
             return Err(CtlError::stream(
                 ErrorCode::UnsupportedTransport,

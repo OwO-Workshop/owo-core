@@ -29,9 +29,9 @@ use owo_ctl::{
     RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams, RpcCancelResult,
     ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams,
     StateWatchParams, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenParams,
-    StreamTransport, ThemePreset, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS,
-    FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
-    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, REDACTED,
+    StreamTransport, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
+    FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
+    METHOD_STREAM_CREDIT, REDACTED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -1242,7 +1242,7 @@ impl MicrokernelHub {
     pub fn hello_snapshot(&self) -> HelloSnapshot {
         let config_rev = self.config_rev.load(Ordering::Acquire);
         HelloSnapshot {
-            theme_preset: ThemePreset::MonochromeDark,
+            theme_preset: None,
             config_rev,
         }
     }
@@ -5236,7 +5236,7 @@ impl ReactorRuntime {
         };
 
         let stream_tag = stream_id.to_be_bytes();
-        let handoff_result: Result<(), CtlError> = match brokered.result.transport {
+        let handoff_result: Result<(), CtlError> = match &brokered.result.transport {
             StreamTransport::Inband => {
                 let mut notify_params = Map::new();
                 notify_params.insert("stream_id".into(), Value::from(stream_id));
@@ -5357,6 +5357,13 @@ impl ReactorRuntime {
                     Ok(())
                 }
             }
+            other => Err(CtlError::stream(
+                ErrorCode::UnsupportedTransport,
+                format!(
+                    "unsupported negotiated stream transport '{}'",
+                    other.as_str()
+                ),
+            )),
         };
 
         if let Err(err) = handoff_result {

@@ -38,6 +38,8 @@ pub enum ErrorCode {
     Cancelled,
     Forbidden,
     UnsupportedTransport,
+    UnsupportedFeature,
+    ResourceExhausted,
     InternalError,
 }
 
@@ -70,6 +72,8 @@ impl ErrorCode {
             Self::Cancelled => "CANCELLED",
             Self::Forbidden => "FORBIDDEN",
             Self::UnsupportedTransport => "UNSUPPORTED_TRANSPORT",
+            Self::UnsupportedFeature => "UNSUPPORTED_FEATURE",
+            Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }

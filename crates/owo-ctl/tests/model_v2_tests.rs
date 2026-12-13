@@ -259,7 +259,7 @@ fn hello_ping_interval_zero_app_nap_and_register_forbids_direct_socket_path() ->
         idle_timeout_ms: 45_000,
         capabilities: vec!["registry".into()],
         snapshot: HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         },
         features: Vec::new(),
@@ -722,20 +722,64 @@ fn stream_open_allows_only_fd_shm_inband_and_rejects_unknown_transports() -> Tes
         req
     );
 
-    // Reject unknown / legacy transport modes cleanly at deserialization.
-    for bad in ["unix_path", "direct_socket_path", "tcp", "http", "unknown"] {
+    // Reject legacy side-socket transport modes cleanly at deserialization.
+    for bad in ["unix_path", "direct_socket_path"] {
         let parsed = serde_json::from_value::<StreamOpenParams>(json!({
             "service_id": "ptyd",
             "purpose": "pty.io",
             "transports": [bad]
         }));
-        assert!(parsed.is_err(), "StreamOpenParams must reject transport '{bad}'");
+        assert!(
+            parsed.is_err(),
+            "StreamOpenParams must reject legacy transport '{bad}'"
+        );
 
         let parsed_res = serde_json::from_value::<StreamOpenResult>(json!({
             "stream_id": 1,
             "transport": bad
         }));
-        assert!(parsed_res.is_err(), "StreamOpenResult must reject transport '{bad}'");
+        assert!(
+            parsed_res.is_err(),
+            "StreamOpenResult must reject legacy transport '{bad}'"
+        );
+    }
+
+    // Reserved/future transports deserialize forward-tolerantly in StreamOpenParams and fail
+    // closed with UnsupportedTransport on StreamOpenResult::validate().
+    for future in ["shm_ring", "mach_port", "tcp", "http", "unknown"] {
+        let parsed: StreamOpenParams = serde_json::from_value(json!({
+            "service_id": "ptyd",
+            "purpose": "pty.io",
+            "transports": [future]
+        }))?;
+        parsed.validate()?;
+        assert_eq!(parsed.transports[0].as_str(), future);
+
+        let parsed_res: StreamOpenResult = serde_json::from_value(json!({
+            "stream_id": 1,
+            "transport": future
+        }))?;
+        assert_eq!(
+            parsed_res.validate().err().map(|e| e.error_code()),
+            Some(ErrorCode::UnsupportedTransport)
+        );
+    }
+
+    // Manually constructed legacy StreamTransport::Unknown fails closed with UnsupportedTransport.
+    for legacy in ["unix_path", "direct_socket_path"] {
+        let legacy_req = StreamOpenParams {
+            service_id: "ptyd".into(),
+            purpose: "pty.io".into(),
+            transports: vec![StreamTransport::Unknown(legacy.into())],
+            fd_kind: None,
+            max_bytes: None,
+            host_id: None,
+            extra: Map::new(),
+        };
+        assert_eq!(
+            legacy_req.validate().err().map(|e| e.error_code()),
+            Some(ErrorCode::UnsupportedTransport)
+        );
     }
 
     // Reject smuggled unix_path/direct_socket_path in extra with UnsupportedTransport.
@@ -1169,6 +1213,55 @@ fn ungated_clock_uptime_clock_and_wave1_reexports_work_without_sim_feature() -> 
         payload_schema: None,
         extra: Map::new(),
     };
+
+    Ok(())
+}
+
+#[test]
+fn ticket_147_capture_alias_hello_snapshot_and_open_stream_transport() -> TestResult {
+    // 1. CaptureRequest accepts both `include_layout` alias and canonical `include_layout_rects`.
+    let via_alias: CaptureRequest = serde_json::from_value(json!({
+        "include_layout": true
+    }))?;
+    assert!(
+        via_alias.include_layout_rects,
+        "include_layout alias must set include_layout_rects = true"
+    );
+    assert!(
+        via_alias.extra.is_empty(),
+        "include_layout alias must not leak into extra"
+    );
+    let canonical_json = serde_json::to_value(&via_alias)?;
+    assert_eq!(
+        canonical_json.get("include_layout_rects"),
+        Some(&json!(true))
+    );
+    assert!(canonical_json.get("include_layout").is_none());
+
+    let via_canonical: CaptureRequest = serde_json::from_value(json!({
+        "include_layout_rects": true
+    }))?;
+    assert!(via_canonical.include_layout_rects);
+
+    // 2. HelloSnapshot deserializes without legacy theme_preset and with legacy theme_preset.
+    let v2_snap: HelloSnapshot = serde_json::from_value(json!({ "config_rev": 7 }))?;
+    assert_eq!(v2_snap.theme_preset, None);
+    assert_eq!(v2_snap.config_rev, 7);
+    let v2_wire = serde_json::to_value(&v2_snap)?;
+    assert!(v2_wire.get("theme_preset").is_none());
+
+    let legacy_snap: HelloSnapshot = serde_json::from_value(json!({
+        "theme_preset": "owo_brass",
+        "config_rev": 3
+    }))?;
+    assert_eq!(legacy_snap.theme_preset, Some(ThemePreset::OwoBrass));
+    assert_eq!(legacy_snap.config_rev, 3);
+
+    // 3. Reserved/future StreamTransport tokens deserialize forward-tolerantly without crashing framing.
+    for token in ["shm_ring", "mach_port", "future_rdma"] {
+        let parsed: StreamTransport = serde_json::from_str(&format!(r#""{token}""#))?;
+        assert_eq!(parsed.as_str(), token);
+    }
 
     Ok(())
 }

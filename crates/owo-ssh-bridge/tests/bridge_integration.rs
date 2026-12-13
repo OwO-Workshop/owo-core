@@ -276,7 +276,7 @@ fn hello_strips_scm_rights_and_fails_closed_when_required() -> TestResult {
         idle_timeout_ms: 45_000,
         capabilities: vec!["events".into()],
         snapshot: HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         },
         features: vec![FEATURE_SCM_RIGHTS.into(), FEATURE_INBAND_STREAMS.into()],
@@ -728,7 +728,7 @@ fn real_unix_socket_dual_host_bridge_end_to_end() -> TestResult {
                 &cfg,
                 "ses_0123456789abcdef".into(),
                 HelloSnapshot {
-                    theme_preset: ThemePreset::OwoBrass,
+                    theme_preset: Some(ThemePreset::OwoBrass),
                     config_rev: 3,
                 },
             )
@@ -1059,7 +1059,7 @@ fn review_ratchet_cold_launchd_hello_subset_duplicate_id_and_credit_edge_cases()
         idle_timeout_ms: 45_000,
         capabilities: vec!["events".into()],
         snapshot: HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         },
         features: vec![

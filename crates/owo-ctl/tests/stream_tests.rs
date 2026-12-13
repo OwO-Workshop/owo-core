@@ -203,6 +203,8 @@ fn error_code_v2_serialization_and_ctl_error_mapping() -> TestResult {
         (ErrorCode::Cancelled, "CANCELLED"),
         (ErrorCode::Forbidden, "FORBIDDEN"),
         (ErrorCode::UnsupportedTransport, "UNSUPPORTED_TRANSPORT"),
+        (ErrorCode::UnsupportedFeature, "UNSUPPORTED_FEATURE"),
+        (ErrorCode::ResourceExhausted, "RESOURCE_EXHAUSTED"),
     ];
     for (code, wire) in cases {
         if code.as_str() != wire || code.to_string() != wire {
@@ -268,14 +270,8 @@ fn stream_transport_accepts_fd_shm_inband_and_rejects_legacy_paths() -> TestResu
         }
     }
 
-    for rejected in [
-        "unix_path",
-        "direct_socket_path",
-        "shm_ring",
-        "mach_port",
-        "",
-        "FD",
-    ] {
+    // Legacy side-socket transports and empty tokens are rejected at BOTH parse and serde.
+    for rejected in ["unix_path", "direct_socket_path", ""] {
         match StreamTransport::parse(rejected) {
             Err(err) if err.error_code() == ErrorCode::UnsupportedTransport => {}
             other => {
@@ -286,7 +282,35 @@ fn stream_transport_accepts_fd_shm_inband_and_rejects_legacy_paths() -> TestResu
             }
         }
         if serde_json::from_str::<StreamTransport>(&format!(r#""{rejected}""#)).is_ok() {
-            return Err(format!("serde must reject legacy/unknown transport '{rejected}'").into());
+            return Err(format!("serde must reject legacy/empty transport '{rejected}'").into());
+        }
+    }
+
+    // Reserved and future unknown transports deserialize forward-tolerantly without crashing
+    // framing, while StreamTransport::parse still fails closed with UnsupportedTransport.
+    for (raw, expected) in [
+        ("shm_ring", StreamTransport::ShmRing),
+        ("mach_port", StreamTransport::MachPort),
+        (
+            "future_rdma",
+            StreamTransport::Unknown("future_rdma".into()),
+        ),
+        ("FD", StreamTransport::Unknown("FD".into())),
+    ] {
+        match StreamTransport::parse(raw) {
+            Err(err) if err.error_code() == ErrorCode::UnsupportedTransport => {}
+            other => {
+                return Err(format!(
+                    "expected UnsupportedTransport from parse('{raw}'), got {other:?}"
+                )
+                .into());
+            }
+        }
+        let decoded: StreamTransport = serde_json::from_str(&format!(r#""{raw}""#))?;
+        if decoded != expected || decoded.as_str() != raw {
+            return Err(
+                format!("unexpected open transport decode for '{raw}': {decoded:?}").into(),
+            );
         }
     }
     Ok(())

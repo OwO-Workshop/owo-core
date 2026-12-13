@@ -196,7 +196,7 @@ pub fn parse_capture_options(args: &[String]) -> Result<CaptureRequest, RpcError
                     RpcError::InvalidArgument(format!("invalid --scale value '{raw}'"))
                 })?);
             }
-            "--layout-rects" | "--include-layout-rects" => {
+            "--layout-rects" | "--include-layout-rects" | "--include-layout" => {
                 req.include_layout_rects = true;
             }
             "--host" | "--host-id" => {

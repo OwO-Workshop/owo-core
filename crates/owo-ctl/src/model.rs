@@ -903,9 +903,10 @@ impl HelloParams {
 }
 
 /// Authoritative daemon state snapshot returned inside `hello` responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloSnapshot {
-    pub theme_preset: ThemePreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_preset: Option<ThemePreset>,
     pub config_rev: u64,
 }
 
@@ -4181,7 +4182,7 @@ pub struct CaptureRequest {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "include_layout", skip_serializing_if = "is_false")]
     pub include_layout_rects: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
@@ -4827,12 +4828,13 @@ impl StreamOpenParams {
                 self.purpose
             )));
         }
-        if self.transports.is_empty() || self.transports.len() > 3 {
+        if self.transports.is_empty() || self.transports.len() > 8 {
             return Err(CtlError::InvalidParams(
-                "stream.open transports length must be 1..=3".into(),
+                "stream.open transports length must be 1..=8".into(),
             ));
         }
         for (idx, t) in self.transports.iter().enumerate() {
+            t.validate()?;
             if self.transports[idx + 1..].contains(t) {
                 return Err(CtlError::InvalidParams(format!(
                     "duplicate stream transport '{}'",
@@ -4884,7 +4886,8 @@ impl StreamOpenResult {
                 "stream.open stream_id must be >= 1".into(),
             ));
         }
-        match self.transport {
+        self.transport.validate()?;
+        match &self.transport {
             StreamTransport::Inband => {
                 if self.fd_kind.is_some() {
                     return Err(CtlError::InvalidParams(
@@ -4928,6 +4931,12 @@ impl StreamOpenResult {
                         SHM_HEADER_BYTES + 1
                     )));
                 }
+            }
+            other => {
+                return Err(CtlError::stream(
+                    ErrorCode::UnsupportedTransport,
+                    format!("unsupported stream transport '{}'", other.as_str()),
+                ));
             }
         }
         Ok(())

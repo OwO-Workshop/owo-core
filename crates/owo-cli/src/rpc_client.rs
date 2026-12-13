@@ -465,6 +465,47 @@ pub(crate) fn into_json_object(
     }
 }
 
+/// Parses CLI arguments for `owo <service> <action>`, mapping leading positional
+/// `<provider> <profile>` arguments for `owo auth switch` while delegating trailing flags,
+/// `key=value`, `--json`, and all other dynamic service calls to [`parse_cli_arguments`].
+pub fn parse_service_call_arguments(
+    service: &str,
+    action: &str,
+    args: &[String],
+) -> Result<Map<String, Value>, RpcError> {
+    if service == "auth" && action == "switch" {
+        let mut positional = Vec::new();
+        let mut idx = 0usize;
+        while idx < args.len() && positional.len() < 2 {
+            let arg = &args[idx];
+            if arg.starts_with("--") || arg.contains('=') {
+                break;
+            }
+            positional.push(arg.as_str());
+            idx += 1;
+        }
+        let mut out = parse_cli_arguments(&args[idx..])?;
+        if let Some(&provider) = positional.first() {
+            if out.contains_key("provider") {
+                return Err(RpcError::InvalidArgument(
+                    "provider specified both positionally and via flag/JSON".to_owned(),
+                ));
+            }
+            out.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        }
+        if let Some(&profile) = positional.get(1) {
+            if out.contains_key("profile") {
+                return Err(RpcError::InvalidArgument(
+                    "profile specified both positionally and via flag/JSON".to_owned(),
+                ));
+            }
+            out.insert("profile".to_owned(), Value::String(profile.to_owned()));
+        }
+        return Ok(out);
+    }
+    parse_cli_arguments(args)
+}
+
 /// Parses CLI arguments into a JSON object map for `owo <svc> <cmd>`.
 ///
 /// Supports `--json '{"k":"v"}'`, `--key value`, `--key=value`, `key=value`, and boolean `--flag`.

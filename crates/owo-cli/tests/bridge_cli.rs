@@ -118,7 +118,7 @@ fn real_owo_binary_bridge_stdio_relays_frames_strips_scm_rights_and_exits_cleanl
                 &cfg,
                 "ses_fedcba9876543210".into(),
                 HelloSnapshot {
-                    theme_preset: ThemePreset::OwoBrass,
+                    theme_preset: Some(ThemePreset::OwoBrass),
                     config_rev: 2,
                 },
             )
