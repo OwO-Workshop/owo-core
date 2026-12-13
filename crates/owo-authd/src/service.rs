@@ -8,21 +8,21 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_ctl::{
-    AbilityManifest, CommandSpec, RESERVED_HOST_LOCAL, Reversibility, RiskTier,
-    StatePublishParams, SummaryState,
+    AbilityManifest, CommandSpec, Reversibility, RiskTier, StatePublishParams, SummaryState,
+    RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::error::AuthError;
-use crate::handoff::{HandoffPlanInput, render_handoff_markdown};
+use crate::handoff::{render_handoff_markdown, HandoffPlanInput};
 use crate::keychain::{CredentialBlob, KeychainBackend, KeychainRef};
 use crate::model::{
-    AUTH_SERVICE_ID, AuthConfig, AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord,
-    ProfileStatus, SessionRecord, SwitchResult, SwitchStatus, TunnelRecord, TunnelState,
-    validate_concrete_host_id, validate_query_host_id, validate_slug,
+    validate_concrete_host_id, validate_query_host_id, validate_slug, AuthConfig, AuthProvider,
+    HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchResult,
+    SwitchStatus, TunnelRecord, TunnelState, AUTH_SERVICE_ID,
 };
-use crate::store::{AuthStore, UpsertProfileInput, now_unix_ms};
+use crate::store::{now_unix_ms, AuthStore, UpsertProfileInput};
 
 /// Hard cap on pending handoff IDs embedded in each `host.<host_id>` `StateTable` payload
 /// so snapshots always stay well under `owo_ctl::MAX_STATE_PAYLOAD_BYTES` (`4_096` B).
@@ -106,6 +106,144 @@ pub struct ReconnectFailRequest {
     pub reason: String,
 }
 
+/// Request arguments for `auth.login`.
+///
+/// Any supplied credential is held in a zeroizing, redacted [`CredentialBlob`] and stored
+/// strictly in [`KeychainBackend`] (never SQLite, `StateTable`, logs, or JSON output).
+#[derive(Debug)]
+pub struct LoginRequest {
+    pub host_id: Option<String>,
+    pub provider: AuthProvider,
+    pub profile: String,
+    pub account_label: Option<String>,
+    pub config_dir: Option<String>,
+    pub expires_at_unix_ms: Option<u64>,
+    pub status: Option<ProfileStatus>,
+    pub set_active: Option<bool>,
+    pub credential: Option<CredentialBlob>,
+}
+
+/// Metadata-only result returned by `auth.login` (never contains raw credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginResult {
+    pub host_id: String,
+    pub provider: AuthProvider,
+    pub profile: String,
+    pub account_label: String,
+    pub status: ProfileStatus,
+    pub has_credential: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_ref: Option<String>,
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Request arguments for `auth.logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub provider: AuthProvider,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Metadata-only result returned by `auth.logout`, including affected `session_ids`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutResult {
+    pub host_id: String,
+    pub provider: AuthProvider,
+    pub profile: String,
+    pub status: ProfileStatus,
+    pub is_active: bool,
+    pub credential_deleted: bool,
+    pub session_ids: Vec<String>,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Request arguments for `auth.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ProbeRequest {
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<AuthProvider>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Metadata-only probe target handed to an injectable [`ProbeRunner`] (never contains secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub host_id: String,
+    pub provider: AuthProvider,
+    pub profile: String,
+    pub account_label: String,
+    pub current_status: ProfileStatus,
+    pub expires_at_unix_ms: Option<u64>,
+    pub config_dir: Option<String>,
+    pub has_credential: bool,
+    pub is_active: bool,
+}
+
+/// Normalized metadata-only outcome returned by a [`ProbeRunner`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    pub status: ProfileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Injectable probe runner for `auth.probe`, keeping Zone B1 `owo-authd` free of network I/O
+/// while allowing deterministic tests or Zone B2 `owo-auth-probe` adapters to plug in.
+pub trait ProbeRunner: Send + Sync {
+    fn probe(&self, target: &ProbeTarget) -> Result<ProbeOutcome, AuthError>;
+}
+
+/// Metadata-only per-profile result entry returned by `auth.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeEntry {
+    pub host_id: String,
+    pub provider: AuthProvider,
+    pub profile: String,
+    pub status: ProfileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    pub has_credential: bool,
+    pub is_active: bool,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Structured metadata-only result returned by `auth.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub host_id: String,
+    pub probed_count: usize,
+    pub results: Vec<ProbeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginArgs {
+    #[serde(default)]
+    host_id: Option<String>,
+    provider: AuthProvider,
+    profile: String,
+    #[serde(default)]
+    account_label: Option<String>,
+    #[serde(default)]
+    config_dir: Option<String>,
+    #[serde(default)]
+    expires_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    status: Option<ProfileStatus>,
+    #[serde(default)]
+    set_active: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ListArgs {
     #[serde(default)]
@@ -172,6 +310,7 @@ pub struct AuthService<K: KeychainBackend> {
     store: AuthStore,
     keychain: K,
     config: AuthConfig,
+    probe_runner: Option<Box<dyn ProbeRunner>>,
     seq: AtomicU64,
 }
 
@@ -184,8 +323,15 @@ impl<K: KeychainBackend> AuthService<K> {
             store,
             keychain,
             config,
+            probe_runner: None,
             seq: AtomicU64::new(1),
         }
+    }
+
+    /// Installs a custom [`ProbeRunner`] invoked by `auth.probe` (replaces the default
+    /// zero-network local metadata/Keychain-existence evaluator).
+    pub fn set_probe_runner(&mut self, runner: Box<dyn ProbeRunner>) {
+        self.probe_runner = Some(runner);
     }
 
     /// Replaces the active [`AuthConfig`] (e.g. after syncing `config.get` / `config.changed`).
@@ -196,7 +342,9 @@ impl<K: KeychainBackend> AuthService<K> {
     /// Updates `auth.enabled_providers` from a wire JSON array value, failing closed on invalid items.
     pub fn apply_enabled_providers_value(&mut self, value: &Value) -> Result<(), AuthError> {
         let arr = value.as_array().ok_or_else(|| {
-            AuthError::InvalidParams("auth.enabled_providers must be a JSON string array".to_owned())
+            AuthError::InvalidParams(
+                "auth.enabled_providers must be a JSON string array".to_owned(),
+            )
         })?;
         let mut parsed = BTreeSet::new();
         for item in arr {
@@ -241,7 +389,10 @@ impl<K: KeychainBackend> AuthService<K> {
     }
 
     /// Upserts metadata-only profile information into `authd.db`.
-    pub fn upsert_profile(&mut self, input: &UpsertProfileInput) -> Result<ProfileRecord, AuthError> {
+    pub fn upsert_profile(
+        &mut self,
+        input: &UpsertProfileInput,
+    ) -> Result<ProfileRecord, AuthError> {
         self.store.upsert_profile(input)
     }
 
@@ -376,7 +527,7 @@ impl<K: KeychainBackend> AuthService<K> {
     /// - Disabled providers fail closed with [`AuthError::ProviderDisabled`].
     /// - **Tier 1 (`gh`, `aws`, `tailscale`):** completes immediately; tunnel-affecting
     ///   providers (`aws`, `tailscale`) transition atomically into explicit `reconnecting` state.
-    /// - **Tier 2 (`agy`, `claude`, `kimi`, `grok`) & Tier 3 (`codex`):** emits structured
+    /// - **Tier 2 (`agy`, `gemini`, `claude`, `kimi`, `grok`) & Tier 3 (`codex`):** emits structured
     ///   Agent Handoff Markdown; when `auth.switch_confirm == true`, fails closed by leaving
     ///   the active profile unchanged until [`Self::switch_confirm`] is approved.
     pub fn switch(&mut self, req: &SwitchRequest) -> Result<SwitchResult, AuthError> {
@@ -593,7 +744,10 @@ impl<K: KeychainBackend> AuthService<K> {
     }
 
     /// Transitions a `reconnecting` tunnel into `disconnected` with a sanitized reason.
-    pub fn fail_reconnect(&mut self, req: &ReconnectFailRequest) -> Result<TunnelRecord, AuthError> {
+    pub fn fail_reconnect(
+        &mut self,
+        req: &ReconnectFailRequest,
+    ) -> Result<TunnelRecord, AuthError> {
         let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
         self.store.resolve_reconnect(
             &host_id,
@@ -623,6 +777,273 @@ impl<K: KeychainBackend> AuthService<K> {
         }
         self.store
             .update_profile_probe(&host, provider, profile, status, expires_at_unix_ms)
+    }
+
+    /// Logs in or initiates login for a profile on a concrete `host_id` (`auth.login`).
+    ///
+    /// Any supplied [`CredentialBlob`] is written exclusively to [`KeychainBackend`]; only the
+    /// `keychain://` URI and metadata status are persisted in `authd.db`. Disabled providers fail
+    /// closed with [`AuthError::ProviderDisabled`].
+    pub fn login(&mut self, req: &LoginRequest) -> Result<LoginResult, AuthError> {
+        let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
+        validate_slug("profile", &req.profile)?;
+        if !self.config.is_provider_enabled(req.provider) {
+            return Err(AuthError::ProviderDisabled {
+                provider: req.provider.as_str().to_owned(),
+            });
+        }
+
+        let existing = self
+            .store
+            .get_profile(&host_id, req.provider, &req.profile)?;
+        let existing_active = self.store.get_active_profile(&host_id, req.provider)?;
+        let set_active = match req.set_active {
+            Some(flag) => flag,
+            None => existing_active
+                .as_ref()
+                .is_none_or(|active| active.profile == req.profile),
+        };
+        if set_active {
+            if let Some(ref active) = existing_active {
+                if active.profile != req.profile {
+                    return Err(AuthError::Conflict(format!(
+                        "provider '{}' on host '{host_id}' already has active profile '{}'; use auth.switch to rotate active profiles",
+                        req.provider.as_str(),
+                        active.profile
+                    )));
+                }
+            }
+        }
+
+        let account_label = req
+            .account_label
+            .clone()
+            .or_else(|| existing.as_ref().map(|p| p.account_label.clone()))
+            .unwrap_or_else(|| format!("{}-{}", req.provider.as_str(), req.profile));
+        let config_dir = req
+            .config_dir
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|p| p.config_dir.clone()));
+        let expires_at_unix_ms = req
+            .expires_at_unix_ms
+            .or_else(|| existing.as_ref().and_then(|p| p.expires_at_unix_ms));
+
+        let (record, has_credential) = if let Some(ref blob) = req.credential {
+            let key_ref = KeychainRef::for_profile(&host_id, req.provider, &req.profile)?;
+            let uri = key_ref.to_uri();
+            let target_status = req.status.unwrap_or(ProfileStatus::Fresh);
+            let input = UpsertProfileInput {
+                host_id: host_id.clone(),
+                provider: req.provider,
+                profile: req.profile.clone(),
+                account_label,
+                status: target_status,
+                expires_at_unix_ms,
+                config_dir,
+                keychain_ref: Some(uri),
+                set_active,
+            };
+            // Validate all metadata fields before writing the credential to Keychain.
+            let _ = AuthStore::validate_profile_input(&input)?;
+            let existed_in_keychain = self.keychain.has_credential(&key_ref).unwrap_or(false);
+            self.keychain.store_credential(&key_ref, blob)?;
+            match self.store.upsert_profile(&input) {
+                Ok(updated) => (updated, true),
+                Err(err) => {
+                    if !existed_in_keychain {
+                        let _ = self.keychain.delete_credential(&key_ref);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            let has_existing_cred = match existing.as_ref().and_then(|p| p.keychain_ref.as_deref())
+            {
+                Some(uri) => {
+                    let key_ref = KeychainRef::parse_uri(uri)?;
+                    self.keychain.has_credential(&key_ref).unwrap_or(false)
+                }
+                None => false,
+            };
+            let target_status = req.status.unwrap_or(if has_existing_cred {
+                ProfileStatus::Fresh
+            } else {
+                ProfileStatus::NeedsLogin
+            });
+            let updated = self.store.upsert_profile(&UpsertProfileInput {
+                host_id: host_id.clone(),
+                provider: req.provider,
+                profile: req.profile.clone(),
+                account_label,
+                status: target_status,
+                expires_at_unix_ms,
+                config_dir,
+                keychain_ref: None,
+                set_active,
+            })?;
+            (updated, has_existing_cred)
+        };
+
+        Ok(LoginResult {
+            host_id: record.host_id,
+            provider: record.provider,
+            profile: record.profile,
+            account_label: record.account_label,
+            status: record.status,
+            has_credential,
+            keychain_ref: record.keychain_ref,
+            is_active: record.is_active,
+            expires_at_unix_ms: record.expires_at_unix_ms,
+            config_dir: record.config_dir,
+            updated_at_unix_ms: record.updated_at_unix_ms,
+        })
+    }
+
+    /// Logs out an active or specified profile on a concrete `host_id` (`auth.logout`): deletes
+    /// the Keychain credential, clears `keychain_ref`, sets `status = needs_login` and
+    /// `is_active = false`, and returns affected `session_ids`.
+    pub fn logout(&mut self, req: &LogoutRequest) -> Result<LogoutResult, AuthError> {
+        let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
+        if !self.config.is_provider_enabled(req.provider) {
+            return Err(AuthError::ProviderDisabled {
+                provider: req.provider.as_str().to_owned(),
+            });
+        }
+
+        let target = match req.profile.as_deref() {
+            Some(profile) => {
+                validate_slug("profile", profile)?;
+                self.store
+                    .get_profile(&host_id, req.provider, profile)?
+                    .ok_or_else(|| {
+                        AuthError::NotFound(format!(
+                            "profile '{profile}' not found for provider '{}' on host '{host_id}'",
+                            req.provider.as_str()
+                        ))
+                    })?
+            }
+            None => self
+                .store
+                .get_active_profile(&host_id, req.provider)?
+                .ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "no active profile found for provider '{}' on host '{host_id}'",
+                        req.provider.as_str()
+                    ))
+                })?,
+        };
+
+        let key_ref = match target.keychain_ref.as_deref() {
+            Some(uri) => KeychainRef::parse_uri(uri)?,
+            None => KeychainRef::for_profile(&host_id, req.provider, &target.profile)?,
+        };
+        let credential_deleted = self.keychain.delete_credential(&key_ref)?;
+        let updated = self
+            .store
+            .logout_profile(&host_id, req.provider, &target.profile)?;
+        let session_ids: Vec<String> = self
+            .store
+            .list_sessions_for_provider(&host_id, req.provider)?
+            .into_iter()
+            .filter(|s| s.profile == updated.profile)
+            .map(|s| s.session_id)
+            .collect();
+
+        Ok(LogoutResult {
+            host_id: updated.host_id,
+            provider: updated.provider,
+            profile: updated.profile,
+            status: updated.status,
+            is_active: updated.is_active,
+            credential_deleted,
+            session_ids,
+            updated_at_unix_ms: updated.updated_at_unix_ms,
+        })
+    }
+
+    /// Evaluates or dispatches metadata-only auth health probes (`auth.probe`) scoped by
+    /// `host_id` (`"local"`, concrete host, or `"all"`) and filtered by `auth.enabled_providers`
+    /// without performing Zone B1 network I/O.
+    pub fn probe(&mut self, req: &ProbeRequest) -> Result<ProbeResult, AuthError> {
+        let host_id = validate_query_host_id(req.host_id.as_deref())?;
+        if let Some(provider) = req.provider {
+            if !self.config.is_provider_enabled(provider) {
+                return Err(AuthError::ProviderDisabled {
+                    provider: provider.as_str().to_owned(),
+                });
+            }
+        }
+        if let Some(ref profile) = req.profile {
+            validate_slug("profile", profile)?;
+        }
+
+        let candidates: Vec<ProfileRecord> = self
+            .store
+            .list_profiles(&host_id)?
+            .into_iter()
+            .filter(|p| self.config.is_provider_enabled(p.provider))
+            .filter(|p| req.provider.is_none_or(|prov| p.provider == prov))
+            .filter(|p| req.profile.as_deref().is_none_or(|prof| p.profile == prof))
+            .collect();
+
+        if host_id != RESERVED_HOST_ALL && candidates.is_empty() {
+            if let (Some(provider), Some(profile)) = (req.provider, req.profile.as_deref()) {
+                return Err(AuthError::NotFound(format!(
+                    "profile '{profile}' not found for provider '{}' on host '{host_id}'",
+                    provider.as_str()
+                )));
+            }
+        }
+
+        let now = now_unix_ms();
+        let mut results = Vec::with_capacity(candidates.len());
+        for rec in candidates {
+            let has_credential = match rec.keychain_ref.as_deref() {
+                Some(uri) => {
+                    let key_ref = KeychainRef::parse_uri(uri)?;
+                    self.keychain.has_credential(&key_ref).unwrap_or(false)
+                }
+                None => false,
+            };
+            let target = ProbeTarget {
+                host_id: rec.host_id.clone(),
+                provider: rec.provider,
+                profile: rec.profile.clone(),
+                account_label: rec.account_label.clone(),
+                current_status: rec.status,
+                expires_at_unix_ms: rec.expires_at_unix_ms,
+                config_dir: rec.config_dir.clone(),
+                has_credential,
+                is_active: rec.is_active,
+            };
+            let outcome = match self.probe_runner.as_deref() {
+                Some(runner) => runner.probe(&target)?,
+                None => evaluate_local_probe(&target, now),
+            };
+            let updated = self.store.update_profile_probe(
+                &rec.host_id,
+                rec.provider,
+                &rec.profile,
+                outcome.status,
+                outcome.expires_at_unix_ms,
+            )?;
+            results.push(ProbeEntry {
+                host_id: updated.host_id,
+                provider: updated.provider,
+                profile: updated.profile,
+                status: updated.status,
+                expires_at_unix_ms: updated.expires_at_unix_ms,
+                has_credential,
+                is_active: updated.is_active,
+                updated_at_unix_ms: updated.updated_at_unix_ms,
+            });
+        }
+
+        Ok(ProbeResult {
+            host_id,
+            probed_count: results.len(),
+            results,
+        })
     }
 
     /// Registers an active agent session on `(host_id, provider)` for Tier 2/3 Handoff tracking.
@@ -873,6 +1294,35 @@ impl<K: KeychainBackend> AuthService<K> {
                 let res = self.fail_reconnect(&args)?;
                 Ok((to_json_map(&res)?, true))
             }
+            "login" => {
+                let mut arguments = arguments;
+                let credential = extract_login_credential(&mut arguments)?;
+                let args: LoginArgs = parse_args(arguments, normalized)?;
+                let req = LoginRequest {
+                    host_id: args.host_id,
+                    provider: args.provider,
+                    profile: args.profile,
+                    account_label: args.account_label,
+                    config_dir: args.config_dir,
+                    expires_at_unix_ms: args.expires_at_unix_ms,
+                    status: args.status,
+                    set_active: args.set_active,
+                    credential,
+                };
+                let res = self.login(&req)?;
+                Ok((to_json_map(&res)?, true))
+            }
+            "logout" => {
+                let args: LogoutRequest = parse_args(arguments, normalized)?;
+                let res = self.logout(&args)?;
+                Ok((to_json_map(&res)?, true))
+            }
+            "probe" => {
+                let args: ProbeRequest = parse_args(arguments, normalized)?;
+                let res = self.probe(&args)?;
+                let mutated = res.probed_count > 0;
+                Ok((to_json_map(&res)?, mutated))
+            }
             "probe_report" => {
                 let args: ProbeReportArgs = parse_args(arguments, normalized)?;
                 let res = self.report_probe(
@@ -952,6 +1402,27 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
                 "auth.list",
                 "List enabled fleet auth profiles, tunnel states, and pending handoffs scoped by host_id",
                 RiskTier::ReadOnly,
+                false,
+                true,
+            ),
+            cmd_spec(
+                "auth.login",
+                "Log in or initiate login for a profile on a concrete host_id (stores any supplied credential strictly in Keychain)",
+                RiskTier::Write,
+                false,
+                true,
+            ),
+            cmd_spec(
+                "auth.logout",
+                "Revoke a profile's Keychain credential, deactivate it, and list affected active session_ids",
+                RiskTier::Write,
+                false,
+                true,
+            ),
+            cmd_spec(
+                "auth.probe",
+                "Run metadata-only auth health probes scoped by host_id and auth.enabled_providers",
+                RiskTier::Write,
                 false,
                 true,
             ),
@@ -1088,16 +1559,20 @@ pub fn validate_component_manifest(raw_json: &str) -> Result<BTreeMap<String, Va
         .and_then(Value::as_array)
     {
         for db in dbs {
-            let rel = db
-                .get("rel_path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AuthError::InvalidParams("sqlite_dbs entry missing rel_path".to_owned()))?;
+            let rel = db.get("rel_path").and_then(Value::as_str).ok_or_else(|| {
+                AuthError::InvalidParams("sqlite_dbs entry missing rel_path".to_owned())
+            })?;
             if !is_safe_rel_path(rel) {
                 return Err(AuthError::InvalidParams(format!(
                     "invalid sqlite_dbs rel_path '{rel}'"
                 )));
             }
-            if db.get("schema_version").and_then(Value::as_u64).unwrap_or(0) < 1 {
+            if db
+                .get("schema_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                < 1
+            {
                 return Err(AuthError::InvalidParams(
                     "sqlite_dbs schema_version must be >= 1".to_owned(),
                 ));
@@ -1121,6 +1596,50 @@ fn is_safe_rel_path(path: &str) -> bool {
     })
 }
 
+fn evaluate_local_probe(target: &ProbeTarget, now_ms: u64) -> ProbeOutcome {
+    const EXPIRING_WINDOW_MS: u64 = 3_600_000;
+    let status = if target.current_status == ProfileStatus::Reconnecting {
+        ProfileStatus::Reconnecting
+    } else if let Some(exp) = target.expires_at_unix_ms {
+        if exp <= now_ms {
+            ProfileStatus::NeedsLogin
+        } else if exp.saturating_sub(now_ms) <= EXPIRING_WINDOW_MS {
+            ProfileStatus::Expiring
+        } else if target.has_credential || target.current_status == ProfileStatus::Fresh {
+            ProfileStatus::Fresh
+        } else {
+            ProfileStatus::NeedsLogin
+        }
+    } else if target.has_credential {
+        match target.current_status {
+            ProfileStatus::Unknown | ProfileStatus::NeedsLogin => ProfileStatus::Fresh,
+            other => other,
+        }
+    } else {
+        ProfileStatus::NeedsLogin
+    };
+    ProbeOutcome {
+        status,
+        expires_at_unix_ms: target.expires_at_unix_ms,
+    }
+}
+
+fn extract_login_credential(arguments: &mut Value) -> Result<Option<CredentialBlob>, AuthError> {
+    let Some(obj) = arguments.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw_val) = obj.remove("credential") else {
+        return Ok(None);
+    };
+    match raw_val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(CredentialBlob::from_utf8(s)?)),
+        _ => Err(AuthError::InvalidParams(
+            "credential must be a string".to_owned(),
+        )),
+    }
+}
+
 fn parse_args<T: serde::de::DeserializeOwned>(
     arguments: Value,
     action: &str,
@@ -1131,7 +1650,8 @@ fn parse_args<T: serde::de::DeserializeOwned>(
 }
 
 pub(crate) fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, AuthError> {
-    let val = serde_json::to_value(value).map_err(|err| AuthError::json("serialize result", err))?;
+    let val =
+        serde_json::to_value(value).map_err(|err| AuthError::json("serialize result", err))?;
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(AuthError::InvalidParams(

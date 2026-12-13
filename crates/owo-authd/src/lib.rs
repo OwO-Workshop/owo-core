@@ -16,21 +16,28 @@ pub const COMPONENT_MANIFEST_JSON: &str = include_str!("../owo-component.json");
 
 pub use daemon::AuthDaemon;
 pub use error::AuthError;
-pub use handoff::{HandoffPlanInput, render_handoff_markdown};
-pub use keychain::{CredentialBlob, KeychainBackend, KeychainRef, MacOsKeychainBackend, MemoryKeychainBackend};
+pub use handoff::{render_handoff_markdown, HandoffPlanInput};
+pub use keychain::{
+    CredentialBlob, KeychainBackend, KeychainItemAttributes, KeychainRef, MacOsKeychainBackend,
+    MemoryKeychainBackend, SEC_ATTR_ACCESSIBLE_WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+    SEC_CLASS_GENERIC_PASSWORD,
+};
 pub use model::{
-    ALL_PROVIDERS, AUTH_SERVICE_ID, AuthConfig, AuthProvider, HandoffRecord, HandoffStatus,
-    ProfileRecord, ProfileStatus, SessionRecord, SwitchResult, SwitchStatus, SwitchTier,
-    TunnelRecord, TunnelState, switch_tier_for_provider, validate_concrete_host_id,
-    validate_query_host_id, validate_slug,
+    switch_tier_for_provider, validate_concrete_host_id, validate_query_host_id, validate_slug,
+    AuthConfig, AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus,
+    SessionRecord, SwitchResult, SwitchStatus, SwitchTier, TunnelRecord, TunnelState,
+    ALL_PROVIDERS, AUTH_SERVICE_ID,
 };
 pub use secret_guard::{is_safe_keychain_segment, reject_raw_credentials, validate_keychain_uri};
 pub use service::{
-    AuthListResult, AuthService, ProfileView, ReconnectCompleteRequest, ReconnectFailRequest,
-    SwitchConfirmRequest, SwitchRequest, auth_ability_manifest, validate_component_manifest,
+    auth_ability_manifest, validate_component_manifest, AuthListResult, AuthService, LoginRequest,
+    LoginResult, LogoutRequest, LogoutResult, ProbeEntry, ProbeOutcome, ProbeRequest, ProbeResult,
+    ProbeRunner, ProbeTarget, ProfileView, ReconnectCompleteRequest, ReconnectFailRequest,
+    SwitchConfirmRequest, SwitchRequest,
 };
 pub use store::{
-    AUTHD_DB_FILENAME, AUTHD_DB_SCHEMA_VERSION, AuthStore, DB_VERSIONS_FILENAME, DbVersionRecord,
-    Migration, MigrationOutcome, UpsertProfileInput, apply_migrations, authd_db_migrations,
-    default_authd_db_path, lkg_path, pre_migration_backup_path, read_sqlite_header_user_version,
+    apply_migrations, authd_db_migrations, default_authd_db_path, lkg_path,
+    pre_migration_backup_path, read_sqlite_header_user_version, AuthStore, DbVersionRecord,
+    Migration, MigrationOutcome, UpsertProfileInput, AUTHD_DB_FILENAME, AUTHD_DB_SCHEMA_VERSION,
+    DB_VERSIONS_FILENAME,
 };
