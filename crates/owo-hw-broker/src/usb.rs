@@ -11,10 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use owo_ctl::{DrawCmd, PollInterest, wait_ready};
+use owo_ctl::{wait_ready, DrawCmd, PollInterest};
 use serde::{Deserialize, Serialize};
 
-use crate::cobs::{MAX_COBS_PACKET_BYTES, decode_draw_packet_cobs, encode_draw_batch_cobs};
+use crate::cobs::{decode_draw_packet_cobs, encode_draw_batch_cobs, MAX_COBS_PACKET_BYTES};
 use crate::error::HwError;
 
 /// Standalone `OwO Pad` RP2040 QMK/Vial USB Vendor ID (`CHARTER.md` §6).
@@ -58,6 +58,12 @@ pub const MAX_SETTLE_QUEUE_PACKETS: usize = 64;
 
 /// Maximum `POLLOUT` retries on non-blocking USB CDC `EAGAIN` before failing the write.
 const MAX_CDC_EAGAIN_RETRIES: usize = 10;
+
+/// Maximum queued Raw HID `0xFF60` input reports buffered from `IOHIDManager`.
+pub const MAX_HID_REPORT_QUEUE: usize = 128;
+
+/// Minimum interval between IOKit USB CDC (`VID 0x303A`) auto-open probes when disconnected.
+pub const USB_CDC_PROBE_INTERVAL_MS: u64 = 500;
 
 // ---------------------------------------------------------------------------
 // Actor 1: Standalone `OwO Pad` (`VID 0x1209`, Raw HID `0xFF60` + Heartbeat)
@@ -211,6 +217,8 @@ pub fn decode_pad_key_report(report: &[u8; RAW_HID_REPORT_LEN]) -> Result<PadKey
 pub trait PadTransport: Send {
     fn adapter_name(&self) -> &str;
     fn is_connected(&self) -> bool;
+    /// Polls underlying transport attach/detach state non-blockingly before heartbeats or reads.
+    fn poll_connection(&mut self) {}
     fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError>;
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError>;
     fn inject_key_report(&mut self, _report: [u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
@@ -220,19 +228,75 @@ pub trait PadTransport: Send {
     }
 }
 
-/// Adapter 1 real macOS USB HID transport for `OwO Pad` (`VID 0x1209`, Usage Page `0xFF60`).
+fn enqueue_hid_report(queue: &mut VecDeque<[u8; RAW_HID_REPORT_LEN]>, raw: &[u8]) -> bool {
+    let Some(report) = RealUsbPadTransport::normalize_input_report(raw) else {
+        return false;
+    };
+    if queue.len() >= MAX_HID_REPORT_QUEUE {
+        let _ = queue.pop_front();
+    }
+    queue.push_back(report);
+    true
+}
+
+/// Adapter 1 real macOS IOKit `IOHIDManager` USB HID transport for `OwO Pad`
+/// (`VID 0x1209`, Usage Page `0xFF60`).
 ///
-/// shortcut: stays cleanly disconnected until physical RP2040 `VID 0x1209` hardware is
-/// available for IOKit `IOHIDManager` bring-up; upgrade when physical `OwO Pad` units arrive.
-#[derive(Debug, Default)]
+/// Degrades cleanly to offline whenever no matching physical `OwO Pad` is attached or when
+/// running on non-macOS hosts.
 pub struct RealUsbPadTransport {
+    #[cfg(target_os = "macos")]
+    hid: Option<macos_iokit::MacOsHidManager>,
+    #[cfg(not(target_os = "macos"))]
     connected: bool,
 }
 
+impl std::fmt::Debug for RealUsbPadTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealUsbPadTransport")
+            .field("connected", &self.is_connected())
+            .finish()
+    }
+}
+
+impl Default for RealUsbPadTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RealUsbPadTransport {
+    /// Creates an Adapter 1 `OwO Pad` transport and opens a non-blocking macOS `IOHIDManager`
+    /// filtered to `VID 0x1209` + Usage Page `0xFF60`.
     #[must_use]
     pub fn new() -> Self {
-        Self { connected: false }
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                hid: macos_iokit::MacOsHidManager::open(USB_VID_OWO_PAD, RAW_HID_USAGE_PAGE),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self { connected: false }
+        }
+    }
+
+    /// Normalizes a raw HID input report buffer into a canonical 64-byte Raw HID `0xFF60` frame.
+    ///
+    /// Accepts exact 64-byte payloads and 65-byte payloads with a leading `0x00` report ID byte.
+    #[must_use]
+    pub fn normalize_input_report(raw: &[u8]) -> Option<[u8; RAW_HID_REPORT_LEN]> {
+        let payload = if raw.len() == RAW_HID_REPORT_LEN {
+            raw
+        } else if raw.len() == RAW_HID_REPORT_LEN + 1 && raw[0] == 0 {
+            &raw[1..]
+        } else {
+            return None;
+        };
+        let mut out = [0u8; RAW_HID_REPORT_LEN];
+        out.copy_from_slice(payload);
+        Some(out)
     }
 }
 
@@ -242,16 +306,41 @@ impl PadTransport for RealUsbPadTransport {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        #[cfg(target_os = "macos")]
+        {
+            self.hid
+                .as_ref()
+                .is_some_and(macos_iokit::MacOsHidManager::is_connected)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.connected
+        }
     }
 
-    fn write_heartbeat(&mut self, _report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+    fn poll_connection(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut hid) = self.hid {
+            hid.pump();
+        }
+    }
+
+    fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut hid) = self.hid {
+            return hid.write_output_report(report);
+        }
+        let _ = report;
         Err(HwError::DeviceOffline(
             "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
         ))
     }
 
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError> {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut hid) = self.hid {
+            return Ok(hid.read_report());
+        }
         Ok(None)
     }
 }
@@ -375,6 +464,7 @@ impl PadActor {
     /// Sends a Raw HID `0xFF60` heartbeat if connected and due (`>= 500 ms` since last beat),
     /// or marks `firmware_fallback_expected = true` whenever the pad is disconnected.
     pub fn tick_heartbeat(&mut self, now_mono_ms: u64) -> Result<bool, HwError> {
+        self.transport.poll_connection();
         if !self.transport.is_connected() {
             self.firmware_fallback_expected = true;
             return Ok(false);
@@ -485,18 +575,28 @@ fn mask_to_key_names(mask: u8) -> Vec<String> {
 pub trait TerminalTransport: Send {
     fn adapter_name(&self) -> &str;
     fn is_connected(&self) -> bool;
+    /// Polls transport connection health or probes for newly attached USB CDC hardware.
+    fn poll_connection(&mut self, _now_mono_ms: u64) {}
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError>;
+}
+
+/// Returns `true` when `errno` signals a USB CDC serial disconnect/hangup.
+const fn is_cdc_disconnect_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::ENXIO | libc::EIO | libc::ENODEV | libc::EBADF | libc::EPIPE | libc::ECONNRESET)
+    )
 }
 
 /// Real macOS POSIX USB CDC transport for `OwO Terminal` (`VID 0x303A`, `/dev/cu.usbmodem*`).
 ///
-/// shortcut: `/dev/cu.usbmodem*` path discovery does not yet filter by IOKit USB VID `0x303A`
-/// and is not auto-opened at startup; upgrade with IOKit `IOServiceGetMatchingServices` when
-/// physical ESP32-S3 `OwO Terminal` hardware arrives.
+/// Discovers `/dev/cu.usbmodem*` callout devices filtered to IOKit `idVendor == 0x303A`,
+/// auto-opens them on startup and reconnect probes, and degrades cleanly when absent.
 #[derive(Debug)]
 pub struct RealUsbTerminalTransport {
     device_path: Option<PathBuf>,
     fd: Option<OwnedFd>,
+    last_probe_mono_ms: Option<u64>,
 }
 
 impl Default for RealUsbTerminalTransport {
@@ -506,12 +606,27 @@ impl Default for RealUsbTerminalTransport {
 }
 
 impl RealUsbTerminalTransport {
+    /// Creates an Adapter 1 `OwO Terminal` transport and immediately probes IOKit for a matching
+    /// `VID 0x303A` `/dev/cu.usbmodem*` endpoint without touching unrelated serial devices.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut transport = Self {
             device_path: None,
             fd: None,
-        }
+            last_probe_mono_ms: None,
+        };
+        let _ = transport.probe_and_open();
+        transport
+    }
+
+    /// Returns `true` iff `path` is a macOS `/dev/cu.usbmodem*` callout device path.
+    #[must_use]
+    pub fn is_usbmodem_callout_path(path: &Path) -> bool {
+        path.parent() == Some(Path::new("/dev"))
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("cu.usbmodem"))
     }
 
     /// Scans `/dev` for macOS USB CDC serial endpoints (`cu.usbmodem*`) without opening them.
@@ -520,15 +635,57 @@ impl RealUsbTerminalTransport {
         let mut paths = Vec::new();
         if let Ok(entries) = fs::read_dir("/dev") {
             for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("cu.usbmodem") {
-                        paths.push(entry.path());
-                    }
+                let path = entry.path();
+                if Self::is_usbmodem_callout_path(&path) {
+                    paths.push(path);
                 }
             }
         }
         paths.sort();
         paths
+    }
+
+    /// Queries macOS IOKit `IOSerialBSDClient` entries whose ancestor USB device matches `vid`
+    /// (`idVendor == vid`) and whose `IOCalloutDevice` is a `/dev/cu.usbmodem*` path.
+    #[must_use]
+    pub fn discover_vid_usbmodem_paths(vid: u16) -> Vec<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_iokit::discover_serial_callout_paths_for_vid(vid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = vid;
+            Vec::new()
+        }
+    }
+
+    /// Probes IOKit for `VID 0x303A` `/dev/cu.usbmodem*` endpoints and opens the first available
+    /// TTY if not already connected.
+    pub fn probe_and_open(&mut self) -> bool {
+        self.probe_and_open_with(|| Self::discover_vid_usbmodem_paths(USB_VID_OWO_TERMINAL))
+    }
+
+    /// Probes candidate serial paths from `discover` and opens the first valid TTY.
+    pub fn probe_and_open_with<F>(&mut self, discover: F) -> bool
+    where
+        F: FnOnce() -> Vec<PathBuf>,
+    {
+        if self.fd.is_some() {
+            return true;
+        }
+        for path in discover() {
+            if self.open_serial_path(&path).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Closes any open serial file descriptor and clears the tracked device path.
+    pub fn disconnect(&mut self) {
+        self.fd = None;
+        self.device_path = None;
     }
 
     /// Opens a USB CDC serial TTY with `O_RDWR | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`
@@ -586,6 +743,36 @@ impl TerminalTransport for RealUsbTerminalTransport {
         self.fd.is_some()
     }
 
+    fn poll_connection(&mut self, now_mono_ms: u64) {
+        if let Some(ref fd) = self.fd {
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid 1-element `pollfd` array; timeout `0` is non-blocking.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+            let hung_up =
+                rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: `tcgetattr` probes live TTY health (`ENXIO`/`EIO` on USB CDC unplug).
+            let tty_gone = unsafe { libc::tcgetattr(fd.as_raw_fd(), &raw mut tio) } != 0
+                && is_cdc_disconnect_errno(io::Error::last_os_error().raw_os_error());
+            if hung_up || tty_gone {
+                self.disconnect();
+            }
+        }
+        if self.fd.is_none() {
+            let probe_due = self
+                .last_probe_mono_ms
+                .is_none_or(|prev| now_mono_ms.saturating_sub(prev) >= USB_CDC_PROBE_INTERVAL_MS);
+            if probe_due {
+                self.last_probe_mono_ms = Some(now_mono_ms);
+                let _ = self.probe_and_open();
+            }
+        }
+    }
+
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError> {
         if packet.len() >= MAX_COBS_PACKET_BYTES {
             return Err(HwError::PacketTooLarge {
@@ -593,7 +780,7 @@ impl TerminalTransport for RealUsbTerminalTransport {
                 limit: MAX_COBS_PACKET_BYTES - 1,
             });
         }
-        let Some(ref fd) = self.fd else {
+        let Some(raw_fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
             return Err(HwError::DeviceOffline(
                 "physical OwO Terminal (VID 0x303A) is not attached".into(),
             ));
@@ -601,10 +788,10 @@ impl TerminalTransport for RealUsbTerminalTransport {
         let mut written = 0usize;
         let mut eagain_retries = 0usize;
         while written < packet.len() {
-            // SAFETY: `fd` is valid and `packet[written..]` is readable.
+            // SAFETY: `raw_fd` is owned by `self.fd` for this call and `packet[written..]` is readable.
             let rc = unsafe {
                 libc::write(
-                    fd.as_raw_fd(),
+                    raw_fd,
                     packet[written..].as_ptr().cast::<libc::c_void>(),
                     packet.len() - written,
                 )
@@ -614,17 +801,27 @@ impl TerminalTransport for RealUsbTerminalTransport {
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                if err.kind() == io::ErrorKind::WouldBlock && eagain_retries < MAX_CDC_EAGAIN_RETRIES
+                if err.kind() == io::ErrorKind::WouldBlock
+                    && eagain_retries < MAX_CDC_EAGAIN_RETRIES
                 {
                     eagain_retries += 1;
-                    let ready = wait_ready(
-                        fd.as_raw_fd(),
-                        PollInterest::Writable,
-                        Duration::from_millis(50),
-                    )?;
+                    let ready =
+                        wait_ready(raw_fd, PollInterest::Writable, Duration::from_millis(50))?;
+                    if ready.hangup {
+                        self.disconnect();
+                        return Err(HwError::DeviceOffline(
+                            "physical OwO Terminal (VID 0x303A) disconnected during write".into(),
+                        ));
+                    }
                     if ready.writable {
                         continue;
                     }
+                }
+                if is_cdc_disconnect_errno(err.raw_os_error()) {
+                    self.disconnect();
+                    return Err(HwError::DeviceOffline(format!(
+                        "physical OwO Terminal (VID 0x303A) disconnected: {err}"
+                    )));
                 }
                 return Err(HwError::Io(err));
             }
@@ -748,14 +945,41 @@ impl TerminalActor {
         self.packets_sent
     }
 
+    /// Polls transport connection health / auto-open and re-arms the mandatory `250 ms`
+    /// USB settle window whenever connection transitions `false -> true`.
+    ///
+    /// Returns `true` when the terminal connection state changed.
+    pub fn sync_connection(&mut self, now_mono_ms: u64) -> bool {
+        self.transport.poll_connection(now_mono_ms);
+        let now_connected = self.transport.is_connected();
+        match (self.connected_at_ms.is_some(), now_connected) {
+            (false, true) => {
+                self.connected_at_ms = Some(now_mono_ms);
+                self.last_frame_tx_ms = None;
+                true
+            }
+            (true, false) => {
+                self.connected_at_ms = None;
+                self.pending_settle_packets.clear();
+                self.last_frame_tx_ms = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Flushes any COBS packets deferred during the `250 ms` settle window once settled.
     pub fn flush_settled(&mut self, now_mono_ms: u64) -> Result<usize, HwError> {
+        let _ = self.sync_connection(now_mono_ms);
         if !self.is_settled(now_mono_ms) {
             return Ok(0);
         }
         let mut flushed = 0usize;
         while let Some(pkt) = self.pending_settle_packets.pop_front() {
-            self.transport.write_cobs_packet(&pkt)?;
+            if let Err(err) = self.transport.write_cobs_packet(&pkt) {
+                let _ = self.sync_connection(now_mono_ms);
+                return Err(err);
+            }
             self.packets_sent = self.packets_sent.saturating_add(1);
             flushed += 1;
         }
@@ -782,6 +1006,7 @@ impl TerminalActor {
         packets: Vec<Vec<u8>>,
         now_mono_ms: u64,
     ) -> Result<TerminalSubmitOutcome, HwError> {
+        let _ = self.sync_connection(now_mono_ms);
         let packets_encoded = packets.len();
         let bytes_encoded: usize = packets.iter().map(Vec::len).sum();
 
@@ -825,7 +1050,10 @@ impl TerminalActor {
         let flushed = self.flush_settled(now_mono_ms)?;
         let mut sent_now = flushed;
         for pkt in packets {
-            self.transport.write_cobs_packet(&pkt)?;
+            if let Err(err) = self.transport.write_cobs_packet(&pkt) {
+                let _ = self.sync_connection(now_mono_ms);
+                return Err(err);
+            }
             self.packets_sent = self.packets_sent.saturating_add(1);
             sent_now += 1;
         }
@@ -840,6 +1068,608 @@ impl TerminalActor {
             settle_remaining_ms: 0,
             frame_paced,
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_iokit {
+    use std::collections::VecDeque;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::path::{Path, PathBuf};
+    use std::ptr::{self, NonNull};
+
+    use super::{enqueue_hid_report, RealUsbTerminalTransport, RAW_HID_REPORT_LEN};
+    use crate::error::HwError;
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const CF_NUMBER_SINT32_TYPE: isize = 3;
+    const CF_NUMBER_SINT64_TYPE: isize = 4;
+    const IO_MAIN_PORT_DEFAULT: u32 = 0;
+    const IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 0x0001;
+    const IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0002;
+    const IO_HID_REPORT_TYPE_INPUT: i32 = 0;
+    const IO_HID_REPORT_TYPE_OUTPUT: i32 = 1;
+
+    type IoHidDeviceCallback = unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void);
+    type IoHidReportCallback =
+        unsafe extern "C" fn(*mut c_void, i32, *mut c_void, i32, u32, *mut u8, isize);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFDictionaryCreateMutable(
+            allocator: *const c_void,
+            capacity: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *mut c_void;
+        fn CFDictionarySetValue(the_dict: *mut c_void, key: *const c_void, value: *const c_void);
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOHIDManagerCreate(allocator: *const c_void, options: u32) -> *mut c_void;
+        fn IOHIDManagerOpen(manager: *mut c_void, options: u32) -> i32;
+        fn IOHIDManagerClose(manager: *mut c_void, options: u32) -> i32;
+        fn IOHIDManagerSetDeviceMatching(manager: *mut c_void, matching: *const c_void);
+        fn IOHIDManagerScheduleWithRunLoop(
+            manager: *mut c_void,
+            run_loop: *mut c_void,
+            run_loop_mode: *const c_void,
+        );
+        fn IOHIDManagerUnscheduleFromRunLoop(
+            manager: *mut c_void,
+            run_loop: *mut c_void,
+            run_loop_mode: *const c_void,
+        );
+        fn IOHIDManagerRegisterDeviceMatchingCallback(
+            manager: *mut c_void,
+            callback: Option<IoHidDeviceCallback>,
+            context: *mut c_void,
+        );
+        fn IOHIDManagerRegisterDeviceRemovalCallback(
+            manager: *mut c_void,
+            callback: Option<IoHidDeviceCallback>,
+            context: *mut c_void,
+        );
+        fn IOHIDManagerRegisterInputReportCallback(
+            manager: *mut c_void,
+            callback: Option<IoHidReportCallback>,
+            context: *mut c_void,
+        );
+        fn IOHIDDeviceSetReport(
+            device: *mut c_void,
+            report_type: i32,
+            report_id: isize,
+            report: *const u8,
+            report_length: isize,
+        ) -> i32;
+
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(
+            main_port: u32,
+            matching: *mut c_void,
+            existing: *mut u32,
+        ) -> i32;
+        fn IOIteratorNext(iterator: u32) -> u32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IORegistryEntrySearchCFProperty(
+            entry: u32,
+            plane: *const c_char,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+
+    struct CfRef(NonNull<c_void>);
+
+    impl CfRef {
+        fn new(ptr: *const c_void) -> Option<Self> {
+            NonNull::new(ptr.cast_mut()).map(Self)
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.0.as_ptr().cast_const()
+        }
+
+        fn as_mut_ptr(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+    }
+
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned CoreFoundation object reference.
+            unsafe { CFRelease(self.as_ptr()) };
+        }
+    }
+
+    struct IoObject(u32);
+
+    impl IoObject {
+        fn new(handle: u32) -> Option<Self> {
+            (handle != 0).then_some(Self(handle))
+        }
+    }
+
+    impl Drop for IoObject {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live non-zero `io_object_t` handle owned by this guard.
+            let _ = unsafe { IOObjectRelease(self.0) };
+        }
+    }
+
+    fn cf_string(cstr: &CStr) -> Option<CfRef> {
+        // SAFETY: `cstr` is NUL-terminated UTF-8; `ptr::null()` selects `kCFAllocatorDefault`.
+        let ptr = unsafe {
+            CFStringCreateWithCString(ptr::null(), cstr.as_ptr(), CF_STRING_ENCODING_UTF8)
+        };
+        CfRef::new(ptr)
+    }
+
+    fn cf_number_i32(value: i32) -> Option<CfRef> {
+        // SAFETY: `value` is a valid stack `i32` matching `CF_NUMBER_SINT32_TYPE`.
+        let ptr = unsafe {
+            CFNumberCreate(
+                ptr::null(),
+                CF_NUMBER_SINT32_TYPE,
+                (&raw const value).cast::<c_void>(),
+            )
+        };
+        CfRef::new(ptr)
+    }
+
+    fn cf_string_to_rust(cf: &CfRef) -> Option<String> {
+        // SAFETY: `cf.as_ptr()` is a valid CoreFoundation object.
+        if unsafe { CFGetTypeID(cf.as_ptr()) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0 as c_char; 512];
+        // SAFETY: `cf` is verified to be a `CFString` and `buf` is writable for `buf.len()` bytes.
+        let ok = unsafe {
+            CFStringGetCString(
+                cf.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` writes a NUL-terminated UTF-8 string on success.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+
+    fn cf_number_to_i64(cf: &CfRef) -> Option<i64> {
+        // SAFETY: `cf.as_ptr()` is a valid CoreFoundation object.
+        if unsafe { CFGetTypeID(cf.as_ptr()) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut out: i64 = 0;
+        // SAFETY: `cf` is verified to be a `CFNumber` and `out` matches `CF_NUMBER_SINT64_TYPE`.
+        let ok = unsafe {
+            CFNumberGetValue(
+                cf.as_ptr(),
+                CF_NUMBER_SINT64_TYPE,
+                (&raw mut out).cast::<c_void>(),
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
+    #[derive(Default)]
+    struct HidCallbackState {
+        active_device: Option<NonNull<c_void>>,
+        inbound_reports: VecDeque<[u8; RAW_HID_REPORT_LEN]>,
+    }
+
+    impl HidCallbackState {
+        fn clear_active_device(&mut self) {
+            if let Some(dev) = self.active_device.take() {
+                // SAFETY: `dev` was retained via `CFRetain` when stored.
+                unsafe { CFRelease(dev.as_ptr().cast_const()) };
+            }
+        }
+    }
+
+    unsafe extern "C" fn hid_device_matching_cb(
+        context: *mut c_void,
+        result: i32,
+        _sender: *mut c_void,
+        device: *mut c_void,
+    ) {
+        if result != 0 || context.is_null() {
+            return;
+        }
+        let Some(dev_nn) = NonNull::new(device) else {
+            return;
+        };
+        // SAFETY: `context` points to `HidCallbackState` which outlives all registered callbacks.
+        let state = unsafe { &mut *context.cast::<HidCallbackState>() };
+        if state.active_device == Some(dev_nn) {
+            return;
+        }
+        state.clear_active_device();
+        // SAFETY: Retaining `IOHIDDeviceRef` keeps it valid until removal or `Drop`.
+        let _ = unsafe { CFRetain(dev_nn.as_ptr().cast_const()) };
+        state.active_device = Some(dev_nn);
+    }
+
+    unsafe extern "C" fn hid_device_removal_cb(
+        context: *mut c_void,
+        _result: i32,
+        _sender: *mut c_void,
+        device: *mut c_void,
+    ) {
+        if context.is_null() {
+            return;
+        }
+        let Some(dev_nn) = NonNull::new(device) else {
+            return;
+        };
+        // SAFETY: `context` points to `HidCallbackState` which outlives all registered callbacks.
+        let state = unsafe { &mut *context.cast::<HidCallbackState>() };
+        if state.active_device == Some(dev_nn) {
+            state.clear_active_device();
+        }
+    }
+
+    unsafe extern "C" fn hid_input_report_cb(
+        context: *mut c_void,
+        result: i32,
+        _sender: *mut c_void,
+        report_type: i32,
+        _report_id: u32,
+        report: *mut u8,
+        report_length: isize,
+    ) {
+        if result != 0
+            || report_type != IO_HID_REPORT_TYPE_INPUT
+            || context.is_null()
+            || report.is_null()
+            || report_length <= 0
+        {
+            return;
+        }
+        let Ok(len) = usize::try_from(report_length) else {
+            return;
+        };
+        if len > RAW_HID_REPORT_LEN + 1 {
+            return;
+        }
+        // SAFETY: `report` is non-null and valid for `len` bytes during the callback.
+        let raw = unsafe { std::slice::from_raw_parts(report.cast_const(), len) };
+        // SAFETY: `context` points to `HidCallbackState` which outlives all registered callbacks.
+        let state = unsafe { &mut *context.cast::<HidCallbackState>() };
+        let _ = enqueue_hid_report(&mut state.inbound_reports, raw);
+    }
+
+    /// Owns an `IOHIDManagerRef` scheduled exclusively on a private `CFRunLoopMode` so callbacks
+    /// run strictly synchronously inside `&mut self` calls and never interfere with default modes.
+    pub(super) struct MacOsHidManager {
+        manager: NonNull<c_void>,
+        run_loop_mode: CfRef,
+        scheduled_run_loop: Option<NonNull<c_void>>,
+        state: NonNull<HidCallbackState>,
+    }
+
+    // SAFETY: `MacOsHidManager` is exclusively owned, schedules callbacks ONLY on its private
+    // `run_loop_mode` (never `kCFRunLoopDefaultMode`), and reschedules onto the current thread's
+    // `CFRunLoop` before pumping inside `&mut self` methods. Thus no concurrent access to `state`
+    // or the manager can occur across threads.
+    unsafe impl Send for MacOsHidManager {}
+
+    impl MacOsHidManager {
+        pub(super) fn open(vid: u16, usage_page: u16) -> Option<Self> {
+            // Prepare CoreFoundation objects first so early `?` returns never leak `manager`.
+            let run_loop_mode = cf_string(c"com.owo.hw-broker.hid")?;
+            let vid_key = cf_string(c"VendorID")?;
+            let vid_val = cf_number_i32(i32::from(vid))?;
+            let up_key = cf_string(c"PrimaryUsagePage")?;
+            let up_val = cf_number_i32(i32::from(usage_page))?;
+            // SAFETY: Standard CoreFoundation dictionary creation with standard CF callbacks.
+            let matching_raw = unsafe {
+                CFDictionaryCreateMutable(
+                    ptr::null(),
+                    2,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                )
+            };
+            let matching = CfRef::new(matching_raw.cast_const())?;
+            // SAFETY: All keys and values are live CoreFoundation objects retained by `matching`.
+            unsafe {
+                CFDictionarySetValue(matching.as_mut_ptr(), vid_key.as_ptr(), vid_val.as_ptr());
+                CFDictionarySetValue(matching.as_mut_ptr(), up_key.as_ptr(), up_val.as_ptr());
+            }
+
+            // SAFETY: `ptr::null()` selects `kCFAllocatorDefault`; `0` = `kIOHIDOptionsTypeNone`.
+            let manager = NonNull::new(unsafe { IOHIDManagerCreate(ptr::null(), 0) })?;
+            // SAFETY: `manager` and `matching` are live CoreFoundation objects.
+            unsafe { IOHIDManagerSetDeviceMatching(manager.as_ptr(), matching.as_ptr()) };
+
+            let state_ptr = Box::into_raw(Box::new(HidCallbackState::default()));
+            let Some(state) = NonNull::new(state_ptr) else {
+                // SAFETY: `manager` was created by `IOHIDManagerCreate`.
+                unsafe { CFRelease(manager.as_ptr().cast_const()) };
+                return None;
+            };
+
+            let mut this = Self {
+                manager,
+                run_loop_mode,
+                scheduled_run_loop: None,
+                state,
+            };
+
+            // SAFETY: `this.state` stays at a fixed heap address until `Drop` unregisters and closes.
+            unsafe {
+                IOHIDManagerRegisterDeviceMatchingCallback(
+                    this.manager.as_ptr(),
+                    Some(hid_device_matching_cb),
+                    this.state.as_ptr().cast::<c_void>(),
+                );
+                IOHIDManagerRegisterDeviceRemovalCallback(
+                    this.manager.as_ptr(),
+                    Some(hid_device_removal_cb),
+                    this.state.as_ptr().cast::<c_void>(),
+                );
+                IOHIDManagerRegisterInputReportCallback(
+                    this.manager.as_ptr(),
+                    Some(hid_input_report_cb),
+                    this.state.as_ptr().cast::<c_void>(),
+                );
+            }
+
+            this.ensure_scheduled_on_current_thread();
+
+            // SAFETY: `this.manager` is configured and scheduled; `0` = non-exclusive open.
+            let kr = unsafe { IOHIDManagerOpen(this.manager.as_ptr(), 0) };
+            if kr != 0 {
+                // `Drop` cleans up callbacks, run loop scheduling, manager, and `state`.
+                return None;
+            }
+
+            this.pump();
+            Some(this)
+        }
+
+        fn ensure_scheduled_on_current_thread(&mut self) {
+            // SAFETY: Returns the current thread's `CFRunLoopRef`.
+            let Some(current_rl) = NonNull::new(unsafe { CFRunLoopGetCurrent() }) else {
+                return;
+            };
+            if self.scheduled_run_loop == Some(current_rl) {
+                return;
+            }
+            if let Some(old_rl) = self.scheduled_run_loop.take() {
+                // SAFETY: Unschedules from the previously retained run loop before releasing it.
+                unsafe {
+                    IOHIDManagerUnscheduleFromRunLoop(
+                        self.manager.as_ptr(),
+                        old_rl.as_ptr(),
+                        self.run_loop_mode.as_ptr(),
+                    );
+                    CFRelease(old_rl.as_ptr().cast_const());
+                }
+            }
+            // SAFETY: Retains `current_rl` while scheduled so `Drop` can safely unschedule from it.
+            unsafe {
+                let _ = CFRetain(current_rl.as_ptr().cast_const());
+                IOHIDManagerScheduleWithRunLoop(
+                    self.manager.as_ptr(),
+                    current_rl.as_ptr(),
+                    self.run_loop_mode.as_ptr(),
+                );
+            }
+            self.scheduled_run_loop = Some(current_rl);
+        }
+
+        pub(super) fn pump(&mut self) {
+            self.ensure_scheduled_on_current_thread();
+            // SAFETY: Runs only our private mode non-blockingly (`0.0` seconds) on current thread.
+            let _ = unsafe { CFRunLoopRunInMode(self.run_loop_mode.as_ptr(), 0.0, 0) };
+        }
+
+        pub(super) fn is_connected(&self) -> bool {
+            // SAFETY: Callbacks only run during `&mut self` calls on our private run loop mode,
+            // so reading `state` under `&self` is free of data races.
+            unsafe { (*self.state.as_ptr()).active_device.is_some() }
+        }
+
+        pub(super) fn write_output_report(
+            &mut self,
+            report: &[u8; RAW_HID_REPORT_LEN],
+        ) -> Result<(), HwError> {
+            self.pump();
+            // SAFETY: Exclusive `&mut self` access to `state`.
+            let active_dev = unsafe { (*self.state.as_ptr()).active_device };
+            let Some(dev) = active_dev else {
+                return Err(HwError::DeviceOffline(
+                    "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
+                ));
+            };
+            // SAFETY: `dev` is a retained `IOHIDDeviceRef`; `report` is readable for 64 bytes.
+            let kr = unsafe {
+                IOHIDDeviceSetReport(
+                    dev.as_ptr(),
+                    IO_HID_REPORT_TYPE_OUTPUT,
+                    0,
+                    report.as_ptr(),
+                    report.len() as isize,
+                )
+            };
+            if kr == 0 {
+                Ok(())
+            } else {
+                // Clear stale device reference on I/O failure so the next attach callback rebinds cleanly.
+                // SAFETY: Exclusive `&mut self` access to `state`.
+                unsafe { (*self.state.as_ptr()).clear_active_device() };
+                Err(HwError::DeviceOffline(format!(
+                    "physical OwO Pad HID output report failed (IOReturn 0x{:08X})",
+                    kr as u32
+                )))
+            }
+        }
+
+        pub(super) fn read_report(&mut self) -> Option<[u8; RAW_HID_REPORT_LEN]> {
+            self.pump();
+            // SAFETY: Exclusive `&mut self` access to `state`.
+            unsafe { (*self.state.as_ptr()).inbound_reports.pop_front() }
+        }
+    }
+
+    impl Drop for MacOsHidManager {
+        fn drop(&mut self) {
+            // SAFETY: Unregister all callbacks, unschedule from the exact retained run loop,
+            // close and release `IOHIDManagerRef`, then release retained device & box `state`.
+            unsafe {
+                IOHIDManagerRegisterDeviceMatchingCallback(
+                    self.manager.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                );
+                IOHIDManagerRegisterDeviceRemovalCallback(
+                    self.manager.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                );
+                IOHIDManagerRegisterInputReportCallback(
+                    self.manager.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                );
+                if let Some(rl) = self.scheduled_run_loop.take() {
+                    IOHIDManagerUnscheduleFromRunLoop(
+                        self.manager.as_ptr(),
+                        rl.as_ptr(),
+                        self.run_loop_mode.as_ptr(),
+                    );
+                    CFRelease(rl.as_ptr().cast_const());
+                }
+                let _ = IOHIDManagerClose(self.manager.as_ptr(), 0);
+                CFRelease(self.manager.as_ptr().cast_const());
+
+                let mut boxed_state = Box::from_raw(self.state.as_ptr());
+                boxed_state.clear_active_device();
+            }
+        }
+    }
+
+    /// Queries macOS IOKit `IOSerialBSDClient` registry entries and returns sorted
+    /// `/dev/cu.usbmodem*` callout paths whose parent USB device matches `target_vid`.
+    pub(super) fn discover_serial_callout_paths_for_vid(target_vid: u16) -> Vec<PathBuf> {
+        let Some(callout_key) = cf_string(c"IOCalloutDevice") else {
+            return Vec::new();
+        };
+        let Some(vid_key) = cf_string(c"idVendor") else {
+            return Vec::new();
+        };
+
+        // SAFETY: `IOServiceMatching` returns a newly created dictionary consumed by
+        // `IOServiceGetMatchingServices` even on error.
+        let matching = unsafe { IOServiceMatching(c"IOSerialBSDClient".as_ptr()) };
+        if matching.is_null() {
+            return Vec::new();
+        }
+
+        let mut iter_raw: u32 = 0;
+        // SAFETY: `matching` is consumed by `IOServiceGetMatchingServices`; `iter_raw` receives iterator.
+        let kr = unsafe {
+            IOServiceGetMatchingServices(IO_MAIN_PORT_DEFAULT, matching, &raw mut iter_raw)
+        };
+        if kr != 0 {
+            return Vec::new();
+        }
+        let Some(iter) = IoObject::new(iter_raw) else {
+            return Vec::new();
+        };
+
+        let mut paths = Vec::new();
+        loop {
+            // SAFETY: `iter.0` is a live `io_iterator_t`.
+            let next_raw = unsafe { IOIteratorNext(iter.0) };
+            let Some(service) = IoObject::new(next_raw) else {
+                break;
+            };
+
+            // SAFETY: `service.0` is a live `io_registry_entry_t`; returned CFRef is owned by us.
+            let callout_prop = unsafe {
+                IORegistryEntryCreateCFProperty(service.0, callout_key.as_ptr(), ptr::null(), 0)
+            };
+            let Some(callout_cf) = CfRef::new(callout_prop) else {
+                continue;
+            };
+            let Some(callout_str) = cf_string_to_rust(&callout_cf) else {
+                continue;
+            };
+            let path = Path::new(&callout_str);
+            if !RealUsbTerminalTransport::is_usbmodem_callout_path(path) {
+                continue;
+            }
+
+            // Walk parent entries in `IOService` plane to locate USB device `idVendor`.
+            // SAFETY: `service.0` is live; returned CFRef (if non-null) is owned by us.
+            let vid_prop = unsafe {
+                IORegistryEntrySearchCFProperty(
+                    service.0,
+                    c"IOService".as_ptr(),
+                    vid_key.as_ptr(),
+                    ptr::null(),
+                    IO_REGISTRY_ITERATE_RECURSIVELY | IO_REGISTRY_ITERATE_PARENTS,
+                )
+            };
+            let Some(vid_cf) = CfRef::new(vid_prop) else {
+                continue;
+            };
+            if cf_number_to_i64(&vid_cf) == Some(i64::from(target_vid)) {
+                paths.push(path.to_path_buf());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
     }
 }
 
@@ -862,13 +1692,46 @@ mod tests {
         let mut transport = RealUsbTerminalTransport {
             device_path: None,
             fd: Some(writer),
+            last_probe_mono_ms: None,
         };
-        let packets = encode_draw_batch_cobs(&[DrawCmd::Clear { color_rgb565: 0x07E0 }, DrawCmd::Present])?;
+        let packets = encode_draw_batch_cobs(&[
+            DrawCmd::Clear {
+                color_rgb565: 0x07E0,
+            },
+            DrawCmd::Present,
+        ])?;
         transport.write_cobs_packet(&packets[0])?;
 
         let mut received = vec![0u8; packets[0].len()];
         reader.read_exact(&mut received)?;
         assert_eq!(received, packets[0]);
+
+        // Closing the peer triggers disconnect errno (`EPIPE`) -> clears `fd` & returns `DeviceOffline`.
+        drop(reader);
+        assert!(matches!(
+            transport.write_cobs_packet(&packets[0]),
+            Err(HwError::DeviceOffline(_))
+        ));
+        assert!(!transport.is_connected());
+        Ok(())
+    }
+
+    #[test]
+    fn enqueue_hid_report_bounds_queue_and_preserves_latest_reports() -> Result<(), HwError> {
+        let mut queue = VecDeque::new();
+        for seq in 0..(MAX_HID_REPORT_QUEUE + 5) {
+            let key = PadKey::from_index((seq % 3) as u8).unwrap_or(PadKey::K1);
+            let mut report = encode_pad_key_report(key, true, key.bit(), false);
+            report[63] = seq as u8;
+            assert!(enqueue_hid_report(&mut queue, &report));
+        }
+        assert_eq!(queue.len(), MAX_HID_REPORT_QUEUE);
+        let oldest = queue
+            .front()
+            .ok_or_else(|| HwError::InvalidParams("queue unexpectedly empty".into()))?;
+        assert_eq!(oldest[63], 5);
+        assert!(!enqueue_hid_report(&mut queue, &[0u8; 4]));
+        assert_eq!(queue.len(), MAX_HID_REPORT_QUEUE);
         Ok(())
     }
 }

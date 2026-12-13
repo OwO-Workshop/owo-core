@@ -165,11 +165,23 @@ pub struct InjectOutcome {
     pub end_clock_ms: u64,
 }
 
-/// Optional parameters for `hw.sim` (`owo hw sim [--launch]`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+const fn default_sim_launch() -> bool {
+    true
+}
+
+/// Optional parameters for `hw.sim` (`owo hw sim [--launch=false]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimRequestParams {
-    #[serde(default)]
+    #[serde(default = "default_sim_launch")]
     pub launch: bool,
+}
+
+impl Default for SimRequestParams {
+    fn default() -> Self {
+        Self {
+            launch: default_sim_launch(),
+        }
+    }
 }
 
 /// Result of `hw.sim` status/launch RPC (`owo hw sim`).
@@ -289,7 +301,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "sim",
-                "Inspect or launch the live 600x450 virtual hardware simulator window.",
+                "Launch or inspect the live 600x450 virtual hardware simulator window (defaults to launch=true; pass --launch=false for status only).",
                 RiskTier::Write,
                 true,
             ),
@@ -550,8 +562,22 @@ impl HwBroker {
             state_dirty = true;
         }
 
-        // 3. Flush settled terminal queue & update idle ±2px/60s burn-in shift.
-        let _ = self.terminal.flush_settled(now)?;
+        // 3. Probe/sync USB CDC terminal connection (auto-open & 250 ms settle re-arm),
+        //    flush settled terminal queue, and update idle ±2px/60s burn-in shift.
+        if self.terminal.sync_connection(now) {
+            state_dirty = true;
+            if self.adapter_mode == AdapterMode::RealUsb && self.terminal.is_connected() {
+                self.leases.set_display_awake(true);
+            }
+        }
+        if let Err(err) = self.terminal.flush_settled(now) {
+            if matches!(err, HwError::DeviceOffline(_)) {
+                let _ = self.terminal.sync_connection(now);
+                state_dirty = true;
+            } else {
+                return Err(err);
+            }
+        }
         let idle_ms = now.saturating_sub(self.last_draw_mono_ms);
         self.leases.update_active_burn_in_shift(idle_ms);
 
