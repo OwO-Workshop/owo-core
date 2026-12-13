@@ -480,15 +480,21 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     )?;
     assert!(!shell.settings().is_open);
 
-    // 7. Left-rail session switching via Cmd+2 isolates per-session terminals; Cmd+1 restores
-    //    mux-dev's 48-line scrollback cleanly and scrolls via InjectEvent::Scroll.
+    // 7. Left-rail session switching isolates per-session terminals; returning to mux-dev
+    //    restores its 48-line scrollback cleanly and scrolls via InjectEvent::Scroll.
     let first_id = shell.left_rail().sessions()[0].id.clone();
     let second_id = shell.left_rail().sessions()[1].id.clone();
-    let _ = shell.inject_batch(&batch(vec![key_tap("2", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(
+        &batch(vec![click_target(&format!("session_tile_{second_id}"))]),
+        &clock,
+    )?;
     assert_eq!(shell.left_rail().active_session_id(), second_id);
     assert_eq!(shell.terminal().session_id(), second_id);
 
-    let _ = shell.inject_batch(&batch(vec![key_tap("1", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(
+        &batch(vec![click_target(&format!("session_tile_{first_id}"))]),
+        &clock,
+    )?;
     assert_eq!(shell.left_rail().active_session_id(), first_id);
     assert_eq!(shell.terminal().session_id(), first_id);
 
@@ -1010,7 +1016,7 @@ fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> 
     assert_eq!(shell.left_rail().sessions().len(), count0 + 1);
     assert!(!shell.has_pending_chords());
 
-    // 3. Cmd+ArrowLeft/Right sets keyboard panel focus ring; mouse click clears it!
+    // 3. First Cmd+Arrow enters LeftRail; Cmd+ArrowLeft/Right x2 switches panels; mouse click clears it!
     let _ = shell.inject_batch(&batch(vec![key_tap("arrowleft", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
     let (focus_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -1019,10 +1025,12 @@ fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> 
         .iter()
         .any(|q| q.id == "panel_focus_ring_top"));
 
-    let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.focused_panel(), Some(PanelFocus::Center));
-    let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 1)]), &clock)?;
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 2)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("arrowleft", &["cmd"], 2)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
 
     // Clicking any non-popover target clears focus ring AND dismisses open Auth / Palette popovers!
     let _ = shell.inject_batch(&batch(vec![click_target("top_bar_auth")]), &clock)?;
@@ -1636,10 +1644,10 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
 
-    // 1. Primary panels: Cmd+Right opens closed RightPanel, Cmd+Down steps ticket focus ring,
+    // 1. Primary panels: Cmd+Right x2 opens closed RightPanel, Cmd+Down steps ticket focus ring,
     //    Enter opens Ticket Detail Modal, Cmd+Arrow cycles tickets, Enter closes.
     shell.right_panel_mut().is_open = false;
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
     assert!(shell.right_panel().is_open);
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
     assert_eq!(shell.right_panel().focused_item_idx, Some(0));
@@ -1676,26 +1684,27 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     assert!(!shell.terminal().composer_draft().is_empty());
     assert_eq!(shell.focused_panel(), None);
 
-    // Re-focus RightPanel and test Cmd+ArrowRight x2 -> Files, Enter toggles preview, Cmd+ArrowLeft x2 -> Speak.
+    // Re-focus RightPanel via Cmd+ArrowRight x2 and test single Cmd+ArrowRight -> Files,
+    // Enter toggles preview, single Cmd+ArrowLeft -> Speak.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
     clock.sleep(Duration::from_millis(500));
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
-    clock.sleep(Duration::from_millis(500));
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
     let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
     assert_eq!(shell.right_panel().preview_artifact_idx, Some(0));
 
     clock.sleep(Duration::from_millis(500));
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 2)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
 
-    // 3. Left Rail: Cmd+Down focuses LeftRail & cycles session, double-tap Left toggles folder collapse, Enter focuses Center.
+    // 3. Left Rail: Cmd+ArrowLeft x2 switches to LeftRail, Cmd+Down cycles session,
+    //    double-tap plain Left toggles folder collapse, Enter focuses Center.
     clock.sleep(Duration::from_millis(500));
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
-    clock.sleep(Duration::from_millis(500));
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 2)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
     let before_sid = shell.left_rail().active_session_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
@@ -3805,8 +3814,8 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
     // 2. Center Terminal focus (focused_panel == Some(PanelFocus::Center)): never deletes; forwards 0x1b.
     let _ = shell.inject_batch(
         &batch(vec![
-            key_tap("ArrowLeft", &["cmd"], 1),
-            key_tap("ArrowRight", &["cmd"], 1),
+            key_tap("ArrowRight", &["cmd"], 2),
+            key_tap("b", &["cmd"], 1),
         ]),
         &clock,
     )?;
@@ -3884,7 +3893,7 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
     let _ = shell.inject_batch(
         &batch(vec![
             click_target("terminal_viewport"),
-            key_tap("ArrowRight", &["cmd"], 1),
+            key_tap("ArrowRight", &["cmd"], 2),
         ]),
         &clock,
     )?;
@@ -4323,5 +4332,394 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
         "§3.4 Strict Layout Invariant must hold identically across Boring & Fun when scrolled"
     );
 
+    Ok(())
+}
+
+#[test]
+fn ticket_133_cmd_arrow_first_entry_and_single_vs_double_tap_polarity() -> TestResult {
+    let clock = ManualClock::new(200_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    // 1. First Cmd+Arrow from focused_panel == None always enters LeftRail (never RightPanel).
+    shell.right_panel_mut().is_open = false;
+    assert_eq!(shell.focused_panel(), None);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::LeftRail),
+        "first Cmd+ArrowRight from None must enter LeftRail"
+    );
+    assert!(
+        !shell.right_panel().is_open,
+        "first Cmd+ArrowRight entering LeftRail must not open RightPanel"
+    );
+    assert_eq!(
+        shell.left_rail().keycap_tap_state,
+        Some((owo_mux::left_rail::KeybarKeyId::CmdNav, 1)),
+        "#117 single tap tick must illuminate on Cmd+Arrow"
+    );
+
+    // Verify first Cmd+ArrowLeft and Cmd+ArrowDown from None also enter LeftRail.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+
+    // 2. Single Cmd+ArrowLeft/Right inside LeftRail toggles active folder without leaving LeftRail.
+    let active_folder = shell
+        .left_rail()
+        .active_session()
+        .and_then(|s| s.folder_id().map(str::to_owned))
+        .ok_or("active session missing folder")?;
+    let folder_collapsed = |s: &BoringShell| -> bool {
+        s.left_rail()
+            .folders()
+            .iter()
+            .find(|f| f.name == active_folder)
+            .is_some_and(|f| f.collapsed)
+    };
+    let collapsed0 = folder_collapsed(&shell);
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::LeftRail),
+        "single Cmd+ArrowRight inside LeftRail must keep focus on LeftRail"
+    );
+    assert_ne!(
+        folder_collapsed(&shell),
+        collapsed0,
+        "single Cmd+ArrowRight inside LeftRail must toggle active folder"
+    );
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    assert_eq!(
+        folder_collapsed(&shell),
+        collapsed0,
+        "single Cmd+ArrowLeft inside LeftRail must restore active folder"
+    );
+
+    // 3. Double-tap Cmd+ArrowRight x2 (<=300ms) switches LeftRail -> RightPanel (opening it)
+    //    without leaving the LeftRail folder accidentally toggled, and lights 2nd #117 tick.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    clock.sleep(Duration::from_millis(100));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert!(shell.right_panel().is_open);
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::RightPanel),
+        "double-tap Cmd+ArrowRight x2 within 300ms must switch to RightPanel"
+    );
+    assert_eq!(
+        folder_collapsed(&shell),
+        collapsed0,
+        "double-tap Cmd+ArrowRight x2 must not leave LeftRail folder toggled"
+    );
+    assert_eq!(
+        shell.left_rail().keycap_tap_state,
+        Some((owo_mux::left_rail::KeybarKeyId::CmdNav, 2)),
+        "#117 double-tap tick #2 must illuminate on Cmd+Arrow x2"
+    );
+
+    // 4. Single Cmd+ArrowRight/Left inside RightPanel cycles tabs without switching focused_panel.
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+
+    // 5. Double-tap Cmd+ArrowLeft x2 (<=300ms) switches RightPanel -> LeftRail
+    //    without leaving RightPanel's active tab shifted by tap 1.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    clock.sleep(Duration::from_millis(120));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::LeftRail),
+        "double-tap Cmd+ArrowLeft x2 within 300ms must switch back to LeftRail"
+    );
+    assert_eq!(
+        shell.right_panel().active_tab,
+        RightPanelTab::Speak,
+        "double-tap Cmd+ArrowLeft x2 must revert tap-1 tab cycle cleanly"
+    );
+    Ok(())
+}
+
+fn drain_pty_nonblocking(
+    peer: &mut std::os::unix::net::UnixStream,
+) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::{ErrorKind, Read};
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        match peer.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> TestResult {
+    let clock = ManualClock::new(210_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    // 1. terminal_viewport focused (focused_panel == None, !composer_focused): Tab goes to PTY.
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(
+        drain_pty_nonblocking(&mut pty_peer)?,
+        b"\t",
+        "Tab when terminal_viewport is focused must forward \\t to attached PTY"
+    );
+
+    // 2. Composer focused (focused_panel == None, composer_focused): Tab inserts into composer.
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert!(!shell.terminal().composer_draft().is_empty());
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Tab in composer must not leak \\t to PTY"
+    );
+
+    // 3. Side panel focus active (LeftRail): Tab opens RightPanel & focuses it without leaking \t.
+    shell.right_panel_mut().is_open = false;
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert!(shell.right_panel().is_open);
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::RightPanel),
+        "Tab from LeftRail must focus RightPanel"
+    );
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Tab while cycling panel focus must NOT leak \\t to PTY"
+    );
+
+    // 4. Shift+Tab from RightPanel cycles back to LeftRail without leaking \t.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::LeftRail),
+        "Shift+Tab from RightPanel must cycle back to LeftRail"
+    );
+    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
+
+    // 5. Shift+Tab from LeftRail cycles to RightPanel, and Tab from RightPanel returns to LeftRail.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ticket_133_type_to_focus_from_side_panels_focuses_composer_without_dropping_char() -> TestResult
+{
+    let clock = ManualClock::new(220_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    // 1. From LeftRail with attached PTY: typing "a" clears focused_panel, focuses composer,
+    //    inserts "a" without dropping it, and sends nothing raw to PTY.
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    assert!(!shell.terminal().composer_focused());
+
+    let res = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "a".into() }]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    assert!(shell.terminal().composer_focused());
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_composer"));
+    assert_eq!(shell.terminal().composer_draft(), "a");
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Type-to-Focus from LeftRail must not send raw text to PTY"
+    );
+
+    // 2. From RightPanel with attached PTY: typing "z" clears focused_panel, focuses composer,
+    //    and inserts "z" without sending raw text to PTY.
+    shell.terminal_mut().set_composer_draft("");
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert!(!shell.terminal().composer_focused());
+
+    let res = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "z".into() }]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    assert!(shell.terminal().composer_focused());
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_composer"));
+    assert_eq!(shell.terminal().composer_draft(), "z");
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Type-to-Focus from RightPanel must not send raw text to PTY"
+    );
+
+    // 3. Clicking terminal_viewport restores direct PTY typing (#113 invariant).
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text { text: "ls".into() }]),
+        &clock,
+    )?;
+    assert_eq!(
+        drain_pty_nonblocking(&mut pty_peer)?,
+        b"ls",
+        "typing when terminal_viewport is focused must still drive PTY directly"
+    );
+    assert_eq!(shell.terminal().composer_draft(), "z");
+    Ok(())
+}
+
+#[test]
+fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_composer_and_helper() -> TestResult {
+    let clock = ManualClock::new(230_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    // 1. Composer: Cmd+Enter and Shift+Enter both insert '\n' without submitting.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text {
+                text: "line1".into(),
+            },
+            key_tap("Enter", &["cmd"], 1),
+            InjectEvent::Text {
+                text: "line2".into(),
+            },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line3".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.terminal().composer_draft(),
+        "line1\nline2\nline3",
+        "Cmd+Enter and Shift+Enter must insert newlines in composer"
+    );
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Cmd+Enter / Shift+Enter must never prematurely submit to PTY"
+    );
+
+    // 2. Master OwO Helper modal: Cmd+Enter and Shift+Enter both insert '\n' into helper_draft
+    //    without submitting!
+    let _ = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 2)]), &clock)?;
+    let lines_before = shell.helper_lines().len();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "first".into(),
+            },
+            key_tap("Enter", &["cmd"], 1),
+            InjectEvent::Text {
+                text: "second".into(),
+            },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "third".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.helper_draft(),
+        "first\nsecond\nthird",
+        "Cmd+Enter and Shift+Enter must insert newlines in Helper modal draft"
+    );
+    assert_eq!(
+        shell.helper_lines().len(),
+        lines_before,
+        "Cmd+Enter / Shift+Enter in Helper must not submit draft"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_sessions(
+) -> TestResult {
+    let clock = ManualClock::new(240_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+
+    let initial_session = shell.left_rail().active_session_id().to_owned();
+    let categories: Vec<String> = shell
+        .settings()
+        .categories()
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(categories.len() >= 2);
+    assert!(!shell.settings().is_open);
+
+    // 1. Cmd+2 while Settings is closed opens Settings on 2nd category without switching sessions.
+    let _ = shell.inject_batch(&batch(vec![key_tap("2", &["cmd"], 1)]), &clock)?;
+    assert!(
+        shell.settings().is_open,
+        "Cmd+2 while Settings is closed must open Unified Settings"
+    );
+    assert_eq!(shell.settings().active_category(), categories[1]);
+    assert_eq!(
+        shell.left_rail().active_session_id(),
+        initial_session,
+        "Cmd+2 must NOT switch Left Rail sessions"
+    );
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        Some(owo_mux::left_rail::KeybarKeyId::CmdSlash)
+    );
+
+    // 2. Cmd+1 while Settings is open jumps directly to 1st category.
+    let _ = shell.inject_batch(&batch(vec![key_tap("1", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().is_open);
+    assert_eq!(shell.settings().active_category(), categories[0]);
+    assert_eq!(shell.left_rail().active_session_id(), initial_session);
+
+    // 3. Close Settings, then Cmd+9 opens Settings directly on "all" without switching sessions.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!shell.settings().is_open);
+    let _ = shell.inject_batch(&batch(vec![key_tap("9", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().is_open);
+    assert_eq!(shell.settings().active_category(), "all");
+    assert_eq!(shell.left_rail().active_session_id(), initial_session);
     Ok(())
 }
