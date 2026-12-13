@@ -47,8 +47,9 @@ use crate::render_target::{
 };
 use crate::right_panel::ArtifactEntry;
 use crate::shell::{
-    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
-    RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, BoringShell, LivePluginSlot, LiveRemoteHostSlot, MuxSlotId,
+    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam,
+    BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -605,6 +606,10 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     artifact_opener: Option<ArtifactOpener>,
     pending_refresh_request: Option<RefreshRequest>,
     pending_owod_refresh: bool,
+    discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
+    discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
+    ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
+    config_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -717,6 +722,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             artifact_opener: None,
             pending_refresh_request: None,
             pending_owod_refresh: false,
+            discovered_component_plugins: BTreeMap::new(),
+            discovered_service_plugins: BTreeMap::new(),
+            ptyd_remote_hosts: BTreeMap::new(),
+            config_remote_hosts: BTreeMap::new(),
         })
     }
 
@@ -1458,12 +1467,235 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.apply_system_metrics(cpu, memory, volumes);
     }
 
+    /// Ingests an `owod` `config.schema` response (`{ "fields": [...] }`) into `SettingsViewState`,
+    /// preserving built-in Mux controls and existing valid values.
+    pub fn apply_config_schema(&mut self, schema_map: &Map<String, Value>) -> usize {
+        self.shell
+            .settings_mut()
+            .ingest_config_schema(&Value::Object(schema_map.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Ingests an `owod` `service.component.list` response into `SettingsViewState` (via inline
+    /// `settings_meta` or bounded safe reads of `manifest_path` `owo-component.json` files) and
+    /// populates discovered plugin launch slots in the live Session Picker.
+    pub fn apply_component_list(&mut self, list_map: &Map<String, Value>) -> usize {
+        let Some(items) = list_map.get("components").and_then(Value::as_array) else {
+            return 0;
+        };
+        self.discovered_component_plugins.clear();
+        let mut settings_added = 0usize;
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let service_id = obj
+                .get("service_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if service_id.is_empty() {
+                continue;
+            }
+            let manifest_from_disk = if obj.get("settings_meta").is_none() {
+                obj.get("manifest_path")
+                    .and_then(Value::as_str)
+                    .and_then(read_bounded_component_manifest)
+            } else {
+                None
+            };
+            if obj.get("settings_meta").is_some() {
+                if let Ok(n) = self.shell.settings_mut().ingest_component_manifest(item) {
+                    settings_added = settings_added.saturating_add(n);
+                }
+            } else if let Some(ref disk_manifest) = manifest_from_disk {
+                if disk_manifest.get("settings_meta").is_some() {
+                    if let Ok(n) = self
+                        .shell
+                        .settings_mut()
+                        .ingest_component_manifest(disk_manifest)
+                    {
+                        settings_added = settings_added.saturating_add(n);
+                    }
+                }
+            }
+
+            if !is_core_infra_service(service_id) {
+                let display_name = obj
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        manifest_from_disk
+                            .as_ref()
+                            .and_then(|m| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or(service_id)
+                    .to_owned();
+                let description = obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        manifest_from_disk
+                            .as_ref()
+                            .and_then(|m| m.get("description"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
+                let launch_action = obj
+                    .get("launch_action")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let running = obj
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+                self.discovered_component_plugins.insert(
+                    service_id.to_owned(),
+                    LivePluginSlot {
+                        service_id: service_id.to_owned(),
+                        display_name,
+                        description,
+                        launch_action,
+                        running,
+                    },
+                );
+            }
+        }
+        self.sync_live_plugin_slots();
+        settings_added
+    }
+
+    /// Applies an `owod` `service.discover` response (`{ "products": [...] }`), populating
+    /// launchable plugin/studio slots for non-core services that expose surfaces or commands.
+    pub fn apply_service_discover(&mut self, discover_map: &Map<String, Value>) -> usize {
+        let Some(products) = discover_map.get("products").and_then(Value::as_array) else {
+            return 0;
+        };
+        self.discovered_service_plugins.clear();
+        for prod in products {
+            let Some(obj) = prod.as_object() else {
+                continue;
+            };
+            let service_id = obj
+                .get("service_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if service_id.is_empty() || is_core_infra_service(service_id) {
+                continue;
+            }
+            let abilities = obj.get("abilities").and_then(Value::as_object);
+            let surfaces = abilities
+                .and_then(|a| a.get("surfaces"))
+                .and_then(Value::as_array);
+            let commands = abilities
+                .and_then(|a| a.get("commands"))
+                .and_then(Value::as_array);
+            let has_surfaces = surfaces.is_some_and(|s| !s.is_empty());
+            let has_commands = commands.is_some_and(|c| !c.is_empty());
+            if !has_surfaces && !has_commands {
+                continue;
+            }
+            let first_surface = surfaces.and_then(|s| s.first()).and_then(Value::as_object);
+            let display_name = first_surface
+                .and_then(|s| s.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(service_id)
+                .to_owned();
+            let description = first_surface
+                .and_then(|s| s.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let launch_action = commands.and_then(|cmds| {
+                cmds.iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .find_map(|name| {
+                        let suffix = name.strip_prefix(&format!("{service_id}.")).unwrap_or(name);
+                        matches!(suffix, "open" | "launch" | "studio").then(|| suffix.to_owned())
+                    })
+            });
+            let running = obj.get("online").and_then(Value::as_bool).unwrap_or(true);
+            self.discovered_service_plugins.insert(
+                service_id.to_owned(),
+                LivePluginSlot {
+                    service_id: service_id.to_owned(),
+                    display_name,
+                    description,
+                    launch_action,
+                    running,
+                },
+            );
+        }
+        let count = self.discovered_service_plugins.len();
+        self.sync_live_plugin_slots();
+        count
+    }
+
+    /// Applies an `owo-ptyd` `box_status` response (`{ "boxes": [...] }`) to populate live
+    /// SSH / AWS SSM remote host slots in the Session Picker (zero hardcoded fake hosts).
+    pub fn apply_ptyd_boxes(&mut self, boxes_map: &Map<String, Value>) -> usize {
+        let Some(boxes) = boxes_map.get("boxes").and_then(Value::as_array) else {
+            return 0;
+        };
+        self.ptyd_remote_hosts.clear();
+        for item in boxes {
+            if let Some(slot) = parse_remote_host_slot(item) {
+                self.ptyd_remote_hosts.insert(slot.host_id.clone(), slot);
+            }
+        }
+        let count = self.ptyd_remote_hosts.len();
+        self.sync_live_remote_hosts();
+        count
+    }
+
+    fn sync_live_plugin_slots(&mut self) {
+        let mut merged = self.discovered_component_plugins.clone();
+        for (sid, svc) in &self.discovered_service_plugins {
+            if let Some(existing) = merged.get_mut(sid) {
+                existing.running = existing.running || svc.running;
+                if existing.launch_action.is_none() {
+                    existing.launch_action = svc.launch_action.clone();
+                }
+                if existing.description.is_empty() && !svc.description.is_empty() {
+                    existing.description = svc.description.clone();
+                }
+            } else {
+                merged.insert(sid.clone(), svc.clone());
+            }
+        }
+        self.shell
+            .set_live_plugin_slots(merged.into_values().collect());
+    }
+
+    fn sync_live_remote_hosts(&mut self) {
+        let mut merged = self.config_remote_hosts.clone();
+        for (hid, live) in &self.ptyd_remote_hosts {
+            merged.insert(hid.clone(), live.clone());
+        }
+        self.shell
+            .set_live_remote_hosts(merged.into_values().collect());
+    }
+
     /// Applies `config_kv` keys (`display.mode`, `display.palette`, `display.biome`,
     /// `display.audio`, `display.reduce_motion`/`accessibility.reduce_motion`, `mux.skin`,
-    /// `mux.workspace`, `buddy.enabled`).
+    /// `mux.workspace`, `buddy.enabled`) and hydrates all ingested/unknown keys into `SettingsViewState`.
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
+    ) -> Result<DisplayMode, RenderError> {
+        self.apply_config_map_with_rev(cfg, None)
+    }
+
+    fn apply_config_map_with_rev(
+        &mut self,
+        cfg: &Map<String, Value>,
+        config_rev: Option<u64>,
     ) -> Result<DisplayMode, RenderError> {
         let now = self.clock.now_ms();
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
@@ -1567,6 +1799,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.audio.set_display_mode(outcome.effective_mode);
             self.custom_skin_override = !outcome.fell_back_to_boring;
         }
+
+        if let Some(hosts_arr) = cfg
+            .get("ptyd.hosts")
+            .or_else(|| cfg.get("mux.hosts"))
+            .or_else(|| cfg.get("remote.hosts"))
+            .and_then(Value::as_array)
+        {
+            self.config_remote_hosts.clear();
+            for item in hosts_arr {
+                if let Some(slot) = parse_remote_host_slot(item) {
+                    self.config_remote_hosts.insert(slot.host_id.clone(), slot);
+                }
+            }
+            self.sync_live_remote_hosts();
+        }
+
+        let _ = self
+            .shell
+            .settings_mut()
+            .sync_from_config_map(cfg, config_rev);
 
         self.sync_skin_from_shell();
         self.host.set_display(
@@ -1901,6 +2153,58 @@ fn default_user_shell() -> String {
         .unwrap_or_else(|| "/bin/zsh".to_owned())
 }
 
+const MAX_COMPONENT_MANIFEST_BYTES: u64 = 256 * 1024;
+
+fn read_bounded_component_manifest(path: &str) -> Option<Value> {
+    let p = Path::new(path);
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_COMPONENT_MANIFEST_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_core_infra_service(service_id: &str) -> bool {
+    matches!(
+        service_id,
+        "owod" | "mux" | "ptyd" | "auth" | "buddy" | "stats"
+    )
+}
+
+fn parse_remote_host_slot(val: &Value) -> Option<LiveRemoteHostSlot> {
+    let obj = val.as_object()?;
+    let host_id = obj
+        .get("host_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))?;
+    let transport = obj
+        .get("transport")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "ssh" || s == "ssm")?;
+    let target = obj
+        .get("ssh_target")
+        .or_else(|| obj.get("target"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let link_state = obj
+        .get("link_state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(LiveRemoteHostSlot {
+        host_id: host_id.to_owned(),
+        transport,
+        target,
+        link_state,
+    })
+}
+
 /// Builds the canonical `AbilityManifest` advertised by `owo-mux` (`service_id = "mux"`).
 #[must_use]
 pub fn build_mux_ability_manifest() -> AbilityManifest {
@@ -1960,11 +2264,15 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
 
 enum PendingMuxReq {
     ConfigGet,
+    ConfigSchema,
+    ComponentList,
+    ServiceDiscover,
     LogSubscribe,
     ServiceHealth,
     AuthList,
     SpeakDictationList,
     PtySessionList,
+    PtyBoxStatus,
     StreamOpenBuddyShm,
     PtySessionCreate {
         ui_session_id: String,
@@ -1975,6 +2283,7 @@ enum PendingMuxReq {
     },
     PtySessionResize,
     PtySessionClose,
+    PluginLaunch,
 }
 
 fn connect_config_client(
@@ -2348,6 +2657,12 @@ struct PtyCreateSpec<'a> {
     cols: u16,
     rows: u16,
     cwd: Option<&'a str>,
+    host_id: Option<&'a str>,
+    transport: Option<&'a str>,
+    ssh_target: Option<&'a str>,
+    agent: Option<&'a str>,
+    program: Option<&'a str>,
+    args: &'a [String],
 }
 
 fn request_pty_session_create<W: io::Write>(
@@ -2362,7 +2677,32 @@ fn request_pty_session_create<W: io::Write>(
         args.insert("session_id".into(), Value::String(sid.to_owned()));
     }
     args.insert("title".into(), Value::String(spec.title.to_owned()));
-    args.insert("program".into(), Value::String(default_user_shell()));
+    let is_remote = matches!(spec.transport, Some("ssh" | "ssm"));
+    if let Some(host_id) = spec.host_id.filter(|s| !s.is_empty()) {
+        args.insert("host_id".into(), Value::String(host_id.to_owned()));
+    }
+    if let Some(transport) = spec.transport.filter(|s| !s.is_empty()) {
+        args.insert("transport".into(), Value::String(transport.to_owned()));
+    }
+    if let Some(target) = spec.ssh_target.filter(|s| !s.is_empty()) {
+        args.insert("ssh_target".into(), Value::String(target.to_owned()));
+    }
+    if let Some(agent) = spec.agent.filter(|s| !s.is_empty() && *s != "shell") {
+        args.insert("provider".into(), Value::String(agent.to_owned()));
+    }
+    if !is_remote {
+        let program = spec
+            .program
+            .filter(|s| !s.is_empty())
+            .map_or_else(default_user_shell, str::to_owned);
+        args.insert("program".into(), Value::String(program));
+        if !spec.args.is_empty() {
+            args.insert(
+                "args".into(),
+                Value::Array(spec.args.iter().map(|a| Value::String(a.clone())).collect()),
+            );
+        }
+    }
     if let Some(dir) = spec.cwd.filter(|s| !s.is_empty()) {
         args.insert("cwd".into(), Value::String(dir.to_owned()));
     }
@@ -2386,6 +2726,39 @@ fn request_pty_session_create<W: io::Write>(
             ui_session_id: spec.ui_session_id.to_owned(),
         },
     )
+}
+
+fn request_plugin_launch<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    service_id: &str,
+    action: Option<&str>,
+) -> Result<(), CtlError> {
+    if let Some(act) = action.filter(|s| !s.trim().is_empty()) {
+        request_service_call_empty(
+            stream,
+            next_req_id,
+            pending,
+            max_frame_bytes,
+            service_id,
+            act,
+            PendingMuxReq::PluginLaunch,
+        )
+    } else {
+        let mut params = Map::new();
+        params.insert("service_id".into(), Value::String(service_id.to_owned()));
+        send_req(
+            stream,
+            next_req_id,
+            pending,
+            max_frame_bytes,
+            "service.start",
+            params,
+            PendingMuxReq::PluginLaunch,
+        )
+    }
 }
 
 fn request_service_call_empty<W: io::Write>(
@@ -2599,6 +2972,34 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         Some(Value::Object(cfg_map)) => Some(cfg_map.clone()),
         _ => None,
     };
+    let startup_cfg_rev = cfg_res.get("config_rev").and_then(Value::as_u64);
+    let startup_schema = startup_call(
+        &mut stream,
+        max_frame_bytes,
+        &mut next_req_id,
+        "config.schema",
+        Map::new(),
+        &mut queued_notifies,
+    )
+    .ok();
+    let startup_components = startup_call(
+        &mut stream,
+        max_frame_bytes,
+        &mut next_req_id,
+        "service.component.list",
+        Map::new(),
+        &mut queued_notifies,
+    )
+    .ok();
+    let startup_discover = startup_call(
+        &mut stream,
+        max_frame_bytes,
+        &mut next_req_id,
+        "service.discover",
+        Map::new(),
+        &mut queued_notifies,
+    )
+    .ok();
 
     let ev_sub = EventSubscribeParams {
         topics: vec![
@@ -2671,8 +3072,17 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let mut guard = runtime
             .lock()
             .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+        if let Some(ref schema_map) = startup_schema {
+            let _ = guard.apply_config_schema(schema_map);
+        }
+        if let Some(ref comp_map) = startup_components {
+            let _ = guard.apply_component_list(comp_map);
+        }
+        if let Some(ref disc_map) = startup_discover {
+            let _ = guard.apply_service_discover(disc_map);
+        }
         if let Some(ref cfg_map) = startup_cfg {
-            let _ = guard.apply_config_map(cfg_map)?;
+            let _ = guard.apply_config_map_with_rev(cfg_map, startup_cfg_rev)?;
         }
         config_sync.arm_display_baseline(guard.persisted_display_state());
         if !guard.shell().is_live_workspace() || !ptyd_seen {
@@ -2710,6 +3120,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut pty_retry_after: Option<Instant> = None;
     let mut pty_list_checked = false;
     let mut pty_list_pending = false;
+    let mut box_status_checked = false;
+    let mut box_status_pending = false;
     let mut health_pending = false;
     let mut last_health_at: Option<Instant> = None;
     let mut auth_online = false;
@@ -2856,6 +3268,34 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             last_speak_at = None;
             pty_retry_after = None;
             shm_retry_after = None;
+            let _ = send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "config.schema",
+                Map::new(),
+                PendingMuxReq::ConfigSchema,
+            );
+            let _ = send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.component.list",
+                Map::new(),
+                PendingMuxReq::ComponentList,
+            );
+            let _ = send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.discover",
+                Map::new(),
+                PendingMuxReq::ServiceDiscover,
+            );
+            let _ = send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes);
             if is_live_ws
                 && ptyd_seen
                 && !pty_list_pending
@@ -2872,6 +3312,39 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             {
                 pty_list_pending = true;
             }
+            if is_live_ws
+                && ptyd_seen
+                && !box_status_pending
+                && request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "box_status",
+                    PendingMuxReq::PtyBoxStatus,
+                )
+                .is_ok()
+            {
+                box_status_pending = true;
+            }
+        }
+        if is_live_ws
+            && ptyd_seen
+            && !box_status_checked
+            && !box_status_pending
+            && request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "ptyd",
+                "box_status",
+                PendingMuxReq::PtyBoxStatus,
+            )
+            .is_ok()
+        {
+            box_status_pending = true;
         }
 
         // 0. Live daemon health (`service.health`), Fleet Auth (`auth.list`), and Speak (`speak.dictation_list`).
@@ -2996,6 +3469,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             } else {
                                 None
                             },
+                            host_id: None,
+                            transport: None,
+                            ssh_target: None,
+                            agent: None,
+                            program: None,
+                            args: &[],
                         },
                     )
                 };
@@ -3022,6 +3501,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     cols,
                     rows,
                     cwd,
+                    host_id,
+                    transport,
+                    ssh_target,
+                    agent,
+                    program,
+                    args,
                 } => {
                     match request_pty_session_create(
                         &mut stream,
@@ -3035,6 +3520,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             cols,
                             rows,
                             cwd: cwd.as_deref(),
+                            host_id: host_id.as_deref(),
+                            transport: transport.as_deref(),
+                            ssh_target: ssh_target.as_deref(),
+                            agent: agent.as_deref(),
+                            program: program.as_deref(),
+                            args: &args,
                         },
                     ) {
                         Ok(()) => pty_bootstrap_pending = true,
@@ -3112,6 +3603,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 } else {
                                     None
                                 },
+                                host_id: None,
+                                transport: None,
+                                ssh_target: None,
+                                agent: None,
+                                program: None,
+                                args: &[],
                             },
                         )
                     };
@@ -3135,6 +3632,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                     if let Ok(mut guard) = runtime.lock() {
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
+                    }
+                }
+                PtyShellAction::LaunchPlugin { service_id, action } => {
+                    if let Err(err) = request_plugin_launch(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &service_id,
+                        action.as_deref(),
+                    ) {
+                        eprintln!("owo-mux plugin launch '{service_id}' failed: {err}");
                     }
                 }
             }
@@ -3304,9 +3813,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             }
             Envelope::ResOk { id, result } => match pending.remove(&id) {
                 Some(PendingMuxReq::ConfigGet) => {
+                    let rev = result.get("config_rev").and_then(Value::as_u64);
                     if let Some(Value::Object(cfg_map)) = result.get("config") {
                         if let Ok(mut guard) = runtime.lock() {
-                            let _ = guard.apply_config_map(cfg_map);
+                            let _ = guard.apply_config_map_with_rev(cfg_map, rev);
                             config_sync.on_remote_config_applied(
                                 cfg_map,
                                 guard.persisted_display_state(),
@@ -3314,6 +3824,39 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             );
                         }
                     }
+                }
+                Some(PendingMuxReq::ConfigSchema) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        let _ = guard.apply_config_schema(&result);
+                    }
+                }
+                Some(PendingMuxReq::ComponentList) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        let _ = guard.apply_component_list(&result);
+                    }
+                }
+                Some(PendingMuxReq::ServiceDiscover) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        let _ = guard.apply_service_discover(&result);
+                    }
+                }
+                Some(PendingMuxReq::PtyBoxStatus) => {
+                    box_status_checked = true;
+                    box_status_pending = false;
+                    if let Ok(mut guard) = runtime.lock() {
+                        let _ = guard.apply_ptyd_boxes(&result);
+                    }
+                }
+                Some(PendingMuxReq::PluginLaunch) => {
+                    let _ = send_req(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        "service.component.list",
+                        Map::new(),
+                        PendingMuxReq::ComponentList,
+                    );
                 }
                 Some(
                     PendingMuxReq::LogSubscribe
@@ -3490,6 +4033,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     pty_list_checked = true;
                     pty_list_pending = false;
                     pty_bootstrap_pending = false;
+                }
+                Some(PendingMuxReq::PtyBoxStatus) => {
+                    box_status_checked = true;
+                    box_status_pending = false;
                 }
                 Some(
                     PendingMuxReq::PtySessionCreate { .. } | PendingMuxReq::PtyStreamOpen { .. },

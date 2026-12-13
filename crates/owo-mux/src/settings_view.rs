@@ -13,7 +13,7 @@ use std::fmt;
 
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::biome_art::{self, ALL_BIOME_IDS};
 use crate::palette::ResolvedTheme;
@@ -484,11 +484,11 @@ impl SettingsViewState {
         self.focus_in_cards
     }
 
-    /// Cycles the active category across `["all", cat_0..cat_7]` by `delta`.
+    /// Cycles the active category across `["all", cat_0..cat_N]` by `delta`.
     pub fn step_category(&mut self, delta: isize) -> String {
-        let mut ids = Vec::with_capacity(1 + self.categories.len().min(8));
+        let mut ids = Vec::with_capacity(1 + self.categories.len());
         ids.push("all".to_owned());
-        for cat in self.categories.iter().take(8) {
+        for cat in &self.categories {
             ids.push(cat.id.clone());
         }
         let cur = ids
@@ -571,7 +571,7 @@ impl SettingsViewState {
 
     /// Selects a category by `1..=9` shortcut (`Cmd+1`..`Cmd+8`, `Cmd+9` -> `all`).
     pub fn select_category_shortcut(&mut self, index_1_based: usize) {
-        if index_1_based == 0 {
+        if index_1_based == 0 || index_1_based > 9 {
             return;
         }
         if index_1_based == 9 {
@@ -733,6 +733,20 @@ impl SettingsViewState {
                 return self.set_value(key, json!(!cur), ts_ms).is_ok();
             }
         }
+        if let Some(key) = target_id.strip_prefix("settings_select_") {
+            let next_opt = self
+                .entries
+                .iter()
+                .find(|e| e.key == key && !e.read_only && !e.options.is_empty())
+                .map(|e| {
+                    let cur = e.current_value.as_str().unwrap_or("");
+                    let idx = e.options.iter().position(|o| o == cur).unwrap_or(0);
+                    e.options[(idx + 1) % e.options.len()].clone()
+                });
+            if let Some(next_val) = next_opt {
+                return self.set_value(key, Value::String(next_val), ts_ms).is_ok();
+            }
+        }
         false
     }
 
@@ -791,28 +805,30 @@ impl SettingsViewState {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let label = obj
-                .get("title")
-                .and_then(Value::as_str)
+            let explicit_title = obj.get("title").and_then(Value::as_str);
+            let label = explicit_title
                 .map(str::to_owned)
                 .unwrap_or_else(|| label_from_key(&key));
 
-            self.upsert_entry(SettingEntry {
-                key,
-                category,
-                label,
-                description,
-                scope,
-                widget,
-                value_type,
-                options,
-                min: obj.get("minimum").and_then(Value::as_f64).or(type_min),
-                max: obj.get("maximum").and_then(Value::as_f64).or(type_max),
-                read_only,
-                secret: is_secret,
-                default_value,
-                current_value,
-            });
+            self.upsert_entry(
+                SettingEntry {
+                    key,
+                    category,
+                    label,
+                    description,
+                    scope,
+                    widget,
+                    value_type,
+                    options,
+                    min: obj.get("minimum").and_then(Value::as_f64).or(type_min),
+                    max: obj.get("maximum").and_then(Value::as_f64).or(type_max),
+                    read_only,
+                    secret: is_secret,
+                    default_value,
+                    current_value,
+                },
+                explicit_title.is_some(),
+            );
             count = count.saturating_add(1);
         }
         Ok(count)
@@ -912,31 +928,106 @@ impl SettingsViewState {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let label = prop
-                .get("title")
-                .and_then(Value::as_str)
+            let explicit_title = prop.get("title").and_then(Value::as_str);
+            let label = explicit_title
                 .map(str::to_owned)
                 .unwrap_or_else(|| label_from_key(key));
 
-            self.upsert_entry(SettingEntry {
-                key: key.clone(),
-                category: cat_id.clone(),
-                label,
-                description,
-                scope,
-                widget,
-                value_type,
-                options,
-                min: prop.get("minimum").and_then(Value::as_f64),
-                max: prop.get("maximum").and_then(Value::as_f64),
-                read_only,
-                secret: is_secret,
-                default_value,
-                current_value,
-            });
+            self.upsert_entry(
+                SettingEntry {
+                    key: key.clone(),
+                    category: cat_id.clone(),
+                    label,
+                    description,
+                    scope,
+                    widget,
+                    value_type,
+                    options,
+                    min: prop.get("minimum").and_then(Value::as_f64),
+                    max: prop.get("maximum").and_then(Value::as_f64),
+                    read_only,
+                    secret: is_secret,
+                    default_value,
+                    current_value,
+                },
+                explicit_title.is_some(),
+            );
             count = count.saturating_add(1);
         }
         Ok(count)
+    }
+
+    /// Hydrates current values from an authoritative `owod` `config.get` map across all
+    /// ingested entries without dropping unknown keys or recording spurious undo snapshots.
+    pub fn sync_from_config_map(
+        &mut self,
+        cfg: &Map<String, Value>,
+        config_rev: Option<u64>,
+    ) -> usize {
+        if let Some(rev) = config_rev {
+            self.config_rev = self.config_rev.max(rev);
+        }
+        let mut updated = 0usize;
+        for (key, val) in cfg {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
+                if entry.secret || entry.widget == SettingWidget::Secret {
+                    let sanitized =
+                        sanitize_default_value(Some(val.clone()), true).unwrap_or(Value::Null);
+                    entry.current_value = sanitized;
+                    updated = updated.saturating_add(1);
+                } else if validate_entry_value(entry, val).is_ok() {
+                    let effective_val = if key == "display.mode"
+                        && val.as_str() == Some("fun")
+                        && !self.buddy_installed
+                    {
+                        Value::String("boring".to_owned())
+                    } else {
+                        val.clone()
+                    };
+                    entry.current_value = effective_val;
+                    if key == "display.buddy_installed" {
+                        if let Some(installed) = val.as_bool() {
+                            self.buddy_installed = installed;
+                        }
+                    }
+                    updated = updated.saturating_add(1);
+                }
+                continue;
+            }
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let category = category_from_key(trimmed);
+            self.ensure_category(
+                &category,
+                &default_category_label(&category),
+                default_category_order(&category),
+            );
+            let value_type = infer_value_type_from_json(val);
+            let is_secret = key_looks_secret(trimmed, value_type);
+            let current_value =
+                sanitize_default_value(Some(val.clone()), is_secret).unwrap_or(Value::Null);
+            let widget = SettingWidget::parse(None, value_type, false, false, is_secret);
+            self.entries.push(SettingEntry {
+                key: trimmed.to_owned(),
+                category,
+                label: label_from_key(trimmed),
+                description: "Live owod config key".to_owned(),
+                scope: SettingScope::Global,
+                widget,
+                value_type: value_type.to_owned(),
+                options: Vec::new(),
+                min: None,
+                max: None,
+                read_only: false,
+                secret: is_secret,
+                default_value: None,
+                current_value,
+            });
+            updated = updated.saturating_add(1);
+        }
+        updated
     }
 
     /// Returns filtered settings matching search/category while hiding Fun `buddy.*` entries
@@ -1024,8 +1115,26 @@ impl SettingsViewState {
         }
     }
 
-    fn upsert_entry(&mut self, mut entry: SettingEntry) {
+    fn upsert_entry(&mut self, mut entry: SettingEntry, has_explicit_title: bool) {
         if let Some(existing) = self.entries.iter_mut().find(|e| e.key == entry.key) {
+            if !has_explicit_title && !existing.label.is_empty() {
+                entry.label = existing.label.clone();
+            }
+            if entry.description.is_empty() && !existing.description.is_empty() {
+                entry.description = existing.description.clone();
+            }
+            // Preserve built-in richer enum options when owod config.schema advertises a generic string slug.
+            if entry.options.is_empty()
+                && !existing.options.is_empty()
+                && entry.value_type == "string"
+            {
+                entry.options = existing.options.clone();
+                entry.value_type = existing.value_type.clone();
+                entry.widget = existing.widget;
+                if existing.default_value.is_some() {
+                    entry.default_value = existing.default_value.clone();
+                }
+            }
             let prev_valid = (!entry.secret
                 || matches!(&existing.current_value, Value::Null)
                 || existing
@@ -1124,7 +1233,7 @@ impl SettingsViewState {
             ),
         ];
 
-        for (idx, cat) in self.categories.iter().take(9).enumerate() {
+        for (idx, cat) in self.categories.iter().enumerate() {
             let cy = my + 86.0 + (idx as f64) * 28.0;
             if cy + 24.0 > my + modal_h - 8.0 {
                 break;
@@ -1708,8 +1817,28 @@ impl SettingsViewState {
             z_layer: Z_MODAL,
         });
 
-        for (idx, cat) in self.categories.iter().take(8).enumerate() {
-            let cy = body_y + 12.0 + ((idx + 1) as f64) * (cat_h + 4.0);
+        let cat_step = cat_h + 4.0;
+        let max_visible_cats = ((body_h - 16.0 - cat_step) / cat_step).floor().max(1.0) as usize;
+        let active_cat_idx = if self.search_query.is_empty() {
+            self.categories
+                .iter()
+                .position(|c| c.id == self.active_category)
+        } else {
+            None
+        };
+        let cat_start = active_cat_idx
+            .filter(|&i| i >= max_visible_cats)
+            .map_or(0, |i| i + 1 - max_visible_cats)
+            .min(self.categories.len().saturating_sub(max_visible_cats));
+
+        for (vis_idx, (idx, cat)) in self
+            .categories
+            .iter()
+            .enumerate()
+            .skip(cat_start)
+            .enumerate()
+        {
+            let cy = body_y + 12.0 + ((vis_idx + 1) as f64) * cat_step;
             if cy + cat_h > body_y + body_h - 4.0 {
                 break;
             }
@@ -1751,7 +1880,7 @@ impl SettingsViewState {
                 align: TextAlign::Left,
                 z_layer: Z_MODAL,
             });
-            if self.search_query.is_empty() {
+            if self.search_query.is_empty() && idx < 8 {
                 push_px_icon_themed(
                     scene,
                     theme.mode,
@@ -2184,14 +2313,20 @@ impl SettingsViewState {
                     .min((rect.width - 24.0).max(40.0));
                 let ctrl_x = (rect.right() - 11.0 - ctrl_w).max(rect.x + 11.0);
                 let is_toggle = entry.widget == SettingWidget::Toggle && !entry.read_only;
+                let is_select = entry.widget == SettingWidget::Select
+                    && !entry.read_only
+                    && !entry.options.is_empty();
+                let is_interactive = is_toggle || is_select;
                 let ctrl_id = if is_toggle {
                     format!("settings_toggle_{}", entry.key)
+                } else if is_select {
+                    format!("settings_select_{}", entry.key)
                 } else {
                     format!("settings_ctrl_{}", entry.key)
                 };
                 let ctrl_quad = SceneQuad::new(
                     &ctrl_id,
-                    if is_toggle {
+                    if is_interactive {
                         "settings_action"
                     } else {
                         "decoration"
@@ -2204,7 +2339,7 @@ impl SettingsViewState {
                 )
                 .with_border(ctrl_border, 1.0)
                 .with_z_layer(Z_MODAL);
-                if is_toggle {
+                if is_interactive {
                     sink.hit_rects.push(ctrl_quad.to_layout_rect());
                 }
                 sink.scene.push_quad(ctrl_quad);
@@ -2527,6 +2662,28 @@ fn check_bounds(
         }
     }
     Ok(())
+}
+
+fn infer_value_type_from_json(val: &Value) -> &'static str {
+    match val {
+        Value::Bool(_) => "bool",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::Array(items) => {
+            if items.iter().all(Value::is_string) {
+                "string_array"
+            } else {
+                "array"
+            }
+        }
+        Value::Object(_) => "object",
+        Value::String(_) | Value::Null => "string",
+    }
 }
 
 fn parse_config_value_type(raw: Option<&Value>) -> (String, Vec<String>, Option<f64>, Option<f64>) {

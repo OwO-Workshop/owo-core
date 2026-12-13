@@ -7,19 +7,23 @@
 //!
 //! (`OwO-Workshop/owo-core-v2#64`, `#76`).
 
-use owo_ctl::LayoutRect;
+use owo_ctl::{InjectBatchParams, InjectEvent, LayoutRect};
+use owo_mux::audio_queue::MockAudioBackend;
+use owo_mux::clock::ManualClock;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::monitor_wire::MonitorWireState;
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    ColorRgba, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
-    Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL,
+    ColorRgba, MetalOffscreenTarget, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT,
+    DEFAULT_CAPTURE_WIDTH, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL,
 };
 use owo_mux::right_panel::{
     AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState, RightPanelTab, SpeakStatus,
 };
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::settings_view::SettingsViewState;
+use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
 use owo_mux::DisplayMode;
 use serde_json::{json, Map, Value};
 
@@ -1310,5 +1314,1057 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     panel.set_tab(RightPanelTab::Tickets);
     assert!((panel.scroll_offset_px() - tickets_max).abs() < 1e-6);
 
+    Ok(())
+}
+
+#[test]
+fn ticket_123_settings_renders_more_than_8_categories_and_shortcuts_do_not_panic() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
+
+    let mut settings = SettingsViewState::with_core_defaults();
+    settings.set_buddy_installed(true);
+    settings.toggle_open();
+    assert_eq!(settings.categories().len(), 8);
+
+    // Ingest owod config.schema + 4 component manifests so total categories reach 13 (>8).
+    settings.ingest_config_schema(&json!({
+        "fields": [
+            {
+                "key": "logging.level",
+                "value_type": { "enum": ["debug", "info", "warn", "error"] },
+                "default_value": "info",
+                "description": "Control plane log level"
+            }
+        ]
+    }))?;
+    for (idx, (svc, cat, key)) in [
+        ("synth", "Audio Plugins", "synth.polyphony"),
+        ("net", "Networking", "net.keepalive_s"),
+        ("vault", "Vault Backup", "vault.auto_snapshot"),
+        ("labs", "Experimental Labs", "labs.preview_flags"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        settings.ingest_component_manifest(&json!({
+            "service_id": svc,
+            "settings_meta": {
+                "category": cat,
+                "order": 110 + (idx as u64) * 10,
+                "properties": {
+                    (*key): {
+                        "type": "boolean",
+                        "default": true,
+                        "description": format!("Dynamic plugin setting for {svc}")
+                    }
+                }
+            }
+        }))?;
+    }
+    assert!(
+        settings.categories().len() >= 13,
+        "expected >=13 categories, got {}",
+        settings.categories().len()
+    );
+
+    let mut scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.mode,
+    );
+    let mut hits = Vec::new();
+    settings.append_settings_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &theme,
+        &mut scene,
+        &mut hits,
+    );
+
+    let rendered_cats: Vec<&LayoutRect> = hits
+        .iter()
+        .filter(|r| r.id.starts_with("settings_cat_") && r.id != "settings_cat_all")
+        .collect();
+    assert!(
+        rendered_cats.len() > 8,
+        "category rail must render >8 categories without .take(8) truncation; got {}",
+        rendered_cats.len()
+    );
+    assert!(
+        find_rect(&hits, "settings_cat_logging").is_some(),
+        "9th category (logging) must render in category rail"
+    );
+    assert!(
+        find_rect(&hits, "settings_cat_audio plugins").is_some(),
+        "10th+ plugin category must render in category rail"
+    );
+    // Cmd+1..8 badges only appear on first 8 categories; 9th+ category shows item count (not Cmd+9).
+    let display_kb = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_cat_display_kb")
+        .ok_or("missing settings_cat_display_kb")?;
+    assert_eq!(display_kb.text, "1", "1st category must show shortcut '1'");
+    assert!(
+        scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("settings_cat_display_cmd"))
+            || scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "settings_cat_display_cmd"),
+        "1st category must keep Cmd+1 icon"
+    );
+    assert!(
+        !scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("settings_cat_logging_cmd"))
+            && !scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "settings_cat_logging_cmd"),
+        "9th+ category must not draw bogus Cmd+9 icon"
+    );
+    let logging_kb = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_cat_logging_kb")
+        .ok_or("missing settings_cat_logging_kb")?;
+    assert_eq!(
+        logging_kb.text, "1",
+        "9th category must show matching item count instead of Cmd+9"
+    );
+
+    // Cmd+1..8 map cleanly, Cmd+9 -> "all", out-of-range shortcuts never panic.
+    for n in 0..=15 {
+        settings.select_category_shortcut(n);
+    }
+    settings.select_category_shortcut(9);
+    assert_eq!(settings.active_category(), "all");
+    settings.select_category_shortcut(1);
+    assert_eq!(settings.active_category(), "display");
+
+    // Stepping categories traverses beyond 8 into plugin categories.
+    settings.select_category("all");
+    let mut seen_cats = Vec::new();
+    for _ in 0..=settings.categories().len() {
+        seen_cats.push(settings.step_category(1));
+    }
+    assert!(
+        seen_cats.iter().any(|c| c == "experimental labs"),
+        "step_category must traverse categories beyond 8; visited: {seen_cats:?}"
+    );
+
+    // Selecting the final overflow category in a tight viewport keeps it scrolled into rail bounds.
+    settings.select_category("experimental labs");
+    let mut tight_scene = RenderScene::new(900, 420, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut tight_hits = Vec::new();
+    settings.append_settings_modal_scene(900.0, 420.0, &theme, &mut tight_scene, &mut tight_hits);
+    let rail = tight_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "settings_category_rail")
+        .ok_or("missing settings_category_rail")?;
+    let active_cat_rect = find_rect(&tight_hits, "settings_cat_experimental labs")
+        .ok_or("active overflow category must remain visible inside tight rail")?;
+    assert!(
+        active_cat_rect.y >= rail.y
+            && active_cat_rect.y + active_cat_rect.height <= rail.y + rail.height + 0.5,
+        "overflow category rect {active_cat_rect:?} must stay within rail {rail:?}"
+    );
+    assert_eq!(settings.visible_entries().len(), 1);
+    assert_eq!(settings.visible_entries()[0].key, "labs.preview_flags");
+
+    Ok(())
+}
+
+#[test]
+fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -> TestResult {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-123-manifest-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let manifest_file = tmp_dir.join("owo-component.json");
+    std::fs::write(
+        &manifest_file,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "synth",
+            "version": "2.0.0",
+            "name": "OwO Synth",
+            "description": "Polyphonic audio studio plugin",
+            "settings_meta": {
+                "category": "Audio Plugins",
+                "order": 95,
+                "properties": {
+                    "synth.polyphony": {
+                        "type": "integer",
+                        "title": "Synth Polyphony",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "default": 8,
+                        "x-owo-scope": "product",
+                        "x-owo-widget": "slider"
+                    },
+                    "synth.api_token": {
+                        "type": "string",
+                        "title": "Synth Token",
+                        "x-owo-secret-ref": true,
+                        "default": "raw-must-not-stick"
+                    }
+                }
+            }
+        }))?,
+    )?;
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp_dir.clone()),
+    )?;
+
+    // 1. Apply owod config.schema (generic string for display.palette must NOT erase built-in enum options).
+    let schema_val = json!({
+        "fields": [
+            {
+                "key": "display.palette",
+                "value_type": "string",
+                "default_value": "default",
+                "description": "Active Boring color palette slug"
+            },
+            {
+                "key": "logging.level",
+                "value_type": { "enum": ["trace", "debug", "info", "warn", "error"] },
+                "default_value": "info",
+                "description": "Global control-plane log level"
+            },
+            {
+                "key": "telemetry.flush_ms",
+                "value_type": { "integer": { "min": 100, "max": 10000 } },
+                "default_value": 500,
+                "description": "Telemetry flush cadence in ms"
+            }
+        ]
+    });
+    let schema_added = rt.apply_config_schema(schema_val.as_object().ok_or("schema obj")?);
+    assert_eq!(schema_added, 3);
+
+    // 2. Apply service.component.list with both manifest_path (real file) and inline settings_meta.
+    let comp_list = json!({
+        "components": [
+            {
+                "service_id": "synth",
+                "display_name": "OwO Synth",
+                "state": "running",
+                "cold_start_supported": true,
+                "manifest_path": manifest_file.to_string_lossy()
+            },
+            {
+                "service_id": "custom-studio",
+                "display_name": "Custom Studio",
+                "state": "stopped",
+                "cold_start_supported": true,
+                "settings_meta": {
+                    "category": "Custom Studio",
+                    "order": 105,
+                    "properties": {
+                        "custom_studio.autosave": {
+                            "type": "boolean",
+                            "title": "Auto Save",
+                            "default": false
+                        }
+                    }
+                }
+            }
+        ]
+    });
+    let comp_added = rt.apply_component_list(comp_list.as_object().ok_or("comp list obj")?);
+    assert!(
+        comp_added >= 3,
+        "expected >=3 ingested manifest settings, got {comp_added}"
+    );
+
+    // 3. Apply service.discover with a live plugin surface + ptyd box_status with SSH/SSM hosts.
+    let discover = json!({
+        "products": [
+            {
+                "service_id": "synth",
+                "version": "2.0.0",
+                "online": true,
+                "abilities": {
+                    "commands": [{ "name": "synth.open", "description": "Open synth studio" }],
+                    "surfaces": [{ "surface": "synth", "title": "OwO Synth Studio", "description": "Live synth" }]
+                }
+            }
+        ]
+    });
+    let _ = rt.apply_service_discover(discover.as_object().ok_or("discover obj")?);
+    let boxes = json!({
+        "boxes": [
+            { "host_id": "local", "transport": "local", "link_state": "connected" },
+            { "host_id": "build-ssh", "transport": "ssh", "ssh_target": "dev@10.0.0.8", "link_state": "connected" },
+            { "host_id": "prod-ssm", "transport": "ssm", "ssh_target": "i-0123456789abcdef0", "link_state": "connected" }
+        ]
+    });
+    assert_eq!(
+        rt.apply_ptyd_boxes(boxes.as_object().ok_or("boxes obj")?),
+        2
+    );
+
+    // 4. Apply config.get response values including ingested keys AND an unknown key.
+    let cfg = json!({
+        "display.palette": "nord-clean",
+        "logging.level": "debug",
+        "telemetry.flush_ms": 1250,
+        "synth.polyphony": 24,
+        "synth.api_token": "raw-secret-from-wire-must-not-leak",
+        "custom_studio.autosave": true,
+        "ext.unknown_toggle": true
+    });
+    let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
+
+    let settings = rt.shell().settings();
+    // Built-in Mux enum options must survive owod generic string schema.
+    let pal = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "display.palette")
+        .ok_or("missing display.palette")?;
+    assert!(pal.options.contains(&"nord-clean".to_owned()));
+    assert_eq!(pal.current_value, json!("nord-clean"));
+
+    let log_lvl = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "logging.level")
+        .ok_or("missing logging.level")?;
+    assert_eq!(log_lvl.current_value, json!("debug"));
+
+    let poly = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "synth.polyphony")
+        .ok_or("missing synth.polyphony")?;
+    assert_eq!(poly.current_value, json!(24));
+
+    let tok = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "synth.api_token")
+        .ok_or("missing synth.api_token")?;
+    assert_eq!(tok.display_value(), "[REDACTED]");
+
+    let auto = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "custom_studio.autosave")
+        .ok_or("missing custom_studio.autosave")?;
+    assert_eq!(auto.current_value, json!(true));
+
+    // Unknown key from config.get must NOT be dropped.
+    let unknown = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "ext.unknown_toggle")
+        .ok_or("unknown config.get key must be preserved in SettingsViewState")?;
+    assert_eq!(unknown.current_value, json!(true));
+
+    // Buddy-uninstalled gate must coerce display.mode="fun" from config.get to "boring".
+    let mut gated = SettingsViewState::with_core_defaults();
+    gated.set_buddy_installed(false);
+    let _ = gated.sync_from_config_map(
+        json!({ "display.mode": "fun" }).as_object().ok_or("obj")?,
+        Some(9),
+    );
+    let mode_entry = gated
+        .entries()
+        .iter()
+        .find(|e| e.key == "display.mode")
+        .ok_or("missing display.mode")?;
+    assert_eq!(mode_entry.current_value, json!("boring"));
+    assert_eq!(gated.config_rev(), 9);
+
+    // Plugin & SSH/SSM host slots populated cleanly.
+    assert!(rt
+        .shell()
+        .live_plugin_slots()
+        .iter()
+        .any(|p| p.service_id == "synth"));
+    assert!(rt
+        .shell()
+        .live_plugin_slots()
+        .iter()
+        .any(|p| p.service_id == "custom-studio"));
+    assert_eq!(rt.shell().live_remote_hosts().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "owo-mux-123-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+
+    let mut shell = BoringShell::with_v16_live_workspace(Some(dir.clone()), None);
+    let clock = ManualClock::new(10_000);
+
+    // Initially zero hardcoded fake hosts or plugins.
+    assert!(shell.live_remote_hosts().is_empty());
+    assert!(shell.live_plugin_slots().is_empty());
+
+    // Populate live SSH/SSM remote hosts and a discovered plugin slot.
+    shell.set_live_remote_hosts(vec![
+        LiveRemoteHostSlot {
+            host_id: "dev-box".into(),
+            transport: "ssh".into(),
+            target: Some("dev@10.0.0.5".into()),
+            link_state: Some("connected".into()),
+        },
+        LiveRemoteHostSlot {
+            host_id: "edge-node".into(),
+            transport: "ssm".into(),
+            target: Some("i-0abcdef1234567890".into()),
+            link_state: Some("connected".into()),
+        },
+    ]);
+    shell.set_live_plugin_slots(vec![LivePluginSlot {
+        service_id: "synth".into(),
+        display_name: "OwO Synth".into(),
+        description: "Audio studio plugin".into(),
+        launch_action: Some("open".into()),
+        running: true,
+    }]);
+
+    // Open Session Picker via Cmd+P.
+    let open = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "p".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(open.session_picker_open);
+
+    let (scene, hits) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_100)?;
+    let modal_rect = find_rect(&hits, "session_picker").ok_or("missing session_picker")?;
+
+    // Verify all 6 agent selector pills render inside modal bounds.
+    for agent in ["shell", "claude", "codex", "agy", "kimi", "grok"] {
+        let pill = find_rect(&hits, &format!("session_picker_agent_{agent}"))
+            .ok_or_else(|| format!("missing agent pill {agent}"))?;
+        assert!(
+            pill.x >= modal_rect.x
+                && pill.y >= modal_rect.y
+                && pill.x + pill.width <= modal_rect.x + modal_rect.width + 0.5
+                && pill.y + pill.height <= modal_rect.y + modal_rect.height + 0.5,
+            "agent pill {agent} overflowed modal bounds"
+        );
+    }
+
+    // Verify Local, Agent, SSH/SSM Host, and Plugin slot hit rects render inside modal bounds.
+    for slot_id in [
+        "session_picker_core_live-local-cwd",
+        "session_picker_core_live-workspace",
+        "session_picker_core_live-home",
+        "session_picker_core_live-agent-claude",
+        "session_picker_core_live-agent-codex",
+        "session_picker_core_live-agent-agy",
+        "session_picker_core_live-agent-kimi",
+        "session_picker_core_live-agent-grok",
+        "session_picker_core_live-host-dev-box",
+        "session_picker_core_live-host-edge-node",
+        "session_picker_core_live-plugin-synth",
+    ] {
+        let r = find_rect(&hits, slot_id).ok_or_else(|| format!("missing slot {slot_id}"))?;
+        assert!(
+            r.y + r.height <= modal_rect.y + modal_rect.height + 0.5,
+            "slot {slot_id} overflowed modal bottom"
+        );
+    }
+    assert!(scene.texts.iter().any(|t| t.text == "SSH / SSM HOSTS"));
+    assert!(scene.texts.iter().any(|t| t.text == "PLUGIN SLOTS"));
+
+    // Tab cycles agent selector (shell -> claude) while keeping picker open.
+    assert_eq!(shell.selected_picker_agent(), "shell");
+    let tab_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "Tab".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(tab_res.session_picker_open);
+    assert_eq!(shell.selected_picker_agent(), "claude");
+
+    // Clicking a direct Agent preset (`live-agent-codex`) spawns a codex PTY session cleanly.
+    let codex_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("session_picker_core_live-agent-codex".into()),
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(!codex_res.session_picker_open);
+    assert!(!codex_res
+        .dispatched
+        .iter()
+        .any(|d| d.action.contains("unknown")));
+    let actions = shell.take_pty_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                agent: Some(ag),
+                program: Some(prog),
+                host_id: None,
+                ..
+            } if ag == "codex" && prog == "codex"
+        )),
+        "expected codex CreateSession action, got {actions:?}"
+    );
+
+    // Reopen picker, select kimi agent via click, then click SSH remote host (`dev-box`).
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "p".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("session_picker_agent_kimi".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("session_picker_core_live-host-dev-box".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let ssh_actions = shell.take_pty_actions();
+    assert!(
+        ssh_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                host_id: Some(h),
+                transport: Some(tr),
+                ssh_target: Some(tgt),
+                agent: Some(ag),
+                program: None,
+                ..
+            } if h == "dev-box" && tr == "ssh" && tgt == "dev@10.0.0.5" && ag == "kimi"
+        )),
+        "expected SSH CreateSession with host_id/transport/ssh_target/agent, got {ssh_actions:?}"
+    );
+
+    // Reopen picker, navigate via keyboard arrows to SSM host (`edge-node`, index 9) and press Enter.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "p".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                // 11 slots total (3 local + 5 agent + 2 remote + 1 plugin):
+                // ArrowLeft x2 wraps 0 -> 10 (plugin) -> 9 (edge-node SSM host).
+                InjectEvent::KeyTap {
+                    key: "ArrowLeft".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "ArrowLeft".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let ssm_actions = shell.take_pty_actions();
+    assert!(
+        ssm_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                host_id: Some(h),
+                transport: Some(tr),
+                ssh_target: Some(tgt),
+                ..
+            } if h == "edge-node" && tr == "ssm" && tgt == "i-0abcdef1234567890"
+        )),
+        "expected SSM CreateSession via keyboard Enter, got {ssm_actions:?}"
+    );
+
+    // Reopen picker, ArrowLeft once wraps 0 -> 10 (plugin slot `synth`), Enter dispatches LaunchPlugin.
+    let plugin_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "p".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "ArrowLeft".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(!plugin_res.session_picker_open);
+    let plugin_actions = shell.take_pty_actions();
+    assert!(
+        plugin_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::LaunchPlugin {
+                service_id,
+                action: Some(act),
+            } if service_id == "synth" && act == "open"
+        )),
+        "expected LaunchPlugin action for synth, got {plugin_actions:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_123_demo_session_picker_preserves_6_core_v2_cards_unchanged() -> TestResult {
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let clock = ManualClock::new(5_000);
+    let open = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "p".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(open.session_picker_open);
+
+    let (scene, hits) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 5_100)?;
+    let core_cards: Vec<&LayoutRect> = hits
+        .iter()
+        .filter(|r| r.id.starts_with("session_picker_core_"))
+        .collect();
+    assert_eq!(
+        core_cards.len(),
+        6,
+        "demo mode must preserve exact 6 CORE_V2_SESSIONS cards"
+    );
+    assert!(scene.texts.iter().any(|t| t.text == "CORE V2 SESSIONS"));
+    assert!(scene.texts.iter().any(|t| t.text == "6 BUILT-IN"));
+    assert!(
+        !hits
+            .iter()
+            .any(|r| r.id.starts_with("session_picker_agent_")),
+        "demo mode must not inject live agent selector pills"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_picker_actions(
+) -> TestResult {
+    use owo_ctl::{
+        read_frame, write_frame, Envelope, HelloResult, HelloSnapshot, ThemePreset,
+        MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-123-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))?;
+    let sock_path = tmp_dir.join("owod.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    let seen_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_calls);
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_clone = Arc::clone(&srv_stop);
+
+    let srv_handle = std::thread::spawn(move || -> Result<(), String> {
+        let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
+        conn.set_read_timeout(Some(Duration::from_millis(50)))
+            .map_err(|e| e.to_string())?;
+        // 1. Handshake
+        let hello_env = read_frame(&mut conn, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        if let Envelope::Req { id, .. } = hello_env {
+            let hello_res = HelloResult {
+                protocol: PROTOCOL_NAME.to_owned(),
+                negotiated_protocol_version: PROTOCOL_VERSION,
+                server_protocol_version: PROTOCOL_VERSION,
+                server_min_protocol_version: PROTOCOL_VERSION,
+                protocol_compat: None,
+                daemon_version: "2.0.0".to_owned(),
+                session_id: "ses_0123456789abcdef".to_owned(),
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                ping_interval_ms: 15_000,
+                idle_timeout_ms: 60_000,
+                capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                snapshot: HelloSnapshot {
+                    config_rev: 7,
+                    theme_preset: Some(ThemePreset::OwoBrass),
+                },
+                features: Vec::new(),
+                client_id: Some("owo-mux-test".to_owned()),
+                hub_epoch: Some(1),
+            };
+            let res_map = match serde_json::to_value(&hello_res) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            write_frame(
+                &mut conn,
+                &Envelope::ResOk {
+                    id,
+                    result: res_map,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        while !srv_stop_clone.load(Ordering::Acquire) {
+            let env = match read_frame(&mut conn, MAX_FRAME_BYTES) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if let Envelope::Req { id, method, params } = env {
+                if let Ok(mut log) = seen_srv.lock() {
+                    log.push((method.clone(), Value::Object(params.clone())));
+                }
+                let result: Map<String, Value> = match method.as_str() {
+                    "config.get" => match json!({
+                        "config_rev": 7,
+                        "config": {
+                            "logging.level": "warn",
+                            "synth.gain": 75
+                        }
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "config.schema" => match json!({
+                        "fields": [{
+                            "key": "logging.level",
+                            "value_type": { "enum": ["info", "warn", "error"] },
+                            "default_value": "info",
+                            "description": "Hub log level"
+                        }]
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "service.component.list" => match json!({
+                        "components": [{
+                            "service_id": "synth",
+                            "display_name": "OwO Synth",
+                            "state": "stopped",
+                            "cold_start_supported": true,
+                            "settings_meta": {
+                                "category": "Audio Plugins",
+                                "order": 95,
+                                "properties": {
+                                    "synth.gain": {
+                                        "type": "integer",
+                                        "title": "Master Gain",
+                                        "minimum": 0,
+                                        "maximum": 100,
+                                        "default": 50
+                                    }
+                                }
+                            }
+                        }]
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "service.discover" => match json!({
+                        "products": [{
+                            "service_id": "synth",
+                            "version": "2.0.0",
+                            "online": true,
+                            "abilities": {
+                                "commands": [{ "name": "synth.open" }],
+                                "surfaces": [{ "surface": "synth", "title": "OwO Synth" }]
+                            }
+                        }]
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "state.watch" => match json!({
+                        "snapshot": [{
+                            "service_id": "ptyd",
+                            "key": "ptyd.ready",
+                            "payload": { "online": true }
+                        }]
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "service.call" => {
+                        let svc = params
+                            .get("service_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let act = params.get("action").and_then(Value::as_str).unwrap_or("");
+                        match (svc, act) {
+                            ("ptyd", "box_status") => match json!({
+                                "boxes": [{
+                                    "host_id": "gpu-ssh",
+                                    "transport": "ssh",
+                                    "ssh_target": "ml@gpu.internal",
+                                    "link_state": "connected"
+                                }]
+                            }) {
+                                Value::Object(m) => m,
+                                _ => Map::new(),
+                            },
+                            ("ptyd", "session_list") => match json!({ "sessions": [] }) {
+                                Value::Object(m) => m,
+                                _ => Map::new(),
+                            },
+                            _ => Map::new(),
+                        }
+                    }
+                    _ => Map::new(),
+                };
+                let _ = write_frame(&mut conn, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES);
+            }
+        }
+        Ok(())
+    });
+
+    let target = MetalOffscreenTarget::new()?;
+    let runtime = Arc::new(Mutex::new(MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp_dir.clone()),
+    )?));
+    let rt_loop = Arc::clone(&runtime);
+    let sock_loop = sock_path.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_loop = Arc::clone(&shutdown);
+
+    let loop_handle = std::thread::spawn(move || {
+        let _ = run_owod_mux_loop(&sock_loop, rt_loop, shutdown_loop);
+    });
+
+    // Wait until startup schema/component/discover/box_status all hydrate into MuxRuntime.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut hydrated = false;
+    while Instant::now() < deadline {
+        if let Ok(guard) = runtime.lock() {
+            let has_log = guard
+                .shell()
+                .settings()
+                .entries()
+                .iter()
+                .any(|e| e.key == "logging.level" && e.current_value == json!("warn"));
+            let has_gain = guard
+                .shell()
+                .settings()
+                .entries()
+                .iter()
+                .any(|e| e.key == "synth.gain" && e.current_value == json!(75));
+            let has_host = guard
+                .shell()
+                .live_remote_hosts()
+                .iter()
+                .any(|h| h.host_id == "gpu-ssh" && h.transport == "ssh");
+            let has_plugin = guard
+                .shell()
+                .live_plugin_slots()
+                .iter()
+                .any(|p| p.service_id == "synth");
+            if has_log && has_gain && has_host && has_plugin {
+                hydrated = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        hydrated,
+        "live owod loop must hydrate config.schema, service.component.list, service.discover, config.get, and ptyd box_status"
+    );
+
+    // Queue SSH session creation + plugin launch via live Session Picker clicks and verify wire RPCs.
+    {
+        let mut guard = runtime.lock().map_err(|_| "lock poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "p".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("session_picker_agent_claude".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("session_picker_core_live-host-gpu-ssh".into()),
+                },
+                InjectEvent::KeyTap {
+                    key: "p".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("session_picker_core_live-plugin-synth".into()),
+                },
+            ],
+            extra: Map::new(),
+        })?;
+    }
+
+    let wire_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_ssh_create = false;
+    let mut saw_plugin_call = false;
+    while Instant::now() < wire_deadline {
+        if let Ok(calls) = seen_calls.lock() {
+            saw_ssh_create = calls.iter().any(|(m, p)| {
+                m == "service.call"
+                    && p.get("service_id").and_then(Value::as_str) == Some("ptyd")
+                    && p.get("action").and_then(Value::as_str) == Some("session_create")
+                    && p.get("arguments")
+                        .and_then(|a| a.get("host_id"))
+                        .and_then(Value::as_str)
+                        == Some("gpu-ssh")
+                    && p.get("arguments")
+                        .and_then(|a| a.get("transport"))
+                        .and_then(Value::as_str)
+                        == Some("ssh")
+                    && p.get("arguments")
+                        .and_then(|a| a.get("provider"))
+                        .and_then(Value::as_str)
+                        == Some("claude")
+                    && p.get("arguments").and_then(|a| a.get("program")).is_none()
+            });
+            saw_plugin_call = calls.iter().any(|(m, p)| {
+                m == "service.call"
+                    && p.get("service_id").and_then(Value::as_str) == Some("synth")
+                    && p.get("action").and_then(Value::as_str) == Some("open")
+            });
+            if saw_ssh_create && saw_plugin_call {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    srv_stop.store(true, Ordering::Release);
+    let _ = loop_handle.join();
+    let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        saw_ssh_create,
+        "expected remote SSH session_create RPC with host_id/transport/provider and omitted program"
+    );
+    assert!(
+        saw_plugin_call,
+        "expected synth.open service.call RPC on plugin slot click"
+    );
     Ok(())
 }

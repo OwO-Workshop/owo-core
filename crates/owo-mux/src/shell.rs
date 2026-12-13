@@ -258,6 +258,31 @@ pub fn terminal_grid_for_viewport(
     terminal_grid_for_pane(Rect::new(x, y, w, h), &empty_composer, false)
 }
 
+/// Remote SSH / AWS SSM host slot discovered from `owo-ptyd` (`box_status` / `session_list`)
+/// or `owod` config (zero hardcoded fake hosts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRemoteHostSlot {
+    pub host_id: String,
+    /// `"ssh"` or `"ssm"`.
+    pub transport: String,
+    /// Optional explicit SSH target (`user@host`) or AWS SSM instance ID (`i-...`).
+    pub target: Option<String>,
+    /// Optional live link status (`"connected"`, `"reconnecting"`, `"disconnected"`).
+    pub link_state: Option<String>,
+}
+
+/// Discoverable plugin / component slot populated from `owod` `service.component.list` /
+/// `service.discover` (zero hardcoded parked plugins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePluginSlot {
+    pub service_id: String,
+    pub display_name: String,
+    pub description: String,
+    /// Optional launch action on the service (e.g. `"open"`); `None` starts via `service.start`.
+    pub launch_action: Option<String>,
+    pub running: bool,
+}
+
 /// Outbound PTY intent queued by [`BoringShell`] for [`crate::runtime_bridge::MuxRuntime`] to send to `owo-ptyd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyShellAction {
@@ -267,6 +292,12 @@ pub enum PtyShellAction {
         cols: u16,
         rows: u16,
         cwd: Option<String>,
+        host_id: Option<String>,
+        transport: Option<String>,
+        ssh_target: Option<String>,
+        agent: Option<String>,
+        program: Option<String>,
+        args: Vec<String>,
     },
     ResizeSession {
         session_id: String,
@@ -278,6 +309,10 @@ pub enum PtyShellAction {
     },
     CloseSession {
         session_id: String,
+    },
+    LaunchPlugin {
+        service_id: String,
+        action: Option<String>,
     },
 }
 
@@ -588,6 +623,57 @@ const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 3] = [
     },
 ];
 
+/// Supported coding-agent selector pills in the live Session Picker (`Tab` / click).
+const LIVE_PICKER_AGENTS: [(&str, &str); 6] = [
+    ("shell", "Shell"),
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("agy", "Agy"),
+    ("kimi", "Kimi"),
+    ("grok", "Grok"),
+];
+
+#[derive(Debug, Clone, Copy)]
+struct LiveAgentPreset {
+    id: &'static str,
+    agent: &'static str,
+    name: &'static str,
+    icon: PxIcon,
+}
+
+const LIVE_AGENT_PRESETS: [LiveAgentPreset; 5] = [
+    LiveAgentPreset {
+        id: "live-agent-claude",
+        agent: "claude",
+        name: "Claude Code",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-codex",
+        agent: "codex",
+        name: "Codex CLI",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-agy",
+        agent: "agy",
+        name: "Agy / Gemini",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-kimi",
+        agent: "kimi",
+        name: "Kimi CLI",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-grok",
+        agent: "grok",
+        name: "Grok CLI",
+        icon: PxIcon::Terminal,
+    },
+];
+
 const PANEL_SCROLL_PX_PER_LINE: f64 = 24.0;
 
 #[inline]
@@ -627,6 +713,9 @@ pub struct BoringShell {
     helper_focused_chip: Option<usize>,
     session_picker_open: bool,
     session_picker_idx: usize,
+    session_picker_agent_idx: usize,
+    live_remote_hosts: Vec<LiveRemoteHostSlot>,
+    live_plugin_slots: Vec<LivePluginSlot>,
     buddy_picker_target: Option<BuddyPickerTarget>,
     buddy_picker_tab: BuddyPickerTab,
     buddy_picker_idx: usize,
@@ -756,6 +845,9 @@ impl BoringShell {
             helper_focused_chip: None,
             session_picker_open: false,
             session_picker_idx: 0,
+            session_picker_agent_idx: 0,
+            live_remote_hosts: Vec::new(),
+            live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
@@ -860,6 +952,9 @@ impl BoringShell {
             helper_focused_chip: None,
             session_picker_open: false,
             session_picker_idx: 0,
+            session_picker_agent_idx: 0,
+            live_remote_hosts: Vec::new(),
+            live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
@@ -2112,6 +2207,67 @@ impl BoringShell {
     #[must_use]
     pub fn local_hostname(&self) -> &str {
         &self.local_hostname
+    }
+
+    /// Replaces discovered SSH/SSM remote host slots shown in the live Session Picker.
+    pub fn set_live_remote_hosts(&mut self, hosts: Vec<LiveRemoteHostSlot>) {
+        self.live_remote_hosts = hosts;
+    }
+
+    /// Returns discovered SSH/SSM remote host slots for the live Session Picker.
+    #[must_use]
+    pub fn live_remote_hosts(&self) -> &[LiveRemoteHostSlot] {
+        &self.live_remote_hosts
+    }
+
+    /// Replaces discovered plugin/component launch slots shown in the live Session Picker.
+    pub fn set_live_plugin_slots(&mut self, plugins: Vec<LivePluginSlot>) {
+        self.live_plugin_slots = plugins;
+    }
+
+    /// Returns discovered plugin/component launch slots for the live Session Picker.
+    #[must_use]
+    pub fn live_plugin_slots(&self) -> &[LivePluginSlot] {
+        &self.live_plugin_slots
+    }
+
+    /// Returns the currently selected Agent slug in the live Session Picker.
+    #[must_use]
+    pub fn selected_picker_agent(&self) -> &'static str {
+        LIVE_PICKER_AGENTS[self.session_picker_agent_idx % LIVE_PICKER_AGENTS.len()].0
+    }
+
+    /// Selects a live Session Picker agent by slug (`shell`, `claude`, `codex`, `agy`, `kimi`, `grok`).
+    pub fn set_selected_picker_agent(&mut self, agent: &str) -> bool {
+        let lower = agent.trim().to_ascii_lowercase();
+        if let Some(pos) = LIVE_PICKER_AGENTS.iter().position(|(id, _)| *id == lower) {
+            self.session_picker_agent_idx = pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn live_picker_slot_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(
+            LIVE_SESSION_TEMPLATES.len()
+                + LIVE_AGENT_PRESETS.len()
+                + self.live_remote_hosts.len()
+                + self.live_plugin_slots.len(),
+        );
+        for tpl in &LIVE_SESSION_TEMPLATES {
+            ids.push(tpl.id.to_owned());
+        }
+        for preset in &LIVE_AGENT_PRESETS {
+            ids.push(preset.id.to_owned());
+        }
+        for host in &self.live_remote_hosts {
+            ids.push(format!("live-host-{}", host.host_id));
+        }
+        for plugin in &self.live_plugin_slots {
+            ids.push(format!("live-plugin-{}", plugin.service_id));
+        }
+        ids
     }
 
     /// Returns the working directory associated with the currently active session.
@@ -4259,8 +4415,27 @@ impl BoringShell {
     ) {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let modal_w = (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w);
-        let desired_h: f64 = 258.0;
+        let modal_w = if self.live_workspace {
+            (viewport_w * 0.92).clamp(240.0, 560.0).min(viewport_w)
+        } else {
+            (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w)
+        };
+        let desired_h: f64 = if self.live_workspace {
+            let local_agent_rows =
+                (LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len()).div_ceil(3);
+            let host_rows = self.live_remote_hosts.len().div_ceil(3);
+            let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
+            let mut h = 38.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 74.0 + 18.0;
+            if host_rows > 0 {
+                h += 24.0 + (host_rows as f64) * 74.0;
+            }
+            if plugin_rows > 0 {
+                h += 24.0 + (plugin_rows as f64) * 74.0;
+            }
+            h
+        } else {
+            258.0
+        };
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let modal_h = desired_h.min((viewport_h - my - 16.0).max(180.0));
         let mx = ((viewport_w - modal_w) * 0.5).floor();
@@ -4389,64 +4564,123 @@ impl BoringShell {
             Z_MODAL,
         );
 
-        // Section Header & template cards: live mode shows 3 real local shell templates;
-        // demo mode preserves the 6 Core v2 showcase cards for visual regression parity.
-        let sec_y = my + hdr_h + 12.0;
-        let (sec_lbl, sec_cnt) = if self.live_workspace {
-            ("LOCAL SHELL TEMPLATES", "3 TEMPLATES")
-        } else {
-            ("CORE V2 SESSIONS", "6 BUILT-IN")
-        };
-        scene.push_text(SceneText {
-            id: "session_picker_sec_lbl".into(),
-            x: mx + 14.0,
-            y: sec_y,
-            width: 180.0,
-            height: 16.0,
-            text: sec_lbl.into(),
-            font_size: 9.5,
-            bold: true,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_MODAL,
-        });
-        scene.push_text(SceneText {
-            id: "session_picker_sec_cnt".into(),
-            x: mx + modal_w - 114.0,
-            y: sec_y,
-            width: 100.0,
-            height: 16.0,
-            text: sec_cnt.into(),
-            font_size: 9.5,
-            bold: true,
-            color: t.muted,
-            align: TextAlign::Right,
-            z_layer: Z_MODAL,
-        });
-
-        let grid_x = mx + 14.0;
-        let grid_y = sec_y + 22.0;
+        // Section Header & template cards: live mode shows Agent selector + Local/Agent/SSH/SSM/Plugin
+        // slots; demo mode preserves the 6 Core v2 showcase cards for visual regression parity.
         let gap = 8.0;
         let cols = 3usize;
+        let grid_x = mx + 14.0;
         let card_w = ((modal_w - 28.0 - gap * ((cols - 1) as f64)) / (cols as f64)).max(64.0);
-        let card_h = 82.0;
+        let max_modal_y = my + modal_h - 8.0;
 
         if self.live_workspace {
-            let selected = self.session_picker_idx % LIVE_SESSION_TEMPLATES.len();
+            // Agent selector bar (`Tab` cycles, click selects)
+            let agent_bar_y = my + hdr_h + 10.0;
+            scene.push_text(SceneText {
+                id: "session_picker_agent_lbl".into(),
+                x: mx + 14.0,
+                y: agent_bar_y + 3.0,
+                width: 48.0,
+                height: 16.0,
+                text: "AGENT".into(),
+                font_size: 8.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            let pill_gap = 5.0;
+            let pills_x0 = mx + 64.0;
+            let pills_avail_w = (modal_w - 78.0).max(120.0);
+            let pill_w = ((pills_avail_w - pill_gap * ((LIVE_PICKER_AGENTS.len() - 1) as f64))
+                / (LIVE_PICKER_AGENTS.len() as f64))
+                .max(36.0);
+            let selected_agent_idx = self.session_picker_agent_idx % LIVE_PICKER_AGENTS.len();
+            for (ai, (slug, label)) in LIVE_PICKER_AGENTS.iter().enumerate() {
+                let px = pills_x0 + (ai as f64) * (pill_w + pill_gap);
+                let active_ag = ai == selected_agent_idx;
+                let pill_id = format!("session_picker_agent_{slug}");
+                let pill_quad = SceneQuad::new(
+                    &pill_id,
+                    "modal_action",
+                    px,
+                    agent_bar_y,
+                    pill_w,
+                    22.0,
+                    if active_ag { t.accent } else { pill_bg(theme) },
+                )
+                .with_border(if active_ag { t.accent } else { t.border }, 1.5)
+                .with_z_layer(Z_MODAL);
+                hit_rects.push(pill_quad.to_layout_rect());
+                scene.push_quad(pill_quad);
+                scene.push_text(SceneText {
+                    id: format!("{pill_id}_txt"),
+                    x: px + 2.0,
+                    y: agent_bar_y + 3.0,
+                    width: (pill_w - 4.0).max(16.0),
+                    height: 16.0,
+                    text: (*label).to_owned(),
+                    font_size: 8.5,
+                    bold: true,
+                    color: if active_ag { t.bg } else { t.text },
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+            }
+
+            let total_live_slots = LIVE_SESSION_TEMPLATES.len()
+                + LIVE_AGENT_PRESETS.len()
+                + self.live_remote_hosts.len()
+                + self.live_plugin_slots.len();
+            let selected = self.session_picker_idx % total_live_slots.max(1);
+            let card_h = 66.0;
             let active_dir_name = workspace_name_from_cwd(self.active_session_cwd());
             let ws_dir_name = workspace_name_from_cwd(&self.workspace_root_cwd);
-            let subtitles = [
+            let local_subtitles = [
                 format!("{} · {}", self.local_hostname, active_dir_name),
                 format!("{} · {}", self.local_hostname, ws_dir_name),
                 format!("{} · ~", self.local_hostname),
             ];
-            for (idx, tpl) in LIVE_SESSION_TEMPLATES.iter().enumerate() {
-                let col = idx % cols;
-                let row = idx / cols;
-                let cx = grid_x + (col as f64) * (card_w + gap);
-                let cy = grid_y + (row as f64) * (card_h + gap);
-                let is_active = idx == selected;
-                let card_id = format!("session_picker_core_{}", tpl.id);
+
+            let mut cur_y = agent_bar_y + 30.0;
+            let local_agent_count = LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len();
+            scene.push_text(SceneText {
+                id: "session_picker_sec_lbl".into(),
+                x: mx + 14.0,
+                y: cur_y,
+                width: 220.0,
+                height: 16.0,
+                text: "LOCAL & AGENT SESSIONS".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            scene.push_text(SceneText {
+                id: "session_picker_sec_cnt".into(),
+                x: mx + modal_w - 114.0,
+                y: cur_y,
+                width: 100.0,
+                height: 16.0,
+                text: format!("{local_agent_count} SLOTS"),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Right,
+                z_layer: Z_MODAL,
+            });
+            cur_y += 20.0;
+
+            let push_live_card = |scene: &mut RenderScene,
+                                  hit_rects: &mut Vec<LayoutRect>,
+                                  card_id: String,
+                                  cx: f64,
+                                  cy: f64,
+                                  is_active: bool,
+                                  icon: PxIcon,
+                                  icon_color: ColorRgba,
+                                  name: String,
+                                  sub: String| {
                 let bg = if is_active {
                     ColorRgba::rgba(255, 255, 255, 16)
                 } else if theme.palette_id == "paper-light" {
@@ -4459,24 +4693,23 @@ impl BoringShell {
                     .with_z_layer(Z_MODAL);
                 hit_rects.push(card.to_layout_rect());
                 scene.push_quad(card);
-
                 push_px_icon_themed(
                     scene,
                     theme.mode,
                     &format!("{card_id}_icon"),
-                    tpl.icon,
-                    Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
-                    Some(if is_active { t.accent } else { t.text }),
+                    icon,
+                    Rect::new(cx + (card_w - 16.0) * 0.5, cy + 8.0, 16.0, 16.0),
+                    Some(if is_active { t.accent } else { icon_color }),
                     Z_MODAL,
                 );
                 scene.push_text(SceneText {
                     id: format!("{card_id}_name"),
                     x: cx + 4.0,
-                    y: cy + 38.0,
+                    y: cy + 29.0,
                     width: card_w - 8.0,
-                    height: 16.0,
-                    text: tpl.name.to_owned(),
-                    font_size: 10.5,
+                    height: 15.0,
+                    text: name,
+                    font_size: 10.0,
                     bold: true,
                     color: t.text,
                     align: TextAlign::Center,
@@ -4485,18 +4718,196 @@ impl BoringShell {
                 scene.push_text(SceneText {
                     id: format!("{card_id}_sub"),
                     x: cx + 4.0,
-                    y: cy + 56.0,
+                    y: cy + 46.0,
                     width: card_w - 8.0,
-                    height: 14.0,
-                    text: subtitles[idx].clone(),
-                    font_size: 8.5,
+                    height: 13.0,
+                    text: sub,
+                    font_size: 8.2,
                     bold: false,
                     color: t.muted,
                     align: TextAlign::Center,
                     z_layer: Z_MODAL,
                 });
+            };
+
+            let mut global_idx = 0usize;
+            for (li, tpl) in LIVE_SESSION_TEMPLATES.iter().enumerate() {
+                let cx = grid_x + ((li % cols) as f64) * (card_w + gap);
+                let cy = cur_y + ((li / cols) as f64) * (card_h + gap);
+                if cy + card_h <= max_modal_y {
+                    push_live_card(
+                        scene,
+                        hit_rects,
+                        format!("session_picker_core_{}", tpl.id),
+                        cx,
+                        cy,
+                        global_idx == selected,
+                        tpl.icon,
+                        t.text,
+                        tpl.name.to_owned(),
+                        local_subtitles[li].clone(),
+                    );
+                }
+                global_idx += 1;
+            }
+            for (ai, preset) in LIVE_AGENT_PRESETS.iter().enumerate() {
+                let grid_pos = LIVE_SESSION_TEMPLATES.len() + ai;
+                let cx = grid_x + ((grid_pos % cols) as f64) * (card_w + gap);
+                let cy = cur_y + ((grid_pos / cols) as f64) * (card_h + gap);
+                if cy + card_h <= max_modal_y {
+                    push_live_card(
+                        scene,
+                        hit_rects,
+                        format!("session_picker_core_{}", preset.id),
+                        cx,
+                        cy,
+                        global_idx == selected,
+                        preset.icon,
+                        t.text,
+                        preset.name.to_owned(),
+                        format!("{} · {}", preset.agent, active_dir_name),
+                    );
+                }
+                global_idx += 1;
+            }
+            let local_agent_rows = local_agent_count.div_ceil(cols);
+            cur_y += (local_agent_rows as f64) * (card_h + gap) + 4.0;
+
+            if !self.live_remote_hosts.is_empty() && cur_y + 20.0 <= max_modal_y {
+                scene.push_text(SceneText {
+                    id: "session_picker_hosts_lbl".into(),
+                    x: mx + 14.0,
+                    y: cur_y,
+                    width: 220.0,
+                    height: 16.0,
+                    text: "SSH / SSM HOSTS".into(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: "session_picker_hosts_cnt".into(),
+                    x: mx + modal_w - 114.0,
+                    y: cur_y,
+                    width: 100.0,
+                    height: 16.0,
+                    text: format!("{} HOSTS", self.live_remote_hosts.len()),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                cur_y += 20.0;
+                for (hi, host) in self.live_remote_hosts.iter().enumerate() {
+                    let cx = grid_x + ((hi % cols) as f64) * (card_w + gap);
+                    let cy = cur_y + ((hi / cols) as f64) * (card_h + gap);
+                    if cy + card_h <= max_modal_y {
+                        let tr_label = host.transport.to_ascii_uppercase();
+                        let target_sub = host.target.as_deref().unwrap_or(host.host_id.as_str());
+                        push_live_card(
+                            scene,
+                            hit_rects,
+                            format!("session_picker_core_live-host-{}", host.host_id),
+                            cx,
+                            cy,
+                            global_idx == selected,
+                            PxIcon::Terminal,
+                            t.ok,
+                            host.host_id.clone(),
+                            format!("{tr_label} · {target_sub}"),
+                        );
+                    }
+                    global_idx += 1;
+                }
+                let host_rows = self.live_remote_hosts.len().div_ceil(cols);
+                cur_y += (host_rows as f64) * (card_h + gap) + 4.0;
+            } else {
+                global_idx += self.live_remote_hosts.len();
+            }
+
+            if !self.live_plugin_slots.is_empty() && cur_y + 20.0 <= max_modal_y {
+                scene.push_text(SceneText {
+                    id: "session_picker_plugins_lbl".into(),
+                    x: mx + 14.0,
+                    y: cur_y,
+                    width: 220.0,
+                    height: 16.0,
+                    text: "PLUGIN SLOTS".into(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: "session_picker_plugins_cnt".into(),
+                    x: mx + modal_w - 114.0,
+                    y: cur_y,
+                    width: 100.0,
+                    height: 16.0,
+                    text: format!("{} PLUGINS", self.live_plugin_slots.len()),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                cur_y += 20.0;
+                for (pi, plugin) in self.live_plugin_slots.iter().enumerate() {
+                    let cx = grid_x + ((pi % cols) as f64) * (card_w + gap);
+                    let cy = cur_y + ((pi / cols) as f64) * (card_h + gap);
+                    if cy + card_h <= max_modal_y {
+                        let state_lbl = if plugin.running { "running" } else { "stopped" };
+                        push_live_card(
+                            scene,
+                            hit_rects,
+                            format!("session_picker_core_live-plugin-{}", plugin.service_id),
+                            cx,
+                            cy,
+                            global_idx == selected,
+                            PxIcon::Gear,
+                            t.text,
+                            plugin.display_name.clone(),
+                            format!("{} · {state_lbl}", plugin.service_id),
+                        );
+                    }
+                    global_idx += 1;
+                }
             }
         } else {
+            let sec_y = my + hdr_h + 12.0;
+            scene.push_text(SceneText {
+                id: "session_picker_sec_lbl".into(),
+                x: mx + 14.0,
+                y: sec_y,
+                width: 180.0,
+                height: 16.0,
+                text: "CORE V2 SESSIONS".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            scene.push_text(SceneText {
+                id: "session_picker_sec_cnt".into(),
+                x: mx + modal_w - 114.0,
+                y: sec_y,
+                width: 100.0,
+                height: 16.0,
+                text: "6 BUILT-IN".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Right,
+                z_layer: Z_MODAL,
+            });
+
+            let grid_y = sec_y + 22.0;
+            let card_h = 82.0;
             let selected = self.session_picker_idx % CORE_V2_SESSIONS.len();
 
             for (idx, tpl) in CORE_V2_SESSIONS.iter().enumerate() {
@@ -6464,21 +6875,99 @@ impl BoringShell {
     }
 
     fn spawn_live_shell_in_dir(&mut self, dir: PathBuf) -> String {
+        self.spawn_live_local_session(dir, "shell")
+    }
+
+    fn spawn_live_local_session(&mut self, dir: PathBuf, agent: &str) -> String {
         let ws = workspace_name_from_cwd(&dir);
         let host = self.local_hostname.clone();
+        let agent_slug = if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent) {
+            agent
+        } else {
+            "shell"
+        };
+        let title = if agent_slug == "shell" {
+            ws.clone()
+        } else {
+            format!("{agent_slug} · {ws}")
+        };
         let id = self
             .left_rail
-            .create_live_shell_session(None, &ws, &host, &ws);
+            .create_live_shell_session(None, &title, &host, &ws);
+        if agent_slug != "shell" {
+            let folders = self.left_rail.folders().to_vec();
+            let mut sessions = self.left_rail.sessions().to_vec();
+            if let Some(item) = sessions.iter_mut().find(|s| s.id == id) {
+                item.agent_type = agent_slug.to_owned();
+                item.kind = SessionKind::from_agent_type(agent_slug);
+            }
+            self.left_rail
+                .replace_sessions(folders, sessions, Some(&id));
+        }
         let cwd_str = dir.to_string_lossy().into_owned();
         self.session_cwds.insert(id.clone(), dir);
+        self.sync_terminal_session();
+        let program = if agent_slug == "shell" {
+            None
+        } else {
+            Some(agent_slug.to_owned())
+        };
+        self.pending_pty_actions
+            .push(PtyShellAction::CreateSession {
+                session_id: id.clone(),
+                title,
+                cols: self.terminal.screen().cols(),
+                rows: self.terminal.screen().rows(),
+                cwd: Some(cwd_str),
+                host_id: None,
+                transport: None,
+                ssh_target: None,
+                agent: Some(agent_slug.to_owned()),
+                program,
+                args: Vec::new(),
+            });
+        id
+    }
+
+    fn spawn_live_remote_session(&mut self, host: &LiveRemoteHostSlot, agent: &str) -> String {
+        let agent_slug = if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent) {
+            agent
+        } else {
+            "shell"
+        };
+        let ws = host.target.as_deref().unwrap_or(host.host_id.as_str());
+        let title = if agent_slug == "shell" {
+            host.host_id.clone()
+        } else {
+            format!("{agent_slug} · {}", host.host_id)
+        };
+        let id = self
+            .left_rail
+            .create_live_shell_session(None, &title, &host.host_id, ws);
+        if agent_slug != "shell" {
+            let folders = self.left_rail.folders().to_vec();
+            let mut sessions = self.left_rail.sessions().to_vec();
+            if let Some(item) = sessions.iter_mut().find(|s| s.id == id) {
+                item.agent_type = agent_slug.to_owned();
+                item.kind = SessionKind::from_agent_type(agent_slug);
+            }
+            self.left_rail
+                .replace_sessions(folders, sessions, Some(&id));
+        }
         self.sync_terminal_session();
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
-                title: ws,
+                title,
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
-                cwd: Some(cwd_str),
+                cwd: None,
+                host_id: Some(host.host_id.clone()),
+                transport: Some(host.transport.clone()),
+                ssh_target: host.target.clone(),
+                agent: Some(agent_slug.to_owned()),
+                program: None,
+                args: Vec::new(),
             });
         id
     }
@@ -6497,6 +6986,12 @@ impl BoringShell {
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
+                host_id: None,
+                transport: None,
+                ssh_target: None,
+                agent: Some("shell".to_owned()),
+                program: None,
+                args: Vec::new(),
             });
         self.monitor_wire.record_wire_frame(
             now_ms,
@@ -6513,13 +7008,49 @@ impl BoringShell {
     fn open_core_v2_session(&mut self, template_id: &str, now_ms: u64) -> String {
         self.session_picker_open = false;
         if self.live_workspace {
+            let selected_agent = self.selected_picker_agent();
+            if let Some(host_id) = template_id.strip_prefix("live-host-") {
+                if let Some(host) = self
+                    .live_remote_hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .cloned()
+                {
+                    let id = self.spawn_live_remote_session(&host, selected_agent);
+                    return format!("session_picker:spawn:{id}");
+                }
+                return format!("session_picker:unknown:{template_id}");
+            }
+            if let Some(service_id) = template_id.strip_prefix("live-plugin-") {
+                if let Some(plugin) = self
+                    .live_plugin_slots
+                    .iter()
+                    .find(|p| p.service_id == service_id)
+                    .cloned()
+                {
+                    self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
+                        service_id: plugin.service_id.clone(),
+                        action: plugin.launch_action,
+                    });
+                    return format!("session_picker:plugin:{}", plugin.service_id);
+                }
+                return format!("session_picker:unknown:{template_id}");
+            }
+            if let Some(agent_slug) = template_id.strip_prefix("live-agent-") {
+                if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent_slug) {
+                    let dir = self.active_session_cwd().to_path_buf();
+                    let id = self.spawn_live_local_session(dir, agent_slug);
+                    return format!("session_picker:spawn:{id}");
+                }
+                return format!("session_picker:unknown:{template_id}");
+            }
             let dir = match template_id {
                 "live-local-cwd" => self.active_session_cwd().to_path_buf(),
                 "live-workspace" => self.workspace_root_cwd.clone(),
                 "live-home" => user_home_dir().unwrap_or_else(|| self.workspace_root_cwd.clone()),
                 _ => return format!("session_picker:unknown:{template_id}"),
             };
-            let id = self.spawn_live_shell_in_dir(dir);
+            let id = self.spawn_live_local_session(dir, selected_agent);
             return format!("session_picker:spawn:{id}");
         }
         let Some(tpl) = CORE_V2_SESSIONS.iter().find(|t| t.id == template_id) else {
@@ -6564,6 +7095,12 @@ impl BoringShell {
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
+                host_id: None,
+                transport: None,
+                ssh_target: None,
+                agent: Some(tpl.agent_type.to_owned()),
+                program: None,
+                args: Vec::new(),
             });
         self.monitor_wire.record_wire_frame(
             now_ms,
@@ -7109,6 +7646,18 @@ impl BoringShell {
                     }
                 }
                 "tab" => {
+                    if self.session_picker_open && self.live_workspace {
+                        let len = LIVE_PICKER_AGENTS.len();
+                        self.session_picker_agent_idx = if has_shift {
+                            (self.session_picker_agent_idx + len - 1) % len
+                        } else {
+                            (self.session_picker_agent_idx + 1) % len
+                        };
+                        return format!(
+                            "key_tap:tab->session_picker_agent:{}",
+                            self.selected_picker_agent()
+                        );
+                    }
                     if self.buddy_picker_target.is_some() {
                         self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
@@ -7410,7 +7959,7 @@ impl BoringShell {
         // 4. Session Picker (`Cmd+N x2` / `Cmd+P`)
         if self.session_picker_open {
             let len = if self.live_workspace {
-                LIVE_SESSION_TEMPLATES.len()
+                self.live_picker_slot_ids().len().max(1)
             } else {
                 CORE_V2_SESSIONS.len()
             };
@@ -7808,13 +8357,17 @@ impl BoringShell {
         }
         if self.session_picker_open {
             let tpl_id = if self.live_workspace {
-                let idx = self.session_picker_idx % LIVE_SESSION_TEMPLATES.len();
-                LIVE_SESSION_TEMPLATES[idx].id
+                let slots = self.live_picker_slot_ids();
+                let idx = self.session_picker_idx % slots.len().max(1);
+                slots
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| "live-local-cwd".to_owned())
             } else {
                 let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();
-                CORE_V2_SESSIONS[idx].id
+                CORE_V2_SESSIONS[idx].id.to_owned()
             };
-            return Some(self.open_core_v2_session(tpl_id, now_ms));
+            return Some(self.open_core_v2_session(&tpl_id, now_ms));
         }
         if self.buddy_picker_target.is_some() {
             match self.buddy_picker_tab {
@@ -8323,6 +8876,11 @@ impl BoringShell {
             self.apply_buddy_picker_selection(None, None, Some(acc));
             self.buddy_picker_idx = self.current_buddy_picker_active_index();
             return format!("click:buddy_acc:{aid}");
+        }
+        if let Some(agent_slug) = other.strip_prefix("session_picker_agent_") {
+            if self.set_selected_picker_agent(agent_slug) {
+                return format!("click:session_picker_agent:{agent_slug}");
+            }
         }
         if let Some(tpl_id) = other.strip_prefix("session_picker_core_") {
             return self.open_core_v2_session(tpl_id, now_ms);
