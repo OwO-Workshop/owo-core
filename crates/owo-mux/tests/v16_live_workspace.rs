@@ -89,12 +89,12 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     let dir = make_temp_dir("owo-live-ws")?;
     let mut shell = BoringShell::with_v16_live_workspace(Some(dir.clone()), Some("macbook".into()));
 
-    // 1. Left rail: single LOCAL folder with 1 real shell session named after cwd + real host.
+    // 1. Left rail: zero default folders; 1 clean top-level ungrouped shell session named after cwd + real host.
     assert!(shell.is_live_workspace());
-    assert_eq!(shell.left_rail().folders().len(), 1);
-    assert_eq!(shell.left_rail().folders()[0].name, "LOCAL");
+    assert!(shell.left_rail().folders().is_empty());
     assert_eq!(shell.left_rail().sessions().len(), 1);
     let sess = &shell.left_rail().sessions()[0];
+    assert_eq!(sess.folder_id(), None);
     assert_eq!(sess.name, workspace_name_from_cwd(&dir));
     assert_eq!(sess.host, "macbook");
     assert!(!shell.left_rail().habitat().is_alert);
@@ -103,6 +103,20 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     // 2. Telemetry strip omits CTX / 5H / 7D when no real agent telemetry exists.
     let (base_scene, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
+    assert!(
+        !base_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("folder_hdr_")),
+        "live workspace with zero folders must render zero folder header quads"
+    );
+    assert!(
+        base_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "session_tile_local-1"),
+        "live workspace must render top-level ungrouped session tile"
+    );
     let base_text = all_scene_text(&base_scene);
     assert_no_placeholders("live base scene", &base_text);
     for card in FORBIDDEN_DEMO_SESSION_CARDS {
@@ -221,6 +235,18 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
         &clock,
     )?;
     assert_eq!(shell.left_rail().sessions().len(), 2);
+    assert!(
+        shell.left_rail().folders().is_empty(),
+        "new live sessions must join as ungrouped top-level tiles without creating a folder"
+    );
+    assert!(
+        shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .all(|s| s.folder_id().is_none()),
+        "all live sessions created via picker must start ungrouped"
+    );
     let actions = shell.take_pty_actions();
     assert!(
         actions.iter().any(|a| matches!(
@@ -894,5 +920,66 @@ fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> Te
         rt.shell().top_bar().auth_summary_status(),
         AuthProviderStatus::NeedsLogin
     );
+    Ok(())
+}
+
+#[test]
+fn ticket_114_live_optional_folders_group_creation_and_empty_folder_auto_dissolve() -> TestResult {
+    use owo_mux::left_rail::{InlineRenameTarget, LeftRailState};
+
+    let mut rail = LeftRailState::live_local("owo-v2", "macbook", "owo-v2");
+    assert!(rail.folders().is_empty());
+    assert_eq!(rail.sessions().len(), 1);
+    assert_eq!(rail.sessions()[0].folder_id(), None);
+    let first_id = rail.sessions()[0].id.clone();
+
+    // New live sessions join top-level ungrouped unless an explicit folder is provided.
+    let second_id = rail.create_live_shell_session(None, "api", "macbook", "api");
+    assert!(rail.folders().is_empty());
+    assert!(rail.sessions().iter().all(|s| s.folder_id().is_none()));
+
+    // Grouping first_id onto second_id creates "Group 1" with [second_id, first_id] and opens inline rename.
+    let folder = rail
+        .group_sessions_into_folder(&first_id, &second_id)
+        .ok_or("expected new folder from grouping two ungrouped sessions")?;
+    assert_eq!(folder, "Group 1");
+    assert_eq!(rail.folders().len(), 1);
+    assert_eq!(rail.folders()[0].name, "Group 1");
+    assert_eq!(
+        rail.inline_rename_target(),
+        Some(InlineRenameTarget::Folder("Group 1".into()))
+    );
+    let group_members: Vec<&str> = rail
+        .sessions()
+        .iter()
+        .filter(|s| s.folder_id() == Some("Group 1"))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        group_members,
+        vec![second_id.as_str(), first_id.as_str()],
+        "new folder must order members as [target_id, dragged_id]"
+    );
+
+    // Creating a 3rd live session with folder=None still joins top-level ungrouped even when a folder exists.
+    let third_id = rail.create_live_shell_session(None, "docs", "macbook", "docs");
+    let third = rail
+        .sessions()
+        .iter()
+        .find(|s| s.id == third_id)
+        .ok_or("missing third session")?;
+    assert_eq!(third.folder_id(), None);
+
+    // Deleting one member keeps "Group 1" (1 session); deleting the last member auto-dissolves it.
+    assert!(rail.delete_session(&first_id));
+    assert_eq!(rail.folders().len(), 1);
+    assert!(rail.delete_session(&second_id));
+    assert!(
+        rail.folders().is_empty(),
+        "deleting the last session in a folder must dissolve the empty folder"
+    );
+    assert_eq!(rail.sessions().len(), 1);
+    assert_eq!(rail.sessions()[0].id, third_id);
+    assert_eq!(rail.sessions()[0].folder_id(), None);
     Ok(())
 }
