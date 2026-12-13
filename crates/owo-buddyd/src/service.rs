@@ -541,6 +541,18 @@ impl BuddyService {
         self.hw.record_lease_acquired(tier, lease_id, now_ms);
     }
 
+    /// Plans an immediate `hw.draw` for an active mini-game right after a Tier 2 lease is granted.
+    pub fn plan_active_minigame_hw_draw(&mut self) -> Result<BuddyEffects, BuddyError> {
+        let mut effects = BuddyEffects::default();
+        if let Some(ref game) = self.active_minigame {
+            let frame = game.render_frame();
+            if let Some(draw_call) = self.hw.plan_interactive_draw(&frame)? {
+                effects.hw_calls.push(draw_call);
+            }
+        }
+        Ok(effects)
+    }
+
     /// Clears cached HW lease state (e.g. after `ResErr` on `hw.draw` or `hw.lease_acquire`).
     pub fn clear_hw_lease(&mut self) {
         self.hw.clear_lease();
@@ -2043,8 +2055,20 @@ pub fn run_owod_service_loop(
                                 .and_then(Value::as_u64)
                                 .and_then(|v| u8::try_from(v).ok())
                                 .unwrap_or(tier);
-                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            guard.record_hw_lease_acquired(resolved_tier, lease_id.to_owned());
+                            let effects = {
+                                let mut guard =
+                                    service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                                guard.record_hw_lease_acquired(resolved_tier, lease_id.to_owned());
+                                guard.plan_active_minigame_hw_draw()?
+                            };
+                            flush_effects(
+                                &mut stream,
+                                &service,
+                                &effects,
+                                &mut next_req_id,
+                                &mut pending_reqs,
+                                max_frame_bytes,
+                            )?;
                         }
                     }
                     Some(PendingOutboundReq::HwAssetUpload { .. } | PendingOutboundReq::HwDraw | PendingOutboundReq::HwOther)

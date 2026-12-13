@@ -11,6 +11,7 @@ pub mod mux_skin;
 pub mod palette;
 pub mod render_target;
 pub mod right_panel;
+pub mod runtime_bridge;
 pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;
