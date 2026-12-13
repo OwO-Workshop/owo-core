@@ -721,9 +721,31 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         thread::sleep(Duration::from_millis(20));
     }
 
+    // Settle the virtual OwO Terminal (250ms USB settle) BEFORE taking baseline captures so
+    // `before_hw_packets` excludes any pre-chord deferred ambient packets.
+    let _ = call_service(
+        &mut admin,
+        "hw",
+        "inject",
+        serde_json::to_value(&InjectBatchParams {
+            surface: Some("hw".into()),
+            events: vec![InjectEvent::AdvanceMs { ms: 260 }],
+            extra: Map::new(),
+        })?
+        .as_object()
+        .cloned()
+        .unwrap_or_default(),
+    )?;
+
     let before_hw_status = call_service(&mut admin, "hw", "status", Map::new())?;
     let before_hw_packets = before_hw_status
         .get("terminal_packets_sent")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let before_buddy_status = call_service(&mut admin, "buddy", "status", Map::new())?;
+    let before_buddy_draws = before_buddy_status
+        .get("hw")
+        .and_then(|h| h.get("draw_calls"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let before_hw_cap = call_service(
@@ -781,22 +803,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Advance clock past USB 250ms settle so OwO Terminal flushes settle queue too.
-    let _ = call_service(
-        &mut admin,
-        "hw",
-        "inject",
-        serde_json::to_value(&InjectBatchParams {
-            surface: Some("hw".into()),
-            events: vec![InjectEvent::AdvanceMs { ms: 260 }],
-            extra: Map::new(),
-        })?
-        .as_object()
-        .cloned()
-        .unwrap_or_default(),
-    )?;
-
-    // Wait for macro.fired + buddy.minigame jumping + hw.draw Tier 2 update.
+    // Wait for macro.fired + buddy.minigame jumping + Tier 2 lease confirmed & drawn on hw-broker.
     let jump_deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let mg_state = admin.call(
@@ -811,6 +818,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
             .unwrap_or_default(),
         )?;
         let hw_status = call_service(&mut admin, "hw", "status", Map::new())?;
+        let buddy_status = call_service(&mut admin, "buddy", "status", Map::new())?;
         let mg_tick = mg_state
             .get("entries")
             .and_then(Value::as_array)
@@ -827,16 +835,27 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
             .get("terminal_packets_sent")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let buddy_hw_tier = buddy_status
+            .get("hw")
+            .and_then(|h| h.get("active_tier"))
+            .and_then(Value::as_u64);
+        let buddy_draws = buddy_status
+            .get("hw")
+            .and_then(|h| h.get("draw_calls"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if macro_fired.load(Ordering::Acquire) >= 1
             && mg_tick >= 1
             && hw_tier == Some(2)
+            && buddy_hw_tier == Some(2)
+            && buddy_draws > before_buddy_draws
             && hw_packets > before_hw_packets
         {
             break;
         }
         if Instant::now() >= jump_deadline {
             return Err(format!(
-                "timed out waiting for chord->jump state: fired={}, mg_tick={mg_tick}, hw_tier={hw_tier:?}, hw_packets={hw_packets} (before={before_hw_packets})",
+                "timed out waiting for chord->jump state: fired={}, mg_tick={mg_tick}, hw_tier={hw_tier:?}, buddy_hw_tier={buddy_hw_tier:?}, buddy_draws={buddy_draws} (before={before_buddy_draws}), hw_packets={hw_packets} (before={before_hw_packets})",
                 macro_fired.load(Ordering::Acquire)
             )
             .into());
