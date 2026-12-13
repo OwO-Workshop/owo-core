@@ -21,6 +21,14 @@ use crate::render_target::{
 use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
+/// Canonical `4x2` keybar geometry constants.
+const LEFT_RAIL_SCROLLBAR_W: f64 = 6.0;
+const LEFT_RAIL_SCROLLBAR_GUTTER: f64 = 10.0;
+const LEFT_RAIL_FOLDER_HDR_H: f64 = 24.0;
+const LEFT_RAIL_FOLDER_EMPTY_H: f64 = 28.0;
+const LEFT_RAIL_FOLDER_HDR_GAP: f64 = 6.0;
+const LEFT_RAIL_ITEM_GAP: f64 = 7.0;
+
 pub const KEYBAR_COLS: usize = 4;
 
 /// Keybar grid rows (`4x2` symmetrical cluster).
@@ -631,6 +639,7 @@ pub struct LeftRailState {
     pub pressed_key: Option<KeybarKeyId>,
     /// Active double-tap tick count (`0 | 1 | 2`) for the currently tapped double-tap keycap.
     pub keycap_tap_state: Option<(KeybarKeyId, u8)>,
+    scroll_offset_px: f64,
     next_session_seq: u64,
 }
 
@@ -720,6 +729,7 @@ impl LeftRailState {
             cmd_held: false,
             pressed_key: None,
             keycap_tap_state: None,
+            scroll_offset_px: 0.0,
             next_session_seq: 1,
         }
     }
@@ -851,6 +861,7 @@ impl LeftRailState {
             cmd_held: false,
             pressed_key: None,
             keycap_tap_state: None,
+            scroll_offset_px: 0.0,
             next_session_seq: 1,
         }
     }
@@ -903,8 +914,140 @@ impl LeftRailState {
             cmd_held: false,
             pressed_key: None,
             keycap_tap_state: None,
+            scroll_offset_px: 0.0,
             next_session_seq: 2,
         }
+    }
+
+    /// Computes the Variant `#16` scrollable session-list region between the habitat/status strip
+    /// and the pinned `4x2` keybar.
+    #[must_use]
+    pub fn v16_list_rect(bounds: Rect) -> Rect {
+        let pad = 10.0;
+        let gap = 8.0;
+        let inner_w = (bounds.width - pad * 2.0).max(32.0);
+        let stage_bottom = bounds.y + pad + STATUS_STRIP_HEIGHT;
+        let keybar_h = (7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 5.0)
+            .min((bounds.height - pad * 2.0).max(24.0));
+        let keybar_y = (bounds.y + bounds.height - pad - keybar_h).max(bounds.y + pad);
+        Rect::new(
+            bounds.x + pad,
+            stage_bottom + gap,
+            inner_w,
+            (keybar_y - gap - (stage_bottom + gap)).max(0.0),
+        )
+    }
+
+    /// Total logical height of the Variant `#16` session/folder list content.
+    #[must_use]
+    pub fn v16_list_content_height(&self) -> f64 {
+        let mut virtual_y = 0.0;
+        let mut last_bottom = 0.0;
+        for sess in self.sessions.iter().filter(|s| s.is_ungrouped()) {
+            let _ = sess;
+            last_bottom = virtual_y + SESSION_TILE_HEIGHT;
+            virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
+        }
+        for folder in &self.folders {
+            last_bottom = virtual_y + LEFT_RAIL_FOLDER_HDR_H;
+            virtual_y += LEFT_RAIL_FOLDER_HDR_H + LEFT_RAIL_FOLDER_HDR_GAP;
+            if folder.collapsed {
+                continue;
+            }
+            let mut count = 0usize;
+            for sess in self.sessions.iter().filter(|s| s.folder == folder.name) {
+                let _ = sess;
+                last_bottom = virtual_y + SESSION_TILE_HEIGHT;
+                virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
+                count += 1;
+            }
+            if count == 0 {
+                last_bottom = virtual_y + LEFT_RAIL_FOLDER_EMPTY_H;
+                virtual_y += LEFT_RAIL_FOLDER_EMPTY_H + LEFT_RAIL_ITEM_GAP;
+            }
+        }
+        last_bottom
+    }
+
+    /// Current vertical scroll offset in logical pixels (`0.0..=max_scroll_px`).
+    #[must_use]
+    pub const fn scroll_offset_px(&self) -> f64 {
+        self.scroll_offset_px
+    }
+
+    /// Maximum vertical scroll offset in logical pixels for a list viewport of `viewport_h`.
+    #[must_use]
+    pub fn max_scroll_px(&self, viewport_h: f64) -> f64 {
+        if !viewport_h.is_finite() || viewport_h <= 0.0 {
+            return 0.0;
+        }
+        (self.v16_list_content_height() - viewport_h).max(0.0)
+    }
+
+    /// Sets vertical scroll offset in logical pixels (clamped non-negative; rendered offset clamps to `max_scroll_px`).
+    pub fn set_scroll_offset_px(&mut self, offset_px: f64) {
+        if offset_px.is_finite() {
+            self.scroll_offset_px = offset_px.max(0.0);
+        }
+    }
+
+    /// Scrolls the session list vertically by `delta_px` (positive scrolls down) clamped to `0..=max_scroll_px`.
+    pub fn scroll_by_px(&mut self, delta_px: f64, viewport_h: f64) -> f64 {
+        if !delta_px.is_finite() {
+            return self.scroll_offset_px;
+        }
+        let max_scroll = self.max_scroll_px(viewport_h);
+        self.scroll_offset_px = (self.scroll_offset_px + delta_px).clamp(0.0, max_scroll);
+        self.scroll_offset_px
+    }
+
+    /// Adjusts `scroll_offset_px` minimally so the active session card sits inside `[0, viewport_h]`.
+    pub fn ensure_active_session_visible(&mut self, viewport_h: f64) {
+        if !viewport_h.is_finite() || viewport_h <= 0.0 {
+            return;
+        }
+        let max_scroll = self.max_scroll_px(viewport_h);
+        let mut virtual_y = 0.0;
+        let mut target_span: Option<(f64, f64)> = None;
+        for sess in self.sessions.iter().filter(|s| s.is_ungrouped()) {
+            if sess.id == self.active_session_id {
+                target_span = Some((virtual_y, virtual_y + SESSION_TILE_HEIGHT));
+                break;
+            }
+            virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
+        }
+        if target_span.is_none() {
+            for folder in &self.folders {
+                virtual_y += LEFT_RAIL_FOLDER_HDR_H + LEFT_RAIL_FOLDER_HDR_GAP;
+                if folder.collapsed {
+                    continue;
+                }
+                let mut count = 0usize;
+                for sess in self.sessions.iter().filter(|s| s.folder == folder.name) {
+                    if sess.id == self.active_session_id {
+                        target_span = Some((virtual_y, virtual_y + SESSION_TILE_HEIGHT));
+                        break;
+                    }
+                    virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
+                    count += 1;
+                }
+                if target_span.is_some() {
+                    break;
+                }
+                if count == 0 {
+                    virtual_y += LEFT_RAIL_FOLDER_EMPTY_H + LEFT_RAIL_ITEM_GAP;
+                }
+            }
+        }
+        let mut next = self.scroll_offset_px.clamp(0.0, max_scroll);
+        if let Some((top, bottom)) = target_span {
+            if top < next {
+                next = top;
+            } else if bottom > next + viewport_h {
+                next = (bottom - viewport_h).max(0.0);
+            }
+        }
+        self.scroll_offset_px = next.clamp(0.0, max_scroll);
     }
 
     /// Active double-tap indicator tick count (`0 | 1 | 2`) for `id`.
@@ -3154,7 +3297,6 @@ impl LeftRailState {
         }
 
         let pad = 10.0;
-        let gap = 8.0;
         let inner_w = (bounds.width - pad * 2.0).max(32.0);
         let stage_rect = Rect::new(bounds.x + pad, bounds.y + pad, inner_w, STATUS_STRIP_HEIGHT);
 
@@ -3172,12 +3314,7 @@ impl LeftRailState {
             inner_w,
             keybar_h,
         );
-        let list_rect = Rect::new(
-            bounds.x + pad,
-            stage_rect.bottom() + gap,
-            inner_w,
-            (keybar_rect.y - gap - (stage_rect.bottom() + gap)).max(0.0),
-        );
+        let list_rect = Self::v16_list_rect(bounds);
 
         self.append_v16_folders_and_sessions(
             list_rect,
@@ -3576,43 +3713,62 @@ impl LeftRailState {
         let t = &theme.tokens;
         let is_fun = effective_mode == DisplayMode::Fun;
         let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
-        let mut cursor_y = list_rect.y;
+        let list_top = list_rect.y;
         let list_bottom = list_rect.bottom();
-        let folder_hdr_h = 24.0;
+        let viewport_h = list_rect.height.max(0.0);
+        let content_h = self.v16_list_content_height();
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let scrollable = max_scroll > 0.0 && viewport_h > 8.0;
+        let effective_scroll = self.scroll_offset_px.clamp(0.0, max_scroll);
+        let item_w = if scrollable {
+            (list_rect.width - LEFT_RAIL_SCROLLBAR_GUTTER).max(32.0)
+        } else {
+            list_rect.width
+        };
+        let content_rect = Rect::new(list_rect.x, list_rect.y, item_w, list_rect.height);
+        let mut virtual_y = 0.0;
+        let folder_hdr_h = LEFT_RAIL_FOLDER_HDR_H;
 
         // Top-level ungrouped sessions (no folder header chrome).
         let ungrouped: Vec<&SessionItem> =
             self.sessions.iter().filter(|s| s.is_ungrouped()).collect();
         for (sess_idx, sess) in ungrouped.iter().enumerate() {
-            if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
-                break;
-            }
-            if self.dragged_session_id.is_some()
-                && matches!(
-                    self.drop_target,
-                    Some(DropTarget::ReorderSlot {
-                        folder: None,
-                        insert_index,
-                    }) if insert_index == sess_idx
-                )
+            let draw_y = list_top + virtual_y - effective_scroll;
+            if let Some(vis_y) =
+                clamped_visible_y(draw_y, SESSION_TILE_HEIGHT, list_top, list_bottom)
             {
-                push_session_drop_line(
+                if self.dragged_session_id.is_some()
+                    && matches!(
+                        self.drop_target,
+                        Some(DropTarget::ReorderSlot {
+                            folder: None,
+                            insert_index,
+                        }) if insert_index == sess_idx
+                    )
+                {
+                    push_session_drop_line(
+                        scene,
+                        content_rect.x,
+                        (vis_y - 4.0).max(list_top),
+                        content_rect.width,
+                        t.accent,
+                    );
+                }
+                self.append_v16_session_tile(
+                    sess,
+                    Rect::new(
+                        content_rect.x,
+                        vis_y,
+                        content_rect.width,
+                        SESSION_TILE_HEIGHT,
+                    ),
+                    theme,
+                    opts,
                     scene,
-                    list_rect.x,
-                    (cursor_y - 4.0).max(list_rect.y),
-                    list_rect.width,
-                    t.accent,
+                    hit_rects,
                 );
             }
-            self.append_v16_session_tile(
-                sess,
-                Rect::new(list_rect.x, cursor_y, list_rect.width, SESSION_TILE_HEIGHT),
-                theme,
-                opts,
-                scene,
-                hit_rects,
-            );
-            cursor_y += SESSION_TILE_HEIGHT + 7.0;
+            virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
         }
         if self.dragged_session_id.is_some()
             && matches!(
@@ -3623,218 +3779,227 @@ impl LeftRailState {
                 }) if insert_index >= ungrouped.len()
             )
         {
-            let line_y = if ungrouped.is_empty() {
-                list_rect.y
+            let raw_line_y = if ungrouped.is_empty() {
+                list_top
             } else {
-                (cursor_y - 4.0).min(list_bottom - 4.0)
+                list_top + virtual_y - effective_scroll - 4.0
             };
-            push_session_drop_line(scene, list_rect.x, line_y, list_rect.width, t.accent);
+            if raw_line_y >= list_top - 4.0 && raw_line_y <= list_bottom {
+                let line_y = raw_line_y.clamp(list_top, (list_bottom - 4.0).max(list_top));
+                push_session_drop_line(scene, content_rect.x, line_y, content_rect.width, t.accent);
+            }
         }
 
         for folder in &self.folders {
-            if cursor_y + folder_hdr_h > list_bottom {
-                break;
-            }
-            let editing_folder = matches!(
-                self.inline_edit,
-                Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref original_name },
-                    ..
-                }) if original_name == &folder.name
-            );
             let folder_sessions: Vec<&SessionItem> = self
                 .sessions
                 .iter()
                 .filter(|s| s.folder == folder.name)
                 .collect();
-            let hdr_id = format!("folder_hdr_{}", folder.name);
-            let del_id = format!("folder_delete_{}", folder.name);
-            let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
-            let hdr_hovered = opts.hovered_id == Some(hdr_id.as_str());
-            let show_delete = folder_sessions.is_empty()
-                || hdr_hovered
-                || opts.hovered_id == Some(del_id.as_str());
+            let hdr_draw_y = list_top + virtual_y - effective_scroll;
+            if let Some(cursor_y) =
+                clamped_visible_y(hdr_draw_y, folder_hdr_h, list_top, list_bottom)
+            {
+                let editing_folder = matches!(
+                    self.inline_edit,
+                    Some(InlineEditState {
+                        target: InlineEditTarget::Folder { ref original_name },
+                        ..
+                    }) if original_name == &folder.name
+                );
+                let hdr_id = format!("folder_hdr_{}", folder.name);
+                let del_id = format!("folder_delete_{}", folder.name);
+                let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
+                let hdr_hovered = opts.hovered_id == Some(hdr_id.as_str());
+                let show_delete = folder_sessions.is_empty()
+                    || hdr_hovered
+                    || opts.hovered_id == Some(del_id.as_str());
 
-            let hdr_border = if is_drop_target {
-                drop_cyan
-            } else if editing_folder || hdr_hovered {
-                t.accent
-            } else {
-                t.border
-            };
-            let hdr_bg = if editing_folder {
-                t.panel_2
-            } else if is_fun {
-                ColorRgba::rgba(0, 0, 0, 61)
-            } else if theme.palette_id == "paper-light" {
-                ColorRgba::rgb(0xd8, 0xdd, 0xe7)
-            } else {
-                t.surface
-            };
-            scene.push_quad(
-                SceneQuad::new(
-                    &hdr_id,
-                    "folder_header",
-                    list_rect.x,
-                    cursor_y,
-                    list_rect.width,
-                    folder_hdr_h,
-                    hdr_bg,
-                )
-                .with_border(hdr_border, if is_drop_target { 1.5 } else { 1.0 })
-                .with_z_layer(Z_PANEL),
-            );
-
-            push_px_icon(
-                scene,
-                &format!("{hdr_id}_chev"),
-                if folder.collapsed {
-                    PxIcon::ChevronRight
+                let hdr_border = if is_drop_target {
+                    drop_cyan
+                } else if editing_folder || hdr_hovered {
+                    t.accent
                 } else {
-                    PxIcon::ChevronDown
-                },
-                Rect::new(list_rect.x + 6.0, cursor_y + 8.0, 8.0, 8.0),
-                Some(t.muted),
-                Z_PANEL,
-            );
-            push_px_icon(
-                scene,
-                &format!("{hdr_id}_icon"),
-                if folder.collapsed {
-                    PxIcon::Folder
+                    t.border
+                };
+                let hdr_bg = if editing_folder {
+                    t.panel_2
+                } else if is_fun {
+                    ColorRgba::rgba(0, 0, 0, 61)
+                } else if theme.palette_id == "paper-light" {
+                    ColorRgba::rgb(0xd8, 0xdd, 0xe7)
                 } else {
-                    PxIcon::FolderOpen
-                },
-                Rect::new(list_rect.x + 18.0, cursor_y + 7.0, 10.0, 10.0),
-                Some(t.muted),
-                Z_PANEL,
-            );
-
-            let title_text = match self.inline_edit {
-                Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref original_name },
-                    ref draft,
-                }) if original_name == &folder.name => draft.to_uppercase(),
-                _ => folder.name.to_uppercase(),
-            };
-            let right_reserve = if show_delete { 46.0 } else { 26.0 };
-            push_text(
-                scene,
-                format!("{hdr_id}_title"),
-                list_rect.x + 33.0,
-                cursor_y + 4.0,
-                (list_rect.width - 33.0 - right_reserve).max(20.0),
-                16.0,
-                title_text,
-                10.0,
-                true,
-                if editing_folder { t.text } else { t.muted },
-                TextAlign::Left,
-            );
-
-            let cnt_str = folder_sessions.len().to_string();
-            let badge_w = ((cnt_str.len() as f64) * 6.0 + 10.0).max(18.0);
-            let badge_x = if show_delete {
-                list_rect.right() - 22.0 - badge_w
-            } else {
-                list_rect.right() - 6.0 - badge_w
-            };
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{hdr_id}_cnt_box"),
-                    "decoration",
-                    badge_x,
-                    cursor_y + 4.0,
-                    badge_w,
-                    16.0,
-                    ColorRgba::rgba(0, 0, 0, 107),
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_PANEL),
-            );
-            push_text(
-                scene,
-                format!("{hdr_id}_cnt"),
-                badge_x,
-                cursor_y + 5.0,
-                badge_w,
-                14.0,
-                cnt_str,
-                9.0,
-                true,
-                t.muted,
-                TextAlign::Center,
-            );
-
-            push_hit(
-                hit_rects,
-                &hdr_id,
-                "folder_header",
-                list_rect.x,
-                cursor_y,
-                list_rect.width,
-                folder_hdr_h,
-            );
-            if show_delete {
-                let del_x = list_rect.right() - 20.0;
-                let del_hovered = opts.hovered_id == Some(del_id.as_str());
-                let (del_bg, del_border, del_fg) = if del_hovered {
-                    (
-                        ColorRgba::rgba(248, 113, 113, 31),
-                        ColorRgba::rgb(248, 113, 113),
-                        ColorRgba::rgb(248, 113, 113),
-                    )
-                } else {
-                    (t.panel_2, t.border, t.muted)
+                    t.surface
                 };
                 scene.push_quad(
                     SceneQuad::new(
-                        &del_id,
+                        &hdr_id,
+                        "folder_header",
+                        content_rect.x,
+                        cursor_y,
+                        content_rect.width,
+                        folder_hdr_h,
+                        hdr_bg,
+                    )
+                    .with_border(hdr_border, if is_drop_target { 1.5 } else { 1.0 })
+                    .with_z_layer(Z_PANEL),
+                );
+
+                push_px_icon(
+                    scene,
+                    &format!("{hdr_id}_chev"),
+                    if folder.collapsed {
+                        PxIcon::ChevronRight
+                    } else {
+                        PxIcon::ChevronDown
+                    },
+                    Rect::new(content_rect.x + 6.0, cursor_y + 8.0, 8.0, 8.0),
+                    Some(t.muted),
+                    Z_PANEL,
+                );
+                push_px_icon(
+                    scene,
+                    &format!("{hdr_id}_icon"),
+                    if folder.collapsed {
+                        PxIcon::Folder
+                    } else {
+                        PxIcon::FolderOpen
+                    },
+                    Rect::new(content_rect.x + 18.0, cursor_y + 7.0, 10.0, 10.0),
+                    Some(t.muted),
+                    Z_PANEL,
+                );
+
+                let title_text = match self.inline_edit {
+                    Some(InlineEditState {
+                        target: InlineEditTarget::Folder { ref original_name },
+                        ref draft,
+                    }) if original_name == &folder.name => draft.to_uppercase(),
+                    _ => folder.name.to_uppercase(),
+                };
+                let right_reserve = if show_delete { 46.0 } else { 26.0 };
+                push_text(
+                    scene,
+                    format!("{hdr_id}_title"),
+                    content_rect.x + 33.0,
+                    cursor_y + 4.0,
+                    (content_rect.width - 33.0 - right_reserve).max(20.0),
+                    16.0,
+                    title_text,
+                    10.0,
+                    true,
+                    if editing_folder { t.text } else { t.muted },
+                    TextAlign::Left,
+                );
+
+                let cnt_str = folder_sessions.len().to_string();
+                let badge_w = ((cnt_str.len() as f64) * 6.0 + 10.0).max(18.0);
+                let badge_x = if show_delete {
+                    content_rect.right() - 22.0 - badge_w
+                } else {
+                    content_rect.right() - 6.0 - badge_w
+                };
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{hdr_id}_cnt_box"),
+                        "decoration",
+                        badge_x,
+                        cursor_y + 4.0,
+                        badge_w,
+                        16.0,
+                        ColorRgba::rgba(0, 0, 0, 107),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_PANEL),
+                );
+                push_text(
+                    scene,
+                    format!("{hdr_id}_cnt"),
+                    badge_x,
+                    cursor_y + 5.0,
+                    badge_w,
+                    14.0,
+                    cnt_str,
+                    9.0,
+                    true,
+                    t.muted,
+                    TextAlign::Center,
+                );
+
+                push_hit(
+                    hit_rects,
+                    &hdr_id,
+                    "folder_header",
+                    content_rect.x,
+                    cursor_y,
+                    content_rect.width,
+                    folder_hdr_h,
+                );
+                if show_delete {
+                    let del_x = content_rect.right() - 20.0;
+                    let del_hovered = opts.hovered_id == Some(del_id.as_str());
+                    let (del_bg, del_border, del_fg) = if del_hovered {
+                        (
+                            ColorRgba::rgba(248, 113, 113, 31),
+                            ColorRgba::rgb(248, 113, 113),
+                            ColorRgba::rgb(248, 113, 113),
+                        )
+                    } else {
+                        (t.panel_2, t.border, t.muted)
+                    };
+                    scene.push_quad(
+                        SceneQuad::new(
+                            &del_id,
+                            "folder_delete",
+                            del_x,
+                            cursor_y + 4.0,
+                            16.0,
+                            16.0,
+                            del_bg,
+                        )
+                        .with_border(del_border, 1.0)
+                        .with_z_layer(Z_PANEL),
+                    );
+                    push_px_icon(
+                        scene,
+                        &format!("{del_id}_x"),
+                        PxIcon::Close,
+                        Rect::new(del_x + 4.0, cursor_y + 8.0, 8.0, 8.0),
+                        Some(del_fg),
+                        Z_PANEL,
+                    );
+                    push_hit(
+                        hit_rects,
+                        del_id,
                         "folder_delete",
                         del_x,
                         cursor_y + 4.0,
                         16.0,
                         16.0,
-                        del_bg,
-                    )
-                    .with_border(del_border, 1.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                push_px_icon(
-                    scene,
-                    &format!("{del_id}_x"),
-                    PxIcon::Close,
-                    Rect::new(del_x + 4.0, cursor_y + 8.0, 8.0, 8.0),
-                    Some(del_fg),
-                    Z_PANEL,
-                );
-                push_hit(
-                    hit_rects,
-                    del_id,
-                    "folder_delete",
-                    del_x,
-                    cursor_y + 4.0,
-                    16.0,
-                    16.0,
-                );
+                    );
+                }
             }
 
-            cursor_y += folder_hdr_h + 6.0;
+            virtual_y += folder_hdr_h + LEFT_RAIL_FOLDER_HDR_GAP;
             if folder.collapsed {
                 continue;
             }
 
+            let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
             if folder_sessions.is_empty() {
-                let empty_h = 28.0;
-                if cursor_y + empty_h <= list_bottom {
+                let empty_h = LEFT_RAIL_FOLDER_EMPTY_H;
+                let empty_draw_y = list_top + virtual_y - effective_scroll;
+                if let Some(cursor_y) =
+                    clamped_visible_y(empty_draw_y, empty_h, list_top, list_bottom)
+                {
                     let empty_id = format!("folder_empty_{}", folder.name);
                     scene.push_quad(
                         SceneQuad::new(
                             &empty_id,
                             "folder_empty",
-                            list_rect.x,
+                            content_rect.x,
                             cursor_y,
-                            list_rect.width,
+                            content_rect.width,
                             empty_h,
                             ColorRgba::rgba(0, 0, 0, 46),
                         )
@@ -3844,9 +4009,9 @@ impl LeftRailState {
                     push_text(
                         scene,
                         format!("{empty_id}_label"),
-                        list_rect.x + 8.0,
+                        content_rect.x + 8.0,
                         cursor_y + 7.0,
-                        (list_rect.width - 16.0).max(16.0),
+                        (content_rect.width - 16.0).max(16.0),
                         14.0,
                         "Drop session here",
                         9.5,
@@ -3858,46 +4023,53 @@ impl LeftRailState {
                         hit_rects,
                         empty_id,
                         "folder_empty",
-                        list_rect.x,
+                        content_rect.x,
                         cursor_y,
-                        list_rect.width,
+                        content_rect.width,
                         empty_h,
                     );
-                    cursor_y += empty_h + 7.0;
                 }
+                virtual_y += empty_h + LEFT_RAIL_ITEM_GAP;
                 continue;
             }
 
             for (sess_idx, sess) in folder_sessions.iter().enumerate() {
-                if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
-                    break;
-                }
-                if self.dragged_session_id.is_some()
-                    && matches!(
-                        self.drop_target,
-                        Some(DropTarget::ReorderSlot {
-                            folder: Some(ref f),
-                            insert_index,
-                        }) if f == &folder.name && insert_index == sess_idx
-                    )
+                let draw_y = list_top + virtual_y - effective_scroll;
+                if let Some(cursor_y) =
+                    clamped_visible_y(draw_y, SESSION_TILE_HEIGHT, list_top, list_bottom)
                 {
-                    push_session_drop_line(
+                    if self.dragged_session_id.is_some()
+                        && matches!(
+                            self.drop_target,
+                            Some(DropTarget::ReorderSlot {
+                                folder: Some(ref f),
+                                insert_index,
+                            }) if f == &folder.name && insert_index == sess_idx
+                        )
+                    {
+                        push_session_drop_line(
+                            scene,
+                            content_rect.x,
+                            (cursor_y - 4.0).max(list_top),
+                            content_rect.width,
+                            t.accent,
+                        );
+                    }
+                    self.append_v16_session_tile(
+                        sess,
+                        Rect::new(
+                            content_rect.x,
+                            cursor_y,
+                            content_rect.width,
+                            SESSION_TILE_HEIGHT,
+                        ),
+                        theme,
+                        opts,
                         scene,
-                        list_rect.x,
-                        (cursor_y - 4.0).max(list_rect.y),
-                        list_rect.width,
-                        t.accent,
+                        hit_rects,
                     );
                 }
-                self.append_v16_session_tile(
-                    sess,
-                    Rect::new(list_rect.x, cursor_y, list_rect.width, SESSION_TILE_HEIGHT),
-                    theme,
-                    opts,
-                    scene,
-                    hit_rects,
-                );
-                cursor_y += SESSION_TILE_HEIGHT + 7.0;
+                virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
             }
             if self.dragged_session_id.is_some()
                 && matches!(
@@ -3908,14 +4080,21 @@ impl LeftRailState {
                     }) if f == &folder.name && insert_index >= folder_sessions.len()
                 )
             {
-                push_session_drop_line(
-                    scene,
-                    list_rect.x,
-                    (cursor_y - 4.0).min(list_bottom - 4.0),
-                    list_rect.width,
-                    t.accent,
-                );
+                let raw_line_y = list_top + virtual_y - effective_scroll - 4.0;
+                if raw_line_y >= list_top - 4.0 && raw_line_y <= list_bottom {
+                    push_session_drop_line(
+                        scene,
+                        content_rect.x,
+                        raw_line_y.clamp(list_top, (list_bottom - 4.0).max(list_top)),
+                        content_rect.width,
+                        t.accent,
+                    );
+                }
             }
+        }
+
+        if scrollable {
+            append_v16_left_scrollbar(scene, list_rect, content_h, effective_scroll, theme, is_fun);
         }
     }
 
@@ -4742,6 +4921,68 @@ fn append_workspace_status_strip(
         TextAlign::Right,
     );
     push_hit(hit_rects, "habitat_stage", "status_strip", sx, sy, sw, sh);
+}
+
+fn clamped_visible_y(draw_y: f64, item_h: f64, list_top: f64, list_bottom: f64) -> Option<f64> {
+    const EPS: f64 = 0.01;
+    if item_h > (list_bottom - list_top) + EPS {
+        return None;
+    }
+    if draw_y >= list_top - EPS && draw_y + item_h <= list_bottom + EPS {
+        Some(draw_y.clamp(list_top, (list_bottom - item_h).max(list_top)))
+    } else {
+        None
+    }
+}
+
+fn append_v16_left_scrollbar(
+    scene: &mut RenderScene,
+    list_rect: Rect,
+    content_h: f64,
+    effective_scroll: f64,
+    theme: &ResolvedTheme,
+    is_fun: bool,
+) {
+    let viewport_h = list_rect.height;
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    if max_scroll <= 0.0 || viewport_h <= 8.0 || content_h <= 0.0 {
+        return;
+    }
+    let t = &theme.tokens;
+    let track_x = list_rect.right() - LEFT_RAIL_SCROLLBAR_W;
+    let radius = if is_fun { 0.0 } else { 3.0 };
+    let track_bg = ColorRgba::rgba(t.border.r, t.border.g, t.border.b, 56);
+    scene.push_quad(
+        SceneQuad::new(
+            "left_rail_scrollbar_track",
+            "scrollbar_track",
+            track_x,
+            list_rect.y,
+            LEFT_RAIL_SCROLLBAR_W,
+            viewport_h,
+            track_bg,
+        )
+        .with_radius(radius)
+        .with_z_layer(Z_PANEL),
+    );
+    let min_thumb = 24.0_f64.min(viewport_h);
+    let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(min_thumb, viewport_h);
+    let ratio = (effective_scroll / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = list_rect.y + ratio * (viewport_h - thumb_h);
+    let thumb_bg = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 200);
+    scene.push_quad(
+        SceneQuad::new(
+            "left_rail_scrollbar_thumb",
+            "scrollbar_thumb",
+            track_x,
+            thumb_y,
+            LEFT_RAIL_SCROLLBAR_W,
+            thumb_h,
+            thumb_bg,
+        )
+        .with_radius(radius)
+        .with_z_layer(Z_PANEL),
+    );
 }
 
 fn push_session_drop_line(scene: &mut RenderScene, x: f64, y: f64, width: f64, accent: ColorRgba) {

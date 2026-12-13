@@ -147,6 +147,29 @@ pub struct ContextualAgentState {
     pub logs: Vec<AgentLogLine>,
 }
 
+const RIGHT_PANEL_SCROLLBAR_W: f64 = 6.0;
+const RIGHT_PANEL_SCROLLBAR_GUTTER: f64 = 10.0;
+const RIGHT_PANEL_PAD: f64 = 10.0;
+const RIGHT_PANEL_TAB_H: f64 = 26.0;
+const RIGHT_PANEL_SECTION_HDR_H: f64 = 24.0;
+const RIGHT_PANEL_SPEAK_STAGE_H: f64 = 58.0;
+const RIGHT_PANEL_SPEAK_STAGE_GAP: f64 = 10.0;
+const RIGHT_PANEL_ARTIFACT_PREVIEW_H: f64 = 84.0;
+const RIGHT_PANEL_ARTIFACT_PREVIEW_GAP: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy)]
+struct RightTabScrollLayout {
+    content_w: f64,
+    content_h: f64,
+    viewport_h: f64,
+    max_scroll: f64,
+    scrollable: bool,
+    effective_scroll: f64,
+    list_top: f64,
+    list_bottom: f64,
+    preview_y: Option<f64>,
+}
+
 /// State for the `316px` Variant `#16` right panel.
 #[derive(Debug, Clone)]
 pub struct RightPanelState {
@@ -182,6 +205,8 @@ pub struct RightPanelState {
     pub hovered_id: Option<String>,
     /// When `Some`, replaces the 3-tab panel with the tab-less Contextual Agent console.
     pub ctx_agent: Option<ContextualAgentState>,
+    /// Per-tab vertical scroll offsets in logical pixels (`[Tickets, Speak, Files/Artifacts]`).
+    scroll_offsets_px: [f64; 3],
 }
 
 impl Default for RightPanelState {
@@ -288,6 +313,7 @@ impl RightPanelState {
             focused_item_idx: None,
             hovered_id: None,
             ctx_agent: None,
+            scroll_offsets_px: [0.0; 3],
         }
     }
 
@@ -315,6 +341,236 @@ impl RightPanelState {
             focused_item_idx: None,
             hovered_id: None,
             ctx_agent: None,
+            scroll_offsets_px: [0.0; 3],
+        }
+    }
+
+    const fn tab_scroll_index(tab: RightPanelTab) -> usize {
+        match tab {
+            RightPanelTab::Tickets => 0,
+            RightPanelTab::Speak => 1,
+            RightPanelTab::Files => 2,
+        }
+    }
+
+    /// Current vertical scroll offset in logical pixels for the active tab.
+    #[must_use]
+    pub const fn scroll_offset_px(&self) -> f64 {
+        self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)]
+    }
+
+    /// Current vertical scroll offset in logical pixels for a specific tab.
+    #[must_use]
+    pub const fn scroll_offset_px_for(&self, tab: RightPanelTab) -> f64 {
+        self.scroll_offsets_px[Self::tab_scroll_index(tab)]
+    }
+
+    /// Sets vertical scroll offset in logical pixels for the active tab (clamped non-negative).
+    pub fn set_scroll_offset_px(&mut self, offset_px: f64) {
+        if offset_px.is_finite() {
+            self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)] = offset_px.max(0.0);
+        }
+    }
+
+    /// Computes maximum vertical scroll offset in logical pixels for the active tab within `panel_bounds`.
+    #[must_use]
+    pub fn max_scroll_px(&self, panel_bounds: Rect) -> f64 {
+        let Some((_, list_top, inner_w, max_y)) =
+            self.panel_list_region(self.active_tab, panel_bounds)
+        else {
+            return 0.0;
+        };
+        self.compute_tab_scroll_layout(self.active_tab, list_top, inner_w, max_y)
+            .max_scroll
+    }
+
+    /// Scrolls the active tab vertically by `delta_px` (positive scrolls down) clamped to `0..=max_scroll_px`.
+    pub fn scroll_by_px(&mut self, delta_px: f64, panel_bounds: Rect) -> f64 {
+        let idx = Self::tab_scroll_index(self.active_tab);
+        if !delta_px.is_finite() {
+            return self.scroll_offsets_px[idx];
+        }
+        let max_scroll = self.max_scroll_px(panel_bounds);
+        self.scroll_offsets_px[idx] =
+            (self.scroll_offsets_px[idx] + delta_px).clamp(0.0, max_scroll);
+        self.scroll_offsets_px[idx]
+    }
+
+    /// Minimally adjusts the active tab's scroll offset so `focused_item_idx` stays visible.
+    pub fn ensure_focused_item_visible(&mut self, panel_bounds: Rect) {
+        let Some(target_idx) = self.focused_item_idx else {
+            return;
+        };
+        let tab = self.active_tab;
+        let Some((_, list_top, inner_w, max_y)) = self.panel_list_region(tab, panel_bounds) else {
+            return;
+        };
+        let layout = self.compute_tab_scroll_layout(tab, list_top, inner_w, max_y);
+        let Some((top, bottom)) = self.tab_item_span(tab, target_idx, layout.content_w) else {
+            return;
+        };
+        let slot = Self::tab_scroll_index(tab);
+        let mut next = self.scroll_offsets_px[slot].clamp(0.0, layout.max_scroll);
+        if top < next {
+            next = top;
+        } else if bottom > next + layout.viewport_h {
+            next = (bottom - layout.viewport_h).max(0.0);
+        }
+        self.scroll_offsets_px[slot] = next.clamp(0.0, layout.max_scroll);
+    }
+
+    fn panel_list_region(
+        &self,
+        tab: RightPanelTab,
+        panel_bounds: Rect,
+    ) -> Option<(f64, f64, f64, f64)> {
+        if !self.is_open
+            || self.ctx_agent.is_some()
+            || !panel_bounds.x.is_finite()
+            || !panel_bounds.y.is_finite()
+            || !panel_bounds.width.is_finite()
+            || !panel_bounds.height.is_finite()
+        {
+            return None;
+        }
+        let inner_w = panel_bounds.width - RIGHT_PANEL_PAD * 2.0;
+        if inner_w < 24.0 || panel_bounds.height < 64.0 {
+            return None;
+        }
+        let rx = panel_bounds.x + RIGHT_PANEL_PAD;
+        let body_top = panel_bounds.y + RIGHT_PANEL_PAD + RIGHT_PANEL_TAB_H + 8.0;
+        let max_y = panel_bounds.y + panel_bounds.height - RIGHT_PANEL_PAD;
+        let list_top = match tab {
+            RightPanelTab::Tickets | RightPanelTab::Files => body_top + RIGHT_PANEL_SECTION_HDR_H,
+            RightPanelTab::Speak => {
+                let mut y = body_top + RIGHT_PANEL_SECTION_HDR_H;
+                if y + RIGHT_PANEL_SPEAK_STAGE_H <= max_y {
+                    y += RIGHT_PANEL_SPEAK_STAGE_H + RIGHT_PANEL_SPEAK_STAGE_GAP;
+                }
+                y + RIGHT_PANEL_SECTION_HDR_H
+            }
+        };
+        Some((rx, list_top, inner_w, max_y))
+    }
+
+    fn tab_item_height_and_gap(
+        &self,
+        tab: RightPanelTab,
+        idx: usize,
+        content_w: f64,
+    ) -> Option<(f64, f64)> {
+        match tab {
+            RightPanelTab::Tickets => {
+                let ticket = self.tickets.get(idx)?;
+                let max_chars = ((content_w - 18.0) / 6.7).floor().max(12.0) as usize;
+                let lines = wrap_text_lines(&ticket.title, max_chars, 2);
+                let card_h = 34.0 + (lines.len().max(1) as f64) * 16.0 + 6.0;
+                Some((card_h, 6.0))
+            }
+            RightPanelTab::Speak => {
+                let dict = self.dictations.get(idx)?;
+                let max_chars = ((content_w - 18.0) / 6.6).floor().max(12.0) as usize;
+                let lines = wrap_multiline_text(&dict.text, max_chars, 4);
+                let text_h = (lines.len().max(1) as f64) * 15.0;
+                let card_h = 26.0 + text_h + 32.0;
+                Some((card_h, 7.0))
+            }
+            RightPanelTab::Files => {
+                let art = self.artifacts.get(idx)?;
+                let kind_w = (art.kind.len() as f64 * 5.4 + 12.0).clamp(32.0, 88.0);
+                let ts_w = (art.updated_label.len() as f64 * 5.4 + 12.0).clamp(36.0, 68.0);
+                let badges_w = kind_w + ts_w + 5.0;
+                let title_avail = (content_w - 28.0 - badges_w - 8.0).max(48.0);
+                let max_title_chars = (title_avail / 6.4).floor().max(8.0) as usize;
+                let title_lines = wrap_text_lines(&art.title, max_title_chars, 2);
+                let row_h = if title_lines.len() > 1 { 46.0 } else { 34.0 };
+                Some((row_h, 6.0))
+            }
+        }
+    }
+
+    fn tab_content_height(&self, tab: RightPanelTab, content_w: f64) -> f64 {
+        let count = match tab {
+            RightPanelTab::Tickets => self.tickets.len(),
+            RightPanelTab::Speak => self.dictations.len(),
+            RightPanelTab::Files => self.artifacts.len(),
+        };
+        let mut virtual_y = 0.0;
+        let mut last_bottom = 0.0;
+        for idx in 0..count {
+            if let Some((item_h, gap)) = self.tab_item_height_and_gap(tab, idx, content_w) {
+                last_bottom = virtual_y + item_h;
+                virtual_y += item_h + gap;
+            }
+        }
+        last_bottom
+    }
+
+    fn tab_item_span(
+        &self,
+        tab: RightPanelTab,
+        target_idx: usize,
+        content_w: f64,
+    ) -> Option<(f64, f64)> {
+        let mut virtual_y = 0.0;
+        for idx in 0..=target_idx {
+            let (item_h, gap) = self.tab_item_height_and_gap(tab, idx, content_w)?;
+            if idx == target_idx {
+                return Some((virtual_y, virtual_y + item_h));
+            }
+            virtual_y += item_h + gap;
+        }
+        None
+    }
+
+    fn compute_tab_scroll_layout(
+        &self,
+        tab: RightPanelTab,
+        list_top: f64,
+        inner_w: f64,
+        max_y: f64,
+    ) -> RightTabScrollLayout {
+        let has_preview = tab == RightPanelTab::Files
+            && self
+                .preview_artifact_idx
+                .and_then(|i| self.artifacts.get(i))
+                .is_some()
+            && max_y - list_top >= RIGHT_PANEL_ARTIFACT_PREVIEW_H;
+        let (list_bottom, preview_y) = if has_preview {
+            let py = max_y - RIGHT_PANEL_ARTIFACT_PREVIEW_H;
+            (
+                (py - RIGHT_PANEL_ARTIFACT_PREVIEW_GAP).max(list_top),
+                Some(py),
+            )
+        } else {
+            (max_y, None)
+        };
+        let viewport_h = (list_bottom - list_top).max(0.0);
+        let raw_content_h = self.tab_content_height(tab, inner_w);
+        let scrollable = raw_content_h > viewport_h && viewport_h > 8.0;
+        let content_w = if scrollable {
+            (inner_w - RIGHT_PANEL_SCROLLBAR_GUTTER).max(32.0)
+        } else {
+            inner_w
+        };
+        let content_h = if scrollable {
+            self.tab_content_height(tab, content_w)
+        } else {
+            raw_content_h
+        };
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let effective_scroll =
+            self.scroll_offsets_px[Self::tab_scroll_index(tab)].clamp(0.0, max_scroll);
+        RightTabScrollLayout {
+            content_w,
+            content_h,
+            viewport_h,
+            max_scroll,
+            scrollable,
+            effective_scroll,
+            list_top,
+            list_bottom,
+            preview_y,
         }
     }
 
@@ -943,7 +1199,7 @@ impl RightPanelState {
     fn append_tickets_tab(
         &self,
         rx: f64,
-        mut row_y: f64,
+        list_top: f64,
         inner_w: f64,
         max_y: f64,
         sink: &mut SceneSink<'_>,
@@ -951,20 +1207,19 @@ impl RightPanelState {
         let theme = sink.theme;
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let max_chars = ((inner_w - 18.0) / 6.7).floor().max(12.0) as usize;
         if self.tickets.is_empty() {
             let msg = self
                 .tickets_empty_reason
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("No open issues");
-            if row_y + 44.0 <= max_y {
+            if list_top + 44.0 <= max_y {
                 sink.scene.push_quad(
                     SceneQuad::new(
                         "right_tickets_empty",
                         "decoration",
                         rx,
-                        row_y,
+                        list_top,
                         inner_w,
                         44.0,
                         card_bg(theme),
@@ -975,7 +1230,7 @@ impl RightPanelState {
                 sink.scene.push_text(SceneText {
                     id: "right_tickets_empty_txt".into(),
                     x: rx + 10.0,
-                    y: row_y + 14.0,
+                    y: list_top + 14.0,
                     width: (inner_w - 20.0).max(16.0),
                     height: 18.0,
                     text: msg.to_owned(),
@@ -989,12 +1244,22 @@ impl RightPanelState {
             return;
         }
 
+        let scroll =
+            self.compute_tab_scroll_layout(RightPanelTab::Tickets, list_top, inner_w, max_y);
+        let content_w = scroll.content_w;
+        let max_chars = ((content_w - 18.0) / 6.7).floor().max(12.0) as usize;
+        let mut virtual_y = 0.0;
+
         for (idx, ticket) in self.tickets.iter().enumerate() {
             let lines = wrap_text_lines(&ticket.title, max_chars, 2);
             let card_h = 34.0 + (lines.len().max(1) as f64) * 16.0 + 6.0;
-            if row_y + card_h > max_y {
-                break;
-            }
+            let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
+            virtual_y += card_h + 6.0;
+            let Some(row_y) =
+                clamped_visible_y(draw_y, card_h, scroll.list_top, scroll.list_bottom)
+            else {
+                continue;
+            };
             let slug = ticket.id.trim_start_matches('#');
             let rect_id = format!("right_ticket_{slug}");
             let is_kb = self.focused_item_idx == Some(idx);
@@ -1013,7 +1278,7 @@ impl RightPanelState {
                         "glow",
                         rx - 2.0,
                         row_y - 2.0,
-                        inner_w + 4.0,
+                        content_w + 4.0,
                         card_h + 4.0,
                         t.glow,
                     )
@@ -1021,7 +1286,7 @@ impl RightPanelState {
                 );
             }
 
-            let card = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, card_h, bg)
+            let card = SceneQuad::new(&rect_id, "panel_item", rx, row_y, content_w, card_h, bg)
                 .with_border(border, 2.0)
                 .with_z_layer(Z_PANEL);
             sink.hit_rects.push(card.to_layout_rect());
@@ -1053,12 +1318,12 @@ impl RightPanelState {
 
             // Top row right: raw lowercase status pill + 8x8 biome-native pixel status pip
             let (raw_status, pip_kind, pip_color) = ticket_status_meta(&ticket.status, theme);
-            let max_pill_w = (inner_w - 38.0).max(20.0);
+            let max_pill_w = (content_w - 38.0).max(20.0);
             let pill_w = (raw_status.len() as f64 * 5.6 + 12.0)
                 .clamp(24.0, 96.0)
                 .min(max_pill_w);
             let pip_sz = if is_fun { 9.0 } else { 7.0 };
-            let pip_x = rx + inner_w - 9.0 - pip_sz;
+            let pip_x = rx + content_w - 9.0 - pip_sz;
             let pill_x = (pip_x - 6.0 - pill_w).max(rx + 24.0);
             let pill_id = format!("{rect_id}_status_pill");
             let pill_txt_id = format!("{rect_id}_status_txt");
@@ -1130,7 +1395,7 @@ impl RightPanelState {
                     id: format!("{rect_id}_title_{li}"),
                     x: rx + 9.0,
                     y: row_y + 28.0 + (li as f64) * 16.0,
-                    width: (inner_w - 18.0).max(16.0),
+                    width: (content_w - 18.0).max(16.0),
                     height: 16.0,
                     text: line,
                     font_size: 11.0,
@@ -1140,8 +1405,10 @@ impl RightPanelState {
                     z_layer: Z_PANEL,
                 });
             }
+        }
 
-            row_y += card_h + 6.0;
+        if scroll.scrollable {
+            append_right_scrollbar(sink, rx + inner_w, scroll);
         }
     }
 
@@ -1397,15 +1664,15 @@ impl RightPanelState {
             &format!("{} RECENT", self.dictations.len()),
         );
 
-        let max_chars = ((inner_w - 18.0) / 6.6).floor().max(12.0) as usize;
+        let list_top = row_y;
         if self.dictations.is_empty() {
-            if row_y + 44.0 <= max_y {
+            if list_top + 44.0 <= max_y {
                 sink.scene.push_quad(
                     SceneQuad::new(
                         "right_speak_empty",
                         "decoration",
                         rx,
-                        row_y,
+                        list_top,
                         inner_w,
                         44.0,
                         card_bg(theme),
@@ -1416,7 +1683,7 @@ impl RightPanelState {
                 sink.scene.push_text(SceneText {
                     id: "right_speak_empty_txt".into(),
                     x: rx + 10.0,
-                    y: row_y + 14.0,
+                    y: list_top + 14.0,
                     width: (inner_w - 20.0).max(16.0),
                     height: 18.0,
                     text: "No dictations yet".into(),
@@ -1429,13 +1696,23 @@ impl RightPanelState {
             }
             return;
         }
+
+        let scroll = self.compute_tab_scroll_layout(RightPanelTab::Speak, list_top, inner_w, max_y);
+        let content_w = scroll.content_w;
+        let max_chars = ((content_w - 18.0) / 6.6).floor().max(12.0) as usize;
+        let mut virtual_y = 0.0;
+
         for (idx, dict) in self.dictations.iter().enumerate() {
             let lines = wrap_multiline_text(&dict.text, max_chars, 4);
             let text_h = (lines.len().max(1) as f64) * 15.0;
             let card_h = 26.0 + text_h + 32.0;
-            if row_y + card_h > max_y {
-                break;
-            }
+            let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
+            virtual_y += card_h + 7.0;
+            let Some(row_y) =
+                clamped_visible_y(draw_y, card_h, scroll.list_top, scroll.list_bottom)
+            else {
+                continue;
+            };
             let card_id = format!("right_dict_{idx}");
             let is_kb = self.focused_item_idx == Some(idx);
             if is_kb {
@@ -1445,7 +1722,7 @@ impl RightPanelState {
                         "glow",
                         rx - 2.0,
                         row_y - 2.0,
-                        inner_w + 4.0,
+                        content_w + 4.0,
                         card_h + 4.0,
                         t.glow,
                     )
@@ -1457,7 +1734,7 @@ impl RightPanelState {
                 "panel_item",
                 rx,
                 row_y,
-                inner_w,
+                content_w,
                 card_h,
                 if is_kb { t.panel_2 } else { card_bg(theme) },
             )
@@ -1479,7 +1756,7 @@ impl RightPanelState {
                 id: format!("{card_id}_time"),
                 x: rx + 23.0,
                 y: row_y + 7.0,
-                width: inner_w * 0.52,
+                width: content_w * 0.52,
                 height: 15.0,
                 text: dict.time_label.clone(),
                 font_size: 9.5,
@@ -1489,11 +1766,11 @@ impl RightPanelState {
                 z_layer: Z_PANEL,
             });
 
-            let max_dur_w = (inner_w - 24.0).max(20.0);
+            let max_dur_w = (content_w - 24.0).max(20.0);
             let dur_w = (dict.duration_label.len() as f64 * 5.8 + 12.0)
                 .clamp(22.0, 68.0)
                 .min(max_dur_w);
-            let dur_x = (rx + inner_w - 9.0 - dur_w).max(rx + 9.0);
+            let dur_x = (rx + content_w - 9.0 - dur_w).max(rx + 9.0);
             let dur_id = format!("{card_id}_dur_pill");
             let dur_txt_id = format!("{card_id}_dur_txt");
             push_pill_at_z(
@@ -1512,7 +1789,7 @@ impl RightPanelState {
                     id: format!("{card_id}_txt_{li}"),
                     x: rx + 9.0,
                     y: ty,
-                    width: (inner_w - 18.0).max(16.0),
+                    width: (content_w - 18.0).max(16.0),
                     height: 15.0,
                     text: line,
                     font_size: 10.5,
@@ -1526,7 +1803,7 @@ impl RightPanelState {
 
             // Amber-bordered [← Insert into Terminal] button with hit target `speak_insert_<idx>`
             let btn_id = format!("speak_insert_{idx}");
-            let btn_w = 160.0_f64.min((inner_w - 18.0).max(24.0));
+            let btn_w = 160.0_f64.min((content_w - 18.0).max(24.0));
             let btn_h = 22.0;
             let btn_y = row_y + card_h - btn_h - 7.0;
             let btn_hov = self.hovered_id.as_deref() == Some(btn_id.as_str());
@@ -1575,15 +1852,17 @@ impl RightPanelState {
                 align: TextAlign::Left,
                 z_layer: Z_PANEL,
             });
+        }
 
-            row_y += card_h + 7.0;
+        if scroll.scrollable {
+            append_right_scrollbar(sink, rx + inner_w, scroll);
         }
     }
 
     fn append_files_tab(
         &self,
         rx: f64,
-        mut row_y: f64,
+        list_top: f64,
         inner_w: f64,
         max_y: f64,
         sink: &mut SceneSink<'_>,
@@ -1591,13 +1870,13 @@ impl RightPanelState {
         let theme = sink.theme;
         let t = &theme.tokens;
         if self.artifacts.is_empty() {
-            if row_y + 44.0 <= max_y {
+            if list_top + 44.0 <= max_y {
                 sink.scene.push_quad(
                     SceneQuad::new(
                         "right_files_empty",
                         "decoration",
                         rx,
-                        row_y,
+                        list_top,
                         inner_w,
                         44.0,
                         card_bg(theme),
@@ -1608,7 +1887,7 @@ impl RightPanelState {
                 sink.scene.push_text(SceneText {
                     id: "right_files_empty_txt".into(),
                     x: rx + 10.0,
-                    y: row_y + 14.0,
+                    y: list_top + 14.0,
                     width: (inner_w - 20.0).max(16.0),
                     height: 18.0,
                     text: "No artifacts yet".into(),
@@ -1622,18 +1901,24 @@ impl RightPanelState {
             return;
         }
 
+        let scroll = self.compute_tab_scroll_layout(RightPanelTab::Files, list_top, inner_w, max_y);
+        let content_w = scroll.content_w;
+        let mut virtual_y = 0.0;
+
         for (idx, art) in self.artifacts.iter().enumerate() {
             let kind_w = (art.kind.len() as f64 * 5.4 + 12.0).clamp(32.0, 88.0);
             let ts_w = (art.updated_label.len() as f64 * 5.4 + 12.0).clamp(36.0, 68.0);
             let badges_w = kind_w + ts_w + 5.0;
-            let title_avail = (inner_w - 28.0 - badges_w - 8.0).max(48.0);
+            let title_avail = (content_w - 28.0 - badges_w - 8.0).max(48.0);
             let max_title_chars = (title_avail / 6.4).floor().max(8.0) as usize;
             let title_lines = wrap_text_lines(&art.title, max_title_chars, 2);
             let row_h = if title_lines.len() > 1 { 46.0 } else { 34.0 };
-
-            if row_y + row_h > max_y {
-                break;
-            }
+            let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
+            virtual_y += row_h + 6.0;
+            let Some(row_y) = clamped_visible_y(draw_y, row_h, scroll.list_top, scroll.list_bottom)
+            else {
+                continue;
+            };
             let rect_id = format!("right_artifact_{idx}");
             let is_selected = self.preview_artifact_idx == Some(idx);
             let is_kb = self.focused_item_idx == Some(idx);
@@ -1655,7 +1940,7 @@ impl RightPanelState {
                         "glow",
                         rx - 2.0,
                         row_y - 2.0,
-                        inner_w + 4.0,
+                        content_w + 4.0,
                         row_h + 4.0,
                         t.glow,
                     )
@@ -1663,7 +1948,7 @@ impl RightPanelState {
                 );
             }
 
-            let row_quad = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, bg)
+            let row_quad = SceneQuad::new(&rect_id, "panel_item", rx, row_y, content_w, row_h, bg)
                 .with_border(border, 2.0)
                 .with_z_layer(Z_PANEL);
             sink.hit_rects.push(row_quad.to_layout_rect());
@@ -1706,7 +1991,7 @@ impl RightPanelState {
 
             // Right: type pill + relative time pill side-by-side
             let pill_y = row_y + (row_h - 16.0) * 0.5;
-            let ts_x = (rx + inner_w - 8.0 - ts_w).max(rx + 26.0);
+            let ts_x = (rx + content_w - 8.0 - ts_w).max(rx + 26.0);
             let kind_x = (ts_x - 5.0 - kind_w).max(rx + 26.0);
             let kind_id = format!("{rect_id}_kind_pill");
             let kind_txt_id = format!("{rect_id}_kind_txt");
@@ -1728,63 +2013,64 @@ impl RightPanelState {
                 [t.muted, t.border],
                 Z_PANEL,
             );
-
-            row_y += row_h + 6.0;
         }
 
-        // Inline artifact preview card when an artifact is clicked/selected
-        if let Some(sel) = self
-            .preview_artifact_idx
-            .and_then(|i| self.artifacts.get(i))
-        {
-            let preview_h = 84.0;
-            if row_y + preview_h <= max_y {
-                let preview_quad = SceneQuad::new(
-                    "right_artifact_preview",
-                    "panel_item",
-                    rx,
-                    row_y + 4.0,
-                    inner_w,
-                    preview_h,
-                    t.panel_2,
-                )
-                .with_border(t.accent, 1.0)
-                .with_z_layer(Z_PANEL);
-                sink.hit_rects.push(preview_quad.to_layout_rect());
-                sink.scene.push_quad(preview_quad);
+        if scroll.scrollable {
+            append_right_scrollbar(sink, rx + inner_w, scroll);
+        }
 
+        // Pinned, bounded bottom artifact preview card — stays visible even with 25+ artifacts.
+        if let (Some(preview_y), Some(sel)) = (
+            scroll.preview_y,
+            self.preview_artifact_idx
+                .and_then(|i| self.artifacts.get(i)),
+        ) {
+            let preview_h = RIGHT_PANEL_ARTIFACT_PREVIEW_H;
+            let preview_quad = SceneQuad::new(
+                "right_artifact_preview",
+                "panel_item",
+                rx,
+                preview_y,
+                inner_w,
+                preview_h,
+                t.panel_2,
+            )
+            .with_border(t.accent, 1.0)
+            .with_z_layer(Z_PANEL);
+            sink.hit_rects.push(preview_quad.to_layout_rect());
+            sink.scene.push_quad(preview_quad);
+
+            sink.scene.push_text(SceneText {
+                id: "right_artifact_preview_hdr".into(),
+                x: rx + 9.0,
+                y: preview_y + 6.0,
+                width: (inner_w - 18.0).max(16.0),
+                height: 15.0,
+                text: format!("{} · {} ({})", sel.title, sel.kind, sel.updated_label),
+                font_size: 9.5,
+                bold: true,
+                color: t.accent,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
+            });
+            let max_chars = ((inner_w - 18.0) / 6.3).floor().max(12.0) as usize;
+            for (li, line) in wrap_text_lines(&sel.preview, max_chars, 3)
+                .into_iter()
+                .enumerate()
+            {
                 sink.scene.push_text(SceneText {
-                    id: "right_artifact_preview_hdr".into(),
+                    id: format!("right_artifact_preview_line_{li}"),
                     x: rx + 9.0,
-                    y: row_y + 10.0,
+                    y: preview_y + 24.0 + (li as f64) * 15.0,
                     width: (inner_w - 18.0).max(16.0),
                     height: 15.0,
-                    text: format!("{} · {} ({})", sel.title, sel.kind, sel.updated_label),
-                    font_size: 9.5,
-                    bold: true,
-                    color: t.accent,
+                    text: line,
+                    font_size: 10.0,
+                    bold: false,
+                    color: t.text,
                     align: TextAlign::Left,
                     z_layer: Z_PANEL,
                 });
-                let max_chars = ((inner_w - 18.0) / 6.3).floor().max(12.0) as usize;
-                for (li, line) in wrap_text_lines(&sel.preview, max_chars, 3)
-                    .into_iter()
-                    .enumerate()
-                {
-                    sink.scene.push_text(SceneText {
-                        id: format!("right_artifact_preview_line_{li}"),
-                        x: rx + 9.0,
-                        y: row_y + 28.0 + (li as f64) * 15.0,
-                        width: (inner_w - 18.0).max(16.0),
-                        height: 15.0,
-                        text: line,
-                        font_size: 10.0,
-                        bold: false,
-                        color: t.text,
-                        align: TextAlign::Left,
-                        z_layer: Z_PANEL,
-                    });
-                }
             }
         }
     }
@@ -2265,6 +2551,61 @@ fn append_section_header(
         .with_z_layer(Z_PANEL),
     );
     y + 24.0
+}
+
+fn clamped_visible_y(draw_y: f64, item_h: f64, list_top: f64, list_bottom: f64) -> Option<f64> {
+    const EPS: f64 = 0.01;
+    if item_h > (list_bottom - list_top) + EPS {
+        return None;
+    }
+    if draw_y >= list_top - EPS && draw_y + item_h <= list_bottom + EPS {
+        Some(draw_y.clamp(list_top, (list_bottom - item_h).max(list_top)))
+    } else {
+        None
+    }
+}
+
+fn append_right_scrollbar(sink: &mut SceneSink<'_>, right_edge: f64, scroll: RightTabScrollLayout) {
+    if !scroll.scrollable || scroll.max_scroll <= 0.0 || scroll.content_h <= 0.0 {
+        return;
+    }
+    let t = &sink.theme.tokens;
+    let is_fun = sink.theme.mode == DisplayMode::Fun;
+    let radius = if is_fun { 0.0 } else { 3.0 };
+    let track_x = right_edge - RIGHT_PANEL_SCROLLBAR_W;
+    let track_bg = ColorRgba::rgba(t.border.r, t.border.g, t.border.b, 56);
+    sink.scene.push_quad(
+        SceneQuad::new(
+            "right_panel_scrollbar_track",
+            "scrollbar_track",
+            track_x,
+            scroll.list_top,
+            RIGHT_PANEL_SCROLLBAR_W,
+            scroll.viewport_h,
+            track_bg,
+        )
+        .with_radius(radius)
+        .with_z_layer(Z_PANEL),
+    );
+    let min_thumb = 24.0_f64.min(scroll.viewport_h);
+    let thumb_h = ((scroll.viewport_h / scroll.content_h) * scroll.viewport_h)
+        .clamp(min_thumb, scroll.viewport_h);
+    let ratio = (scroll.effective_scroll / scroll.max_scroll).clamp(0.0, 1.0);
+    let thumb_y = scroll.list_top + ratio * (scroll.viewport_h - thumb_h);
+    let thumb_bg = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 200);
+    sink.scene.push_quad(
+        SceneQuad::new(
+            "right_panel_scrollbar_thumb",
+            "scrollbar_thumb",
+            track_x,
+            thumb_y,
+            RIGHT_PANEL_SCROLLBAR_W,
+            thumb_h,
+            thumb_bg,
+        )
+        .with_radius(radius)
+        .with_z_layer(Z_PANEL),
+    );
 }
 
 fn push_pill_at_z(

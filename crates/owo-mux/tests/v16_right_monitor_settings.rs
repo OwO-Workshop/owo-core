@@ -1126,3 +1126,189 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
     panel.toggle_open();
     assert!(!panel.has_blinking_pip());
 }
+
+#[test]
+fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> TestResult {
+    use owo_mux::render_target::Rect;
+    use owo_mux::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
+
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let panel_bounds = Rect::new(10.0, 10.0, 316.0, 620.0);
+    let panel_bottom = panel_bounds.bottom();
+
+    let mut panel = RightPanelState::empty_live();
+    panel.tickets = (0..25)
+        .map(|i| TicketEntry {
+            id: format!("#{}", 200 + i),
+            title: format!("Ticket item {i:02} title"),
+            status: "todo".into(),
+            repo: "OwO-Workshop/owo-core-v2".into(),
+            body: format!("Body {i}"),
+            labels: Vec::new(),
+            url: None,
+        })
+        .collect();
+    panel.dictations = (0..20)
+        .map(|i| DictationEntry {
+            id: format!("dict-{i:02}"),
+            time_label: format!("{i}m ago"),
+            duration_label: "3.0s".into(),
+            text: format!("dictation transcript entry {i:02}"),
+        })
+        .collect();
+    panel.artifacts = (0..25)
+        .map(|i| ArtifactEntry {
+            title: format!("artifact-{i:02}.md"),
+            kind: "Plan".into(),
+            updated_label: "now".into(),
+            preview: format!("Preview body for artifact #{i:02}"),
+            path: None,
+        })
+        .collect();
+
+    // 1. Tickets tab scrolls independently with 6px scrollbar and reveals ticket #224.
+    panel.set_tab(RightPanelTab::Tickets);
+    let tickets_max = panel.max_scroll_px(panel_bounds);
+    assert!(tickets_max > 200.0);
+    let t_scrolled = panel.scroll_by_px(10_000.0, panel_bounds);
+    assert!((t_scrolled - tickets_max).abs() < 1e-6);
+
+    let mut t_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut t_hits = Vec::new();
+    panel.append_right_panel_scene(
+        panel_bounds.x,
+        panel_bounds.y,
+        panel_bounds.width,
+        panel_bounds.height,
+        &theme,
+        &mut t_scene,
+        &mut t_hits,
+    );
+    assert!(
+        t_scene.quads.iter().any(|q| q.id == "right_ticket_224"),
+        "last ticket #224 must be visible at bottom scroll"
+    );
+    assert!(!t_scene.quads.iter().any(|q| q.id == "right_ticket_200"));
+    let t_track = t_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_panel_scrollbar_track")
+        .ok_or("missing right_panel_scrollbar_track on Tickets")?;
+    assert!((t_track.width - 6.0).abs() < f64::EPSILON);
+
+    // 2. Speak tab has independent scroll offset (starts at 0), scrolls to last dictation.
+    panel.set_tab(RightPanelTab::Speak);
+    assert_eq!(panel.scroll_offset_px(), 0.0);
+    let speak_max = panel.max_scroll_px(panel_bounds);
+    assert!(speak_max > 200.0);
+    let _ = panel.scroll_by_px(10_000.0, panel_bounds);
+    let mut s_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    panel.append_right_panel_scene(
+        panel_bounds.x,
+        panel_bounds.y,
+        panel_bounds.width,
+        panel_bounds.height,
+        &theme,
+        &mut s_scene,
+        &mut Vec::new(),
+    );
+    assert!(
+        s_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "right_speak_pill_stage"),
+        "Speak Floating Pill must remain pinned at top while transcripts scroll"
+    );
+    assert!(
+        s_scene.quads.iter().any(|q| q.id == "right_dict_19"),
+        "last dictation must be visible at bottom scroll"
+    );
+    assert!(!s_scene.quads.iter().any(|q| q.id == "right_dict_0"));
+
+    // 3. Artifacts tab with 25 artifacts + active preview: preview stays pinned & bounded at bottom
+    //    at BOTH scroll=0 and scroll=max, with zero overlap from artifact rows.
+    panel.set_tab(RightPanelTab::Files);
+    assert_eq!(panel.scroll_offset_px(), 0.0);
+    panel.select_artifact(0);
+    let mut a0_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut a0_hits = Vec::new();
+    panel.append_right_panel_scene(
+        panel_bounds.x,
+        panel_bounds.y,
+        panel_bounds.width,
+        panel_bounds.height,
+        &theme,
+        &mut a0_scene,
+        &mut a0_hits,
+    );
+    let preview0 = a0_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_artifact_preview")
+        .ok_or("artifact preview must stay visible even with 25 artifacts at scroll 0")?;
+    assert!(
+        preview0.y >= panel_bounds.y && preview0.y + preview0.height <= panel_bottom,
+        "preview ({}..{}) must stay within panel bounds ({}..{})",
+        preview0.y,
+        preview0.y + preview0.height,
+        panel_bounds.y,
+        panel_bottom
+    );
+    for row in a0_scene
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("right_artifact_") && q.id != "right_artifact_preview")
+    {
+        assert!(
+            row.y + row.height <= preview0.y + 1e-6,
+            "artifact row '{}' bottom {} overlapped preview y {}",
+            row.id,
+            row.y + row.height,
+            preview0.y
+        );
+    }
+
+    // Scroll Artifacts tab to bottom: last artifact #24 visible above preview, preview still bounded.
+    let art_max = panel.max_scroll_px(panel_bounds);
+    assert!(art_max > 200.0);
+    let _ = panel.scroll_by_px(10_000.0, panel_bounds);
+    let mut a1_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    panel.append_right_panel_scene(
+        panel_bounds.x,
+        panel_bounds.y,
+        panel_bounds.width,
+        panel_bounds.height,
+        &theme,
+        &mut a1_scene,
+        &mut Vec::new(),
+    );
+    let preview1 = a1_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_artifact_preview")
+        .ok_or("artifact preview must remain visible when scrolled to bottom")?;
+    assert!(preview1.y + preview1.height <= panel_bottom);
+    let last_art = a1_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_artifact_24")
+        .ok_or("last artifact #24 must be visible when scrolled to bottom")?;
+    assert!(
+        last_art.y + last_art.height <= preview1.y + 1e-6,
+        "last artifact row must stay cleanly above pinned preview"
+    );
+    let a_track = a1_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_panel_scrollbar_track")
+        .ok_or("missing scrollbar on overflowing Artifacts tab")?;
+    assert!((a_track.width - 6.0).abs() < f64::EPSILON);
+    assert!(a_track.y + a_track.height <= preview1.y + 1e-6);
+
+    // Switching back to Tickets preserves Tickets scroll offset independently.
+    panel.set_tab(RightPanelTab::Tickets);
+    assert!((panel.scroll_offset_px() - tickets_max).abs() < 1e-6);
+
+    Ok(())
+}
