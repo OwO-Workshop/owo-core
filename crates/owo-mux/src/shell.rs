@@ -62,8 +62,8 @@ pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
 /// Canonical hold-to-delete animation duration (`1600ms`).
 pub const HOLD_DELETE_DURATION_MS: u64 = HOLD_DELETE_THRESHOLD_MS;
 
-/// Click-bounce damped spring impulse duration (`220ms`).
-pub const CLICK_BOUNCE_DURATION_MS: u64 = 220;
+/// Tactile click-depress impulse duration (`170ms`).
+pub const CLICK_BOUNCE_DURATION_MS: u64 = 170;
 
 /// Minimum pointer drag movement before promoting a session press to drag-to-reorder (`6px`).
 pub const SESSION_DRAG_THRESHOLD_PX: f64 = 6.0;
@@ -83,7 +83,7 @@ pub struct ActiveHoldDelete {
     pub trigger: HoldDeleteTrigger,
 }
 
-/// Recent damped spring click-bounce impulse applied to the clicked tile and tiles below it.
+/// Recent tactile click-depress impulse applied only to the clicked button/tile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClickBounce {
     pub origin_hit_id: String,
@@ -1246,12 +1246,8 @@ impl BoringShell {
         if reduce {
             self.click_bounces.clear();
         } else {
-            self.click_bounces.retain(|b| {
-                now_ms
-                    < b.started_ms
-                        .saturating_add(b.duration_ms)
-                        .saturating_add(30)
-            });
+            self.click_bounces
+                .retain(|b| now_ms < b.started_ms.saturating_add(b.duration_ms));
         }
         if self.click_bounces.len() < before_bounces {
             self.anim_dirty = true;
@@ -4261,9 +4257,7 @@ impl BoringShell {
             apply_universal_hover_highlight(&mut scene, hov_id, &theme);
         }
         if !reduce && !self.click_bounces.is_empty() {
-            let layout =
-                compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
-            apply_click_bounce_postpass(&mut scene, &self.click_bounces, layout.top_bar, now_ms);
+            apply_click_bounce_postpass(&mut scene, &self.click_bounces, now_ms);
         }
 
         let canonical_rects = normalize_canonical_rects(hit_rects);
@@ -6777,7 +6771,7 @@ fn bounce_dy_for_rect(rect: Rect, z_layer: u8, bounce: &ClickBounce, now_ms: u64
     if z_layer == Z_BACKDROP || z_layer == Z_MODAL_SCRIM {
         return 0.0;
     }
-    // Keep bounce scoped to the active stacking band (panel vs popover vs modal).
+    // Keep depress scoped to the active stacking band (panel vs popover vs modal).
     let in_band = if bounce.origin_z_min >= Z_MODAL {
         z_layer >= Z_MODAL
     } else if bounce.origin_z_min >= Z_POPOVER {
@@ -6792,57 +6786,32 @@ fn bounce_dy_for_rect(rect: Rect, z_layer: u8, bounce: &ClickBounce, now_ms: u64
         return 0.0;
     };
     let dur = bounce.duration_ms.max(1);
+    if dt >= dur {
+        return 0.0;
+    }
     let o = bounce.origin_rect;
-
-    // 1. Clicked tile itself (and child elements inside its bounds): crisp damped push.
-    let inside_origin = rect.x >= o.x - 4.0
-        && rect.right() <= o.right() + 4.0
-        && rect.y >= o.y - 4.0
-        && rect.bottom() <= o.bottom() + 4.0;
-    if inside_origin {
-        if dt >= dur {
-            return 0.0;
-        }
-        let u = (dt as f64) / (dur as f64);
-        let curve = (u * std::f64::consts::TAU).sin() * (1.0 - u).powf(1.4);
-        return (3.6 * curve * 100.0).round() / 100.0;
-    }
-
-    // 2. Elements directly below the clicked tile in the same column/stack: cascading ripple.
-    let horiz_overlap = rect.right().min(o.right()) - rect.x.max(o.x);
-    let same_col = horiz_overlap > 0.0;
-    let gap_y = rect.y - o.bottom();
-    if !same_col || gap_y < -2.0 || gap_y > 420.0 {
+    let inside_origin = rect.x >= o.x - 1.5
+        && rect.right() <= o.right() + 1.5
+        && rect.y >= o.y - 1.5
+        && rect.bottom() <= o.bottom() + 1.5;
+    if !inside_origin {
         return 0.0;
     }
-    let row_idx = ((gap_y.max(0.0) / 56.0).floor() as u64).min(5);
-    let delay_ms = 12 + row_idx * 16;
-    let local_dur = (dur.saturating_sub(row_idx * 10)).clamp(120, dur);
-    if dt < delay_ms || dt >= delay_ms.saturating_add(local_dur) || dt >= dur.saturating_add(30) {
-        return 0.0;
-    }
-    let u = ((dt - delay_ms) as f64) / (local_dur as f64);
-    let decay = (1.0 - (gap_y.max(0.0) / 460.0)).clamp(0.25, 1.0);
-    let curve = (u * std::f64::consts::TAU).sin() * (1.0 - u).powf(1.4);
-    (4.2 * decay * curve * 100.0).round() / 100.0
+    let u = (dt as f64) / (dur as f64);
+    let curve = (u * std::f64::consts::PI).sin() * (1.0 - u * 0.25);
+    ((2.0 * curve * 100.0).round() / 100.0).max(0.0)
 }
 
-fn apply_click_bounce_postpass(
-    scene: &mut RenderScene,
-    bounces: &[ClickBounce],
-    top_bar: [f64; 4],
-    now_ms: u64,
-) {
+fn apply_click_bounce_postpass(scene: &mut RenderScene, bounces: &[ClickBounce], now_ms: u64) {
     let total_dy = |id: &str, rect: Rect, z_layer: u8| -> f64 {
+        if is_non_bouncing_container(id) {
+            return 0.0;
+        }
         let mut dy = 0.0;
         for b in bounces {
-            let is_top_bar_click = b.origin_rect.y < top_bar[1] + top_bar[3] + 2.0;
-            if !is_top_bar_click && is_non_bouncing_container(id) {
-                continue;
-            }
             dy += bounce_dy_for_rect(rect, z_layer, b, now_ms);
         }
-        dy.clamp(-4.0, 6.0)
+        dy.clamp(0.0, 2.5)
     };
 
     for quad in &mut scene.quads {
