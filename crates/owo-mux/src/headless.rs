@@ -1722,14 +1722,14 @@ impl HeadlessCaptureState {
         }
     }
 
-    /// Validates a Right Panel tab flag (`tickets | speak | files`).
+    /// Validates a Right Panel tab flag (`tickets | speak | artifacts`, with `files` alias).
     pub fn parse_tab(raw: &str) -> Result<crate::right_panel::RightPanelTab, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "tickets" => Ok(crate::right_panel::RightPanelTab::Tickets),
             "speak" => Ok(crate::right_panel::RightPanelTab::Speak),
-            "files" => Ok(crate::right_panel::RightPanelTab::Files),
+            "artifacts" | "files" => Ok(crate::right_panel::RightPanelTab::Files),
             other => Err(format!(
-                "invalid --tab '{other}' (expected tickets | speak | files)"
+                "invalid --tab '{other}' (expected tickets | speak | artifacts)"
             )),
         }
     }

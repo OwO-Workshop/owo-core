@@ -6,17 +6,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_ctl::{ArtifactKind, ArtifactRef, InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
+use owo_mux::headless::{HeadlessCaptureState, RIGHT_PANEL_WIDTH};
 use owo_mux::live_data::{
-    compute_cpu_sample, format_relative_age, format_ttl_remaining, local_hostname,
+    artifact_entry_from_ref, artifact_kind_from_path, compute_cpu_sample, extract_artifact_refs,
+    format_relative_age, format_ttl_remaining, is_external_open_artifact, local_hostname,
     map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
-    map_speak_dictations, merge_auth_providers, parse_agy_auth_status, parse_gh_auth_status,
-    parse_gh_issues_json, parse_git_status_short, parse_tailscale_auth_status, read_file_preview,
-    resolve_release_current_binary, sample_cpu_cores, sample_memory, sample_volumes,
-    scan_workspace_files, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
-    LiveDataProbes, LiveDataUpdate,
+    map_speak_dictations, merge_artifacts, merge_auth_providers, open_artifact_externally,
+    parse_agy_auth_status, parse_gh_auth_status, parse_gh_issues_json, parse_tailscale_auth_status,
+    read_file_preview, resolve_artifacts_dir, resolve_release_current_binary, sample_cpu_cores,
+    sample_memory, sample_volumes, scan_artifacts_dir, workspace_name_from_cwd, BinaryWatch,
+    IssuesRefresh, LiveDataPoller, LiveDataProbes, LiveDataUpdate,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -160,8 +162,10 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     let (files_scene, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_200)?;
     let files_text = all_scene_text(&files_scene);
-    assert_no_placeholders("live files tab", &files_text);
-    assert!(files_text.contains("No workspace files"));
+    assert_no_placeholders("live artifacts tab", &files_text);
+    assert!(files_text.contains("Artifacts"));
+    assert!(files_text.contains("ARTIFACTS"));
+    assert!(files_text.contains("No artifacts yet"));
 
     // 4. Top Bar Auth popover: clean unconfigured state, zero fake AWS/prod/staging/sandbox.
     shell.top_bar_mut().toggle_auth_popover();
@@ -384,49 +388,131 @@ fn gh_issues_json_parser_maps_real_fields_labels_urls_and_errors() -> TestResult
 }
 
 #[test]
-fn workspace_files_git_status_and_bounded_preview_handle_text_binary_and_missing() -> TestResult {
-    let parsed = parse_git_status_short(
-        " M src/main.rs\n?? notes.md\nA  staged.toml\nR  old.rs -> new.rs\n",
-    );
-    assert_eq!(
-        parsed,
-        vec![
-            ("src/main.rs".to_owned(), "Modified"),
-            ("notes.md".to_owned(), "Untracked"),
-            ("staged.toml".to_owned(), "Staged"),
-            ("new.rs".to_owned(), "Staged"),
-        ]
-    );
-
+fn owo_artifacts_scanner_filters_non_artifacts_and_previews_handle_text_binary_and_missing(
+) -> TestResult {
     assert_eq!(format_relative_age(12), "just now");
     assert_eq!(format_relative_age(125), "2m");
     assert_eq!(format_relative_age(3_700), "1h");
     assert_eq!(format_relative_age(260_000), "3d");
 
-    let dir = make_temp_dir("owo-files-test")?;
-    let txt_path = dir.join("hello.rs");
-    fs::write(&txt_path, "fn main() {\n    println!(\"hello\");\n}\n")?;
-    let bin_path = dir.join("blob.bin");
-    fs::write(&bin_path, [0x89u8, b'P', b'N', b'G', 0x00, 0x01, 0x02])?;
-    let big_path = dir.join("big.txt");
-    fs::write(&big_path, "a".repeat(8_000))?;
+    // Headless tab parser accepts both "artifacts" and backwards-compatible "files".
+    assert_eq!(
+        HeadlessCaptureState::parse_tab("artifacts")
+            .map_err(|e| format!("parse artifacts: {e}"))?,
+        RightPanelTab::Files
+    );
+    assert_eq!(
+        HeadlessCaptureState::parse_tab("files").map_err(|e| format!("parse files: {e}"))?,
+        RightPanelTab::Files
+    );
 
-    let scanned = scan_workspace_files(&dir, 10);
-    assert!(scanned
-        .iter()
-        .any(|f| f.title == "hello.rs" && f.kind == "Rust"));
-    assert!(scanned.iter().any(|f| f.title == "blob.bin"));
+    // Missing and empty artifact directories return an empty list cleanly.
+    let base = make_temp_dir("owo-artifacts-test")?;
+    let missing_dir = base.join("does-not-exist");
+    assert!(scan_artifacts_dir(&missing_dir, 25).is_empty());
 
-    let txt_prev = read_file_preview(&txt_path, 4096);
-    assert!(txt_prev.contains("fn main()"));
-    let bin_prev = read_file_preview(&bin_path, 4096);
+    let artifacts_dir = resolve_artifacts_dir(Some(&base)).ok_or("resolve_artifacts_dir")?;
+    assert_eq!(artifacts_dir, base.join("artifacts"));
+    fs::create_dir_all(&artifacts_dir)?;
+    assert!(scan_artifacts_dir(&artifacts_dir, 25).is_empty());
+
+    // Populate real artifact files with distinct mtimes to verify newest-first sorting and ages.
+    let now = SystemTime::now();
+    let set_age = |path: &std::path::Path, secs_ago: u64| -> Result<(), std::io::Error> {
+        let f = fs::File::options().write(true).open(path)?;
+        let ts = now
+            .checked_sub(std::time::Duration::from_secs(secs_ago))
+            .unwrap_or(UNIX_EPOCH);
+        f.set_modified(ts)
+    };
+
+    let md_path = artifacts_dir.join("plan.md");
+    fs::write(&md_path, "# Release Plan\nAll checks green.\n")?;
+    set_age(&md_path, 260_000)?; // 3d
+
+    let json_path = artifacts_dir.join("summary.json");
+    fs::write(&json_path, "{\"status\":\"ok\"}\n")?;
+    set_age(&json_path, 3_700)?; // 1h
+
+    let txt_path = artifacts_dir.join("big.txt");
+    fs::write(&txt_path, "a".repeat(8_000))?;
+    set_age(&txt_path, 125)?; // 2m
+
+    let pdf_path = artifacts_dir.join("spec.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n")?;
+    set_age(&pdf_path, 65)?; // 1m
+
+    let png_path = artifacts_dir.join("capture.png");
+    fs::write(&png_path, [0x89u8, b'P', b'N', b'G', 0x00, 0x01, 0x02])?;
+    set_age(&png_path, 15)?; // just now
+
+    let html_path = artifacts_dir.join("proof.html");
+    fs::write(&html_path, "<!doctype html><h1>Proof</h1>")?;
+    set_age(&html_path, 2)?; // newest
+
+    // Non-artifact clutter that MUST NEVER appear in the Artifacts tab.
+    fs::write(artifacts_dir.join("main.rs"), "fn main() {}\n")?;
+    fs::write(artifacts_dir.join("Cargo.toml"), "[package]\n")?;
+    fs::write(artifacts_dir.join("log.tsv"), "ts\tpath\n")?;
+    fs::write(artifacts_dir.join(".last-opened"), "proof.html\n")?;
+    fs::create_dir_all(artifacts_dir.join("subdir"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&html_path, artifacts_dir.join("latest.html"))?;
+
+    let scanned = scan_artifacts_dir(&artifacts_dir, 25);
+    let titles: Vec<&str> = scanned.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "proof.html",
+            "capture.png",
+            "spec.pdf",
+            "big.txt",
+            "summary.json",
+            "plan.md",
+        ],
+        "artifacts must be sorted newest-first with zero non-artifact clutter"
+    );
+    assert_eq!(scanned[0].updated_label, "just now");
+    assert_eq!(scanned[3].updated_label, "2m");
+    assert_eq!(scanned[4].updated_label, "1h");
+    assert_eq!(scanned[5].updated_label, "3d");
+    assert_eq!(scan_artifacts_dir(&artifacts_dir, 2).len(), 2);
+    assert!(scan_artifacts_dir(&artifacts_dir, 0).is_empty());
+    assert_eq!(artifact_kind_from_path(&html_path), Some("HTML"));
+    assert_eq!(artifact_kind_from_path(&md_path), Some("Markdown"));
+    assert_eq!(artifact_kind_from_path(&txt_path), Some("Text"));
+    assert_eq!(artifact_kind_from_path(&png_path), Some("PNG"));
+    assert_eq!(artifact_kind_from_path(&json_path), Some("JSON"));
+    assert_eq!(artifact_kind_from_path(&pdf_path), Some("PDF"));
+    assert_eq!(
+        artifact_kind_from_path(&artifacts_dir.join("main.rs")),
+        None
+    );
+
+    assert!(is_external_open_artifact(&html_path));
+    assert!(is_external_open_artifact(&png_path));
+    assert!(is_external_open_artifact(&pdf_path));
+    assert!(!is_external_open_artifact(&md_path));
+    assert!(!is_external_open_artifact(&txt_path));
+    assert!(!is_external_open_artifact(&json_path));
+
+    // Bounded text previews and fail-closed external opener checks.
+    let md_prev = read_file_preview(&md_path, 4096);
+    assert!(md_prev.contains("# Release Plan"));
+    let bin_prev = read_file_preview(&png_path, 4096);
     assert!(bin_prev.contains("[Binary file"));
-    let big_prev = read_file_preview(&big_path, 512);
+    let big_prev = read_file_preview(&txt_path, 512);
     assert!(big_prev.contains("[truncated]"));
-    let missing_prev = read_file_preview(&dir.join("does-not-exist.rs"), 512);
+    let missing_prev = read_file_preview(&artifacts_dir.join("does-not-exist.md"), 512);
     assert_eq!(missing_prev, "[File unavailable]");
 
-    let _ = fs::remove_dir_all(&dir);
+    assert!(open_artifact_externally(&artifacts_dir.join("main.rs")).is_err());
+    assert!(open_artifact_externally(&artifacts_dir.join("latest.html")).is_err());
+    assert!(open_artifact_externally(&artifacts_dir.join("../escape.html")).is_err());
+    assert!(open_artifact_externally(&artifacts_dir.join("missing.html")).is_err());
+
+    let _ = fs::remove_dir_all(&base);
     Ok(())
 }
 
@@ -1602,5 +1688,366 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
     );
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_clicks() -> TestResult
+{
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let root = make_temp_dir("owo-122-artifacts")?;
+    let workspace_cwd = root.join("workspace-repo");
+    let owo_home = root.join("owo-home");
+    let artifacts_dir = owo_home.join("artifacts");
+    fs::create_dir_all(&workspace_cwd)?;
+    fs::create_dir_all(&artifacts_dir)?;
+
+    // Put source files in workspace_cwd that MUST NEVER show up in Artifacts tab.
+    fs::write(workspace_cwd.join("lib.rs"), "pub fn secret_source() {}\n")?;
+    fs::write(
+        workspace_cwd.join("Cargo.toml"),
+        "[package]\nname=\"repo\"\n",
+    )?;
+
+    // Put real OwO artifacts in $OWO_HOME/artifacts/.
+    let md_path = artifacts_dir.join("design-notes.md");
+    fs::write(&md_path, "# Design Notes\nVariant #16 artifact preview.\n")?;
+    let json_path = artifacts_dir.join("metrics.json");
+    fs::write(&json_path, "{\"fps\":120,\"panel\":\"artifacts\"}\n")?;
+    let html_path = artifacts_dir.join("audit-report.html");
+    fs::write(&html_path, "<!doctype html><html><body>Audit</body></html>")?;
+    fs::write(artifacts_dir.join("ignored.rs"), "// not an artifact\n")?;
+
+    // Verify default LiveDataPoller::spawn_with_owo_home scans $OWO_HOME/artifacts, never cwd.
+    let default_poller =
+        LiveDataPoller::spawn_with_owo_home(workspace_cwd.clone(), Some(owo_home.clone()));
+    let mut poller_files = None;
+    let poller_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < poller_deadline && poller_files.is_none() {
+        for upd in default_poller.drain_updates() {
+            if let LiveDataUpdate::WorkspaceFiles { files, .. } = upd {
+                poller_files = Some(files);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(default_poller);
+    let polled_titles: Vec<String> = poller_files
+        .ok_or("default LiveDataPoller must emit artifacts update")?
+        .into_iter()
+        .map(|a| a.title)
+        .collect();
+    assert!(polled_titles.iter().any(|t| t == "design-notes.md"));
+    assert!(polled_titles.iter().any(|t| t == "metrics.json"));
+    assert!(polled_titles.iter().any(|t| t == "audit-report.html"));
+    assert!(
+        !polled_titles
+            .iter()
+            .any(|t| matches!(t.as_str(), "lib.rs" | "Cargo.toml" | "ignored.rs")),
+        "default LiveDataPoller must never include workspace source files; got {polled_titles:?}"
+    );
+
+    // Verify ArtifactRef conversion, extraction, and deduplicating merge.
+    let live_png_path = owo_home.join("global").join("captures").join("shot.png");
+    let valid_ref = ArtifactRef {
+        artifact_id: "art_live_shot_01".into(),
+        path: live_png_path.to_string_lossy().into_owned(),
+        mime_type: "image/png".into(),
+        byte_len: 1024,
+        sha256: "a".repeat(64),
+        expires_at_unix_ms: None,
+        host_id: None,
+        kind: Some(ArtifactKind::Screenshot),
+        extra: Map::new(),
+    };
+    let ref_entry =
+        artifact_entry_from_ref(&valid_ref, Some(1_000), 121_000).ok_or("valid ArtifactRef")?;
+    assert_eq!(ref_entry.title, "shot.png");
+    assert_eq!(ref_entry.kind, "PNG");
+    assert_eq!(ref_entry.updated_label, "2m");
+
+    let bad_ref_payload = json!({
+        "artifact": {
+            "artifact_id": "art_bad",
+            "path": "/tmp/../etc/passwd",
+            "mime_type": "text/plain",
+            "byte_len": 10,
+            "sha256": "b".repeat(64)
+        }
+    });
+    let bad_map = bad_ref_payload.as_object().ok_or("bad map")?;
+    assert!(
+        extract_artifact_refs(bad_map).is_empty(),
+        "path traversal ArtifactRef must be rejected fail-closed"
+    );
+
+    let dir_entries = scan_artifacts_dir(&artifacts_dir, 25);
+    let merged = merge_artifacts(&dir_entries, std::slice::from_ref(&ref_entry), 25);
+    assert_eq!(merged[0].title, "shot.png");
+    assert!(merged.iter().any(|a| a.title == "design-notes.md"));
+    assert!(merged.iter().any(|a| a.title == "audit-report.html"));
+    assert!(!merged.iter().any(|a| a.title == "ignored.rs"));
+
+    // Wire full live MuxRuntime rooted at workspace_cwd with explicit owo_home.
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        Some(workspace_cwd.clone()),
+    )?
+    .with_owo_home(owo_home.clone());
+
+    let opened_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_cb = Arc::clone(&opened_paths);
+    let scan_dir = artifacts_dir.clone();
+    rt.start_live_poller_with_probes(LiveDataProbes {
+        sample_metrics: Box::new(|| (None, None, None)),
+        scan_files: Box::new(move |_cwd| scan_artifacts_dir(&scan_dir, 25)),
+        probe_auth: Box::new(Vec::new),
+        fetch_issues: Box::new(|_| IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "No open issues".into(),
+        }),
+    });
+    rt.set_artifact_opener(Some(Box::new(move |p| {
+        if let Ok(mut g) = opened_cb.lock() {
+            g.push(p.to_path_buf());
+        }
+        Ok(())
+    })));
+
+    // Wait for initial poller scan.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if rt.poll_live_data() && !rt.shell().right_panel().artifacts.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Publish an ArtifactRef via owod state.delta and another via event.emit.
+    let state_payload = json!({
+        "artifact": {
+            "artifact_id": "art_state_01",
+            "path": live_png_path.to_string_lossy(),
+            "mime_type": "image/png",
+            "byte_len": 2048,
+            "sha256": "c".repeat(64),
+            "kind": "screenshot"
+        }
+    });
+    rt.apply_state_delta(
+        Some("mux"),
+        "artifact.latest_capture",
+        false,
+        state_payload.as_object(),
+    );
+
+    let event_pdf_path = owo_home.join("artifacts").join("exported.pdf");
+    let event_payload = json!({
+        "result_ref": {
+            "artifact_id": "art_event_02",
+            "path": event_pdf_path.to_string_lossy(),
+            "mime_type": "application/pdf",
+            "byte_len": 4096,
+            "sha256": "d".repeat(64)
+        }
+    });
+    let _ = rt.apply_event(
+        "artifact.created",
+        event_payload.as_object().ok_or("event map")?,
+    );
+
+    // Switch to Artifacts tab via headless click and verify scene + Variant #16 invariant.
+    let click_tab = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("right_tab_files".into()),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_tab)?;
+    assert_eq!(rt.shell().right_panel().active_tab, RightPanelTab::Files);
+
+    let (scene, rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let rp_rect = rects
+        .iter()
+        .find(|r| r.id == "right_panel")
+        .ok_or("missing right_panel")?;
+    assert!((rp_rect.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
+
+    let scene_txt = all_scene_text(&scene);
+    assert!(scene_txt.contains("Artifacts"));
+    assert!(scene_txt.contains("ARTIFACTS"));
+    assert!(scene_txt.contains("design-notes.md"));
+    assert!(scene_txt.contains("audit-report.html"));
+    assert!(scene_txt.contains("shot.png"));
+    assert!(scene_txt.contains("exported.pdf"));
+    assert!(!scene_txt.contains("lib.rs"));
+    assert!(!scene_txt.contains("Cargo.toml"));
+    assert!(!scene_txt.contains("ignored.rs"));
+
+    // Click markdown artifact -> bounded inline preview, NO external open.
+    let md_idx = rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .position(|a| a.title == "design-notes.md")
+        .ok_or("missing design-notes.md")?;
+    let click_md = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("right_artifact_{md_idx}")),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_md)?;
+    assert_eq!(rt.shell().right_panel().preview_artifact_idx, Some(md_idx));
+    assert!(rt.shell().right_panel().artifacts[md_idx]
+        .preview
+        .contains("Variant #16 artifact preview."));
+    assert!(rt.take_pending_artifact_open().is_none());
+    assert!(opened_paths.lock().map_err(|_| "lock poisoned")?.is_empty());
+
+    // Click JSON artifact -> bounded inline preview, NO external open.
+    let json_idx = rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .position(|a| a.title == "metrics.json")
+        .ok_or("missing metrics.json")?;
+    let click_json = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("right_artifact_{json_idx}")),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_json)?;
+    assert_eq!(
+        rt.shell().right_panel().preview_artifact_idx,
+        Some(json_idx)
+    );
+    assert!(rt.shell().right_panel().artifacts[json_idx]
+        .preview
+        .contains("\"panel\":\"artifacts\""));
+    assert!(rt.take_pending_artifact_open().is_none());
+
+    // Click HTML artifact -> triggers clean external open action.
+    let html_idx = rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .position(|a| a.title == "audit-report.html")
+        .ok_or("missing audit-report.html")?;
+    let click_html = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("right_artifact_{html_idx}")),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_html)?;
+    assert_eq!(rt.take_pending_artifact_open(), Some(html_path.clone()));
+    assert_eq!(
+        *opened_paths.lock().map_err(|_| "lock poisoned")?,
+        vec![html_path.clone()]
+    );
+
+    // Click PNG and PDF ArtifactRef entries -> trigger clean external open actions too.
+    let png_idx = rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .position(|a| a.title == "shot.png")
+        .ok_or("missing shot.png")?;
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("right_artifact_{png_idx}")),
+        }],
+        extra: Map::new(),
+    })?;
+    assert_eq!(rt.take_pending_artifact_open(), Some(live_png_path.clone()));
+
+    let pdf_idx = rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .position(|a| a.title == "exported.pdf")
+        .ok_or("missing exported.pdf")?;
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("right_artifact_{pdf_idx}")),
+        }],
+        extra: Map::new(),
+    })?;
+    assert_eq!(
+        rt.take_pending_artifact_open(),
+        Some(event_pdf_path.clone())
+    );
+
+    // Background poller refresh MUST NOT re-trigger the external opener!
+    let opens_before_refresh = opened_paths.lock().map_err(|_| "lock poisoned")?.len();
+    assert_eq!(opens_before_refresh, 3);
+    rt.trigger_live_refresh();
+    let refresh_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < refresh_deadline {
+        if rt.poll_live_data() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        opened_paths.lock().map_err(|_| "lock poisoned")?.len(),
+        opens_before_refresh,
+        "background artifact refresh must never re-trigger external open"
+    );
+
+    // Removing the state.delta artifact drops it from the merged list.
+    rt.apply_state_delta(Some("mux"), "artifact.latest_capture", true, None);
+    assert!(!rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "shot.png"));
+
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }
