@@ -3,8 +3,10 @@
 //! Boring-mode zero-footprint WAL checkpoint exit, and outbound-only `owod.sock` runner.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1483,22 +1485,21 @@ impl BuddyService {
             )
         };
 
-        let cache_hit = self.cached_sheet.as_ref().is_some_and(|c| {
-            c.buddy_id == self.active_buddy_id
-                && !asset_blake3.is_empty()
-                && c.sheet_blake3 == asset_blake3
-        });
+        let cache_key = if asset_blake3.is_empty() {
+            sheet_rel
+        } else {
+            asset_blake3
+        };
+        let cache_hit = self
+            .cached_sheet
+            .as_ref()
+            .is_some_and(|c| c.buddy_id == self.active_buddy_id && c.sheet_blake3 == cache_key);
         if !cache_hit {
-            let bytes = std::fs::read(&sheet_path).ok()?;
+            let bytes = read_regular_file_nofollow(&sheet_path, 16 * 1024 * 1024)?;
             let decoded = decode_png_rgba8(&bytes).ok()?;
-            let hash = if asset_blake3.is_empty() {
-                sheet_rel
-            } else {
-                asset_blake3
-            };
             self.cached_sheet = Some(CachedBuddySheet {
                 buddy_id: self.active_buddy_id.clone(),
-                sheet_blake3: hash,
+                sheet_blake3: cache_key,
                 decoded,
             });
         }
@@ -2439,6 +2440,24 @@ fn publish_all_states<W: io::Write>(
     )?;
 
     Ok(())
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > u64::try_from(max_bytes).ok()? {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let n = file
+        .take(u64::try_from(max_bytes).ok()?.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    (n <= max_bytes).then_some(buf)
 }
 
 fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError> {

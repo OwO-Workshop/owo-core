@@ -227,7 +227,12 @@ impl MiniGameFrame {
         for obs in self.obstacles.iter().take(4) {
             if obs.x >= 0 && obs.x < 600 {
                 let stalk_w = obs.width.max(8);
-                let branch_y = obs.y + (obs.height as i16 / 3);
+                let branch_offset = i16::try_from(obs.height / 3).unwrap_or(i16::MAX);
+                let branch_y = obs.y.saturating_add(branch_offset);
+                let right_branch_x = obs
+                    .x
+                    .saturating_add(i16::try_from(stalk_w).unwrap_or(i16::MAX))
+                    .saturating_sub(2);
                 cmds.push(DrawCmd::FillRect {
                     x: obs.x,
                     y: obs.y,
@@ -243,7 +248,7 @@ impl MiniGameFrame {
                     color_rgb565: coral_dark,
                 });
                 cmds.push(DrawCmd::FillRect {
-                    x: obs.x + (stalk_w as i16) - 2,
+                    x: right_branch_x,
                     y: branch_y.saturating_sub(4),
                     width: 6,
                     height: 6,
@@ -578,6 +583,19 @@ mod tests {
             c,
             DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &fake_hash
         )));
+
+        // Extreme obstacle dimensions must saturate cleanly without signed i16 overflow.
+        let mut extreme = frame;
+        extreme.obstacles.push(MiniGameObstacle {
+            x: 590,
+            y: 300,
+            width: u16::MAX,
+            height: u16::MAX,
+            scored: false,
+        });
+        for cmd in extreme.to_hw_draw_cmds() {
+            cmd.validate()?;
+        }
         Ok(())
     }
 }

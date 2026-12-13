@@ -16,9 +16,7 @@ use crate::error::BuddyError;
 use crate::hash::{blake3_hex, rgb8_to_rgb565};
 use crate::minigame::MiniGameFrame;
 
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-const MAX_PNG_DIM: u32 = 4096;
-const MAX_PNG_RAW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PNG_RAW_BYTES: usize = 20 * 1024 * 1024;
 
 /// Dark AMOLED background `(18, 22, 32)` used for ambient sprite alpha-compositing.
 pub const AMBIENT_BG_RGB: (u8, u8, u8) = (18, 22, 32);
@@ -42,96 +40,45 @@ pub struct DecodedPng {
 }
 
 /// Decodes an 8-bit non-interlaced PNG (color types `6` RGBA8 or `2` RGB8, all 5 scanline
-/// filters) into RGBA8 pixels using system `libz`.
+/// filters) into RGBA8 pixels using `owo_packs::validate_png_bytes` and system `libz`.
 pub fn decode_png_rgba8(bytes: &[u8]) -> Result<DecodedPng, BuddyError> {
-    if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
-        return Err(BuddyError::PackValidation("invalid PNG signature".into()));
+    let info = owo_packs::validate_png_bytes(bytes)?;
+    if info.bit_depth != 8 || !matches!(info.color_type, 2 | 6) {
+        return Err(BuddyError::PackValidation(format!(
+            "unsupported PNG bit_depth={} color_type={}",
+            info.bit_depth, info.color_type
+        )));
+    }
+    if bytes.get(28).copied() != Some(0) {
+        return Err(BuddyError::PackValidation(
+            "interlaced PNGs are not supported".into(),
+        ));
     }
 
     let mut pos = 8usize;
-    let mut ihdr: Option<(u32, u32, u8, u8)> = None;
     let mut idat = Vec::new();
-    let mut saw_iend = false;
-
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
         let chunk_type = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            return Err(BuddyError::PackValidation("PNG chunk length overflow".into()));
-        };
-        let Some(next_pos) = data_end.checked_add(4) else {
-            return Err(BuddyError::PackValidation("PNG chunk CRC overflow".into()));
-        };
-        if next_pos > bytes.len() {
-            return Err(BuddyError::PackValidation("truncated PNG chunk".into()));
-        }
-        let chunk_data = &bytes[data_start..data_end];
-
-        if chunk_type == b"IHDR" {
-            if ihdr.is_some() || len != 13 {
-                return Err(BuddyError::PackValidation("invalid PNG IHDR chunk".into()));
-            }
-            let width = u32::from_be_bytes([
-                chunk_data[0],
-                chunk_data[1],
-                chunk_data[2],
-                chunk_data[3],
-            ]);
-            let height = u32::from_be_bytes([
-                chunk_data[4],
-                chunk_data[5],
-                chunk_data[6],
-                chunk_data[7],
-            ]);
-            let bit_depth = chunk_data[8];
-            let color_type = chunk_data[9];
-            let compression = chunk_data[10];
-            let filter_method = chunk_data[11];
-            let interlace = chunk_data[12];
-            if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
-                return Err(BuddyError::PackValidation(format!(
-                    "PNG dimensions {width}x{height} out of bounds"
-                )));
-            }
-            if bit_depth != 8 || !matches!(color_type, 2 | 6) {
-                return Err(BuddyError::PackValidation(format!(
-                    "unsupported PNG bit_depth={bit_depth} color_type={color_type}"
-                )));
-            }
-            if compression != 0 || filter_method != 0 || interlace != 0 {
-                return Err(BuddyError::PackValidation(
-                    "unsupported PNG compression/filter/interlace mode".into(),
-                ));
-            }
-            ihdr = Some((width, height, bit_depth, color_type));
-        } else if chunk_type == b"IDAT" {
-            if ihdr.is_none() {
-                return Err(BuddyError::PackValidation("PNG IDAT before IHDR".into()));
-            }
-            if idat.len().saturating_add(chunk_data.len()) > MAX_PNG_RAW_BYTES {
+        let data_end = data_start.saturating_add(len);
+        if chunk_type == b"IDAT" {
+            if idat.len().saturating_add(len) > MAX_PNG_RAW_BYTES {
                 return Err(BuddyError::PackValidation("PNG IDAT exceeds limit".into()));
             }
-            idat.extend_from_slice(chunk_data);
+            if let Some(slice) = bytes.get(data_start..data_end) {
+                idat.extend_from_slice(slice);
+            }
         } else if chunk_type == b"IEND" {
-            saw_iend = true;
             break;
-        } else if ihdr.is_none() {
-            return Err(BuddyError::PackValidation("PNG chunk before IHDR".into()));
         }
-
-        pos = next_pos;
+        pos = data_end.saturating_add(4);
     }
 
-    if !saw_iend || idat.is_empty() {
-        return Err(BuddyError::PackValidation(
-            "PNG missing IDAT or IEND chunk".into(),
-        ));
-    }
-    let Some((width, height, _bit_depth, color_type)) = ihdr else {
-        return Err(BuddyError::PackValidation("PNG missing IHDR chunk".into()));
-    };
+    let width = info.width;
+    let height = info.height;
+    let color_type = info.color_type;
 
     let bpp = if color_type == 6 { 4usize } else { 3usize };
     let stride = (width as usize)
@@ -253,6 +200,14 @@ pub fn extract_pose_frame_rgb565(
     }
     let fw = u32::from(frame_w);
     let fh = u32::from(frame_h);
+    let expected_rgba = (png.width as usize)
+        .checked_mul(png.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_rgba != Some(png.rgba.len()) {
+        return Err(BuddyError::PackValidation(
+            "decoded PNG buffer length mismatch".into(),
+        ));
+    }
     if png.width < fw || png.height < fh {
         return Err(BuddyError::PackValidation(format!(
             "sprite sheet {}x{} smaller than frame {}x{}",
@@ -840,24 +795,12 @@ mod tests {
         ) -> c_int;
     }
 
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
-
     fn push_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         let start = out.len();
         out.extend_from_slice(&tag);
         out.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
+        out.extend_from_slice(&owo_packs::png_crc32(&out[start..]).to_be_bytes());
     }
 
     fn encode_filtered_png(
@@ -1000,11 +943,20 @@ mod tests {
         }
         assert_eq!(digests.len(), 4, "each buddy pose row should yield a distinct frame");
 
-        // Reject corrupt signature or truncated zlib stream fail-closed.
+        // Reject corrupt signature, truncated zlib stream, or mismatched RGBA buffer fail-closed.
         assert!(decode_png_rgba8(b"not-a-png").is_err());
         let mut bad = bytes.clone();
         bad.truncate(40);
         assert!(decode_png_rgba8(&bad).is_err());
+        let short_rgba = DecodedPng {
+            width: 64,
+            height: 64,
+            rgba: vec![0u8; 16],
+        };
+        assert!(
+            extract_pose_frame_rgb565(&short_rgba, "idle", "typing", None, 64, 64, AMBIENT_BG_RGB)
+                .is_err()
+        );
         Ok(())
     }
 

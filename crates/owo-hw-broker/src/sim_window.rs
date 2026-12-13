@@ -991,7 +991,6 @@ mod macos_appkit {
             }
             .ok_or_else(|| HwError::SimWindow("NSButton initWithFrame failed".into()))?;
             let btn = OwnedObjc::from_owned(btn_raw);
-            let ns_label = rust_to_nsstring(label)?;
             let attr_title = style_keycap_title(
                 label,
                 if is_accent {
@@ -1007,7 +1006,6 @@ mod macos_appkit {
             };
             // SAFETY: Configures tactile dark keycap styling, attributed title, tag, and action.
             unsafe {
-                msg_send!(btn.as_non_null(), sel_set_title, (ns_label, NonNull<c_void>) => ());
                 msg_send!(
                     btn.as_non_null(),
                     sel_set_attr_title,
