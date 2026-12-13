@@ -8,33 +8,31 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use owo_ctl::{AudioCmd, LayoutRect, MAX_STATE_PAYLOAD_BYTES, ShmRegion};
-use owo_mux::DisplayMode;
-use owo_mux::atlas_cache::{
-    AtlasCache, AtlasError, AtlasSpriteSheet, DEFAULT_ATLAS_BUDGET_BYTES,
-};
+use owo_ctl::{AudioCmd, LayoutRect, ShmRegion, MAX_STATE_PAYLOAD_BYTES};
+use owo_mux::atlas_cache::{AtlasCache, AtlasError, AtlasSpriteSheet, DEFAULT_ATLAS_BUDGET_BYTES};
 use owo_mux::audio_queue::{
-    AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_U32, AudioError, MAX_WAV_BYTES,
-    MockAudioBackend, MuxAudioEngine, encode_wav_pcm16_mono_22050, parse_wav_pcm16_mono_22050,
-    synthesize_tone_pcm16,
+    encode_wav_pcm16_mono_22050, parse_wav_pcm16_mono_22050, synthesize_tone_pcm16, AudioError,
+    MockAudioBackend, MuxAudioEngine, AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_U32,
+    MAX_WAV_BYTES,
 };
 use owo_mux::frame_pacing::{
-    ActivityDemand, FrameAction, FramePacer, NS_WINDOW_OCCLUSION_STATE_VISIBLE, PROMOTION_MAX_HZ,
-    STANDARD_REFRESH_HZ, WindowOcclusionState,
+    ActivityDemand, FrameAction, FramePacer, WindowOcclusionState,
+    NS_WINDOW_OCCLUSION_STATE_VISIBLE, PROMOTION_MAX_HZ, STANDARD_REFRESH_HZ,
 };
 use owo_mux::headless::{
     DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use owo_mux::mux_skin::{
-    MuxSkin, MuxSkinSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX, SkinError, SkinOrnamentSpec,
+    MuxSkin, MuxSkinSpec, SkinError, SkinOrnamentSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX,
 };
-use owo_mux::palette::{DEFAULT_BORING_PALETTE, PaletteRegistry};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
 use owo_mux::render_target::{ColorRgba, MuxSlotBridge, RenderScene, SceneQuad};
 use owo_mux::slot_canvas::{
-    AmbientSlotDescriptor, CanvasQuadSpec, MAX_AMBIENT_DESCRIPTOR_BYTES, MAX_SHM_STREAM_HZ,
-    MIN_SHM_STREAM_HZ, ShmSlotFrame, SlotCanvas, SlotCanvasError, SlotTransportMode,
-    SpriteDrawCall,
+    AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
+    SlotTransportMode, SpriteDrawCall, MAX_AMBIENT_DESCRIPTOR_BYTES, MAX_SHM_STREAM_HZ,
+    MIN_SHM_STREAM_HZ,
 };
+use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -46,10 +44,8 @@ impl PrivateTempDir {
     fn new(tag: &str) -> Result<Self, std::io::Error> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "owo-mux-w5-{}-{tag}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("owo-mux-w5-{}-{tag}-{id}", std::process::id()));
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         Ok(Self { path: dir })
@@ -92,7 +88,8 @@ fn make_sheet(
 }
 
 #[test]
-fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_boring() -> TestResult {
+fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_boring() -> TestResult
+{
     let reg = PaletteRegistry::new();
 
     // When owo-buddy is absent, Fun requests fail closed to clean-studio / Boring.
@@ -130,9 +127,33 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     assert_eq!(outcome.active_skin_id, "pixel-temple-custom");
 
     let initial_quads = vec![
-        SceneQuad::new("top_bar", "chrome", 0.0, 0.0, 1440.0, 40.0, ColorRgba::rgb(0, 0, 0)),
-        SceneQuad::new("auth_pill", "accent", 420.0, 7.0, 180.0, 26.0, ColorRgba::rgb(0, 0, 0)),
-        SceneQuad::new("tile_0", "panel", 0.0, 132.0, 288.0, 62.0, ColorRgba::rgb(0, 0, 0)),
+        SceneQuad::new(
+            "top_bar",
+            "chrome",
+            0.0,
+            0.0,
+            1440.0,
+            40.0,
+            ColorRgba::rgb(0, 0, 0),
+        ),
+        SceneQuad::new(
+            "auth_pill",
+            "accent",
+            420.0,
+            7.0,
+            180.0,
+            26.0,
+            ColorRgba::rgb(0, 0, 0),
+        ),
+        SceneQuad::new(
+            "tile_0",
+            "panel",
+            0.0,
+            132.0,
+            288.0,
+            62.0,
+            ColorRgba::rgb(0, 0, 0),
+        ),
     ];
     let mut scene = RenderScene {
         logical_width: 1440,
@@ -142,6 +163,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         skin: DEFAULT_BORING_SKIN.into(),
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
+        anim_seed: 0,
         glows: Vec::new(),
         quads: initial_quads.clone(),
         texts: Vec::new(),
@@ -184,7 +206,10 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         z_index: ORNAMENT_Z_INDEX,
         pointer_events: true,
     };
-    assert!(matches!(bad_ornament.validate(), Err(SkinError::InvalidOrnament(_))));
+    assert!(matches!(
+        bad_ornament.validate(),
+        Err(SkinError::InvalidOrnament(_))
+    ));
 
     for hostile_json in [
         r##"{ "id": "https://evil.invalid/skin", "mode": "fun", "palette_id": "ancient-temple" }"##,
@@ -271,7 +296,10 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
     assert_eq!(sync.invalidated_entries, 3);
     assert_eq!(sync.freed_bytes, 3 * sixteen_mib);
     assert_eq!(cache.used_bytes(), sixteen_mib);
-    assert_eq!(cache.get("atlas-0").map(AtlasSpriteSheet::pack_rev), Some(2));
+    assert_eq!(
+        cache.get("atlas-0").map(AtlasSpriteSheet::pack_rev),
+        Some(2)
+    );
     assert!(cache.get("atlas-4").is_none());
 
     // Inserting a stale pack_rev entry fails closed.
@@ -350,7 +378,10 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let raw_ambient = serde_json::to_vec(&ambient)?;
     assert!(raw_ambient.len() < MAX_AMBIENT_DESCRIPTOR_BYTES);
     canvas.apply_ambient_json(&raw_ambient)?;
-    assert_eq!(canvas.transport_mode(), SlotTransportMode::AmbientStateTable);
+    assert_eq!(
+        canvas.transport_mode(),
+        SlotTransportMode::AmbientStateTable
+    );
 
     // Boring mode renders strictly None (zero Fun quads).
     assert!(canvas.render(100, DisplayMode::Boring)?.is_none());
@@ -479,7 +510,10 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
 
     // Detaching shm falls back immediately to ambient descriptor.
     canvas.detach_shm();
-    assert_eq!(canvas.transport_mode(), SlotTransportMode::AmbientStateTable);
+    assert_eq!(
+        canvas.transport_mode(),
+        SlotTransportMode::AmbientStateTable
+    );
 
     // Reduce Motion freezes animated sprite frame selection cleanly.
     canvas.set_reduce_motion(true);
@@ -487,7 +521,10 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         return Err("expected reduced-motion slot descriptor".into());
     };
     assert_eq!(reduced_desc.sprites.len(), 1);
-    assert_eq!(&reduced_desc.sprites[0].rgba_pixels[0..4], &[255, 160, 40, 255]);
+    assert_eq!(
+        &reduced_desc.sprites[0].rgba_pixels[0..4],
+        &[255, 160, 40, 255]
+    );
     // Missing atlas key falls back cleanly to a tinted quad (`slot_sprite_frame_0`).
     canvas.atlas_mut().remove("sprite_hash_a");
     let Some(fallback_desc) = canvas.render(201, DisplayMode::Fun)? else {
@@ -495,7 +532,10 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     };
     assert!(fallback_desc.sprites.is_empty());
     assert_eq!(fallback_desc.quads[0].kind, "slot_sprite_frame_0");
-    assert_eq!(fallback_desc.quads[0].color, ColorRgba::rgba(10, 20, 30, 255));
+    assert_eq!(
+        fallback_desc.quads[0].color,
+        ColorRgba::rgba(10, 20, 30, 255)
+    );
 
     // Advancing pack_rev invalidates stale ambient frames from older pack_rev.
     let sync_6 = canvas.sync_pack_rev(6, None);
@@ -664,11 +704,14 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
     let mut pacer = FramePacer::new(PROMOTION_MAX_HZ, false);
 
     // ProMotion 120 Hz deadline pacing (~8.333 ms per frame).
-    let interval_120 = FramePacer::frame_interval_ns(PROMOTION_MAX_HZ)
-        .ok_or("120 Hz interval must be Some")?;
+    let interval_120 =
+        FramePacer::frame_interval_ns(PROMOTION_MAX_HZ).ok_or("120 Hz interval must be Some")?;
     assert_eq!(interval_120, 8_333_333);
 
-    let action = pacer.poll_frame(1_000_000, ActivityDemand::InteractiveStream { desired_hz: 120 });
+    let action = pacer.poll_frame(
+        1_000_000,
+        ActivityDemand::InteractiveStream { desired_hz: 120 },
+    );
     let FrameAction::RenderNow {
         frame_seq,
         deadline_ns,
@@ -691,7 +734,10 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
     assert_eq!(pacer.metrics().presented_frames, 1);
 
     // Polling before the next deadline returns WaitUntil without redundant rendering.
-    let wait = pacer.poll_frame(4_000_000, ActivityDemand::InteractiveStream { desired_hz: 120 });
+    let wait = pacer.poll_frame(
+        4_000_000,
+        ActivityDemand::InteractiveStream { desired_hz: 120 },
+    );
     assert!(matches!(
         wait,
         FrameAction::WaitUntil {
@@ -713,10 +759,7 @@ fn frame_pacer_enforces_zero_fps_occlusion_promotion_deadlines_and_reduce_motion
     );
     assert!(matches!(
         upgrade,
-        FrameAction::RenderNow {
-            target_hz: 120,
-            ..
-        }
+        FrameAction::RenderNow { target_hz: 120, .. }
     ));
     assert!(pacer.finish_frame(slow_t + interval_120 + 1_000_000));
 

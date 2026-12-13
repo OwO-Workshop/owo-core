@@ -1,5 +1,6 @@
 //! Pure 120Hz Apple Silicon display viewer core and headless seams for The OwO Line v2.
 
+pub mod anim;
 pub mod atlas_cache;
 pub mod audio_queue;
 pub mod biome_art;

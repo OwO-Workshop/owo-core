@@ -936,7 +936,18 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
     let mut panel = RightPanelState::default_seeded();
     assert!(panel.has_blinking_pip());
 
-    // 1. Fun mode: bright + SceneGlow at now_ms = 0, dimmed + no glow at now_ms = 500.
+    let pip_anim = owo_mux::anim::OrganicAnim::new(1_000, 10);
+    let pip_seed = owo_mux::anim::derive_anim_seed(0, "ticket_pip_141");
+    let on_ms = (0u64..1_200)
+        .step_by(20)
+        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 0)
+        .unwrap_or(0);
+    let off_ms = (0u64..1_200)
+        .step_by(20)
+        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 1)
+        .unwrap_or(500);
+
+    // 1. Fun mode: bright + SceneGlow at seeded on_ms, dimmed + no glow at seeded off_ms.
     let mut fun_on = RenderScene::new(
         340,
         760,
@@ -945,7 +956,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         &fun_theme.skin,
         fun_theme.mode,
     );
-    fun_on.frame_time_ms = 0;
+    fun_on.frame_time_ms = on_ms;
     panel.append_right_panel_scene(
         10.0,
         10.0,
@@ -960,7 +971,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
             .glows
             .iter()
             .any(|g| g.id == "right_ticket_141_pip_glow"),
-        "in_progress ticket #141 must emit SceneGlow at 0ms"
+        "in_progress ticket #141 must emit SceneGlow at {on_ms}ms"
     );
     let spr_on = fun_on
         .sprites
@@ -986,7 +997,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         &fun_theme.skin,
         fun_theme.mode,
     );
-    fun_off.frame_time_ms = 500;
+    fun_off.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
         10.0,
         10.0,
@@ -1001,7 +1012,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
             .glows
             .iter()
             .any(|g| g.id == "right_ticket_141_pip_glow"),
-        "in_progress ticket #141 must suppress SceneGlow during 500ms dim phase"
+        "in_progress ticket #141 must suppress SceneGlow during {off_ms}ms dim phase"
     );
     let spr_off = fun_off
         .sprites
@@ -1019,10 +1030,10 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         .unwrap_or(0);
     assert!(
         spr_off > 0 && spr_off < 120,
-        "in_progress ticket #141 pip sprite must dim during 500ms phase (got {spr_off})"
+        "in_progress ticket #141 pip sprite must dim during {off_ms}ms phase (got {spr_off})"
     );
 
-    // 2. Boring mode: SceneQuad pip alpha is 255 at 0ms and dimmed (~76) at 500ms.
+    // 2. Boring mode: SceneQuad pip alpha is 255 at on_ms and dimmed (~76) at off_ms.
     let mut boring_on = RenderScene::new(
         340,
         760,
@@ -1031,7 +1042,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         &boring_theme.skin,
         boring_theme.mode,
     );
-    boring_on.frame_time_ms = 0;
+    boring_on.frame_time_ms = on_ms;
     panel.append_right_panel_scene(
         10.0,
         10.0,
@@ -1057,7 +1068,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         &boring_theme.skin,
         boring_theme.mode,
     );
-    boring_off.frame_time_ms = 500;
+    boring_off.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
         10.0,
         10.0,
@@ -1075,10 +1086,10 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         .unwrap_or(0);
     assert!(
         quad_off_a > 0 && quad_off_a < 120,
-        "Boring mode in_progress pip must dim at 500ms (got {quad_off_a})"
+        "Boring mode in_progress pip must dim at {off_ms}ms (got {quad_off_a})"
     );
 
-    // 3. reduce_motion freezes bright + glow even at 500ms.
+    // 3. reduce_motion freezes bright + glow even at off_ms.
     panel.reduce_motion = true;
     let mut fun_rm = RenderScene::new(
         340,
@@ -1088,7 +1099,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         &fun_theme.skin,
         fun_theme.mode,
     );
-    fun_rm.frame_time_ms = 500;
+    fun_rm.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
         10.0,
         10.0,

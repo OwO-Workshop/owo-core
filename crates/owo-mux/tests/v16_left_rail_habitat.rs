@@ -807,8 +807,19 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
     assert!(moved, "autonomous roam must move habitat x smoothly");
     assert!(saw_hop, "autonomous roam must animate hop_y < 0");
 
-    // 2. Warning/disconnected session pip (`prod-api`) blinks on 500ms cadence and freezes on reduce_motion.
+    // 2. Warning/disconnected session pip (`prod-api`) blinks via SeededAnimation and freezes on reduce_motion.
     assert!(rail.has_blinking_pip());
+    let pip_anim = owo_mux::anim::OrganicAnim::new(1_000, 10);
+    let pip_seed = owo_mux::anim::derive_anim_seed(0, "session_pip_prod-api");
+    let on_ms = (0u64..1_200)
+        .step_by(20)
+        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 0)
+        .ok_or("expected bright phase in cycle")?;
+    let off_ms = (0u64..1_200)
+        .step_by(20)
+        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 1)
+        .ok_or("expected dim phase in cycle")?;
+
     let mut scene_on = RenderScene::new(
         308,
         760,
@@ -821,7 +832,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(0, false),
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(on_ms, false),
         &mut scene_on,
         &mut hits,
     );
@@ -830,7 +841,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
             .glows
             .iter()
             .any(|g| g.id == "session_pip_glow_prod-api"),
-        "bright phase (0ms) must emit warm amber glow for prod-api warn pip"
+        "bright phase ({on_ms}ms) must emit warm amber glow for prod-api warn pip"
     );
     let pip_on = scene_on
         .sprites
@@ -858,7 +869,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, false),
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(off_ms, false),
         &mut scene_off,
         &mut Vec::new(),
     );
@@ -867,7 +878,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
             .glows
             .iter()
             .any(|g| g.id == "session_pip_glow_prod-api"),
-        "dim phase (500ms) must suppress warn pip glow"
+        "dim phase ({off_ms}ms) must suppress warn pip glow"
     );
     let pip_off = scene_off
         .sprites
@@ -884,7 +895,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
         .unwrap_or(0);
     assert!(
         max_alpha_off > 0 && max_alpha_off < 120,
-        "dim phase (500ms) must visibly dim warn pip alpha (got {max_alpha_off})"
+        "dim phase ({off_ms}ms) must visibly dim warn pip alpha (got {max_alpha_off})"
     );
 
     let mut scene_rm = RenderScene::new(
@@ -898,7 +909,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, true),
+        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(off_ms, true),
         &mut scene_rm,
         &mut Vec::new(),
     );
@@ -907,7 +918,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
             .glows
             .iter()
             .any(|g| g.id == "session_pip_glow_prod-api"),
-        "reduce_motion must freeze warn pip bright with glow even at 500ms"
+        "reduce_motion must freeze warn pip bright with glow even at {off_ms}ms"
     );
 
     Ok(())

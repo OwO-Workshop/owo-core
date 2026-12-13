@@ -21,6 +21,7 @@ use owo_ctl::{
 };
 use serde_json::{json, Value};
 
+use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{
     decode_png_rgba, AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle,
     ALL_BUDDIES,
@@ -34,8 +35,8 @@ use crate::headless::{
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionItem, SessionKind,
-    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
+    FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionDropTarget, SessionItem,
+    SessionKind, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::monitor_wire::MonitorWireState;
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -45,7 +46,7 @@ use crate::px_icon::{
 use crate::render_target::{
     BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
     SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
-    DEFAULT_CAPTURE_WIDTH, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL,
+    DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
 use crate::right_panel::{push_px_icon_themed, RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
@@ -57,6 +58,40 @@ use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
 /// Double-tap arrow window for intra-menu sub-navigation (e.g., Right Panel tabs).
 pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
+
+/// Canonical hold-to-delete animation duration (`1600ms`).
+pub const HOLD_DELETE_DURATION_MS: u64 = HOLD_DELETE_THRESHOLD_MS;
+
+/// Click-bounce damped spring impulse duration (`220ms`).
+pub const CLICK_BOUNCE_DURATION_MS: u64 = 220;
+
+/// Minimum pointer drag movement before promoting a session press to drag-to-reorder (`6px`).
+pub const SESSION_DRAG_THRESHOLD_PX: f64 = 6.0;
+
+/// Input source that initiated an active hold-to-delete gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldDeleteTrigger {
+    CloseButton,
+    EscapeKey,
+}
+
+/// Active live `1600ms` hold-to-delete state on a left-rail session card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveHoldDelete {
+    pub session_id: String,
+    pub started_ms: u64,
+    pub trigger: HoldDeleteTrigger,
+}
+
+/// Recent damped spring click-bounce impulse applied to the clicked tile and tiles below it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickBounce {
+    pub origin_hit_id: String,
+    pub origin_rect: Rect,
+    pub origin_z_min: u8,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+}
 
 const EMBEDDED_OWO_BOT_SHEET: &[u8] = include_bytes!("../../../spec/buddies/owo_bot/sheet.png");
 const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pincer/sheet.png");
@@ -469,6 +504,11 @@ pub struct BoringShell {
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
     hold_delete_triggered: bool,
+    active_hold_delete: Option<ActiveHoldDelete>,
+    click_bounces: Vec<ClickBounce>,
+    drag_origin: Option<(String, f64, f64)>,
+    anim_boot_seed: u64,
+    anim_dirty: bool,
     wire_scrub_dragging: bool,
     seeded_demo_terminal: bool,
     last_tap: Option<(String, Vec<String>, u64)>,
@@ -568,6 +608,11 @@ impl BoringShell {
             focused_panel: None,
             hovered_id: None,
             hold_delete_triggered: false,
+            active_hold_delete: None,
+            click_bounces: Vec::new(),
+            drag_origin: None,
+            anim_boot_seed: 0,
+            anim_dirty: false,
             wire_scrub_dragging: false,
             seeded_demo_terminal: seed_demo_terminal,
             last_tap: None,
@@ -956,6 +1001,185 @@ impl BoringShell {
         self.left_rail.cmd_held = held;
     }
 
+    /// Sets the boot animation seed (random OS entropy in windowed app; deterministic in tests).
+    pub fn set_anim_boot_seed(&mut self, seed: u64) {
+        self.anim_boot_seed = seed;
+    }
+
+    #[must_use]
+    pub const fn anim_boot_seed(&self) -> u64 {
+        self.anim_boot_seed
+    }
+
+    #[must_use]
+    pub fn hovered_id(&self) -> Option<&str> {
+        self.hovered_id.as_deref()
+    }
+
+    /// Clears pointer hover state across shell panels; returns `true` if hover visibly changed.
+    pub fn clear_hover(&mut self) -> bool {
+        let changed = self.hovered_id.take().is_some();
+        self.right_panel.hovered_id = None;
+        changed
+    }
+
+    #[must_use]
+    pub const fn active_hold_delete(&self) -> Option<&ActiveHoldDelete> {
+        self.active_hold_delete.as_ref()
+    }
+
+    /// Cancels any active hold-to-delete immediately with zero side effects.
+    pub fn cancel_hold_delete(&mut self) -> bool {
+        let had = self.active_hold_delete.take().is_some();
+        if had {
+            self.anim_dirty = true;
+        }
+        had
+    }
+
+    #[must_use]
+    pub fn active_click_bounces(&self) -> &[ClickBounce] {
+        &self.click_bounces
+    }
+
+    /// Consumes the animation-completion dirty flag so the host renders the final settled frame.
+    pub fn take_animation_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.anim_dirty, false)
+    }
+
+    /// Resets transient modifier, hover, hold-delete, and drag state on window resign-key/blur.
+    pub fn on_window_blur(&mut self) -> bool {
+        let mut changed = false;
+        if self.left_rail.cmd_held {
+            self.left_rail.cmd_held = false;
+            changed = true;
+        }
+        if self.left_rail.pressed_key.take().is_some() {
+            changed = true;
+        }
+        self.keycap_flash_until_ms = None;
+        if self.clear_hover() {
+            changed = true;
+        }
+        if self.cancel_hold_delete() {
+            changed = true;
+        }
+        if self.drag_origin.take().is_some() || self.left_rail.dragged_session_id().is_some() {
+            self.left_rail.cancel_session_drag();
+            changed = true;
+        }
+        self.wire_scrub_dragging = false;
+        changed
+    }
+
+    fn flash_keycap(&mut self, key: KeybarKeyId, now_ms: u64) {
+        self.left_rail.pressed_key = Some(key);
+        self.keycap_flash_until_ms = Some(now_ms.saturating_add(220));
+    }
+
+    fn clear_keycap_flash(&mut self) {
+        if self.left_rail.pressed_key.take().is_some() {
+            self.anim_dirty = true;
+        }
+        self.keycap_flash_until_ms = None;
+    }
+
+    fn expire_keycap_flash(&mut self, now_ms: u64) -> bool {
+        if let Some(until_ms) = self.keycap_flash_until_ms {
+            if now_ms >= until_ms {
+                self.keycap_flash_until_ms = None;
+                self.left_rail.pressed_key = None;
+                self.anim_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.top_bar.auth_popover_open
+            || self.top_bar.palette_popover_open
+            || self.settings.is_open
+            || self.command_palette_open
+            || self.helper_modal_open
+            || self.session_picker_open
+            || self.buddy_picker_target.is_some()
+            || self.right_panel.open_ticket_idx.is_some()
+            || self.monitor_wire.mode() != MonitorOverlay::Closed
+    }
+
+    fn delete_session_and_sync(&mut self, sid: &str) -> bool {
+        if self.left_rail.sessions().len() <= 1 {
+            return false;
+        }
+        let was_active = self.left_rail.active_session_id() == sid;
+        if self.left_rail.delete_session(sid) {
+            self.hold_delete_triggered = true;
+            self.anim_dirty = true;
+            self.session_terminals.remove(sid);
+            if was_active {
+                self.terminal.detach_stream();
+            }
+            self.sync_terminal_session();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll_active_hold_delete(&mut self, now_ms: u64) -> bool {
+        let Some(ref hold) = self.active_hold_delete else {
+            return false;
+        };
+        let elapsed = now_ms.saturating_sub(hold.started_ms);
+        if elapsed >= HOLD_DELETE_DURATION_MS {
+            let sid = hold.session_id.clone();
+            self.active_hold_delete = None;
+            let _ = self.delete_session_and_sync(&sid);
+            self.anim_dirty = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_click_bounce(&mut self, hit_id: &str, rects: &[LayoutRect], now_ms: u64) {
+        if self.reduce_motion() || is_non_bouncing_container(hit_id) {
+            return;
+        }
+        let Some(rect) = rects.iter().rev().find(|r| r.id == hit_id) else {
+            return;
+        };
+        let origin_z_min = if self.command_palette_open
+            || self.helper_modal_open
+            || self.session_picker_open
+            || self.buddy_picker_target.is_some()
+            || self.right_panel.open_ticket_idx.is_some()
+            || self.monitor_wire.mode() != MonitorOverlay::Closed
+            || self.settings.is_open
+        {
+            Z_MODAL
+        } else if self.top_bar.auth_popover_open || self.top_bar.palette_popover_open {
+            if is_popover_target(hit_id) {
+                Z_POPOVER
+            } else {
+                Z_PANEL
+            }
+        } else {
+            Z_PANEL
+        };
+        if self.click_bounces.len() >= 4 {
+            self.click_bounces.remove(0);
+        }
+        self.click_bounces.push(ClickBounce {
+            origin_hit_id: hit_id.to_owned(),
+            origin_rect: Rect::from(rect),
+            origin_z_min,
+            started_ms: now_ms,
+            duration_ms: CLICK_BOUNCE_DURATION_MS,
+        });
+    }
+
     #[must_use]
     pub const fn focused_panel(&self) -> Option<PanelFocus> {
         self.focused_panel
@@ -1006,8 +1230,8 @@ impl BoringShell {
         }
     }
 
-    /// Advances habitat patrol, helper hallway walking, keycap flash, and named animation timers.
-    /// Returns `true` when active high-rate motion (walking/jumping/named anim) is in progress.
+    /// Advances habitat patrol, helper hallway walking, keycap flash, hold-to-delete, click-bounce,
+    /// and named animation timers. Returns `true` when 60Hz high-rate motion is in progress.
     pub fn tick_animations(&mut self, now_ms: u64) -> bool {
         let reduce = self.reduce_motion();
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
@@ -1015,23 +1239,36 @@ impl BoringShell {
             self.left_rail.tick_habitat(now_ms, reduce);
         }
 
-        if let Some(until_ms) = self.keycap_flash_until_ms {
-            if now_ms >= until_ms {
-                self.keycap_flash_until_ms = None;
-                if self.left_rail.pressed_key == Some(KeybarKeyId::CmdNav) {
-                    self.left_rail.pressed_key = None;
-                }
-            }
+        let _ = self.expire_keycap_flash(now_ms);
+        let hold_active = self.poll_active_hold_delete(now_ms);
+
+        let before_bounces = self.click_bounces.len();
+        if reduce {
+            self.click_bounces.clear();
+        } else {
+            self.click_bounces.retain(|b| {
+                now_ms
+                    < b.started_ms
+                        .saturating_add(b.duration_ms)
+                        .saturating_add(30)
+            });
+        }
+        if self.click_bounces.len() < before_bounces {
+            self.anim_dirty = true;
         }
 
         if let Some((_, expires_at)) = self.helper_named_anim {
             if now_ms >= expires_at {
                 self.helper_named_anim = None;
                 self.helper_bubble_text = "ready when you are!".to_owned();
+                self.anim_dirty = true;
             }
         }
 
-        let mut fast_motion = self.helper_named_anim.is_some();
+        let mut fast_motion = self.helper_named_anim.is_some()
+            || hold_active
+            || self.keycap_flash_until_ms.is_some()
+            || (!reduce && !self.click_bounces.is_empty());
         if is_fun && !reduce {
             if self.left_rail.habitat().is_moving() {
                 fast_motion = true;
@@ -1042,7 +1279,10 @@ impl BoringShell {
                     let step = delta.signum() * delta.abs().min(0.025);
                     self.helper_walk_x = (self.helper_walk_x + step).clamp(0.08, 0.92);
                     self.helper_facing_right = delta > 0.0;
-                    let phase_rad = ((now_ms % 320) as f64 / 320.0) * std::f64::consts::PI;
+                    let hop_anim = OrganicAnim::new(320, 8);
+                    let hop_seed = derive_anim_seed(self.anim_boot_seed, "helper_walk_hop");
+                    let phase_rad =
+                        hop_anim.phase_unit(now_ms, hop_seed, false) * std::f64::consts::PI;
                     self.helper_walk_hop_y = -(phase_rad.sin() * 4.0).round();
                     fast_motion = true;
                 } else {
@@ -1716,6 +1956,10 @@ impl BoringShell {
             keybar_h,
         ));
 
+        let hold_delete_arg = self
+            .active_hold_delete
+            .as_ref()
+            .map(|h| (h.session_id.as_str(), now_ms.saturating_sub(h.started_ms)));
         let display_rev = self.settings.config_rev().max(self.pack_rev);
         let lr_opts = LeftRailRenderOptions::new(theme.mode, self.buddy_installed)
             .with_clock(now_ms, self.reduce_motion())
@@ -1729,7 +1973,8 @@ impl BoringShell {
                 self.monitor_wire.mode() == MonitorOverlay::Monitor,
                 self.monitor_wire.mode() == MonitorOverlay::WireInspector,
             )
-            .with_hovered_id(self.hovered_id.as_deref());
+            .with_hovered_id(self.hovered_id.as_deref())
+            .with_hold_delete(hold_delete_arg);
 
         self.left_rail.append_v16_left_rail_scene(
             Rect::new(lx, ly, lw, lh),
@@ -2456,7 +2701,9 @@ impl BoringShell {
                 }
                 _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
             };
-            let col = pose.col_index(now_ms, self.reduce_motion());
+            let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
+            let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
+            let col = helper_anim.step(now_ms, helper_seed, 8, self.reduce_motion()) as u32;
             BuddyCatalog::global().push_buddy_composite(
                 scene,
                 "helper_hallway_buddy",
@@ -3219,7 +3466,9 @@ impl BoringShell {
             BuddyPose::Snoozing => BuddyBadge::SleepZz,
             _ => BuddyBadge::AlertBang,
         };
-        let col = preview_pose.col_index(now_ms, self.reduce_motion());
+        let preview_anim = OrganicAnim::new(preview_pose.frame_duration_ms().saturating_mul(8), 10);
+        let preview_seed = derive_anim_seed(scene.anim_seed, "buddy_customizer_preview");
+        let col = preview_anim.step(now_ms, preview_seed, 8, self.reduce_motion()) as u32;
         let resolved_hat = if active_hat == BuddyHat::None {
             match theme.palette_id.as_str() {
                 "christmas" => BuddyHat::Santa,
@@ -3807,6 +4056,8 @@ impl BoringShell {
         now_ms: u64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let reduce = self.reduce_motion();
+        let _ = self.expire_keycap_flash(now_ms);
+        let _ = self.poll_active_hold_delete(now_ms);
         self.monitor_wire.reduce_motion = reduce;
         self.right_panel.reduce_motion = reduce;
         self.right_panel.speak_buddy_id = self.left_rail.habitat().helper_buddy_id().to_owned();
@@ -3842,6 +4093,7 @@ impl BoringShell {
             skin: theme.skin.clone(),
             display_mode: theme.mode,
             frame_time_ms: now_ms,
+            anim_seed: self.anim_boot_seed,
             glows: Vec::new(),
             quads: Vec::with_capacity(320),
             texts: Vec::with_capacity(256),
@@ -3991,6 +4243,7 @@ impl BoringShell {
             theme.mode,
         );
         overlay_scene.frame_time_ms = now_ms;
+        overlay_scene.anim_seed = self.anim_boot_seed;
         self.append_overlays_and_modals(
             logical_width,
             logical_height,
@@ -4003,6 +4256,15 @@ impl BoringShell {
         scene.quads.extend(overlay_scene.quads);
         scene.sprites.extend(overlay_scene.sprites);
         scene.texts.extend(overlay_scene.texts);
+
+        if let Some(ref hov_id) = self.hovered_id {
+            apply_universal_hover_highlight(&mut scene, hov_id, &theme);
+        }
+        if !reduce && !self.click_bounces.is_empty() {
+            let layout =
+                compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+            apply_click_bounce_postpass(&mut scene, &self.click_bounces, layout.top_bar, now_ms);
+        }
 
         let canonical_rects = normalize_canonical_rects(hit_rects);
         Ok((scene, canonical_rects))
@@ -4124,25 +4386,53 @@ impl BoringShell {
         match event {
             InjectEvent::KeyDown { key, modifiers } => {
                 let norm = normalize_mods(modifiers);
+                let now = clock.now_ms();
                 if norm.iter().any(|m| m == "cmd") || key.eq_ignore_ascii_case("cmd") {
                     self.left_rail.cmd_held = true;
                 }
+                let key_lower = key.to_ascii_lowercase();
+                if norm.is_empty()
+                    && matches!(key_lower.as_str(), "escape" | "esc")
+                    && !self.any_overlay_open()
+                    && self.left_rail.inline_edit().is_none()
+                    && self.left_rail.sessions().len() > 1
+                    && self.active_hold_delete.is_none()
+                {
+                    let active_sid = self.left_rail.active_session_id().to_owned();
+                    if !active_sid.is_empty() {
+                        self.active_hold_delete = Some(ActiveHoldDelete {
+                            session_id: active_sid,
+                            started_ms: now,
+                            trigger: HoldDeleteTrigger::EscapeKey,
+                        });
+                    }
+                }
                 Ok(DispatchedInput {
-                    timestamp_ms: clock.now_ms(),
-                    action: format!("key_down:{}", key.to_ascii_lowercase()),
+                    timestamp_ms: now,
+                    action: format!("key_down:{key_lower}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
                 })
             }
             InjectEvent::KeyUp { key, modifiers } => {
                 let norm = normalize_mods(modifiers);
-                if norm.iter().any(|m| m == "cmd") || key.eq_ignore_ascii_case("cmd") {
+                let key_lower = key.to_ascii_lowercase();
+                if norm.iter().any(|m| m == "cmd") || key_lower == "cmd" {
                     self.left_rail.cmd_held = false;
                 }
-                self.left_rail.pressed_key = None;
+                if matches!(key_lower.as_str(), "escape" | "esc")
+                    && self
+                        .active_hold_delete
+                        .as_ref()
+                        .is_some_and(|h| h.trigger == HoldDeleteTrigger::EscapeKey)
+                {
+                    self.active_hold_delete = None;
+                    self.anim_dirty = true;
+                }
+                self.clear_keycap_flash();
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("key_up:{}", key.to_ascii_lowercase()),
+                    action: format!("key_up:{key_lower}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
                 })
@@ -4283,6 +4573,7 @@ impl BoringShell {
                     self.set_focused_panel(None);
                     self.focused_id.clone_from(&hit);
                     if let Some(ref target) = hit {
+                        self.record_click_bounce(target, active_rects, now);
                         if !is_popover_target(target) {
                             self.top_bar.close_popovers();
                         }
@@ -4374,26 +4665,41 @@ impl BoringShell {
                 })
             }
             InjectEvent::PointerDown {
-                x, y, target_id, ..
+                x,
+                y,
+                button,
+                target_id,
             } => {
                 let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
                 let pt =
                     InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
+                let is_primary = matches!(button.as_deref(), None | Some("left"));
+                let now = clock.now_ms();
                 self.set_focused_panel(None);
                 self.focused_id.clone_from(&hit);
-                if let Some(ref tid) = hit {
-                    if let Some(sid) = tid.strip_prefix("session_tile_") {
-                        let _ = self.left_rail.begin_session_drag(sid);
-                    } else if tid == "wire_replay_track"
-                        && self.monitor_wire.mode() == MonitorOverlay::WireInspector
-                    {
-                        self.wire_scrub_dragging = true;
-                        self.scrub_wire_track_at(rects, pt.0);
+                if is_primary {
+                    if let Some(ref tid) = hit {
+                        if let Some(sid) = tid.strip_prefix("session_close_") {
+                            if !self.any_overlay_open() && self.left_rail.sessions().len() > 1 {
+                                self.active_hold_delete = Some(ActiveHoldDelete {
+                                    session_id: sid.to_owned(),
+                                    started_ms: now,
+                                    trigger: HoldDeleteTrigger::CloseButton,
+                                });
+                            }
+                        } else if let Some(sid) = tid.strip_prefix("session_tile_") {
+                            self.drag_origin = Some((sid.to_owned(), pt.0, pt.1));
+                        } else if tid == "wire_replay_track"
+                            && self.monitor_wire.mode() == MonitorOverlay::WireInspector
+                        {
+                            self.wire_scrub_dragging = true;
+                            self.scrub_wire_track_at(rects, pt.0);
+                        }
                     }
                 }
                 Ok(DispatchedInput {
-                    timestamp_ms: clock.now_ms(),
+                    timestamp_ms: now,
                     action: "pointer_down".into(),
                     hit_target_id: hit,
                     point: Some(pt),
@@ -4419,12 +4725,17 @@ impl BoringShell {
                         }
                     }
                 }
+                if self.left_rail.dragged_session_id().is_none() {
+                    if let Some((ref sid, ox, oy)) = self.drag_origin {
+                        if (*x - ox).hypot(*y - oy) > SESSION_DRAG_THRESHOLD_PX {
+                            let sid_owned = sid.clone();
+                            let _ = self.left_rail.begin_session_drag(&sid_owned);
+                        }
+                    }
+                }
                 if self.left_rail.dragged_session_id().is_some() {
-                    let drop_folder = hit.as_deref().and_then(|h| {
-                        h.strip_prefix("folder_hdr_")
-                            .or_else(|| h.strip_prefix("folder_empty_"))
-                    });
-                    self.left_rail.set_drop_target_folder(drop_folder);
+                    let target = self.compute_session_drop_target(rects, *y, hit.as_deref());
+                    self.left_rail.set_drop_target(target);
                 }
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
@@ -4437,28 +4748,31 @@ impl BoringShell {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 let mut action = "pointer_up".to_owned();
                 self.wire_scrub_dragging = false;
-                if self.left_rail.dragged_session_id().is_some() {
-                    let drop_folder = hit
-                        .as_deref()
-                        .and_then(|h| {
-                            h.strip_prefix("folder_hdr_")
-                                .or_else(|| h.strip_prefix("folder_empty_"))
-                        })
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            hit.as_deref()
-                                .and_then(|h| h.strip_prefix("session_tile_"))
-                                .and_then(|sid| {
-                                    self.left_rail
-                                        .sessions()
-                                        .iter()
-                                        .find(|s| s.id == sid)
-                                        .map(|s| s.folder.clone())
-                                })
-                        });
-                    if let Some(folder) = drop_folder {
-                        if self.left_rail.complete_session_drag(&folder) {
-                            action = format!("drag_session->folder:{folder}");
+                self.drag_origin = None;
+                if self
+                    .active_hold_delete
+                    .as_ref()
+                    .is_some_and(|h| h.trigger == HoldDeleteTrigger::CloseButton)
+                {
+                    self.active_hold_delete = None;
+                    self.anim_dirty = true;
+                }
+                if let Some(dragged_sid) = self.left_rail.dragged_session_id().map(str::to_owned) {
+                    let drop = self
+                        .compute_session_drop_target(rects, *y, hit.as_deref())
+                        .or_else(|| self.left_rail.drop_target().cloned());
+                    if let Some(target) = drop {
+                        let post_index = self.visual_slot_to_post_index(
+                            &dragged_sid,
+                            &target.folder,
+                            target.insert_index,
+                        );
+                        if self
+                            .left_rail
+                            .complete_session_reorder(&target.folder, post_index)
+                        {
+                            action =
+                                format!("drag_session->folder:{}:idx:{post_index}", target.folder);
                         }
                     } else {
                         self.left_rail.cancel_session_drag();
@@ -4561,6 +4875,103 @@ impl BoringShell {
         }
     }
 
+    fn compute_session_drop_target(
+        &self,
+        rects: &[LayoutRect],
+        pointer_y: f64,
+        hit: Option<&str>,
+    ) -> Option<SessionDropTarget> {
+        if let Some(folder) = hit.and_then(|h| {
+            h.strip_prefix("folder_hdr_")
+                .or_else(|| h.strip_prefix("folder_empty_"))
+        }) {
+            let count = self
+                .left_rail
+                .sessions()
+                .iter()
+                .filter(|s| s.folder == folder)
+                .count();
+            return Some(SessionDropTarget {
+                folder: folder.to_owned(),
+                insert_index: count,
+            });
+        }
+
+        if let Some(sid) = hit.and_then(|h| {
+            h.strip_prefix("session_tile_")
+                .or_else(|| h.strip_prefix("session_close_"))
+                .or_else(|| h.strip_prefix("session_avatar_"))
+                .or_else(|| h.strip_prefix("session_reconnect_"))
+        }) {
+            if let Some(target_sess) = self.left_rail.sessions().iter().find(|s| s.id == sid) {
+                let folder = target_sess.folder.clone();
+                let folder_idx = self
+                    .left_rail
+                    .sessions()
+                    .iter()
+                    .filter(|s| s.folder == folder)
+                    .position(|s| s.id == sid)
+                    .unwrap_or(0);
+                let tile_id = format!("session_tile_{sid}");
+                let after = rects
+                    .iter()
+                    .find(|r| r.id == tile_id)
+                    .is_some_and(|r| pointer_y >= r.y + r.height * 0.5);
+                return Some(SessionDropTarget {
+                    folder,
+                    insert_index: if after { folder_idx + 1 } else { folder_idx },
+                });
+            }
+        }
+
+        // Fallback: find the nearest session card / folder slot in the left rail by Y coordinate.
+        let mut best: Option<(f64, SessionDropTarget)> = None;
+        for folder in self.left_rail.folders() {
+            let folder_sessions: Vec<&SessionItem> = self
+                .left_rail
+                .sessions()
+                .iter()
+                .filter(|s| s.folder == folder.name)
+                .collect();
+            for (idx, sess) in folder_sessions.iter().enumerate() {
+                let tile_id = format!("session_tile_{}", sess.id);
+                if let Some(r) = rects.iter().find(|r| r.id == tile_id) {
+                    let mid = r.y + r.height * 0.5;
+                    let dist = (pointer_y - mid).abs();
+                    if dist <= r.height + 10.0 {
+                        let slot = if pointer_y >= mid { idx + 1 } else { idx };
+                        let candidate = SessionDropTarget {
+                            folder: folder.name.clone(),
+                            insert_index: slot,
+                        };
+                        if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+                            best = Some((dist, candidate));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    fn visual_slot_to_post_index(
+        &self,
+        dragged_sid: &str,
+        target_folder: &str,
+        visual_slot: usize,
+    ) -> usize {
+        let same_folder_idx = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| s.folder == target_folder)
+            .position(|s| s.id == dragged_sid);
+        match same_folder_idx {
+            Some(old_idx) if visual_slot > old_idx => visual_slot.saturating_sub(1),
+            _ => visual_slot,
+        }
+    }
+
     fn close_all_overlays(&mut self) {
         self.top_bar.close_popovers();
         self.settings.close();
@@ -4575,6 +4986,7 @@ impl BoringShell {
         self.right_panel.close_ticket();
         self.monitor_wire.close();
         self.wire_scrub_dragging = false;
+        self.clear_keycap_flash();
     }
 
     fn sync_terminal_session(&mut self) {
@@ -4815,7 +5227,6 @@ impl BoringShell {
                     return format!("chord:cmd+shift+n->folder:{name}");
                 }
                 "n" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdN);
                     if is_double {
                         // Cancel deferred tap-1 cleanly (zero orphan session / zero stray PTY!).
                         self.pending_cmd_n_deadline = None;
@@ -4823,32 +5234,43 @@ impl BoringShell {
                         self.close_all_overlays();
                         self.session_picker_open = !was_open;
                         self.session_picker_idx = 0;
+                        if self.session_picker_open {
+                            self.flash_keycap(KeybarKeyId::CmdN, now_ms);
+                        }
                         return format!("chord:cmd+nx2->picker:{}", self.session_picker_open);
                     }
                     if self.session_picker_open {
                         self.session_picker_open = false;
                         self.pending_cmd_n_deadline = None;
+                        self.clear_keycap_flash();
                         return "chord:cmd+n->picker_close".to_owned();
                     }
+                    self.flash_keycap(KeybarKeyId::CmdN, now_ms);
                     // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (260ms).
                     self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
                     return "chord:cmd+n->pending_260ms".to_owned();
                 }
                 "k" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdK);
                     if is_double {
                         let was_helper = self.helper_modal_open;
                         self.close_all_overlays();
                         self.helper_modal_open = !was_helper;
+                        if self.helper_modal_open {
+                            self.flash_keycap(KeybarKeyId::CmdK, now_ms);
+                        }
                         return format!("chord:cmd+kx2->helper:{}", self.helper_modal_open);
                     }
                     if self.helper_modal_open {
                         self.helper_modal_open = false;
+                        self.clear_keycap_flash();
                         return "chord:cmd+k->helper_close".to_owned();
                     }
                     let was_open = self.command_palette_open;
                     self.close_all_overlays();
                     self.command_palette_open = !was_open;
+                    if self.command_palette_open {
+                        self.flash_keycap(KeybarKeyId::CmdK, now_ms);
+                    }
                     return format!("chord:cmd+k->palette:{}", self.command_palette_open);
                 }
                 "?" | "/" if has_shift => {
@@ -4865,39 +5287,45 @@ impl BoringShell {
                     return format!("chord:cmd+p->picker:{}", self.session_picker_open);
                 }
                 "m" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdM);
                     if is_double {
                         let was_wire = self.monitor_wire.mode() == MonitorOverlay::WireInspector;
                         self.close_all_overlays();
                         if !was_wire {
                             let _ = self.monitor_wire.on_cmd_m(true);
+                            self.flash_keycap(KeybarKeyId::CmdM, now_ms);
                         }
                         return format!("chord:cmd+m->mode:{:?}", self.monitor_wire.mode());
                     }
                     if self.monitor_wire.mode() != MonitorOverlay::Closed {
                         self.monitor_wire.close();
+                        self.clear_keycap_flash();
                         return "chord:cmd+m->mode:Closed".to_owned();
                     }
                     self.close_all_overlays();
                     let next = self.monitor_wire.on_cmd_m(false);
+                    self.flash_keycap(KeybarKeyId::CmdM, now_ms);
                     return format!("chord:cmd+m->mode:{next:?}");
                 }
                 "u" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdU);
                     let was = self.top_bar.auth_popover_open;
                     self.close_all_overlays();
                     self.top_bar.auth_popover_open = !was;
+                    if self.top_bar.auth_popover_open {
+                        self.flash_keycap(KeybarKeyId::CmdU, now_ms);
+                    }
                     return format!("chord:cmd+u->auth:{}", self.top_bar.auth_popover_open);
                 }
                 "/" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdSlash);
                     let was = self.settings.is_open;
                     self.close_all_overlays();
                     self.settings.is_open = !was;
+                    if self.settings.is_open {
+                        self.flash_keycap(KeybarKeyId::CmdSlash, now_ms);
+                    }
                     return format!("chord:cmd+/->settings:{}", self.settings.is_open);
                 }
                 "b" | "\\" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdB);
+                    self.flash_keycap(KeybarKeyId::CmdB, now_ms);
                     self.right_panel.toggle_open();
                     if !self.right_panel.is_open
                         && self.focused_panel == Some(PanelFocus::RightPanel)
@@ -4919,7 +5347,7 @@ impl BoringShell {
                     return format!("chord:cmd+shift+f->mode:{next:?}");
                 }
                 "r" => {
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdR);
+                    self.flash_keycap(KeybarKeyId::CmdR, now_ms);
                     let sid = self.left_rail.active_session_id().to_owned();
                     self.monitor_wire.record_wire_frame(
                         now_ms,
@@ -4935,8 +5363,7 @@ impl BoringShell {
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
                 | "down" => {
                     let dir = canonical_arrow_dir(key);
-                    self.left_rail.pressed_key = Some(KeybarKeyId::CmdNav);
-                    self.keycap_flash_until_ms = Some(now_ms.saturating_add(220));
+                    self.flash_keycap(KeybarKeyId::CmdNav, now_ms);
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
                     if let Some(action) = self.handle_menu_arrow(dir, true, is_dbl, now_ms) {
                         return action;
@@ -5770,6 +6197,9 @@ impl BoringShell {
             }
             "top_bar_auth" | "auth_pill" => {
                 self.top_bar.toggle_auth_popover();
+                if !self.top_bar.auth_popover_open {
+                    self.clear_keycap_flash();
+                }
                 format!(
                     "click:top_bar_auth->open:{}",
                     self.top_bar.auth_popover_open
@@ -5989,6 +6419,7 @@ impl BoringShell {
             }
             "monitor_close" => {
                 self.monitor_wire.close();
+                self.clear_keycap_flash();
                 "click:monitor_close".to_owned()
             }
             "wire_toggle_pause" => {
@@ -6028,6 +6459,7 @@ impl BoringShell {
             }
             "settings_close" => {
                 self.settings.close();
+                self.clear_keycap_flash();
                 "click:settings_close".to_owned()
             }
             "settings_undo" | "settings_rollback" => {
@@ -6042,14 +6474,17 @@ impl BoringShell {
                 self.command_palette_query.clear();
                 self.command_palette_selected_idx = 0;
                 self.command_palette_scroll = 0;
+                self.clear_keycap_flash();
                 "click:cmd_palette_close".to_owned()
             }
             "helper_modal_close" => {
                 self.helper_modal_open = false;
+                self.clear_keycap_flash();
                 "click:helper_modal_close".to_owned()
             }
             "session_picker_close" => {
                 self.session_picker_open = false;
+                self.clear_keycap_flash();
                 "click:session_picker_close".to_owned()
             }
             "session_picker_new_folder" => {
@@ -6268,6 +6703,195 @@ impl BoringShell {
             }
         }
         format!("click:{other}")
+    }
+}
+
+fn is_non_bouncing_container(id: &str) -> bool {
+    matches!(
+        id,
+        "modal_scrim"
+            | "ticket_modal_scrim"
+            | "top_bar"
+            | "left_rail"
+            | "right_panel"
+            | "keybar"
+            | "terminal_viewport"
+            | "terminal_pane"
+            | "command_palette"
+            | "helper_modal"
+            | "session_picker_modal"
+            | "buddy_picker_modal"
+            | "monitor_modal"
+            | "wire_modal"
+            | "settings_modal"
+            | "ticket_detail_modal"
+            | "auth_popover"
+            | "palette_popover"
+    )
+}
+
+fn is_hover_highlight_excluded(id: &str) -> bool {
+    is_non_bouncing_container(id)
+        || matches!(
+            id,
+            "habitat_stage" | "habitat_buddy" | "helper_hallway_stage"
+        )
+        || id.starts_with("session_tile_")
+        || id.starts_with("session_close_")
+        || id.starts_with("folder_hdr_")
+        || id.starts_with("folder_delete_")
+        || id.starts_with("keycap_")
+}
+
+fn blend_surface_lift(base: ColorRgba, is_light: bool) -> ColorRgba {
+    let (target_r, target_g, target_b, factor) = if is_light {
+        (0.0, 0.0, 0.0, 0.04)
+    } else {
+        (255.0, 255.0, 255.0, 0.06)
+    };
+    let r = (f64::from(base.r) + (target_r - f64::from(base.r)) * factor).round() as u8;
+    let g = (f64::from(base.g) + (target_g - f64::from(base.g)) * factor).round() as u8;
+    let b = (f64::from(base.b) + (target_b - f64::from(base.b)) * factor).round() as u8;
+    ColorRgba::rgba(r, g, b, base.a.max(180))
+}
+
+fn apply_universal_hover_highlight(
+    scene: &mut RenderScene,
+    hovered_id: &str,
+    theme: &ResolvedTheme,
+) {
+    if is_hover_highlight_excluded(hovered_id) {
+        return;
+    }
+    let is_light = theme.palette_id == "paper-light";
+    if let Some(quad) = scene.quads.iter_mut().rev().find(|q| q.id == hovered_id) {
+        quad.color = blend_surface_lift(quad.color, is_light);
+        quad.border_color = Some(theme.tokens.accent);
+        if quad.border_width < 1.5 {
+            quad.border_width = 1.5;
+        }
+    }
+}
+
+fn bounce_dy_for_rect(rect: Rect, z_layer: u8, bounce: &ClickBounce, now_ms: u64) -> f64 {
+    if z_layer == Z_BACKDROP || z_layer == Z_MODAL_SCRIM {
+        return 0.0;
+    }
+    // Keep bounce scoped to the active stacking band (panel vs popover vs modal).
+    let in_band = if bounce.origin_z_min >= Z_MODAL {
+        z_layer >= Z_MODAL
+    } else if bounce.origin_z_min >= Z_POPOVER {
+        (Z_POPOVER..Z_MODAL_SCRIM).contains(&z_layer)
+    } else {
+        (Z_PANEL..Z_POPOVER).contains(&z_layer)
+    };
+    if !in_band {
+        return 0.0;
+    }
+    let Some(dt) = now_ms.checked_sub(bounce.started_ms) else {
+        return 0.0;
+    };
+    let dur = bounce.duration_ms.max(1);
+    let o = bounce.origin_rect;
+
+    // 1. Clicked tile itself (and child elements inside its bounds): crisp damped push.
+    let inside_origin = rect.x >= o.x - 4.0
+        && rect.right() <= o.right() + 4.0
+        && rect.y >= o.y - 4.0
+        && rect.bottom() <= o.bottom() + 4.0;
+    if inside_origin {
+        if dt >= dur {
+            return 0.0;
+        }
+        let u = (dt as f64) / (dur as f64);
+        let curve = (u * std::f64::consts::TAU).sin() * (1.0 - u).powf(1.4);
+        return (3.6 * curve * 100.0).round() / 100.0;
+    }
+
+    // 2. Elements directly below the clicked tile in the same column/stack: cascading ripple.
+    let horiz_overlap = rect.right().min(o.right()) - rect.x.max(o.x);
+    let same_col = horiz_overlap > 0.0;
+    let gap_y = rect.y - o.bottom();
+    if !same_col || gap_y < -2.0 || gap_y > 420.0 {
+        return 0.0;
+    }
+    let row_idx = ((gap_y.max(0.0) / 56.0).floor() as u64).min(5);
+    let delay_ms = 12 + row_idx * 16;
+    let local_dur = (dur.saturating_sub(row_idx * 10)).clamp(120, dur);
+    if dt < delay_ms || dt >= delay_ms.saturating_add(local_dur) || dt >= dur.saturating_add(30) {
+        return 0.0;
+    }
+    let u = ((dt - delay_ms) as f64) / (local_dur as f64);
+    let decay = (1.0 - (gap_y.max(0.0) / 460.0)).clamp(0.25, 1.0);
+    let curve = (u * std::f64::consts::TAU).sin() * (1.0 - u).powf(1.4);
+    (4.2 * decay * curve * 100.0).round() / 100.0
+}
+
+fn apply_click_bounce_postpass(
+    scene: &mut RenderScene,
+    bounces: &[ClickBounce],
+    top_bar: [f64; 4],
+    now_ms: u64,
+) {
+    let total_dy = |id: &str, rect: Rect, z_layer: u8| -> f64 {
+        let mut dy = 0.0;
+        for b in bounces {
+            let is_top_bar_click = b.origin_rect.y < top_bar[1] + top_bar[3] + 2.0;
+            if !is_top_bar_click && is_non_bouncing_container(id) {
+                continue;
+            }
+            dy += bounce_dy_for_rect(rect, z_layer, b, now_ms);
+        }
+        dy.clamp(-4.0, 6.0)
+    };
+
+    for quad in &mut scene.quads {
+        if matches!(quad.kind.as_str(), "backdrop" | "scrim") {
+            continue;
+        }
+        let dy = total_dy(
+            &quad.id,
+            Rect::new(quad.x, quad.y, quad.width, quad.height),
+            quad.z_layer,
+        );
+        if dy != 0.0 {
+            quad.y += dy;
+        }
+    }
+    for text in &mut scene.texts {
+        let dy = total_dy(
+            &text.id,
+            Rect::new(text.x, text.y, text.width, text.height),
+            text.z_layer,
+        );
+        if dy != 0.0 {
+            text.y += dy;
+        }
+    }
+    for sprite in &mut scene.sprites {
+        let dy = total_dy(
+            &sprite.id,
+            Rect::new(sprite.x, sprite.y, sprite.width, sprite.height),
+            sprite.z_layer,
+        );
+        if dy != 0.0 {
+            sprite.y += dy;
+        }
+    }
+    for glow in &mut scene.glows {
+        let dy = total_dy(
+            &glow.id,
+            Rect::new(
+                glow.x - glow.radius * 0.5,
+                glow.y - glow.radius * 0.5,
+                glow.radius,
+                glow.radius,
+            ),
+            glow.z_layer,
+        );
+        if dy != 0.0 {
+            glow.y += dy;
+        }
     }
 }
 
