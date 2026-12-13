@@ -3,30 +3,31 @@
 //! `2s` on-demand hung-daemon eviction, and `hub.draining` graceful `launchd` handoff.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Cursor, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    APP_NAP_PING_INTERVAL_MS, AbilitiesGetParams, BorrowedRawEnvelope, Clock, ComponentListParams,
-    ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, FEATURE_SCM_RIGHTS,
-    FRAME_LEN_MASK, FrameHeaderKind, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloSnapshot,
-    HubDrainingParams, HubDrainingReason, HubHandoffMode, INBAND_STREAM_ID_LEN, InbandFrame,
-    InflightTracker, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PeerAuthPolicy,
-    PeerCodeSigningIdentity, PeerRole, PollInterest, ProtocolCompat, RegisterParams,
-    RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus, StateDeltaParams,
-    StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
-    StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
     decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, encode_inband_frame,
-    parse_wire_header, validate_peering_notification, validate_product_write_scope, wait_ready,
-    write_frame,
+    parse_wire_header, send_stream_fd, validate_peering_notification, validate_product_write_scope,
+    AbilitiesGetParams, BorrowedRawEnvelope, Clock, ComponentInfo, ComponentListParams,
+    ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
+    ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, FrameDecoder, FrameHeaderKind,
+    HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
+    InbandFrame, InflightTracker, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
+    ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams, RpcCancelParams, RpcCancelResult,
+    ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams,
+    StateWatchParams, StreamCloseParams, StreamCreditParams, StreamOpenParams, StreamTransport,
+    ThemePreset, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
+    FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
+    METHOD_STREAM_CREDIT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -40,18 +41,16 @@ use crate::log_store::{
     LogEmitInput, LogQueryFilter, LogStore, LogStoreConfig, LogStoreError, LogSubscribeFilter,
     LogSubscription, LogSubscriptionItem,
 };
+use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
 use crate::registry::{
-    DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS, EvictedService, EvictionReason,
-    OwnerIdentity, ProcExitWatcher, ServiceHealthRecord, ServiceRegistry, ValidatedCall,
+    EvictedService, EvictionReason, OwnerIdentity, ProcExitWatcher, ServiceHealthRecord,
+    ServiceRegistry, ValidatedCall, DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
 };
 use crate::state_bus::{
-    CleanupSummary, DEFAULT_SUBSCRIBER_RING_CAPACITY, EventBus, EventDelivery,
-    EventSubscribeOutcome, LeaseRecord, StateDelivery, StateTable, StateWatchOutcome,
-    next_monotonic_seq,
+    next_monotonic_seq, CleanupSummary, EventBus, EventDelivery, EventSubscribeOutcome,
+    LeaseRecord, StateDelivery, StateTable, StateWatchOutcome, DEFAULT_SUBSCRIBER_RING_CAPACITY,
 };
-use crate::stream_broker::{
-    BrokeredStream, StreamBroker, StreamPeerContext, dup_fd_cloexec, handoff_one_fd,
-};
+use crate::stream_broker::{dup_fd_cloexec, BrokeredStream, StreamBroker, StreamPeerContext};
 
 /// Frozen 5-primitive microkernel verb families enforced by `owod` (`CHARTER.md` §3).
 pub const KERNEL_PRIMITIVES: [&str; 5] = [
@@ -333,10 +332,11 @@ pub struct MicrokernelHub {
     clock: Arc<dyn Clock + Send + Sync>,
     shared_seq: Arc<AtomicU64>,
     registry: ServiceRegistry,
-    config_store: ConfigStore,
+    config_store: Arc<Mutex<ConfigStore>>,
+    config_rev: Arc<AtomicU64>,
     state_table: StateTable,
     event_bus: EventBus,
-    log_store: LogStore,
+    log_store: Arc<LogStore>,
     log_subscriptions: HashMap<u64, LogSubscription>,
     stream_broker: StreamBroker,
     proc_watcher: ProcExitWatcher,
@@ -363,6 +363,7 @@ impl MicrokernelHub {
         let shared_seq = Arc::new(AtomicU64::new(1));
 
         let config_store = ConfigStore::open(&config.owo_db_path).map_err(config_err_to_ctl)?;
+        let initial_config_rev = config_store.current_rev().map_err(config_err_to_ctl)?;
         let log_store = LogStore::open_with_clock(
             LogStoreConfig::new(config.owo_log_db_path.clone()),
             Arc::clone(&clock),
@@ -385,8 +386,7 @@ impl MicrokernelHub {
                 std::fs::symlink_metadata(shm_dir),
                 Err(ref err) if err.kind() == io::ErrorKind::NotFound
             ) {
-                std::fs::create_dir_all(shm_dir)
-                    .map_err(|e| CtlError::io("create shm_dir", e))?;
+                std::fs::create_dir_all(shm_dir).map_err(|e| CtlError::io("create shm_dir", e))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -403,10 +403,11 @@ impl MicrokernelHub {
             clock,
             shared_seq,
             registry,
-            config_store,
+            config_store: Arc::new(Mutex::new(config_store)),
+            config_rev: Arc::new(AtomicU64::new(initial_config_rev)),
             state_table,
             event_bus,
-            log_store,
+            log_store: Arc::new(log_store),
             log_subscriptions: HashMap::new(),
             stream_broker,
             proc_watcher,
@@ -472,6 +473,55 @@ impl MicrokernelHub {
     #[must_use]
     pub const fn stream_broker(&self) -> &StreamBroker {
         &self.stream_broker
+    }
+
+    /// Returns the underlying `EVFILT_PROC` kqueue descriptor on macOS so the reactor can watch
+    /// process exits without periodic polling.
+    #[must_use]
+    pub fn proc_watcher_fd(&self) -> Option<RawFd> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(self.proc_watcher.as_raw_fd())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Returns the earliest monotonic maintenance deadline (`CLOCK_UPTIME_RAW` state/lease TTL
+    /// expiry or `2s` hung-daemon eviction probe), or `None` when nothing is scheduled.
+    #[must_use]
+    pub fn next_maintenance_deadline_ms(&self) -> Option<u64> {
+        let state_dl = self.state_table.next_expiry_mono_ms();
+        let hung_dl = self.registry.next_hung_eviction_deadline_ms();
+        match (state_dl, hung_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn config_store_handles(&self) -> (Arc<Mutex<ConfigStore>>, Arc<AtomicU64>) {
+        (Arc::clone(&self.config_store), Arc::clone(&self.config_rev))
+    }
+
+    fn log_store_handle(&self) -> Arc<LogStore> {
+        Arc::clone(&self.log_store)
+    }
+
+    fn component_dirs(&self) -> Vec<PathBuf> {
+        self.config.component_dirs.clone()
+    }
+
+    const fn is_draining(&self) -> bool {
+        self.draining.is_some()
+    }
+
+    /// Returns `true` when at least one live `log.subscribe` subscriber is registered.
+    #[must_use]
+    pub fn has_log_subscribers(&self) -> bool {
+        !self.log_subscriptions.is_empty()
     }
 
     /// Registers an `EVFILT_PROC` `NOTE_EXIT` watch for `owner`. If the process already exited
@@ -616,7 +666,7 @@ impl MicrokernelHub {
     /// Returns a [`HelloSnapshot`] summarizing current config rev for `hello` replies.
     #[must_use]
     pub fn hello_snapshot(&self) -> HelloSnapshot {
-        let config_rev = self.config_store.current_rev().unwrap_or(0);
+        let config_rev = self.config_rev.load(Ordering::Acquire);
         HelloSnapshot {
             theme_preset: ThemePreset::MonochromeDark,
             config_rev,
@@ -627,10 +677,7 @@ impl MicrokernelHub {
     /// and cached service health states.
     pub fn health_snapshot(&self) -> Result<HubHealthSnapshot, CtlError> {
         let now_mono_ms = self.clock.now_ms();
-        let config_rev = self
-            .config_store
-            .current_rev()
-            .map_err(config_err_to_ctl)?;
+        let config_rev = self.config_rev.load(Ordering::Acquire);
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -712,7 +759,9 @@ impl MicrokernelHub {
         F: FnOnce(&ValidatedCall) -> Result<u64, CtlError>,
     {
         let header: BorrowedServiceCallHeader<'_> = serde_json::from_str(params_raw.get())
-            .map_err(|err| CtlError::InvalidParams(format!("invalid service.call params: {err}")))?;
+            .map_err(|err| {
+                CtlError::InvalidParams(format!("invalid service.call params: {err}"))
+            })?;
         self.prepare_zero_parse_header(
             ctx,
             caller_req_id,
@@ -974,241 +1023,29 @@ impl MicrokernelHub {
             }
 
             // 2. `config.*` primitive family
-            "config.schema" => {
-                let fields: Vec<_> = self
-                    .config_store
-                    .schema()
-                    .fields()
-                    .values()
-                    .cloned()
-                    .collect();
-                let mut out = Map::new();
-                out.insert(
-                    "fields".into(),
-                    serde_json::to_value(&fields).map_err(|e| {
-                        CtlError::InvalidFrame(format!("serialize config.schema: {e}"))
-                    })?,
-                );
-                Ok(out)
-            }
-            "config.get" => {
-                let parsed: ConfigGetWireParams = parse_params(params, method)?;
-                let rev = self
-                    .config_store
-                    .current_rev()
-                    .map_err(config_err_to_ctl)?;
-                let mut out = Map::new();
-                out.insert("config_rev".into(), Value::from(rev));
-                if let Some(ref file) = parsed.file {
-                    out.insert("file".into(), Value::String(file.clone()));
-                }
-                if let Some(ref key) = parsed.key {
-                    let snap = self.config_store.get(key).map_err(config_err_to_ctl)?;
-                    out.insert("key".into(), Value::String(key.clone()));
-                    out.insert(
-                        "value".into(),
-                        snap.as_ref().map_or(Value::Null, |s| s.value.clone()),
-                    );
-                    out.insert("found".into(), Value::Bool(snap.is_some()));
-                } else {
-                    let all = self.config_store.get_all().map_err(config_err_to_ctl)?;
-                    let map: Map<String, Value> = all.into_iter().collect();
-                    out.insert("config".into(), Value::Object(map));
+            "config.schema"
+            | "config.get"
+            | "config.set"
+            | "config.reload"
+            | "config.export"
+            | "config.import_batch"
+            | "config.history"
+            | "config.tag"
+            | "config.undo"
+            | "config.rollback" => {
+                let (out, changed) = execute_config_request(
+                    &self.config_store,
+                    &self.config_rev,
+                    ctx.role,
+                    ctx.service_id.as_deref(),
+                    &ctx.client_id,
+                    method,
+                    params,
+                )?;
+                if let Some(outcome) = changed {
+                    self.emit_config_changed(&outcome);
                 }
                 Ok(out)
-            }
-            "config.set" => {
-                let parsed: ConfigSetParams = parse_params(params, method)?;
-                parsed.validate()?;
-                let entries = if !parsed.entries.is_empty() {
-                    parsed.entries
-                } else if let Some(patch) = parsed.patch.or(parsed.config) {
-                    patch
-                        .into_iter()
-                        .map(|(key, value)| ConfigSetEntry {
-                            key,
-                            value,
-                            extra: Map::new(),
-                        })
-                        .collect()
-                } else {
-                    return Err(CtlError::InvalidParams(
-                        "config.set requires entries, patch, or config".into(),
-                    ));
-                };
-                for entry in &entries {
-                    validate_product_write_scope(
-                        ctx.role,
-                        ctx.service_id.as_deref(),
-                        None,
-                        Some(&entry.key),
-                    )?;
-                }
-                let actor_id = ctx
-                    .service_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.client_id.clone());
-                let origin_client_id = parsed.client_id.or_else(|| Some(ctx.client_id.clone()));
-                let outcome = self
-                    .config_store
-                    .set_batch(ConfigWriteRequest {
-                        entries,
-                        actor_id,
-                        origin_client_id,
-                        expected_rev: parsed.expected_rev,
-                        batch_id: parsed.batch_id,
-                        tag: None,
-                        dry_run: parsed.dry_run,
-                    })
-                    .map_err(config_err_to_ctl)?;
-                self.emit_config_changed(&outcome);
-                config_outcome_to_map(outcome)
-            }
-            "config.reload" => {
-                let lkg = self.config_store.write_lkg().map_err(config_err_to_ctl)?;
-                let rev = self
-                    .config_store
-                    .current_rev()
-                    .map_err(config_err_to_ctl)?;
-                let mut out = Map::new();
-                out.insert("config_rev".into(), Value::from(rev));
-                out.insert(
-                    "lkg_filename".into(),
-                    Value::String(
-                        lkg.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("owo.db.lkg")
-                            .to_owned(),
-                    ),
-                );
-                Ok(out)
-            }
-            "config.export" => {
-                let exported = self
-                    .config_store
-                    .export_non_secret()
-                    .map_err(config_err_to_ctl)?;
-                let rev = self
-                    .config_store
-                    .current_rev()
-                    .map_err(config_err_to_ctl)?;
-                let mut out = Map::new();
-                out.insert("config_rev".into(), Value::from(rev));
-                out.insert(
-                    "config".into(),
-                    Value::Object(exported.into_iter().collect()),
-                );
-                Ok(out)
-            }
-            "config.import_batch" => {
-                let parsed: ConfigImportBatchWireParams = parse_params(params, method)?;
-                for entry in &parsed.entries {
-                    validate_product_write_scope(
-                        ctx.role,
-                        ctx.service_id.as_deref(),
-                        None,
-                        Some(&entry.key),
-                    )?;
-                }
-                let actor_id = ctx
-                    .service_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.client_id.clone());
-                let outcome = if parsed.dry_run {
-                    self.config_store.set_batch(ConfigWriteRequest {
-                        entries: parsed.entries,
-                        actor_id,
-                        origin_client_id: Some(ctx.client_id.clone()),
-                        expected_rev: parsed.expected_rev,
-                        batch_id: parsed.batch_id,
-                        tag: parsed.tag,
-                        dry_run: true,
-                    })
-                } else {
-                    self.config_store.import_batch(
-                        parsed.entries,
-                        actor_id,
-                        Some(ctx.client_id.clone()),
-                        parsed.expected_rev,
-                        parsed.batch_id,
-                        parsed.tag,
-                    )
-                }
-                .map_err(config_err_to_ctl)?;
-                self.emit_config_changed(&outcome);
-                config_outcome_to_map(outcome)
-            }
-            "config.history" => {
-                let rows = self
-                    .config_store
-                    .history(&ConfigHistoryFilter::default())
-                    .map_err(config_err_to_ctl)?;
-                let mut out = Map::new();
-                out.insert(
-                    "rows".into(),
-                    serde_json::to_value(&rows)
-                        .map_err(|e| CtlError::InvalidFrame(format!("serialize history: {e}")))?,
-                );
-                Ok(out)
-            }
-            "config.tag" => {
-                forbid_product_global_config(ctx.role, method)?;
-                let parsed: ConfigTagWireParams = parse_params(params, method)?;
-                let rev = self
-                    .config_store
-                    .tag_rev(parsed.rev, &parsed.tag)
-                    .map_err(config_err_to_ctl)?;
-                let mut out = Map::new();
-                out.insert("rev".into(), Value::from(rev));
-                out.insert("tag".into(), Value::String(parsed.tag));
-                Ok(out)
-            }
-            "config.undo" => {
-                forbid_product_global_config(ctx.role, method)?;
-                let parsed: ConfigUndoWireParams = parse_params(params, method)?;
-                let actor = ctx
-                    .service_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.client_id.clone());
-                let origin = Some(ctx.client_id.clone());
-                let outcome = if let Some(rev) = parsed.rev {
-                    self.config_store.undo_rev(rev, &actor, origin)
-                } else if let Some(ref bid) = parsed.batch_id {
-                    self.config_store.undo_batch(bid, &actor, origin)
-                } else if let Some(ref target_actor) = parsed.actor_id {
-                    self.config_store
-                        .undo_last_by_actor(target_actor, &actor, origin)
-                } else {
-                    let latest = self
-                        .config_store
-                        .current_rev()
-                        .map_err(config_err_to_ctl)?;
-                    self.config_store.undo_rev(latest, &actor, origin)
-                }
-                .map_err(config_err_to_ctl)?;
-                self.emit_config_changed(&outcome);
-                config_outcome_to_map(outcome)
-            }
-            "config.rollback" => {
-                forbid_product_global_config(ctx.role, method)?;
-                let parsed: ConfigRollbackWireParams = parse_params(params, method)?;
-                let actor = ctx
-                    .service_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.client_id.clone());
-                let origin = Some(ctx.client_id.clone());
-                let outcome = if let Some(ref tag) = parsed.tag {
-                    self.config_store.rollback_to_tag(tag, &actor, origin)
-                } else if let Some(rev) = parsed.rev {
-                    self.config_store.rollback_to_rev(rev, &actor, origin)
-                } else {
-                    return Err(CtlError::InvalidParams(
-                        "config.rollback requires 'rev' or 'tag'".into(),
-                    ));
-                }
-                .map_err(config_err_to_ctl)?;
-                self.emit_config_changed(&outcome);
-                config_outcome_to_map(outcome)
             }
 
             // 3. `state.*` / `events.*` primitive family
@@ -1614,290 +1451,613 @@ impl MicrokernelHub {
     }
 }
 
-/// Non-blocking waiter stored on the target service's [`PeerConnection`] so mutual/concurrent
-/// `service.call`s between two services never block reader threads or deadlock.
+/// Executes a `config.*` request against `store` without requiring a `MicrokernelHub` lock,
+/// keeping `config_rev` synchronized for lock-free `hello_snapshot()` / `health_snapshot()`.
+fn execute_config_request(
+    store: &Arc<Mutex<ConfigStore>>,
+    config_rev: &Arc<AtomicU64>,
+    role: PeerRole,
+    service_id: Option<&str>,
+    client_id: &str,
+    method: &str,
+    params: Map<String, Value>,
+) -> Result<(Map<String, Value>, Option<ConfigWriteOutcome>), CtlError> {
+    let mut cfg = store.lock().map_err(|_| CtlError::LockPoisoned)?;
+    match method {
+        "config.schema" => {
+            let fields: Vec<_> = cfg.schema().fields().values().cloned().collect();
+            let mut out = Map::new();
+            out.insert(
+                "fields".into(),
+                serde_json::to_value(&fields)
+                    .map_err(|e| CtlError::InvalidFrame(format!("serialize config.schema: {e}")))?,
+            );
+            Ok((out, None))
+        }
+        "config.get" => {
+            let parsed: ConfigGetWireParams = parse_params(params, method)?;
+            let rev = cfg.current_rev().map_err(config_err_to_ctl)?;
+            config_rev.store(rev, Ordering::Release);
+            let mut out = Map::new();
+            out.insert("config_rev".into(), Value::from(rev));
+            if let Some(ref file) = parsed.file {
+                out.insert("file".into(), Value::String(file.clone()));
+            }
+            if let Some(ref key) = parsed.key {
+                let snap = cfg.get(key).map_err(config_err_to_ctl)?;
+                out.insert("key".into(), Value::String(key.clone()));
+                out.insert(
+                    "value".into(),
+                    snap.as_ref().map_or(Value::Null, |s| s.value.clone()),
+                );
+                out.insert("found".into(), Value::Bool(snap.is_some()));
+            } else {
+                let all = cfg.get_all().map_err(config_err_to_ctl)?;
+                let map: Map<String, Value> = all.into_iter().collect();
+                out.insert("config".into(), Value::Object(map));
+            }
+            Ok((out, None))
+        }
+        "config.set" => {
+            let parsed: ConfigSetParams = parse_params(params, method)?;
+            parsed.validate()?;
+            let entries = if !parsed.entries.is_empty() {
+                parsed.entries
+            } else if let Some(patch) = parsed.patch.or(parsed.config) {
+                patch
+                    .into_iter()
+                    .map(|(key, value)| ConfigSetEntry {
+                        key,
+                        value,
+                        extra: Map::new(),
+                    })
+                    .collect()
+            } else {
+                return Err(CtlError::InvalidParams(
+                    "config.set requires entries, patch, or config".into(),
+                ));
+            };
+            for entry in &entries {
+                validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
+            }
+            let actor_id = service_id.unwrap_or(client_id).to_owned();
+            let origin_client_id = parsed.client_id.or_else(|| Some(client_id.to_owned()));
+            let outcome = cfg
+                .set_batch(ConfigWriteRequest {
+                    entries,
+                    actor_id,
+                    origin_client_id,
+                    expected_rev: parsed.expected_rev,
+                    batch_id: parsed.batch_id,
+                    tag: None,
+                    dry_run: parsed.dry_run,
+                })
+                .map_err(config_err_to_ctl)?;
+            config_rev.store(outcome.config_rev, Ordering::Release);
+            let out = config_outcome_to_map(&outcome)?;
+            Ok((out, Some(outcome)))
+        }
+        "config.reload" => {
+            let lkg = cfg.write_lkg().map_err(config_err_to_ctl)?;
+            let rev = cfg.current_rev().map_err(config_err_to_ctl)?;
+            config_rev.store(rev, Ordering::Release);
+            let mut out = Map::new();
+            out.insert("config_rev".into(), Value::from(rev));
+            out.insert(
+                "lkg_filename".into(),
+                Value::String(
+                    lkg.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("owo.db.lkg")
+                        .to_owned(),
+                ),
+            );
+            Ok((out, None))
+        }
+        "config.export" => {
+            let exported = cfg.export_non_secret().map_err(config_err_to_ctl)?;
+            let rev = cfg.current_rev().map_err(config_err_to_ctl)?;
+            config_rev.store(rev, Ordering::Release);
+            let mut out = Map::new();
+            out.insert("config_rev".into(), Value::from(rev));
+            out.insert(
+                "config".into(),
+                Value::Object(exported.into_iter().collect()),
+            );
+            Ok((out, None))
+        }
+        "config.import_batch" => {
+            let parsed: ConfigImportBatchWireParams = parse_params(params, method)?;
+            for entry in &parsed.entries {
+                validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
+            }
+            let actor_id = service_id.unwrap_or(client_id).to_owned();
+            let outcome = if parsed.dry_run {
+                cfg.set_batch(ConfigWriteRequest {
+                    entries: parsed.entries,
+                    actor_id,
+                    origin_client_id: Some(client_id.to_owned()),
+                    expected_rev: parsed.expected_rev,
+                    batch_id: parsed.batch_id,
+                    tag: parsed.tag,
+                    dry_run: true,
+                })
+            } else {
+                cfg.import_batch(
+                    parsed.entries,
+                    actor_id,
+                    Some(client_id.to_owned()),
+                    parsed.expected_rev,
+                    parsed.batch_id,
+                    parsed.tag,
+                )
+            }
+            .map_err(config_err_to_ctl)?;
+            config_rev.store(outcome.config_rev, Ordering::Release);
+            let out = config_outcome_to_map(&outcome)?;
+            Ok((out, Some(outcome)))
+        }
+        "config.history" => {
+            let rows = cfg
+                .history(&ConfigHistoryFilter::default())
+                .map_err(config_err_to_ctl)?;
+            let mut out = Map::new();
+            out.insert(
+                "rows".into(),
+                serde_json::to_value(&rows)
+                    .map_err(|e| CtlError::InvalidFrame(format!("serialize history: {e}")))?,
+            );
+            Ok((out, None))
+        }
+        "config.tag" => {
+            forbid_product_global_config(role, method)?;
+            let parsed: ConfigTagWireParams = parse_params(params, method)?;
+            let rev = cfg
+                .tag_rev(parsed.rev, &parsed.tag)
+                .map_err(config_err_to_ctl)?;
+            let mut out = Map::new();
+            out.insert("rev".into(), Value::from(rev));
+            out.insert("tag".into(), Value::String(parsed.tag));
+            Ok((out, None))
+        }
+        "config.undo" => {
+            forbid_product_global_config(role, method)?;
+            let parsed: ConfigUndoWireParams = parse_params(params, method)?;
+            let actor = service_id.unwrap_or(client_id).to_owned();
+            let origin = Some(client_id.to_owned());
+            let outcome = if let Some(rev) = parsed.rev {
+                cfg.undo_rev(rev, &actor, origin)
+            } else if let Some(ref bid) = parsed.batch_id {
+                cfg.undo_batch(bid, &actor, origin)
+            } else if let Some(ref target_actor) = parsed.actor_id {
+                cfg.undo_last_by_actor(target_actor, &actor, origin)
+            } else {
+                let latest = cfg.current_rev().map_err(config_err_to_ctl)?;
+                cfg.undo_rev(latest, &actor, origin)
+            }
+            .map_err(config_err_to_ctl)?;
+            config_rev.store(outcome.config_rev, Ordering::Release);
+            let out = config_outcome_to_map(&outcome)?;
+            Ok((out, Some(outcome)))
+        }
+        "config.rollback" => {
+            forbid_product_global_config(role, method)?;
+            let parsed: ConfigRollbackWireParams = parse_params(params, method)?;
+            let actor = service_id.unwrap_or(client_id).to_owned();
+            let origin = Some(client_id.to_owned());
+            let outcome = if let Some(ref tag) = parsed.tag {
+                cfg.rollback_to_tag(tag, &actor, origin)
+            } else if let Some(rev) = parsed.rev {
+                cfg.rollback_to_rev(rev, &actor, origin)
+            } else {
+                return Err(CtlError::InvalidParams(
+                    "config.rollback requires 'rev' or 'tag'".into(),
+                ));
+            }
+            .map_err(config_err_to_ctl)?;
+            config_rev.store(outcome.config_rev, Ordering::Release);
+            let out = config_outcome_to_map(&outcome)?;
+            Ok((out, Some(outcome)))
+        }
+        other => Err(CtlError::stream(
+            ErrorCode::MethodNotFound,
+            format!("unsupported config method '{other}'"),
+        )),
+    }
+}
+
+/// Fixed bounded blocking worker pool size for `owod` (`owod-worker-0..3`).
+pub const WORKER_POOL_THREADS: usize = 4;
+
+/// Maximum queued blocking worker jobs before failing fast with `TooManyInflight`.
+const WORKER_QUEUE_CAPACITY: usize = 256;
+
+/// Normative slow-consumer write deadline (`2s`).
+const SLOW_CONSUMER_WRITE_DEADLINE_MS: u64 = 2_000;
+
+/// Per-peer outbound byte cap (`8 MiB`) to prevent a stalled subscriber from exhausting memory.
+const MAX_OUTBOUND_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum bytes drained from one peer socket per reactor turn to prevent starvation.
+const MAX_READ_BYTES_PER_TURN: usize = 64 * 1024;
+
+/// Bounded best-effort flush window for `hub.draining` during graceful shutdown.
+const DRAIN_FLUSH_BUDGET: Duration = Duration::from_millis(50);
+
+enum WorkerJob {
+    ComponentRescan {
+        peer_token: usize,
+        req_id: u64,
+        dirs: Vec<PathBuf>,
+    },
+    LogQuery {
+        peer_token: usize,
+        req_id: u64,
+        log_store: Arc<LogStore>,
+        filter: LogQueryFilter,
+    },
+    ConfigRpc {
+        peer_token: usize,
+        req_id: u64,
+        store: Arc<Mutex<ConfigStore>>,
+        config_rev: Arc<AtomicU64>,
+        role: PeerRole,
+        service_id: Option<String>,
+        client_id: String,
+        method: String,
+        params: Map<String, Value>,
+    },
+}
+
+enum WorkerCompletion {
+    ComponentRescan {
+        peer_token: usize,
+        req_id: u64,
+        result: Result<BTreeMap<String, ComponentInfo>, CtlError>,
+    },
+    RpcResult {
+        peer_token: usize,
+        req_id: u64,
+        result: Result<Map<String, Value>, CtlError>,
+        config_changed: Option<ConfigWriteOutcome>,
+    },
+}
+
+struct WorkerQueue {
+    jobs: VecDeque<WorkerJob>,
+    closed: bool,
+}
+
+struct WorkerShared {
+    queue: Mutex<WorkerQueue>,
+    cv: Condvar,
+    completions: Mutex<VecDeque<WorkerCompletion>>,
+    completed_count: Arc<AtomicU64>,
+    waker: ReactorWaker,
+}
+
+/// Bounded 4-thread blocking worker pool (`owod-worker-0..3`) sleeping via `Condvar` at `0.0%`
+/// idle CPU and posting completions back to the reactor via [`ReactorWaker`].
+struct WorkerPool {
+    shared: Arc<WorkerShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn start(waker: ReactorWaker) -> Result<Self, CtlError> {
+        let shared = Arc::new(WorkerShared {
+            queue: Mutex::new(WorkerQueue {
+                jobs: VecDeque::with_capacity(64),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            completions: Mutex::new(VecDeque::with_capacity(64)),
+            completed_count: Arc::new(AtomicU64::new(0)),
+            waker,
+        });
+
+        let mut handles = Vec::with_capacity(WORKER_POOL_THREADS);
+        for idx in 0..WORKER_POOL_THREADS {
+            let worker_shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name(format!("owod-worker-{idx}"))
+                .spawn(move || run_worker_loop(&worker_shared))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    if let Ok(mut q) = shared.queue.lock() {
+                        q.closed = true;
+                        shared.cv.notify_all();
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(CtlError::io(format!("spawn owod-worker-{idx}"), err));
+                }
+            }
+        }
+
+        Ok(Self { shared, handles })
+    }
+
+    fn try_submit(&self, job: WorkerJob) -> Result<(), CtlError> {
+        let mut q = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| CtlError::LockPoisoned)?;
+        if q.closed {
+            return Err(CtlError::stream(
+                ErrorCode::Unavailable,
+                "owod worker pool is shutting down",
+            ));
+        }
+        if q.jobs.len() >= WORKER_QUEUE_CAPACITY {
+            return Err(CtlError::stream(
+                ErrorCode::TooManyInflight,
+                format!("owod blocking worker queue full ({WORKER_QUEUE_CAPACITY})"),
+            ));
+        }
+        q.jobs.push_back(job);
+        self.shared.cv.notify_one();
+        Ok(())
+    }
+
+    fn drain_completions(&self, out: &mut Vec<WorkerCompletion>) {
+        if let Ok(mut q) = self.shared.completions.lock() {
+            out.extend(q.drain(..));
+        }
+    }
+
+    fn completed_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.completed_count)
+    }
+
+    fn shutdown(&mut self) {
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.closed = true;
+            q.jobs.clear();
+            self.shared.cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_worker_loop(shared: &WorkerShared) {
+    loop {
+        let job = {
+            let Ok(mut guard) = shared.queue.lock() else {
+                return;
+            };
+            while guard.jobs.is_empty() && !guard.closed {
+                match shared.cv.wait(guard) {
+                    Ok(next) => guard = next,
+                    Err(_) => return,
+                }
+            }
+            if guard.closed && guard.jobs.is_empty() {
+                return;
+            }
+            guard.jobs.pop_front()
+        };
+
+        let Some(job) = job else {
+            continue;
+        };
+
+        let completion = execute_worker_job(job);
+        if let Ok(mut out) = shared.completions.lock() {
+            out.push_back(completion);
+        }
+        shared.completed_count.fetch_add(1, Ordering::Release);
+        shared.waker.wake();
+    }
+}
+
+fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
+    match job {
+        WorkerJob::ComponentRescan {
+            peer_token,
+            req_id,
+            dirs,
+        } => {
+            let result = ServiceRegistry::scan_component_dirs(&dirs);
+            WorkerCompletion::ComponentRescan {
+                peer_token,
+                req_id,
+                result,
+            }
+        }
+        WorkerJob::LogQuery {
+            peer_token,
+            req_id,
+            log_store,
+            filter,
+        } => {
+            let result = log_store
+                .flush()
+                .and_then(|()| log_store.query(&filter))
+                .map_err(log_err_to_ctl)
+                .and_then(|records| {
+                    let mut out = Map::new();
+                    out.insert(
+                        "records".into(),
+                        serde_json::to_value(&records).map_err(|e| {
+                            CtlError::InvalidFrame(format!("serialize log records: {e}"))
+                        })?,
+                    );
+                    Ok(out)
+                });
+            WorkerCompletion::RpcResult {
+                peer_token,
+                req_id,
+                result,
+                config_changed: None,
+            }
+        }
+        WorkerJob::ConfigRpc {
+            peer_token,
+            req_id,
+            store,
+            config_rev,
+            role,
+            service_id,
+            client_id,
+            method,
+            params,
+        } => match execute_config_request(
+            &store,
+            &config_rev,
+            role,
+            service_id.as_deref(),
+            &client_id,
+            &method,
+            params,
+        ) {
+            Ok((out, changed)) => WorkerCompletion::RpcResult {
+                peer_token,
+                req_id,
+                result: Ok(out),
+                config_changed: changed,
+            },
+            Err(err) => WorkerCompletion::RpcResult {
+                peer_token,
+                req_id,
+                result: Err(err),
+                config_changed: None,
+            },
+        },
+    }
+}
+
+/// Non-blocking waiter stored on the target service's reactor peer state so mutual/concurrent
+/// `service.call`s between two services never block or deadlock.
 struct PendingForward {
-    caller_conn: Arc<PeerConnection>,
+    caller_token: usize,
     caller_req_id: u64,
     target_service_id: String,
     deadline_mono_ms: u64,
 }
 
-#[derive(Default)]
-struct PendingTable {
-    closed: bool,
-    waiters: HashMap<u64, PendingForward>,
-}
-
 struct ForwardedCallHandle {
-    target_peer: Arc<PeerConnection>,
+    target_token: usize,
     target_req_id: u64,
 }
 
-/// Active peer transport registry used by [`HubServer`] to route live `service.call`,
-/// `stream.open` 1-FD `SCM_RIGHTS` handoffs, `inband` / `stream.credit` / `stream.close`,
-/// `rpc.cancel`, `hub.draining`, and subscription notifications.
-struct PeerConnection {
-    subscriber_id: u64,
-    writer: Mutex<UnixStream>,
-    notify_queue: Mutex<VecDeque<Envelope>>,
-    notify_flush_mu: Mutex<()>,
-    max_frame_bytes: usize,
-    next_even_id: AtomicU64,
-    pending: Mutex<PendingTable>,
-    inflight: Mutex<InflightTracker>,
-    forwarded_calls: Mutex<HashMap<u64, ForwardedCallHandle>>,
-    registered_service: Mutex<Option<String>>,
+enum OutboundItem {
+    Bytes { data: Vec<u8>, offset: usize },
+    FdHandoff { tag: [u8; 4], fd: OwnedFd },
 }
 
-const MAX_PENDING_NOTIFY_QUEUE: usize = 512;
+struct ActivePeer {
+    ctx: SessionContext,
+    max_frame_bytes: usize,
+    next_even_id: u64,
+    inflight: InflightTracker,
+    pending: HashMap<u64, PendingForward>,
+    forwarded_calls: HashMap<u64, ForwardedCallHandle>,
+    registered_service: Option<String>,
+}
 
-impl PeerConnection {
-    fn enqueue_notifies(&self, items: Vec<Envelope>) -> bool {
-        if items.is_empty() {
-            return false;
-        }
-        let Ok(mut q) = self.notify_queue.lock() else {
-            return false;
-        };
-        for item in items {
-            if q.len() >= MAX_PENDING_NOTIFY_QUEUE {
-                let _ = q.pop_front();
-            }
-            q.push_back(item);
-        }
-        true
+impl ActivePeer {
+    fn alloc_even_id(&mut self) -> u64 {
+        let id = self.next_even_id;
+        self.next_even_id = self.next_even_id.saturating_add(2);
+        id
     }
+}
 
-    fn flush_notifies(&self) {
-        let Ok(_guard) = self.notify_flush_mu.lock() else {
-            return;
-        };
-        loop {
-            let next_batch: Vec<Envelope> = {
-                let Ok(mut q) = self.notify_queue.lock() else {
-                    return;
-                };
-                if q.is_empty() {
-                    return;
-                }
-                q.drain(..).collect()
-            };
-            for env in next_batch {
-                if self.write_envelope(&env).is_err() {
-                    return;
-                }
-            }
-        }
-    }
+enum PeerPhase {
+    Handshaking {
+        peer: VerifiedPeer,
+        deadline_mono_ms: u64,
+        buf: Vec<u8>,
+    },
+    Active(Box<ActivePeer>),
+}
 
-    fn alloc_even_id(&self) -> u64 {
-        self.next_even_id.fetch_add(2, Ordering::AcqRel)
-    }
+struct PeerState {
+    seq_num: u64,
+    session_id: String,
+    stream: UnixStream,
+    decoder: FrameDecoder,
+    outbound: VecDeque<OutboundItem>,
+    outbound_bytes: usize,
+    write_armed: bool,
+    write_blocked_since_ms: Option<u64>,
+    close_after_flush: bool,
+    phase: PeerPhase,
+}
 
-    fn write_raw_bytes(&self, bytes: &[u8]) -> Result<(), CtlError> {
-        let mut w = self.writer.lock().map_err(|_| CtlError::LockPoisoned)?;
-        w.write_all(bytes)
-            .map_err(|err| CtlError::io("write raw frame to peer", err))?;
-        w.flush()
-            .map_err(|err| CtlError::io("flush raw frame to peer", err))
-    }
-
-    fn write_envelope(&self, env: &Envelope) -> Result<(), CtlError> {
-        let bytes = encode_frame(env, self.max_frame_bytes)?;
-        self.write_raw_bytes(&bytes)
-    }
-
-    fn track_incoming_request(&self, id: u64) -> Result<(), CtlError> {
-        let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
-        tracker.track_incoming(id)
-    }
-
-    fn record_forwarded_call(
-        &self,
-        caller_req_id: u64,
-        target_peer: Arc<PeerConnection>,
-        target_req_id: u64,
-    ) {
-        if let Ok(mut map) = self.forwarded_calls.lock() {
-            map.insert(
-                caller_req_id,
-                ForwardedCallHandle {
-                    target_peer,
-                    target_req_id,
-                },
-            );
+impl PeerState {
+    fn max_frame_bytes(&self) -> usize {
+        match &self.phase {
+            PeerPhase::Handshaking { .. } => MAX_FRAME_BYTES,
+            PeerPhase::Active(active) => active.max_frame_bytes,
         }
     }
+}
 
-    fn remove_forwarded_call(&self, caller_req_id: u64) -> Option<ForwardedCallHandle> {
-        self.forwarded_calls
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&caller_req_id))
-    }
+/// In-memory `Read + Write` adapter allowing the non-blocking reactor to reuse
+/// `CtlServerSession::accept_hello` verbatim once frame #1 has arrived in full.
+struct MemoryDuplex {
+    read_buf: Cursor<Vec<u8>>,
+    write_buf: Vec<u8>,
+}
 
-    fn cleanup_forwarded_calls(&self) {
-        let drained: Vec<ForwardedCallHandle> = match self.forwarded_calls.lock() {
-            Ok(mut map) => map.drain().map(|(_, h)| h).collect(),
-            Err(_) => return,
-        };
-        for handle in drained {
-            let _ = handle.target_peer.take_waiter(handle.target_req_id);
+impl MemoryDuplex {
+    fn new(frame: Vec<u8>) -> Self {
+        Self {
+            read_buf: Cursor::new(frame),
+            write_buf: Vec::with_capacity(512),
         }
     }
+}
 
-    fn complete_inflight(&self, id: u64) -> Result<bool, CtlError> {
-        let _ = self.remove_forwarded_call(id);
-        let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
-        Ok(tracker.complete(id))
+impl Read for MemoryDuplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_buf.read(buf)
+    }
+}
+
+impl Write for MemoryDuplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_buf.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
-    fn finish_request_ok(&self, id: u64, result: Map<String, Value>) -> Result<bool, CtlError> {
-        if !self.complete_inflight(id)? {
-            return Ok(false);
-        }
-        self.write_envelope(&Envelope::ResOk { id, result })?;
-        Ok(true)
-    }
-
-    fn finish_request_err(&self, id: u64, error: ErrorObject) -> Result<bool, CtlError> {
-        if !self.complete_inflight(id)? {
-            return Ok(false);
-        }
-        self.write_envelope(&Envelope::ResErr { id, error })?;
-        Ok(true)
-    }
-
-    fn finish_request_raw(&self, id: u64, raw_frame: &[u8]) -> Result<bool, CtlError> {
-        if !self.complete_inflight(id)? {
-            return Ok(false);
-        }
-        self.write_raw_bytes(raw_frame)?;
-        Ok(true)
-    }
-
-    fn finish_request_ok_with_fd(
-        &self,
-        id: u64,
-        result: Map<String, Value>,
-        stream_tag: &[u8; 4],
-        fd: OwnedFd,
-    ) -> Result<bool, CtlError> {
-        if !self.complete_inflight(id)? {
-            return Ok(false);
-        }
-        write_res_and_handoff_fd(self, id, result, stream_tag, fd)?;
-        Ok(true)
-    }
-
-    /// Idempotently cancels `target_id` on this peer connection, emitting a single terminal
-    /// `ResErr(ErrorCode::Cancelled)` to the caller and cancelling/forwarding `rpc.cancel` to the
-    /// target service peer if `target_id` was a forwarded `service.call`.
-    fn cancel_request(
-        &self,
-        target_id: u64,
-        reason: Option<&str>,
-    ) -> Result<RpcCancelResult, CtlError> {
-        let (res, should_emit) = {
-            let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
-            tracker.cancel(target_id, reason)?
-        };
-        if should_emit {
-            let msg = match reason {
-                Some(r) => format!("request {target_id} cancelled: {r}"),
-                None => format!("request {target_id} cancelled"),
-            };
-            self.write_envelope(&Envelope::ResErr {
-                id: target_id,
-                error: ErrorObject::new(ErrorCode::Cancelled, msg),
-            })?;
-            if let Some(handle) = self.remove_forwarded_call(target_id) {
-                let _ = handle.target_peer.take_waiter(handle.target_req_id);
-                let mut cancel_params = Map::new();
-                cancel_params.insert("target_id".into(), Value::from(handle.target_req_id));
-                if let Some(r) = reason {
-                    cancel_params.insert("reason".into(), Value::String(r.to_owned()));
-                }
-                let _ = handle.target_peer.write_envelope(&Envelope::Notify {
-                    method: "rpc.cancel".to_owned(),
-                    seq: None,
-                    ts_ms: Some(now_unix_ms()),
-                    params: cancel_params,
-                });
-            }
-        }
-        Ok(res)
-    }
-
-    fn insert_waiter(&self, target_req_id: u64, waiter: PendingForward) -> Result<(), CtlError> {
-        let mut table = self.pending.lock().map_err(|_| CtlError::LockPoisoned)?;
-        if table.closed {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                format!(
-                    "target service '{}' disconnected before request dispatch",
-                    waiter.target_service_id
-                ),
-            ));
-        }
-        table.waiters.insert(target_req_id, waiter);
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-
-    fn take_waiter(&self, target_req_id: u64) -> Option<PendingForward> {
-        let mut table = self.pending.lock().ok()?;
-        table.waiters.remove(&target_req_id)
-    }
-
-    fn fail_all_waiters(&self, service_id: &str, reason: &str) {
-        let drained: Vec<PendingForward> = match self.pending.lock() {
-            Ok(mut table) => {
-                table.closed = true;
-                table.waiters.drain().map(|(_, w)| w).collect()
-            }
-            Err(_) => return,
-        };
-        for waiter in drained {
-            let err = ErrorObject::new(
-                ErrorCode::Unavailable,
-                format!("service '{service_id}' became unavailable ({reason})"),
-            )
-            .with_retryable(true);
-            let _ = waiter
-                .caller_conn
-                .finish_request_err(waiter.caller_req_id, err);
-        }
-    }
-
-    fn sweep_expired_waiters(&self, now_mono_ms: u64) -> Vec<PendingForward> {
-        let Ok(mut table) = self.pending.lock() else {
-            return Vec::new();
-        };
-        let expired_ids: Vec<u64> = table
-            .waiters
-            .iter()
-            .filter(|(_, w)| now_mono_ms >= w.deadline_mono_ms)
-            .map(|(&id, _)| id)
-            .collect();
-        let mut expired = Vec::with_capacity(expired_ids.len());
-        for id in expired_ids {
-            if let Some(w) = table.waiters.remove(&id) {
-                expired.push(w);
-            }
-        }
-        expired
-    }
 }
 
-/// Live `AF_UNIX` microkernel daemon server supporting both direct bind and `launchd`
-/// bound-FD adoption (`CtlUnixListener::from_launchd_fd`) with graceful `hub.draining` handoff.
+enum ReactorCommand {
+    DrainAndStop {
+        notify: Envelope,
+        ack: mpsc::SyncSender<()>,
+    },
+    Stop,
+    Wake,
+}
+
+struct ReactorControl {
+    shutdown: AtomicBool,
+    commands: Mutex<VecDeque<ReactorCommand>>,
+    waker: ReactorWaker,
+    wakeup_count: AtomicU64,
+    worker_completed: Arc<AtomicU64>,
+}
+
+/// Live `AF_UNIX` microkernel daemon server driven by a single-threaded persistent `kqueue`
+/// reactor (`EVFILT_READ` + `EVFILT_USER` + on-demand `EVFILT_TIMER`) and a bounded 4-thread
+/// blocking worker pool (`owod-worker-0..3`) for `0.0%` idle CPU.
 pub struct HubServer {
     hub: Arc<Mutex<MicrokernelHub>>,
-    peers: Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-    shutdown: Arc<AtomicBool>,
+    control: Arc<ReactorControl>,
     launchd_managed: bool,
-    accept_thread: Option<JoinHandle<()>>,
+    reactor_thread: Option<JoinHandle<()>>,
 }
 
 impl HubServer {
@@ -1906,6 +2066,32 @@ impl HubServer {
     #[must_use]
     pub fn hub_handle(&self) -> Arc<Mutex<MicrokernelHub>> {
         Arc::clone(&self.hub)
+    }
+
+    /// Returns the fixed size of the bounded blocking worker pool (`4`).
+    #[must_use]
+    pub const fn worker_pool_size(&self) -> usize {
+        WORKER_POOL_THREADS
+    }
+
+    /// Returns the cumulative number of `kevent`/`poll` reactor wakeups observed since startup.
+    #[must_use]
+    pub fn reactor_wakeup_count(&self) -> u64 {
+        self.control.wakeup_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of blocking jobs completed by the 4-thread worker pool.
+    #[must_use]
+    pub fn worker_completed_count(&self) -> u64 {
+        self.control.worker_completed.load(Ordering::Acquire)
+    }
+
+    /// Wakes the reactor immediately (e.g., after external housekeeping writes to `hub_handle()`).
+    pub fn wake(&self) {
+        if let Ok(mut cmds) = self.control.commands.lock() {
+            cmds.push_back(ReactorCommand::Wake);
+        }
+        self.control.waker.wake();
     }
 
     /// Binds a new `0600` `AF_UNIX` listener at `socket_path` and starts serving `hub`.
@@ -1940,136 +2126,47 @@ impl HubServer {
         listener.set_nonblocking(true)?;
         hub.enforce_live_pid_watch = true;
         let launchd_managed = listener.is_launchd_managed();
+        let proc_watcher_fd = hub.proc_watcher_fd();
+
+        let (reactor, waker) = Reactor::new(listener.as_raw_fd(), proc_watcher_fd)?;
+        let worker_pool = WorkerPool::start(waker.clone())?;
+        let worker_completed = worker_pool.completed_counter();
+
         let hub = Arc::new(Mutex::new(hub));
-        let peers: Arc<Mutex<HashMap<String, Arc<PeerConnection>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let session_counter = Arc::new(AtomicU64::new(1));
+        let control = Arc::new(ReactorControl {
+            shutdown: AtomicBool::new(false),
+            commands: Mutex::new(VecDeque::new()),
+            waker,
+            wakeup_count: AtomicU64::new(0),
+            worker_completed,
+        });
 
         let hub_clone = Arc::clone(&hub);
-        let peers_clone = Arc::clone(&peers);
-        let shutdown_clone = Arc::clone(&shutdown);
-        let counter_clone = Arc::clone(&session_counter);
-
-        let accept_thread = thread::Builder::new()
-            .name("owod-accept".to_owned())
+        let control_clone = Arc::clone(&control);
+        let reactor_thread = thread::Builder::new()
+            .name("owod-reactor".to_owned())
             .spawn(move || {
-                let mut workers: Vec<JoinHandle<()>> = Vec::new();
-                while !shutdown_clone.load(Ordering::Acquire) {
-                    // Reap completed peer threads so short-lived CLI/MCP sessions never leak handles.
-                    workers.retain(|h| !h.is_finished());
-
-                    let ready = wait_ready(
-                        listener.as_raw_fd(),
-                        PollInterest::Readable,
-                        Duration::from_millis(25),
-                    );
-                    if let Ok(r) = ready {
-                        if r.readable {
-                            loop {
-                                match listener.accept_verified() {
-                                    Ok((stream, peer)) => {
-                                        let seq = counter_clone.fetch_add(1, Ordering::AcqRel);
-                                        let h = Arc::clone(&hub_clone);
-                                        let p = Arc::clone(&peers_clone);
-                                        let s = Arc::clone(&shutdown_clone);
-                                        if let Ok(handle) = thread::Builder::new()
-                                            .name(format!("owod-peer-{seq}"))
-                                            .spawn(move || {
-                                                handle_peer_connection(stream, peer, seq, h, p, s);
-                                            })
-                                        {
-                                            workers.push(handle);
-                                        }
-                                    }
-                                    Err(CtlError::Io { ref source, .. })
-                                        if source.kind() == io::ErrorKind::WouldBlock =>
-                                    {
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                    }
-
-                    // Sweep timed-out forwarded RPC waiters and arm on-demand `2s` health probes.
-                    let (now_mono_ms, peer_snapshot) = {
-                        let now = hub_clone.lock().map_or(0, |g| g.now_mono_ms());
-                        let list: Vec<Arc<PeerConnection>> = peers_clone
-                            .lock()
-                            .map(|m| m.values().cloned().collect())
-                            .unwrap_or_default();
-                        (now, list)
-                    };
-                    for peer_conn in peer_snapshot {
-                        let expired = peer_conn.sweep_expired_waiters(now_mono_ms);
-                        for waiter in expired {
-                            let mut armed_probe = false;
-                            if let Ok(mut guard) = hub_clone.lock() {
-                                guard.registry_mut().record_call_error(
-                                    &waiter.target_service_id,
-                                    ErrorCode::Timeout,
-                                    now_mono_ms,
-                                );
-                                armed_probe = guard
-                                    .registry_mut()
-                                    .begin_health_probe(&waiter.target_service_id, now_mono_ms)
-                                    .is_ok();
-                            }
-                            if armed_probe {
-                                let _ = peer_conn.write_envelope(&Envelope::Ping {
-                                    ts_ms: now_unix_ms(),
-                                });
-                            }
-                            let _ = waiter.caller_conn.finish_request_err(
-                                waiter.caller_req_id,
-                                ErrorObject::new(
-                                    ErrorCode::Timeout,
-                                    format!(
-                                        "service.call to '{}' timed out",
-                                        waiter.target_service_id
-                                    ),
-                                )
-                                .with_retryable(true),
-                            );
-                        }
-                    }
-
-                    // Periodic maintenance: `EVFILT_PROC` exits, TTL sweep, `2s` hung eviction.
-                    let evicted = {
-                        hub_clone
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.run_maintenance(Duration::ZERO).ok())
-                            .map(|r| r.evicted_services)
-                            .unwrap_or_default()
-                    };
-                    for ev in evicted {
-                        let conn = peers_clone
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&ev.session_id).cloned());
-                        if let Some(c) = conn {
-                            c.fail_all_waiters(&ev.service_id, "evicted");
-                        }
-                    }
-
-                    flush_hub_subscriptions(&hub_clone, &peers_clone);
-                }
-                for worker in workers {
-                    let _ = worker.join();
-                }
-                drop(listener);
+                let mut runtime = ReactorRuntime {
+                    listener,
+                    reactor,
+                    hub: hub_clone,
+                    control: control_clone,
+                    worker_pool,
+                    peers: HashMap::new(),
+                    session_to_token: HashMap::new(),
+                    next_seq: 1,
+                    next_token: TOKEN_PEER_BASE,
+                };
+                runtime.run();
+                runtime.shutdown();
             })
-            .map_err(|err| CtlError::io("spawn owod-accept thread", err))?;
+            .map_err(|err| CtlError::io("spawn owod-reactor thread", err))?;
 
         Ok(Self {
             hub,
-            peers,
-            shutdown,
+            control,
             launchd_managed,
-            accept_thread: Some(accept_thread),
+            reactor_thread: Some(reactor_thread),
         })
     }
 
@@ -2098,7 +2195,13 @@ impl HubServer {
         };
         let params = {
             let mut guard = self.hub.lock().map_err(|_| CtlError::LockPoisoned)?;
-            guard.initiate_drain(target_version, reason, deadline_ms, reconnect_after_ms, mode)?
+            guard.initiate_drain(
+                target_version,
+                reason,
+                deadline_ms,
+                reconnect_after_ms,
+                mode,
+            )?
         };
         let map = to_result_map(&params)?;
         let notify = Envelope::Notify {
@@ -2107,23 +2210,28 @@ impl HubServer {
             ts_ms: Some(now_unix_ms()),
             params: map,
         };
-        // Snapshot peer handles and drop `peers` lock before blocking socket writes.
-        let active_peers: Vec<Arc<PeerConnection>> = self
-            .peers
-            .lock()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default();
-        for peer in active_peers {
-            let _ = peer.write_envelope(&notify);
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if let Ok(mut cmds) = self.control.commands.lock() {
+            cmds.push_back(ReactorCommand::DrainAndStop {
+                notify,
+                ack: ack_tx,
+            });
         }
+        self.control.waker.wake();
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         self.stop();
         Ok(params)
     }
 
-    /// Stops the accept loop and joins worker threads cleanly.
+    /// Stops the reactor and joins the reactor and bounded 4-thread worker pool cleanly.
     pub fn stop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.accept_thread.take() {
+        self.control.shutdown.store(true, Ordering::Release);
+        if let Ok(mut cmds) = self.control.commands.lock() {
+            cmds.push_back(ReactorCommand::Stop);
+        }
+        self.control.waker.wake();
+        if let Some(handle) = self.reactor_thread.take() {
             let _ = handle.join();
         }
     }
@@ -2135,303 +2243,1836 @@ impl Drop for HubServer {
     }
 }
 
-fn handle_peer_connection(
-    stream: UnixStream,
-    peer: VerifiedPeer,
-    seq_num: u64,
+struct ReactorRuntime {
+    listener: CtlUnixListener,
+    reactor: Reactor,
     hub: Arc<Mutex<MicrokernelHub>>,
-    peers: Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-    shutdown: Arc<AtomicBool>,
-) {
-    // Enforce the normative 2s handshake & per-frame write/read deadlines (never slicing
-    // partial frames at 100ms — idle polling uses `wait_ready` between frames instead).
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(HANDSHAKE_TIMEOUT_MS)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    control: Arc<ReactorControl>,
+    worker_pool: WorkerPool,
+    peers: HashMap<usize, PeerState>,
+    session_to_token: HashMap<String, usize>,
+    next_seq: u64,
+    next_token: usize,
+}
 
-    let session_id = format!("ses_{seq_num:016x}");
-    let (server_cfg, snapshot, shared_seq) = {
-        let Ok(guard) = hub.lock() else {
-            return;
-        };
-        (
-            guard.server_config().clone(),
-            guard.hello_snapshot(),
-            guard.shared_seq(),
-        )
-    };
+impl ReactorRuntime {
+    fn run(&mut self) {
+        let mut events = Vec::with_capacity(64);
+        let mut completions = Vec::with_capacity(32);
 
-    let mut session = CtlServerSession::new(stream, peer.clone()).with_shared_seq(shared_seq);
-    let Ok(hello) = session.accept_hello(&server_cfg, session_id.clone(), snapshot) else {
-        return;
-    };
-
-    // Enforce Red-Team Invariant #9 (`MAX_CONNS_PER_SERVICE`) on hello-claimed service IDs.
-    if let Some(ref sid) = hello.client.service_id {
-        let active_for_svc = peers
-            .lock()
-            .map(|m| {
-                m.values()
-                    .filter(|p| {
-                        p.registered_service
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .as_deref()
-                            == Some(sid.as_str())
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if ServiceRegistry::check_connection_quota(sid, active_for_svc).is_err() {
-            return;
-        }
-    }
-
-    let max_frame_bytes = session.max_frame_bytes();
-    // Do NOT grant `ctx.service_id` write ownership from unverified `hello` alone;
-    // `ctx.service_id` is populated only after `service.register` succeeds!
-    let mut ctx = SessionContext {
-        session_id: session_id.clone(),
-        client_id: session.client_id().unwrap_or(&session_id).to_owned(),
-        subscriber_id: seq_num,
-        role: hello.role,
-        service_id: None,
-        owner: OwnerIdentity::from_peer(&peer),
-        direct_local_socket: server_cfg.direct_local_socket,
-        negotiated_features: session.negotiated_features().to_vec(),
-        peer_code_signing: peer.code_signing.clone(),
-        protocol_version: session.peer_protocol_version().map(str::to_owned),
-        negotiated_protocol_version: session.negotiated_protocol_version().map(str::to_owned),
-        protocol_compat: Some(session.protocol_compat()),
-    };
-
-    let (raw_stream, inflight) = session.into_parts();
-    let Ok(writer_stream) = raw_stream.try_clone() else {
-        return;
-    };
-    let mut reader_stream = raw_stream;
-
-    let peer_conn = Arc::new(PeerConnection {
-        subscriber_id: seq_num,
-        writer: Mutex::new(writer_stream),
-        notify_queue: Mutex::new(VecDeque::new()),
-        notify_flush_mu: Mutex::new(()),
-        max_frame_bytes,
-        next_even_id: AtomicU64::new(2),
-        pending: Mutex::new(PendingTable::default()),
-        inflight: Mutex::new(inflight),
-        forwarded_calls: Mutex::new(HashMap::new()),
-        registered_service: Mutex::new(hello.client.service_id.clone()),
-    });
-
-    if let Ok(mut map) = peers.lock() {
-        map.insert(session_id.clone(), Arc::clone(&peer_conn));
-    }
-
-    while !shutdown.load(Ordering::Acquire) {
-        // Wait cleanly between frames using kqueue/poll so `shutdown` wakes promptly without
-        // ever interrupting a mid-frame read.
-        match wait_ready(
-            reader_stream.as_raw_fd(),
-            PollInterest::Readable,
-            Duration::from_millis(100),
-        ) {
-            Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-
-        let live_frame = match read_live_wire_frame(&mut reader_stream, max_frame_bytes) {
-            Ok(frame) => frame,
-            Err(_) => break,
-        };
-
-        let raw_payload = match live_frame {
-            LiveWireFrame::Inband(inband) => {
-                handle_live_inband_frame(&ctx, inband, &hub, &peers);
-                continue;
+        while !self.control.shutdown.load(Ordering::Acquire) {
+            if self.process_commands() {
+                break;
             }
-            LiveWireFrame::Json(bytes) => bytes,
-        };
+            self.process_worker_completions(&mut completions);
 
-        let Ok(borrowed) = decode_borrowed_raw_payload(&raw_payload) else {
-            break;
-        };
+            let timeout = self.compute_next_timeout_and_sweep();
+            match self.reactor.wait(timeout, &mut events) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.control.wakeup_count.fetch_add(1, Ordering::Release);
+                    }
+                }
+                Err(_) => break,
+            }
 
-        match borrowed {
-            BorrowedRawEnvelope::Ping { ts_ms } => {
-                if peer_conn.write_envelope(&Envelope::Pong { ts_ms }).is_err() {
-                    break;
+            let mut need_timer_sweep = false;
+            let mut need_proc_sweep = false;
+            let mut need_wake_drain = false;
+
+            for &ev in &events {
+                match ev {
+                    ReactorEvent::Wake => {
+                        need_wake_drain = true;
+                    }
+                    ReactorEvent::ListenerReadable => {
+                        self.accept_pending_peers();
+                    }
+                    ReactorEvent::ProcWatcherReadable => {
+                        need_proc_sweep = true;
+                    }
+                    ReactorEvent::TimerExpired => {
+                        need_timer_sweep = true;
+                    }
+                    ReactorEvent::Peer {
+                        token,
+                        readable,
+                        writable,
+                        eof,
+                    } => {
+                        if writable {
+                            self.handle_peer_writable(token);
+                        }
+                        if readable || eof {
+                            self.handle_peer_readable(token, eof);
+                        }
+                    }
                 }
             }
-            BorrowedRawEnvelope::Pong { .. } => {
-                // Acknowledge any in-flight on-demand `2s` liveness probe for this service.
-                if let Some(ref sid) = ctx.service_id {
-                    if let Ok(mut guard) = hub.lock() {
+
+            if need_wake_drain {
+                if self.process_commands() {
+                    break;
+                }
+                self.process_worker_completions(&mut completions);
+                self.flush_hub_subscriptions();
+            }
+
+            if need_proc_sweep || need_timer_sweep {
+                self.sweep_deadlines_and_maintenance();
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let tokens: Vec<usize> = self.peers.keys().copied().collect();
+        for token in tokens {
+            self.disconnect_peer(token);
+        }
+        self.worker_pool.shutdown();
+    }
+
+    fn now_mono_ms(&self) -> u64 {
+        self.hub.lock().map_or(0, |g| g.now_mono_ms())
+    }
+
+    /// Processes queued control commands. Returns `true` when the reactor should exit.
+    fn process_commands(&mut self) -> bool {
+        let drained: Vec<ReactorCommand> = match self.control.commands.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return true,
+        };
+        for cmd in drained {
+            match cmd {
+                ReactorCommand::Stop => return true,
+                ReactorCommand::Wake => {
+                    self.flush_hub_subscriptions();
+                }
+                ReactorCommand::DrainAndStop { notify, ack } => {
+                    self.broadcast_draining_and_flush(&notify);
+                    let _ = ack.try_send(());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn broadcast_draining_and_flush(&mut self, notify: &Envelope) {
+        let active_tokens: Vec<usize> = self
+            .peers
+            .iter()
+            .filter_map(|(&tok, p)| matches!(p.phase, PeerPhase::Active(_)).then_some(tok))
+            .collect();
+        for token in active_tokens {
+            let max_bytes = self
+                .peers
+                .get(&token)
+                .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+            if let Ok(bytes) = encode_frame(notify, max_bytes) {
+                self.enqueue_bytes(token, bytes);
+            }
+        }
+
+        // Best-effort non-blocking flush of queued `hub.draining` frames within a short budget.
+        let deadline = Instant::now() + DRAIN_FLUSH_BUDGET;
+        let mut flush_events = Vec::with_capacity(16);
+        while self.peers.values().any(|p| !p.outbound.is_empty()) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if self
+                .reactor
+                .wait(Some(remaining), &mut flush_events)
+                .is_err()
+            {
+                break;
+            }
+            for ev in &flush_events {
+                if let ReactorEvent::Peer {
+                    token,
+                    writable: true,
+                    ..
+                } = *ev
+                {
+                    self.handle_peer_writable(token);
+                }
+            }
+        }
+    }
+
+    fn accept_pending_peers(&mut self) {
+        let now_mono_ms = self.now_mono_ms();
+        loop {
+            match self.listener.accept_verified() {
+                Ok((stream, verified_peer)) => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let seq_num = self.next_seq;
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    let token = self.next_token;
+                    self.next_token = self.next_token.saturating_add(1);
+                    let fd = stream.as_raw_fd();
+                    if self.reactor.register_peer(fd, token).is_err() {
+                        continue;
+                    }
+                    let session_id = format!("ses_{seq_num:016x}");
+                    let peer_state = PeerState {
+                        seq_num,
+                        session_id,
+                        stream,
+                        decoder: FrameDecoder::new(MAX_FRAME_BYTES),
+                        outbound: VecDeque::new(),
+                        outbound_bytes: 0,
+                        write_armed: false,
+                        write_blocked_since_ms: None,
+                        close_after_flush: false,
+                        phase: PeerPhase::Handshaking {
+                            peer: verified_peer,
+                            deadline_mono_ms: now_mono_ms.saturating_add(HANDSHAKE_TIMEOUT_MS),
+                            buf: Vec::with_capacity(512),
+                        },
+                    };
+                    self.peers.insert(token, peer_state);
+                }
+                Err(CtlError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn compute_next_timeout_and_sweep(&mut self) -> Option<Duration> {
+        let now_mono_ms = self.now_mono_ms();
+        let earliest = self.earliest_deadline_ms()?;
+        if earliest <= now_mono_ms {
+            self.sweep_deadlines_and_maintenance();
+            let refreshed_now = self.now_mono_ms();
+            return self
+                .earliest_deadline_ms()
+                .map(|dl| Duration::from_millis(dl.saturating_sub(refreshed_now).max(1)));
+        }
+        Some(Duration::from_millis(earliest.saturating_sub(now_mono_ms)))
+    }
+
+    fn earliest_deadline_ms(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |dl: u64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(dl),
+                None => dl,
+            });
+        };
+
+        for peer in self.peers.values() {
+            if let PeerPhase::Handshaking {
+                deadline_mono_ms, ..
+            } = peer.phase
+            {
+                consider(deadline_mono_ms);
+            }
+            if let Some(blocked_since) = peer.write_blocked_since_ms {
+                consider(blocked_since.saturating_add(SLOW_CONSUMER_WRITE_DEADLINE_MS));
+            }
+            if let PeerPhase::Active(ref active) = peer.phase {
+                for waiter in active.pending.values() {
+                    consider(waiter.deadline_mono_ms);
+                }
+            }
+        }
+
+        if let Ok(guard) = self.hub.lock() {
+            if let Some(dl) = guard.next_maintenance_deadline_ms() {
+                consider(dl);
+            }
+        }
+
+        earliest
+    }
+
+    fn sweep_deadlines_and_maintenance(&mut self) {
+        let now_mono_ms = self.now_mono_ms();
+
+        // 1. Disconnect peers exceeding 2s handshake or 2s slow-consumer write deadlines.
+        let timed_out_peers: Vec<usize> = self
+            .peers
+            .iter()
+            .filter_map(|(&token, peer)| {
+                let hs_expired = matches!(
+                    peer.phase,
+                    PeerPhase::Handshaking { deadline_mono_ms, .. } if now_mono_ms >= deadline_mono_ms
+                );
+                let write_expired = peer.write_blocked_since_ms.is_some_and(|since| {
+                    now_mono_ms.saturating_sub(since) >= SLOW_CONSUMER_WRITE_DEADLINE_MS
+                });
+                (hs_expired || write_expired).then_some(token)
+            })
+            .collect();
+        for token in timed_out_peers {
+            self.disconnect_peer(token);
+        }
+
+        // 2. Sweep timed-out forwarded RPC waiters and arm on-demand 2s health probes.
+        let mut expired_entries: Vec<(usize, PendingForward)> = Vec::new();
+        for (&target_token, peer) in &mut self.peers {
+            if let PeerPhase::Active(ref mut active) = peer.phase {
+                let expired_ids: Vec<u64> = active
+                    .pending
+                    .iter()
+                    .filter(|(_, w)| now_mono_ms >= w.deadline_mono_ms)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in expired_ids {
+                    if let Some(waiter) = active.pending.remove(&id) {
+                        expired_entries.push((target_token, waiter));
+                    }
+                }
+            }
+        }
+        for (target_token, waiter) in expired_entries {
+            let mut armed_probe = false;
+            if let Ok(mut guard) = self.hub.lock() {
+                guard.registry_mut().record_call_error(
+                    &waiter.target_service_id,
+                    ErrorCode::Timeout,
+                    now_mono_ms,
+                );
+                armed_probe = guard
+                    .registry_mut()
+                    .begin_health_probe(&waiter.target_service_id, now_mono_ms)
+                    .is_ok();
+            }
+            if armed_probe {
+                self.enqueue_envelope(
+                    target_token,
+                    &Envelope::Ping {
+                        ts_ms: now_unix_ms(),
+                    },
+                );
+            }
+            self.finish_peer_request_err(
+                waiter.caller_token,
+                waiter.caller_req_id,
+                ErrorObject::new(
+                    ErrorCode::Timeout,
+                    format!("service.call to '{}' timed out", waiter.target_service_id),
+                )
+                .with_retryable(true),
+            );
+        }
+
+        // 3. Maintenance sweep: EVFILT_PROC exits, TTL expiry, and 2s hung-daemon eviction.
+        let evicted = self
+            .hub
+            .lock()
+            .ok()
+            .and_then(|mut g| g.run_maintenance(Duration::ZERO).ok())
+            .map(|r| r.evicted_services)
+            .unwrap_or_default();
+        for ev in evicted {
+            if let Some(&target_token) = self.session_to_token.get(&ev.session_id) {
+                self.fail_all_waiters(target_token, &ev.service_id, "evicted");
+            }
+        }
+
+        self.flush_hub_subscriptions();
+    }
+
+    fn process_worker_completions(&mut self, completions: &mut Vec<WorkerCompletion>) {
+        completions.clear();
+        self.worker_pool.drain_completions(completions);
+        if completions.is_empty() {
+            return;
+        }
+
+        let mut need_flush_subs = false;
+        for item in completions.drain(..) {
+            match item {
+                WorkerCompletion::ComponentRescan {
+                    peer_token,
+                    req_id,
+                    result,
+                } => {
+                    let reply = result.and_then(|discovered| {
+                        let mut guard = self.hub.lock().map_err(|_| CtlError::LockPoisoned)?;
+                        let res = guard.registry_mut().apply_scanned_components(discovered);
+                        to_result_map(&res)
+                    });
+                    match reply {
+                        Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
+                        Err(err) => {
+                            self.finish_peer_request_err(peer_token, req_id, err.to_error_object())
+                        }
+                    }
+                }
+                WorkerCompletion::RpcResult {
+                    peer_token,
+                    req_id,
+                    result,
+                    config_changed,
+                } => {
+                    if let Some(outcome) = config_changed {
+                        if let Ok(mut guard) = self.hub.lock() {
+                            guard.emit_config_changed(&outcome);
+                            need_flush_subs = true;
+                        }
+                    }
+                    match result {
+                        Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
+                        Err(err) => {
+                            self.finish_peer_request_err(peer_token, req_id, err.to_error_object())
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_flush_subs {
+            self.flush_hub_subscriptions();
+        }
+    }
+
+    fn handle_peer_writable(&mut self, token: usize) {
+        self.flush_peer_outbound(token);
+    }
+
+    fn handle_peer_readable(&mut self, token: usize, eof_hint: bool) {
+        let mut read_buf = [0u8; 8_192];
+        let mut total_read = 0usize;
+        let mut saw_eof = false;
+
+        while total_read < MAX_READ_BYTES_PER_TURN {
+            let Some(peer) = self.peers.get_mut(&token) else {
+                return;
+            };
+            if peer.close_after_flush {
+                return;
+            }
+            let n = match peer.stream.read(&mut read_buf) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.disconnect_peer(token);
+                    return;
+                }
+            };
+            total_read = total_read.saturating_add(n);
+
+            let is_handshaking = matches!(peer.phase, PeerPhase::Handshaking { .. });
+            if is_handshaking {
+                if !self.feed_handshake_bytes(token, &read_buf[..n]) {
+                    return;
+                }
+                // After transitioning to Active, drain any pipelined frames immediately.
+                if matches!(
+                    self.peers.get(&token).map(|p| &p.phase),
+                    Some(PeerPhase::Active(_))
+                ) && !self.drain_peer_frames(token)
+                {
+                    return;
+                }
+            } else {
+                let push_ok = self
+                    .peers
+                    .get_mut(&token)
+                    .is_some_and(|p| p.decoder.push(&read_buf[..n]).is_ok());
+                if !push_ok {
+                    self.disconnect_peer(token);
+                    return;
+                }
+                if !self.drain_peer_frames(token) {
+                    return;
+                }
+            }
+        }
+
+        if saw_eof || (eof_hint && total_read == 0) {
+            self.disconnect_peer(token);
+        }
+    }
+
+    /// Feeds non-blocking bytes into a handshaking peer. Returns `false` if the peer was closed
+    /// or scheduled to close after flushing a handshake `ResErr`.
+    fn feed_handshake_bytes(&mut self, token: usize, chunk: &[u8]) -> bool {
+        struct ReadyHandshake {
+            first_frame: Vec<u8>,
+            trailing: Vec<u8>,
+            verified_peer: VerifiedPeer,
+            seq_num: u64,
+            session_id: String,
+        }
+
+        let ready_frame: Option<ReadyHandshake> = {
+            let Some(peer) = self.peers.get_mut(&token) else {
+                return false;
+            };
+            let PeerPhase::Handshaking { ref mut buf, .. } = peer.phase else {
+                return true;
+            };
+            let hard_cap = FRAME_HEADER_LEN
+                .saturating_add(MAX_FRAME_BYTES)
+                .saturating_mul(2);
+            if buf.len().saturating_add(chunk.len()) > hard_cap {
+                self.disconnect_peer(token);
+                return false;
+            }
+            buf.extend_from_slice(chunk);
+            if buf.len() < FRAME_HEADER_LEN {
+                return true;
+            }
+            let header_word = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let payload_len = match parse_wire_header(header_word, MAX_FRAME_BYTES) {
+                Ok(FrameHeaderKind::Json { payload_len }) => payload_len,
+                Ok(FrameHeaderKind::Inband { .. }) | Err(_) => {
+                    self.disconnect_peer(token);
+                    return false;
+                }
+            };
+            let total_len = FRAME_HEADER_LEN.saturating_add(payload_len);
+            if buf.len() < total_len {
+                return true;
+            }
+            let trailing = buf.split_off(total_len);
+            let first_frame = std::mem::take(buf);
+            let verified_peer = match &peer.phase {
+                PeerPhase::Handshaking { peer: vp, .. } => vp.clone(),
+                PeerPhase::Active(_) => return true,
+            };
+            Some(ReadyHandshake {
+                first_frame,
+                trailing,
+                verified_peer,
+                seq_num: peer.seq_num,
+                session_id: peer.session_id.clone(),
+            })
+        };
+
+        let Some(ReadyHandshake {
+            first_frame,
+            trailing,
+            verified_peer,
+            seq_num,
+            session_id,
+        }) = ready_frame
+        else {
+            return true;
+        };
+
+        let (server_cfg, snapshot, shared_seq) = {
+            let Ok(guard) = self.hub.lock() else {
+                self.disconnect_peer(token);
+                return false;
+            };
+            (
+                guard.server_config().clone(),
+                guard.hello_snapshot(),
+                guard.shared_seq(),
+            )
+        };
+
+        let mut session =
+            CtlServerSession::new(MemoryDuplex::new(first_frame), verified_peer.clone())
+                .with_shared_seq(shared_seq);
+        let hello_res = session.accept_hello(&server_cfg, session_id.clone(), snapshot);
+        let max_frame_bytes = session.max_frame_bytes();
+        let client_id = session.client_id().unwrap_or(&session_id).to_owned();
+        let negotiated_features = session.negotiated_features().to_vec();
+        let protocol_version = session.peer_protocol_version().map(str::to_owned);
+        let negotiated_protocol_version = session.negotiated_protocol_version().map(str::to_owned);
+        let protocol_compat = Some(session.protocol_compat());
+        let (duplex, inflight) = session.into_parts();
+        let reply_bytes = duplex.write_buf;
+
+        let Ok(hello) = hello_res else {
+            if !reply_bytes.is_empty() {
+                if let Some(peer) = self.peers.get_mut(&token) {
+                    peer.close_after_flush = true;
+                }
+                self.enqueue_bytes(token, reply_bytes);
+            } else {
+                self.disconnect_peer(token);
+            }
+            return false;
+        };
+
+        // Enforce Red-Team Invariant #9 (`MAX_CONNS_PER_SERVICE`) on hello-claimed service IDs.
+        if let Some(ref sid) = hello.client.service_id {
+            let active_for_svc = self
+                .peers
+                .values()
+                .filter(|p| {
+                    matches!(
+                        &p.phase,
+                        PeerPhase::Active(a) if a.registered_service.as_deref() == Some(sid.as_str())
+                    )
+                })
+                .count();
+            if ServiceRegistry::check_connection_quota(sid, active_for_svc).is_err() {
+                self.disconnect_peer(token);
+                return false;
+            }
+        }
+
+        // Do NOT grant `ctx.service_id` write ownership from unverified `hello` alone;
+        // `ctx.service_id` is populated only after `service.register` succeeds.
+        let ctx = SessionContext {
+            session_id: session_id.clone(),
+            client_id,
+            subscriber_id: seq_num,
+            role: hello.role,
+            service_id: None,
+            owner: OwnerIdentity::from_peer(&verified_peer),
+            direct_local_socket: server_cfg.direct_local_socket,
+            negotiated_features,
+            peer_code_signing: verified_peer.code_signing.clone(),
+            protocol_version,
+            negotiated_protocol_version,
+            protocol_compat,
+        };
+
+        if let Some(peer) = self.peers.get_mut(&token) {
+            peer.decoder.set_max_frame_bytes(max_frame_bytes);
+            peer.phase = PeerPhase::Active(Box::new(ActivePeer {
+                ctx,
+                max_frame_bytes,
+                next_even_id: 2,
+                inflight,
+                pending: HashMap::new(),
+                forwarded_calls: HashMap::new(),
+                registered_service: hello.client.service_id,
+            }));
+        }
+        self.session_to_token.insert(session_id, token);
+
+        if !reply_bytes.is_empty() {
+            self.enqueue_bytes(token, reply_bytes);
+            if !self.peers.contains_key(&token) {
+                return false;
+            }
+        }
+
+        if !trailing.is_empty() {
+            let push_ok = self
+                .peers
+                .get_mut(&token)
+                .is_some_and(|p| p.decoder.push(&trailing).is_ok());
+            if !push_ok {
+                self.disconnect_peer(token);
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn drain_peer_frames(&mut self, token: usize) -> bool {
+        loop {
+            let next_frame = {
+                let Some(peer) = self.peers.get_mut(&token) else {
+                    return false;
+                };
+                if peer.close_after_flush {
+                    return false;
+                }
+                peer.decoder.next_raw_wire_frame()
+            };
+            match next_frame {
+                Ok(Some(RawWireFrame::Inband(inband))) => {
+                    self.handle_live_inband_frame(token, inband);
+                }
+                Ok(Some(RawWireFrame::Control(env))) => {
+                    if !self.handle_live_envelope(token, env) {
+                        return false;
+                    }
+                }
+                Ok(None) => return true,
+                Err(_) => {
+                    self.disconnect_peer(token);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn handle_live_envelope(&mut self, token: usize, env: RawEnvelope) -> bool {
+        match env {
+            RawEnvelope::Ping { ts_ms } => {
+                self.enqueue_envelope(token, &Envelope::Pong { ts_ms });
+                self.peers.contains_key(&token)
+            }
+            RawEnvelope::Pong { .. } => {
+                let service_and_owner = self.peers.get(&token).and_then(|p| match &p.phase {
+                    PeerPhase::Active(a) => a.ctx.service_id.clone().map(|sid| (sid, a.ctx.owner)),
+                    PeerPhase::Handshaking { .. } => None,
+                });
+                if let Some((sid, owner)) = service_and_owner {
+                    if let Ok(mut guard) = self.hub.lock() {
                         let now = guard.now_mono_ms();
                         let _ = guard.registry_mut().ack_health_probe(
-                            sid,
-                            ctx.owner,
+                            &sid,
+                            owner,
                             ServiceHealthStatus::Healthy,
                             None,
                             now,
                         );
                     }
                 }
+                true
             }
-            BorrowedRawEnvelope::ResOk { id, .. } | BorrowedRawEnvelope::ResErr { id, .. } => {
-                if let Some(waiter) = peer_conn.take_waiter(id) {
-                    match MicrokernelHub::rewrite_zero_parse_response(
-                        &raw_payload,
-                        waiter.caller_req_id,
-                        waiter.caller_conn.max_frame_bytes,
-                    ) {
-                        Ok((frame, err_code)) => {
-                            if let Ok(mut guard) = hub.lock() {
-                                let now = guard.now_mono_ms();
-                                match err_code {
-                                    None => guard
-                                        .registry_mut()
-                                        .record_call_success(&waiter.target_service_id, now),
-                                    Some(code) => guard.registry_mut().record_call_error(
-                                        &waiter.target_service_id,
-                                        code,
-                                        now,
-                                    ),
-                                }
-                            }
-                            let _ = waiter
-                                .caller_conn
-                                .finish_request_raw(waiter.caller_req_id, &frame);
-                        }
-                        Err(err) => {
-                            if let Ok(mut guard) = hub.lock() {
-                                let now = guard.now_mono_ms();
-                                guard.registry_mut().record_call_error(
-                                    &waiter.target_service_id,
-                                    err.error_code(),
-                                    now,
-                                );
-                            }
-                            let _ = waiter
-                                .caller_conn
-                                .finish_request_err(waiter.caller_req_id, err.to_error_object());
-                        }
-                    }
-                }
+            RawEnvelope::ResOk { id, result } => {
+                self.handle_forwarded_response(token, id, Ok(result));
+                true
             }
-            BorrowedRawEnvelope::Notify {
+            RawEnvelope::ResErr { id, error } => {
+                self.handle_forwarded_response(token, id, Err(error));
+                true
+            }
+            RawEnvelope::Notify {
                 method,
                 seq,
                 ts_ms,
                 params,
             } => {
-                if method.as_ref() == METHOD_STREAM_CREDIT {
-                    handle_live_stream_credit(&ctx, seq, ts_ms, params.get(), &hub, &peers);
-                } else if method.as_ref() == METHOD_STREAM_CLOSE {
-                    handle_live_stream_close(&ctx, seq, ts_ms, params.get(), &hub, &peers);
-                } else if method.as_ref() == "rpc.cancel" {
+                if method == METHOD_STREAM_CREDIT {
+                    self.handle_live_stream_credit(token, seq, ts_ms, params.get());
+                } else if method == METHOD_STREAM_CLOSE {
+                    self.handle_live_stream_close(token, seq, ts_ms, params.get());
+                } else if method == "rpc.cancel" {
                     if let Ok(parsed) = serde_json::from_str::<RpcCancelParams>(params.get()) {
-                        let _ =
-                            peer_conn.cancel_request(parsed.target_id, parsed.reason.as_deref());
+                        let _ = self.cancel_peer_request(
+                            token,
+                            parsed.target_id,
+                            parsed.reason.as_deref(),
+                        );
                     }
                 } else if let Ok(map) = serde_json::from_str::<Map<String, Value>>(params.get()) {
-                    let ok = hub
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.dispatch_notify(&mut ctx, method.as_ref(), map).ok())
-                        .is_some();
+                    let ok = {
+                        let Some(PeerPhase::Active(ref mut active)) =
+                            self.peers.get_mut(&token).map(|p| &mut p.phase)
+                        else {
+                            return false;
+                        };
+                        self.hub
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.dispatch_notify(&mut active.ctx, &method, map).ok())
+                            .is_some()
+                    };
                     if ok {
-                        flush_hub_subscriptions(&hub, &peers);
+                        self.flush_hub_subscriptions();
                     }
                 }
+                self.peers.contains_key(&token)
             }
-            BorrowedRawEnvelope::Req { id, method, params } => {
-                if let Err(err) = peer_conn.track_incoming_request(id) {
-                    if peer_conn
-                        .write_envelope(&Envelope::ResErr {
+            RawEnvelope::Req { id, method, params } => {
+                let track_res = match self.peers.get_mut(&token) {
+                    Some(PeerState {
+                        phase: PeerPhase::Active(active),
+                        ..
+                    }) => active.inflight.track_incoming(id),
+                    _ => return false,
+                };
+                if let Err(err) = track_res {
+                    self.enqueue_envelope(
+                        token,
+                        &Envelope::ResErr {
                             id,
                             error: err.to_error_object(),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
+                        },
+                    );
+                    return self.peers.contains_key(&token);
                 }
-                if method.as_ref() == "rpc.cancel" {
+
+                if method == "rpc.cancel" {
                     let cancel_outcome = serde_json::from_str::<RpcCancelParams>(params.get())
                         .map_err(|err| {
                             CtlError::InvalidParams(format!("invalid rpc.cancel params: {err}"))
                         })
                         .and_then(|parsed| {
-                            peer_conn.cancel_request(parsed.target_id, parsed.reason.as_deref())
+                            self.cancel_peer_request(
+                                token,
+                                parsed.target_id,
+                                parsed.reason.as_deref(),
+                            )
                         })
                         .and_then(|res| to_result_map(&res));
-                    let write_res = match cancel_outcome {
-                        Ok(res_map) => peer_conn.finish_request_ok(id, res_map),
-                        Err(err) => peer_conn.finish_request_err(id, err.to_error_object()),
-                    };
-                    if write_res.is_err() {
-                        break;
+                    match cancel_outcome {
+                        Ok(res_map) => self.finish_peer_request_ok(token, id, res_map),
+                        Err(err) => self.finish_peer_request_err(token, id, err.to_error_object()),
                     }
-                } else if method.as_ref() == "service.call" {
-                    handle_live_service_call(
-                        &ctx,
-                        id,
-                        params,
-                        max_frame_bytes,
-                        &peer_conn,
-                        &hub,
-                        &peers,
-                    );
-                } else if method.as_ref() == "stream.open" {
-                    handle_live_stream_open(&ctx, id, params.get(), &peer_conn, &hub, &peers);
+                } else if method == "service.call" {
+                    self.handle_live_service_call(token, id, params.as_ref());
+                } else if method == "stream.open" {
+                    self.handle_live_stream_open(token, id, params.get());
+                } else if is_worker_offloaded_method(&method) {
+                    self.offload_request_to_worker(token, id, &method, params.get());
                 } else {
-                    let parsed_map: Result<Map<String, Value>, CtlError> =
-                        serde_json::from_str(params.get()).map_err(|err| {
-                            CtlError::InvalidParams(format!("invalid params object: {err}"))
-                        });
-                    let write_res = match parsed_map {
-                        Ok(map) => {
-                            let res = hub.lock().map_err(|_| CtlError::LockPoisoned).and_then(
-                                |mut g| g.dispatch_request(&mut ctx, method.as_ref(), map),
-                            );
-                            match res {
-                                Ok(ok_map) => {
-                                    if matches!(method.as_ref(), "service.register" | "register") {
-                                        if let Ok(mut slot) = peer_conn.registered_service.lock() {
-                                            *slot = ctx.service_id.clone();
-                                        }
-                                    }
-                                    peer_conn.finish_request_ok(id, ok_map)
-                                }
-                                Err(err) => {
-                                    peer_conn.finish_request_err(id, err.to_error_object())
-                                }
-                            }
-                        }
-                        Err(err) => peer_conn.finish_request_err(id, err.to_error_object()),
-                    };
-                    if write_res.is_err() {
-                        break;
-                    }
-                    flush_hub_subscriptions(&hub, &peers);
+                    self.handle_fast_reactor_request(token, id, &method, params.get());
                 }
+                self.peers.contains_key(&token)
             }
-            _ => break,
+            _ => {
+                self.disconnect_peer(token);
+                false
+            }
         }
     }
 
-    if let Ok(mut map) = peers.lock() {
-        map.remove(&session_id);
+    fn offload_request_to_worker(
+        &mut self,
+        token: usize,
+        req_id: u64,
+        method: &str,
+        raw_params: &str,
+    ) {
+        let parsed_map: Map<String, Value> = match serde_json::from_str(raw_params) {
+            Ok(m) => m,
+            Err(err) => {
+                self.finish_peer_request_err(
+                    token,
+                    req_id,
+                    CtlError::InvalidParams(format!("invalid params object: {err}"))
+                        .to_error_object(),
+                );
+                return;
+            }
+        };
+
+        let (role, service_id, client_id) = match self.peers.get(&token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => (
+                active.ctx.role,
+                active.ctx.service_id.clone(),
+                active.ctx.client_id.clone(),
+            ),
+            _ => return,
+        };
+
+        let job = {
+            let Ok(guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            if guard.is_draining() {
+                drop(guard);
+                self.finish_peer_request_err(
+                    token,
+                    req_id,
+                    CtlError::stream(
+                        ErrorCode::Unavailable,
+                        "hub is draining for graceful handoff; reconnect after backoff",
+                    )
+                    .to_error_object(),
+                );
+                return;
+            }
+            match method {
+                "service.component.rescan" | "component.rescan" => WorkerJob::ComponentRescan {
+                    peer_token: token,
+                    req_id,
+                    dirs: guard.component_dirs(),
+                },
+                "log.query" => match parse_params::<LogQueryFilter>(parsed_map, method) {
+                    Ok(filter) => WorkerJob::LogQuery {
+                        peer_token: token,
+                        req_id,
+                        log_store: guard.log_store_handle(),
+                        filter,
+                    },
+                    Err(err) => {
+                        drop(guard);
+                        self.finish_peer_request_err(token, req_id, err.to_error_object());
+                        return;
+                    }
+                },
+                _ => {
+                    let (store, config_rev) = guard.config_store_handles();
+                    WorkerJob::ConfigRpc {
+                        peer_token: token,
+                        req_id,
+                        store,
+                        config_rev,
+                        role,
+                        service_id,
+                        client_id,
+                        method: method.to_owned(),
+                        params: parsed_map,
+                    }
+                }
+            }
+        };
+
+        if let Err(err) = self.worker_pool.try_submit(job) {
+            self.finish_peer_request_err(token, req_id, err.to_error_object());
+        }
     }
-    peer_conn.cleanup_forwarded_calls();
-    peer_conn.fail_all_waiters(ctx.service_id.as_deref().unwrap_or("peer"), "disconnected");
-    if let Ok(mut guard) = hub.lock() {
-        let _ = guard.cleanup_session(&ctx);
+
+    fn handle_fast_reactor_request(
+        &mut self,
+        token: usize,
+        req_id: u64,
+        method: &str,
+        raw_params: &str,
+    ) {
+        let parsed_map: Result<Map<String, Value>, CtlError> = serde_json::from_str(raw_params)
+            .map_err(|err| CtlError::InvalidParams(format!("invalid params object: {err}")));
+        let outcome = match parsed_map {
+            Ok(map) => {
+                let Some(PeerPhase::Active(ref mut active)) =
+                    self.peers.get_mut(&token).map(|p| &mut p.phase)
+                else {
+                    return;
+                };
+                let res = self
+                    .hub
+                    .lock()
+                    .map_err(|_| CtlError::LockPoisoned)
+                    .and_then(|mut g| g.dispatch_request(&mut active.ctx, method, map));
+                if res.is_ok() && matches!(method, "service.register" | "register") {
+                    active.registered_service = active.ctx.service_id.clone();
+                }
+                res
+            }
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(ok_map) => self.finish_peer_request_ok(token, req_id, ok_map),
+            Err(err) => self.finish_peer_request_err(token, req_id, err.to_error_object()),
+        }
+        self.flush_hub_subscriptions();
     }
-    flush_hub_subscriptions(&hub, &peers);
+
+    fn handle_forwarded_response(
+        &mut self,
+        target_token: usize,
+        target_req_id: u64,
+        body: Result<Box<RawValue>, Box<RawValue>>,
+    ) {
+        let waiter = match self.peers.get_mut(&target_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.pending.remove(&target_req_id),
+            _ => None,
+        };
+        let Some(waiter) = waiter else {
+            return;
+        };
+
+        let caller_max = self
+            .peers
+            .get(&waiter.caller_token)
+            .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+
+        let rewritten = match body {
+            Ok(result) => encode_borrowed_raw_frame(
+                &BorrowedRawEnvelope::ResOk {
+                    id: waiter.caller_req_id,
+                    result: result.as_ref(),
+                },
+                caller_max,
+            )
+            .map(|frame| (frame, None)),
+            Err(error) => {
+                let code = serde_json::from_str::<WireErrorCodeHeader>(error.get())
+                    .map(|h| h.code)
+                    .unwrap_or(ErrorCode::InternalError);
+                encode_borrowed_raw_frame(
+                    &BorrowedRawEnvelope::ResErr {
+                        id: waiter.caller_req_id,
+                        error: error.as_ref(),
+                    },
+                    caller_max,
+                )
+                .map(|frame| (frame, Some(code)))
+            }
+        };
+
+        match rewritten {
+            Ok((frame, err_code)) => {
+                if let Ok(mut guard) = self.hub.lock() {
+                    let now = guard.now_mono_ms();
+                    match err_code {
+                        None => guard
+                            .registry_mut()
+                            .record_call_success(&waiter.target_service_id, now),
+                        Some(code) => guard.registry_mut().record_call_error(
+                            &waiter.target_service_id,
+                            code,
+                            now,
+                        ),
+                    }
+                }
+                self.finish_peer_request_raw(waiter.caller_token, waiter.caller_req_id, frame);
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.hub.lock() {
+                    let now = guard.now_mono_ms();
+                    guard.registry_mut().record_call_error(
+                        &waiter.target_service_id,
+                        err.error_code(),
+                        now,
+                    );
+                }
+                self.finish_peer_request_err(
+                    waiter.caller_token,
+                    waiter.caller_req_id,
+                    err.to_error_object(),
+                );
+            }
+        }
+    }
+
+    fn handle_live_service_call(
+        &mut self,
+        caller_token: usize,
+        caller_req_id: u64,
+        params_raw: &RawValue,
+    ) {
+        let (caller_ctx, caller_max) = match self.peers.get(&caller_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => (active.ctx.clone(), active.max_frame_bytes),
+            _ => return,
+        };
+
+        let mut target_token_slot: Option<usize> = None;
+        let prep_result = {
+            let Ok(mut guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    caller_req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            let now_mono = guard.now_mono_ms();
+            let session_map = &self.session_to_token;
+            let peers_map = &mut self.peers;
+            guard
+                .prepare_zero_parse_service_call_from_params(
+                    &caller_ctx,
+                    caller_req_id,
+                    params_raw,
+                    caller_max,
+                    |routing| {
+                        let Some(&target_tok) = session_map.get(&routing.target_session_id) else {
+                            return Err(CtlError::stream(
+                                ErrorCode::Unavailable,
+                                format!(
+                                    "target service '{}' peer connection is offline",
+                                    routing.service_id
+                                ),
+                            ));
+                        };
+                        let Some(PeerState {
+                            phase: PeerPhase::Active(target_active),
+                            ..
+                        }) = peers_map.get_mut(&target_tok)
+                        else {
+                            return Err(CtlError::stream(
+                                ErrorCode::Unavailable,
+                                format!(
+                                    "target service '{}' peer connection is offline",
+                                    routing.service_id
+                                ),
+                            ));
+                        };
+                        let even_id = target_active.alloc_even_id();
+                        target_token_slot = Some(target_tok);
+                        Ok(even_id)
+                    },
+                )
+                .and_then(|fwd| {
+                    target_token_slot
+                        .take()
+                        .map(|tok| (tok, fwd, now_mono))
+                        .ok_or(CtlError::LockPoisoned)
+                })
+        };
+
+        let (target_token, forwarded, now_mono) = match prep_result {
+            Ok(triple) => triple,
+            Err(err) => {
+                self.finish_peer_request_err(caller_token, caller_req_id, err.to_error_object());
+                return;
+            }
+        };
+
+        if let Some(PeerState {
+            phase: PeerPhase::Active(caller_active),
+            ..
+        }) = self.peers.get_mut(&caller_token)
+        {
+            caller_active.forwarded_calls.insert(
+                caller_req_id,
+                ForwardedCallHandle {
+                    target_token,
+                    target_req_id: forwarded.target_req_id,
+                },
+            );
+        }
+
+        let waiter = PendingForward {
+            caller_token,
+            caller_req_id,
+            target_service_id: forwarded.routing.service_id.clone(),
+            deadline_mono_ms: now_mono.saturating_add(forwarded.routing.effective_timeout_ms),
+        };
+        if let Some(PeerState {
+            phase: PeerPhase::Active(target_active),
+            ..
+        }) = self.peers.get_mut(&target_token)
+        {
+            target_active
+                .pending
+                .insert(forwarded.target_req_id, waiter);
+        } else {
+            if let Some(PeerState {
+                phase: PeerPhase::Active(caller_active),
+                ..
+            }) = self.peers.get_mut(&caller_token)
+            {
+                caller_active.forwarded_calls.remove(&caller_req_id);
+            }
+            self.finish_peer_request_err(
+                caller_token,
+                caller_req_id,
+                ErrorObject::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "target service '{}' disconnected before dispatch",
+                        forwarded.routing.service_id
+                    ),
+                )
+                .with_retryable(true),
+            );
+            return;
+        }
+
+        self.enqueue_bytes(target_token, forwarded.wire_frame);
+    }
+
+    fn handle_live_inband_frame(&mut self, sender_token: usize, inband: InbandFrame) {
+        let sender_session = match self.peers.get(&sender_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.ctx.session_id.clone(),
+            _ => return,
+        };
+        let target_sid = self.hub.lock().ok().and_then(|guard| {
+            guard
+                .stream_broker
+                .resolve_inband_peer(inband.stream_id, &sender_session)
+                .ok()
+                .map(str::to_owned)
+        });
+        let Some(target_sid) = target_sid else {
+            return;
+        };
+        let Some(&target_token) = self.session_to_token.get(&target_sid) else {
+            return;
+        };
+        let target_max = self
+            .peers
+            .get(&target_token)
+            .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+        if let Ok(encoded) = encode_inband_frame(inband.stream_id, &inband.payload, target_max) {
+            self.enqueue_bytes(target_token, encoded);
+        }
+    }
+
+    fn handle_live_stream_credit(
+        &mut self,
+        sender_token: usize,
+        seq: Option<u64>,
+        ts_ms: Option<u64>,
+        raw_params: &str,
+    ) {
+        let Ok(parsed) = serde_json::from_str::<StreamCreditParams>(raw_params) else {
+            return;
+        };
+        let sender_ctx = match self.peers.get(&sender_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.ctx.clone(),
+            _ => return,
+        };
+        let target_sid = self
+            .hub
+            .lock()
+            .ok()
+            .and_then(|guard| guard.route_stream_credit(&sender_ctx, &parsed).ok());
+        let Some(target_sid) = target_sid else {
+            return;
+        };
+        let Some(&target_token) = self.session_to_token.get(&target_sid) else {
+            return;
+        };
+        if let Ok(params) = parsed.to_json_map() {
+            self.enqueue_envelope(
+                target_token,
+                &Envelope::Notify {
+                    method: METHOD_STREAM_CREDIT.to_owned(),
+                    seq,
+                    ts_ms,
+                    params,
+                },
+            );
+        }
+    }
+
+    fn handle_live_stream_close(
+        &mut self,
+        sender_token: usize,
+        seq: Option<u64>,
+        ts_ms: Option<u64>,
+        raw_params: &str,
+    ) {
+        let Ok(parsed) = serde_json::from_str::<StreamCloseParams>(raw_params) else {
+            return;
+        };
+        let sender_ctx = match self.peers.get(&sender_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.ctx.clone(),
+            _ => return,
+        };
+        let target_sid = self
+            .hub
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.route_stream_close(&sender_ctx, &parsed).ok())
+            .flatten();
+        let Some(target_sid) = target_sid else {
+            return;
+        };
+        let Some(&target_token) = self.session_to_token.get(&target_sid) else {
+            return;
+        };
+        if let Ok(params) = parsed.to_json_map() {
+            self.enqueue_envelope(
+                target_token,
+                &Envelope::Notify {
+                    method: METHOD_STREAM_CLOSE.to_owned(),
+                    seq,
+                    ts_ms,
+                    params,
+                },
+            );
+        }
+    }
+
+    fn handle_live_stream_open(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
+        let params: StreamOpenParams = match serde_json::from_str(raw_params) {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::InvalidParams(format!("invalid stream.open params: {err}"))
+                        .to_error_object(),
+                );
+                return;
+            }
+        };
+
+        let caller_ctx = match self.peers.get(&caller_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.ctx.clone(),
+            _ => return,
+        };
+
+        let (brokered, target_token) = {
+            let Ok(mut guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            let target_session = guard
+                .registry()
+                .get(&params.service_id)
+                .filter(|svc| svc.online)
+                .map(|svc| svc.session_id.clone());
+            let target_tok = target_session
+                .as_deref()
+                .and_then(|sid| self.session_to_token.get(sid).copied())
+                .filter(|tok| self.peers.contains_key(tok));
+            let Some(tp) = target_tok else {
+                drop(guard);
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    ErrorObject::new(
+                        ErrorCode::Unavailable,
+                        format!("target service '{}' is offline", params.service_id),
+                    )
+                    .with_retryable(true),
+                );
+                return;
+            };
+            match guard.open_stream(&caller_ctx, &params) {
+                Ok(b) => (b, tp),
+                Err(err) => {
+                    drop(guard);
+                    self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                    return;
+                }
+            }
+        };
+
+        let stream_id = brokered.result.stream_id;
+        let res_map = match to_result_map(&brokered.result) {
+            Ok(m) => m,
+            Err(err) => {
+                if let Ok(mut guard) = self.hub.lock() {
+                    let _ = guard.stream_broker.close_stream(stream_id);
+                }
+                self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                return;
+            }
+        };
+
+        let stream_tag = stream_id.to_be_bytes();
+        let handoff_result: Result<(), CtlError> = match brokered.result.transport {
+            StreamTransport::Inband => {
+                let mut notify_params = Map::new();
+                notify_params.insert("stream_id".into(), Value::from(stream_id));
+                notify_params.insert("purpose".into(), Value::String(params.purpose.clone()));
+                notify_params.insert(
+                    "transport".into(),
+                    Value::String(StreamTransport::Inband.as_str().to_owned()),
+                );
+                self.enqueue_envelope(
+                    target_token,
+                    &Envelope::Notify {
+                        method: "stream.open".into(),
+                        seq: None,
+                        ts_ms: Some(now_unix_ms()),
+                        params: notify_params,
+                    },
+                );
+                if !self.peers.contains_key(&target_token) {
+                    Err(CtlError::stream(
+                        ErrorCode::Unavailable,
+                        "target service disconnected during inband stream.open",
+                    ))
+                } else {
+                    self.finish_peer_request_ok(caller_token, req_id, res_map);
+                    Ok(())
+                }
+            }
+            StreamTransport::Fd | StreamTransport::Shm => {
+                if let Some((caller_fd, service_fd)) = brokered.socketpair {
+                    self.enqueue_service_stream_open_fd(
+                        target_token,
+                        stream_id,
+                        &params.purpose,
+                        "socket",
+                        stream_tag,
+                        service_fd,
+                    )
+                    .map(|()| {
+                        self.finish_peer_request_ok_with_fd(
+                            caller_token,
+                            req_id,
+                            res_map,
+                            stream_tag,
+                            caller_fd,
+                        );
+                    })
+                } else if let Some((_region, shm_fd)) = brokered.shm_handoff {
+                    dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
+                        self.enqueue_service_stream_open_fd(
+                            target_token,
+                            stream_id,
+                            &params.purpose,
+                            "shm",
+                            stream_tag,
+                            service_shm_fd,
+                        )?;
+                        self.finish_peer_request_ok_with_fd(
+                            caller_token,
+                            req_id,
+                            res_map,
+                            stream_tag,
+                            shm_fd,
+                        );
+                        Ok(())
+                    })
+                } else {
+                    self.finish_peer_request_ok(caller_token, req_id, res_map);
+                    Ok(())
+                }
+            }
+        };
+
+        if let Err(err) = handoff_result {
+            if let Ok(mut guard) = self.hub.lock() {
+                let _ = guard.stream_broker.close_stream(stream_id);
+            }
+            self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+        }
+    }
+
+    fn enqueue_service_stream_open_fd(
+        &mut self,
+        target_token: usize,
+        stream_id: u32,
+        purpose: &str,
+        fd_kind_str: &str,
+        stream_tag: [u8; 4],
+        fd: OwnedFd,
+    ) -> Result<(), CtlError> {
+        let mut notify_params = Map::new();
+        notify_params.insert("stream_id".into(), Value::from(stream_id));
+        notify_params.insert("purpose".into(), Value::String(purpose.to_owned()));
+        notify_params.insert("fd_kind".into(), Value::String(fd_kind_str.to_owned()));
+        let target_max = self
+            .peers
+            .get(&target_token)
+            .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+        let bytes = encode_frame(
+            &Envelope::Notify {
+                method: "stream.open".into(),
+                seq: None,
+                ts_ms: Some(now_unix_ms()),
+                params: notify_params,
+            },
+            target_max,
+        )?;
+        self.enqueue_bytes_and_fd(target_token, bytes, stream_tag, fd);
+        if !self.peers.contains_key(&target_token) {
+            return Err(CtlError::stream(
+                ErrorCode::Unavailable,
+                "target service disconnected during stream.open FD handoff",
+            ));
+        }
+        Ok(())
+    }
+
+    fn cancel_peer_request(
+        &mut self,
+        token: usize,
+        target_id: u64,
+        reason: Option<&str>,
+    ) -> Result<RpcCancelResult, CtlError> {
+        let (res, should_emit, fwd_handle) = {
+            let Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) = self.peers.get_mut(&token)
+            else {
+                return Err(CtlError::stream(
+                    ErrorCode::Unavailable,
+                    "peer disconnected",
+                ));
+            };
+            let (res, should_emit) = active.inflight.cancel(target_id, reason)?;
+            let fwd = if should_emit {
+                active.forwarded_calls.remove(&target_id)
+            } else {
+                None
+            };
+            (res, should_emit, fwd)
+        };
+
+        if should_emit {
+            let msg = match reason {
+                Some(r) => format!("request {target_id} cancelled: {r}"),
+                None => format!("request {target_id} cancelled"),
+            };
+            self.enqueue_envelope(
+                token,
+                &Envelope::ResErr {
+                    id: target_id,
+                    error: ErrorObject::new(ErrorCode::Cancelled, msg),
+                },
+            );
+            if let Some(handle) = fwd_handle {
+                if let Some(PeerState {
+                    phase: PeerPhase::Active(target_active),
+                    ..
+                }) = self.peers.get_mut(&handle.target_token)
+                {
+                    target_active.pending.remove(&handle.target_req_id);
+                }
+                let mut cancel_params = Map::new();
+                cancel_params.insert("target_id".into(), Value::from(handle.target_req_id));
+                if let Some(r) = reason {
+                    cancel_params.insert("reason".into(), Value::String(r.to_owned()));
+                }
+                self.enqueue_envelope(
+                    handle.target_token,
+                    &Envelope::Notify {
+                        method: "rpc.cancel".to_owned(),
+                        seq: None,
+                        ts_ms: Some(now_unix_ms()),
+                        params: cancel_params,
+                    },
+                );
+            }
+        }
+        Ok(res)
+    }
+
+    fn complete_peer_inflight(&mut self, token: usize, id: u64) -> bool {
+        let Some(PeerState {
+            phase: PeerPhase::Active(active),
+            ..
+        }) = self.peers.get_mut(&token)
+        else {
+            return false;
+        };
+        active.forwarded_calls.remove(&id);
+        active.inflight.complete(id)
+    }
+
+    fn finish_peer_request_ok(&mut self, token: usize, id: u64, result: Map<String, Value>) {
+        if !self.complete_peer_inflight(token, id) {
+            return;
+        }
+        self.enqueue_envelope(token, &Envelope::ResOk { id, result });
+    }
+
+    fn finish_peer_request_err(&mut self, token: usize, id: u64, error: ErrorObject) {
+        if !self.complete_peer_inflight(token, id) {
+            return;
+        }
+        self.enqueue_envelope(token, &Envelope::ResErr { id, error });
+    }
+
+    fn finish_peer_request_raw(&mut self, token: usize, id: u64, raw_frame: Vec<u8>) {
+        if !self.complete_peer_inflight(token, id) {
+            return;
+        }
+        self.enqueue_bytes(token, raw_frame);
+    }
+
+    fn finish_peer_request_ok_with_fd(
+        &mut self,
+        token: usize,
+        id: u64,
+        result: Map<String, Value>,
+        stream_tag: [u8; 4],
+        fd: OwnedFd,
+    ) {
+        if !self.complete_peer_inflight(token, id) {
+            return;
+        }
+        let max_bytes = self
+            .peers
+            .get(&token)
+            .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+        if let Ok(bytes) = encode_frame(&Envelope::ResOk { id, result }, max_bytes) {
+            self.enqueue_bytes_and_fd(token, bytes, stream_tag, fd);
+        }
+    }
+
+    fn fail_all_waiters(&mut self, target_token: usize, service_id: &str, reason: &str) {
+        let drained: Vec<PendingForward> = match self.peers.get_mut(&target_token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) => active.pending.drain().map(|(_, w)| w).collect(),
+            _ => return,
+        };
+        for waiter in drained {
+            let err = ErrorObject::new(
+                ErrorCode::Unavailable,
+                format!("service '{service_id}' became unavailable ({reason})"),
+            )
+            .with_retryable(true);
+            self.finish_peer_request_err(waiter.caller_token, waiter.caller_req_id, err);
+        }
+    }
+
+    fn disconnect_peer(&mut self, token: usize) {
+        let Some(peer) = self.peers.remove(&token) else {
+            return;
+        };
+        self.reactor
+            .deregister_peer(peer.stream.as_raw_fd(), peer.write_armed);
+        self.session_to_token.remove(&peer.session_id);
+
+        if let PeerPhase::Active(active) = peer.phase {
+            for (_, handle) in active.forwarded_calls {
+                if let Some(PeerState {
+                    phase: PeerPhase::Active(target_active),
+                    ..
+                }) = self.peers.get_mut(&handle.target_token)
+                {
+                    target_active.pending.remove(&handle.target_req_id);
+                }
+            }
+            let svc_label = active.ctx.service_id.as_deref().unwrap_or("peer");
+            for (_, waiter) in active.pending {
+                let err = ErrorObject::new(
+                    ErrorCode::Unavailable,
+                    format!("service '{svc_label}' became unavailable (disconnected)"),
+                )
+                .with_retryable(true);
+                self.finish_peer_request_err(waiter.caller_token, waiter.caller_req_id, err);
+            }
+            if let Ok(mut guard) = self.hub.lock() {
+                let _ = guard.cleanup_session(&active.ctx);
+            }
+            self.flush_hub_subscriptions();
+        }
+    }
+
+    fn enqueue_envelope(&mut self, token: usize, env: &Envelope) {
+        let max_bytes = self
+            .peers
+            .get(&token)
+            .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
+        if let Ok(bytes) = encode_frame(env, max_bytes) {
+            self.enqueue_bytes(token, bytes);
+        }
+    }
+
+    fn enqueue_bytes(&mut self, token: usize, data: Vec<u8>) {
+        let overflowed = match self.peers.get_mut(&token) {
+            Some(peer) => {
+                if peer.outbound_bytes.saturating_add(data.len()) > MAX_OUTBOUND_QUEUE_BYTES {
+                    true
+                } else {
+                    peer.outbound_bytes = peer.outbound_bytes.saturating_add(data.len());
+                    peer.outbound
+                        .push_back(OutboundItem::Bytes { data, offset: 0 });
+                    false
+                }
+            }
+            None => return,
+        };
+        if overflowed {
+            self.disconnect_peer(token);
+            return;
+        }
+        self.flush_peer_outbound(token);
+    }
+
+    fn enqueue_bytes_and_fd(&mut self, token: usize, data: Vec<u8>, tag: [u8; 4], fd: OwnedFd) {
+        let overflowed = match self.peers.get_mut(&token) {
+            Some(peer) => {
+                if peer.outbound_bytes.saturating_add(data.len()) > MAX_OUTBOUND_QUEUE_BYTES {
+                    true
+                } else {
+                    peer.outbound_bytes = peer.outbound_bytes.saturating_add(data.len());
+                    peer.outbound
+                        .push_back(OutboundItem::Bytes { data, offset: 0 });
+                    peer.outbound.push_back(OutboundItem::FdHandoff { tag, fd });
+                    false
+                }
+            }
+            None => return,
+        };
+        if overflowed {
+            self.disconnect_peer(token);
+            return;
+        }
+        self.flush_peer_outbound(token);
+    }
+
+    fn flush_peer_outbound(&mut self, token: usize) {
+        let now_mono_ms = self.now_mono_ms();
+        let (should_disconnect, fd_and_arm) = {
+            let Some(peer) = self.peers.get_mut(&token) else {
+                return;
+            };
+            let mut failed = false;
+            while let Some(front) = peer.outbound.front_mut() {
+                match front {
+                    OutboundItem::Bytes { data, offset } => {
+                        match peer.stream.write(&data[*offset..]) {
+                            Ok(0) => {
+                                failed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                *offset = offset.saturating_add(n);
+                                peer.outbound_bytes = peer.outbound_bytes.saturating_sub(n);
+                                peer.write_blocked_since_ms = None;
+                                if *offset >= data.len() {
+                                    let _ = peer.outbound.pop_front();
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                peer.write_blocked_since_ms.get_or_insert(now_mono_ms);
+                                break;
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    OutboundItem::FdHandoff { tag, fd } => {
+                        match send_stream_fd(peer.stream.as_raw_fd(), tag, fd.as_fd()) {
+                            Ok(_) => {
+                                peer.write_blocked_since_ms = None;
+                                let _ = peer.outbound.pop_front();
+                            }
+                            Err(CtlError::Timeout(_)) => {
+                                peer.write_blocked_since_ms.get_or_insert(now_mono_ms);
+                                break;
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let want_write = !peer.outbound.is_empty();
+            if !want_write {
+                peer.write_blocked_since_ms = None;
+            }
+            let should_close = failed || (peer.close_after_flush && !want_write);
+            let arm_change = if !should_close && want_write != peer.write_armed {
+                peer.write_armed = want_write;
+                Some((peer.stream.as_raw_fd(), want_write))
+            } else {
+                None
+            };
+            (should_close, arm_change)
+        };
+
+        if should_disconnect {
+            self.disconnect_peer(token);
+            return;
+        }
+        if let Some((fd, want_write)) = fd_and_arm {
+            if self
+                .reactor
+                .set_peer_writable(fd, token, want_write)
+                .is_err()
+            {
+                self.disconnect_peer(token);
+            }
+        }
+    }
+
+    /// Drains queued `state.delta`, `event.emit`, and `log.record` items per subscriber and
+    /// enqueues them onto non-blocking peer outbound buffers with `hub.lock()` dropped before I/O.
+    fn flush_hub_subscriptions(&mut self) {
+        let subscribers: Vec<(usize, u64, usize)> = self
+            .peers
+            .iter()
+            .filter_map(|(&tok, p)| match &p.phase {
+                PeerPhase::Active(a) => Some((tok, a.ctx.subscriber_id, a.max_frame_bytes)),
+                PeerPhase::Handshaking { .. } => None,
+            })
+            .collect();
+        if subscribers.is_empty() {
+            return;
+        }
+        let _metric = owo_ctl::metrics::span("owod", "hub.flush_subscriptions");
+
+        let mut encoded_batches: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
+        if let Ok(mut guard) = self.hub.lock() {
+            let hub_epoch = guard.hub_epoch();
+            for (token, sub_id, max_frame_bytes) in subscribers {
+                let mut batch = Vec::new();
+                for item in guard.drain_state_watcher(sub_id) {
+                    match item {
+                        StateDelivery::Delta(d) => {
+                            push_notify_delivery(&mut batch, "state.delta", d.seq, &d);
+                        }
+                        StateDelivery::Lagged(l) => {
+                            push_notify_delivery(&mut batch, "state.lagged", l.seq, &l);
+                        }
+                    }
+                }
+                for item in guard.drain_event_subscriber(sub_id) {
+                    match item {
+                        EventDelivery::Event(e) => {
+                            push_notify_delivery(&mut batch, "event.emit", e.seq, &e);
+                        }
+                        EventDelivery::Lagged(l) => {
+                            push_notify_delivery(&mut batch, "event.lagged", l.seq, &l);
+                        }
+                    }
+                }
+                for item in guard.drain_log_subscriber(sub_id) {
+                    match item {
+                        LogSubscriptionItem::Record(r) => {
+                            push_notify_delivery(&mut batch, "log.record", Some(r.seq), &r);
+                        }
+                        LogSubscriptionItem::Lagged(l) => {
+                            let mut lagged = l.to_wire_event_lagged();
+                            lagged.hub_epoch = Some(hub_epoch);
+                            lagged.seq = Some(l.last_missed_seq);
+                            push_notify_delivery(&mut batch, "log.lagged", lagged.seq, &lagged);
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    let frames: Vec<Vec<u8>> = batch
+                        .iter()
+                        .filter_map(|env| encode_frame(env, max_frame_bytes).ok())
+                        .collect();
+                    if !frames.is_empty() {
+                        encoded_batches.push((token, frames));
+                    }
+                }
+            }
+        }
+
+        for (token, frames) in encoded_batches {
+            for frame in frames {
+                self.enqueue_bytes(token, frame);
+                if !self.peers.contains_key(&token) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn is_worker_offloaded_method(method: &str) -> bool {
+    matches!(
+        method,
+        "service.component.rescan"
+            | "component.rescan"
+            | "log.query"
+            | "config.get"
+            | "config.set"
+            | "config.reload"
+            | "config.export"
+            | "config.import_batch"
+            | "config.history"
+            | "config.tag"
+            | "config.undo"
+            | "config.rollback"
+    )
 }
 
 fn push_notify_delivery<T: Serialize>(
@@ -2450,540 +4091,6 @@ fn push_notify_delivery<T: Serialize>(
     }
 }
 
-/// Drains queued `state.delta`, `event.emit`, and `log.record` items per subscriber and
-/// pushes them over connected sockets with all hub/peer locks dropped before I/O.
-fn flush_hub_subscriptions(
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let _metric = owo_ctl::metrics::span("owod", "hub.flush_subscriptions");
-    let peer_snapshot: Vec<Arc<PeerConnection>> = peers
-        .lock()
-        .map(|m| m.values().cloned().collect())
-        .unwrap_or_default();
-    if peer_snapshot.is_empty() {
-        return;
-    }
-
-    let mut ready_peers = Vec::new();
-    if let Ok(mut guard) = hub.lock() {
-        let hub_epoch = guard.hub_epoch();
-        for peer in peer_snapshot {
-            let sub_id = peer.subscriber_id;
-            let mut batch = Vec::new();
-            for item in guard.drain_state_watcher(sub_id) {
-                match item {
-                    StateDelivery::Delta(d) => {
-                        push_notify_delivery(&mut batch, "state.delta", d.seq, &d);
-                    }
-                    StateDelivery::Lagged(l) => {
-                        push_notify_delivery(&mut batch, "state.lagged", l.seq, &l);
-                    }
-                }
-            }
-            for item in guard.drain_event_subscriber(sub_id) {
-                match item {
-                    EventDelivery::Event(e) => {
-                        push_notify_delivery(&mut batch, "event.emit", e.seq, &e);
-                    }
-                    EventDelivery::Lagged(l) => {
-                        push_notify_delivery(&mut batch, "event.lagged", l.seq, &l);
-                    }
-                }
-            }
-            for item in guard.drain_log_subscriber(sub_id) {
-                match item {
-                    LogSubscriptionItem::Record(r) => {
-                        push_notify_delivery(&mut batch, "log.record", Some(r.seq), &r);
-                    }
-                    LogSubscriptionItem::Lagged(l) => {
-                        let mut lagged = l.to_wire_event_lagged();
-                        lagged.hub_epoch = Some(hub_epoch);
-                        lagged.seq = Some(l.last_missed_seq);
-                        push_notify_delivery(&mut batch, "log.lagged", lagged.seq, &lagged);
-                    }
-                }
-            }
-            if peer.enqueue_notifies(batch) {
-                ready_peers.push(peer);
-            }
-        }
-    }
-
-    for peer in ready_peers {
-        peer.flush_notifies();
-    }
-}
-
-/// Non-blocking single-pass `&RawValue` `service.call` forwarder: registers the waiter on the
-/// target peer and writes the forwarded frame immediately without blocking the caller's reader.
-fn handle_live_service_call(
-    ctx: &SessionContext,
-    caller_req_id: u64,
-    params_raw: &RawValue,
-    max_frame_bytes: usize,
-    caller_conn: &Arc<PeerConnection>,
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let mut resolved_peer: Option<Arc<PeerConnection>> = None;
-    let prep_result = {
-        let Ok(mut guard) = hub.lock() else {
-            let _ = caller_conn
-                .finish_request_err(caller_req_id, CtlError::LockPoisoned.to_error_object());
-            return;
-        };
-        let now_mono = guard.now_mono_ms();
-        guard
-            .prepare_zero_parse_service_call_from_params(
-                ctx,
-                caller_req_id,
-                params_raw,
-                max_frame_bytes,
-                |routing| {
-                    let target_peer = peers
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(&routing.target_session_id).cloned())
-                        .ok_or_else(|| {
-                            CtlError::stream(
-                                ErrorCode::Unavailable,
-                                format!(
-                                    "target service '{}' peer connection is offline",
-                                    routing.service_id
-                                ),
-                            )
-                        })?;
-                    let even_id = target_peer.alloc_even_id();
-                    resolved_peer = Some(target_peer);
-                    Ok(even_id)
-                },
-            )
-            .and_then(|fwd| {
-                resolved_peer
-                    .take()
-                    .map(|tp| (tp, fwd, now_mono))
-                    .ok_or(CtlError::LockPoisoned)
-            })
-    };
-
-    let (target_peer, forwarded, now_mono) = match prep_result {
-        Ok(triple) => triple,
-        Err(err) => {
-            let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
-            return;
-        }
-    };
-
-    caller_conn.record_forwarded_call(
-        caller_req_id,
-        Arc::clone(&target_peer),
-        forwarded.target_req_id,
-    );
-
-    let waiter = PendingForward {
-        caller_conn: Arc::clone(caller_conn),
-        caller_req_id,
-        target_service_id: forwarded.routing.service_id.clone(),
-        deadline_mono_ms: now_mono.saturating_add(forwarded.routing.effective_timeout_ms),
-    };
-    if let Err(err) = target_peer.insert_waiter(forwarded.target_req_id, waiter) {
-        let _ = caller_conn.remove_forwarded_call(caller_req_id);
-        if let Ok(mut guard) = hub.lock() {
-            guard
-                .registry_mut()
-                .record_call_error(&forwarded.routing.service_id, err.error_code(), now_mono);
-        }
-        let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
-        return;
-    }
-
-    if let Err(err) = target_peer.write_raw_bytes(&forwarded.wire_frame) {
-        let _ = target_peer.take_waiter(forwarded.target_req_id);
-        let _ = caller_conn.remove_forwarded_call(caller_req_id);
-        if let Ok(mut guard) = hub.lock() {
-            let now = guard.now_mono_ms();
-            guard
-                .registry_mut()
-                .record_call_error(&forwarded.routing.service_id, err.error_code(), now);
-        }
-        let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
-    }
-}
-
-fn write_res_and_handoff_fd(
-    conn: &PeerConnection,
-    req_id: u64,
-    res_map: Map<String, Value>,
-    stream_tag: &[u8; 4],
-    fd: OwnedFd,
-) -> Result<(), CtlError> {
-    let mut w = conn.writer.lock().map_err(|_| CtlError::LockPoisoned)?;
-    write_frame(
-        &mut *w,
-        &Envelope::ResOk {
-            id: req_id,
-            result: res_map,
-        },
-        conn.max_frame_bytes,
-    )?;
-    let _ = handoff_one_fd(w.as_raw_fd(), stream_tag, fd)?;
-    Ok(())
-}
-
-fn notify_service_with_fd(
-    target_conn: &PeerConnection,
-    stream_id: u32,
-    purpose: &str,
-    fd_kind_str: &str,
-    stream_tag: &[u8; 4],
-    fd: OwnedFd,
-) -> Result<(), CtlError> {
-    let mut notify_params = Map::new();
-    notify_params.insert("stream_id".into(), Value::from(stream_id));
-    notify_params.insert("purpose".into(), Value::String(purpose.to_owned()));
-    notify_params.insert("fd_kind".into(), Value::String(fd_kind_str.to_owned()));
-    let mut w = target_conn
-        .writer
-        .lock()
-        .map_err(|_| CtlError::LockPoisoned)?;
-    write_frame(
-        &mut *w,
-        &Envelope::Notify {
-            method: "stream.open".into(),
-            seq: None,
-            ts_ms: Some(now_unix_ms()),
-            params: notify_params,
-        },
-        target_conn.max_frame_bytes,
-    )?;
-    let _ = handoff_one_fd(w.as_raw_fd(), stream_tag, fd)?;
-    Ok(())
-}
-
-fn notify_service_inband(
-    target_conn: &PeerConnection,
-    stream_id: u32,
-    purpose: &str,
-) -> Result<(), CtlError> {
-    let mut notify_params = Map::new();
-    notify_params.insert("stream_id".into(), Value::from(stream_id));
-    notify_params.insert("purpose".into(), Value::String(purpose.to_owned()));
-    notify_params.insert(
-        "transport".into(),
-        Value::String(StreamTransport::Inband.as_str().to_owned()),
-    );
-    target_conn.write_envelope(&Envelope::Notify {
-        method: "stream.open".into(),
-        seq: None,
-        ts_ms: Some(now_unix_ms()),
-        params: notify_params,
-    })
-}
-
-fn handle_live_inband_frame(
-    ctx: &SessionContext,
-    inband: InbandFrame,
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let target_session = hub.lock().ok().and_then(|guard| {
-        guard
-            .stream_broker
-            .resolve_inband_peer(inband.stream_id, &ctx.session_id)
-            .ok()
-            .map(str::to_owned)
-    });
-    let Some(target_sid) = target_session else {
-        return;
-    };
-    let target_peer = peers
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&target_sid).cloned());
-    let Some(target_conn) = target_peer else {
-        return;
-    };
-    if let Ok(encoded) = encode_inband_frame(
-        inband.stream_id,
-        &inband.payload,
-        target_conn.max_frame_bytes,
-    ) {
-        let _ = target_conn.write_raw_bytes(&encoded);
-    }
-}
-
-fn handle_live_stream_credit(
-    ctx: &SessionContext,
-    seq: Option<u64>,
-    ts_ms: Option<u64>,
-    raw_params: &str,
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let Ok(parsed) = serde_json::from_str::<StreamCreditParams>(raw_params) else {
-        return;
-    };
-    let target_session = hub
-        .lock()
-        .ok()
-        .and_then(|guard| guard.route_stream_credit(ctx, &parsed).ok());
-    let Some(target_sid) = target_session else {
-        return;
-    };
-    let target_peer = peers
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&target_sid).cloned());
-    let Some(target_conn) = target_peer else {
-        return;
-    };
-    if let Ok(params) = parsed.to_json_map() {
-        let _ = target_conn.write_envelope(&Envelope::Notify {
-            method: METHOD_STREAM_CREDIT.to_owned(),
-            seq,
-            ts_ms,
-            params,
-        });
-    }
-}
-
-fn handle_live_stream_close(
-    ctx: &SessionContext,
-    seq: Option<u64>,
-    ts_ms: Option<u64>,
-    raw_params: &str,
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let Ok(parsed) = serde_json::from_str::<StreamCloseParams>(raw_params) else {
-        return;
-    };
-    let target_session = hub
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.route_stream_close(ctx, &parsed).ok())
-        .flatten();
-    let Some(target_sid) = target_session else {
-        return;
-    };
-    let target_peer = peers
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&target_sid).cloned());
-    let Some(target_conn) = target_peer else {
-        return;
-    };
-    if let Ok(params) = parsed.to_json_map() {
-        let _ = target_conn.write_envelope(&Envelope::Notify {
-            method: METHOD_STREAM_CLOSE.to_owned(),
-            seq,
-            ts_ms,
-            params,
-        });
-    }
-}
-
-fn handle_live_stream_open(
-    ctx: &SessionContext,
-    req_id: u64,
-    raw_params: &str,
-    caller_conn: &Arc<PeerConnection>,
-    hub: &Arc<Mutex<MicrokernelHub>>,
-    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
-) {
-    let params: StreamOpenParams = match serde_json::from_str(raw_params) {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = caller_conn.finish_request_err(
-                req_id,
-                CtlError::InvalidParams(format!("invalid stream.open params: {err}"))
-                    .to_error_object(),
-            );
-            return;
-        }
-    };
-
-    // Resolve target peer handle BEFORE allocating a stream slot so offline targets fail closed
-    // without leaking descriptors or stream quotas, and drop `peers.lock()` before any socket I/O.
-    let (brokered, target_conn) = {
-        let Ok(mut guard) = hub.lock() else {
-            let _ =
-                caller_conn.finish_request_err(req_id, CtlError::LockPoisoned.to_error_object());
-            return;
-        };
-        let target_session = guard
-            .registry()
-            .get(&params.service_id)
-            .filter(|svc| svc.online)
-            .map(|svc| svc.session_id.clone());
-        let target_peer = target_session
-            .as_deref()
-            .and_then(|sid| peers.lock().ok().and_then(|m| m.get(sid).cloned()));
-        let Some(tp) = target_peer else {
-            let _ = caller_conn.finish_request_err(
-                req_id,
-                ErrorObject::new(
-                    ErrorCode::Unavailable,
-                    format!("target service '{}' is offline", params.service_id),
-                )
-                .with_retryable(true),
-            );
-            return;
-        };
-        match guard.open_stream(ctx, &params) {
-            Ok(b) => (b, tp),
-            Err(err) => {
-                let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
-                return;
-            }
-        }
-    };
-
-    let stream_id = brokered.result.stream_id;
-    let res_map = match to_result_map(&brokered.result) {
-        Ok(m) => m,
-        Err(err) => {
-            if let Ok(mut guard) = hub.lock() {
-                let _ = guard.stream_broker.close_stream(stream_id);
-            }
-            let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
-            return;
-        }
-    };
-
-    let stream_tag = stream_id.to_be_bytes();
-    let handoff_result: Result<(), CtlError> = match brokered.result.transport {
-        StreamTransport::Inband => {
-            if let Err(err) = notify_service_inband(&target_conn, stream_id, &params.purpose) {
-                let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
-                Err(err)
-            } else {
-                caller_conn.finish_request_ok(req_id, res_map).map(|_| ())
-            }
-        }
-        StreamTransport::Fd | StreamTransport::Shm => {
-            if let Some((caller_fd, service_fd)) = brokered.socketpair {
-                if let Err(err) = notify_service_with_fd(
-                    &target_conn,
-                    stream_id,
-                    &params.purpose,
-                    "socket",
-                    &stream_tag,
-                    service_fd,
-                ) {
-                    let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
-                    Err(err)
-                } else {
-                    caller_conn
-                        .finish_request_ok_with_fd(req_id, res_map, &stream_tag, caller_fd)
-                        .map(|_| ())
-                }
-            } else if let Some((_region, shm_fd)) = brokered.shm_handoff {
-                match dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
-                    notify_service_with_fd(
-                        &target_conn,
-                        stream_id,
-                        &params.purpose,
-                        "shm",
-                        &stream_tag,
-                        service_shm_fd,
-                    )
-                }) {
-                    Ok(()) => caller_conn
-                        .finish_request_ok_with_fd(req_id, res_map, &stream_tag, shm_fd)
-                        .map(|_| ()),
-                    Err(err) => {
-                        let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
-                        Err(err)
-                    }
-                }
-            } else {
-                caller_conn.finish_request_ok(req_id, res_map).map(|_| ())
-            }
-        }
-    };
-
-    if handoff_result.is_err() {
-        if let Ok(mut guard) = hub.lock() {
-            let _ = guard.stream_broker.close_stream(stream_id);
-        }
-    }
-}
-
-enum LiveWireFrame {
-    Json(Vec<u8>),
-    Inband(InbandFrame),
-}
-
-/// Reads one multiplexed `u32 BE` length-prefixed wire frame (`Json` control or `bit 31` `Inband`),
-/// preserving `FrameTooLarge` on legacy `0x7B` NDJSON crosstalk and failing closed on reserved
-/// `bit 30` CBOR frames before allocating payload storage.
-fn read_live_wire_frame<R: Read>(
-    reader: &mut R,
-    max_frame_bytes: usize,
-) -> Result<LiveWireFrame, CtlError> {
-    let mut hdr = [0u8; 4];
-    read_exact_with_timeout(reader, &mut hdr, "frame header")?;
-    let header_word = u32::from_be_bytes(hdr);
-    let cap = max_frame_bytes.min(MAX_FRAME_BYTES);
-    let masked_len = (header_word & FRAME_LEN_MASK) as usize;
-    if masked_len > cap {
-        return Err(CtlError::FrameTooLarge {
-            len: header_word as usize,
-            max: cap,
-        });
-    }
-    match parse_wire_header(header_word, cap)? {
-        FrameHeaderKind::Json { payload_len } => {
-            let mut payload = vec![0u8; payload_len];
-            read_exact_with_timeout(reader, &mut payload, "frame payload")?;
-            Ok(LiveWireFrame::Json(payload))
-        }
-        FrameHeaderKind::Inband { payload_len } => {
-            let mut stream_id_buf = [0u8; INBAND_STREAM_ID_LEN];
-            read_exact_with_timeout(reader, &mut stream_id_buf, "inband stream_id")?;
-            let mut payload = vec![0u8; payload_len - INBAND_STREAM_ID_LEN];
-            if !payload.is_empty() {
-                read_exact_with_timeout(reader, &mut payload, "inband payload")?;
-            }
-            Ok(LiveWireFrame::Inband(InbandFrame {
-                stream_id: u32::from_be_bytes(stream_id_buf),
-                payload,
-            }))
-        }
-    }
-}
-
-fn read_exact_with_timeout<R: Read>(
-    reader: &mut R,
-    buf: &mut [u8],
-    what: &str,
-) -> Result<(), CtlError> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Err(CtlError::InvalidFrame(format!(
-                    "unexpected EOF reading {what}"
-                )));
-            }
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(CtlError::Timeout(format!("timeout reading {what}: {err}")));
-            }
-            Err(err) => return Err(CtlError::io(format!("read {what}"), err)),
-        }
-    }
-    Ok(())
-}
-
 fn forbid_product_global_config(role: PeerRole, method: &str) -> Result<(), CtlError> {
     if role == PeerRole::Product {
         return Err(CtlError::stream(
@@ -2994,24 +4101,25 @@ fn forbid_product_global_config(role: PeerRole, method: &str) -> Result<(), CtlE
     Ok(())
 }
 
-fn config_outcome_to_map(outcome: ConfigWriteOutcome) -> Result<Map<String, Value>, CtlError> {
+fn config_outcome_to_map(outcome: &ConfigWriteOutcome) -> Result<Map<String, Value>, CtlError> {
     let mut out = Map::new();
     out.insert("config_rev".into(), Value::from(outcome.config_rev));
-    out.insert("batch_id".into(), Value::String(outcome.batch_id));
+    out.insert("batch_id".into(), Value::String(outcome.batch_id.clone()));
     out.insert(
         "changed_keys".into(),
         Value::Array(
             outcome
                 .changed_keys
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(Value::String)
                 .collect(),
         ),
     );
     out.insert("no_op".into(), Value::Bool(outcome.no_op));
     out.insert("dry_run".into(), Value::Bool(outcome.dry_run));
-    if let Some(origin) = outcome.origin_client_id {
-        out.insert("origin_client_id".into(), Value::String(origin));
+    if let Some(ref origin) = outcome.origin_client_id {
+        out.insert("origin_client_id".into(), Value::String(origin.clone()));
     }
     Ok(out)
 }
@@ -3056,9 +4164,9 @@ fn generate_hub_epoch() -> u64 {
 mod tests {
     use super::*;
     use owo_ctl::{
-        AbilityManifest, ClientIdentity, CtlClient, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-        HelloParams, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-        read_frame,
+        read_frame, AbilityManifest, ClientIdentity, CtlClient, HelloParams, FEATURE_RPC_CANCEL,
+        FEATURE_SCM_RIGHTS, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+        PROTOCOL_VERSION_STR,
     };
 
     fn test_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -3071,15 +4179,18 @@ mod tests {
     }
 
     #[test]
-    fn hub_server_flushes_live_state_event_and_log_subscriptions()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn hub_server_flushes_live_state_event_and_log_subscriptions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = test_tmp_dir("live-fanout")?;
         let sock = dir.join("owod.sock");
         let hub = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
         let mut server = HubServer::bind(&sock, hub)?;
 
-        let mut subscriber =
-            CtlClient::connect_with_policy(&sock, Duration::from_secs(2), &PeerAuthPolicy::default())?;
+        let mut subscriber = CtlClient::connect_with_policy(
+            &sock,
+            Duration::from_secs(2),
+            &PeerAuthPolicy::default(),
+        )?;
         let _ = subscriber.handshake(&HelloParams {
             protocol: PROTOCOL_NAME.to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -3120,8 +4231,11 @@ mod tests {
         let mut sub_stream = subscriber.into_inner();
         sub_stream.set_read_timeout(Some(Duration::from_secs(2)))?;
 
-        let mut producer =
-            CtlClient::connect_with_policy(&sock, Duration::from_secs(2), &PeerAuthPolicy::default())?;
+        let mut producer = CtlClient::connect_with_policy(
+            &sock,
+            Duration::from_secs(2),
+            &PeerAuthPolicy::default(),
+        )?;
         let _ = producer.handshake(&HelloParams {
             protocol: PROTOCOL_NAME.to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -3202,9 +4316,18 @@ mod tests {
                 got_methods.push(method);
             }
         }
-        assert!(got_methods.contains(&"state.delta".to_owned()), "got: {got_methods:?}");
-        assert!(got_methods.contains(&"event.emit".to_owned()), "got: {got_methods:?}");
-        assert!(got_methods.contains(&"log.record".to_owned()), "got: {got_methods:?}");
+        assert!(
+            got_methods.contains(&"state.delta".to_owned()),
+            "got: {got_methods:?}"
+        );
+        assert!(
+            got_methods.contains(&"event.emit".to_owned()),
+            "got: {got_methods:?}"
+        );
+        assert!(
+            got_methods.contains(&"log.record".to_owned()),
+            "got: {got_methods:?}"
+        );
 
         drop(producer);
         drop(sub_stream);
@@ -3214,8 +4337,8 @@ mod tests {
     }
 
     #[test]
-    fn debug_metric_sample_persists_into_owo_log_db_and_queries_via_fts5()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn debug_metric_sample_persists_into_owo_log_db_and_queries_via_fts5(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = test_tmp_dir("debug-metric-log")?;
         let mut hub = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
         let mut cli_ctx = SessionContext {

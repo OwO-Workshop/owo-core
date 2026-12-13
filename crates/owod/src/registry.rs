@@ -6,18 +6,19 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::{
-    AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ComponentInfo, ComponentListResult,
-    ComponentState, CtlError, ErrorCode, ErrorObject, MAX_CONNS_PER_SERVICE,
-    PeerCodeSigningIdentity, ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport,
-    RegisterParams, RegisterResult, ServiceHealthStatus, VerifiedPeer, enforce_call_deadline,
-    is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id, is_valid_service_id,
-    set_fd_cloexec, validate_call_stack, validate_service_namespace_registration,
+    enforce_call_deadline, is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id,
+    is_valid_service_id, set_fd_cloexec, validate_call_stack,
+    validate_service_namespace_registration, AbilitiesGetParams, AbilitiesGetResult,
+    AbilityManifest, ComponentInfo, ComponentListResult, ComponentState, CtlError, ErrorCode,
+    ErrorObject, PeerCodeSigningIdentity, ProductAbilitiesRecord, ProtocolCompat,
+    ProtocolTransport, RegisterParams, RegisterResult, ServiceHealthStatus, VerifiedPeer,
+    MAX_CONNS_PER_SERVICE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -643,7 +644,9 @@ impl ServiceRegistry {
         now_mono_ms: u64,
     ) -> Result<(), CtlError> {
         let Some(svc) = self.services.get_mut(service_id) else {
-            return Err(unavailable_service_error(service_id, "offline", None, false));
+            return Err(unavailable_service_error(
+                service_id, "offline", None, false,
+            ));
         };
         if !svc.online {
             return Err(unavailable_service_error(service_id, "offline", None, true));
@@ -666,7 +669,9 @@ impl ServiceRegistry {
         now_mono_ms: u64,
     ) -> Result<(), CtlError> {
         let Some(svc) = self.services.get_mut(service_id) else {
-            return Err(unavailable_service_error(service_id, "offline", None, false));
+            return Err(unavailable_service_error(
+                service_id, "offline", None, false,
+            ));
         };
         if svc.owner != owner {
             return Err(CtlError::stream(
@@ -682,6 +687,21 @@ impl ServiceRegistry {
         svc.health_status = status;
         svc.last_error = last_error;
         Ok(())
+    }
+
+    /// Returns the earliest monotonic deadline (ms) at which an online service with an unanswered
+    /// health probe will be evicted (never earlier than the end of the boot-reconcile window).
+    #[must_use]
+    pub fn next_hung_eviction_deadline_ms(&self) -> Option<u64> {
+        let boot_end = self
+            .boot_started_ms
+            .saturating_add(self.boot_reconcile_window_ms);
+        self.services
+            .values()
+            .filter(|svc| svc.online)
+            .filter_map(|svc| svc.pending_probe_since_ms)
+            .map(|started| started.saturating_add(self.hung_eviction_ms).max(boot_end))
+            .min()
     }
 
     /// Evaluates on-demand `2s` hung-daemon eviction (`CLOCK_UPTIME_RAW`).
@@ -793,7 +813,9 @@ impl ServiceRegistry {
     /// Scans component manifest directories (`component.rescan`), validating each
     /// `owo-component.json` fail-closed (`O_NOFOLLOW`, same-UID, non-group/world-writable,
     /// bounded read from the opened FD to eliminate TOCTOU, zero `..` segments, strict `service_id`).
-    pub fn rescan_components(&mut self, dirs: &[PathBuf]) -> Result<ComponentListResult, CtlError> {
+    pub fn scan_component_dirs(
+        dirs: &[PathBuf],
+    ) -> Result<BTreeMap<String, ComponentInfo>, CtlError> {
         let mut discovered: BTreeMap<String, ComponentInfo> = BTreeMap::new();
         // SAFETY: `geteuid()` is thread-safe and infallible.
         let expected_uid = unsafe { libc::geteuid() };
@@ -826,8 +848,9 @@ impl ServiceRegistry {
             let entries = fs::read_dir(dir)
                 .map_err(|err| CtlError::io(format!("read_dir {}", dir.display()), err))?;
             for entry_res in entries {
-                let entry = entry_res
-                    .map_err(|err| CtlError::io(format!("read_dir entry {}", dir.display()), err))?;
+                let entry = entry_res.map_err(|err| {
+                    CtlError::io(format!("read_dir entry {}", dir.display()), err)
+                })?;
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
@@ -838,8 +861,22 @@ impl ServiceRegistry {
             }
         }
 
+        Ok(discovered)
+    }
+
+    /// Commits previously scanned component manifests into the registry and returns the merged list.
+    pub fn apply_scanned_components(
+        &mut self,
+        discovered: BTreeMap<String, ComponentInfo>,
+    ) -> ComponentListResult {
         self.components = discovered;
-        Ok(self.components(true))
+        self.components(true)
+    }
+
+    /// Scans component manifest directories (`component.rescan`) and updates the registry in place.
+    pub fn rescan_components(&mut self, dirs: &[PathBuf]) -> Result<ComponentListResult, CtlError> {
+        let discovered = Self::scan_component_dirs(dirs)?;
+        Ok(self.apply_scanned_components(discovered))
     }
 
     /// Returns the discovered component list with live running states applied.
@@ -987,10 +1024,7 @@ fn load_verified_component_manifest(
     let display_name = parsed
         .display_name
         .unwrap_or_else(|| parsed.service_id.clone());
-    let manifest_rel = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned);
+    let manifest_rel = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
 
     let info = ComponentInfo {
         service_id: parsed.service_id,
@@ -1057,6 +1091,14 @@ impl ProcExitWatcher {
                 watched: HashSet::new(),
             })
         }
+    }
+
+    /// Returns the underlying `kqueue` descriptor so the hub reactor can watch `EVFILT_PROC`
+    /// readiness via `EVFILT_READ` without polling.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.kq_fd.as_raw_fd()
     }
 
     /// Registers an `EVFILT_PROC` `NOTE_EXIT` watch for `owner`.

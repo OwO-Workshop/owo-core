@@ -3,16 +3,16 @@
 //! `seq`/`since_seq` replay rings, and drop-oldest subscriber rings (`event.lagged`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use owo_ctl::{
-    CtlError, ErrorCode, EventEmitParams, EventLaggedParams, EventSubscribeParams,
-    EventSubscribeResult, MAX_STATE_KEYS_PER_SERVICE, PeerRole, RESERVED_HOST_ALL,
-    RESERVED_HOST_LOCAL, StateDeltaParams, StateEntry, StateGetParams, StateGetResult,
-    StatePublishParams, StateWatchParams, StateWatchResult, event_topic_matches_service,
-    is_valid_service_id, is_valid_state_key, validate_peering_notification,
-    validate_product_write_scope,
+    event_topic_matches_service, is_valid_service_id, is_valid_state_key,
+    validate_peering_notification, validate_product_write_scope, CtlError, ErrorCode,
+    EventEmitParams, EventLaggedParams, EventSubscribeParams, EventSubscribeResult, PeerRole,
+    StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StatePublishParams,
+    StateWatchParams, StateWatchResult, MAX_STATE_KEYS_PER_SERVICE, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -455,7 +455,9 @@ impl StateTable {
             )));
         }
         if !is_valid_state_key(key) {
-            return Err(CtlError::InvalidParams(format!("invalid lease key '{key}'")));
+            return Err(CtlError::InvalidParams(format!(
+                "invalid lease key '{key}'"
+            )));
         }
         if tier > MAX_LEASE_TIER {
             return Err(CtlError::InvalidParams(format!(
@@ -562,13 +564,33 @@ impl StateTable {
             .filter(|lease| now_mono_ms < lease.expires_mono_ms)
     }
 
+    /// Returns the earliest monotonic (`CLOCK_UPTIME_RAW`) expiration timestamp across active
+    /// TTL state entries and leases, or `None` when nothing is scheduled to expire.
+    #[must_use]
+    pub fn next_expiry_mono_ms(&self) -> Option<u64> {
+        let state_min = self
+            .entries
+            .values()
+            .filter_map(|rec| rec.ttl_expires_mono_ms)
+            .min();
+        let lease_min = self.leases.values().map(|l| l.expires_mono_ms).min();
+        match (state_min, lease_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     /// Sweeps all expired `CLOCK_UPTIME_RAW` state entries and leases, emitting
     /// `state.delta { removed: true }` for every expired state entry.
     pub fn sweep_expired(&mut self, now_mono_ms: u64, now_unix_ms: u64) -> CleanupSummary {
         let expired_state_keys: Vec<(String, String)> = self
             .entries
             .iter()
-            .filter(|(_, rec)| rec.ttl_expires_mono_ms.is_some_and(|exp| now_mono_ms >= exp))
+            .filter(|(_, rec)| {
+                rec.ttl_expires_mono_ms
+                    .is_some_and(|exp| now_mono_ms >= exp)
+            })
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -831,7 +853,11 @@ impl EventBus {
         self.replay_ring.push_back(params.clone());
 
         for sub in self.subscribers.values_mut() {
-            if sub.topics.iter().any(|pat| topic_matches(pat, &params.topic)) {
+            if sub
+                .topics
+                .iter()
+                .any(|pat| topic_matches(pat, &params.topic))
+            {
                 sub.ring.push(params.clone(), |e| e.seq);
             }
         }
