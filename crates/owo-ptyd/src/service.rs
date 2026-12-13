@@ -1188,6 +1188,7 @@ impl PtydService {
         action: &str,
         arguments: Map<String, Value>,
     ) -> Result<Map<String, Value>, PtydError> {
+        let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
             "session_create" => {

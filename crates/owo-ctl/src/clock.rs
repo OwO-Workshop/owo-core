@@ -46,17 +46,44 @@ impl UptimeClock {
 
     /// Reads the monotonic uptime clock in milliseconds via `libc::clock_gettime`.
     pub fn read_ms() -> io::Result<u64> {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, aligned, writable `libc::timespec` pointer for the syscall.
-        let rc = unsafe { libc::clock_gettime(UPTIME_CLOCK_ID, &raw mut ts) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let ts = read_uptime_timespec()?;
         timespec_to_ms(ts)
     }
+
+    /// Reads the monotonic uptime clock in nanoseconds via `libc::clock_gettime`.
+    pub fn read_ns() -> io::Result<u64> {
+        let ts = read_uptime_timespec()?;
+        let secs = u64::try_from(ts.tv_sec).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "negative clock_gettime tv_sec")
+        })?;
+        let nanos = u64::try_from(ts.tv_nsec).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "negative clock_gettime tv_nsec")
+        })?;
+        if nanos >= NANOS_PER_SEC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "out-of-range clock_gettime tv_nsec",
+            ));
+        }
+        secs.checked_mul(NANOS_PER_SEC)
+            .and_then(|s| s.checked_add(nanos))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "clock_gettime nanosecond overflow")
+            })
+    }
+}
+
+fn read_uptime_timespec() -> io::Result<libc::timespec> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, aligned, writable `libc::timespec` pointer for the syscall.
+    let rc = unsafe { libc::clock_gettime(UPTIME_CLOCK_ID, &raw mut ts) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ts)
 }
 
 /// Convert a validated `libc::timespec` to truncated monotonic milliseconds, rejecting

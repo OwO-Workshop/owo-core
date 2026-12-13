@@ -887,6 +887,8 @@ impl BuddyService {
         arguments: &Map<String, Value>,
     ) -> Result<BuddyActionOutcome, BuddyError> {
         let stripped = action.strip_prefix("buddy.").unwrap_or(action);
+        let _metric =
+            owo_ctl::metrics::span("buddy", "buddy.action").with_field("action", stripped);
         match stripped {
             "status" => Ok(BuddyActionOutcome {
                 result: to_json_map(&self.status())?,

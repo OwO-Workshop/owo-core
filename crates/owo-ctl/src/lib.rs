@@ -7,6 +7,7 @@ pub mod codec;
 pub mod error;
 pub mod io_poll;
 pub mod logging;
+pub mod metrics;
 pub mod model;
 pub mod peer;
 pub mod reconnect;
@@ -87,6 +88,9 @@ pub use logging::{
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
     MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
     REDACTED, default_log_dir, format_rfc3339_utc, parse_owo_log_env, redact_fields, strip_ansi,
+};
+pub use metrics::{
+    DEBUG_METRICS_ENABLED, MetricRollup, MetricSample, MetricSink, MetricSpan, MetricValue,
 };
 pub use model::{
     AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancel,

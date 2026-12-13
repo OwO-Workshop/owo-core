@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use owo_ctl::{
-    CtlUnixListener, HubDrainingReason, PeerAuthPolicy, resolve_socket_path,
+    CtlUnixListener, DEBUG_METRICS_ENABLED, HubDrainingReason, LogLevel, LoggerConfig,
+    MetricSample, OwoLogger, PeerAuthPolicy, resolve_socket_path,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde::{Deserialize, Serialize};
@@ -166,15 +167,58 @@ fn run_serve(
         }
     };
 
+    let log_level = if DEBUG_METRICS_ENABLED {
+        LogLevel::Debug
+    } else {
+        LogLevel::Info
+    };
+    let mut log_cfg = LoggerConfig::for_service("owod");
+    log_cfg.level = log_level;
+    let _ = OwoLogger::init_global(log_cfg);
+
     let hub = MicrokernelHub::open(cfg).map_err(|err| format!("open microkernel hub: {err}"))?;
     let mut server = HubServer::start_with_listener(listener, hub)
         .map_err(|err| format!("start owod server: {err}"))?;
 
+    // On debug builds (or `--features owo-ctl/debug-metrics`), mirror debug timings into
+    // `owo-log.db` via a bounded non-blocking channel so `log.query` and `log.subscribe` can
+    // inspect timings live without ever re-entering `hub.lock()`.
+    let metrics_rx = if DEBUG_METRICS_ENABLED {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MetricSample>(256);
+        owo_ctl::metrics::install_sink_fn(move |sample| {
+            let _ = tx.try_send(sample.clone());
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     install_signal_handlers();
 
+    let hub_handle = server.hub_handle();
     while !STOP_REQUESTED.load(Ordering::Acquire) {
+        if let Some(ref rx) = metrics_rx {
+            let mut batch = Vec::new();
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok(sample) => batch.push(sample),
+                    Err(_) => break,
+                }
+            }
+            if !batch.is_empty() {
+                if let Ok(mut guard) = hub_handle.lock() {
+                    for sample in &batch {
+                        let _ = guard.record_metric_to_log_store(sample);
+                    }
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if metrics_rx.is_some() {
+        owo_ctl::metrics::clear_sink();
     }
 
     let _ = server.drain_and_stop(

@@ -712,6 +712,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         logical_height: u32,
         scale: f64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
+        let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
         let now_ms = self.clock.now_ms();
         let (mut scene, canonical_rects) =
             self.shell
@@ -722,6 +723,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Serves `mux.capture` cleanly via `MetalOffscreenTarget` + [`WiredHabitatSlotBridge`].
     pub fn capture(&mut self, req: &CaptureRequest) -> Result<CaptureResult, RenderError> {
+        let _metric = owo_ctl::metrics::span("mux", "mux.capture");
         req.validate()?;
         if let Some(ref surf) = req.surface {
             if surf != MUX_SERVICE_ID {
@@ -1301,6 +1303,7 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     action: &str,
     arguments: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, (ErrorCode, String)> {
+    let _metric = owo_ctl::metrics::span("mux", "mux.service_call").with_field("action", action);
     let mut guard = runtime
         .lock()
         .map_err(|_| (ErrorCode::InternalError, "mux runtime lock poisoned".to_owned()))?;
