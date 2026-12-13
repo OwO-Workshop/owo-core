@@ -1912,6 +1912,22 @@ impl TopBarState {
                     let cancel_w = 72.0_f64.min((avail_btns - confirm_w - 6.0).max(16.0));
                     let confirm_x = lx + inner_w - 8.0 - confirm_w;
                     let cancel_x = (confirm_x - 6.0 - cancel_w).max(lx + 8.0);
+                    let cancel_kb = focused_item == Some(AuthFocusItem::HandoffCancel);
+                    let confirm_kb = focused_item == Some(AuthFocusItem::HandoffConfirm);
+                    if cancel_kb {
+                        scene.push_quad(
+                            SceneQuad::new(
+                                "auth_handoff_cancel_kb_glow",
+                                "glow",
+                                cancel_x - 2.0,
+                                btn_y - 2.0,
+                                cancel_w + 4.0,
+                                26.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_POPOVER),
+                        );
+                    }
                     scene.push_quad(
                         SceneQuad::new(
                             "auth_handoff_cancel",
@@ -1922,7 +1938,10 @@ impl TopBarState {
                             22.0,
                             t.panel_2,
                         )
-                        .with_border(t.border, 1.0)
+                        .with_border(
+                            if cancel_kb { t.accent } else { t.border },
+                            if cancel_kb { 2.0 } else { 1.0 },
+                        )
                         .with_z_layer(Z_POPOVER),
                     );
                     push_text(
@@ -1946,6 +1965,20 @@ impl TopBarState {
                         22.0,
                     );
 
+                    if confirm_kb {
+                        scene.push_quad(
+                            SceneQuad::new(
+                                "auth_handoff_confirm_kb_glow",
+                                "glow",
+                                confirm_x - 2.0,
+                                btn_y - 2.0,
+                                confirm_w + 4.0,
+                                26.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_POPOVER),
+                        );
+                    }
                     scene.push_quad(
                         SceneQuad::new(
                             "auth_handoff_confirm",
@@ -1956,7 +1989,7 @@ impl TopBarState {
                             22.0,
                             t.accent,
                         )
-                        .with_border(t.accent, 1.0)
+                        .with_border(t.accent, if confirm_kb { 2.0 } else { 1.0 })
                         .with_z_layer(Z_POPOVER),
                     );
                     push_text(
