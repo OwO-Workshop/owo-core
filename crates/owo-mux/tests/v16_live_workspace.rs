@@ -12,7 +12,8 @@ use owo_mux::clock::ManualClock;
 use owo_mux::live_data::{
     compute_cpu_sample, format_relative_age, format_ttl_remaining, local_hostname,
     map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
-    map_speak_dictations, parse_gh_issues_json, parse_git_status_short, read_file_preview,
+    map_speak_dictations, merge_auth_providers, parse_agy_auth_status, parse_gh_auth_status,
+    parse_gh_issues_json, parse_git_status_short, parse_tailscale_auth_status, read_file_preview,
     sample_cpu_cores, sample_memory, sample_volumes, scan_workspace_files, workspace_name_from_cwd,
 };
 use owo_mux::render_target::{
@@ -21,7 +22,7 @@ use owo_mux::render_target::{
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{BoringShell, PtyShellAction};
-use owo_mux::top_bar::AuthProviderStatus;
+use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -540,5 +541,358 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
     assert_eq!(demo.telemetry().ctx_pct, Some(34));
 
     let _: Value = json!({});
+    Ok(())
+}
+
+fn assert_auth_summary_omits_markers(summary: &AuthProviderSummary, forbidden_markers: &[&str]) {
+    let joined = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        summary.id,
+        summary.label,
+        summary.description,
+        summary.profile,
+        summary.profiles.join(","),
+        summary.ttl_label
+    );
+    for (idx, forbidden_marker) in forbidden_markers.iter().enumerate() {
+        assert!(
+            !joined.contains(forbidden_marker),
+            "AuthProviderSummary leaked forbidden fixture #{idx}"
+        );
+    }
+}
+
+#[test]
+fn cli_auth_parsers_handle_signed_in_logged_out_missing_malformed_and_zero_token_leakage() {
+    // 1. Gemini (agy)
+    let agy_ok = parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth).\n");
+    assert_eq!(agy_ok.id, "gemini");
+    assert_eq!(agy_ok.label, "Gemini (agy)");
+    assert_eq!(agy_ok.status, AuthProviderStatus::Fresh);
+    assert_eq!(agy_ok.profile, "dev@example.com");
+    assert_eq!(agy_ok.profiles, vec!["dev@example.com"]);
+    assert!(agy_ok.enabled);
+
+    let agy_fallback = parse_agy_auth_status(true, "Authenticated successfully\n");
+    assert_eq!(agy_fallback.status, AuthProviderStatus::Fresh);
+    assert_eq!(agy_fallback.profile, "signed in");
+
+    let agy_redacted = parse_agy_auth_status(
+        true,
+        "Signed in as dev@example.com (Google OAuth).\nToken: ya29.placeholder_oauth_fixture\n",
+    );
+    assert_eq!(agy_redacted.profile, "dev@example.com");
+    assert_auth_summary_omits_markers(
+        &agy_redacted,
+        &["ya29.", "placeholder_oauth_fixture", "Token:"],
+    );
+
+    let agy_out = parse_agy_auth_status(false, "Not signed in.\n");
+    assert_eq!(agy_out.status, AuthProviderStatus::NeedsLogin);
+    assert_eq!(agy_out.profile, "not signed in");
+
+    let agy_missing = parse_agy_auth_status(false, "not installed");
+    assert_eq!(agy_missing.status, AuthProviderStatus::NeedsLogin);
+    assert_eq!(agy_missing.profile, "not installed");
+
+    // 2. GitHub (gh) — including explicit token-stripping verification
+    let gh_sample = "\
+github.com
+  ✓ Logged in to github.com account octocat (keyring)
+  - Active account: true
+  - Git operations protocol: https
+  - Token: gho_SUPERSECRETTOKEN999999999999
+  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'
+";
+    let gh_ok = parse_gh_auth_status(true, gh_sample);
+    assert_eq!(gh_ok.id, "github");
+    assert_eq!(gh_ok.label, "GitHub (gh)");
+    assert_eq!(gh_ok.status, AuthProviderStatus::Fresh);
+    assert_eq!(gh_ok.profile, "octocat");
+    assert_eq!(gh_ok.profiles, vec!["octocat"]);
+    assert_auth_summary_omits_markers(&gh_ok, &["gho_", "SUPERSECRETTOKEN", "Token:"]);
+
+    let gh_multi = "\
+github.com
+  ✓ Logged in to github.com account work-bot (keyring)
+  - Active account: false
+  - Token: ghp_LEAKED_WORK_TOKEN
+  ✓ Logged in to github.com account personal-dev (keyring)
+  - Active account: true
+  - Token: gho_LEAKED_PERSONAL_TOKEN
+";
+    let gh_multi_ok = parse_gh_auth_status(true, gh_multi);
+    assert_eq!(gh_multi_ok.status, AuthProviderStatus::Fresh);
+    assert_eq!(gh_multi_ok.profile, "personal-dev");
+    assert_eq!(gh_multi_ok.profiles, vec!["work-bot", "personal-dev"]);
+    assert_auth_summary_omits_markers(
+        &gh_multi_ok,
+        &["ghp_", "gho_", "LEAKED_WORK", "LEAKED_PERSONAL"],
+    );
+
+    let gh_legacy = parse_gh_auth_status(true, "  ✓ Logged in to github.com as legacy-user\n");
+    assert_eq!(gh_legacy.status, AuthProviderStatus::Fresh);
+    assert_eq!(gh_legacy.profile, "legacy-user");
+
+    let gh_out = parse_gh_auth_status(false, "You are not logged into any GitHub hosts.\n");
+    assert_eq!(gh_out.status, AuthProviderStatus::NeedsLogin);
+    assert_eq!(gh_out.profile, "not signed in");
+
+    let gh_missing = parse_gh_auth_status(false, "not installed");
+    assert_eq!(gh_missing.status, AuthProviderStatus::NeedsLogin);
+    assert_eq!(gh_missing.profile, "not installed");
+
+    // 3. Tailscale — Running, Starting, NeedsLogin, Stopped, malformed, missing, zero key leakage
+    let ts_running = json!({
+        "BackendState": "Running",
+        "AuthURL": "https://login.tailscale.com/a/secret-auth-url",
+        "Self": {
+            "HostName": "mbp",
+            "PublicKey": "nodekey:deadbeef1234567890",
+            "NodeKey": "nodekey:cafebabe99999999"
+        },
+        "CurrentTailnet": {
+            "Name": "dev.ts.net"
+        }
+    })
+    .to_string();
+    let ts_ok = parse_tailscale_auth_status(true, &ts_running);
+    assert_eq!(ts_ok.id, "tailscale");
+    assert_eq!(ts_ok.label, "Tailscale");
+    assert_eq!(ts_ok.status, AuthProviderStatus::Fresh);
+    assert_eq!(ts_ok.profile, "mbp · dev.ts.net");
+    assert_eq!(ts_ok.profiles, vec!["mbp · dev.ts.net"]);
+    assert_auth_summary_omits_markers(
+        &ts_ok,
+        &[
+            "nodekey:",
+            "deadbeef",
+            "cafebabe",
+            "secret-auth-url",
+            "AuthURL",
+        ],
+    );
+
+    let ts_host_only = json!({
+        "BackendState": "Running",
+        "Self": { "HostName": "studio" }
+    })
+    .to_string();
+    let ts_host = parse_tailscale_auth_status(true, &ts_host_only);
+    assert_eq!(ts_host.status, AuthProviderStatus::Fresh);
+    assert_eq!(ts_host.profile, "studio");
+
+    let ts_starting = json!({
+        "BackendState": "Starting",
+        "Self": { "HostName": "mbp" }
+    })
+    .to_string();
+    let ts_exp = parse_tailscale_auth_status(true, &ts_starting);
+    assert_eq!(ts_exp.status, AuthProviderStatus::Expiring);
+    assert_eq!(ts_exp.profile, "mbp");
+
+    let ts_needs_login = json!({ "BackendState": "NeedsLogin" }).to_string();
+    assert_eq!(
+        parse_tailscale_auth_status(true, &ts_needs_login).status,
+        AuthProviderStatus::NeedsLogin
+    );
+
+    let ts_stopped = json!({ "BackendState": "Stopped" }).to_string();
+    assert_eq!(
+        parse_tailscale_auth_status(true, &ts_stopped).status,
+        AuthProviderStatus::NeedsLogin
+    );
+
+    assert_eq!(
+        parse_tailscale_auth_status(true, "{not valid json").status,
+        AuthProviderStatus::NeedsLogin
+    );
+    assert_eq!(
+        parse_tailscale_auth_status(false, "").status,
+        AuthProviderStatus::NeedsLogin
+    );
+    let ts_missing = parse_tailscale_auth_status(false, "not installed");
+    assert_eq!(ts_missing.status, AuthProviderStatus::NeedsLogin);
+    assert_eq!(ts_missing.profile, "not installed");
+}
+
+#[test]
+fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
+    let cli = vec![
+        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
+        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
+        parse_tailscale_auth_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
+        ),
+    ];
+
+    // Empty authd preserves all 3 CLI providers cleanly.
+    let cli_only = merge_auth_providers(&cli, &[]);
+    assert_eq!(cli_only.len(), 3);
+    assert_eq!(cli_only[0].id, "gemini");
+    assert_eq!(cli_only[1].id, "github");
+    assert_eq!(cli_only[2].id, "tailscale");
+
+    // authd with alias IDs ("gh", "agy") + extra provider ("claude") overrides without duplicates.
+    let now_ms = 1_700_000_000_000u64;
+    let authd_json = json!({
+        "enabled_providers": ["gh", "agy", "claude"],
+        "profiles": [
+            {
+                "provider": "gh",
+                "profile": "work-org",
+                "status": "fresh",
+                "tier": "tier1_instant",
+                "is_active": true,
+                "expires_at_unix_ms": now_ms + 3_600_000
+            },
+            {
+                "provider": "agy",
+                "profile": "team-gemini",
+                "status": "expiring",
+                "tier": "tier2_resume",
+                "is_active": true,
+                "expires_at_unix_ms": now_ms + 600_000
+            },
+            {
+                "provider": "claude",
+                "profile": "personal",
+                "status": "fresh",
+                "tier": "tier2_resume",
+                "is_active": true,
+                "expires_at_unix_ms": now_ms + 7_200_000
+            }
+        ]
+    });
+    let authd = map_auth_list_to_providers(authd_json.as_object().ok_or("obj")?, now_ms);
+    let merged = merge_auth_providers(&cli, &authd);
+    assert_eq!(merged.len(), 4);
+    assert_eq!(merged[0].id, "agy");
+    assert_eq!(merged[0].profile, "team-gemini");
+    assert_eq!(merged[0].status, AuthProviderStatus::Expiring);
+    assert_eq!(merged[1].id, "gh");
+    assert_eq!(merged[1].profile, "work-org");
+    assert_eq!(merged[2].id, "tailscale");
+    assert_eq!(merged[2].profile, "mbp");
+    assert_eq!(merged[3].id, "claude");
+    Ok(())
+}
+
+#[test]
+fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> TestResult {
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(100),
+        target,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+
+    // Initial live state has zero fake providers.
+    assert!(rt.shell().top_bar().auth_providers.is_empty());
+
+    // Probed CLI auth providers populate Top Bar (3/3) and Cmd+U Fleet Auth popover.
+    let cli_all_fresh = vec![
+        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
+        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
+        parse_tailscale_auth_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"mbp"},"CurrentTailnet":{"Name":"dev.ts.net"}}"#,
+        ),
+    ];
+    rt.apply_cli_auth_providers(cli_all_fresh);
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
+    assert_eq!(
+        rt.shell().top_bar().auth_summary_status(),
+        AuthProviderStatus::Fresh
+    );
+
+    rt.shell_mut().top_bar_mut().toggle_auth_popover();
+    let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let text = all_scene_text(&scene);
+    assert_no_placeholders("live cli fleet auth popover", &text);
+    assert!(text.contains("3/3"));
+    assert!(text.contains("FLEET AUTH · 3/3 FRESH"));
+    assert!(text.contains("Gemini (agy)"));
+    assert!(text.contains("GitHub (gh)"));
+    assert!(text.contains("Tailscale"));
+    assert!(text.contains("dev@example.com"));
+
+    // Empty owo-authd auth.list MUST NOT wipe out CLI-probed providers.
+    let empty_auth = json!({ "enabled_providers": [], "profiles": [] });
+    rt.apply_auth_list(empty_auth.as_object().ok_or("obj")?);
+    assert_eq!(rt.shell().top_bar().auth_providers.len(), 3);
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
+
+    // authd providers merge without duplicating GitHub, and disappear cleanly if authd goes offline.
+    let now_ms = 1_700_000_000_000u64;
+    let authd_with_gh_and_claude = json!({
+        "enabled_providers": ["gh", "claude"],
+        "profiles": [
+            {
+                "provider": "gh",
+                "profile": "work-gh",
+                "status": "fresh",
+                "tier": "tier1_instant",
+                "is_active": true,
+                "expires_at_unix_ms": now_ms + 3_600_000
+            },
+            {
+                "provider": "claude",
+                "profile": "team",
+                "status": "fresh",
+                "tier": "tier2_resume",
+                "is_active": true,
+                "expires_at_unix_ms": now_ms + 3_600_000
+            }
+        ]
+    });
+    rt.apply_auth_list(authd_with_gh_and_claude.as_object().ok_or("obj")?);
+    assert_eq!(rt.shell().top_bar().auth_providers.len(), 4);
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (4, 4));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .auth_providers
+        .iter()
+        .any(|p| p.id == "gh" && p.profile == "work-gh"));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .auth_providers
+        .iter()
+        .any(|p| p.id == "claude" && p.profile == "team"));
+
+    // Offline owo-authd in service.health drops authd-only providers while keeping CLI providers.
+    let offline_health = json!({
+        "services": [{ "service_id": "auth", "online": false }]
+    });
+    let (auth_on, _, _) = rt.apply_service_health(offline_health.as_object().ok_or("obj")?, true);
+    assert!(!auth_on);
+    assert_eq!(rt.shell().top_bar().auth_providers.len(), 3);
+    assert!(rt
+        .shell()
+        .top_bar()
+        .auth_providers
+        .iter()
+        .all(|p| p.id != "claude"));
+
+    // One provider needing login flips aggregate status to NeedsLogin and 2/3 readout.
+    let cli_degraded = vec![
+        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
+        parse_gh_auth_status(false, "not logged in"),
+        parse_tailscale_auth_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
+        ),
+    ];
+    rt.apply_cli_auth_providers(cli_degraded);
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (2, 3));
+    assert_eq!(
+        rt.shell().top_bar().auth_summary_status(),
+        AuthProviderStatus::NeedsLogin
+    );
     Ok(())
 }
