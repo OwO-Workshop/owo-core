@@ -3,7 +3,8 @@
 //! for both headless (`--headless`, `--headless-capture`) and windowed (`--window`) execution
 //! (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use std::thread;
 use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::{CaptureModal, CapturePopover, HeadlessCaptureState};
+use owo_mux::live_data::{resolve_release_current_binary, BinaryWatch};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::RenderError;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
@@ -166,6 +168,7 @@ Options:
 #[cfg(target_os = "macos")]
 mod macos_window {
     use std::ffi::{c_char, c_void, CStr, CString};
+    use std::path::PathBuf;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -178,14 +181,22 @@ mod macos_window {
         compute_frame_demand, FrameAction, WindowOcclusionState, PROMOTION_MAX_HZ,
         STANDARD_REFRESH_HZ,
     };
+    use owo_mux::live_data::BinaryWatch;
     use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
     use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
         RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
     };
     use owo_mux::runtime_bridge::MuxRuntime;
-    use owo_mux::shell::{terminal_grid_for_viewport, WindowSurfaceSeam};
+    use owo_mux::shell::{terminal_grid_for_viewport, RefreshRequest, WindowSurfaceSeam};
     use serde_json::Map;
+
+    /// Reason the live macOS AppKit window event loop exited.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WindowExit {
+        Quit,
+        ReloadBinary(PathBuf),
+    }
 
     const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
     const NS_WINDOW_STYLE_TITLED: usize = 1 << 0;
@@ -942,6 +953,8 @@ mod macos_window {
         shutdown: Arc<AtomicBool>,
         started_at: Instant,
         dirty: bool,
+        binary_watch: BinaryWatch,
+        reload_target: Option<PathBuf>,
     }
 
     static ACTIVE_MUX_UI: OnceLock<Mutex<Option<ActiveWindowUi>>> = OnceLock::new();
@@ -1008,6 +1021,44 @@ mod macos_window {
         }
     }
 
+    fn apply_pending_refresh_request(
+        binary_watch: &BinaryWatch,
+        reload_target: &mut Option<PathBuf>,
+        dirty: &mut bool,
+        rt: &mut MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> bool {
+        let Some(req) = rt.take_pending_refresh_request() else {
+            return false;
+        };
+        let target = match req {
+            RefreshRequest::ForceBinaryReload => binary_watch.force_reload_target(),
+            RefreshRequest::LiveRefresh => binary_watch.updated_binary_path(),
+        };
+        if let Some(path) = target {
+            *reload_target = Some(path);
+            return true;
+        }
+        if req == RefreshRequest::ForceBinaryReload {
+            eprintln!("owo-mux hot-reload skipped: no executable binary found on disk");
+            return false;
+        }
+        if req == RefreshRequest::LiveRefresh {
+            let (cols, rows) =
+                terminal_grid_for_viewport(logical_w, logical_h, rt.shell().right_panel().is_open);
+            let cur_cols = rt.shell().terminal().screen().cols();
+            let cur_rows = rt.shell().terminal().screen().rows();
+            if cols != cur_cols || rows != cur_rows {
+                if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                    eprintln!("owo-mux refresh resize warning: {err}");
+                }
+            }
+            *dirty = true;
+        }
+        false
+    }
+
     fn dispatch_ui_events(events: Vec<InjectEvent>, render_now: bool) {
         if events.is_empty() {
             return;
@@ -1015,6 +1066,7 @@ mod macos_window {
         let Some(slot) = ACTIVE_MUX_UI.get() else {
             return;
         };
+        let mut reload_triggered = false;
         if let Ok(mut guard) = slot.lock() {
             if let Some(ref mut ui) = *guard {
                 let (w, h) = ui.surface.logical_size();
@@ -1035,16 +1087,29 @@ mod macos_window {
                             eprintln!("owo-mux panel-toggle resize warning: {err}");
                         }
                     }
-                    if render_now {
-                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                            eprintln!("owo-mux ui render warning: {err}");
+                    reload_triggered = apply_pending_refresh_request(
+                        &ui.binary_watch,
+                        &mut ui.reload_target,
+                        &mut ui.dirty,
+                        &mut rt,
+                        w,
+                        h,
+                    );
+                    if !reload_triggered {
+                        if render_now {
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux ui render warning: {err}");
+                            }
+                            ui.dirty = false;
+                        } else {
+                            ui.dirty = true;
                         }
-                        ui.dirty = false;
-                    } else {
-                        ui.dirty = true;
                     }
                 }
             }
+        }
+        if reload_triggered {
+            request_window_shutdown();
         }
     }
 
@@ -1880,69 +1945,86 @@ mod macos_window {
             request_window_shutdown();
             return;
         }
+        let mut reload_triggered = false;
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let resized = ui.surface.sync_bounds_and_scale();
                     let occ = ui.surface.query_occlusion();
+                    let (w, h) = ui.surface.logical_size();
                     let now_ns =
                         u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        let now_ms = now_ns / 1_000_000;
-                        if rt.shell_mut().poll_pending_chords(now_ms) {
-                            ui.dirty = true;
-                        }
-                        let fast_motion = rt.shell_mut().tick_animations(now_ms);
-                        if rt.shell_mut().take_animation_dirty() {
-                            ui.dirty = true;
-                        }
-                        if resized {
-                            ui.display_hz = ui.surface.query_display_max_hz();
-                            rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                            let (w, h) = ui.surface.logical_size();
-                            let (cols, rows) =
-                                terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
-                            if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                                eprintln!("owo-mux tick resize warning: {err}");
-                            }
-                            ui.dirty = true;
-                        }
-                        if let Ok(bytes_read) = rt.poll_active_terminal() {
-                            if bytes_read > 0 {
+                        reload_triggered = apply_pending_refresh_request(
+                            &ui.binary_watch,
+                            &mut ui.reload_target,
+                            &mut ui.dirty,
+                            &mut rt,
+                            w,
+                            h,
+                        );
+                        if !reload_triggered {
+                            let now_ms = now_ns / 1_000_000;
+                            if rt.shell_mut().poll_pending_chords(now_ms) {
                                 ui.dirty = true;
                             }
-                        }
-                        if rt.poll_live_data() {
-                            ui.dirty = true;
-                        }
-                        rt.pacer_mut()
-                            .set_occluded(occ == WindowOcclusionState::Occluded);
-                        let demand = compute_frame_demand(
-                            rt.display_mode(),
-                            ui.display_hz,
-                            rt.shell().reduce_motion(),
-                            rt.minigame_active(),
-                            fast_motion,
-                            rt.shell().has_blinking_status_pip(),
-                            ui.dirty,
-                        );
-                        let should_render = ui.dirty
-                            || matches!(
-                                rt.pacer_mut().poll_frame(now_ns, demand),
-                                FrameAction::RenderNow { .. }
-                            );
-                        if should_render && occ != WindowOcclusionState::Occluded {
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux tick render warning: {err}");
+                            let fast_motion = rt.shell_mut().tick_animations(now_ms);
+                            if rt.shell_mut().take_animation_dirty() {
+                                ui.dirty = true;
                             }
-                            ui.dirty = false;
-                            let done_ns = u64::try_from(ui.started_at.elapsed().as_nanos())
-                                .unwrap_or(u64::MAX);
-                            let _ = rt.pacer_mut().finish_frame(done_ns);
+                            if resized {
+                                ui.display_hz = ui.surface.query_display_max_hz();
+                                rt.pacer_mut().set_display_max_hz(ui.display_hz);
+                                let (cols, rows) = terminal_grid_for_viewport(
+                                    w,
+                                    h,
+                                    rt.shell().right_panel().is_open,
+                                );
+                                if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                                    eprintln!("owo-mux tick resize warning: {err}");
+                                }
+                                ui.dirty = true;
+                            }
+                            if let Ok(bytes_read) = rt.poll_active_terminal() {
+                                if bytes_read > 0 {
+                                    ui.dirty = true;
+                                }
+                            }
+                            if rt.poll_live_data() {
+                                ui.dirty = true;
+                            }
+                            rt.pacer_mut()
+                                .set_occluded(occ == WindowOcclusionState::Occluded);
+                            let demand = compute_frame_demand(
+                                rt.display_mode(),
+                                ui.display_hz,
+                                rt.shell().reduce_motion(),
+                                rt.minigame_active(),
+                                fast_motion,
+                                rt.shell().has_blinking_status_pip(),
+                                ui.dirty,
+                            );
+                            let should_render = ui.dirty
+                                || matches!(
+                                    rt.pacer_mut().poll_frame(now_ns, demand),
+                                    FrameAction::RenderNow { .. }
+                                );
+                            if should_render && occ != WindowOcclusionState::Occluded {
+                                if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                    eprintln!("owo-mux tick render warning: {err}");
+                                }
+                                ui.dirty = false;
+                                let done_ns = u64::try_from(ui.started_at.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX);
+                                let _ = rt.pacer_mut().finish_frame(done_ns);
+                            }
                         }
                     }
                 }
             }
+        }
+        if reload_triggered {
+            request_window_shutdown();
         }
     }
 
@@ -2102,7 +2184,8 @@ mod macos_window {
     pub fn run_live_appkit_window(
         runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
         shutdown: Arc<AtomicBool>,
-    ) -> Result<(), RenderError> {
+        binary_watch: BinaryWatch,
+    ) -> Result<WindowExit, RenderError> {
         let _pool = AutoreleasePool::push();
         let app_cls = get_class(c"NSApplication")?;
         let sel_shared = get_sel(c"sharedApplication")?;
@@ -2453,6 +2536,8 @@ mod macos_window {
                 shutdown: Arc::clone(&shutdown),
                 started_at: Instant::now(),
                 dirty: true,
+                binary_watch,
+                reload_target: None,
             });
         }
 
@@ -2472,14 +2557,16 @@ mod macos_window {
         }
 
         shutdown.store(true, Ordering::Release);
+        let mut reload_target = None;
         if let Ok(mut guard) = slot.lock() {
             if let Some(ui) = guard.take() {
                 if ui.timer_ptr == 0 {
                     _delegate_guard.timer = None;
                 }
+                reload_target = ui.reload_target;
             }
         }
-        Ok(())
+        Ok(reload_target.map_or(WindowExit::Quit, WindowExit::ReloadBinary))
     }
 }
 
@@ -2516,8 +2603,24 @@ fn build_capture_runtime<C: Clock>(
     Ok(rt)
 }
 
+#[cfg(unix)]
+fn exec_replacement_binary(target: &Path, raw_args: &[OsString]) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+
+    let err = std::process::Command::new(target).args(raw_args).exec();
+    eprintln!(
+        "owo-mux hot-reload exec '{}' failed: {err}",
+        target.display()
+    );
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
     let opts = match parse_args(&args) {
         Ok(o) => o,
         Err(msg) => {
@@ -2665,13 +2768,25 @@ fn main() -> ExitCode {
                         })
                         .ok()
                 });
-            let res = macos_window::run_live_appkit_window(rt_arc, Arc::clone(&shutdown));
+            let binary_watch = BinaryWatch::capture(
+                std::env::current_exe().ok(),
+                resolve_release_current_binary(opts.owo_home.as_deref()),
+            );
+            let res = macos_window::run_live_appkit_window(
+                Arc::clone(&rt_arc),
+                Arc::clone(&shutdown),
+                binary_watch,
+            );
             shutdown.store(true, Ordering::Release);
             if let Some(h) = worker {
                 let _ = h.join();
             }
+            drop(rt_arc);
             return match res {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(macos_window::WindowExit::Quit) => ExitCode::SUCCESS,
+                Ok(macos_window::WindowExit::ReloadBinary(target)) => {
+                    exec_replacement_binary(&target, &raw_args)
+                }
                 Err(err) => {
                     eprintln!("owo-mux window error: {err}");
                     ExitCode::FAILURE

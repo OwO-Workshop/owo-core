@@ -14,14 +14,16 @@ use owo_mux::live_data::{
     map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
     map_speak_dictations, merge_auth_providers, parse_agy_auth_status, parse_gh_auth_status,
     parse_gh_issues_json, parse_git_status_short, parse_tailscale_auth_status, read_file_preview,
-    sample_cpu_cores, sample_memory, sample_volumes, scan_workspace_files, workspace_name_from_cwd,
+    resolve_release_current_binary, sample_cpu_cores, sample_memory, sample_volumes,
+    scan_workspace_files, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
+    LiveDataProbes, LiveDataUpdate,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::MuxRuntime;
-use owo_mux::shell::{BoringShell, PtyShellAction};
+use owo_mux::shell::{BoringShell, PtyShellAction, RefreshRequest};
 use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary};
 use serde_json::{json, Map, Value};
 
@@ -981,5 +983,624 @@ fn ticket_114_live_optional_folders_group_creation_and_empty_folder_auto_dissolv
     assert_eq!(rail.sessions().len(), 1);
     assert_eq!(rail.sessions()[0].id, third_id);
     assert_eq!(rail.sessions()[0].folder_id(), None);
+    Ok(())
+}
+
+#[test]
+fn ticket_109_cmd_r_and_keycap_r_queue_live_refresh_pty_resize_and_reconnect() -> TestResult {
+    use std::os::unix::net::UnixStream;
+
+    let dir = make_temp_dir("owo-109-cmd-r")?;
+    let mut shell = BoringShell::with_v16_live_workspace(Some(dir.clone()), Some("macbook".into()));
+    let clock = ManualClock::new(1_000);
+    assert_eq!(shell.take_refresh_request(), None);
+    let _ = shell.take_pty_actions();
+
+    // 1. Plain Cmd+R on a detached live session queues LiveRefresh, ResizeSession, and ReconnectActive.
+    let batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "r".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Map::new(),
+    };
+    let out = shell.inject_batch(&batch, &clock)?;
+    assert_eq!(
+        out.dispatched.first().map(|d| d.action.as_str()),
+        Some("chord:cmd+r->refresh")
+    );
+    assert_eq!(
+        shell.take_refresh_request(),
+        Some(RefreshRequest::LiveRefresh)
+    );
+    assert_eq!(shell.take_refresh_request(), None);
+    let actions = shell.take_pty_actions();
+    let active_sid = shell.left_rail().active_session_id().to_owned();
+    let expected_cols = shell.terminal().screen().cols();
+    let expected_rows = shell.terminal().screen().rows();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::ResizeSession { session_id, cols, rows }
+                if session_id == &active_sid && *cols == expected_cols && *rows == expected_rows
+        )),
+        "Cmd+R must queue PtyShellAction::ResizeSession; got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::ReconnectActive { session_id } if session_id == &active_sid
+        )),
+        "Cmd+R on detached live terminal must queue ReconnectActive; got {actions:?}"
+    );
+
+    // 2. When PTY is attached, clicking keycap_r queues LiveRefresh + ResizeSession without ReconnectActive.
+    let (local_stream, _peer_stream) = UnixStream::pair()?;
+    shell.attach_active_pty_stream(local_stream)?;
+    let (_, rects) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_500)?;
+    let keycap_r = rects
+        .iter()
+        .find(|r| r.id == "keycap_r")
+        .ok_or("missing keycap_r rect")?;
+    let click_batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: keycap_r.x + keycap_r.width * 0.5,
+            y: keycap_r.y + keycap_r.height * 0.5,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }],
+        extra: Map::new(),
+    };
+    let click_out = shell.inject_batch(&click_batch, &clock)?;
+    assert_eq!(
+        click_out.dispatched.first().map(|d| d.action.as_str()),
+        Some("chord:cmd+r->refresh")
+    );
+    assert_eq!(
+        shell.take_refresh_request(),
+        Some(RefreshRequest::LiveRefresh)
+    );
+    let attached_actions = shell.take_pty_actions();
+    assert!(
+        attached_actions
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::ResizeSession { .. })),
+        "clicking keycap_r must queue ResizeSession; got {attached_actions:?}"
+    );
+    assert!(
+        !attached_actions
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+        "clicking keycap_r on attached PTY must NOT queue ReconnectActive; got {attached_actions:?}"
+    );
+
+    // 3. Cmd+Shift+R queues unconditional ForceBinaryReload.
+    let shift_batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "r".into(),
+            modifiers: vec!["cmd".into(), "shift".into()],
+            count: 1,
+        }],
+        extra: Map::new(),
+    };
+    let shift_out = shell.inject_batch(&shift_batch, &clock)?;
+    assert_eq!(
+        shift_out.dispatched.first().map(|d| d.action.as_str()),
+        Some("chord:cmd+shift+r->reload")
+    );
+    assert_eq!(
+        shell.take_refresh_request(),
+        Some(RefreshRequest::ForceBinaryReload)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_waiting_30s(
+) -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = make_temp_dir("owo-109-poller")?;
+    let metrics_calls = Arc::new(AtomicUsize::new(0));
+    let files_calls = Arc::new(AtomicUsize::new(0));
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let issues_calls = Arc::new(AtomicUsize::new(0));
+
+    let m = Arc::clone(&metrics_calls);
+    let f = Arc::clone(&files_calls);
+    let a = Arc::clone(&auth_calls);
+    let i = Arc::clone(&issues_calls);
+
+    let poller = LiveDataPoller::spawn_with_probes(
+        dir.clone(),
+        LiveDataProbes {
+            sample_metrics: Box::new(move || {
+                m.fetch_add(1, Ordering::SeqCst);
+                (None, None, None)
+            }),
+            scan_files: Box::new(move |_cwd| {
+                f.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }),
+            probe_auth: Box::new(move || {
+                a.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }),
+            fetch_issues: Box::new(move |_cwd| {
+                i.fetch_add(1, Ordering::SeqCst);
+                IssuesRefresh {
+                    tickets: Vec::new(),
+                    empty_message: String::new(),
+                }
+            }),
+        },
+    );
+
+    // Wait for initial boot cycle to complete across all 4 probes.
+    let boot_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < boot_deadline {
+        if metrics_calls.load(Ordering::SeqCst) >= 1
+            && files_calls.load(Ordering::SeqCst) >= 1
+            && auth_calls.load(Ordering::SeqCst) >= 1
+            && issues_calls.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = poller.drain_updates();
+    assert_eq!(metrics_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(files_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(issues_calls.load(Ordering::SeqCst), 1);
+
+    // Trigger immediate refresh: all 4 probes (including 30s auth & issues) must fire in <2s!
+    let t0 = Instant::now();
+    poller.trigger_refresh();
+    let mut saw_metrics = false;
+    let mut saw_files = false;
+    let mut saw_auth = false;
+    let mut saw_issues = false;
+    let refresh_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < refresh_deadline {
+        for upd in poller.drain_updates() {
+            match upd {
+                LiveDataUpdate::SystemMetrics { .. } => saw_metrics = true,
+                LiveDataUpdate::WorkspaceFiles { .. } => saw_files = true,
+                LiveDataUpdate::CliAuthProviders(_) => saw_auth = true,
+                LiveDataUpdate::GithubIssues { .. } => saw_issues = true,
+            }
+        }
+        if saw_metrics && saw_files && saw_auth && saw_issues {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        saw_metrics && saw_files && saw_auth && saw_issues,
+        "trigger_refresh must immediately re-emit all 4 live updates (got metrics={saw_metrics}, files={saw_files}, auth={saw_auth}, issues={saw_issues} in {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "trigger_refresh must not wait 30s interval; took {elapsed:?}"
+    );
+    drop(poller);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active_session(
+) -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = make_temp_dir("owo-109-runtime")?;
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(2_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        Some(dir.clone()),
+    )?;
+
+    let issues_calls = Arc::new(AtomicUsize::new(0));
+    let ic = Arc::clone(&issues_calls);
+    rt.start_live_poller_with_probes(LiveDataProbes {
+        sample_metrics: Box::new(|| (None, None, None)),
+        scan_files: Box::new(|_| Vec::new()),
+        probe_auth: Box::new(Vec::new),
+        fetch_issues: Box::new(move |_| {
+            ic.fetch_add(1, Ordering::SeqCst);
+            IssuesRefresh {
+                tickets: Vec::new(),
+                empty_message: String::new(),
+            }
+        }),
+    });
+
+    let boot_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < boot_deadline && issues_calls.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = rt.poll_live_data();
+    assert_eq!(issues_calls.load(Ordering::SeqCst), 1);
+    assert!(!rt.take_owod_refresh_requested());
+
+    // Inject Cmd+R through MuxRuntime: must wake LiveDataPoller + set owod refresh + expose request.
+    let batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "r".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&batch)?;
+    assert!(
+        rt.take_owod_refresh_requested(),
+        "Cmd+R must request immediate owod service.health/auth.list/ptyd.session_list sync"
+    );
+    assert!(!rt.take_owod_refresh_requested());
+    assert_eq!(
+        rt.take_pending_refresh_request(),
+        Some(RefreshRequest::LiveRefresh)
+    );
+
+    let wake_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wake_deadline && issues_calls.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        issues_calls.load(Ordering::SeqCst) >= 2,
+        "Cmd+R via MuxRuntime must immediately wake LiveDataPoller"
+    );
+
+    // Verify ptyd session_list refresh preserves the currently selected session rather than snapping to index 0.
+    let ptyd_payload = json!({
+        "sessions": [
+            { "session_id": "s-1", "title": "first", "cwd": dir.to_string_lossy(), "live": true },
+            { "session_id": "s-2", "title": "second", "cwd": dir.to_string_lossy(), "live": true }
+        ]
+    });
+    let obj = ptyd_payload.as_object().ok_or("expected json object")?;
+    assert!(rt.apply_live_ptyd_sessions(obj));
+    assert!(rt.shell_mut().left_rail_mut().select_session("s-2"));
+    assert_eq!(rt.shell().left_rail().active_session_id(), "s-2");
+    assert!(rt.apply_live_ptyd_sessions(obj));
+    assert_eq!(
+        rt.shell().left_rail().active_session_id(),
+        "s-2",
+        "ptyd session_list refresh must preserve the active session selection"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_109_binary_watch_detects_atomic_mv_symlink_swap_and_force_reload() -> TestResult {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = make_temp_dir("owo-109-binwatch")?;
+    let bin_path = dir.join("owo-mux");
+    fs::write(&bin_path, b"v1")?;
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))?;
+
+    // 1. Unchanged executable reports no update, but force_reload_target returns it.
+    let watch = BinaryWatch::capture(Some(bin_path.clone()), None);
+    assert_eq!(watch.updated_binary_path(), None);
+    assert_eq!(watch.force_reload_target(), Some(bin_path.clone()));
+
+    // 2. Atomic replacement via write + rename changes inode -> detected immediately.
+    let staged = dir.join("owo-mux.staged");
+    fs::write(&staged, b"v2-atomic")?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&staged, &bin_path)?;
+    assert_eq!(
+        watch.updated_binary_path(),
+        Some(bin_path.clone()),
+        "atomic mv replacement must be detected via inode/mtime change"
+    );
+
+    // 3. Non-executable file on disk is ignored safely (never exec a non-executable artifact).
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o644))?;
+    assert_eq!(watch.updated_binary_path(), None);
+    assert_eq!(watch.force_reload_target(), None);
+
+    // 4. Release-channel symlink swap (`global/releases/current -> rev2`) is detected even when
+    //    `current_exe` still points at `rev1`.
+    let rel_root = dir.join("global").join("releases");
+    let rev1 = rel_root.join("rev1");
+    let rev2 = rel_root.join("rev2");
+    fs::create_dir_all(&rev1)?;
+    fs::create_dir_all(&rev2)?;
+    let rev1_bin = rev1.join("owo-mux");
+    let rev2_bin = rev2.join("owo-mux");
+    fs::write(&rev1_bin, b"release-1")?;
+    fs::write(&rev2_bin, b"release-2")?;
+    fs::set_permissions(&rev1_bin, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&rev2_bin, fs::Permissions::from_mode(0o755))?;
+
+    let current_link = rel_root.join("current");
+    symlink(&rev1, &current_link)?;
+    let resolved_channel = resolve_release_current_binary(Some(&dir))
+        .ok_or("expected resolved release current binary")?;
+    assert_eq!(resolved_channel, current_link.join("owo-mux"));
+
+    let rel_watch = BinaryWatch::capture(Some(rev1_bin.clone()), Some(resolved_channel.clone()));
+    assert_eq!(rel_watch.updated_binary_path(), None);
+
+    let next_link = rel_root.join("current.next");
+    symlink(&rev2, &next_link)?;
+    fs::rename(&next_link, &current_link)?;
+    assert_eq!(
+        rel_watch.updated_binary_path(),
+        Some(resolved_channel.clone()),
+        "release symlink flip must trigger reload of current channel binary"
+    );
+    assert_eq!(rel_watch.force_reload_target(), Some(resolved_channel));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwinch_bounce(
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use owo_ctl::{
+        read_frame, write_frame, Envelope, HelloResult, HelloSnapshot, ThemePreset,
+        MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+
+    let dir = make_temp_dir("owo-109-owod")?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let sock = dir.join("owod.sock");
+    let listener = UnixListener::bind(&sock)?;
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+
+    let seen_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_resizes: Arc<Mutex<Vec<(u16, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hub_stop = Arc::new(AtomicBool::new(false));
+    let hub_calls = Arc::clone(&seen_calls);
+    let hub_resizes = Arc::clone(&seen_resizes);
+    let hub_stop_clone = Arc::clone(&hub_stop);
+
+    let hub_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if hub_stop_clone.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+        while !hub_stop_clone.load(Ordering::Acquire) {
+            let env = match read_frame(&mut conn, MAX_FRAME_BYTES) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if let Envelope::Req { id, method, params } = env {
+                let mut result = Map::new();
+                match method.as_str() {
+                    "hello" => {
+                        let hr = HelloResult {
+                            protocol: PROTOCOL_NAME.into(),
+                            negotiated_protocol_version: PROTOCOL_VERSION,
+                            server_protocol_version: PROTOCOL_VERSION,
+                            server_min_protocol_version: MIN_PROTOCOL_VERSION,
+                            protocol_compat: None,
+                            daemon_version: "2.0.0-test".into(),
+                            session_id: "ses_0123456789abcdef".into(),
+                            max_frame_bytes: MAX_FRAME_BYTES as u32,
+                            ping_interval_ms: 15_000,
+                            idle_timeout_ms: 60_000,
+                            capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                            snapshot: HelloSnapshot {
+                                theme_preset: ThemePreset::OwoBrass,
+                                config_rev: 1,
+                            },
+                            features: vec!["scm_rights".into()],
+                            client_id: Some("mux-test".into()),
+                            hub_epoch: Some(1),
+                        };
+                        if let Ok(Value::Object(m)) = serde_json::to_value(hr) {
+                            result = m;
+                        }
+                    }
+                    "config.get" => {
+                        result.insert("config".into(), json!({}));
+                    }
+                    "service.health" => {
+                        if let Ok(mut g) = hub_calls.lock() {
+                            g.push("service.health".into());
+                        }
+                        result.insert(
+                            "services".into(),
+                            json!([
+                                { "service_id": "auth", "online": true },
+                                { "service_id": "ptyd", "online": true }
+                            ]),
+                        );
+                    }
+                    "service.call" => {
+                        let svc = params
+                            .get("service_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let act = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if let Ok(mut g) = hub_calls.lock() {
+                            g.push(format!("{svc}.{act}"));
+                        }
+                        if svc == "ptyd" && act == "session_list" {
+                            result.insert(
+                                "sessions".into(),
+                                json!([{ "session_id": "local-1", "title": "zsh", "live": true }]),
+                            );
+                        } else if svc == "ptyd" && act == "session_resize" {
+                            if let Some(args) = params.get("arguments").and_then(Value::as_object) {
+                                let c =
+                                    args.get("cols").and_then(Value::as_u64).unwrap_or(0) as u16;
+                                let r =
+                                    args.get("rows").and_then(Value::as_u64).unwrap_or(0) as u16;
+                                if let Ok(mut g) = hub_resizes.lock() {
+                                    g.push((c, r));
+                                }
+                            }
+                        } else if svc == "auth" && act == "list" {
+                            result.insert("providers".into(), json!([]));
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = write_frame(&mut conn, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES);
+            }
+        }
+    });
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt_raw = MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        Some(dir.clone()),
+    )?;
+    // Pre-attach a local socketpair so `run_owod_mux_loop` sees an already-attached live PTY.
+    let (local_pty, _peer_pty) = UnixStream::pair()?;
+    rt_raw.attach_live_pty_for_session("local-1", "local-1".into(), local_pty)?;
+    let (expected_cols, expected_rows) = {
+        let scr = rt_raw.shell().terminal().screen();
+        (scr.cols(), scr.rows())
+    };
+    let rt = Arc::new(Mutex::new(rt_raw));
+
+    let mux_stop = Arc::new(AtomicBool::new(false));
+    let mux_rt = Arc::clone(&rt);
+    let mux_stop_clone = Arc::clone(&mux_stop);
+    let mux_sock = sock.clone();
+    let mux_thread = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop_clone));
+
+    // Wait for initial boot `service.health` + `auth.list` (15s timer now armed!).
+    let boot_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < boot_deadline {
+        let ready = seen_calls.lock().ok().is_some_and(|g| {
+            g.iter().any(|c| c == "service.health") && g.iter().any(|c| c == "auth.list")
+        });
+        if ready {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Clear recorded calls and inject Cmd+R right away (well inside the 2s/15s periodic intervals).
+    if let Ok(mut g) = seen_calls.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = seen_resizes.lock() {
+        g.clear();
+    }
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
+        let batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "r".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        };
+        let _ = guard.inject(&batch)?;
+    }
+
+    let refresh_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < refresh_deadline {
+        let done = seen_calls.lock().ok().is_some_and(|g| {
+            g.iter().any(|c| c == "service.health")
+                && g.iter().any(|c| c == "auth.list")
+                && g.iter().any(|c| c == "ptyd.session_list")
+        }) && seen_resizes.lock().ok().is_some_and(|r| r.len() >= 2);
+        if done {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    mux_stop.store(true, Ordering::Release);
+    let mux_res = mux_thread.join().map_err(|_| "mux thread panicked")?;
+    hub_stop.store(true, Ordering::Release);
+    let _ = hub_thread.join();
+    assert!(mux_res.is_ok(), "run_owod_mux_loop failed: {mux_res:?}");
+
+    let calls = seen_calls
+        .lock()
+        .map_err(|_| "calls lock poisoned")?
+        .clone();
+    let resizes = seen_resizes
+        .lock()
+        .map_err(|_| "resizes lock poisoned")?
+        .clone();
+    assert!(
+        calls.iter().any(|c| c == "service.health"),
+        "Cmd+R must immediately send service.health; got {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "auth.list"),
+        "Cmd+R must immediately send auth.list; got {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "ptyd.session_list"),
+        "Cmd+R must immediately send ptyd.session_list; got {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c == "ptyd.stream_open"),
+        "Cmd+R session_list on already-attached PTY must NOT disturb stream_open; got {calls:?}"
+    );
+    let bounce_cols = if expected_cols > 1 {
+        expected_cols - 1
+    } else {
+        expected_cols + 1
+    };
+    assert_eq!(
+        resizes,
+        vec![(bounce_cols, expected_rows), (expected_cols, expected_rows)],
+        "Cmd+R must emit 1-col SIGWINCH bounce followed by exact (cols, rows)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

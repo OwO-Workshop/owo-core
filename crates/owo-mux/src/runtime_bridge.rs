@@ -34,7 +34,7 @@ use crate::headless::{
 use crate::live_data::{
     current_unix_ms, map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
     map_speak_dictations, merge_auth_providers, sample_cpu_cores, sample_memory, sample_volumes,
-    LiveDataPoller, LiveDataUpdate,
+    LiveDataPoller, LiveDataProbes, LiveDataUpdate,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -43,8 +43,8 @@ use crate::render_target::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use crate::shell::{
-    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PtyShellAction, ShellInjectOutcome,
-    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PtyShellAction, RefreshRequest,
+    ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -529,6 +529,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
     authd_online: bool,
+    pending_refresh_request: Option<RefreshRequest>,
+    pending_owod_refresh: bool,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -632,6 +634,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
             authd_online: false,
+            pending_refresh_request: None,
+            pending_owod_refresh: false,
         })
     }
 
@@ -855,6 +859,42 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if self.live_poller.is_none() {
             let cwd = self.shell.active_session_cwd().to_path_buf();
             self.live_poller = Some(LiveDataPoller::spawn(cwd));
+        }
+    }
+
+    /// Starts (or replaces) the background [`LiveDataPoller`] with explicit probes (used by tests).
+    pub fn start_live_poller_with_probes(&mut self, probes: LiveDataProbes) {
+        let cwd = self.shell.active_session_cwd().to_path_buf();
+        self.live_poller = Some(LiveDataPoller::spawn_with_probes(cwd, probes));
+    }
+
+    /// Immediately wakes [`LiveDataPoller`] (non-blocking) and requests an immediate `owod`
+    /// `service.health` / `auth.list` / `ptyd.session_list` sync on the next bridge tick.
+    pub fn trigger_live_refresh(&mut self) {
+        if let Some(ref poller) = self.live_poller {
+            poller.trigger_refresh();
+        }
+        self.pending_owod_refresh = true;
+    }
+
+    /// Drains the `owod` immediate-sync flag set by [`Self::trigger_live_refresh`] / `Cmd+R`.
+    pub fn take_owod_refresh_requested(&mut self) -> bool {
+        std::mem::take(&mut self.pending_owod_refresh)
+    }
+
+    /// Drains any pending user refresh / binary hot-reload request observed during `inject`.
+    pub fn take_pending_refresh_request(&mut self) -> Option<RefreshRequest> {
+        self.pending_refresh_request.take()
+    }
+
+    fn handle_shell_refresh_request(&mut self, req: RefreshRequest) {
+        self.pending_refresh_request = match (self.pending_refresh_request, req) {
+            (Some(RefreshRequest::ForceBinaryReload), _)
+            | (_, RefreshRequest::ForceBinaryReload) => Some(RefreshRequest::ForceBinaryReload),
+            (_, RefreshRequest::LiveRefresh) => Some(RefreshRequest::LiveRefresh),
+        };
+        if req == RefreshRequest::LiveRefresh {
+            self.trigger_live_refresh();
         }
     }
 
@@ -1305,6 +1345,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let clock = Arc::clone(&self.clock);
         let outcome = self.shell.inject_batch(batch, clock.as_ref())?;
         self.sync_skin_from_shell();
+        if let Some(req) = self.shell.take_refresh_request() {
+            self.handle_shell_refresh_request(req);
+        }
         Ok(outcome)
     }
 
@@ -1323,6 +1366,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             logical_height,
         )?;
         self.sync_skin_from_shell();
+        if let Some(req) = self.shell.take_refresh_request() {
+            self.handle_shell_refresh_request(req);
+        }
         Ok(outcome)
     }
 
@@ -1901,6 +1947,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut pty_bootstrap_pending = false;
     let mut pty_retry_after: Option<Instant> = None;
     let mut pty_list_checked = false;
+    let mut pty_list_pending = false;
     let mut health_pending = false;
     let mut last_health_at: Option<Instant> = None;
     let mut auth_online = false;
@@ -1985,6 +2032,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             cols,
             rows,
             actions,
+            force_owod_refresh,
         ) = {
             let mut guard = runtime
                 .lock()
@@ -2008,6 +2056,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let cols = guard.shell().terminal().screen().cols();
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
+            let force_owod_refresh = guard.take_owod_refresh_requested();
             (
                 mode,
                 shm_attached,
@@ -2021,8 +2070,33 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 cols,
                 rows,
                 actions,
+                force_owod_refresh,
             )
         };
+
+        if force_owod_refresh {
+            last_health_at = None;
+            last_auth_at = None;
+            last_speak_at = None;
+            pty_retry_after = None;
+            shm_retry_after = None;
+            if is_live_ws
+                && ptyd_seen
+                && !pty_list_pending
+                && request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "session_list",
+                    PendingMuxReq::PtySessionList,
+                )
+                .is_ok()
+            {
+                pty_list_pending = true;
+            }
+        }
 
         // 0. Live daemon health (`service.health`), Fleet Auth (`auth.list`), and Speak (`speak.dictation_list`).
         let now_inst = Instant::now();
@@ -2103,51 +2177,59 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         // hot-reload preserves open user terminals instead of creating orphan shells.
         let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
         if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
-            let res = if is_live_ws && !pty_list_checked && live_pty_id.is_none() {
-                request_service_call_empty(
-                    &mut stream,
-                    &mut next_req_id,
-                    &mut pending,
-                    max_frame_bytes,
-                    "ptyd",
-                    "session_list",
-                    PendingMuxReq::PtySessionList,
-                )
-            } else if let Some(ref sid) = live_pty_id {
-                request_pty_stream_open(
-                    &mut stream,
-                    &mut next_req_id,
-                    &mut pending,
-                    max_frame_bytes,
-                    &active_ui_id,
-                    sid,
-                )
-            } else {
-                request_pty_session_create(
-                    &mut stream,
-                    &mut next_req_id,
-                    &mut pending,
-                    max_frame_bytes,
-                    PtyCreateSpec {
-                        ui_session_id: &active_ui_id,
-                        session_id: if active_ui_id.is_empty() {
-                            None
-                        } else {
-                            Some(active_ui_id.as_str())
+            let mut sent_list = false;
+            let res =
+                if is_live_ws && !pty_list_checked && !pty_list_pending && live_pty_id.is_none() {
+                    sent_list = true;
+                    request_service_call_empty(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        "ptyd",
+                        "session_list",
+                        PendingMuxReq::PtySessionList,
+                    )
+                } else if let Some(ref sid) = live_pty_id {
+                    request_pty_stream_open(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &active_ui_id,
+                        sid,
+                    )
+                } else {
+                    request_pty_session_create(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        PtyCreateSpec {
+                            ui_session_id: &active_ui_id,
+                            session_id: if active_ui_id.is_empty() {
+                                None
+                            } else {
+                                Some(active_ui_id.as_str())
+                            },
+                            title: "zsh",
+                            cols,
+                            rows,
+                            cwd: if is_live_ws {
+                                Some(active_cwd.as_str())
+                            } else {
+                                None
+                            },
                         },
-                        title: "zsh",
-                        cols,
-                        rows,
-                        cwd: if is_live_ws {
-                            Some(active_cwd.as_str())
-                        } else {
-                            None
-                        },
-                    },
-                )
-            };
+                    )
+                };
             match res {
-                Ok(()) => pty_bootstrap_pending = true,
+                Ok(()) => {
+                    pty_bootstrap_pending = true;
+                    if sent_list {
+                        pty_list_pending = true;
+                    }
+                }
                 Err(err) => {
                     eprintln!("owo-mux pty bootstrap request failed: {err}");
                     pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
@@ -2193,6 +2275,23 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         .map(String::as_str)
                         .or(live_pty_id.as_deref());
                     if let Some(sid) = target_pty {
+                        if force_owod_refresh {
+                            // XNU skips SIGWINCH when TIOCSWINSZ dims are unchanged; 1-col bounce forces full-screen TUI redraw.
+                            let bounce_cols = if cols > 1 {
+                                cols - 1
+                            } else {
+                                cols.saturating_add(1)
+                            };
+                            let _ = request_pty_session_resize(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                sid,
+                                bounce_cols,
+                                rows,
+                            );
+                        }
                         if let Err(err) = request_pty_session_resize(
                             &mut stream,
                             &mut next_req_id,
@@ -2438,9 +2537,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
                 Some(PendingMuxReq::PtySessionList) => {
                     pty_list_checked = true;
+                    pty_list_pending = false;
                     pty_bootstrap_pending = false;
-                    let hydrated_active = if let Ok(mut guard) = runtime.lock() {
-                        if guard.apply_live_ptyd_sessions(&result) {
+                    let attach_active = if let Ok(mut guard) = runtime.lock() {
+                        if guard.apply_live_ptyd_sessions(&result)
+                            && !guard.shell().terminal().is_attached()
+                        {
                             Some(guard.shell().left_rail().active_session_id().to_owned())
                         } else {
                             None
@@ -2448,7 +2550,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     } else {
                         None
                     };
-                    if let Some(sid) = hydrated_active {
+                    if let Some(sid) = attach_active {
                         if request_pty_stream_open(
                             &mut stream,
                             &mut next_req_id,
@@ -2574,6 +2676,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
                 Some(PendingMuxReq::PtySessionList) => {
                     pty_list_checked = true;
+                    pty_list_pending = false;
                     pty_bootstrap_pending = false;
                 }
                 Some(

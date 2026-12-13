@@ -276,6 +276,15 @@ pub enum PtyShellAction {
     },
 }
 
+/// User-initiated refresh intent queued by [`BoringShell`] (`Cmd+R`, `Cmd+Shift+R`, or `⌘R` click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshRequest {
+    /// Immediate live data + daemon sync + PTY redraw; hot-reload binary only if updated on disk.
+    LiveRefresh,
+    /// Unconditional in-place binary hot-reload (`Cmd+Shift+R`).
+    ForceBinaryReload,
+}
+
 /// Canonical 6 biome/buddy slots delegating strictly through [`MuxSlotBridge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MuxSlotId {
@@ -562,6 +571,7 @@ pub struct BoringShell {
     pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
+    pending_refresh: Option<RefreshRequest>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
 
@@ -686,6 +696,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: true,
             pending_pty_actions: Vec::new(),
+            pending_refresh: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -785,6 +796,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
+            pending_refresh: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -1647,6 +1659,25 @@ impl BoringShell {
         std::mem::take(&mut self.pending_pty_actions)
     }
 
+    /// Returns `true` if a `Cmd+R` / `Cmd+Shift+R` refresh request is waiting to be drained.
+    #[must_use]
+    pub const fn has_pending_refresh(&self) -> bool {
+        self.pending_refresh.is_some()
+    }
+
+    /// Drains any pending user refresh / binary hot-reload request queued by `Cmd+R` or `Cmd+Shift+R`.
+    pub fn take_refresh_request(&mut self) -> Option<RefreshRequest> {
+        self.pending_refresh.take()
+    }
+
+    fn queue_refresh_request(&mut self, req: RefreshRequest) {
+        self.pending_refresh = match (self.pending_refresh, req) {
+            (Some(RefreshRequest::ForceBinaryReload), _)
+            | (_, RefreshRequest::ForceBinaryReload) => Some(RefreshRequest::ForceBinaryReload),
+            (_, RefreshRequest::LiveRefresh) => Some(RefreshRequest::LiveRefresh),
+        };
+    }
+
     #[must_use]
     pub const fn top_bar(&self) -> &TopBarState {
         &self.top_bar
@@ -1742,22 +1773,49 @@ impl BoringShell {
     }
 
     /// Hydrates the left rail from live `owo-ptyd` `session_list` entries during `owo-mux`
-    /// hot-reload so existing user terminals are preserved instead of spawning orphan shells.
+    /// hot-reload or `Cmd+R` refresh so existing user terminals, active selection, and local
+    /// customizations are preserved instead of spawning orphan shells.
     pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
         if sessions.is_empty() {
             return;
         }
+        let prev_active_id = self.left_rail.active_session_id().to_owned();
+        let existing_sessions: HashMap<String, SessionItem> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        let existing_collapsed: HashMap<String, bool> = self
+            .left_rail
+            .folders()
+            .iter()
+            .map(|f| (f.name.clone(), f.collapsed))
+            .collect();
+
         let mut folders: Vec<FolderGroup> = Vec::new();
         let mut items: Vec<SessionItem> = Vec::with_capacity(sessions.len());
         let mut cwds: HashMap<String, PathBuf> = HashMap::new();
         for (idx, meta) in sessions.iter().enumerate() {
-            if !meta.folder.trim().is_empty() && !folders.iter().any(|f| f.name == meta.folder) {
+            let prev = existing_sessions.get(&meta.session_id);
+            let folder_name = if !meta.folder.trim().is_empty() {
+                meta.folder.clone()
+            } else {
+                prev.map(|p| p.folder.clone()).unwrap_or_default()
+            };
+            if !folder_name.trim().is_empty() && !folders.iter().any(|f| f.name == folder_name) {
                 folders.push(FolderGroup {
-                    name: meta.folder.clone(),
-                    collapsed: false,
+                    collapsed: existing_collapsed
+                        .get(&folder_name)
+                        .copied()
+                        .unwrap_or(false),
+                    name: folder_name.clone(),
                 });
             }
-            let buddy_id = ALL_BUDDIES[idx % ALL_BUDDIES.len()].id.to_owned();
+            let buddy_id = prev.map_or_else(
+                || ALL_BUDDIES[idx % ALL_BUDDIES.len()].id.to_owned(),
+                |p| p.buddy_id.clone(),
+            );
             let link_state = if meta.disconnected {
                 SessionLinkState::Disconnected
             } else {
@@ -1766,18 +1824,18 @@ impl BoringShell {
             items.push(SessionItem {
                 id: meta.session_id.clone(),
                 name: meta.title.clone(),
-                folder: meta.folder.clone(),
+                folder: folder_name,
                 host: meta.host.clone(),
                 workspace: meta.workspace.clone(),
-                agent_type: "shell".into(),
-                kind: SessionKind::Shell,
+                agent_type: prev.map_or_else(|| "shell".into(), |p| p.agent_type.clone()),
+                kind: prev.map_or(SessionKind::Shell, |p| p.kind),
                 status: SessionStatus::Running,
                 link_state,
                 disconnected: meta.disconnected,
-                ctx_pct: None,
+                ctx_pct: prev.and_then(|p| p.ctx_pct),
                 buddy_id,
-                hat: BuddyHat::None,
-                accessory: BuddyAccessory::None,
+                hat: prev.map_or(BuddyHat::None, |p| p.hat),
+                accessory: prev.map_or(BuddyAccessory::None, |p| p.accessory),
             });
             let dir = meta
                 .cwd
@@ -1785,7 +1843,11 @@ impl BoringShell {
                 .unwrap_or_else(|| self.workspace_root_cwd.clone());
             cwds.insert(meta.session_id.clone(), dir);
         }
-        let active_id = items.first().map(|s| s.id.clone());
+        let active_id = if items.iter().any(|s| s.id == prev_active_id) {
+            Some(prev_active_id)
+        } else {
+            items.first().map(|s| s.id.clone())
+        };
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
@@ -6038,6 +6100,11 @@ impl BoringShell {
                     };
                     return format!("chord:cmd+shift+f->mode:{next:?}");
                 }
+                "r" if has_shift => {
+                    self.flash_keycap(KeybarKeyId::CmdR, now_ms);
+                    self.queue_refresh_request(RefreshRequest::ForceBinaryReload);
+                    return "chord:cmd+shift+r->reload".to_owned();
+                }
                 "r" => {
                     self.flash_keycap(KeybarKeyId::CmdR, now_ms);
                     let sid = self.left_rail.active_session_id().to_owned();
@@ -6051,6 +6118,16 @@ impl BoringShell {
                             64,
                             json!({ "service_id": "ptyd", "action": "session_refresh", "session": sid }),
                         );
+                    }
+                    self.queue_refresh_request(RefreshRequest::LiveRefresh);
+                    let cols = self.terminal.screen().cols();
+                    let rows = self.terminal.screen().rows();
+                    let _ = self.resize_active_terminal(cols, rows);
+                    if !self.terminal.is_attached()
+                        && (self.live_workspace || self.live_pty_enabled)
+                    {
+                        self.pending_pty_actions
+                            .push(PtyShellAction::ReconnectActive { session_id: sid });
                     }
                     return "chord:cmd+r->refresh".to_owned();
                 }
@@ -7218,7 +7295,13 @@ impl BoringShell {
                 "click:keycap_nav->cycle".to_owned()
             }
             "keycap_b" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
-            "keycap_r" => self.apply_key_tap("r", &["cmd".into()], false, now_ms),
+            "keycap_r" => {
+                if self.shift_held {
+                    self.apply_key_tap("r", &["cmd".into(), "shift".into()], false, now_ms)
+                } else {
+                    self.apply_key_tap("r", &["cmd".into()], false, now_ms)
+                }
+            }
             "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "terminal_reconnect" => {
                 let sid = self.terminal.session_id().to_owned();

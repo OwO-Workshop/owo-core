@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1512,12 +1512,64 @@ pub fn map_ptyd_sessions(
     out
 }
 
-/// Non-blocking background sampler thread feeding live macOS metrics, workspace files, and
-/// GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without ever stalling the render loop.
+/// Snapshot tuple returned by [`MetricsProbe`].
+pub type SystemMetricsSnapshot = (
+    Option<CpuSample>,
+    Option<MemorySample>,
+    Option<VolumesSample>,
+);
+
+/// Host CPU/RAM/SSD sampler callback for [`LiveDataPoller`].
+pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
+
+/// Workspace file scanner callback for [`LiveDataPoller`].
+pub type FilesProbe = Box<dyn FnMut(&Path) -> Vec<ArtifactEntry> + Send>;
+
+/// CLI Fleet Auth probe callback for [`LiveDataPoller`].
+pub type AuthProbe = Box<dyn FnMut() -> Vec<AuthProviderSummary> + Send>;
+
+/// GitHub issues fetcher callback for [`LiveDataPoller`].
+pub type IssuesProbe = Box<dyn FnMut(&Path) -> IssuesRefresh + Send>;
+
+/// Sampling hooks injected into [`LiveDataPoller`] (real host samplers in prod; fast fakes in tests).
+pub struct LiveDataProbes {
+    pub sample_metrics: MetricsProbe,
+    pub scan_files: FilesProbe,
+    pub probe_auth: AuthProbe,
+    pub fetch_issues: IssuesProbe,
+}
+
+impl LiveDataProbes {
+    fn system_default() -> Self {
+        let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
+        Self {
+            sample_metrics: Box::new(move || {
+                (
+                    sample_cpu_cores(&mut prev_cpu_ticks),
+                    sample_memory(),
+                    sample_volumes(),
+                )
+            }),
+            scan_files: Box::new(|cwd| scan_workspace_files(cwd, DEFAULT_MAX_WORKSPACE_FILES)),
+            probe_auth: Box::new(probe_cli_auth_providers),
+            fetch_issues: Box::new(fetch_github_issues),
+        }
+    }
+}
+
+struct PollerSignal {
+    shutdown: bool,
+    refresh_gen: u64,
+    cwd_gen: u64,
+}
+
+/// Non-blocking background sampler thread feeding live macOS metrics, workspace files,
+/// CLI Fleet Auth status, and GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without
+/// ever stalling the render loop.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
     active_cwd: Arc<Mutex<PathBuf>>,
-    shutdown: Arc<AtomicBool>,
+    signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1525,30 +1577,63 @@ impl LiveDataPoller {
     /// Spawns the background live-data sampler rooted at `initial_cwd`.
     #[must_use]
     pub fn spawn(initial_cwd: PathBuf) -> Self {
+        Self::spawn_with_probes(initial_cwd, LiveDataProbes::system_default())
+    }
+
+    /// Spawns the background live-data sampler with explicit probe callbacks (used by tests).
+    #[must_use]
+    pub fn spawn_with_probes(initial_cwd: PathBuf, probes: LiveDataProbes) -> Self {
         let (tx, rx) = mpsc::channel();
         let active_cwd = Arc::new(Mutex::new(initial_cwd));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new((
+            Mutex::new(PollerSignal {
+                shutdown: false,
+                refresh_gen: 0,
+                cwd_gen: 0,
+            }),
+            Condvar::new(),
+        ));
 
         let worker_cwd = Arc::clone(&active_cwd);
-        let worker_stop = Arc::clone(&shutdown);
+        let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
-            .spawn(move || run_live_data_loop(tx, worker_cwd, worker_stop))
+            .spawn(move || run_live_data_loop(tx, worker_cwd, worker_sig, probes))
             .ok();
 
         Self {
             rx,
             active_cwd,
-            shutdown,
+            signal,
             handle,
+        }
+    }
+
+    /// Wakes the background poller immediately to re-fetch metrics, workspace files, CLI auth,
+    /// and GitHub issues without waiting for their periodic intervals (non-blocking).
+    pub fn trigger_refresh(&self) {
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut guard) = lock.lock() {
+            guard.refresh_gen = guard.refresh_gen.wrapping_add(1);
+            cvar.notify_all();
         }
     }
 
     /// Updates the watched working directory (triggers immediate files + GitHub issues refresh).
     pub fn set_active_cwd(&self, cwd: PathBuf) {
-        if let Ok(mut guard) = self.active_cwd.lock() {
+        let changed = self.active_cwd.lock().ok().is_some_and(|mut guard| {
             if *guard != cwd {
                 *guard = cwd;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            let (lock, cvar) = &*self.signal;
+            if let Ok(mut guard) = lock.lock() {
+                guard.cwd_gen = guard.cwd_gen.wrapping_add(1);
+                cvar.notify_all();
             }
         }
     }
@@ -1566,26 +1651,45 @@ impl LiveDataPoller {
 
 impl Drop for LiveDataPoller {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
+fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
+    signal.0.lock().ok().is_none_or(|g| g.shutdown)
+}
+
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
     active_cwd: Arc<Mutex<PathBuf>>,
-    shutdown: Arc<AtomicBool>,
+    signal: Arc<(Mutex<PollerSignal>, Condvar)>,
+    mut probes: LiveDataProbes,
 ) {
-    let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
     let mut last_metrics_at: Option<Instant> = None;
     let mut last_files_at: Option<Instant> = None;
     let mut last_auth_at: Option<Instant> = None;
     let mut last_issues_at: Option<Instant> = None;
     let mut last_cwd: Option<PathBuf> = None;
+    let mut seen_refresh_gen: u64 = 0;
 
-    while !shutdown.load(Ordering::Acquire) {
+    loop {
+        let (shutdown, current_refresh_gen, seen_cwd_gen) = match signal.0.lock() {
+            Ok(g) => (g.shutdown, g.refresh_gen, g.cwd_gen),
+            Err(_) => break,
+        };
+        if shutdown {
+            break;
+        }
+        let force_refresh = current_refresh_gen != seen_refresh_gen;
+        seen_refresh_gen = current_refresh_gen;
+
         let now = Instant::now();
         let cwd = active_cwd
             .lock()
@@ -1594,12 +1698,11 @@ fn run_live_data_loop(
             .unwrap_or_else(|| PathBuf::from("."));
         let cwd_changed = last_cwd.as_ref() != Some(&cwd);
 
-        let need_metrics = last_metrics_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= SYSTEM_METRICS_INTERVAL);
+        let need_metrics = force_refresh
+            || last_metrics_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= SYSTEM_METRICS_INTERVAL);
         if need_metrics {
-            let cpu = sample_cpu_cores(&mut prev_cpu_ticks);
-            let memory = sample_memory();
-            let volumes = sample_volumes();
+            let (cpu, memory, volumes) = (probes.sample_metrics)();
             if tx
                 .send(LiveDataUpdate::SystemMetrics {
                     cpu,
@@ -1613,15 +1716,16 @@ fn run_live_data_loop(
             last_metrics_at = Some(Instant::now());
         }
 
-        if shutdown.load(Ordering::Acquire) {
+        if poller_is_shutdown(&signal) {
             break;
         }
 
-        let need_files = cwd_changed
+        let need_files = force_refresh
+            || cwd_changed
             || last_files_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= WORKSPACE_FILES_INTERVAL);
         if need_files {
-            let files = scan_workspace_files(&cwd, DEFAULT_MAX_WORKSPACE_FILES);
+            let files = (probes.scan_files)(&cwd);
             if tx
                 .send(LiveDataUpdate::WorkspaceFiles {
                     cwd: cwd.clone(),
@@ -1634,14 +1738,14 @@ fn run_live_data_loop(
             last_files_at = Some(Instant::now());
         }
 
-        if shutdown.load(Ordering::Acquire) {
+        if poller_is_shutdown(&signal) {
             break;
         }
 
-        let need_auth =
-            last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
+        let need_auth = force_refresh
+            || last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
         if need_auth {
-            let providers = probe_cli_auth_providers();
+            let providers = (probes.probe_auth)();
             if tx
                 .send(LiveDataUpdate::CliAuthProviders(providers))
                 .is_err()
@@ -1651,15 +1755,16 @@ fn run_live_data_loop(
             last_auth_at = Some(Instant::now());
         }
 
-        if shutdown.load(Ordering::Acquire) {
+        if poller_is_shutdown(&signal) {
             break;
         }
 
-        let need_issues = cwd_changed
+        let need_issues = force_refresh
+            || cwd_changed
             || last_issues_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
         if need_issues {
-            let refresh = fetch_github_issues(&cwd);
+            let refresh = (probes.fetch_issues)(&cwd);
             if tx
                 .send(LiveDataUpdate::GithubIssues {
                     cwd: cwd.clone(),
@@ -1673,6 +1778,149 @@ fn run_live_data_loop(
         }
 
         last_cwd = Some(cwd);
-        thread::sleep(POLLER_SLEEP_SLICE);
+
+        let (lock, cvar) = &*signal;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(guard, POLLER_SLEEP_SLICE, |s| {
+                !s.shutdown && s.refresh_gen == seen_refresh_gen && s.cwd_gen == seen_cwd_gen
+            });
+        }
+    }
+}
+
+/// Filesystem identity snapshot of an executable binary on disk (`dev`, `ino`, `mtime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+}
+
+/// Inspects `path` (following symlinks) and returns its [`BinaryIdentity`] if it is an existing,
+/// executable regular file.
+#[must_use]
+pub fn inspect_executable_identity(path: &Path) -> Option<BinaryIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || (meta.mode() & 0o111) == 0 {
+        return None;
+    }
+    let mtime_nanos = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+    Some(BinaryIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_secs: meta.mtime(),
+        mtime_nanos,
+    })
+}
+
+/// Resolves `$OWO_HOME/global/releases/current/owo-mux` without hardcoding any machine paths.
+#[must_use]
+pub fn resolve_release_current_binary(owo_home_override: Option<&Path>) -> Option<PathBuf> {
+    let base = owo_home_override
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("OWO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".owo"))
+        })?;
+    Some(
+        base.join("global")
+            .join("releases")
+            .join("current")
+            .join("owo-mux"),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct WatchedBinary {
+    path: PathBuf,
+    startup_identity: Option<BinaryIdentity>,
+}
+
+impl WatchedBinary {
+    fn capture(path: PathBuf) -> Self {
+        let startup_identity = inspect_executable_identity(&path);
+        Self {
+            path,
+            startup_identity,
+        }
+    }
+
+    fn has_changed(&self) -> bool {
+        let Some(start) = self.startup_identity else {
+            return false;
+        };
+        inspect_executable_identity(&self.path).is_some_and(|now| now != start)
+    }
+
+    fn is_executable_now(&self) -> bool {
+        inspect_executable_identity(&self.path).is_some()
+    }
+}
+
+/// Tracks startup `(dev, ino, mtime)` of `current_exe` and the release-channel symlink
+/// (`$OWO_HOME/global/releases/current/owo-mux`) to detect on-disk binary updates for `Cmd+R`
+/// and resolve the target binary for `Cmd+Shift+R`.
+#[derive(Debug, Clone)]
+pub struct BinaryWatch {
+    primary_exe: Option<WatchedBinary>,
+    release_exe: Option<WatchedBinary>,
+}
+
+impl BinaryWatch {
+    /// Snapshots executable identities at process startup.
+    #[must_use]
+    pub fn capture(current_exe: Option<PathBuf>, release_exe: Option<PathBuf>) -> Self {
+        let dedup_release = match (&current_exe, release_exe) {
+            (Some(cur), Some(rel)) if cur == &rel => None,
+            (_, rel) => rel,
+        };
+        Self {
+            primary_exe: current_exe.map(WatchedBinary::capture),
+            release_exe: dedup_release.map(WatchedBinary::capture),
+        }
+    }
+
+    /// Returns the path to re-exec if a watched executable's `(dev, ino, mtime)` changed since
+    /// startup (e.g., atomic `mv` replacement or `releases/current` symlink swap).
+    #[must_use]
+    pub fn updated_binary_path(&self) -> Option<PathBuf> {
+        if let Some(ref rel) = self.release_exe {
+            if rel.has_changed() {
+                return Some(rel.path.clone());
+            }
+        }
+        if let Some(ref primary) = self.primary_exe {
+            if primary.has_changed() {
+                return Some(primary.path.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns the preferred executable target for unconditional `Cmd+Shift+R` reload:
+    /// an updated binary if present, else `current_exe`, else `releases/current/owo-mux`.
+    #[must_use]
+    pub fn force_reload_target(&self) -> Option<PathBuf> {
+        if let Some(updated) = self.updated_binary_path() {
+            return Some(updated);
+        }
+        if let Some(ref primary) = self.primary_exe {
+            if primary.is_executable_now() {
+                return Some(primary.path.clone());
+            }
+        }
+        if let Some(ref rel) = self.release_exe {
+            if rel.is_executable_now() {
+                return Some(rel.path.clone());
+            }
+        }
+        None
     }
 }
