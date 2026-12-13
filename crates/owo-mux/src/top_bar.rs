@@ -45,16 +45,18 @@ pub enum AuthProviderStatus {
     Expiring,
     Switching,
     NeedsLogin,
+    Unconfigured,
 }
 
 impl AuthProviderStatus {
-    /// Non-color accessible glyph matching `prototype-16.html` (`✓` / `!` / `×`).
+    /// Non-color accessible glyph matching `prototype-16.html` (`✓` / `!` / `×` / `-`).
     #[must_use]
     pub const fn accessible_shape(self) -> &'static str {
         match self {
             Self::Fresh => "✓",
             Self::Expiring | Self::Switching => "!",
             Self::NeedsLogin => "×",
+            Self::Unconfigured => "-",
         }
     }
 
@@ -64,6 +66,7 @@ impl AuthProviderStatus {
             Self::Fresh => theme.tokens.ok,
             Self::Expiring | Self::Switching => theme.tokens.warn,
             Self::NeedsLogin => theme.tokens.err,
+            Self::Unconfigured => theme.tokens.muted,
         }
     }
 }
@@ -125,6 +128,7 @@ pub struct TopBarState {
     pub auth_providers: Vec<AuthProviderSummary>,
     pub auth_online: bool,
     pub auth_live_rpc: bool,
+    pub live_mode: bool,
     pub pending_handoff: Option<PendingHandoff>,
     pub auth_focused_idx: Option<usize>,
     pub palette_focused_idx: Option<usize>,
@@ -215,6 +219,7 @@ impl TopBarState {
             ],
             auth_online: true,
             auth_live_rpc: false,
+            live_mode: false,
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
@@ -232,6 +237,7 @@ impl TopBarState {
             auth_providers: Vec::new(),
             auth_online: false,
             auth_live_rpc: false,
+            live_mode: true,
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
@@ -275,11 +281,14 @@ impl TopBarState {
         self.auth_providers.iter().filter(|p| p.enabled).collect()
     }
 
-    /// Aggregate auth status following `prototype-16.html` (`needs_login` > `expiring` > `fresh`).
+    /// Aggregate auth status following `prototype-16.html` (`unconfigured` when 0 enabled,
+    /// else `needs_login` > `expiring` > `fresh`).
     #[must_use]
     pub fn auth_summary_status(&self) -> AuthProviderStatus {
         let enabled = self.enabled_auth_providers();
-        if enabled
+        if enabled.is_empty() {
+            AuthProviderStatus::Unconfigured
+        } else if enabled
             .iter()
             .any(|p| p.status == AuthProviderStatus::NeedsLogin)
         {
@@ -406,7 +415,9 @@ impl TopBarState {
             }
         }
         items.push(AuthFocusItem::Relogin);
-        items.push(AuthFocusItem::SimulateExpired);
+        if !self.live_mode {
+            items.push(AuthFocusItem::SimulateExpired);
+        }
         items.push(AuthFocusItem::Configure);
         items
     }
@@ -502,7 +513,11 @@ impl TopBarState {
     }
 
     /// Marks `provider_id` expired (`NeedsLogin`, `TTL: expired`) to test degraded fleet status.
+    /// Disabled in live workspace mode (`self.live_mode == true`).
     pub fn simulate_expired_provider(&mut self, provider_id: &str) -> bool {
+        if self.live_mode {
+            return false;
+        }
         let Some(prov) = self.auth_providers.iter_mut().find(|p| p.id == provider_id) else {
             return false;
         };
@@ -1052,7 +1067,7 @@ impl TopBarState {
         );
         if auth_w >= 20.0 {
             let lamp_y = item_y + (item_h - 7.0) * 0.5;
-            if is_fun {
+            if is_fun && auth_status != AuthProviderStatus::Unconfigured {
                 scene.push_quad(
                     SceneQuad::new(
                         "top_bar_auth_lamp_glow",
@@ -1112,7 +1127,7 @@ impl TopBarState {
         }
         if auth_w >= 82.0 {
             let count_txt = if total == 0 {
-                "ok".to_owned()
+                "--".to_owned()
             } else {
                 format!("{fresh}/{total}")
             };
@@ -2119,35 +2134,71 @@ impl TopBarState {
             )
             .with_z_layer(Z_POPOVER),
         );
+        struct FooterBtn {
+            id: &'static str,
+            label: &'static str,
+            primary: bool,
+            focus: AuthFocusItem,
+            x: f64,
+            w: f64,
+        }
         let btn_h = 26.0;
-        let btn_rects = layout_auth_footer_buttons(lx, inner_w);
-        let footer_btns = [
-            (
-                "auth_action_relogin",
-                "Re-Login",
-                true,
-                AuthFocusItem::Relogin,
-            ),
-            (
-                "auth_action_expire",
-                "Simulate Expired",
-                false,
-                AuthFocusItem::SimulateExpired,
-            ),
-            (
-                "auth_action_configure",
-                "Configure...",
-                false,
-                AuthFocusItem::Configure,
-            ),
-        ];
+        let footer_items = if self.live_mode {
+            let rects = layout_auth_footer_buttons_two(lx, inner_w);
+            vec![
+                FooterBtn {
+                    id: "auth_action_relogin",
+                    label: "Re-Login",
+                    primary: true,
+                    focus: AuthFocusItem::Relogin,
+                    x: rects[0].0,
+                    w: rects[0].1,
+                },
+                FooterBtn {
+                    id: "auth_action_configure",
+                    label: "Configure...",
+                    primary: false,
+                    focus: AuthFocusItem::Configure,
+                    x: rects[1].0,
+                    w: rects[1].1,
+                },
+            ]
+        } else {
+            let rects = layout_auth_footer_buttons(lx, inner_w);
+            vec![
+                FooterBtn {
+                    id: "auth_action_relogin",
+                    label: "Re-Login",
+                    primary: true,
+                    focus: AuthFocusItem::Relogin,
+                    x: rects[0].0,
+                    w: rects[0].1,
+                },
+                FooterBtn {
+                    id: "auth_action_expire",
+                    label: "Simulate Expired",
+                    primary: false,
+                    focus: AuthFocusItem::SimulateExpired,
+                    x: rects[1].0,
+                    w: rects[1].1,
+                },
+                FooterBtn {
+                    id: "auth_action_configure",
+                    label: "Configure...",
+                    primary: false,
+                    focus: AuthFocusItem::Configure,
+                    x: rects[2].0,
+                    w: rects[2].1,
+                },
+            ]
+        };
         let focused_footer = self.auth_focused_idx.and_then(|idx| {
             let items = self.auth_focusable_items();
             items.get(idx).cloned()
         });
-        for (idx, (id, label, primary, focus_kind)) in footer_btns.iter().enumerate() {
-            let (bx, bw) = btn_rects[idx];
-            let is_kb = focused_footer.as_ref() == Some(focus_kind);
+        for btn in &footer_items {
+            let (id, label, primary, bx, bw) = (btn.id, btn.label, btn.primary, btn.x, btn.w);
+            let is_kb = focused_footer.as_ref() == Some(&btn.focus);
             if is_kb {
                 scene.push_quad(
                     SceneQuad::new(
@@ -2164,36 +2215,29 @@ impl TopBarState {
             }
             scene.push_quad(
                 SceneQuad::new(
-                    *id,
+                    id,
                     "popover_item",
                     bx,
                     foot_y,
                     bw,
                     btn_h,
-                    if *primary { t.accent } else { chip_inactive_bg },
+                    if primary { t.accent } else { chip_inactive_bg },
                 )
-                .with_border(
-                    if *primary || is_kb {
-                        t.accent
-                    } else {
-                        t.border
-                    },
-                    2.0,
-                )
+                .with_border(if primary || is_kb { t.accent } else { t.border }, 2.0)
                 .with_z_layer(Z_POPOVER),
             );
             push_text(
                 scene,
                 format!("{id}_text"),
                 Rect::new(bx, foot_y + 6.0, bw, 14.0),
-                *label,
+                label,
                 10.0,
                 true,
-                if *primary { primary_fg } else { t.text },
+                if primary { primary_fg } else { t.text },
                 TextAlign::Center,
                 Z_POPOVER,
             );
-            push_hit(hit_rects, *id, "popover_item", bx, foot_y, bw, btn_h);
+            push_hit(hit_rects, id, "popover_item", bx, foot_y, bw, btn_h);
         }
     }
 
@@ -2470,6 +2514,20 @@ fn layout_auth_footer_buttons(lx: f64, inner_w: f64) -> [(f64, f64); 3] {
     }
 }
 
+fn layout_auth_footer_buttons_two(lx: f64, inner_w: f64) -> [(f64, f64); 2] {
+    let preferred = [84.0_f64, 96.0_f64];
+    let min_gap = 6.0;
+    if inner_w >= preferred[0] + preferred[1] + min_gap {
+        [
+            (lx, preferred[0]),
+            (lx + inner_w - preferred[1], preferred[1]),
+        ]
+    } else {
+        let bw = ((inner_w - min_gap) * 0.5).max(16.0);
+        [(lx, bw), (lx + bw + min_gap, bw)]
+    }
+}
+
 const fn is_light_theme(theme: &ResolvedTheme) -> bool {
     theme.tokens.bg.r > 180 && theme.tokens.bg.g > 180 && theme.tokens.bg.b > 180
 }
@@ -2484,6 +2542,7 @@ const fn auth_status_slug(status: AuthProviderStatus) -> &'static str {
         AuthProviderStatus::Expiring => "expiring",
         AuthProviderStatus::Switching => "switching",
         AuthProviderStatus::NeedsLogin => "needs_login",
+        AuthProviderStatus::Unconfigured => "unconfigured",
     }
 }
 

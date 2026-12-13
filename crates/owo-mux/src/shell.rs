@@ -1270,9 +1270,28 @@ impl BoringShell {
             .find(|e| e.key == "auth.enabled_providers")
             .and_then(|e| e.current_value.as_array())
         {
-            let enabled: Vec<&str> = enabled_arr.iter().filter_map(Value::as_str).collect();
+            let enabled: Vec<String> = enabled_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::live_data::canonical_auth_provider_key)
+                .collect();
             for prov in &mut self.top_bar.auth_providers {
-                prov.enabled = enabled.contains(&prov.id.as_str());
+                let key = crate::live_data::canonical_auth_provider_key(&prov.id);
+                prov.enabled = enabled.iter().any(|e| e == &key);
+            }
+            if !self
+                .top_bar
+                .auth_providers
+                .iter()
+                .any(|p| p.enabled && p.id == self.top_bar.active_auth_provider_id)
+            {
+                self.top_bar.active_auth_provider_id = self
+                    .top_bar
+                    .auth_providers
+                    .iter()
+                    .find(|p| p.enabled)
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
             }
         }
     }
@@ -2143,16 +2162,27 @@ impl BoringShell {
         std::mem::take(&mut self.pending_auth_actions)
     }
 
+    /// Returns whether Tier 2/3 profile switching requires confirmation (`auth.switch_confirm`,
+    /// defaulting fail-closed to `true`).
+    #[must_use]
+    pub fn auth_switch_confirm_enabled(&self) -> bool {
+        self.settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "auth.switch_confirm")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true)
+    }
+
     fn is_live_auth_mode(&self) -> bool {
         self.live_workspace || self.top_bar.auth_live_rpc
     }
 
     fn canonical_authd_provider(provider_id: &str) -> String {
-        let lower = provider_id.trim().to_ascii_lowercase();
-        if lower == "github" {
-            "gh".to_owned()
-        } else {
-            lower
+        match provider_id.trim().to_ascii_lowercase().as_str() {
+            "github" => "gh".to_owned(),
+            "ts" => "tailscale".to_owned(),
+            other => other.to_owned(),
         }
     }
 
@@ -2186,9 +2216,10 @@ impl BoringShell {
             let _ = self.top_bar.mark_provider_switching(prov_id);
             format!("rpc:auth.switch:{prov_id}:{prof}")
         } else {
-            let outcome = self
-                .top_bar
-                .request_profile_switch(prov_id, prof, &active_sess, true);
+            let require_confirm = self.auth_switch_confirm_enabled();
+            let outcome =
+                self.top_bar
+                    .request_profile_switch(prov_id, prof, &active_sess, require_confirm);
             format!("{outcome:?}")
         }
     }
@@ -2249,6 +2280,9 @@ impl BoringShell {
     }
 
     fn trigger_auth_logout_or_expire(&mut self) -> String {
+        if self.live_workspace || self.top_bar.live_mode {
+            return String::new();
+        }
         let active_id = self.top_bar.active_auth_provider_id.clone();
         if let Some((provider, profile)) = self.active_auth_provider_and_profile() {
             self.pending_auth_actions.push(AuthShellAction::Logout {
@@ -8550,8 +8584,12 @@ impl BoringShell {
                         "key_tap:enter->auth_relogin".to_owned()
                     }
                     AuthFocusItem::SimulateExpired => {
-                        let _ = self.trigger_auth_logout_or_expire();
-                        "key_tap:enter->auth_expire".to_owned()
+                        if self.live_workspace || self.top_bar.live_mode {
+                            "key_tap:enter->auth_expire_disabled".to_owned()
+                        } else {
+                            let _ = self.trigger_auth_logout_or_expire();
+                            "key_tap:enter->auth_expire".to_owned()
+                        }
                     }
                     AuthFocusItem::Configure => {
                         self.close_all_overlays();
@@ -8766,8 +8804,12 @@ impl BoringShell {
                 format!("click:auth_action_relogin:{active_id}")
             }
             "auth_action_expire" => {
-                let active_id = self.trigger_auth_logout_or_expire();
-                format!("click:auth_action_expire:{active_id}")
+                if self.live_workspace || self.top_bar.live_mode {
+                    "click:auth_action_expire:disabled".to_owned()
+                } else {
+                    let active_id = self.trigger_auth_logout_or_expire();
+                    format!("click:auth_action_expire:{active_id}")
+                }
             }
             "auth_action_configure" => {
                 self.close_all_overlays();
