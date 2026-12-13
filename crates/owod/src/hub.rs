@@ -17,13 +17,16 @@ use owo_ctl::{
     APP_NAP_PING_INTERVAL_MS, AbilitiesGetParams, BorrowedRawEnvelope, Clock, ComponentListParams,
     ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
     ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, FEATURE_SCM_RIGHTS,
-    HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
-    HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
-    PollInterest, ProtocolCompat, RegisterParams, RpcCancelParams, ServerConfig,
-    ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams, StateWatchParams,
+    FRAME_LEN_MASK, FrameHeaderKind, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloSnapshot,
+    HubDrainingParams, HubDrainingReason, HubHandoffMode, INBAND_STREAM_ID_LEN, InbandFrame,
+    InflightTracker, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PeerAuthPolicy,
+    PeerCodeSigningIdentity, PeerRole, PollInterest, ProtocolCompat, RegisterParams,
+    RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus, StateDeltaParams,
+    StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
     StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
-    decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, validate_frame_len,
-    validate_product_write_scope, wait_ready, write_frame,
+    decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, encode_inband_frame,
+    parse_wire_header, validate_peering_notification, validate_product_write_scope, wait_ready,
+    write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -1408,7 +1411,8 @@ impl MicrokernelHub {
         }
     }
 
-    /// Dispatches one-way `notify` frames (`log.emit`, `state.publish`, `events.emit`).
+    /// Dispatches one-way `notify` frames (`log.emit`, `state.publish`, `events.emit`,
+    /// `stream.credit`, `stream.close`, `rpc.cancel`).
     pub fn dispatch_notify(
         &mut self,
         ctx: &mut SessionContext,
@@ -1435,11 +1439,81 @@ impl MicrokernelHub {
                 let _ = self.dispatch_request(ctx, "events.emit", params)?;
                 Ok(())
             }
+            METHOD_STREAM_CREDIT => {
+                let parsed: StreamCreditParams = parse_params(params, method)?;
+                parsed.validate()?;
+                validate_peering_notification(
+                    parsed.origin_host.as_deref(),
+                    parsed.hop_count,
+                    self.config.server.local_host_id.as_deref(),
+                )?;
+                let _ = self
+                    .stream_broker
+                    .authorize_inband_stream(parsed.stream_id, &ctx.session_id)?;
+                Ok(())
+            }
+            METHOD_STREAM_CLOSE => {
+                let parsed: StreamCloseParams = parse_params(params, method)?;
+                let _ = self.route_stream_close(ctx, &parsed)?;
+                Ok(())
+            }
+            "rpc.cancel" => {
+                let parsed: RpcCancelParams = parse_params(params, method)?;
+                parsed.validate()?;
+                Ok(())
+            }
             other => Err(CtlError::stream(
                 ErrorCode::MethodNotFound,
                 format!("notify method '{other}' is not supported by owod"),
             )),
         }
+    }
+
+    /// Validates a `stream.credit` notification and resolves the opposite endpoint's `session_id`
+    /// for live forwarding.
+    pub fn route_stream_credit(
+        &self,
+        ctx: &SessionContext,
+        params: &StreamCreditParams,
+    ) -> Result<String, CtlError> {
+        if self.draining.is_some() {
+            return Err(CtlError::stream(
+                ErrorCode::Unavailable,
+                "hub is draining for graceful handoff",
+            ));
+        }
+        params.validate()?;
+        validate_peering_notification(
+            params.origin_host.as_deref(),
+            params.hop_count,
+            self.config.server.local_host_id.as_deref(),
+        )?;
+        self.stream_broker
+            .resolve_inband_peer(params.stream_id, &ctx.session_id)
+            .map(str::to_owned)
+    }
+
+    /// Validates a `stream.close` notification, releases the caller's `StreamBroker` quota slot,
+    /// and returns the opposite endpoint's `session_id` (if bound) for live forwarding.
+    pub fn route_stream_close(
+        &mut self,
+        ctx: &SessionContext,
+        params: &StreamCloseParams,
+    ) -> Result<Option<String>, CtlError> {
+        if self.draining.is_some() {
+            return Err(CtlError::stream(
+                ErrorCode::Unavailable,
+                "hub is draining for graceful handoff",
+            ));
+        }
+        params.validate()?;
+        validate_peering_notification(
+            params.origin_host.as_deref(),
+            params.hop_count,
+            self.config.server.local_host_id.as_deref(),
+        )?;
+        self.stream_broker
+            .close_stream_for_session(params.stream_id, &ctx.session_id)
     }
 
     /// Brokers a `stream.open` request and returns the negotiated result plus any ephemeral
@@ -1455,9 +1529,18 @@ impl MicrokernelHub {
                 "hub is draining for graceful handoff; reconnect after backoff",
             ));
         }
+        let target_session_id = self
+            .registry
+            .get(&params.service_id)
+            .filter(|svc| svc.online)
+            .map(|svc| svc.session_id.clone());
         let stream_ctx = ctx.as_stream_ctx(&self.config.server);
-        self.stream_broker
-            .open_stream(&stream_ctx, params, self.config.shm_dir.as_deref())
+        self.stream_broker.open_stream(
+            &stream_ctx,
+            params,
+            self.config.shm_dir.as_deref(),
+            target_session_id,
+        )
     }
 
     /// Creates a live [`LogSubscription`] handle for direct `log.subscribe` callers.
@@ -1546,8 +1629,14 @@ struct PendingTable {
     waiters: HashMap<u64, PendingForward>,
 }
 
+struct ForwardedCallHandle {
+    target_peer: Arc<PeerConnection>,
+    target_req_id: u64,
+}
+
 /// Active peer transport registry used by [`HubServer`] to route live `service.call`,
-/// `stream.open` 1-FD `SCM_RIGHTS` handoffs, `hub.draining`, and subscription notifications.
+/// `stream.open` 1-FD `SCM_RIGHTS` handoffs, `inband` / `stream.credit` / `stream.close`,
+/// `rpc.cancel`, `hub.draining`, and subscription notifications.
 struct PeerConnection {
     subscriber_id: u64,
     writer: Mutex<UnixStream>,
@@ -1556,6 +1645,8 @@ struct PeerConnection {
     max_frame_bytes: usize,
     next_even_id: AtomicU64,
     pending: Mutex<PendingTable>,
+    inflight: Mutex<InflightTracker>,
+    forwarded_calls: Mutex<HashMap<u64, ForwardedCallHandle>>,
     registered_service: Mutex<Option<String>>,
 }
 
@@ -1617,6 +1708,128 @@ impl PeerConnection {
         self.write_raw_bytes(&bytes)
     }
 
+    fn track_incoming_request(&self, id: u64) -> Result<(), CtlError> {
+        let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
+        tracker.track_incoming(id)
+    }
+
+    fn record_forwarded_call(
+        &self,
+        caller_req_id: u64,
+        target_peer: Arc<PeerConnection>,
+        target_req_id: u64,
+    ) {
+        if let Ok(mut map) = self.forwarded_calls.lock() {
+            map.insert(
+                caller_req_id,
+                ForwardedCallHandle {
+                    target_peer,
+                    target_req_id,
+                },
+            );
+        }
+    }
+
+    fn remove_forwarded_call(&self, caller_req_id: u64) -> Option<ForwardedCallHandle> {
+        self.forwarded_calls
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&caller_req_id))
+    }
+
+    fn cleanup_forwarded_calls(&self) {
+        let drained: Vec<ForwardedCallHandle> = match self.forwarded_calls.lock() {
+            Ok(mut map) => map.drain().map(|(_, h)| h).collect(),
+            Err(_) => return,
+        };
+        for handle in drained {
+            let _ = handle.target_peer.take_waiter(handle.target_req_id);
+        }
+    }
+
+    fn complete_inflight(&self, id: u64) -> Result<bool, CtlError> {
+        let _ = self.remove_forwarded_call(id);
+        let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
+        Ok(tracker.complete(id))
+    }
+
+    fn finish_request_ok(&self, id: u64, result: Map<String, Value>) -> Result<bool, CtlError> {
+        if !self.complete_inflight(id)? {
+            return Ok(false);
+        }
+        self.write_envelope(&Envelope::ResOk { id, result })?;
+        Ok(true)
+    }
+
+    fn finish_request_err(&self, id: u64, error: ErrorObject) -> Result<bool, CtlError> {
+        if !self.complete_inflight(id)? {
+            return Ok(false);
+        }
+        self.write_envelope(&Envelope::ResErr { id, error })?;
+        Ok(true)
+    }
+
+    fn finish_request_raw(&self, id: u64, raw_frame: &[u8]) -> Result<bool, CtlError> {
+        if !self.complete_inflight(id)? {
+            return Ok(false);
+        }
+        self.write_raw_bytes(raw_frame)?;
+        Ok(true)
+    }
+
+    fn finish_request_ok_with_fd(
+        &self,
+        id: u64,
+        result: Map<String, Value>,
+        stream_tag: &[u8; 4],
+        fd: OwnedFd,
+    ) -> Result<bool, CtlError> {
+        if !self.complete_inflight(id)? {
+            return Ok(false);
+        }
+        write_res_and_handoff_fd(self, id, result, stream_tag, fd)?;
+        Ok(true)
+    }
+
+    /// Idempotently cancels `target_id` on this peer connection, emitting a single terminal
+    /// `ResErr(ErrorCode::Cancelled)` to the caller and cancelling/forwarding `rpc.cancel` to the
+    /// target service peer if `target_id` was a forwarded `service.call`.
+    fn cancel_request(
+        &self,
+        target_id: u64,
+        reason: Option<&str>,
+    ) -> Result<RpcCancelResult, CtlError> {
+        let (res, should_emit) = {
+            let mut tracker = self.inflight.lock().map_err(|_| CtlError::LockPoisoned)?;
+            tracker.cancel(target_id, reason)?
+        };
+        if should_emit {
+            let msg = match reason {
+                Some(r) => format!("request {target_id} cancelled: {r}"),
+                None => format!("request {target_id} cancelled"),
+            };
+            self.write_envelope(&Envelope::ResErr {
+                id: target_id,
+                error: ErrorObject::new(ErrorCode::Cancelled, msg),
+            })?;
+            if let Some(handle) = self.remove_forwarded_call(target_id) {
+                let _ = handle.target_peer.take_waiter(handle.target_req_id);
+                let mut cancel_params = Map::new();
+                cancel_params.insert("target_id".into(), Value::from(handle.target_req_id));
+                if let Some(r) = reason {
+                    cancel_params.insert("reason".into(), Value::String(r.to_owned()));
+                }
+                let _ = handle.target_peer.write_envelope(&Envelope::Notify {
+                    method: "rpc.cancel".to_owned(),
+                    seq: None,
+                    ts_ms: Some(now_unix_ms()),
+                    params: cancel_params,
+                });
+            }
+        }
+        Ok(res)
+    }
+
     fn insert_waiter(&self, target_req_id: u64, waiter: PendingForward) -> Result<(), CtlError> {
         let mut table = self.pending.lock().map_err(|_| CtlError::LockPoisoned)?;
         if table.closed {
@@ -1651,10 +1864,9 @@ impl PeerConnection {
                 format!("service '{service_id}' became unavailable ({reason})"),
             )
             .with_retryable(true);
-            let _ = waiter.caller_conn.write_envelope(&Envelope::ResErr {
-                id: waiter.caller_req_id,
-                error: err,
-            });
+            let _ = waiter
+                .caller_conn
+                .finish_request_err(waiter.caller_req_id, err);
         }
     }
 
@@ -1810,9 +2022,9 @@ impl HubServer {
                                     ts_ms: now_unix_ms(),
                                 });
                             }
-                            let _ = waiter.caller_conn.write_envelope(&Envelope::ResErr {
-                                id: waiter.caller_req_id,
-                                error: ErrorObject::new(
+                            let _ = waiter.caller_conn.finish_request_err(
+                                waiter.caller_req_id,
+                                ErrorObject::new(
                                     ErrorCode::Timeout,
                                     format!(
                                         "service.call to '{}' timed out",
@@ -1820,7 +2032,7 @@ impl HubServer {
                                     ),
                                 )
                                 .with_retryable(true),
-                            });
+                            );
                         }
                     }
 
@@ -1993,7 +2205,7 @@ fn handle_peer_connection(
         protocol_compat: Some(session.protocol_compat()),
     };
 
-    let raw_stream = session.into_inner();
+    let (raw_stream, inflight) = session.into_parts();
     let Ok(writer_stream) = raw_stream.try_clone() else {
         return;
     };
@@ -2007,6 +2219,8 @@ fn handle_peer_connection(
         max_frame_bytes,
         next_even_id: AtomicU64::new(2),
         pending: Mutex::new(PendingTable::default()),
+        inflight: Mutex::new(inflight),
+        forwarded_calls: Mutex::new(HashMap::new()),
         registered_service: Mutex::new(hello.client.service_id.clone()),
     });
 
@@ -2027,9 +2241,17 @@ fn handle_peer_connection(
             Err(_) => break,
         }
 
-        let raw_payload = match read_raw_json_payload(&mut reader_stream, max_frame_bytes) {
-            Ok(bytes) => bytes,
+        let live_frame = match read_live_wire_frame(&mut reader_stream, max_frame_bytes) {
+            Ok(frame) => frame,
             Err(_) => break,
+        };
+
+        let raw_payload = match live_frame {
+            LiveWireFrame::Inband(inband) => {
+                handle_live_inband_frame(&ctx, inband, &hub, &peers);
+                continue;
+            }
+            LiveWireFrame::Json(bytes) => bytes,
         };
 
         let Ok(borrowed) = decode_borrowed_raw_payload(&raw_payload) else {
@@ -2078,7 +2300,9 @@ fn handle_peer_connection(
                                     ),
                                 }
                             }
-                            let _ = waiter.caller_conn.write_raw_bytes(&frame);
+                            let _ = waiter
+                                .caller_conn
+                                .finish_request_raw(waiter.caller_req_id, &frame);
                         }
                         Err(err) => {
                             if let Ok(mut guard) = hub.lock() {
@@ -2089,16 +2313,29 @@ fn handle_peer_connection(
                                     now,
                                 );
                             }
-                            let _ = waiter.caller_conn.write_envelope(&Envelope::ResErr {
-                                id: waiter.caller_req_id,
-                                error: err.to_error_object(),
-                            });
+                            let _ = waiter
+                                .caller_conn
+                                .finish_request_err(waiter.caller_req_id, err.to_error_object());
                         }
                     }
                 }
             }
-            BorrowedRawEnvelope::Notify { method, params, .. } => {
-                if let Ok(map) = serde_json::from_str::<Map<String, Value>>(params.get()) {
+            BorrowedRawEnvelope::Notify {
+                method,
+                seq,
+                ts_ms,
+                params,
+            } => {
+                if method.as_ref() == METHOD_STREAM_CREDIT {
+                    handle_live_stream_credit(&ctx, seq, ts_ms, params.get(), &hub, &peers);
+                } else if method.as_ref() == METHOD_STREAM_CLOSE {
+                    handle_live_stream_close(&ctx, seq, ts_ms, params.get(), &hub, &peers);
+                } else if method.as_ref() == "rpc.cancel" {
+                    if let Ok(parsed) = serde_json::from_str::<RpcCancelParams>(params.get()) {
+                        let _ =
+                            peer_conn.cancel_request(parsed.target_id, parsed.reason.as_deref());
+                    }
+                } else if let Ok(map) = serde_json::from_str::<Map<String, Value>>(params.get()) {
                     let ok = hub
                         .lock()
                         .ok()
@@ -2110,7 +2347,35 @@ fn handle_peer_connection(
                 }
             }
             BorrowedRawEnvelope::Req { id, method, params } => {
-                if method.as_ref() == "service.call" {
+                if let Err(err) = peer_conn.track_incoming_request(id) {
+                    if peer_conn
+                        .write_envelope(&Envelope::ResErr {
+                            id,
+                            error: err.to_error_object(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if method.as_ref() == "rpc.cancel" {
+                    let cancel_outcome = serde_json::from_str::<RpcCancelParams>(params.get())
+                        .map_err(|err| {
+                            CtlError::InvalidParams(format!("invalid rpc.cancel params: {err}"))
+                        })
+                        .and_then(|parsed| {
+                            peer_conn.cancel_request(parsed.target_id, parsed.reason.as_deref())
+                        })
+                        .and_then(|res| to_result_map(&res));
+                    let write_res = match cancel_outcome {
+                        Ok(res_map) => peer_conn.finish_request_ok(id, res_map),
+                        Err(err) => peer_conn.finish_request_err(id, err.to_error_object()),
+                    };
+                    if write_res.is_err() {
+                        break;
+                    }
+                } else if method.as_ref() == "service.call" {
                     handle_live_service_call(
                         &ctx,
                         id,
@@ -2127,7 +2392,7 @@ fn handle_peer_connection(
                         serde_json::from_str(params.get()).map_err(|err| {
                             CtlError::InvalidParams(format!("invalid params object: {err}"))
                         });
-                    let reply = match parsed_map {
+                    let write_res = match parsed_map {
                         Ok(map) => {
                             let res = hub.lock().map_err(|_| CtlError::LockPoisoned).and_then(
                                 |mut g| g.dispatch_request(&mut ctx, method.as_ref(), map),
@@ -2139,20 +2404,16 @@ fn handle_peer_connection(
                                             *slot = ctx.service_id.clone();
                                         }
                                     }
-                                    Envelope::ResOk { id, result: ok_map }
+                                    peer_conn.finish_request_ok(id, ok_map)
                                 }
-                                Err(err) => Envelope::ResErr {
-                                    id,
-                                    error: err.to_error_object(),
-                                },
+                                Err(err) => {
+                                    peer_conn.finish_request_err(id, err.to_error_object())
+                                }
                             }
                         }
-                        Err(err) => Envelope::ResErr {
-                            id,
-                            error: err.to_error_object(),
-                        },
+                        Err(err) => peer_conn.finish_request_err(id, err.to_error_object()),
                     };
-                    if peer_conn.write_envelope(&reply).is_err() {
+                    if write_res.is_err() {
                         break;
                     }
                     flush_hub_subscriptions(&hub, &peers);
@@ -2165,6 +2426,7 @@ fn handle_peer_connection(
     if let Ok(mut map) = peers.lock() {
         map.remove(&session_id);
     }
+    peer_conn.cleanup_forwarded_calls();
     peer_conn.fail_all_waiters(ctx.service_id.as_deref().unwrap_or("peer"), "disconnected");
     if let Ok(mut guard) = hub.lock() {
         let _ = guard.cleanup_session(&ctx);
@@ -2267,10 +2529,8 @@ fn handle_live_service_call(
     let mut resolved_peer: Option<Arc<PeerConnection>> = None;
     let prep_result = {
         let Ok(mut guard) = hub.lock() else {
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: caller_req_id,
-                error: CtlError::LockPoisoned.to_error_object(),
-            });
+            let _ = caller_conn
+                .finish_request_err(caller_req_id, CtlError::LockPoisoned.to_error_object());
             return;
         };
         let now_mono = guard.now_mono_ms();
@@ -2310,13 +2570,16 @@ fn handle_live_service_call(
     let (target_peer, forwarded, now_mono) = match prep_result {
         Ok(triple) => triple,
         Err(err) => {
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: caller_req_id,
-                error: err.to_error_object(),
-            });
+            let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
             return;
         }
     };
+
+    caller_conn.record_forwarded_call(
+        caller_req_id,
+        Arc::clone(&target_peer),
+        forwarded.target_req_id,
+    );
 
     let waiter = PendingForward {
         caller_conn: Arc::clone(caller_conn),
@@ -2325,30 +2588,26 @@ fn handle_live_service_call(
         deadline_mono_ms: now_mono.saturating_add(forwarded.routing.effective_timeout_ms),
     };
     if let Err(err) = target_peer.insert_waiter(forwarded.target_req_id, waiter) {
+        let _ = caller_conn.remove_forwarded_call(caller_req_id);
         if let Ok(mut guard) = hub.lock() {
             guard
                 .registry_mut()
                 .record_call_error(&forwarded.routing.service_id, err.error_code(), now_mono);
         }
-        let _ = caller_conn.write_envelope(&Envelope::ResErr {
-            id: caller_req_id,
-            error: err.to_error_object(),
-        });
+        let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
         return;
     }
 
     if let Err(err) = target_peer.write_raw_bytes(&forwarded.wire_frame) {
         let _ = target_peer.take_waiter(forwarded.target_req_id);
+        let _ = caller_conn.remove_forwarded_call(caller_req_id);
         if let Ok(mut guard) = hub.lock() {
             let now = guard.now_mono_ms();
             guard
                 .registry_mut()
                 .record_call_error(&forwarded.routing.service_id, err.error_code(), now);
         }
-        let _ = caller_conn.write_envelope(&Envelope::ResErr {
-            id: caller_req_id,
-            error: err.to_error_object(),
-        });
+        let _ = caller_conn.finish_request_err(caller_req_id, err.to_error_object());
     }
 }
 
@@ -2402,6 +2661,129 @@ fn notify_service_with_fd(
     Ok(())
 }
 
+fn notify_service_inband(
+    target_conn: &PeerConnection,
+    stream_id: u32,
+    purpose: &str,
+) -> Result<(), CtlError> {
+    let mut notify_params = Map::new();
+    notify_params.insert("stream_id".into(), Value::from(stream_id));
+    notify_params.insert("purpose".into(), Value::String(purpose.to_owned()));
+    notify_params.insert(
+        "transport".into(),
+        Value::String(StreamTransport::Inband.as_str().to_owned()),
+    );
+    target_conn.write_envelope(&Envelope::Notify {
+        method: "stream.open".into(),
+        seq: None,
+        ts_ms: Some(now_unix_ms()),
+        params: notify_params,
+    })
+}
+
+fn handle_live_inband_frame(
+    ctx: &SessionContext,
+    inband: InbandFrame,
+    hub: &Arc<Mutex<MicrokernelHub>>,
+    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
+) {
+    let target_session = hub.lock().ok().and_then(|guard| {
+        guard
+            .stream_broker
+            .resolve_inband_peer(inband.stream_id, &ctx.session_id)
+            .ok()
+            .map(str::to_owned)
+    });
+    let Some(target_sid) = target_session else {
+        return;
+    };
+    let target_peer = peers
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&target_sid).cloned());
+    let Some(target_conn) = target_peer else {
+        return;
+    };
+    if let Ok(encoded) = encode_inband_frame(
+        inband.stream_id,
+        &inband.payload,
+        target_conn.max_frame_bytes,
+    ) {
+        let _ = target_conn.write_raw_bytes(&encoded);
+    }
+}
+
+fn handle_live_stream_credit(
+    ctx: &SessionContext,
+    seq: Option<u64>,
+    ts_ms: Option<u64>,
+    raw_params: &str,
+    hub: &Arc<Mutex<MicrokernelHub>>,
+    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
+) {
+    let Ok(parsed) = serde_json::from_str::<StreamCreditParams>(raw_params) else {
+        return;
+    };
+    let target_session = hub
+        .lock()
+        .ok()
+        .and_then(|guard| guard.route_stream_credit(ctx, &parsed).ok());
+    let Some(target_sid) = target_session else {
+        return;
+    };
+    let target_peer = peers
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&target_sid).cloned());
+    let Some(target_conn) = target_peer else {
+        return;
+    };
+    if let Ok(params) = parsed.to_json_map() {
+        let _ = target_conn.write_envelope(&Envelope::Notify {
+            method: METHOD_STREAM_CREDIT.to_owned(),
+            seq,
+            ts_ms,
+            params,
+        });
+    }
+}
+
+fn handle_live_stream_close(
+    ctx: &SessionContext,
+    seq: Option<u64>,
+    ts_ms: Option<u64>,
+    raw_params: &str,
+    hub: &Arc<Mutex<MicrokernelHub>>,
+    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
+) {
+    let Ok(parsed) = serde_json::from_str::<StreamCloseParams>(raw_params) else {
+        return;
+    };
+    let target_session = hub
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.route_stream_close(ctx, &parsed).ok())
+        .flatten();
+    let Some(target_sid) = target_session else {
+        return;
+    };
+    let target_peer = peers
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&target_sid).cloned());
+    let Some(target_conn) = target_peer else {
+        return;
+    };
+    if let Ok(params) = parsed.to_json_map() {
+        let _ = target_conn.write_envelope(&Envelope::Notify {
+            method: METHOD_STREAM_CLOSE.to_owned(),
+            seq,
+            ts_ms,
+            params,
+        });
+    }
+}
+
 fn handle_live_stream_open(
     ctx: &SessionContext,
     req_id: u64,
@@ -2413,11 +2795,11 @@ fn handle_live_stream_open(
     let params: StreamOpenParams = match serde_json::from_str(raw_params) {
         Ok(p) => p,
         Err(err) => {
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: req_id,
-                error: CtlError::InvalidParams(format!("invalid stream.open params: {err}"))
+            let _ = caller_conn.finish_request_err(
+                req_id,
+                CtlError::InvalidParams(format!("invalid stream.open params: {err}"))
                     .to_error_object(),
-            });
+            );
             return;
         }
     };
@@ -2426,10 +2808,8 @@ fn handle_live_stream_open(
     // without leaking descriptors or stream quotas, and drop `peers.lock()` before any socket I/O.
     let (brokered, target_conn) = {
         let Ok(mut guard) = hub.lock() else {
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: req_id,
-                error: CtlError::LockPoisoned.to_error_object(),
-            });
+            let _ =
+                caller_conn.finish_request_err(req_id, CtlError::LockPoisoned.to_error_object());
             return;
         };
         let target_session = guard
@@ -2441,23 +2821,20 @@ fn handle_live_stream_open(
             .as_deref()
             .and_then(|sid| peers.lock().ok().and_then(|m| m.get(sid).cloned()));
         let Some(tp) = target_peer else {
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: req_id,
-                error: ErrorObject::new(
+            let _ = caller_conn.finish_request_err(
+                req_id,
+                ErrorObject::new(
                     ErrorCode::Unavailable,
                     format!("target service '{}' is offline", params.service_id),
                 )
                 .with_retryable(true),
-            });
+            );
             return;
         };
         match guard.open_stream(ctx, &params) {
             Ok(b) => (b, tp),
             Err(err) => {
-                let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                    id: req_id,
-                    error: err.to_error_object(),
-                });
+                let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
                 return;
             }
         }
@@ -2470,35 +2847,40 @@ fn handle_live_stream_open(
             if let Ok(mut guard) = hub.lock() {
                 let _ = guard.stream_broker.close_stream(stream_id);
             }
-            let _ = caller_conn.write_envelope(&Envelope::ResErr {
-                id: req_id,
-                error: err.to_error_object(),
-            });
+            let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
             return;
         }
     };
 
     let stream_tag = stream_id.to_be_bytes();
     let handoff_result: Result<(), CtlError> = match brokered.result.transport {
-        StreamTransport::Inband => caller_conn.write_envelope(&Envelope::ResOk {
-            id: req_id,
-            result: res_map,
-        }),
+        StreamTransport::Inband => {
+            if let Err(err) = notify_service_inband(&target_conn, stream_id, &params.purpose) {
+                let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
+                Err(err)
+            } else {
+                caller_conn.finish_request_ok(req_id, res_map).map(|_| ())
+            }
+        }
         StreamTransport::Fd | StreamTransport::Shm => {
             if let Some((caller_fd, service_fd)) = brokered.socketpair {
-                notify_service_with_fd(
+                if let Err(err) = notify_service_with_fd(
                     &target_conn,
                     stream_id,
                     &params.purpose,
                     "socket",
                     &stream_tag,
                     service_fd,
-                )
-                .and_then(|()| {
-                    write_res_and_handoff_fd(caller_conn, req_id, res_map, &stream_tag, caller_fd)
-                })
+                ) {
+                    let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
+                    Err(err)
+                } else {
+                    caller_conn
+                        .finish_request_ok_with_fd(req_id, res_map, &stream_tag, caller_fd)
+                        .map(|_| ())
+                }
             } else if let Some((_region, shm_fd)) = brokered.shm_handoff {
-                dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
+                match dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
                     notify_service_with_fd(
                         &target_conn,
                         stream_id,
@@ -2507,15 +2889,17 @@ fn handle_live_stream_open(
                         &stream_tag,
                         service_shm_fd,
                     )
-                    .and_then(|()| {
-                        write_res_and_handoff_fd(caller_conn, req_id, res_map, &stream_tag, shm_fd)
-                    })
-                })
+                }) {
+                    Ok(()) => caller_conn
+                        .finish_request_ok_with_fd(req_id, res_map, &stream_tag, shm_fd)
+                        .map(|_| ()),
+                    Err(err) => {
+                        let _ = caller_conn.finish_request_err(req_id, err.to_error_object());
+                        Err(err)
+                    }
+                }
             } else {
-                caller_conn.write_envelope(&Envelope::ResOk {
-                    id: req_id,
-                    result: res_map,
-                })
+                caller_conn.finish_request_ok(req_id, res_map).map(|_| ())
             }
         }
     };
@@ -2527,20 +2911,48 @@ fn handle_live_stream_open(
     }
 }
 
-/// Reads one `u32 BE` length-prefixed JSON control frame payload without parsing it.
-///
-/// Calls `validate_frame_len` directly (preserving `FrameTooLarge` on legacy `0x7B` NDJSON).
-fn read_raw_json_payload<R: Read>(
+enum LiveWireFrame {
+    Json(Vec<u8>),
+    Inband(InbandFrame),
+}
+
+/// Reads one multiplexed `u32 BE` length-prefixed wire frame (`Json` control or `bit 31` `Inband`),
+/// preserving `FrameTooLarge` on legacy `0x7B` NDJSON crosstalk and failing closed on reserved
+/// `bit 30` CBOR frames before allocating payload storage.
+fn read_live_wire_frame<R: Read>(
     reader: &mut R,
     max_frame_bytes: usize,
-) -> Result<Vec<u8>, CtlError> {
+) -> Result<LiveWireFrame, CtlError> {
     let mut hdr = [0u8; 4];
     read_exact_with_timeout(reader, &mut hdr, "frame header")?;
     let header_word = u32::from_be_bytes(hdr);
-    let len = validate_frame_len(header_word, max_frame_bytes)?;
-    let mut payload = vec![0u8; len];
-    read_exact_with_timeout(reader, &mut payload, "frame payload")?;
-    Ok(payload)
+    let cap = max_frame_bytes.min(MAX_FRAME_BYTES);
+    let masked_len = (header_word & FRAME_LEN_MASK) as usize;
+    if masked_len > cap {
+        return Err(CtlError::FrameTooLarge {
+            len: header_word as usize,
+            max: cap,
+        });
+    }
+    match parse_wire_header(header_word, cap)? {
+        FrameHeaderKind::Json { payload_len } => {
+            let mut payload = vec![0u8; payload_len];
+            read_exact_with_timeout(reader, &mut payload, "frame payload")?;
+            Ok(LiveWireFrame::Json(payload))
+        }
+        FrameHeaderKind::Inband { payload_len } => {
+            let mut stream_id_buf = [0u8; INBAND_STREAM_ID_LEN];
+            read_exact_with_timeout(reader, &mut stream_id_buf, "inband stream_id")?;
+            let mut payload = vec![0u8; payload_len - INBAND_STREAM_ID_LEN];
+            if !payload.is_empty() {
+                read_exact_with_timeout(reader, &mut payload, "inband payload")?;
+            }
+            Ok(LiveWireFrame::Inband(InbandFrame {
+                stream_id: u32::from_be_bytes(stream_id_buf),
+                payload,
+            }))
+        }
+    }
 }
 
 fn read_exact_with_timeout<R: Read>(

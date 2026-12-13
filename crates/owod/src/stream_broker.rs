@@ -48,6 +48,7 @@ pub struct ActiveStream {
     pub caller_session_id: String,
     pub caller_owner: OwnerIdentity,
     pub target_service_id: String,
+    pub target_session_id: Option<String>,
     pub purpose: String,
     pub transport: StreamTransport,
     pub fd_kind: Option<StreamFdKind>,
@@ -105,6 +106,7 @@ impl StreamBroker {
         ctx: &StreamPeerContext<'_>,
         params: &StreamOpenParams,
         shm_dir: Option<&Path>,
+        target_session_id: Option<String>,
     ) -> Result<BrokeredStream, CtlError> {
         params.validate()?;
 
@@ -202,6 +204,7 @@ impl StreamBroker {
                 caller_session_id: ctx.session_id.to_owned(),
                 caller_owner: ctx.owner,
                 target_service_id: params.service_id.clone(),
+                target_session_id,
                 purpose: params.purpose.clone(),
                 transport,
                 fd_kind,
@@ -219,6 +222,93 @@ impl StreamBroker {
         })
     }
 
+    /// Verifies that `stream_id` is an active `inband` stream accessible to `sender_session_id`
+    /// (either caller or target).
+    pub fn authorize_inband_stream(
+        &self,
+        stream_id: u32,
+        sender_session_id: &str,
+    ) -> Result<&ActiveStream, CtlError> {
+        if stream_id == 0 {
+            return Err(CtlError::InvalidParams("stream_id must be >= 1".into()));
+        }
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Err(CtlError::InvalidParams(format!(
+                "unknown stream_id {stream_id}"
+            )));
+        };
+        if stream.transport != StreamTransport::Inband {
+            return Err(CtlError::stream(
+                ErrorCode::UnsupportedTransport,
+                format!(
+                    "stream {stream_id} uses '{}' transport, not 'inband'",
+                    stream.transport.as_str()
+                ),
+            ));
+        }
+        let is_caller = stream.caller_session_id == sender_session_id;
+        let is_target = stream.target_session_id.as_deref() == Some(sender_session_id);
+        if !is_caller && !is_target {
+            return Err(CtlError::stream(
+                ErrorCode::Forbidden,
+                format!("session '{sender_session_id}' is not an endpoint of stream {stream_id}"),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Resolves the opposite peer's `session_id` for bidirectional `inband` / `stream.credit`
+    /// routing, failing closed on unknown, non-inband, unauthorized, or unbound streams.
+    pub fn resolve_inband_peer(
+        &self,
+        stream_id: u32,
+        sender_session_id: &str,
+    ) -> Result<&str, CtlError> {
+        let stream = self.authorize_inband_stream(stream_id, sender_session_id)?;
+        if stream.caller_session_id == sender_session_id {
+            stream.target_session_id.as_deref().ok_or_else(|| {
+                CtlError::stream(
+                    ErrorCode::Unavailable,
+                    format!("stream {stream_id} has no bound target peer session"),
+                )
+            })
+        } else {
+            Ok(stream.caller_session_id.as_str())
+        }
+    }
+
+    /// Authorizes and closes `stream_id` on behalf of either endpoint (`caller_session_id` or
+    /// `target_session_id`), releasing the caller's quota slot and returning the opposite peer's
+    /// `session_id` (if bound) so `stream.close` can be forwarded.
+    pub fn close_stream_for_session(
+        &mut self,
+        stream_id: u32,
+        sender_session_id: &str,
+    ) -> Result<Option<String>, CtlError> {
+        if stream_id == 0 {
+            return Err(CtlError::InvalidParams("stream_id must be >= 1".into()));
+        }
+        let peer_session = {
+            let Some(stream) = self.streams.get(&stream_id) else {
+                return Err(CtlError::InvalidParams(format!(
+                    "unknown stream_id {stream_id}"
+                )));
+            };
+            if stream.caller_session_id == sender_session_id {
+                stream.target_session_id.clone()
+            } else if stream.target_session_id.as_deref() == Some(sender_session_id) {
+                Some(stream.caller_session_id.clone())
+            } else {
+                return Err(CtlError::stream(
+                    ErrorCode::Forbidden,
+                    format!("session '{sender_session_id}' cannot close stream {stream_id}"),
+                ));
+            }
+        };
+        let _ = self.close_stream(stream_id);
+        Ok(peer_session)
+    }
+
     /// Closes/releases one active stream slot by `stream_id`.
     pub fn close_stream(&mut self, stream_id: u32) -> Option<ActiveStream> {
         let removed = self.streams.remove(&stream_id)?;
@@ -226,17 +316,24 @@ impl StreamBroker {
         Some(removed)
     }
 
-    /// Releases all stream slots owned by `session_id` (e.g., on control socket EOF).
+    /// Releases all stream slots owned by `session_id` (plus any `inband` streams whose target
+    /// session disconnected).
     pub fn cleanup_session(&mut self, session_id: &str) -> usize {
         let ids: Vec<u32> = self
             .streams
             .iter()
-            .filter_map(|(&id, s)| (s.caller_session_id == session_id).then_some(id))
+            .filter_map(|(&id, s)| {
+                let owns_slot = s.caller_session_id == session_id;
+                let target_inband = s.transport == StreamTransport::Inband
+                    && s.target_session_id.as_deref() == Some(session_id);
+                (owns_slot || target_inband).then_some(id)
+            })
             .collect();
-        for id in &ids {
-            self.streams.remove(id);
+        for &id in &ids {
+            if let Some(removed) = self.streams.remove(&id) {
+                decrement_session_count(&mut self.session_counts, &removed.caller_session_id);
+            }
         }
-        self.session_counts.remove(session_id);
         ids.len()
     }
 

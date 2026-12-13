@@ -80,6 +80,18 @@ pub const FEATURE_SCM_RIGHTS: &str = "scm_rights";
 /// Canonical feature name advertising MSB `bit 31` `inband` binary stream framing.
 pub const FEATURE_INBAND_STREAMS: &str = "inband_streams";
 
+/// Canonical feature name advertising `stream.credit` backpressure notifications.
+pub const FEATURE_STREAM_CREDIT: &str = "stream_credit";
+
+/// Control-plane notification method granting additional inbound bytes on an `inband` stream.
+pub const METHOD_STREAM_CREDIT: &str = "stream.credit";
+
+/// Control-plane notification method closing an active stream and releasing its slot/credits.
+pub const METHOD_STREAM_CLOSE: &str = "stream.close";
+
+/// Hard upper bound on any single stream's credit window (`4 MiB`).
+pub const MAX_CREDIT_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Canonical feature name advertising idempotent `rpc.cancel` support.
 pub const FEATURE_RPC_CANCEL: &str = "rpc_cancel";
 
@@ -4919,6 +4931,96 @@ impl StreamOpenResult {
             }
         }
         Ok(())
+    }
+}
+
+/// Wire parameters for `Notify { method: "stream.credit", params }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamCreditParams {
+    pub stream_id: u32,
+    pub grant_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_count: Option<u8>,
+}
+
+impl StreamCreditParams {
+    /// Validates `stream.credit` parameters fail-closed (`stream_id >= 1`, `grant_bytes` in
+    /// `1..=MAX_CREDIT_WINDOW_BYTES`, and valid peering headers).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.stream_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "stream.credit stream_id must be >= 1".into(),
+            ));
+        }
+        if self.grant_bytes == 0 || self.grant_bytes > MAX_CREDIT_WINDOW_BYTES {
+            return Err(CtlError::InvalidParams(format!(
+                "stream.credit grant_bytes {} outside 1..={MAX_CREDIT_WINDOW_BYTES}",
+                self.grant_bytes
+            )));
+        }
+        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
+        Ok(())
+    }
+
+    /// Serializes into a JSON object map for an `owo-ctl` `Envelope::Notify`.
+    pub fn to_json_map(&self) -> Result<Map<String, Value>, CtlError> {
+        self.validate()?;
+        let val = serde_json::to_value(self).map_err(|err| {
+            CtlError::InvalidFrame(format!("serialize stream.credit params: {err}"))
+        })?;
+        match val {
+            Value::Object(map) => Ok(map),
+            _ => Err(CtlError::InvalidFrame(
+                "stream.credit params did not serialize to object".into(),
+            )),
+        }
+    }
+}
+
+/// Wire parameters for `Notify { method: "stream.close", params }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamCloseParams {
+    pub stream_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_count: Option<u8>,
+}
+
+impl StreamCloseParams {
+    /// Validates `stream.close` parameters fail-closed (`stream_id >= 1`, bounded printable
+    /// `reason`, and valid peering headers).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.stream_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "stream.close stream_id must be >= 1".into(),
+            ));
+        }
+        if let Some(ref reason) = self.reason {
+            validate_printable_field(reason, "stream.close reason", 256)?;
+        }
+        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
+        Ok(())
+    }
+
+    /// Serializes into a JSON object map for an `owo-ctl` `Envelope::Notify`.
+    pub fn to_json_map(&self) -> Result<Map<String, Value>, CtlError> {
+        self.validate()?;
+        let val = serde_json::to_value(self).map_err(|err| {
+            CtlError::InvalidFrame(format!("serialize stream.close params: {err}"))
+        })?;
+        match val {
+            Value::Object(map) => Ok(map),
+            _ => Err(CtlError::InvalidFrame(
+                "stream.close params did not serialize to object".into(),
+            )),
+        }
     }
 }
 

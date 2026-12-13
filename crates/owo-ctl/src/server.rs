@@ -18,8 +18,8 @@ use crate::codec::{
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::model::{
     ClientIdentity, Envelope, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    HelloParams, HelloResult, HelloSnapshot, PeerRole, RESERVED_HOST_LOCAL, RpcCancelParams,
-    RpcCancelResult, ServiceCallParams, StreamOpenParams, default_max_frame_bytes,
+    FEATURE_STREAM_CREDIT, HelloParams, HelloResult, HelloSnapshot, PeerRole, RESERVED_HOST_LOCAL,
+    RpcCancelParams, RpcCancelResult, ServiceCallParams, StreamOpenParams, default_max_frame_bytes,
     enforce_call_deadline, is_valid_feature_name, validate_call_stack,
     validate_peering_notification, validate_product_write_scope,
     validate_service_namespace_registration,
@@ -91,6 +91,7 @@ impl Default for ServerConfig {
             features: vec![
                 FEATURE_SCM_RIGHTS.into(),
                 FEATURE_INBAND_STREAMS.into(),
+                FEATURE_STREAM_CREDIT.into(),
                 FEATURE_RPC_CANCEL.into(),
             ],
             hub_epoch: 1,
@@ -242,14 +243,34 @@ pub fn negotiate_hello(
     Ok(res)
 }
 
+/// Per-session tracker enforcing odd client request parity, duplicate-ID rejection,
+/// `MAX_INFLIGHT_REQUESTS` limits, single terminal response emission, and idempotent `rpc.cancel`.
 #[derive(Debug, Default)]
-struct InflightTracker {
+pub struct InflightTracker {
     active: HashSet<u64>,
     completed: HashSet<u64>,
     completed_order: VecDeque<u64>,
 }
 
 impl InflightTracker {
+    /// Creates an empty [`InflightTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of currently active in-flight client requests.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Returns `true` when `id` is currently active in-flight.
+    #[must_use]
+    pub fn is_active(&self, id: u64) -> bool {
+        self.active.contains(&id)
+    }
+
     fn record_completed(&mut self, id: u64) {
         if self.completed.insert(id) {
             self.completed_order.push_back(id);
@@ -261,7 +282,9 @@ impl InflightTracker {
         }
     }
 
-    fn track_incoming(&mut self, id: u64) -> Result<(), CtlError> {
+    /// Registers an incoming client request ID, enforcing odd parity, duplicate-ID rejection
+    /// (`INVALID_FRAME`), and `MAX_INFLIGHT_REQUESTS` (`TOO_MANY_INFLIGHT`).
+    pub fn track_incoming(&mut self, id: u64) -> Result<(), CtlError> {
         if id == 0 {
             return Err(CtlError::InvalidParams("req.id must be >= 1".into()));
         }
@@ -285,7 +308,9 @@ impl InflightTracker {
         Ok(())
     }
 
-    fn complete(&mut self, id: u64) -> bool {
+    /// Marks `id` completed, returning `true` only if `id` was active (enforcing single terminal
+    /// response emission).
+    pub fn complete(&mut self, id: u64) -> bool {
         if self.active.remove(&id) {
             self.record_completed(id);
             true
@@ -294,7 +319,12 @@ impl InflightTracker {
         }
     }
 
-    fn cancel(&mut self, target_id: u64, reason: Option<&str>) -> Result<(RpcCancelResult, bool), CtlError> {
+    /// Idempotently cancels `target_id`. Returns `(result, should_emit_cancelled_response)`.
+    pub fn cancel(
+        &mut self,
+        target_id: u64,
+        reason: Option<&str>,
+    ) -> Result<(RpcCancelResult, bool), CtlError> {
         let check = RpcCancelParams {
             target_id,
             reason: reason.map(str::to_owned),
@@ -479,6 +509,13 @@ impl<S: Read + Write> CtlServerSession<S> {
     #[must_use]
     pub fn into_inner(self) -> S {
         self.stream
+    }
+
+    /// Consumes the session and returns `(stream, inflight_tracker)` so a split live loop can
+    /// preserve odd/duplicate/`MAX_INFLIGHT_REQUESTS` enforcement and idempotent `rpc.cancel`.
+    #[must_use]
+    pub fn into_parts(self) -> (S, InflightTracker) {
+        (self.stream, self.inflight)
     }
 
     /// Allocates the next even daemon-initiated request ID (`2, 4, 6, ...`).
