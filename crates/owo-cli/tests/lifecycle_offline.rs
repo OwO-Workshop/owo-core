@@ -1475,3 +1475,138 @@ fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests
 
     Ok(())
 }
+
+#[test]
+fn doctor_fix_fails_closed_on_group_and_world_writable_dirs_and_files() -> TestResult {
+    let tmp = TempTestDir::new("doctor-writable")?;
+    let owo_home = tmp.path().join("owo-home");
+    let sock_path = owo_home.join("global/run/owod.sock");
+
+    // Bootstrap a clean 0700 layout first.
+    let init = run_doctor(&owo_home, &sock_path, true)?;
+    assert!(init.ok, "initial doctor --fix failed: {:?}", init.checks);
+
+    // Seed global DB and component DB.
+    let owo_db = owo_home.join("global/db/owo.db");
+    write_synthetic_sqlite(&owo_db, 1, b"core-state")?;
+    let buddy_dir = owo_home.join("buddy");
+    fs::create_dir_all(&buddy_dir)?;
+    fs::set_permissions(&buddy_dir, fs::Permissions::from_mode(0o700))?;
+    let buddy_db = buddy_dir.join("buddy.db");
+    write_synthetic_sqlite(&buddy_db, 1, b"buddy-state")?;
+    write_component_manifest(
+        &owo_home,
+        "buddy.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "bin/buddy" },
+            "storage": {
+                "sqlite_dbs": [
+                    { "name": "buddy.db", "rel_path": "buddy.db", "schema_version": 1 }
+                ]
+            },
+            "doctor": {
+                "checks": [
+                    {
+                        "id": "buddy-db-mode",
+                        "kind": "mode_check",
+                        "target_rel": "buddy.db",
+                        "fix_hint": "chmod 0600 buddy.db"
+                    }
+                ]
+            }
+        }),
+    )?;
+
+    // Tamper with managed dirs (0777, 0775), global DB (0666), component DB (0664), and backups dir (0775).
+    let global_db_dir = owo_home.join("global/db");
+    let global_run_dir = owo_home.join("global/run");
+    let backups_dir = owo_home.join("global/backups");
+    fs::create_dir_all(&backups_dir)?;
+    fs::set_permissions(&global_db_dir, fs::Permissions::from_mode(0o777))?;
+    fs::set_permissions(&global_run_dir, fs::Permissions::from_mode(0o775))?;
+    fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o775))?;
+    fs::set_permissions(&owo_db, fs::Permissions::from_mode(0o666))?;
+    fs::set_permissions(&buddy_db, fs::Permissions::from_mode(0o664))?;
+
+    // Both `owo doctor` and `owo doctor --fix` must refuse to chmod and report failed + hint.
+    for fix_flag in [false, true] {
+        let report = run_doctor(&owo_home, &sock_path, fix_flag)?;
+        assert!(
+            !report.ok,
+            "doctor (fix={fix_flag}) must fail when group/world-writable paths exist"
+        );
+
+        for (check_id, expected_octal, expected_chmod) in [
+            ("layout.global.db", "0777", "chmod 0700"),
+            ("layout.global.run", "0775", "chmod 0700"),
+            ("global.db.owo.db.mode", "0666", "chmod 0600"),
+            ("component.buddy.probe.buddy-db-mode", "0664", "chmod 0600"),
+        ] {
+            let check = report
+                .checks
+                .iter()
+                .find(|c| c.id == check_id)
+                .ok_or_else(|| format!("missing check '{check_id}'"))?;
+            assert_eq!(
+                check.status, "failed",
+                "check {check_id} (fix={fix_flag}) must be failed, got {check:?}"
+            );
+            assert!(
+                check.message.contains(expected_octal),
+                "check {check_id} message missing octal mode {expected_octal}: {}",
+                check.message
+            );
+            let hint = check
+                .fix_hint
+                .as_deref()
+                .ok_or_else(|| format!("check {check_id} missing fix_hint"))?;
+            assert!(
+                hint.contains(expected_chmod),
+                "check {check_id} fix_hint missing {expected_chmod}: {hint}"
+            );
+            assert!(
+                hint.to_ascii_lowercase().contains("tamper")
+                    || hint.to_ascii_lowercase().contains("inspect"),
+                "check {check_id} fix_hint must warn to inspect for tampering: {hint}"
+            );
+        }
+
+        // On-disk modes MUST remain untouched.
+        assert_eq!(
+            fs::symlink_metadata(&global_db_dir)?.permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::symlink_metadata(&global_run_dir)?.permissions().mode() & 0o777,
+            0o775
+        );
+        assert_eq!(
+            fs::symlink_metadata(&owo_db)?.permissions().mode() & 0o777,
+            0o666
+        );
+        assert_eq!(
+            fs::symlink_metadata(&buddy_db)?.permissions().mode() & 0o777,
+            0o664
+        );
+    }
+
+    // Default `execute_backup` into group-writable `global/backups` (0775) also fails closed.
+    let bak_err = execute_backup(&owo_home, None)
+        .err()
+        .ok_or("execute_backup must fail closed on 0775 global/backups")?;
+    let bak_msg = bak_err.to_string();
+    assert!(bak_msg.contains("0775"), "missing octal mode in: {bak_msg}");
+    assert!(
+        bak_msg.contains("chmod 0700"),
+        "missing chmod guidance in: {bak_msg}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&backups_dir)?.permissions().mode() & 0o777,
+        0o775
+    );
+
+    Ok(())
+}

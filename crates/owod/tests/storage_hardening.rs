@@ -991,3 +991,125 @@ fn log_store_enforces_storage_cap_backs_off_for_readers_and_bounds_read_snapshot
 
     Ok(())
 }
+
+#[test]
+fn fail_closed_on_group_and_world_writable_db_dirs_and_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owod::db_migrations::{DbOpenOptions, open_hardened_connection};
+
+    // 1. Group/world-writable parent directories (0777, 0775) fail closed without chmod.
+    for bad_dir_mode in [0o777_u32, 0o775_u32] {
+        let dir = TempTestDir::new(&format!("bad-dir-{bad_dir_mode:o}"))?;
+        let db_dir = dir.path().join("db");
+        fs::create_dir_all(&db_dir)?;
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(bad_dir_mode))?;
+        let db_path = db_dir.join("owo.db");
+
+        let err = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())
+            .err()
+            .ok_or("expected InsecurePermissions for group/world-writable parent dir")?;
+        assert!(
+            matches!(err, DbError::InsecurePermissions { mode, .. } if (mode & 0o777) == bad_dir_mode),
+            "expected InsecurePermissions({bad_dir_mode:#o}), got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&db_dir.display().to_string()),
+            "missing path in: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{bad_dir_mode:04o}")),
+            "missing octal mode in: {msg}"
+        );
+        assert!(
+            msg.contains("chmod 0700"),
+            "missing chmod guidance in: {msg}"
+        );
+
+        let after_mode = fs::symlink_metadata(&db_dir)?.permissions().mode() & 0o777;
+        assert_eq!(
+            after_mode, bad_dir_mode,
+            "parent dir mode must remain untouched on fail-closed"
+        );
+    }
+
+    // 2. Group/world-writable DB, -wal, and -shm files (0666, 0664) fail closed without chmod.
+    for bad_file_mode in [0o666_u32, 0o664_u32] {
+        let dir = TempTestDir::new(&format!("bad-db-{bad_file_mode:o}"))?;
+        let db_dir = dir.path().join("db");
+        let db_path = db_dir.join("owo.db");
+        let conn = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())?;
+        drop(conn);
+
+        // Ensure sidecars exist so we can tamper with each target independently.
+        let wal = db_dir.join("owo.db-wal");
+        let shm = db_dir.join("owo.db-shm");
+        if !wal.exists() {
+            fs::write(&wal, b"")?;
+            fs::set_permissions(&wal, fs::Permissions::from_mode(0o600))?;
+        }
+        if !shm.exists() {
+            fs::write(&shm, b"")?;
+            fs::set_permissions(&shm, fs::Permissions::from_mode(0o600))?;
+        }
+
+        for target in [&db_path, &wal, &shm] {
+            fs::set_permissions(target, fs::Permissions::from_mode(bad_file_mode))?;
+
+            let err = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())
+                .err()
+                .ok_or("expected InsecurePermissions for group/world-writable DB/sidecar")?;
+            assert!(
+                matches!(err, DbError::InsecurePermissions { mode, .. } if (mode & 0o777) == bad_file_mode),
+                "expected InsecurePermissions({bad_file_mode:#o}) for {}, got {err:?}",
+                target.display()
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&target.display().to_string()),
+                "missing path in: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{bad_file_mode:04o}")),
+                "missing octal mode in: {msg}"
+            );
+            assert!(
+                msg.contains("chmod 0600"),
+                "missing chmod guidance in: {msg}"
+            );
+
+            let after_mode = fs::symlink_metadata(target)?.permissions().mode() & 0o777;
+            assert_eq!(
+                after_mode,
+                bad_file_mode,
+                "target {} mode must remain untouched on fail-closed",
+                target.display()
+            );
+
+            // Restore strict mode before checking the next sidecar target.
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+
+    // 3. Safe auto-heal regression: read-excessive 0755 dir and 0644 DB file still auto-tighten.
+    let safe_dir = TempTestDir::new("safe-auto-heal")?;
+    let db_dir = safe_dir.path().join("db");
+    let db_path = db_dir.join("owo.db");
+    let conn = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())?;
+    drop(conn);
+    fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644))?;
+
+    let reopened = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())?;
+    drop(reopened);
+    assert_eq!(
+        fs::symlink_metadata(&db_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&db_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    Ok(())
+}

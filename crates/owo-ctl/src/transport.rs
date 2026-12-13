@@ -37,7 +37,9 @@ const ENV_OWO_HOME: &str = "OWO_HOME";
 
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
-fn current_euid() -> u32 {
+/// Returns the current effective Unix user ID (`geteuid()`).
+#[must_use]
+pub fn current_euid() -> u32 {
     // SAFETY: `geteuid()` is thread-safe and infallible.
     unsafe { libc::geteuid() }
 }
@@ -212,8 +214,9 @@ pub fn darwin_user_temp_dir() -> Option<PathBuf> {
 
 /// Ensures `dir` exists as a non-symlink directory owned by `geteuid()` with mode `0700`.
 ///
-/// Legacy `0755` user-owned directories are auto-tightened to `0700` via `O_DIRECTORY | O_NOFOLLOW`
-/// + `fchmod` (Pillar 6 self-healing).
+/// Group/world-writable directories (`mode & 0o022 != 0`) fail closed without modifying on-disk
+/// permissions. Same-UID read/exec-excessive directories (e.g. `0755`) are auto-tightened to
+/// `0700` via `O_DIRECTORY | O_NOFOLLOW` + `fchmod`.
 pub fn ensure_socket_dir(dir: &Path) -> Result<(), CtlError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -278,8 +281,20 @@ pub fn ensure_socket_dir(dir: &Path) -> Result<(), CtlError> {
             reason: "socket directory is not owned by the current effective user".into(),
         });
     }
+    if mode & 0o022 != 0 {
+        return Err(CtlError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: format!(
+                "refusing group/world-writable socket directory (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0700 '{}'` or remove it manually",
+                dir.display()
+            ),
+        });
+    }
     if mode & 0o077 != 0 {
-        // Auto-tighten user-owned directory via fchmod on the verified O_NOFOLLOW fd.
+        // Safe auto-tighten for user-owned read/exec-excessive directory via verified O_NOFOLLOW fd.
         // SAFETY: `fd` refers to the verified user-owned non-symlink directory.
         if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
             return Err(CtlError::io(
@@ -430,8 +445,49 @@ fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
     // SAFETY: `raw_fd` is a newly opened valid file descriptor.
     let file = unsafe { File::from_raw_fd(raw_fd) };
 
-    // SAFETY: `file` is open; `fchmod` ensures `0600` even if the file pre-existed.
-    let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    let meta = file
+        .metadata()
+        .map_err(|err| CtlError::io(format!("fstat lock {}", lock_path.display()), err))?;
+    if !meta.is_file() {
+        return Err(CtlError::InvalidPath {
+            path: lock_path.display().to_string(),
+            reason: "socket lock path is not a regular file".into(),
+        });
+    }
+    let expected_uid = current_euid();
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    if uid != expected_uid {
+        return Err(CtlError::InsecurePermissions {
+            path: lock_path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: "socket lock file is not owned by the current effective user".into(),
+        });
+    }
+    if mode & 0o022 != 0 {
+        return Err(CtlError::InsecurePermissions {
+            path: lock_path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: format!(
+                "refusing group/world-writable socket lock file (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0600 '{}'` or remove it manually",
+                lock_path.display()
+            ),
+        });
+    }
+    if (mode & 0o777) != 0o600 {
+        // Safe auto-tighten for user-owned read-excessive lockfile via verified O_NOFOLLOW fd.
+        // SAFETY: `file` is open and refers to the verified user-owned regular lock file.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(CtlError::io(
+                format!("fchmod 0600 lock {}", lock_path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+    }
 
     // SAFETY: `LOCK_EX | LOCK_NB` acquires an exclusive non-blocking advisory lock.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -647,6 +703,31 @@ impl CtlUnixListener {
                     return Err(CtlError::InvalidPath {
                         path: path.display().to_string(),
                         reason: "refusing to overwrite non-socket file".into(),
+                    });
+                }
+                let expected_uid = current_euid();
+                let uid = meta.uid();
+                let mode = meta.mode() & 0o7777;
+                if uid != expected_uid {
+                    return Err(CtlError::InsecurePermissions {
+                        path: path.to_path_buf(),
+                        mode,
+                        uid,
+                        expected_uid,
+                        reason: "existing socket is not owned by the current effective user".into(),
+                    });
+                }
+                if mode & 0o022 != 0 {
+                    return Err(CtlError::InsecurePermissions {
+                        path: path.to_path_buf(),
+                        mode,
+                        uid,
+                        expected_uid,
+                        reason: format!(
+                            "refusing group/world-writable existing socket (mode {mode:04o}, possible tampering); inspect and remove '{}' or run `chmod 0600 '{}'` manually",
+                            path.display(),
+                            path.display()
+                        ),
                     });
                 }
                 // Only unlink if the socket is genuinely stale (ECONNREFUSED; never unlink on
