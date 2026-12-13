@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::headless::DEFAULT_BORING_SKIN;
 use crate::palette::{
     DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteError, PaletteKind, PaletteRegistry,
-    PaletteTokens, ResolvedTheme, parse_hex_rgba,
+    PaletteTokens, ResolvedTheme, default_slate_tokens, parse_hex_rgba,
 };
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad};
 use crate::{DisplayMode, resolve_display_mode};
@@ -549,25 +549,7 @@ impl MuxSkin {
 }
 
 const fn default_boring_slate_tokens() -> PaletteTokens {
-    PaletteTokens {
-        bg: ColorRgba::rgb(0x0f, 0x11, 0x17),
-        panel: ColorRgba::rgb(0x16, 0x19, 0x22),
-        panel_2: ColorRgba::rgb(0x1e, 0x22, 0x2e),
-        term_bg: ColorRgba::rgb(0x0c, 0x0e, 0x13),
-        border: ColorRgba::rgb(0x2b, 0x32, 0x42),
-        border_hi: ColorRgba::rgb(0x42, 0x4d, 0x66),
-        text: ColorRgba::rgb(0xe6, 0xea, 0xf2),
-        muted: ColorRgba::rgb(0x8b, 0x95, 0xa8),
-        accent: ColorRgba::rgb(0x5b, 0x8d, 0xef),
-        accent_2: ColorRgba::rgb(0x38, 0xbd, 0xf8),
-        ok: ColorRgba::rgb(0x34, 0xd3, 0x99),
-        warn: ColorRgba::rgb(0xf5, 0x9e, 0x0b),
-        err: ColorRgba::rgb(0xf8, 0x71, 0x71),
-        idle: ColorRgba::rgb(0x6b, 0x72, 0x80),
-        surface: ColorRgba::rgb(0x12, 0x15, 0x1d),
-        chrome: ColorRgba::rgb(0x1a, 0x1e, 0x29),
-        swatch: ColorRgba::rgb(0x5b, 0x8d, 0xef),
-    }
+    default_slate_tokens()
 }
 
 const fn color_for_semantic_kind(tokens: &PaletteTokens, kind: &str) -> Option<ColorRgba> {
@@ -653,7 +635,7 @@ fn apply_token_overrides(
     tokens: &mut PaletteTokens,
     overrides: &serde_json::Map<String, Value>,
 ) -> Result<(), SkinError> {
-    let slots: [(&str, &mut ColorRgba); 17] = [
+    let slots: [(&str, &mut ColorRgba); 18] = [
         ("bg", &mut tokens.bg),
         ("panel", &mut tokens.panel),
         ("panel_2", &mut tokens.panel_2),
@@ -671,6 +653,7 @@ fn apply_token_overrides(
         ("surface", &mut tokens.surface),
         ("chrome", &mut tokens.chrome),
         ("swatch", &mut tokens.swatch),
+        ("glow", &mut tokens.glow),
     ];
     for (key, target) in slots {
         if let Some(val) = overrides.get(key) {

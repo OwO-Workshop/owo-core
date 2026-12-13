@@ -143,6 +143,8 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
         quads: initial_quads.clone(),
+        texts: Vec::new(),
+        sprites: Vec::new(),
     };
     skin.apply_to_scene(&mut scene);
 
@@ -352,15 +354,17 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     // Boring mode renders strictly None (zero Fun quads).
     assert!(canvas.render(100, DisplayMode::Boring)?.is_none());
 
-    // Fun mode renders clamped quads inside bounds and pulls sprite tint from AtlasCache.
+    // Fun mode renders clamped quads inside bounds and emits real SceneSprite from AtlasCache.
     let Some(desc) = canvas.render(100, DisplayMode::Fun)? else {
         return Err("expected Fun slot descriptor".into());
     };
     assert_eq!(desc.pack_rev, 5);
-    assert_eq!(desc.quads.len(), 2);
-    assert_eq!(desc.quads[0].color, ColorRgba::rgba(255, 160, 40, 255));
-    assert_eq!(desc.quads[0].y, TOP_BAR_HEIGHT + 16.0);
-    assert!(desc.quads[1].x + desc.quads[1].width <= slot_bounds().x + slot_bounds().width);
+    assert_eq!(desc.sprites.len(), 1);
+    assert_eq!(desc.sprites[0].y, TOP_BAR_HEIGHT + 16.0);
+    assert_eq!((desc.sprites[0].tex_w, desc.sprites[0].tex_h), (16, 16));
+    assert_eq!(&desc.sprites[0].rgba_pixels[0..4], &[255, 160, 40, 255]);
+    assert_eq!(desc.quads.len(), 1);
+    assert!(desc.quads[0].x + desc.quads[0].width <= slot_bounds().x + slot_bounds().width);
 
     // Negative or NaN bounds fail closed cleanly with zero panics (`f64::clamp` regression guard).
     let mut bad_bounds_canvas = SlotCanvas::new(
@@ -481,7 +485,16 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let Some(reduced_desc) = canvas.render(200, DisplayMode::Fun)? else {
         return Err("expected reduced-motion slot descriptor".into());
     };
-    assert_eq!(reduced_desc.quads[0].kind, "slot_sprite_frame_0");
+    assert_eq!(reduced_desc.sprites.len(), 1);
+    assert_eq!(&reduced_desc.sprites[0].rgba_pixels[0..4], &[255, 160, 40, 255]);
+    // Missing atlas key falls back cleanly to a tinted quad (`slot_sprite_frame_0`).
+    canvas.atlas_mut().remove("sprite_hash_a");
+    let Some(fallback_desc) = canvas.render(201, DisplayMode::Fun)? else {
+        return Err("expected fallback slot descriptor".into());
+    };
+    assert!(fallback_desc.sprites.is_empty());
+    assert_eq!(fallback_desc.quads[0].kind, "slot_sprite_frame_0");
+    assert_eq!(fallback_desc.quads[0].color, ColorRgba::rgba(10, 20, 30, 255));
 
     // Advancing pack_rev invalidates stale ambient frames from older pack_rev.
     let sync_6 = canvas.sync_pack_rev(6, None);

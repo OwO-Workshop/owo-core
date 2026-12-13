@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::ffi::{c_int, c_ulong};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::render_target::ColorRgba;
+use crate::render_target::{ColorRgba, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM};
 
 /// Hard 30-day memory ceiling for `OwO Mux` sprite/atlas textures (`64 MiB`, `CHARTER.md` §10.6).
 pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -20,10 +21,12 @@ pub enum AtlasError {
     EmptyKey,
     InvalidDimensions { width: u32, height: u32 },
     InvalidFrameCount { frame_count: u32, width: u32 },
+    InvalidGrid { cols: u32, rows: u32, width: u32, height: u32 },
     InvalidPixelScale(u8),
     PixelLengthMismatch { expected: usize, actual: usize },
     EntryExceedsBudget { entry_bytes: usize, max_bytes: usize },
     StalePackRev { entry_rev: u64, active_rev: u64 },
+    InvalidPng(String),
 }
 
 impl fmt::Display for AtlasError {
@@ -39,6 +42,15 @@ impl fmt::Display for AtlasError {
                     "invalid frame_count {frame_count} for sprite width {width}"
                 )
             }
+            Self::InvalidGrid {
+                cols,
+                rows,
+                width,
+                height,
+            } => write!(
+                f,
+                "invalid sprite grid {cols}x{rows} for dimensions {width}x{height}"
+            ),
             Self::InvalidPixelScale(scale) => {
                 write!(f, "invalid integer pixel scale {scale} (must be >= 1)")
             }
@@ -62,22 +74,26 @@ impl fmt::Display for AtlasError {
                 f,
                 "atlas entry pack_rev {entry_rev} does not match active pack_rev {active_rev}"
             ),
+            Self::InvalidPng(msg) => write!(f, "invalid PNG image: {msg}"),
         }
     }
 }
 
 impl Error for AtlasError {}
 
-/// Validated integer-scaled RGBA8 sprite strip stored in [`AtlasCache`].
+/// Validated integer-scaled RGBA8 sprite sheet stored in [`AtlasCache`].
 ///
-/// Fields are private so invariants (`width > 0`, `height > 0`, `frame_count > 0`,
-/// `width % frame_count == 0`, `rgba.len() == width * height * 4`) are unbreakable once built.
+/// Fields are private so invariants (`width > 0`, `height > 0`, `cols > 0`, `rows > 0`,
+/// `frame_count == cols * rows`, `width % cols == 0`, `height % rows == 0`,
+/// `rgba.len() == width * height * 4`) are unbreakable once built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasSpriteSheet {
     key: String,
     pack_rev: u64,
     width: u32,
     height: u32,
+    cols: u32,
+    rows: u32,
     frame_count: u32,
     pixel_scale: u8,
     rgba: Arc<[u8]>,
@@ -94,6 +110,35 @@ impl AtlasSpriteSheet {
         pixel_scale: u8,
         rgba: impl Into<Arc<[u8]>>,
     ) -> Result<Self, AtlasError> {
+        if frame_count == 0 || (width > 0 && !width.is_multiple_of(frame_count)) {
+            return Err(AtlasError::InvalidFrameCount { frame_count, width });
+        }
+        Self::build_sheet(key, pack_rev, width, height, (frame_count, 1), pixel_scale, rgba)
+    }
+
+    /// Validates a multi-row `cols x rows` RGBA8 sprite grid (`pixel_scale = 1`) fail-closed.
+    pub fn new_grid(
+        key: impl Into<String>,
+        pack_rev: u64,
+        width: u32,
+        height: u32,
+        cols: u32,
+        rows: u32,
+        rgba: impl Into<Arc<[u8]>>,
+    ) -> Result<Self, AtlasError> {
+        Self::build_sheet(key, pack_rev, width, height, (cols, rows), 1, rgba)
+    }
+
+    fn build_sheet(
+        key: impl Into<String>,
+        pack_rev: u64,
+        width: u32,
+        height: u32,
+        grid: (u32, u32),
+        pixel_scale: u8,
+        rgba: impl Into<Arc<[u8]>>,
+    ) -> Result<Self, AtlasError> {
+        let (cols, rows) = grid;
         let key = key.into();
         if key.trim().is_empty() {
             return Err(AtlasError::EmptyKey);
@@ -101,9 +146,22 @@ impl AtlasSpriteSheet {
         if width == 0 || height == 0 {
             return Err(AtlasError::InvalidDimensions { width, height });
         }
-        if frame_count == 0 || !width.is_multiple_of(frame_count) {
-            return Err(AtlasError::InvalidFrameCount { frame_count, width });
+        if cols == 0 || rows == 0 || !width.is_multiple_of(cols) || !height.is_multiple_of(rows) {
+            return Err(AtlasError::InvalidGrid {
+                cols,
+                rows,
+                width,
+                height,
+            });
         }
+        let frame_count = cols
+            .checked_mul(rows)
+            .ok_or(AtlasError::InvalidGrid {
+                cols,
+                rows,
+                width,
+                height,
+            })?;
         if pixel_scale == 0 {
             return Err(AtlasError::InvalidPixelScale(pixel_scale));
         }
@@ -123,6 +181,8 @@ impl AtlasSpriteSheet {
             pack_rev,
             width,
             height,
+            cols,
+            rows,
             frame_count,
             pixel_scale,
             rgba,
@@ -150,6 +210,16 @@ impl AtlasSpriteSheet {
     }
 
     #[must_use]
+    pub const fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    #[must_use]
+    pub const fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    #[must_use]
     pub const fn frame_count(&self) -> u32 {
         self.frame_count
     }
@@ -170,12 +240,35 @@ impl AtlasSpriteSheet {
         self.rgba.len()
     }
 
-    /// Returns `(x, y, frame_width, frame_height)` for `frame_index` wrapped across `frame_count`.
+    /// Returns `(x, y, frame_width, frame_height)` for `frame_index` wrapped across `cols x rows`.
     #[must_use]
     pub const fn frame_rect(&self, frame_index: u32) -> (u32, u32, u32, u32) {
-        let frame_w = self.width / self.frame_count;
         let idx = frame_index % self.frame_count;
-        (idx * frame_w, 0, frame_w, self.height)
+        let col = idx % self.cols;
+        let row = (idx / self.cols) % self.rows;
+        let frame_w = self.width / self.cols;
+        let frame_h = self.height / self.rows;
+        (col * frame_w, row * frame_h, frame_w, frame_h)
+    }
+
+    /// Extracts the contiguous `frame_w * frame_h * 4` RGBA8 sub-rectangle for `frame_index`.
+    #[must_use]
+    pub fn extract_frame_rgba(&self, frame_index: u32) -> Vec<u8> {
+        let (fx, fy, fw, fh) = self.frame_rect(frame_index);
+        let row_bytes = (fw as usize).saturating_mul(4);
+        let sheet_stride = (self.width as usize).saturating_mul(4);
+        let mut out = Vec::with_capacity(row_bytes.saturating_mul(fh as usize));
+        for dy in 0..fh {
+            let src_y = (fy + dy) as usize;
+            let start = src_y
+                .saturating_mul(sheet_stride)
+                .saturating_add((fx as usize).saturating_mul(4));
+            let end = start.saturating_add(row_bytes);
+            if let Some(slice) = self.rgba.get(start..end) {
+                out.extend_from_slice(slice);
+            }
+        }
+        out
     }
 
     /// Samples the center pixel of `frame_index` as a flat RGBA tint for lightweight
@@ -549,6 +642,266 @@ impl AtlasCache {
         self.unlink(slot);
         self.push_front(slot);
     }
+}
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[link(name = "z")]
+unsafe extern "C" {
+    fn uncompress(
+        dest: *mut u8,
+        dest_len: *mut c_ulong,
+        source: *const u8,
+        source_len: c_ulong,
+    ) -> c_int;
+}
+
+/// Decodes a standard 8-bit PNG (`color_type = 6` RGBA or `color_type = 2` RGB, non-interlaced,
+/// all 5 PNG scanline filters) into `(width, height, rgba_pixels)` using system `libz`.
+pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AtlasError> {
+    if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
+        return Err(AtlasError::InvalidPng("missing PNG signature".into()));
+    }
+
+    let mut pos = 8usize;
+    let mut ihdr: Option<(u32, u32, u8)> = None;
+    let mut idat = Vec::new();
+    let mut saw_iend = false;
+
+    while pos < bytes.len() {
+        let header = bytes
+            .get(pos..pos + 8)
+            .ok_or_else(|| AtlasError::InvalidPng("truncated PNG chunk header".into()))?;
+        let chunk_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let chunk_type = [header[4], header[5], header[6], header[7]];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| AtlasError::InvalidPng("PNG chunk length overflow".into()))?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| AtlasError::InvalidPng("PNG chunk CRC overflow".into()))?;
+        let data = bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| AtlasError::InvalidPng("truncated PNG chunk payload".into()))?;
+        let crc_bytes = bytes
+            .get(data_end..crc_end)
+            .ok_or_else(|| AtlasError::InvalidPng("truncated PNG chunk CRC".into()))?;
+        let expected_crc =
+            u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+        let actual_crc = png_chunk_crc(&chunk_type, data);
+        if actual_crc != expected_crc {
+            return Err(AtlasError::InvalidPng(format!(
+                "CRC mismatch in chunk {:?}",
+                chunk_type
+            )));
+        }
+
+        match &chunk_type {
+            b"IHDR" => {
+                if ihdr.is_some() || data.len() != 13 {
+                    return Err(AtlasError::InvalidPng("invalid or duplicate IHDR".into()));
+                }
+                let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                let color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if width == 0
+                    || height == 0
+                    || width > MAX_TEXTURE_DIM
+                    || height > MAX_TEXTURE_DIM
+                {
+                    return Err(AtlasError::InvalidPng(format!(
+                        "unsupported PNG dimensions {width}x{height}"
+                    )));
+                }
+                if bit_depth != 8 || (color_type != 6 && color_type != 2) {
+                    return Err(AtlasError::InvalidPng(format!(
+                        "unsupported PNG bit_depth={bit_depth} color_type={color_type}"
+                    )));
+                }
+                if compression != 0 || filter != 0 || interlace != 0 {
+                    return Err(AtlasError::InvalidPng(
+                        "unsupported PNG compression/filter/interlace mode".into(),
+                    ));
+                }
+                let rgba_len = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| AtlasError::InvalidPng("PNG dimensions overflow".into()))?;
+                if rgba_len > MAX_FRAMEBUFFER_BYTES {
+                    return Err(AtlasError::InvalidPng(
+                        "PNG exceeds maximum framebuffer cap".into(),
+                    ));
+                }
+                ihdr = Some((width, height, color_type));
+            }
+            b"IDAT" => {
+                if ihdr.is_none() {
+                    return Err(AtlasError::InvalidPng("IDAT before IHDR".into()));
+                }
+                if idat.len().saturating_add(data.len()) > MAX_FRAMEBUFFER_BYTES {
+                    return Err(AtlasError::InvalidPng(
+                        "compressed PNG IDAT exceeds cap".into(),
+                    ));
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => {
+                if data.is_empty() {
+                    saw_iend = true;
+                    break;
+                }
+                return Err(AtlasError::InvalidPng("non-empty IEND chunk".into()));
+            }
+            _ => {
+                if ihdr.is_none() {
+                    return Err(AtlasError::InvalidPng("chunk before IHDR".into()));
+                }
+            }
+        }
+        pos = crc_end;
+    }
+
+    let (width, height, color_type) =
+        ihdr.ok_or_else(|| AtlasError::InvalidPng("missing IHDR chunk".into()))?;
+    if !saw_iend || idat.is_empty() {
+        return Err(AtlasError::InvalidPng("missing IDAT or IEND chunk".into()));
+    }
+
+    let bpp: usize = if color_type == 6 { 4 } else { 3 };
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| AtlasError::InvalidPng("row byte overflow".into()))?;
+    let stride = row_bytes
+        .checked_add(1)
+        .ok_or_else(|| AtlasError::InvalidPng("scanline stride overflow".into()))?;
+    let expected_raw_len = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| AtlasError::InvalidPng("scanline buffer overflow".into()))?;
+
+    let mut raw = vec![0u8; expected_raw_len];
+    let mut dest_len = expected_raw_len as c_ulong;
+    let idat_len = c_ulong::try_from(idat.len())
+        .map_err(|_| AtlasError::InvalidPng("IDAT length exceeds c_ulong".into()))?;
+    // SAFETY: `raw` has capacity/len `expected_raw_len`, `dest_len` points to its initialized size,
+    // and `idat` is a valid slice of `idat_len` bytes.
+    let rc = unsafe { uncompress(raw.as_mut_ptr(), &mut dest_len, idat.as_ptr(), idat_len) };
+    if rc != 0 || (dest_len as usize) != expected_raw_len {
+        return Err(AtlasError::InvalidPng(format!(
+            "zlib decompression failed (rc={rc}, got {} of {expected_raw_len} bytes)",
+            dest_len
+        )));
+    }
+
+    let mut unfiltered = vec![0u8; row_bytes * (height as usize)];
+    for y in 0..(height as usize) {
+        let src_row = &raw[y * stride..(y + 1) * stride];
+        let filter_type = src_row[0];
+        let payload = &src_row[1..];
+        let dst_start = y * row_bytes;
+        let (prev_rows, curr_rows) = unfiltered.split_at_mut(dst_start);
+        let dst_row = &mut curr_rows[..row_bytes];
+        let prev_row = if y == 0 {
+            None
+        } else {
+            Some(&prev_rows[dst_start - row_bytes..dst_start])
+        };
+        unfilter_scanline(filter_type, bpp, payload, prev_row, dst_row)?;
+    }
+
+    if bpp == 4 {
+        return Ok((width, height, unfiltered));
+    }
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for rgb in unfiltered.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    Ok((width, height, rgba))
+}
+
+fn unfilter_scanline(
+    filter_type: u8,
+    bpp: usize,
+    src: &[u8],
+    prev: Option<&[u8]>,
+    dst: &mut [u8],
+) -> Result<(), AtlasError> {
+    match filter_type {
+        0 => {
+            dst.copy_from_slice(src);
+        }
+        1 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                dst[i] = src[i].wrapping_add(a);
+            }
+        }
+        2 => {
+            for i in 0..src.len() {
+                let b = prev.map_or(0, |p| p[i]);
+                dst[i] = src[i].wrapping_add(b);
+            }
+        }
+        3 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                let b = prev.map_or(0, |p| p[i]);
+                let avg = ((u16::from(a) + u16::from(b)) >> 1) as u8;
+                dst[i] = src[i].wrapping_add(avg);
+            }
+        }
+        4 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                let b = prev.map_or(0, |p| p[i]);
+                let c = if i >= bpp {
+                    prev.map_or(0, |p| p[i - bpp])
+                } else {
+                    0
+                };
+                dst[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
+            }
+        }
+        other => {
+            return Err(AtlasError::InvalidPng(format!(
+                "unsupported PNG filter type {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = i32::from(a);
+    let b = i32::from(b);
+    let c = i32::from(c);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn png_chunk_crc(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use owo_ctl::{CtlError, LayoutRect};
 
@@ -71,6 +72,12 @@ pub struct SceneQuad {
     pub width: f64,
     pub height: f64,
     pub color: ColorRgba,
+    pub border_color: Option<ColorRgba>,
+    pub border_width: f64,
+    pub shadow_dx: f64,
+    pub shadow_dy: f64,
+    pub shadow_alpha: u8,
+    pub corner_radius: f64,
 }
 
 impl SceneQuad {
@@ -92,7 +99,34 @@ impl SceneQuad {
             width,
             height,
             color,
+            border_color: None,
+            border_width: 0.0,
+            shadow_dx: 0.0,
+            shadow_dy: 0.0,
+            shadow_alpha: 0,
+            corner_radius: 0.0,
         }
+    }
+
+    #[must_use]
+    pub fn with_border(mut self, color: ColorRgba, width: f64) -> Self {
+        self.border_color = Some(color);
+        self.border_width = width;
+        self
+    }
+
+    #[must_use]
+    pub fn with_shadow(mut self, dx: f64, dy: f64, alpha: u8) -> Self {
+        self.shadow_dx = dx;
+        self.shadow_dy = dy;
+        self.shadow_alpha = alpha;
+        self
+    }
+
+    #[must_use]
+    pub fn with_radius(mut self, radius: f64) -> Self {
+        self.corner_radius = radius;
+        self
     }
 
     #[must_use]
@@ -109,6 +143,44 @@ impl SceneQuad {
     }
 }
 
+/// Horizontal text alignment inside a [`SceneText`] bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Monospace `0xProto` text run rendered inside `(x, y, width, height)` in logical points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneText {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub text: String,
+    pub font_size: f64,
+    pub bold: bool,
+    pub color: ColorRgba,
+    pub align: TextAlign,
+}
+
+/// Nearest-neighbor RGBA8 pixel-art sprite blit inside a [`RenderScene`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneSprite {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub tex_w: u32,
+    pub tex_h: u32,
+    pub flip_x: bool,
+    pub rgba_pixels: Arc<Vec<u8>>,
+}
+
 /// Pure, device-independent scene description fed to any [`MuxRenderTarget`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderScene {
@@ -120,9 +192,47 @@ pub struct RenderScene {
     pub display_mode: DisplayMode,
     pub frame_time_ms: u64,
     pub quads: Vec<SceneQuad>,
+    pub texts: Vec<SceneText>,
+    pub sprites: Vec<SceneSprite>,
 }
 
 impl RenderScene {
+    /// Constructs an empty scene with default `frame_time_ms = 0` and empty draw lists.
+    #[must_use]
+    pub fn new(
+        logical_width: u32,
+        logical_height: u32,
+        scale: f64,
+        clear_color: ColorRgba,
+        skin: impl Into<String>,
+        display_mode: DisplayMode,
+    ) -> Self {
+        Self {
+            logical_width,
+            logical_height,
+            scale,
+            clear_color,
+            skin: skin.into(),
+            display_mode,
+            frame_time_ms: 0,
+            quads: Vec::new(),
+            texts: Vec::new(),
+            sprites: Vec::new(),
+        }
+    }
+
+    pub fn push_quad(&mut self, quad: SceneQuad) {
+        self.quads.push(quad);
+    }
+
+    pub fn push_text(&mut self, text: SceneText) {
+        self.texts.push(text);
+    }
+
+    pub fn push_sprite(&mut self, sprite: SceneSprite) {
+        self.sprites.push(sprite);
+    }
+
     /// Computes validated physical pixel dimensions `(phys_width, phys_height)`.
     pub fn physical_dimensions(&self) -> Result<(u32, u32), RenderError> {
         validate_dimensions(self.logical_width, self.logical_height, self.scale)
@@ -322,6 +432,7 @@ pub struct SlotDescriptor {
     pub display_mode: DisplayMode,
     pub frame_seq: u64,
     pub quads: Vec<SceneQuad>,
+    pub sprites: Vec<SceneSprite>,
 }
 
 /// Display-only bridge seam connecting `owo-mux` slots to Wave 5/6 `SlotCanvas` / `AtlasCache`.
@@ -1261,6 +1372,8 @@ mod tests {
                 50.0,
                 ColorRgba::rgb(255, 0, 0),
             )],
+            texts: Vec::new(),
+            sprites: Vec::new(),
         };
         let verts = build_ndc_vertices(&scene);
         assert_eq!(verts.len(), 6);

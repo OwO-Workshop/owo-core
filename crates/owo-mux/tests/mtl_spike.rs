@@ -121,6 +121,7 @@ impl MuxSlotBridge for TestFunSlotBridge {
                 40.0,
                 ColorRgba::rgb(255, 140, 32),
             )],
+            sprites: Vec::new(),
         }))
     }
 
