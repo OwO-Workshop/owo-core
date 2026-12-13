@@ -3,28 +3,33 @@
 //! `with_v16_demo_workspace()` visual regression parity.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{ArtifactKind, ArtifactRef, InjectBatchParams, InjectEvent};
+use owo_mux::atlas_cache::{BuddyBadge, BuddyPose};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
-use owo_mux::headless::{HeadlessCaptureState, RIGHT_PANEL_WIDTH};
+use owo_mux::headless::{HeadlessCaptureState, RIGHT_PANEL_WIDTH, SESSION_TILE_HEIGHT};
+use owo_mux::left_rail::{SessionLinkState, SessionStatus};
 use owo_mux::live_data::{
-    artifact_entry_from_ref, artifact_kind_from_path, compute_cpu_sample, extract_artifact_refs,
-    format_relative_age, format_ttl_remaining, is_external_open_artifact, local_hostname,
-    map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
+    artifact_entry_from_ref, artifact_kind_from_path, classify_ticket_status, compute_cpu_sample,
+    extract_artifact_refs, format_relative_age, format_ttl_remaining, is_external_open_artifact,
+    local_hostname, map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
     map_speak_dictations, merge_artifacts, merge_auth_providers, open_artifact_externally,
     parse_agy_auth_status, parse_gh_auth_status, parse_gh_issues_json, parse_tailscale_auth_status,
     read_file_preview, resolve_artifacts_dir, resolve_release_current_binary, sample_cpu_cores,
     sample_memory, sample_volumes, scan_artifacts_dir, workspace_name_from_cwd, BinaryWatch,
-    IssuesRefresh, LiveDataPoller, LiveDataProbes, LiveDataUpdate,
+    IssuesRefresh, LiveDataPoller, LiveDataProbes, LiveDataUpdate, TicketStatus,
+    GITHUB_ISSUES_INTERVAL,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
-use owo_mux::runtime_bridge::MuxRuntime;
+use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
 use owo_mux::shell::{BoringShell, PtyShellAction, RefreshRequest};
 use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary};
 use serde_json::{json, Map, Value};
@@ -2207,5 +2212,305 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
     assert_eq!(rt.shell().right_panel().dictations[0].time_label, "recent");
     assert_eq!(rt.shell().right_panel().dictations[1].id, "rec-older");
 
+    Ok(())
+}
+
+#[test]
+fn gh_issues_labels_map_runbook_wip_working_and_blocked_with_10s_poll_interval() -> TestResult {
+    assert_eq!(
+        GITHUB_ISSUES_INTERVAL,
+        Duration::from_secs(10),
+        "GitHub issues poll interval must be tightened to 10s"
+    );
+
+    assert_eq!(
+        classify_ticket_status("OPEN", &["runbook:06-test".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["runbook:08-sign-off".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["WIP".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["working".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["in-progress".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["in_progress".into()]),
+        TicketStatus::InProgress
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["blocked".into()]),
+        TicketStatus::Blocked
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["runbook:06-test".into(), "needs-human".into()]),
+        TicketStatus::Blocked,
+        "needs-human/blocked must take precedence over runbook:* labels"
+    );
+    assert_eq!(
+        classify_ticket_status("CLOSED", &["runbook:08-sign-off".into()]),
+        TicketStatus::Done,
+        "closed issues must remain Done even if stale runbook labels exist"
+    );
+    assert_eq!(
+        classify_ticket_status("OPEN", &["bug".into()]),
+        TicketStatus::Open
+    );
+
+    let raw = r#"[
+      {
+        "number": 120,
+        "title": "Live ticket & buddy status",
+        "state": "OPEN",
+        "labels": [{"name": "runbook:06-test"}],
+        "body": "Test runbook mapping.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/120"
+      },
+      {
+        "number": 121,
+        "title": "WIP label test",
+        "state": "OPEN",
+        "labels": [{"name": "wip"}],
+        "body": "WIP issue.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/121"
+      },
+      {
+        "number": 122,
+        "title": "Working label test",
+        "state": "OPEN",
+        "labels": [{"name": "working"}],
+        "body": "Working issue.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/122"
+      },
+      {
+        "number": 123,
+        "title": "Blocked ticket",
+        "state": "OPEN",
+        "labels": [{"name": "runbook:08-sign-off"}, {"name": "needs-human"}],
+        "body": "Needs human approval.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/123"
+      },
+      {
+        "number": 124,
+        "title": "Explicitly blocked",
+        "state": "OPEN",
+        "labels": [{"name": "blocked"}],
+        "body": "Blocked on upstream.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/124"
+      },
+      {
+        "number": 125,
+        "title": "Plain open ticket",
+        "state": "OPEN",
+        "labels": [{"name": "enhancement"}],
+        "body": "Backlog item.",
+        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/125"
+      }
+    ]"#;
+
+    let tickets = parse_gh_issues_json(raw, None)?;
+    assert_eq!(tickets.len(), 6);
+    assert_eq!(tickets[0].status, "in_progress");
+    assert_eq!(tickets[1].status, "in_progress");
+    assert_eq!(tickets[2].status, "in_progress");
+    assert_eq!(tickets[3].status, "blocked");
+    assert_eq!(tickets[4].status, "blocked");
+    assert_eq!(tickets[5].status, "open");
+
+    // Loading a runbook:* ticket into RightPanelState enables the amber blinking pip.
+    let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+    shell.right_panel_mut().is_open = true;
+    shell.right_panel_mut().active_tab = RightPanelTab::Tickets;
+    shell.right_panel_mut().tickets = vec![tickets[0].clone()];
+    assert!(
+        shell.right_panel().has_blinking_pip(),
+        "runbook:* -> in_progress ticket must trigger amber blinking pip"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -> TestResult {
+    assert_eq!(PTY_IDLE_TIMEOUT_MS, 4_000);
+
+    let clock = ManualClock::new(1_000);
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), true, None)?;
+
+    // Create a second live session so we have both an active session (s1) and an unfocused session (s2).
+    let s1 = rt.shell().left_rail().active_session_id().to_owned();
+    let s2 = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "worker",
+        "mbp",
+        "worker-ws",
+    );
+    assert!(rt.shell_mut().left_rail_mut().select_session(&s1));
+
+    let (client_1, mut peer_1) = UnixStream::pair()?;
+    let (client_2, mut peer_2) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&s1, "pty-1".into(), client_1)?;
+    rt.attach_live_pty_for_session(&s2, "pty-2".into(), client_2)?;
+
+    let find_sess = |rt: &MuxRuntime<_, _, _>, id: &str| {
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    };
+
+    // 1. Freshly attached PTY output within < 4s -> Running (working, Typing pose).
+    peer_1.write_all(b"cargo test\r\n")?;
+    let n = rt.poll_active_terminal()?;
+    assert!(n > 0);
+    let st1 = find_sess(&rt, &s1).ok_or("missing s1")?;
+    assert_eq!(st1.status, SessionStatus::Running);
+    assert_eq!(st1.status.status_tag(), "working");
+    assert_eq!(
+        st1.buddy_pose_and_badge(),
+        (BuddyPose::Typing, BuddyBadge::None)
+    );
+
+    // 2. Quiet PTY for >= 4s -> Idle (idle, Snoozing / Zz pose) and poll_live_data signals dirty.
+    clock.advance_ms(PTY_IDLE_TIMEOUT_MS);
+    let _ = rt.poll_active_terminal()?;
+    assert!(
+        rt.poll_live_data(),
+        "poll_live_data must signal dirty after Running -> Idle transition"
+    );
+    assert!(
+        !rt.poll_live_data(),
+        "repeated idle poll_live_data with no change must stay clean"
+    );
+    let st1_idle = find_sess(&rt, &s1).ok_or("missing s1 idle")?;
+    assert_eq!(st1_idle.status, SessionStatus::Idle);
+    assert_eq!(st1_idle.status.status_tag(), "idle");
+    assert_eq!(
+        st1_idle.buddy_pose_and_badge(),
+        (BuddyPose::Snoozing, BuddyBadge::SleepZz)
+    );
+
+    // 3. New PTY output wakes Idle back to Running (working).
+    peer_1.write_all(b"running 42 tests\r\n")?;
+    let n2 = rt.poll_active_terminal()?;
+    assert!(n2 > 0);
+    let st1_awake = find_sess(&rt, &s1).ok_or("missing s1 awake")?;
+    assert_eq!(st1_awake.status, SessionStatus::Running);
+
+    // 4. BEL (0x07) on unfocused session s2 -> NeedsAttention (attn, Waving / ! pose).
+    //    BEL on focused session s1 does NOT set NeedsAttention.
+    peer_1.write_all(b"\x07")?;
+    peer_2.write_all(b"finished!\x07")?;
+    let _ = rt.poll_active_terminal()?;
+    let st1_focused_bel = find_sess(&rt, &s1).ok_or("missing s1 after bel")?;
+    assert_eq!(
+        st1_focused_bel.status,
+        SessionStatus::Running,
+        "BEL on focused session must not trigger NeedsAttention"
+    );
+    let st2_attn = find_sess(&rt, &s2).ok_or("missing s2 attn")?;
+    assert_eq!(st2_attn.status, SessionStatus::NeedsAttention);
+    assert_eq!(st2_attn.status.status_tag(), "attn");
+    assert_eq!(
+        st2_attn.buddy_pose_and_badge(),
+        (BuddyPose::Waving, BuddyBadge::AlertBang)
+    );
+    assert!(rt.shell().left_rail().has_blinking_pip());
+
+    // 5. Focusing s2 via inject click clears NeedsAttention automatically in runtime_bridge.rs!
+    let click_s2 = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("session_tile_{s2}")),
+        }],
+        surface: Some("mux".into()),
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_s2)?;
+    assert_eq!(rt.shell().left_rail().active_session_id(), s2);
+    let st2_cleared = find_sess(&rt, &s2).ok_or("missing s2 cleared")?;
+    assert_eq!(
+        st2_cleared.status,
+        SessionStatus::Running,
+        "focusing s2 must automatically clear NeedsAttention"
+    );
+
+    // 6. Disconnecting / closing peer_2 (EOF) -> Error (error, Alarmed / ? pose, Disconnected).
+    drop(peer_2);
+    let _ = rt.poll_active_terminal()?;
+    let st2_err = find_sess(&rt, &s2).ok_or("missing s2 error")?;
+    assert_eq!(st2_err.status, SessionStatus::Error);
+    assert_eq!(st2_err.status.status_tag(), "error");
+    assert_eq!(st2_err.link_state, SessionLinkState::Disconnected);
+    assert!(st2_err.is_disconnected());
+    assert_eq!(
+        st2_err.buddy_pose_and_badge(),
+        (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion)
+    );
+
+    // 7. Re-attaching a fresh stream clears Error back to Running.
+    let (client_2b, _peer_2b) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&s2, "pty-2".into(), client_2b)?;
+    let st2_recovered = find_sess(&rt, &s2).ok_or("missing s2 recovered")?;
+    assert_eq!(st2_recovered.status, SessionStatus::Running);
+    assert!(!st2_recovered.is_disconnected());
+
+    // 8. Verify 62px tile height & §3.4 Fun vs Boring LayoutRect invariance with status tags visible.
+    let (boring_scene, boring_rects) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "display.biome": "ancient-temple" })
+            .as_object()
+            .ok_or("fun cfg")?,
+    )?;
+    let (fun_scene, fun_rects) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+
+    assert_eq!(
+        boring_rects, fun_rects,
+        "§3.4 layout invariance must hold with live status tags"
+    );
+    for sid in [&s1, &s2] {
+        let tile = boring_scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("session_tile_{sid}"))
+            .ok_or("missing session tile quad")?;
+        assert!(
+            (tile.height - SESSION_TILE_HEIGHT).abs() < f64::EPSILON,
+            "session tile must keep exact 62px height"
+        );
+        assert!(
+            boring_scene
+                .texts
+                .iter()
+                .any(|t| t.id == format!("session_status_tag_{sid}")),
+            "Boring mode must render compact status tag for {sid}"
+        );
+        assert!(
+            fun_scene
+                .texts
+                .iter()
+                .any(|t| t.id == format!("session_status_tag_{sid}")),
+            "Fun mode must render compact status tag for {sid}"
+        );
+    }
+
+    drop(peer_1);
     Ok(())
 }
