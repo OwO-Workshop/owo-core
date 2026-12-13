@@ -2051,3 +2051,161 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
+    let now_ms = 1_776_000_000_000u64;
+
+    // 1. Real owo-speak-v2 payload: "records" sorted ascending by monotonic CLOCK_UPTIME_RAW ms,
+    //    plus an empty/whitespace record that must be skipped.
+    let owo_speak_uptime = json!({
+        "records": [
+            {
+                "id": "rec-older",
+                "kind": "dictation",
+                "text": "cargo check --workspace",
+                "created_at_ms": 12_500,
+                "duration_ms": 1800,
+                "language": "en"
+            },
+            {
+                "id": "rec-blank",
+                "kind": "dictation",
+                "text": "   \n\t  ",
+                "created_at_ms": 20_000,
+                "duration_ms": 400,
+                "language": "en"
+            },
+            {
+                "id": "rec-newer",
+                "kind": "dictation",
+                "text": "open pull request for issue 125",
+                "created_at_ms": 48_900,
+                "duration_ms": 2400,
+                "language": "en",
+                "active_target": "owo-mux"
+            }
+        ]
+    });
+    let uptime_entries =
+        map_speak_dictations(owo_speak_uptime.as_object().ok_or("uptime obj")?, now_ms);
+    assert_eq!(uptime_entries.len(), 2);
+    assert_eq!(
+        uptime_entries[0].id, "rec-newer",
+        "ascending owo-speak records must render newest-first"
+    );
+    assert_eq!(uptime_entries[0].text, "open pull request for issue 125");
+    assert_eq!(uptime_entries[0].duration_label, "2.4s");
+    assert_eq!(uptime_entries[0].time_label, "recent");
+    assert_eq!(uptime_entries[1].id, "rec-older");
+    assert_eq!(uptime_entries[1].duration_label, "1.8s");
+    assert_eq!(uptime_entries[1].time_label, "recent");
+
+    // 2. "records" with Unix-epoch created_at_ms computes relative age and guards future skew.
+    let owo_speak_epoch = json!({
+        "records": [
+            {
+                "id": "epoch-2m",
+                "kind": "dictation",
+                "text": "ship release notes",
+                "created_at_ms": now_ms - 120_000,
+                "duration_ms": 3100,
+                "language": "en"
+            },
+            {
+                "id": "epoch-future",
+                "kind": "dictation",
+                "text": "clock skew sample",
+                "created_at_ms": now_ms + 30_000,
+                "duration_ms": 900,
+                "language": "en"
+            }
+        ]
+    });
+    let epoch_entries =
+        map_speak_dictations(owo_speak_epoch.as_object().ok_or("epoch obj")?, now_ms);
+    assert_eq!(epoch_entries.len(), 2);
+    assert_eq!(epoch_entries[0].id, "epoch-future");
+    assert_eq!(epoch_entries[0].time_label, "just now");
+    assert_eq!(epoch_entries[1].id, "epoch-2m");
+    assert_eq!(epoch_entries[1].time_label, "2m");
+    assert_eq!(epoch_entries[1].duration_label, "3.1s");
+
+    // 3. Legacy schemas ("dictations", "items", "entries" + "created_at_unix_ms", "ts_ms")
+    //    and null-key fallback remain backwards compatible.
+    let legacy_dictations = json!({
+        "dictations": [
+            {
+                "id": "legacy-1",
+                "text": "run clippy",
+                "duration_ms": 1500,
+                "created_at_unix_ms": now_ms - 3_600_000
+            }
+        ]
+    });
+    let legacy_1 = map_speak_dictations(legacy_dictations.as_object().ok_or("legacy 1")?, now_ms);
+    assert_eq!(legacy_1.len(), 1);
+    assert_eq!(legacy_1[0].id, "legacy-1");
+    assert_eq!(legacy_1[0].time_label, "1h");
+    assert_eq!(legacy_1[0].duration_label, "1.5s");
+
+    let legacy_items = json!({
+        "items": [
+            {
+                "id": "item-1",
+                "transcript": "check logs",
+                "ts_ms": now_ms - 180_000,
+                "duration_secs": 4.25
+            }
+        ]
+    });
+    let legacy_2 = map_speak_dictations(legacy_items.as_object().ok_or("legacy 2")?, now_ms);
+    assert_eq!(legacy_2.len(), 1);
+    assert_eq!(legacy_2[0].id, "item-1");
+    assert_eq!(legacy_2[0].text, "check logs");
+    assert_eq!(legacy_2[0].time_label, "3m");
+    assert_eq!(legacy_2[0].duration_label, "4.2s");
+
+    let legacy_entries = json!({
+        "dictations": null,
+        "entries": [
+            {
+                "id": "entry-a",
+                "text": "first untimestamped",
+                "time_label": "5m"
+            },
+            {
+                "id": "entry-b",
+                "text": "second untimestamped",
+                "time_label": "9m"
+            }
+        ]
+    });
+    let legacy_3 = map_speak_dictations(legacy_entries.as_object().ok_or("legacy 3")?, now_ms);
+    assert_eq!(legacy_3.len(), 2);
+    assert_eq!(legacy_3[0].id, "entry-a");
+    assert_eq!(legacy_3[0].time_label, "5m");
+    assert_eq!(legacy_3[1].id, "entry-b");
+    assert_eq!(legacy_3[1].time_label, "9m");
+
+    // 4. End-to-end MuxRuntime::apply_speak_dictations populates Right Panel Speak tab.
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(100),
+        target,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    assert!(!rt.shell().right_panel().speak_online);
+    assert!(rt.shell().right_panel().dictations.is_empty());
+
+    rt.apply_speak_dictations(owo_speak_uptime.as_object().ok_or("rt obj")?);
+    assert!(rt.shell().right_panel().speak_online);
+    assert_eq!(rt.shell().right_panel().dictations.len(), 2);
+    assert_eq!(rt.shell().right_panel().dictations[0].id, "rec-newer");
+    assert_eq!(rt.shell().right_panel().dictations[0].time_label, "recent");
+    assert_eq!(rt.shell().right_panel().dictations[1].id, "rec-older");
+
+    Ok(())
+}
