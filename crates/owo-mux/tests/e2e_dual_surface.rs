@@ -722,9 +722,8 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     }
 
     let before_hw_status = call_service(&mut admin, "hw", "status", Map::new())?;
-    let before_hw_seq = before_hw_status
-        .get("display_active")
-        .and_then(|d| d.get("frame_seq"))
+    let before_hw_packets = before_hw_status
+        .get("terminal_packets_sent")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let before_hw_cap = call_service(
@@ -824,21 +823,20 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
             .get("display_active")
             .and_then(|d| d.get("active_tier"))
             .and_then(Value::as_u64);
-        let hw_seq = hw_status
-            .get("display_active")
-            .and_then(|d| d.get("frame_seq"))
+        let hw_packets = hw_status
+            .get("terminal_packets_sent")
             .and_then(Value::as_u64)
             .unwrap_or(0);
         if macro_fired.load(Ordering::Acquire) >= 1
             && mg_tick >= 1
             && hw_tier == Some(2)
-            && hw_seq > before_hw_seq
+            && hw_packets > before_hw_packets
         {
             break;
         }
         if Instant::now() >= jump_deadline {
             return Err(format!(
-                "timed out waiting for chord->jump state: fired={}, mg_tick={mg_tick}, hw_tier={hw_tier:?}",
+                "timed out waiting for chord->jump state: fired={}, mg_tick={mg_tick}, hw_tier={hw_tier:?}, hw_packets={hw_packets} (before={before_hw_packets})",
                 macro_fired.load(Ordering::Acquire)
             )
             .into());
