@@ -394,8 +394,8 @@ pub struct KeycapSpec {
     pub col: usize,
 }
 
-/// Exact Variant `#16` `4x2` keybar specification with twin `3x2` pixel pips on `Cmd+K`,
-/// `Cmd+N`, and `Cmd+M`, plus `Cmd+U`, `Cmd+Nav`, `Cmd+B`, `Cmd+R`, and `Cmd+/`.
+/// Exact Variant `#16` `4x2` keybar specification with twin `3x2` pixel pips on double-tap keys
+/// (`Cmd+K`, `Cmd+N`, `Cmd+M`, `Cmd+Nav`), plus `Cmd+U`, `Cmd+B`, `Cmd+R`, and `Cmd+/`.
 pub const KEYBAR_SPECS: [KeycapSpec; KEYBAR_KEY_COUNT] = [
     KeycapSpec {
         id: KeybarKeyId::CmdK,
@@ -433,7 +433,7 @@ pub const KEYBAR_SPECS: [KeycapSpec; KEYBAR_KEY_COUNT] = [
         id: KeybarKeyId::CmdNav,
         rect_id: "keycap_nav",
         label: "⌘↕",
-        has_double_tap: false,
+        has_double_tap: true,
         row: 1,
         col: 0,
     },
@@ -618,6 +618,8 @@ pub struct LeftRailState {
     optional_folders: bool,
     pub cmd_held: bool,
     pub pressed_key: Option<KeybarKeyId>,
+    /// Active double-tap tick count (`0 | 1 | 2`) for the currently tapped double-tap keycap.
+    pub keycap_tap_state: Option<(KeybarKeyId, u8)>,
     next_session_seq: u64,
 }
 
@@ -706,6 +708,7 @@ impl LeftRailState {
             optional_folders: false,
             cmd_held: false,
             pressed_key: None,
+            keycap_tap_state: None,
             next_session_seq: 1,
         }
     }
@@ -836,6 +839,7 @@ impl LeftRailState {
             optional_folders: false,
             cmd_held: false,
             pressed_key: None,
+            keycap_tap_state: None,
             next_session_seq: 1,
         }
     }
@@ -887,7 +891,23 @@ impl LeftRailState {
             optional_folders: true,
             cmd_held: false,
             pressed_key: None,
+            keycap_tap_state: None,
             next_session_seq: 2,
+        }
+    }
+
+    /// Active double-tap indicator tick count (`0 | 1 | 2`) for `id`.
+    #[must_use]
+    pub const fn keycap_tap_count(&self, id: KeybarKeyId) -> u8 {
+        match self.keycap_tap_state {
+            Some((key, count)) if key as u8 == id as u8 => {
+                if count > 2 {
+                    2
+                } else {
+                    count
+                }
+            }
+            _ => 0,
         }
     }
 
@@ -2193,10 +2213,11 @@ impl LeftRailState {
             .max(12.0);
         for spec in KEYBAR_SPECS {
             let kx = pad_x + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
-            let ky = keybar_y + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
+            let base_ky = keybar_y + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
             let is_pressed = self.pressed_key == Some(spec.id)
                 || (spec.id == KeybarKeyId::CmdU && auth_open)
                 || (spec.id == KeybarKeyId::CmdSlash && settings_open);
+            let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
             let bg = if is_pressed { t.accent } else { t.panel_2 };
             let fg = if is_pressed { t.bg } else { t.text };
             let cap_border = if is_pressed || self.cmd_held {
@@ -2217,11 +2238,12 @@ impl LeftRailState {
                 6.0,
                 fg,
             ));
-            // Twin 3x2 pixel pips top-right on double-tap keys (Cmd+K, Cmd+N, Cmd+M)
+            // Left-to-right twin 3x2 pixel pips top-right on double-tap keys (Cmd+K, Cmd+N, Cmd+M, Cmd+Nav).
             if spec.has_double_tap {
-                let pip_color = if is_pressed { t.bg } else { t.accent };
-                let pip0_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
-                let pip1_x = pip0_x - TWIN_PIP_STEP_X;
+                let (pip0_color, pip1_color) =
+                    double_tap_pip_colors(is_pressed, self.keycap_tap_count(spec.id), theme);
+                let pip1_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
+                let pip0_x = pip1_x - TWIN_PIP_STEP_X;
                 let pip_y = ky + 3.0;
                 quads.push(SceneQuad::new(
                     format!("{}_pip_0", spec.rect_id),
@@ -2230,7 +2252,7 @@ impl LeftRailState {
                     pip_y,
                     TWIN_PIP_WIDTH,
                     TWIN_PIP_HEIGHT,
-                    pip_color,
+                    pip0_color,
                 ));
                 quads.push(SceneQuad::new(
                     format!("{}_pip_1", spec.rect_id),
@@ -2239,7 +2261,7 @@ impl LeftRailState {
                     pip_y,
                     TWIN_PIP_WIDTH,
                     TWIN_PIP_HEIGHT,
-                    pip_color,
+                    pip1_color,
                 ));
             }
         }
@@ -2982,8 +3004,9 @@ impl LeftRailState {
 
         for spec in KEYBAR_SPECS {
             let kx = kx_base + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
-            let ky = ky_base + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
+            let base_ky = ky_base + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
             let is_pressed = self.pressed_key == Some(spec.id);
+            let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
             let bg = if is_pressed { t.accent } else { t.panel_2 };
             let fg = if is_pressed {
                 t.bg
@@ -3019,9 +3042,10 @@ impl LeftRailState {
             );
 
             if spec.has_double_tap {
-                let pip_color = if is_pressed { t.bg } else { t.accent };
-                let pip0_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
-                let pip1_x = pip0_x - TWIN_PIP_STEP_X;
+                let (pip0_color, pip1_color) =
+                    double_tap_pip_colors(is_pressed, self.keycap_tap_count(spec.id), theme);
+                let pip1_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
+                let pip0_x = pip1_x - TWIN_PIP_STEP_X;
                 let pip_y = ky + 3.0;
                 scene.push_quad(SceneQuad::new(
                     format!("{}_pip_0", spec.rect_id),
@@ -3030,7 +3054,7 @@ impl LeftRailState {
                     pip_y,
                     TWIN_PIP_WIDTH,
                     TWIN_PIP_HEIGHT,
-                    pip_color,
+                    pip0_color,
                 ));
                 scene.push_quad(SceneQuad::new(
                     format!("{}_pip_1", spec.rect_id),
@@ -3039,7 +3063,7 @@ impl LeftRailState {
                     pip_y,
                     TWIN_PIP_WIDTH,
                     TWIN_PIP_HEIGHT,
-                    pip_color,
+                    pip1_color,
                 ));
             }
             push_hit(
@@ -3047,7 +3071,7 @@ impl LeftRailState {
                 spec.rect_id,
                 "keycap",
                 kx,
-                ky,
+                base_ky,
                 cell_w,
                 KEYCAP_HEIGHT,
             );
@@ -3062,8 +3086,8 @@ impl LeftRailState {
     /// - Collapsible folders (`PxIcon` chevron + folder, hover/empty-only delete, drag-drop zone)
     ///   & `62px` session cards with distinct 16-buddy species sprites + `zZ`/`!`/`?` pose badges,
     ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and Boring monograms
-    /// - `4x2` keybar with `PxIcon::Cmd`, `PxIcon::ArrowUpDown`, twin `3x2` double-tap pips,
-    ///   and amber pressed highlight for active modals/popovers or `cmd_held`.
+    /// - `4x2` keybar with `PxIcon::Cmd`, `PxIcon::ArrowUpDown`, twin `3x2` double-tap pips
+    ///   (1st/2nd tap tick illumination), `cmd_held` accent border highlight, and per-keycap depress.
     pub fn append_v16_left_rail_scene(
         &self,
         bounds: Rect,
@@ -4318,7 +4342,7 @@ impl LeftRailState {
             / (KEYBAR_COLS as f64))
             .max(12.0);
         let cmd_active = opts.cmd_held || self.cmd_held;
-        let pressed_ink = ColorRgba::rgb(0x11, 0x11, 0x11);
+        let pressed_ink = keycap_pressed_ink(theme);
 
         for spec in KEYBAR_SPECS {
             let kx = keybar_rect.x + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
@@ -4332,25 +4356,24 @@ impl LeftRailState {
                 KeybarKeyId::CmdNav | KeybarKeyId::CmdB | KeybarKeyId::CmdR => false,
             };
             let is_pressed = self.pressed_key == Some(spec.id) || modal_active;
-            let is_lit = is_pressed || cmd_active;
             let is_hovered = opts.hovered_id == Some(spec.rect_id);
             let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
 
-            let bg = if is_lit {
+            let bg = if is_pressed {
                 t.accent
             } else if is_fun {
                 t.panel
             } else {
                 t.panel_2
             };
-            let fg = if is_lit {
+            let fg = if is_pressed {
                 pressed_ink
-            } else if is_hovered {
+            } else if cmd_active || is_hovered {
                 t.text
             } else {
                 t.muted
             };
-            let border = if is_lit || is_hovered {
+            let border = if is_pressed || cmd_active || is_hovered {
                 t.accent
             } else {
                 t.border
@@ -4426,19 +4449,10 @@ impl LeftRailState {
             }
 
             if spec.has_double_tap {
-                let pip_alpha = if is_lit {
-                    230
-                } else if is_hovered {
-                    255
-                } else if is_fun {
-                    204
-                } else {
-                    179
-                };
-                let pip_base = if is_lit { pressed_ink } else { t.accent };
-                let pip_color = ColorRgba::rgba(pip_base.r, pip_base.g, pip_base.b, pip_alpha);
-                let pip0_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
-                let pip1_x = pip0_x - TWIN_PIP_STEP_X;
+                let (pip0_color, pip1_color) =
+                    double_tap_pip_colors(is_pressed, self.keycap_tap_count(spec.id), theme);
+                let pip1_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
+                let pip0_x = pip1_x - TWIN_PIP_STEP_X;
                 let pip_y = ky + 3.0;
                 scene.push_quad(
                     SceneQuad::new(
@@ -4448,7 +4462,7 @@ impl LeftRailState {
                         pip_y,
                         TWIN_PIP_WIDTH,
                         TWIN_PIP_HEIGHT,
-                        pip_color,
+                        pip0_color,
                     )
                     .with_z_layer(Z_PANEL),
                 );
@@ -4460,7 +4474,7 @@ impl LeftRailState {
                         pip_y,
                         TWIN_PIP_WIDTH,
                         TWIN_PIP_HEIGHT,
-                        pip_color,
+                        pip1_color,
                     )
                     .with_z_layer(Z_PANEL),
                 );
@@ -4476,6 +4490,37 @@ impl LeftRailState {
             );
         }
     }
+}
+
+fn keycap_pressed_ink(theme: &ResolvedTheme) -> ColorRgba {
+    if theme.palette_id == "paper-light" {
+        ColorRgba::rgb(0xff, 0xff, 0xff)
+    } else {
+        ColorRgba::rgb(0x11, 0x11, 0x11)
+    }
+}
+
+fn double_tap_pip_colors(
+    is_pressed: bool,
+    tap_count: u8,
+    theme: &ResolvedTheme,
+) -> (ColorRgba, ColorRgba) {
+    let t = &theme.tokens;
+    let (lit, muted) = if is_pressed {
+        let ink = keycap_pressed_ink(theme);
+        (
+            ColorRgba::rgba(ink.r, ink.g, ink.b, 255),
+            ColorRgba::rgba(ink.r, ink.g, ink.b, 75),
+        )
+    } else {
+        (
+            ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 255),
+            ColorRgba::rgba(t.muted.r, t.muted.g, t.muted.b, 140),
+        )
+    };
+    let tick1 = if tap_count >= 1 { lit } else { muted };
+    let tick2 = if tap_count >= 2 { lit } else { muted };
+    (tick1, tick2)
 }
 
 #[expect(

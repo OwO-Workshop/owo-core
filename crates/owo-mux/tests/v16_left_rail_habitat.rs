@@ -610,7 +610,7 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
 #[test]
 fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> TestResult {
     let reg = PaletteRegistry::new();
-    let rail = LeftRailState::with_v16_demo_sessions();
+    let mut rail = LeftRailState::with_v16_demo_sessions();
     let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
 
     // 1. Auth popover open -> ⌘U lit amber; outer frame uses v16_frame with theme.tokens.border.
@@ -674,13 +674,13 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         );
     }
 
-    // Twin 3x2 pips ONLY on K, N, M.
+    // Twin 3x2 pips ONLY on double-tap keys: K, N, M, Nav (4 x 2 = 8 pips).
     let pips: Vec<_> = scene
         .quads
         .iter()
         .filter(|q| q.kind == "double_tap_pip")
         .collect();
-    assert_eq!(pips.len(), 6);
+    assert_eq!(pips.len(), 8);
     assert!(pips
         .iter()
         .all(|p| (p.width - 3.0).abs() < f64::EPSILON && (p.height - 2.0).abs() < f64::EPSILON));
@@ -698,7 +698,7 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
     assert_eq!(kc_u.color, theme.tokens.accent);
     assert_ne!(kc_k.color, theme.tokens.accent);
 
-    // 2. cmd_held == true -> keycaps light up with accent fill & border.
+    // 2. cmd_held == true -> all 8 keycap borders highlight in accent without flooding fill or depressing.
     let mut held_scene = RenderScene::new(
         308,
         900,
@@ -716,9 +716,74 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         &mut held_hits,
     );
     for kc in held_scene.quads.iter().filter(|q| q.kind == "keycap") {
-        assert_eq!(kc.color, theme.tokens.accent);
+        assert_ne!(kc.color, theme.tokens.accent);
         assert_eq!(kc.border_color, Some(theme.tokens.accent));
+        assert!(held_scene
+            .quads
+            .iter()
+            .any(|lip| lip.id == format!("{}_lip", kc.id)));
     }
+
+    // 2b. Single-tap vs double-tap pip illumination on unpressed double-tap keycap.
+    rail.keycap_tap_state = Some((owo_mux::left_rail::KeybarKeyId::CmdNav, 1));
+    let mut tap1_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut tap1_scene,
+        &mut Vec::new(),
+    );
+    let nav_p0 = tap1_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_nav_pip_0")
+        .ok_or("missing keycap_nav_pip_0")?;
+    let nav_p1 = tap1_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_nav_pip_1")
+        .ok_or("missing keycap_nav_pip_1")?;
+    assert!(nav_p0.x < nav_p1.x);
+    assert_eq!(nav_p0.color, theme.tokens.accent);
+    assert_ne!(nav_p1.color, theme.tokens.accent);
+
+    rail.keycap_tap_state = Some((owo_mux::left_rail::KeybarKeyId::CmdNav, 2));
+    let mut tap2_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &theme,
+        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        &mut tap2_scene,
+        &mut Vec::new(),
+    );
+    let nav2_p0 = tap2_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_nav_pip_0")
+        .ok_or("missing keycap_nav_pip_0")?;
+    let nav2_p1 = tap2_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keycap_nav_pip_1")
+        .ok_or("missing keycap_nav_pip_1")?;
+    assert_eq!(nav2_p0.color, theme.tokens.accent);
+    assert_eq!(nav2_p1.color, theme.tokens.accent);
+    rail.keycap_tap_state = None;
 
     // 3. Non-finite bounds fail closed cleanly.
     let mut invalid_scene = RenderScene::new(

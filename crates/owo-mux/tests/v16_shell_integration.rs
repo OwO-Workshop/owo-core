@@ -2970,3 +2970,400 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
 
     Ok(())
 }
+
+#[test]
+fn ticket_117_cmd_down_highlights_all_8_keycap_borders_without_depressing_and_clears_on_release_or_blur(
+) -> TestResult {
+    let clock = ManualClock::new(40_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let theme = shell.resolved_theme();
+    let accent = theme.tokens.accent;
+    let border = theme.tokens.border;
+
+    let (base_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let all_ids = [
+        "keycap_k",
+        "keycap_n",
+        "keycap_m",
+        "keycap_u",
+        "keycap_nav",
+        "keycap_b",
+        "keycap_r",
+        "keycap_slash",
+    ];
+    let mut base_ys = Vec::new();
+    for id in all_ids {
+        let q = base_scene
+            .quads
+            .iter()
+            .find(|q| q.id == id)
+            .ok_or_else(|| format!("missing baseline {id}"))?;
+        assert_eq!(
+            q.border_color,
+            Some(border),
+            "{id} idle border must be muted"
+        );
+        assert_ne!(q.color, accent, "{id} idle fill must not be accent");
+        base_ys.push((id, q.y));
+    }
+
+    // 1. Holding Cmd highlights ALL 8 keycap borders in theme accent WITHOUT depressing or solid-filling them.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyDown {
+            key: "cmd".into(),
+            modifiers: vec!["cmd".into()],
+        }]),
+        &clock,
+    )?;
+    assert!(shell.cmd_held());
+    let (held_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    for (id, base_y) in &base_ys {
+        let q = held_scene
+            .quads
+            .iter()
+            .find(|q| q.id == *id)
+            .ok_or_else(|| format!("missing held {id}"))?;
+        assert_eq!(
+            q.border_color,
+            Some(accent),
+            "{id} border must highlight in accent while Cmd is held"
+        );
+        assert_ne!(
+            q.color, accent,
+            "{id} fill must stay surface color (border highlight only) while Cmd is held alone"
+        );
+        assert!(
+            (q.y - *base_y).abs() < f64::EPSILON,
+            "{id} must NOT depress when only Cmd is held (dy={})",
+            q.y - *base_y
+        );
+        assert!(
+            held_scene
+                .quads
+                .iter()
+                .any(|lip| lip.id == format!("{id}_lip")),
+            "{id} bottom lip must remain visible when not depressed"
+        );
+    }
+
+    // 2. Releasing Cmd clears all 8 borders immediately.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "cmd".into(),
+            modifiers: vec!["cmd".into()],
+        }]),
+        &clock,
+    )?;
+    assert!(!shell.cmd_held());
+    let (released_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    for id in all_ids {
+        let q = released_scene
+            .quads
+            .iter()
+            .find(|q| q.id == id)
+            .ok_or_else(|| format!("missing released {id}"))?;
+        assert_eq!(
+            q.border_color,
+            Some(border),
+            "{id} border must clear on Cmd release"
+        );
+    }
+
+    // 3. Window resign-key / blur clears held Cmd so borders never stick lit.
+    shell.set_cmd_held(true);
+    assert!(shell.cmd_held());
+    assert!(shell.on_window_blur());
+    assert!(!shell.cmd_held());
+    let (blur_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    for id in all_ids {
+        let q = blur_scene
+            .quads
+            .iter()
+            .find(|q| q.id == id)
+            .ok_or_else(|| format!("missing blurred {id}"))?;
+        assert_eq!(
+            q.border_color,
+            Some(border),
+            "{id} border must clear on window blur"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_117_cmd_chord_and_click_depress_only_triggered_keycap_and_return_cleanly() -> TestResult {
+    let clock = ManualClock::new(50_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let accent = shell.resolved_theme().tokens.accent;
+
+    let all_ids = [
+        "keycap_k",
+        "keycap_n",
+        "keycap_m",
+        "keycap_u",
+        "keycap_nav",
+        "keycap_b",
+        "keycap_r",
+        "keycap_slash",
+    ];
+    let (base_scene, base_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let base_y = |scene: &owo_mux::render_target::RenderScene, id: &str| -> Result<f64, String> {
+        scene
+            .quads
+            .iter()
+            .find(|q| q.id == id)
+            .map(|q| q.y)
+            .ok_or_else(|| format!("missing quad {id}"))
+    };
+    let sprite_y = |scene: &owo_mux::render_target::RenderScene, id: &str| -> Result<f64, String> {
+        scene
+            .sprites
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.y)
+            .ok_or_else(|| format!("missing sprite {id}"))
+    };
+    let mut baseline_ys = Vec::new();
+    for id in all_ids {
+        baseline_ys.push((id, base_y(&base_scene, id)?));
+    }
+    let base_r_icon_y = sprite_y(&base_scene, "keycap_r_cmd_icon")?;
+    let base_nav_icon_y = sprite_y(&base_scene, "keycap_nav_cmd_icon")?;
+
+    // 1. Hold Cmd and press Cmd+R -> ONLY keycap_r depresses by +2.0px; other 7 stay at 0.0px with accent borders.
+    shell.set_cmd_held(true);
+    let _ = shell.inject_batch(&batch(vec![key_tap("r", &["cmd"], 1)]), &clock)?;
+    let (chord_scene, chord_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    for (id, by) in &baseline_ys {
+        let q = chord_scene
+            .quads
+            .iter()
+            .find(|q| q.id == *id)
+            .ok_or_else(|| format!("missing {id}"))?;
+        let dy = q.y - *by;
+        if *id == "keycap_r" {
+            assert!(
+                (dy - 2.0).abs() < f64::EPSILON,
+                "triggered keycap_r must depress by +2.0px, got dy={dy}"
+            );
+            assert_eq!(q.color, accent);
+            assert!(!chord_scene.quads.iter().any(|lip| lip.id == "keycap_r_lip"));
+        } else {
+            assert!(
+                dy.abs() < f64::EPSILON,
+                "adjacent {id} must NOT depress when Cmd+R fires, got dy={dy}"
+            );
+            assert_eq!(
+                q.border_color,
+                Some(accent),
+                "other {id} keeps accent border while Cmd is held"
+            );
+        }
+    }
+    assert!(
+        ((sprite_y(&chord_scene, "keycap_r_cmd_icon")? - base_r_icon_y) - 2.0).abs() < f64::EPSILON,
+        "keycap_r icon must depress in lockstep (+2.0px)"
+    );
+    assert_eq!(
+        base_rects, chord_rects,
+        "keycap depress must not mutate canonical LayoutRects"
+    );
+
+    // After flash expiry (>= 220ms), keycap_r returns cleanly to 0.0px.
+    let _ = shell.tick_animations(clock.now_ms() + 225);
+    let (settled_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms() + 225)?;
+    assert!(
+        (base_y(&settled_scene, "keycap_r")? - base_y(&base_scene, "keycap_r")?).abs()
+            < f64::EPSILON,
+        "keycap_r must return cleanly to 0.0px after flash expires"
+    );
+    shell.set_cmd_held(false);
+
+    // 2. Clicking keycap_nav depresses ONLY keycap_nav by exact +2.0px (zero double-shift on inner icon!).
+    let click_t = clock.now_ms() + 400;
+    let click_clock = ManualClock::new(click_t);
+    let _ = shell.inject_batch(&batch(vec![click_target("keycap_nav")]), &click_clock)?;
+    let mid_t = click_t + 80;
+    let (click_scene, _) = shell.build_scene(1_440, 900, 1.0, mid_t)?;
+    for (id, by) in &baseline_ys {
+        let dy = base_y(&click_scene, id)? - *by;
+        if *id == "keycap_nav" {
+            assert!(
+                (dy - 2.0).abs() < f64::EPSILON,
+                "clicked keycap_nav must depress by +2.0px, got dy={dy}"
+            );
+        } else {
+            assert!(
+                dy.abs() < f64::EPSILON,
+                "adjacent {id} must stay at 0.0px on keycap_nav click, got dy={dy}"
+            );
+        }
+    }
+    let icon_dy = sprite_y(&click_scene, "keycap_nav_cmd_icon")? - base_nav_icon_y;
+    assert!(
+        (icon_dy - 2.0).abs() < f64::EPSILON,
+        "clicked keycap_nav icon must depress exact +2.0px (no double-bounce drift), got dy={icon_dy}"
+    );
+    let _ = shell.tick_animations(click_t + 250);
+    let (after_click, _) = shell.build_scene(1_440, 900, 1.0, click_t + 250)?;
+    assert!(
+        (base_y(&after_click, "keycap_nav")? - base_y(&base_scene, "keycap_nav")?).abs()
+            < f64::EPSILON,
+        "keycap_nav must return to 0.0px after click flash expires"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_clear_on_expiry(
+) -> TestResult {
+    let mut now = 60_000u64;
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let accent = shell.resolved_theme().tokens.accent;
+
+    let pip_pair = |scene: &owo_mux::render_target::RenderScene,
+                    keycap_id: &str|
+     -> Result<
+        (
+            owo_mux::render_target::SceneQuad,
+            owo_mux::render_target::SceneQuad,
+        ),
+        String,
+    > {
+        let p0 = scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("{keycap_id}_pip_0"))
+            .cloned()
+            .ok_or_else(|| format!("missing {keycap_id}_pip_0"))?;
+        let p1 = scene
+            .quads
+            .iter()
+            .find(|q| q.id == format!("{keycap_id}_pip_1"))
+            .cloned()
+            .ok_or_else(|| format!("missing {keycap_id}_pip_1"))?;
+        Ok((p0, p1))
+    };
+
+    // 1. All 4 double-tap keycaps (⌘K, ⌘N, ⌘M, ⌘✥) have left-to-right twin pips; other 4 have none.
+    let (idle_scene, _) = shell.build_scene(1_440, 900, 1.0, now)?;
+    for id in ["keycap_k", "keycap_n", "keycap_m", "keycap_nav"] {
+        let (p0, p1) = pip_pair(&idle_scene, id)?;
+        assert!(
+            p0.x < p1.x,
+            "{id} tick #1 (pip_0) must sit to the left of tick #2 (pip_1): {} vs {}",
+            p0.x,
+            p1.x
+        );
+        assert_eq!(p0.color, p1.color, "{id} idle ticks must both be muted");
+        assert_ne!(p0.color, accent, "{id} idle ticks must not be lit accent");
+    }
+    for id in ["keycap_u", "keycap_b", "keycap_r", "keycap_slash"] {
+        assert!(
+            !idle_scene
+                .quads
+                .iter()
+                .any(|q| q.id == format!("{id}_pip_0") || q.id == format!("{id}_pip_1")),
+            "{id} must not render double-tap pips"
+        );
+    }
+
+    // 2. Test single tap -> tick #1 only; key release within window -> bright accent tick #1 on surface;
+    //    double tap -> BOTH tick #1 and tick #2 lit; expiry -> both back to muted, across ALL 4 double-tap keys.
+    let cases: [(&str, &str, u64); 4] = [
+        ("n", "keycap_n", 260),
+        ("k", "keycap_k", 260),
+        ("m", "keycap_m", 260),
+        ("ArrowDown", "keycap_nav", 300),
+    ];
+    for (key, keycap_id, window_ms) in cases {
+        now += 1_000;
+        let clock1 = ManualClock::new(now);
+        // First tap
+        let _ = shell.inject_batch(&batch(vec![key_tap(key, &["cmd"], 1)]), &clock1)?;
+        let (s1, _) = shell.build_scene(1_440, 900, 1.0, now)?;
+        let (p0_1, p1_1) = pip_pair(&s1, keycap_id)?;
+        assert_ne!(
+            p0_1.color, p1_1.color,
+            "{keycap_id} single tap must light tick #1 while leaving tick #2 muted"
+        );
+        assert!(
+            p0_1.color.a > p1_1.color.a,
+            "{keycap_id} single tap tick #1 must be brighter than tick #2 ({:?} vs {:?})",
+            p0_1.color,
+            p1_1.color
+        );
+
+        // For non-modal keycaps (Cmd+N pending, Cmd+Nav), releasing key while inside window shows bright accent tick #1 on dark surface!
+        if matches!(keycap_id, "keycap_n" | "keycap_nav") {
+            let _ = shell.inject_batch(
+                &batch(vec![InjectEvent::KeyUp {
+                    key: key.into(),
+                    modifiers: Vec::new(),
+                }]),
+                &clock1,
+            )?;
+            let (s_armed, _) = shell.build_scene(1_440, 900, 1.0, now + 40)?;
+            let (pa0, pa1) = pip_pair(&s_armed, keycap_id)?;
+            assert_eq!(
+                pa0.color, accent,
+                "{keycap_id} armed tick #1 must glow bright theme accent on unpressed surface"
+            );
+            assert_ne!(
+                pa1.color, accent,
+                "{keycap_id} tick #2 must stay muted on single tap"
+            );
+        }
+
+        // Second tap within double-tap window -> BOTH ticks lit!
+        let t2 = now + 100;
+        let clock2 = ManualClock::new(t2);
+        let _ = shell.inject_batch(&batch(vec![key_tap(key, &["cmd"], 1)]), &clock2)?;
+        let (s2, _) = shell.build_scene(1_440, 900, 1.0, t2)?;
+        let (p0_2, p1_2) = pip_pair(&s2, keycap_id)?;
+        assert_eq!(
+            p0_2.color, p1_2.color,
+            "{keycap_id} double tap must illuminate BOTH tick #1 and tick #2 equally"
+        );
+        assert_eq!(
+            p0_2.color.a, 255,
+            "{keycap_id} double tap ticks must be full-intensity lit"
+        );
+
+        // Advance past window expiry -> both ticks return to muted!
+        let exp_t = t2 + window_ms + 20;
+        let _ = shell.tick_animations(exp_t);
+        let (s_exp, _) = shell.build_scene(1_440, 900, 1.0, exp_t)?;
+        let (pe0, pe1) = pip_pair(&s_exp, keycap_id)?;
+        assert_eq!(
+            pe0.color, pe1.color,
+            "{keycap_id} expired ticks must both return to muted"
+        );
+        assert!(
+            pe0.color.a < 200,
+            "{keycap_id} expired ticks must be muted alpha, got {:?}",
+            pe0.color
+        );
+
+        // Reset overlays cleanly between cases.
+        let esc_clock = ManualClock::new(exp_t + 50);
+        let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &esc_clock)?;
+        now = exp_t + 200;
+    }
+
+    // 3. Window blur immediately clears armed tap ticks.
+    let blur_clock = ManualClock::new(now + 500);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &blur_clock)?;
+    assert!(shell.on_window_blur());
+    let (s_blur, _) = shell.build_scene(1_440, 900, 1.0, now + 500)?;
+    let (pb0, pb1) = pip_pair(&s_blur, "keycap_nav")?;
+    assert_eq!(pb0.color, pb1.color);
+    assert_ne!(pb0.color, accent);
+    Ok(())
+}

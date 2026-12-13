@@ -297,7 +297,7 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     );
     let (scene_check, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
-    for id in ["keycap_k", "keycap_n", "keycap_m"] {
+    for id in ["keycap_k", "keycap_n", "keycap_m", "keycap_nav"] {
         let p0 = scene_check
             .quads
             .iter()
