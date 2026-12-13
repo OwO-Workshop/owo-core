@@ -7,6 +7,7 @@ pub mod error;
 pub mod handoff;
 pub mod keychain;
 pub mod model;
+pub mod probe;
 pub mod secret_guard;
 pub mod service;
 pub mod store;
@@ -30,10 +31,11 @@ pub use model::{
 };
 pub use secret_guard::{is_safe_keychain_segment, reject_raw_credentials, validate_keychain_uri};
 pub use service::{
-    auth_ability_manifest, validate_component_manifest, AuthListResult, AuthService, LoginRequest,
-    LoginResult, LogoutRequest, LogoutResult, ProbeEntry, ProbeOutcome, ProbeRequest, ProbeResult,
-    ProbeRunner, ProbeTarget, ProfileView, ReconnectCompleteRequest, ReconnectFailRequest,
-    SwitchConfirmRequest, SwitchRequest,
+    auth_ability_manifest, build_tier1_switch_command, validate_component_manifest, AuthListResult,
+    AuthService, LoginRequest, LoginResult, LogoutRequest, LogoutResult, ProbeEntry, ProbeOutcome,
+    ProbeRequest, ProbeResult, ProbeRunner, ProbeTarget, ProfileView, ReconnectCompleteRequest,
+    ReconnectFailRequest, SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest,
+    SystemSwitchExecutor,
 };
 pub use store::{
     apply_migrations, authd_db_migrations, default_authd_db_path, lkg_path,

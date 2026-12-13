@@ -6,6 +6,14 @@ license.workspace = true
 description = "Fleet-wide local auth metadata daemon (Keychain-backed)"
 publish = false
 
+[[bin]]
+name = "owo-authd"
+path = "src/main.rs"
+
+[[bin]]
+name = "owo-auth-probe"
+path = "src/bin/owo-auth-probe.rs"
+
 [dependencies]
 libc.workspace = true
 owo-ctl.workspace = true

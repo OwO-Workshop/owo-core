@@ -33,9 +33,10 @@ use crate::db::{
 use crate::multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
     build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path,
-    validate_auth_label, ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook,
-    AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker, CommandRunner, LinkState, MultiBoxError,
-    NoopAuthRotationHook, SystemCommandRunner, TransportKind,
+    provider_profile_env_vars, validate_auth_label, ArtifactPullOutcome, ArtifactPuller,
+    AuthHandoffReport, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
+    CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook, SystemCommandRunner,
+    TransportKind,
 };
 use crate::pty::{
     LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
@@ -346,6 +347,111 @@ impl WorkspaceResolver for OwodWorkspaceResolver {
     }
 }
 
+/// Live `owod.sock`-backed [`AuthRotationHook`] that queries `owo-authd` (`auth.list`) for
+/// target profile metadata (`config_dir`) and builds provider-specific child environment overrides
+/// (`AWS_PROFILE`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) without ever persisting raw secrets.
+#[derive(Debug)]
+pub struct OwodAuthRotationHook {
+    socket_path: PathBuf,
+    cached_config_dirs: Mutex<HashMap<(String, String), Option<String>>>,
+}
+
+impl OwodAuthRotationHook {
+    /// Creates a rotation hook backed by the live `owod` control-plane socket.
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            cached_config_dirs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn fetch_profile_config_dir(&self, provider: &str, target_profile: &str) -> Option<String> {
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                instance_id: format!("owo-ptyd-auth-{}", std::process::id()),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                service_id: None,
+            },
+            capabilities: Vec::new(),
+            features: Vec::new(),
+            required_features: Vec::new(),
+        };
+        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2)).ok()?;
+        let _ = client.handshake(&hello).ok()?;
+        let mut args = Map::new();
+        args.insert(
+            "host_id".to_owned(),
+            Value::String(RESERVED_HOST_LOCAL.to_owned()),
+        );
+        let mut params = Map::new();
+        params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
+        params.insert("action".to_owned(), Value::String("list".to_owned()));
+        params.insert("arguments".to_owned(), Value::Object(args));
+        let res = client.call("service.call", params).ok()?;
+        let profiles = res.get("profiles").and_then(Value::as_array)?;
+        for entry in profiles {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            if obj.get("provider").and_then(Value::as_str) == Some(provider)
+                && obj.get("profile").and_then(Value::as_str) == Some(target_profile)
+            {
+                return obj
+                    .get("config_dir")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        None
+    }
+}
+
+impl AuthRotationHook for OwodAuthRotationHook {
+    fn rotate_auth(
+        &self,
+        provider: &str,
+        target_profile: &str,
+        _tier: AuthSwitchTier,
+        _handoff_files: &[PathBuf],
+    ) -> Result<(), MultiBoxError> {
+        let config_dir = self.fetch_profile_config_dir(provider, target_profile);
+        if let Ok(mut guard) = self.cached_config_dirs.lock() {
+            guard.insert((provider.to_owned(), target_profile.to_owned()), config_dir);
+        }
+        Ok(())
+    }
+
+    fn resolve_spawn_env(
+        &self,
+        provider: &str,
+        target_profile: &str,
+        _tier: AuthSwitchTier,
+    ) -> Result<Vec<(String, String)>, MultiBoxError> {
+        let cached = self
+            .cached_config_dirs
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(&(provider.to_owned(), target_profile.to_owned()))
+                    .cloned()
+            })
+            .flatten();
+        Ok(provider_profile_env_vars(
+            provider,
+            target_profile,
+            cached.as_deref(),
+        ))
+    }
+}
+
 fn join_validated_workspace_root(root: &Path, rel: Option<&str>) -> Result<PathBuf, PtydError> {
     if !root.is_absolute() {
         return Err(PtydError::InvalidParams(
@@ -575,6 +681,8 @@ struct AuthHandoffParams {
     target_profile: String,
     #[serde(default)]
     tier: Option<AuthSwitchTier>,
+    #[serde(default)]
+    config_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1373,6 +1481,18 @@ impl PtydService {
         target_profile: &str,
         tier_override: Option<AuthSwitchTier>,
     ) -> Result<AuthHandoffReport, PtydError> {
+        self.execute_auth_handoff_with_config_dir(provider, target_profile, tier_override, None)
+    }
+
+    /// Executes fleet auth switch handoff with an optional provider `config_dir` metadata hint
+    /// (used for `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `OWO_AUTH_CONFIG_DIR` env injection).
+    pub fn execute_auth_handoff_with_config_dir(
+        &mut self,
+        provider: &str,
+        target_profile: &str,
+        tier_override: Option<AuthSwitchTier>,
+        config_dir: Option<&str>,
+    ) -> Result<AuthHandoffReport, PtydError> {
         let provider = validate_auth_label(provider, "provider")?;
         let target_profile = validate_auth_label(target_profile, "target_profile")?;
         let tier = tier_override.unwrap_or_else(|| AuthSwitchTier::default_for_provider(&provider));
@@ -1389,7 +1509,16 @@ impl PtydService {
             self.config
                 .auth_hook
                 .rotate_auth(&provider, &target_profile, tier, &[])?;
+            let extra_env = merge_handoff_env(
+                self.config
+                    .auth_hook
+                    .resolve_spawn_env(&provider, &target_profile, tier)?,
+                provider_profile_env_vars(&provider, &target_profile, config_dir),
+            );
             for sid in &affected_ids {
+                if let Some(cfg) = self.spawn_configs.get_mut(sid) {
+                    apply_env_overrides(&mut cfg.env, &extra_env);
+                }
                 self.store
                     .update_session_auth_profile(sid, Some(&target_profile))?;
             }
@@ -1467,6 +1596,13 @@ impl PtydService {
             return Err(err.into());
         }
 
+        let extra_env = merge_handoff_env(
+            self.config
+                .auth_hook
+                .resolve_spawn_env(&provider, &target_profile, tier)?,
+            provider_profile_env_vars(&provider, &target_profile, config_dir),
+        );
+
         // (d) Respawn each session under the new profile (without duplicating env vars) and
         // update `auth_profile` per session without aborting sibling respawns.
         let mut restarted_sessions = Vec::new();
@@ -1488,6 +1624,7 @@ impl PtydService {
                     "OWO_HANDOFF_FILE".to_owned(),
                     handoff_path.display().to_string(),
                 ));
+                apply_env_overrides(&mut next_cfg.env, &extra_env);
 
                 match LivePtySession::spawn_with_log_sink(
                     sid.clone(),
@@ -1660,10 +1797,11 @@ impl PtydService {
             }
             "auth_handoff" => {
                 let params: AuthHandoffParams = parse_args(val, action)?;
-                let report = self.execute_auth_handoff(
+                let report = self.execute_auth_handoff_with_config_dir(
                     &params.provider,
                     &params.target_profile,
                     params.tier,
+                    params.config_dir.as_deref(),
                 )?;
                 to_map(&report)
             }
@@ -1760,6 +1898,22 @@ impl PtydService {
     }
 }
 
+fn merge_handoff_env(
+    base: Vec<(String, String)>,
+    overrides: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out = base;
+    apply_env_overrides(&mut out, &overrides);
+    out
+}
+
+fn apply_env_overrides(target: &mut Vec<(String, String)>, overrides: &[(String, String)]) {
+    for (k, v) in overrides {
+        target.retain(|(existing_k, _)| existing_k != k);
+        target.push((k.clone(), v.clone()));
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_owned()
@@ -1807,6 +1961,9 @@ impl PtydDaemon {
         if !service.has_custom_workspace_resolver {
             service.config.workspace_resolver =
                 Arc::new(OwodWorkspaceResolver::new(socket_path.clone()));
+        }
+        if service.config.auth_hook.is_noop() {
+            service.config.auth_hook = Arc::new(OwodAuthRotationHook::new(socket_path.clone()));
         }
         let log_rx = service.log_receiver();
         let service = Arc::new(Mutex::new(service));

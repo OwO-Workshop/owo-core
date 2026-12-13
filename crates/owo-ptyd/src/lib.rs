@@ -32,12 +32,12 @@ pub use db::{
 };
 pub use multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
-    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path, sha256_bytes,
-    validate_auth_label, validate_ssh_target, ArtifactPullOutcome, ArtifactPuller,
-    AuthHandoffReport, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
-    CommandOutput, CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook,
-    SystemCommandRunner, TransportKind, MAX_ARTIFACT_PULL_BYTES, OFFLINE_FAILURE_THRESHOLD,
-    WAKE_GRACE_WINDOW_MS,
+    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path,
+    provider_profile_env_vars, sha256_bytes, validate_auth_label, validate_ssh_target,
+    ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook, AuthSwitchTier,
+    BoxLinkSnapshot, BoxLinkTracker, CommandOutput, CommandRunner, LinkState, MultiBoxError,
+    NoopAuthRotationHook, SystemCommandRunner, TransportKind, MAX_ARTIFACT_PULL_BYTES,
+    OFFLINE_FAILURE_THRESHOLD, WAKE_GRACE_WINDOW_MS,
 };
 pub use pty::{
     LivePtySession, PtyError, PtyLogChunk, PtyLogDirection, PtyMetrics, PtySpawnConfig,
@@ -49,7 +49,7 @@ pub use ring::{
 };
 pub use service::{
     build_ability_manifest, parse_workspace_uri, CreateSessionParams, MapWorkspaceResolver,
-    OwodWorkspaceResolver, PtydConfig, PtydDaemon, PtydError, PtydService, SessionView,
-    UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri, MAX_RPC_SCROLLBACK_BYTES,
-    PTY_STREAM_PURPOSE_PREFIX, SERVICE_ID,
+    OwodAuthRotationHook, OwodWorkspaceResolver, PtydConfig, PtydDaemon, PtydError, PtydService,
+    SessionView, UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri,
+    MAX_RPC_SCROLLBACK_BYTES, PTY_STREAM_PURPOSE_PREFIX, SERVICE_ID,
 };

@@ -63,7 +63,7 @@ use crate::terminal_pane::{
     TerminalSelection,
 };
 use crate::text_editor::{format_dropped_payload, DroppedPayload, TextEditor};
-use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
+use crate::top_bar::{AuthFocusItem, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
 /// Double-tap arrow window (`300ms`) for panel switching (`Cmd+ArrowLeft/Right x2`) and modal sub-navigation.
@@ -308,6 +308,33 @@ pub enum PtyShellAction {
     LaunchPlugin {
         service_id: String,
         action: Option<String>,
+    },
+}
+
+/// Outbound Fleet Auth RPC intent queued by [`BoringShell`] for
+/// [`crate::runtime_bridge::MuxRuntime`] to dispatch to `owo-authd` over `owod`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthShellAction {
+    Switch {
+        provider: String,
+        profile: String,
+        active_sessions: Vec<String>,
+    },
+    SwitchConfirm {
+        handoff_id: String,
+        approve: bool,
+    },
+    Login {
+        provider: String,
+        profile: String,
+    },
+    Logout {
+        provider: String,
+        profile: Option<String>,
+    },
+    Probe {
+        provider: Option<String>,
+        profile: Option<String>,
     },
 }
 
@@ -747,6 +774,7 @@ pub struct BoringShell {
     pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
+    pending_auth_actions: Vec<AuthShellAction>,
     pending_refresh: Option<RefreshRequest>,
     pending_workspace_restore: Option<PersistedMuxWorkspace>,
     slots: [Box<dyn MuxSlotBridge>; 6],
@@ -881,6 +909,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: true,
             pending_pty_actions: Vec::new(),
+            pending_auth_actions: Vec::new(),
             pending_refresh: None,
             pending_workspace_restore: None,
             slots: [
@@ -990,6 +1019,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
+            pending_auth_actions: Vec::new(),
             pending_refresh: None,
             pending_workspace_restore: None,
             slots: [
@@ -2105,6 +2135,131 @@ impl BoringShell {
     /// Drains queued PTY actions (`session_create`, `session_resize`, `reconnect`) for `owod` dispatch.
     pub fn take_pty_actions(&mut self) -> Vec<PtyShellAction> {
         std::mem::take(&mut self.pending_pty_actions)
+    }
+
+    /// Drains queued Fleet Auth RPC actions (`switch`, `switch_confirm`, `login`, `logout`, `probe`)
+    /// for `owod` `service.call` dispatch to `owo-authd`.
+    pub fn take_auth_actions(&mut self) -> Vec<AuthShellAction> {
+        std::mem::take(&mut self.pending_auth_actions)
+    }
+
+    fn is_live_auth_mode(&self) -> bool {
+        self.live_workspace || self.top_bar.auth_live_rpc
+    }
+
+    fn canonical_authd_provider(provider_id: &str) -> String {
+        let lower = provider_id.trim().to_ascii_lowercase();
+        if lower == "github" {
+            "gh".to_owned()
+        } else {
+            lower
+        }
+    }
+
+    fn active_auth_provider_and_profile(&self) -> Option<(String, String)> {
+        let id = self.top_bar.active_auth_provider_id.as_str();
+        let prov = self.top_bar.auth_providers.iter().find(|p| p.id == id)?;
+        let profile = if prov.profile.trim().is_empty() {
+            prov.profiles
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".to_owned())
+        } else {
+            prov.profile.clone()
+        };
+        Some((Self::canonical_authd_provider(&prov.id), profile))
+    }
+
+    fn trigger_auth_profile_switch(&mut self, prov_id: &str, prof: &str) -> String {
+        let active_sess = self.left_rail.active_session_id().to_owned();
+        let active_sessions = if active_sess.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![active_sess.clone()]
+        };
+        self.pending_auth_actions.push(AuthShellAction::Switch {
+            provider: Self::canonical_authd_provider(prov_id),
+            profile: prof.to_owned(),
+            active_sessions,
+        });
+        if self.is_live_auth_mode() {
+            let _ = self.top_bar.mark_provider_switching(prov_id);
+            format!("rpc:auth.switch:{prov_id}:{prof}")
+        } else {
+            let outcome = self
+                .top_bar
+                .request_profile_switch(prov_id, prof, &active_sess, true);
+            format!("{outcome:?}")
+        }
+    }
+
+    fn trigger_auth_handoff_confirm(&mut self, approve: bool) -> String {
+        if let Some(handoff_id) = self
+            .top_bar
+            .pending_handoff
+            .as_ref()
+            .and_then(|h| h.handoff_id.clone())
+        {
+            self.pending_auth_actions
+                .push(AuthShellAction::SwitchConfirm {
+                    handoff_id,
+                    approve,
+                });
+        }
+        if self.is_live_auth_mode() {
+            if approve {
+                if let Some(prov_id) = self
+                    .top_bar
+                    .pending_handoff
+                    .as_ref()
+                    .map(|h| h.provider_id.clone())
+                {
+                    let _ = self.top_bar.mark_provider_switching(&prov_id);
+                }
+                "rpc:auth.switch_confirm:approve".to_owned()
+            } else {
+                self.top_bar.cancel_pending_handoff();
+                "rpc:auth.switch_confirm:cancel".to_owned()
+            }
+        } else if approve {
+            let confirmed = self.top_bar.confirm_pending_handoff();
+            format!("{confirmed:?}")
+        } else {
+            self.top_bar.cancel_pending_handoff();
+            "cancelled".to_owned()
+        }
+    }
+
+    fn trigger_auth_relogin(&mut self) -> String {
+        let active_id = self.top_bar.active_auth_provider_id.clone();
+        if let Some((provider, profile)) = self.active_auth_provider_and_profile() {
+            self.pending_auth_actions.push(AuthShellAction::Login {
+                provider: provider.clone(),
+                profile,
+            });
+            self.pending_auth_actions.push(AuthShellAction::Probe {
+                provider: Some(provider),
+                profile: None,
+            });
+        }
+        if !self.is_live_auth_mode() {
+            let _ = self.top_bar.relogin_active_provider();
+        }
+        active_id
+    }
+
+    fn trigger_auth_logout_or_expire(&mut self) -> String {
+        let active_id = self.top_bar.active_auth_provider_id.clone();
+        if let Some((provider, profile)) = self.active_auth_provider_and_profile() {
+            self.pending_auth_actions.push(AuthShellAction::Logout {
+                provider,
+                profile: Some(profile),
+            });
+        }
+        if !self.is_live_auth_mode() {
+            let _ = self.top_bar.simulate_expired_active_provider();
+        }
+        active_id
     }
 
     /// Returns `true` if a `Cmd+R` / `Cmd+Shift+R` refresh request is waiting to be drained.
@@ -7410,6 +7565,12 @@ impl BoringShell {
                     self.top_bar.auth_popover_open = !was;
                     if self.top_bar.auth_popover_open {
                         self.flash_keycap(KeybarKeyId::CmdU, now_ms);
+                        if self.is_live_auth_mode() {
+                            self.pending_auth_actions.push(AuthShellAction::Probe {
+                                provider: None,
+                                profile: None,
+                            });
+                        }
                     }
                     return format!("chord:cmd+u->auth:{}", self.top_bar.auth_popover_open);
                 }
@@ -8373,29 +8534,23 @@ impl BoringShell {
                 return Some(match item {
                     AuthFocusItem::Profile(prof) => {
                         let prov_id = self.top_bar.active_auth_provider_id.clone();
-                        let active_sess = self.left_rail.active_session_id().to_owned();
-                        let outcome = self.top_bar.request_profile_switch(
-                            &prov_id,
-                            &prof,
-                            &active_sess,
-                            true,
-                        );
-                        format!("key_tap:enter->auth_profile:{prov_id}:{prof}:{outcome:?}")
+                        let res = self.trigger_auth_profile_switch(&prov_id, &prof);
+                        format!("key_tap:enter->auth_profile:{prov_id}:{prof}:{res}")
                     }
                     AuthFocusItem::HandoffConfirm => {
-                        let confirmed = self.top_bar.confirm_pending_handoff();
-                        format!("key_tap:enter->auth_handoff_confirm:{confirmed:?}")
+                        let confirmed = self.trigger_auth_handoff_confirm(true);
+                        format!("key_tap:enter->auth_handoff_confirm:{confirmed}")
                     }
                     AuthFocusItem::HandoffCancel => {
-                        self.top_bar.cancel_pending_handoff();
+                        let _ = self.trigger_auth_handoff_confirm(false);
                         "key_tap:enter->auth_handoff_cancel".to_owned()
                     }
                     AuthFocusItem::Relogin => {
-                        let _ = self.top_bar.relogin_active_provider();
+                        let _ = self.trigger_auth_relogin();
                         "key_tap:enter->auth_relogin".to_owned()
                     }
                     AuthFocusItem::SimulateExpired => {
-                        let _ = self.top_bar.simulate_expired_active_provider();
+                        let _ = self.trigger_auth_logout_or_expire();
                         "key_tap:enter->auth_expire".to_owned()
                     }
                     AuthFocusItem::Configure => {
@@ -8566,7 +8721,14 @@ impl BoringShell {
             }
             "top_bar_auth" | "auth_pill" => {
                 self.top_bar.toggle_auth_popover();
-                if !self.top_bar.auth_popover_open {
+                if self.top_bar.auth_popover_open {
+                    if self.is_live_auth_mode() {
+                        self.pending_auth_actions.push(AuthShellAction::Probe {
+                            provider: None,
+                            profile: None,
+                        });
+                    }
+                } else {
                     self.clear_keycap_flash();
                 }
                 format!(
@@ -8592,37 +8754,19 @@ impl BoringShell {
                 format!("click:top_bar_palette_next->{next}")
             }
             "auth_handoff_confirm" => {
-                let confirmed = self.top_bar.confirm_pending_handoff();
-                format!("click:auth_handoff_confirm->{confirmed:?}")
+                let confirmed = self.trigger_auth_handoff_confirm(true);
+                format!("click:auth_handoff_confirm->{confirmed}")
             }
             "auth_handoff_cancel" => {
-                self.top_bar.cancel_pending_handoff();
+                let _ = self.trigger_auth_handoff_confirm(false);
                 "click:auth_handoff_cancel".to_owned()
             }
             "auth_action_relogin" => {
-                let active_id = self.top_bar.active_auth_provider_id.clone();
-                if let Some(p) = self
-                    .top_bar
-                    .auth_providers
-                    .iter_mut()
-                    .find(|p| p.id == active_id)
-                {
-                    p.status = AuthProviderStatus::Fresh;
-                    p.ttl_label = "7d".to_owned();
-                }
+                let active_id = self.trigger_auth_relogin();
                 format!("click:auth_action_relogin:{active_id}")
             }
             "auth_action_expire" => {
-                let active_id = self.top_bar.active_auth_provider_id.clone();
-                if let Some(p) = self
-                    .top_bar
-                    .auth_providers
-                    .iter_mut()
-                    .find(|p| p.id == active_id)
-                {
-                    p.status = AuthProviderStatus::NeedsLogin;
-                    p.ttl_label = "expired".to_owned();
-                }
+                let active_id = self.trigger_auth_logout_or_expire();
                 format!("click:auth_action_expire:{active_id}")
             }
             "auth_action_configure" => {
@@ -9046,19 +9190,14 @@ impl BoringShell {
             }
         }
         if let Some(rest) = other.strip_prefix("auth_profile_") {
-            let active_sess = self.left_rail.active_session_id().to_owned();
             let matching_prov = self.top_bar.auth_providers.iter().find_map(|p| {
                 let prefix = format!("{}_", p.id);
                 rest.strip_prefix(&prefix)
                     .map(|prof| (p.id.clone(), prof.to_owned()))
             });
             if let Some((prov_id, prof)) = matching_prov {
-                if let Ok(outcome) =
-                    self.top_bar
-                        .request_profile_switch(&prov_id, &prof, &active_sess, true)
-                {
-                    return format!("click:auth_profile:{prov_id}:{prof}->{outcome:?}");
-                }
+                let res = self.trigger_auth_profile_switch(&prov_id, &prof);
+                return format!("click:auth_profile:{prov_id}:{prof}->{res}");
             }
         }
         if let Some(seq_str) = other.strip_prefix("wire_row_") {

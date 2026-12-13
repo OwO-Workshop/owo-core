@@ -1,0 +1,317 @@
+//! `owo-auth-probe` — Read-only fleet auth expiry/login probe helper.
+//!
+//! Probes configured CLI auth providers (`gh`, `tailscale`, `agy`, `aws`, `claude`, `codex`,
+//! `gemini`, `kimi`, `grok`), parses metadata-only status and expiry without touching raw
+//! credentials, and submits `auth.probe_report` RPCs to `owod` (`service_id = "auth"`).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use owo_authd::probe::{
+    build_probe_report_payload, fetch_auth_targets_from_owod, probe_provider_with_executor,
+    submit_probe_reports_to_owod, AuthProbeTargets, CliProbeExecutor, ProbeObservation,
+    SystemCliProbeExecutor,
+};
+use owo_authd::{validate_concrete_host_id, AuthProvider, ALL_PROVIDERS};
+use owo_ctl::RESERVED_HOST_LOCAL;
+use serde_json::Value;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeCliArgs {
+    version: bool,
+    dry_run: bool,
+    socket_path: Option<PathBuf>,
+    host_id: String,
+    providers: Vec<AuthProvider>,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ProbeCliArgs, String> {
+    let mut iter = args.into_iter();
+    let _bin = iter.next();
+    let mut out = ProbeCliArgs {
+        version: false,
+        dry_run: false,
+        socket_path: None,
+        host_id: RESERVED_HOST_LOCAL.to_owned(),
+        providers: Vec::new(),
+    };
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--version" => out.version = true,
+            "--once" => {}
+            "--dry-run" => out.dry_run = true,
+            "--socket" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--socket requires a path".to_owned())?;
+                out.socket_path = Some(PathBuf::from(val));
+            }
+            "--host-id" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--host-id requires a concrete host_id".to_owned())?;
+                out.host_id =
+                    validate_concrete_host_id(Some(&val)).map_err(|err| err.to_string())?;
+            }
+            "--provider" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--provider requires a provider name".to_owned())?;
+                let prov = AuthProvider::from_str(&val).map_err(|err| err.to_string())?;
+                if !out.providers.contains(&prov) {
+                    out.providers.push(prov);
+                }
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    Ok(out)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn collect_observations(
+    executor: &dyn CliProbeExecutor,
+    providers: &[AuthProvider],
+    profiles_by_provider: &BTreeMap<AuthProvider, Vec<String>>,
+    now_ms: u64,
+) -> Vec<ProbeObservation> {
+    let mut out = Vec::new();
+    for &provider in providers {
+        let known = profiles_by_provider
+            .get(&provider)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        out.extend(probe_provider_with_executor(
+            executor, provider, known, now_ms,
+        ));
+    }
+    out
+}
+
+fn run() -> Result<(), String> {
+    let cli = parse_args(std::env::args())?;
+    if cli.version {
+        println!(
+            "owo-auth-probe {} (protocol {})",
+            env!("CARGO_PKG_VERSION"),
+            owo_ctl::PROTOCOL_VERSION
+        );
+        return Ok(());
+    }
+
+    let now_ms = current_unix_ms();
+    let executor = SystemCliProbeExecutor;
+
+    if cli.dry_run {
+        let providers = if cli.providers.is_empty() {
+            ALL_PROVIDERS.to_vec()
+        } else {
+            cli.providers
+        };
+        let obs = collect_observations(&executor, &providers, &BTreeMap::new(), now_ms);
+        let mut payloads = Vec::with_capacity(obs.len());
+        for item in &obs {
+            let map = build_probe_report_payload(&cli.host_id, item).map_err(|e| e.to_string())?;
+            payloads.push(Value::Object(map));
+        }
+        let encoded = serde_json::to_string_pretty(&payloads).map_err(|e| e.to_string())?;
+        println!("{encoded}");
+        return Ok(());
+    }
+
+    let sock = match cli.socket_path {
+        Some(p) => p,
+        None => owo_ctl::resolve_socket_path().map_err(|e| e.to_string())?,
+    };
+    let timeout = Duration::from_secs(2);
+    let discovered =
+        fetch_auth_targets_from_owod(&sock, timeout, &cli.host_id).unwrap_or_else(|_| {
+            AuthProbeTargets {
+                enabled_providers: ALL_PROVIDERS.to_vec(),
+                profiles_by_provider: BTreeMap::new(),
+            }
+        });
+    let providers = if cli.providers.is_empty() {
+        if discovered.enabled_providers.is_empty() {
+            ALL_PROVIDERS.to_vec()
+        } else {
+            discovered.enabled_providers
+        }
+    } else {
+        cli.providers
+    };
+
+    let obs = collect_observations(
+        &executor,
+        &providers,
+        &discovered.profiles_by_provider,
+        now_ms,
+    );
+    let submitted = submit_probe_reports_to_owod(&sock, timeout, &cli.host_id, &obs)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "probed {} profile(s), submitted {submitted} report(s)",
+        obs.len()
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("owo-auth-probe error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_authd::probe::{
+        parse_agy_status, parse_gh_status, parse_rfc3339_unix_ms, parse_tailscale_status,
+        CliProbeOutput,
+    };
+    use owo_authd::{reject_raw_credentials, ProfileStatus};
+
+    fn synthetic_gh_token() -> String {
+        let prefix = ["g", "h", "o", "_"].concat();
+        format!("{prefix}FakeTokenShouldNeverLeak1234567890")
+    }
+
+    struct MockProbeExecutor;
+
+    impl CliProbeExecutor for MockProbeExecutor {
+        fn run_probe(&self, program: &str, _args: &[&str]) -> CliProbeOutput {
+            match program {
+                "gh" => CliProbeOutput {
+                    exit_ok: true,
+                    stdout: format!(
+                        "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n  - Token: {}\n",
+                        synthetic_gh_token()
+                    ),
+                    stderr: String::new(),
+                },
+                "tailscale" => CliProbeOutput {
+                    exit_ok: true,
+                    stdout: r#"{"BackendState":"Running","Self":{"HostName":"dev-mac","KeyExpiry":"2027-01-15T00:30:00Z"},"AuthURL":"https://login.tailscale.com/a/secret"}"#.to_owned(),
+                    stderr: String::new(),
+                },
+                "agy" => CliProbeOutput {
+                    exit_ok: true,
+                    stdout: r#"{"logged_in":true,"account":"dev@example.com","expires_at":"2027-01-15T00:15:00Z"}"#.to_owned(),
+                    stderr: String::new(),
+                },
+                _ => CliProbeOutput {
+                    exit_ok: false,
+                    stdout: "not installed".to_owned(),
+                    stderr: String::new(),
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn parses_gh_tailscale_and_agy_and_emits_secret_free_probe_reports(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now_ms = parse_rfc3339_unix_ms("2027-01-15T00:00:00Z").ok_or("parse now_ms")?;
+        let token = synthetic_gh_token();
+
+        let gh = parse_gh_status(
+            true,
+            &format!(
+                "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n  - Token: {token}\n"
+            ),
+            now_ms,
+            None,
+        );
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].provider, AuthProvider::Gh);
+        assert_eq!(gh[0].profile, "octocat");
+        assert_eq!(gh[0].status, ProfileStatus::Fresh);
+
+        // Tailscale key expiring in 30 minutes -> Expiring with exact unix_ms.
+        let ts_exp = parse_rfc3339_unix_ms("2027-01-15T00:30:00Z").ok_or("parse ts_exp")?;
+        let ts = parse_tailscale_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"dev-mac","KeyExpiry":"2027-01-15T00:30:00Z"},"AuthURL":"https://login.tailscale.com/a/secret"}"#,
+            now_ms,
+            None,
+        );
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].provider, AuthProvider::Tailscale);
+        assert_eq!(ts[0].profile, "dev-mac");
+        assert_eq!(ts[0].status, ProfileStatus::Expiring);
+        assert_eq!(ts[0].expires_at_unix_ms, Some(ts_exp));
+
+        // Tailscale NeedsLogin maps to NeedsLogin.
+        let ts_down = parse_tailscale_status(
+            true,
+            r#"{"BackendState":"NeedsLogin","Self":{"HostName":"dev-mac","KeyExpiry":"0001-01-01T00:00:00Z"}}"#,
+            now_ms,
+            Some("corp"),
+        );
+        assert_eq!(ts_down[0].profile, "corp");
+        assert_eq!(ts_down[0].status, ProfileStatus::NeedsLogin);
+        assert_eq!(ts_down[0].expires_at_unix_ms, None);
+
+        // AGY JSON status with 15m remaining -> Expiring; expired -> NeedsLogin.
+        let agy_exp = parse_rfc3339_unix_ms("2027-01-15T00:15:00Z").ok_or("parse agy_exp")?;
+        let agy = parse_agy_status(
+            true,
+            r#"{"logged_in":true,"account":"dev@example.com","expires_at":"2027-01-15T00:15:00Z"}"#,
+            now_ms,
+            None,
+        );
+        assert_eq!(agy[0].provider, AuthProvider::Agy);
+        assert_eq!(agy[0].profile, "dev@example.com");
+        assert_eq!(agy[0].status, ProfileStatus::Expiring);
+        assert_eq!(agy[0].expires_at_unix_ms, Some(agy_exp));
+
+        let agy_text_expired =
+            parse_agy_status(false, "Status: not logged in", now_ms, Some("work"));
+        assert_eq!(agy_text_expired[0].profile, "work");
+        assert_eq!(agy_text_expired[0].status, ProfileStatus::NeedsLogin);
+
+        // Full mock collection emits valid, secret-free `auth.probe_report` payloads.
+        let collected = collect_observations(
+            &MockProbeExecutor,
+            &[AuthProvider::Gh, AuthProvider::Tailscale, AuthProvider::Agy],
+            &BTreeMap::new(),
+            now_ms,
+        );
+        assert_eq!(collected.len(), 3);
+        for obs in &collected {
+            let payload = build_probe_report_payload(RESERVED_HOST_LOCAL, obs)?;
+            let serialized = serde_json::to_string(&payload)?;
+            reject_raw_credentials("probe_report", &serialized)?;
+            assert!(!serialized.contains(&token));
+            assert!(!serialized.contains("AuthURL"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_arg_parser_validates_flags_and_rejects_wildcard_host() {
+        let parsed = parse_args([
+            "owo-auth-probe".into(),
+            "--dry-run".into(),
+            "--host-id".into(),
+            "local".into(),
+            "--provider".into(),
+            "gh".into(),
+        ]);
+        assert!(parsed.is_ok());
+        assert!(parse_args(["owo-auth-probe".into(), "--host-id".into(), "all".into()]).is_err());
+        assert!(parse_args(["owo-auth-probe".into(), "--bogus".into()]).is_err());
+    }
+}

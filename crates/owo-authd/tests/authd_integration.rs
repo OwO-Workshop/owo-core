@@ -14,16 +14,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use owo_authd::probe::{submit_probe_reports_to_owod, ProbeObservation};
 use owo_authd::{
-    auth_ability_manifest, authd_db_migrations, lkg_path, pre_migration_backup_path,
-    read_sqlite_header_user_version, reject_raw_credentials, switch_tier_for_provider,
-    validate_component_manifest, validate_concrete_host_id, validate_keychain_uri, AuthConfig,
-    AuthDaemon, AuthError, AuthProvider, AuthService, AuthStore, CredentialBlob, HandoffStatus,
-    KeychainBackend, KeychainRef, LoginRequest, LogoutRequest, MacOsKeychainBackend,
-    MemoryKeychainBackend, Migration, ProbeOutcome, ProbeRequest, ProbeRunner, ProbeTarget,
-    ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest, SessionRecord,
-    SwitchConfirmRequest, SwitchRequest, SwitchStatus, SwitchTier, TunnelState, UpsertProfileInput,
-    ALL_PROVIDERS, AUTH_SERVICE_ID, COMPONENT_MANIFEST_JSON,
+    auth_ability_manifest, authd_db_migrations, build_tier1_switch_command, lkg_path,
+    pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
+    switch_tier_for_provider, validate_component_manifest, validate_concrete_host_id,
+    validate_keychain_uri, AuthConfig, AuthDaemon, AuthError, AuthProvider, AuthService, AuthStore,
+    CredentialBlob, HandoffStatus, KeychainBackend, KeychainRef, LoginRequest, LogoutRequest,
+    MacOsKeychainBackend, MemoryKeychainBackend, Migration, ProbeOutcome, ProbeRequest,
+    ProbeRunner, ProbeTarget, ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest,
+    SessionRecord, SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest,
+    SwitchStatus, SwitchTier, TunnelState, UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID,
+    COMPONENT_MANIFEST_JSON,
 };
 use owo_ctl::{
     connect_verified, ClientIdentity, CtlClient, ErrorCode, HelloParams, PeerRole,
@@ -1518,5 +1520,521 @@ fn live_owod_routes_auth_login_logout_probe_rpcs() -> Result<(), Box<dyn std::er
     shutdown.store(true, Ordering::Release);
     server.stop();
     let _ = daemon_handle.join();
+    Ok(())
+}
+
+type RecordedSwitchCalls = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+struct MockSwitchExecutor {
+    calls: RecordedSwitchCalls,
+    next_output: Arc<std::sync::Mutex<SwitchCommandOutput>>,
+}
+
+impl MockSwitchExecutor {
+    fn set_output(&self, status_code: i32, stderr: &str) {
+        if let Ok(mut guard) = self.next_output.lock() {
+            *guard = SwitchCommandOutput {
+                status_code,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            };
+        }
+    }
+
+    fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl SwitchExecutor for MockSwitchExecutor {
+    fn run(&self, program: &str, args: &[String]) -> Result<SwitchCommandOutput, AuthError> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push((program.to_owned(), args.to_vec()));
+        }
+        let out = self
+            .next_output
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| AuthError::LockPoisoned)?;
+        Ok(out)
+    }
+}
+
+struct CountingKeychain {
+    inner: MemoryKeychainBackend,
+    load_count: Arc<AtomicU64>,
+}
+
+impl CountingKeychain {
+    fn new() -> (Self, Arc<AtomicU64>) {
+        let counter = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner: MemoryKeychainBackend::new(),
+                load_count: Arc::clone(&counter),
+            },
+            counter,
+        )
+    }
+}
+
+impl KeychainBackend for CountingKeychain {
+    fn store_credential(
+        &self,
+        key_ref: &KeychainRef,
+        blob: &CredentialBlob,
+    ) -> Result<(), AuthError> {
+        self.inner.store_credential(key_ref, blob)
+    }
+
+    fn load_credential(&self, key_ref: &KeychainRef) -> Result<Option<CredentialBlob>, AuthError> {
+        self.load_count.fetch_add(1, Ordering::AcqRel);
+        self.inner.load_credential(key_ref)
+    }
+
+    fn delete_credential(&self, key_ref: &KeychainRef) -> Result<bool, AuthError> {
+        self.inner.delete_credential(key_ref)
+    }
+
+    fn has_credential(&self, key_ref: &KeychainRef) -> Result<bool, AuthError> {
+        self.inner.has_credential(key_ref)
+    }
+}
+
+#[test]
+fn tier1_cli_switch_runner_executes_validated_args_and_rolls_back_on_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let (keychain, load_count) = CountingKeychain::new();
+    let mut svc = AuthService::new(store, keychain, AuthConfig::default());
+
+    let exec_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let exec_out = Arc::new(std::sync::Mutex::new(SwitchCommandOutput {
+        status_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }));
+    let mock_exec = MockSwitchExecutor {
+        calls: Arc::clone(&exec_calls),
+        next_output: Arc::clone(&exec_out),
+    };
+    svc.set_switch_executor(Box::new(MockSwitchExecutor {
+        calls: Arc::clone(&exec_calls),
+        next_output: Arc::clone(&exec_out),
+    }));
+
+    assert!(build_tier1_switch_command(AuthProvider::Gh, "work;rm -rf /").is_err());
+
+    for (prov, prof, active) in [
+        (AuthProvider::Gh, "personal", true),
+        (AuthProvider::Gh, "work", false),
+        (AuthProvider::Tailscale, "home", true),
+        (AuthProvider::Tailscale, "corp", false),
+        (AuthProvider::Aws, "dev", true),
+        (AuthProvider::Aws, "staging", false),
+        (AuthProvider::Claude, "personal", true),
+        (AuthProvider::Claude, "team-pro", false),
+    ] {
+        let _ = svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".into(),
+            provider: prov,
+            profile: prof.into(),
+            account_label: format!("{}-{prof}", prov.as_str()),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: active,
+        })?;
+    }
+
+    // 1. Tier 1 `gh` switch runs `gh auth switch --user work` and activates `work`.
+    let gh_ok = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Gh,
+        profile: "work".into(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    assert!(gh_ok.applied);
+    assert_eq!(gh_ok.target_profile, "work");
+    assert_eq!(
+        mock_exec.recorded_calls().last(),
+        Some(&(
+            "gh".to_owned(),
+            vec![
+                "auth".to_owned(),
+                "switch".to_owned(),
+                "--user".to_owned(),
+                "work".to_owned()
+            ]
+        ))
+    );
+
+    // 2. Failing Tier 1 `gh` CLI marks target `NeedsLogin`, keeps `work` active, and redacts any secret in stderr.
+    let fake_tok = synthetic_bearer_fixture("CliLeak");
+    mock_exec.set_output(1, &format!("auth failed with token {fake_tok}"));
+    let gh_fail = svc
+        .switch(&SwitchRequest {
+            host_id: Some("local".into()),
+            provider: AuthProvider::Gh,
+            profile: "personal".into(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })
+        .err()
+        .ok_or("expected CLI switch failure")?;
+    assert!(!gh_fail.to_string().contains(&fake_tok));
+    let gh_active = svc
+        .store()
+        .get_active_profile("local", AuthProvider::Gh)?
+        .ok_or("active gh")?;
+    assert_eq!(gh_active.profile, "work");
+    let gh_personal = svc
+        .store()
+        .get_profile("local", AuthProvider::Gh, "personal")?
+        .ok_or("personal gh")?;
+    assert_eq!(gh_personal.status, ProfileStatus::NeedsLogin);
+
+    // 3. Tier 1 `tailscale` success transitions through Reconnecting -> Connected.
+    mock_exec.set_output(0, "");
+    let ts_ok = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Tailscale,
+        profile: "corp".into(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    assert_eq!(
+        ts_ok.tunnel.as_ref().map(|t| t.state),
+        Some(TunnelState::Connected)
+    );
+    assert_eq!(
+        mock_exec.recorded_calls().last(),
+        Some(&(
+            "tailscale".to_owned(),
+            vec!["switch".to_owned(), "corp".to_owned()]
+        ))
+    );
+
+    // 4. Failing Tier 1 `tailscale` marks tunnel Disconnected, target NeedsLogin, and rolls back active profile to `corp`.
+    mock_exec.set_output(1, "tailnet unreachable");
+    assert!(svc
+        .switch(&SwitchRequest {
+            host_id: Some("local".into()),
+            provider: AuthProvider::Tailscale,
+            profile: "home".into(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })
+        .is_err());
+    let ts_active = svc
+        .store()
+        .get_active_profile("local", AuthProvider::Tailscale)?
+        .ok_or("active ts")?;
+    assert_eq!(ts_active.profile, "corp");
+    let ts_home = svc
+        .store()
+        .get_profile("local", AuthProvider::Tailscale, "home")?
+        .ok_or("home ts")?;
+    assert_eq!(ts_home.status, ProfileStatus::NeedsLogin);
+    let ts_tunnels = svc.store().list_tunnel_states("local")?;
+    assert!(ts_tunnels
+        .iter()
+        .any(|t| t.provider == AuthProvider::Tailscale && t.state == TunnelState::Disconnected));
+
+    // 5. Tier 1 `aws` invokes `aws configure list --profile staging`.
+    mock_exec.set_output(0, "");
+    let aws_ok = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Aws,
+        profile: "staging".into(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    assert_eq!(
+        aws_ok.tunnel.as_ref().map(|t| t.state),
+        Some(TunnelState::Connected)
+    );
+    assert_eq!(
+        mock_exec.recorded_calls().last(),
+        Some(&(
+            "aws".to_owned(),
+            vec![
+                "configure".to_owned(),
+                "list".to_owned(),
+                "--profile".to_owned(),
+                "staging".to_owned()
+            ]
+        ))
+    );
+
+    // 6. Tier 2 `claude` switch_confirm resolves Keychain env without leaking raw secrets into SQLite/JSON.
+    let api_secret = synthetic_api_fixture("HandoffConfirm");
+    let _ = svc.store_credential(
+        "local",
+        AuthProvider::Claude,
+        "team-pro",
+        &CredentialBlob::from_utf8(api_secret.clone())?,
+    )?;
+    let pending = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Claude,
+        profile: "team-pro".into(),
+        active_sessions: vec!["s-claude-1".into()],
+        require_immediate: false,
+    })?;
+    assert_eq!(pending.status, SwitchStatus::AwaitingConfirmation);
+    let handoff_id = pending
+        .handoff
+        .as_ref()
+        .ok_or("expected pending handoff")?
+        .handoff_id
+        .clone();
+    let loads_before = load_count.load(Ordering::Acquire);
+    let confirmed = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("local".into()),
+        handoff_id,
+        approve: true,
+    })?;
+    assert!(confirmed.applied);
+    assert!(
+        load_count.load(Ordering::Acquire) > loads_before,
+        "switch_confirm(approve=true) must resolve Keychain credential via resolve_child_env"
+    );
+    let confirmed_json = serde_json::to_string(&confirmed)?;
+    assert!(!confirmed_json.contains(&api_secret));
+    let db_bytes = fs::read(&db_path)?;
+    assert!(
+        !db_bytes
+            .windows(api_secret.len())
+            .any(|w| w == api_secret.as_bytes()),
+        "raw secret must never appear in authd.db"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_owod_auth_switch_dispatches_ptyd_auth_handoff_and_accepts_probe_reports(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let sock_path = dir.path().join("owod.sock");
+    let auth_db = dir.path().join("authd.db");
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(dir.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let received_handoffs: Arc<std::sync::Mutex<Vec<Map<String, Value>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ptyd_shutdown = Arc::new(AtomicBool::new(false));
+    let ptyd_stop = Arc::clone(&ptyd_shutdown);
+    let ptyd_recorded = Arc::clone(&received_handoffs);
+    let ptyd_sock = sock_path.clone();
+    let ptyd_handle = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) =
+            connect_verified(&ptyd_sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+        let mut client = CtlClient::from_stream(stream, peer);
+        let _ = client
+            .handshake(&make_hello(PeerRole::Product, "mock-ptyd", Some("ptyd")))
+            .map_err(|e| e.to_string())?;
+        let reg = json!({
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "pid": std::process::id(),
+            "capabilities": ["state"],
+            "abilities": {
+                "commands": [{
+                    "name": "ptyd.auth_handoff",
+                    "description": "mock auth handoff",
+                    "input_schema": { "type": "object" },
+                    "output_schema": { "type": "object" },
+                    "risk_tier": "write",
+                    "requires_approval": false,
+                    "async_job": false,
+                    "idempotent": false,
+                    "deprecated": false
+                }],
+                "events": [],
+                "surfaces": [],
+                "macro_layers": []
+            }
+        });
+        let reg_map = reg
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "reg object".to_owned())?;
+        let _ = client
+            .call("service.register", reg_map)
+            .map_err(|e| e.to_string())?;
+        let mut s = client.into_inner();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+        while !ptyd_stop.load(Ordering::Acquire) {
+            match owo_ctl::read_frame(&mut s, MAX_FRAME_BYTES) {
+                Ok(owo_ctl::Envelope::Req { id, method, params }) if method == "service.call" => {
+                    if params.get("action").and_then(Value::as_str) == Some("auth_handoff") {
+                        if let Some(args) = params.get("arguments").and_then(Value::as_object) {
+                            if let Ok(mut g) = ptyd_recorded.lock() {
+                                g.push(args.clone());
+                            }
+                        }
+                    }
+                    let mut ok_res = Map::new();
+                    ok_res.insert("ok".to_owned(), Value::Bool(true));
+                    let _ = owo_ctl::write_frame(
+                        &mut s,
+                        &owo_ctl::Envelope::ResOk { id, result: ok_res },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+                Ok(owo_ctl::Envelope::Ping { ts_ms }) => {
+                    let _ = owo_ctl::write_frame(
+                        &mut s,
+                        &owo_ctl::Envelope::Pong { ts_ms },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+        }
+        Ok(())
+    });
+
+    thread::sleep(Duration::from_millis(80));
+
+    let (store, _) = AuthStore::open(&auth_db)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let _ = svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".into(),
+        provider: AuthProvider::Claude,
+        profile: "personal".into(),
+        account_label: "claude-personal".into(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: Some("/tmp/claude-personal".into()),
+        keychain_ref: None,
+        set_active: true,
+    })?;
+    let _ = svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".into(),
+        provider: AuthProvider::Claude,
+        profile: "team-pro".into(),
+        account_label: "claude-team".into(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: Some("/tmp/claude-team".into()),
+        keychain_ref: None,
+        set_active: false,
+    })?;
+
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let daemon_stop = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&daemon_stop));
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "test-cli-handoff", None)?;
+    let sw_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "switch",
+            "arguments": {
+                "host_id": "local",
+                "provider": "claude",
+                "profile": "team-pro",
+                "require_immediate": false
+            }
+        }))?,
+    )?;
+    let handoff_id = sw_res
+        .get("handoff")
+        .and_then(|h| h.get("handoff_id"))
+        .and_then(Value::as_str)
+        .ok_or("missing handoff_id")?
+        .to_owned();
+
+    let confirm_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "switch_confirm",
+            "arguments": {
+                "host_id": "local",
+                "handoff_id": handoff_id,
+                "approve": true
+            }
+        }))?,
+    )?;
+    assert_eq!(
+        confirm_res.get("applied").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if received_handoffs.lock().is_ok_and(|g| !g.is_empty()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let handoffs = received_handoffs
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(
+        handoffs[0].get("provider").and_then(Value::as_str),
+        Some("claude")
+    );
+    assert_eq!(
+        handoffs[0].get("target_profile").and_then(Value::as_str),
+        Some("team-pro")
+    );
+    assert_eq!(
+        handoffs[0].get("tier").and_then(Value::as_str),
+        Some("tier2_handoff")
+    );
+    assert_eq!(
+        handoffs[0].get("config_dir").and_then(Value::as_str),
+        Some("/tmp/claude-team")
+    );
+
+    let submitted = submit_probe_reports_to_owod(
+        &sock_path,
+        Duration::from_secs(2),
+        "local",
+        &[ProbeObservation {
+            provider: AuthProvider::Claude,
+            profile: "team-pro".into(),
+            status: ProfileStatus::Expiring,
+            expires_at_unix_ms: Some(1_900_000_000_000),
+        }],
+    )?;
+    assert_eq!(submitted, 1);
+
+    let list_after = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "list",
+            "arguments": { "host_id": "local" }
+        }))?,
+    )?;
+    let profiles = list_after
+        .get("profiles")
+        .and_then(Value::as_array)
+        .ok_or("profiles array")?;
+    assert!(profiles.iter().any(|p| {
+        p.get("profile").and_then(Value::as_str) == Some("team-pro")
+            && p.get("status").and_then(Value::as_str) == Some("expiring")
+    }));
+
+    shutdown.store(true, Ordering::Release);
+    ptyd_shutdown.store(true, Ordering::Release);
+    server.stop();
+    let _ = daemon_handle.join();
+    let _ = ptyd_handle.join();
     Ok(())
 }
