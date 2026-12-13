@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::Read;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{symlink, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,15 +15,17 @@ use owo_ctl::{
     MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_hw_broker::{
-    build_ability_manifest, compute_asset_blake3, encode_draw_batch_cobs, rgb8_to_rgb565,
-    run_headless_self_capture, run_owod_service_loop, run_sim_attach_client_loop, sha256_hex,
-    AdapterMode, AssetUploadParams, AudioPolicy, DrawRequestParams, HwBroker, HwBrokerConfig,
-    LeaseAcquireParams, LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, PadActor, PadKey,
-    RealUsbTerminalTransport, SimWindowBridge, SimWindowLayout, TerminalActor, VirtualPadTransport,
+    build_ability_manifest, compute_asset_blake3, decode_pad_key_report, encode_draw_batch_cobs,
+    encode_pad_heartbeat_report, encode_pad_key_report, rgb8_to_rgb565, run_headless_self_capture,
+    run_owod_service_loop, run_sim_attach_client_loop, sha256_hex, AdapterMode, AssetUploadParams,
+    AudioPolicy, DrawRequestParams, HwBroker, HwBrokerConfig, HwError, LeaseAcquireParams,
+    LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, PadActor, PadKey, PadTransport,
+    RealUsbPadTransport, RealUsbTerminalTransport, SimRequestParams, SimWindowBridge,
+    SimWindowLayout, TerminalActor, TerminalTransport, VirtualPadTransport,
     VirtualTerminalTransport, DISPLAY_HEIGHT, DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
     MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
-    RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD,
-    USB_VID_OWO_TERMINAL,
+    RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS,
+    USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -1516,5 +1520,387 @@ fn display_active_semantic_dedup_suppresses_frame_seq_spam() -> TestResult {
         !state_after.semantic_eq(&state_released),
         "lease release must trigger semantic change"
     );
+    Ok(())
+}
+
+#[test]
+fn sim_request_params_defaults_launch_true_and_accepts_explicit_false() -> TestResult {
+    let default_val = SimRequestParams::default();
+    assert!(
+        default_val.launch,
+        "SimRequestParams::default().launch must be true"
+    );
+
+    let from_empty: SimRequestParams = serde_json::from_value(json!({}))?;
+    assert!(
+        from_empty.launch,
+        "deserializing {{}} into SimRequestParams must default launch=true"
+    );
+
+    let explicit_false: SimRequestParams = serde_json::from_value(json!({ "launch": false }))?;
+    assert!(
+        !explicit_false.launch,
+        "explicit launch=false must deserialize as false"
+    );
+
+    let explicit_true: SimRequestParams = serde_json::from_value(json!({ "launch": true }))?;
+    assert!(explicit_true.launch);
+
+    let manifest = build_ability_manifest();
+    let sim_cmd = manifest
+        .commands
+        .iter()
+        .find(|c| c.name == "hw.sim")
+        .ok_or("missing hw.sim command in ability manifest")?;
+    assert!(
+        sim_cmd.description.contains("launch=true")
+            || sim_cmd.description.contains("--launch=false"),
+        "hw.sim manifest description should document default launch=true / --launch=false: {}",
+        sim_cmd.description
+    );
+    Ok(())
+}
+
+#[test]
+fn hw_sim_dispatch_defaults_launch_true_without_duplicating_active_sim_bridge() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut sim_broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    sim_broker.attach_sim_bridge(Arc::new(SimWindowBridge::new()));
+
+    // Empty `{}` defaults launch=true, yet must NOT spawn a duplicate child when sim_bridge is attached.
+    let sim_out = sim_broker.dispatch_action("sim", &Map::new())?;
+    assert_eq!(
+        sim_out
+            .result
+            .get("sim_window_active")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        sim_out.result.get("launched").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(sim_out.result.get("launched_pid").is_none());
+
+    // Status-only query via `{"launch": false}` on a headless broker must not spawn a window.
+    let mut headless = HwBroker::new(
+        HwBrokerConfig::headless_virtual(PathBuf::from("/tmp")),
+        clock,
+    )?;
+    let mut no_launch = Map::new();
+    no_launch.insert("launch".into(), Value::Bool(false));
+    let status_only = headless.dispatch_action("sim", &no_launch)?;
+    assert_eq!(
+        status_only
+            .result
+            .get("sim_window_active")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        status_only.result.get("launched").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(status_only.result.get("launched_pid").is_none());
+    Ok(())
+}
+
+#[test]
+fn real_usb_pad_transport_degrades_safely_offline_and_normalizes_hid_reports() -> TestResult {
+    let mut transport = RealUsbPadTransport::new();
+    assert_eq!(transport.adapter_name(), "real-usb-hid-0xff60");
+    assert!(
+        !transport.is_connected(),
+        "RealUsbPadTransport must stay safely offline when no VID 0x1209/0xFF60 pad is attached"
+    );
+    assert_eq!(transport.read_report()?, None);
+    let hb = encode_pad_heartbeat_report(1, PAD_HEARTBEAT_INTERVAL_MS as u16);
+    assert!(
+        matches!(
+            transport.write_heartbeat(&hb),
+            Err(HwError::DeviceOffline(_))
+        ),
+        "write_heartbeat must return DeviceOffline when no physical pad is attached"
+    );
+
+    let mut actor = PadActor::new(Box::new(transport));
+    assert!(!actor.tick_heartbeat(1_000)?);
+    assert!(actor.firmware_fallback_expected());
+    assert!(actor.poll_events(1_000)?.is_empty());
+
+    // Pure HID report normalization & bounded queue seam.
+    let raw_key = encode_pad_key_report(PadKey::K2, true, PadKey::K2.bit(), false);
+    let exact = RealUsbPadTransport::normalize_input_report(&raw_key)
+        .ok_or("exact 64-byte Raw HID report must normalize")?;
+    let decoded = decode_pad_key_report(&exact)?;
+    assert_eq!(decoded.key, PadKey::K2);
+    assert!(decoded.pressed);
+
+    // 65-byte buffer with leading report-ID 0x00 also normalizes cleanly.
+    let mut prefixed = Vec::with_capacity(RAW_HID_REPORT_LEN + 1);
+    prefixed.push(0x00);
+    prefixed.extend_from_slice(&raw_key);
+    assert_eq!(
+        RealUsbPadTransport::normalize_input_report(&prefixed),
+        Some(raw_key)
+    );
+
+    // Short / non-zero-report-ID buffers are rejected cleanly without panicking.
+    assert_eq!(
+        RealUsbPadTransport::normalize_input_report(&raw_key[..8]),
+        None
+    );
+    prefixed[0] = 0x02;
+    assert_eq!(RealUsbPadTransport::normalize_input_report(&prefixed), None);
+    Ok(())
+}
+
+struct ToggleTerminalTransport {
+    connected: Arc<AtomicBool>,
+    written_packets: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl TerminalTransport for ToggleTerminalTransport {
+    fn adapter_name(&self) -> &str {
+        "toggle-terminal"
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError> {
+        if !self.is_connected() {
+            return Err(HwError::DeviceOffline("toggle terminal offline".into()));
+        }
+        let mut guard = self
+            .written_packets
+            .lock()
+            .map_err(|_| HwError::DeviceOffline("lock poisoned".into()))?;
+        guard.push(packet.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn terminal_actor_rearms_250ms_settle_timer_on_dynamic_connect_and_reconnect() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let connected = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let term_transport = ToggleTerminalTransport {
+        connected: Arc::clone(&connected),
+        written_packets: Arc::clone(&written),
+    };
+    let mut broker = HwBroker::with_transports(
+        AdapterMode::RealUsb,
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+        Box::new(VirtualPadTransport::new("pad")),
+        Box::new(term_transport),
+        None,
+        64 * 1024,
+        false,
+        1_000,
+    )?;
+
+    assert!(!broker.terminal().is_connected());
+    assert!(!broker.terminal().is_settled(1_000));
+    assert_eq!(
+        broker.terminal().settle_remaining_ms(1_000),
+        USB_SETTLE_DELAY_MS
+    );
+    assert!(!broker.display_active_state().terminal_connected);
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 1,
+        owner_id: "term-test".into(),
+        owner_pid: 7001,
+        pidversion: 1,
+        ttl_ms: 60_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+
+    // Dynamic connect at t = 5_000 ms -> tick() must detect false -> true and arm 250 ms settle!
+    let _ = broker.advance_ms(4_000); // now = 5_000
+    connected.store(true, Ordering::Release);
+    let (dirty_on_connect, _) = broker.tick(Duration::ZERO)?;
+    assert!(dirty_on_connect, "terminal connect must mark state_dirty");
+    assert!(broker.terminal().is_connected());
+    assert!(broker.display_active_state().terminal_connected);
+    assert!(!broker.terminal().is_settled(5_000));
+    assert_eq!(
+        broker.terminal().settle_remaining_ms(5_000),
+        USB_SETTLE_DELAY_MS
+    );
+
+    // Draw at t = 5_100 ms (100 ms after connect): must defer COBS packet for remaining 150 ms.
+    let _ = broker.advance_ms(100); // now = 5_100
+    let draw_out = broker.draw(&DrawRequestParams {
+        lease_id: lease.lease_id.clone(),
+        commands: vec![
+            DrawCmd::Clear {
+                color_rgb565: 0x07E0,
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+    let term_out = draw_out
+        .terminal
+        .ok_or("expected visible terminal outcome")?;
+    assert!(!term_out.settled);
+    assert_eq!(term_out.packets_sent_now, 0);
+    assert_eq!(term_out.packets_deferred_settling, 1);
+    assert_eq!(term_out.settle_remaining_ms, 150);
+    assert_eq!(written.lock().map_err(|_| "lock poisoned")?.len(), 0);
+
+    // Advance 150 ms to t = 5_250 ms -> tick() flushes the deferred COBS packet.
+    let _ = broker.advance_ms(150); // now = 5_250
+    let _ = broker.tick(Duration::ZERO)?;
+    assert!(broker.terminal().is_settled(5_250));
+    assert_eq!(broker.terminal().packets_sent(), 1);
+    assert_eq!(written.lock().map_err(|_| "lock poisoned")?.len(), 1);
+
+    // Disconnect at t = 5_400 ms -> clears settled state.
+    let _ = broker.advance_ms(150); // now = 5_400
+    connected.store(false, Ordering::Release);
+    let (dirty_on_disconnect, _) = broker.tick(Duration::ZERO)?;
+    assert!(
+        dirty_on_disconnect,
+        "terminal disconnect must mark state_dirty"
+    );
+    assert!(!broker.terminal().is_connected());
+    assert!(!broker.terminal().is_settled(5_400));
+    assert_eq!(
+        broker.terminal().settle_remaining_ms(5_400),
+        USB_SETTLE_DELAY_MS
+    );
+
+    // Reconnect at t = 6_000 ms -> MUST re-arm fresh 250 ms settle window!
+    let _ = broker.advance_ms(600); // now = 6_000
+    connected.store(true, Ordering::Release);
+    let (dirty_on_reconnect, _) = broker.tick(Duration::ZERO)?;
+    assert!(dirty_on_reconnect);
+    assert!(!broker.terminal().is_settled(6_000));
+    assert_eq!(
+        broker.terminal().settle_remaining_ms(6_000),
+        USB_SETTLE_DELAY_MS
+    );
+    assert!(!broker.terminal().is_settled(6_100));
+    assert_eq!(broker.terminal().settle_remaining_ms(6_100), 150);
+    assert!(broker.terminal().is_settled(6_250));
+    Ok(())
+}
+
+#[test]
+fn real_usb_terminal_transport_vid_discovery_and_probe_auto_open_are_safe_headless() -> TestResult {
+    // 1. Default RealUsbTerminalTransport::new() stays safely offline when no VID 0x303A board exists.
+    let transport = RealUsbTerminalTransport::new();
+    assert_eq!(transport.adapter_name(), "real-usb-cdc-0x303a");
+    assert!(
+        !transport.is_connected(),
+        "must not auto-open unrelated /dev/cu.* serial devices when VID 0x303A is absent"
+    );
+    assert_eq!(transport.device_path(), None);
+
+    // 2. Callout path filter accepts only /dev/cu.usbmodem* paths.
+    assert!(RealUsbTerminalTransport::is_usbmodem_callout_path(
+        Path::new("/dev/cu.usbmodem14201")
+    ));
+    assert!(!RealUsbTerminalTransport::is_usbmodem_callout_path(
+        Path::new("/dev/cu.Bluetooth-Incoming-Port")
+    ));
+    assert!(!RealUsbTerminalTransport::is_usbmodem_callout_path(
+        Path::new("/dev/cu.debug-console")
+    ));
+    assert!(!RealUsbTerminalTransport::is_usbmodem_callout_path(
+        Path::new("/tmp/cu.usbmodem14201")
+    ));
+
+    // 3. IOKit VID discovery succeeds headlessly and every returned entry matches /dev/cu.usbmodem*.
+    let discovered = RealUsbTerminalTransport::discover_vid_usbmodem_paths(USB_VID_OWO_TERMINAL);
+    for path in &discovered {
+        assert!(RealUsbTerminalTransport::is_usbmodem_callout_path(path));
+    }
+
+    // 4. End-to-end probe_and_open_with + raw termios + COBS write + hangup disconnect via real PTY.
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut name_buf = [0 as libc::c_char; 256];
+    // SAFETY: `openpty` writes fresh PTY master/slave FDs and NUL-terminated slave path into `name_buf`.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master_fd,
+            &raw mut slave_fd,
+            name_buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty must succeed on macOS");
+    // SAFETY: `master_fd` and `slave_fd` are newly opened by `openpty`.
+    let mut master_file = fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(master_fd) });
+    let slave_keepalive = unsafe { std::os::fd::OwnedFd::from_raw_fd(slave_fd) };
+    // SAFETY: `name_buf` is NUL-terminated by `openpty`.
+    let slave_path = PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }
+            .to_str()?
+            .to_owned(),
+    );
+
+    let mut probed = RealUsbTerminalTransport::new();
+    let missing_path = PathBuf::from("/dev/cu.usbmodem-nonexistent-owo-test");
+    let opened = probed.probe_and_open_with(|| vec![missing_path.clone(), slave_path.clone()]);
+    assert!(
+        opened,
+        "probe_and_open_with must skip missing path and open valid TTY"
+    );
+    assert!(probed.is_connected());
+    assert_eq!(probed.device_path(), Some(slave_path.as_path()));
+
+    let packets = encode_draw_batch_cobs(&[
+        DrawCmd::Clear {
+            color_rgb565: 0xF800,
+        },
+        DrawCmd::Present,
+    ])?;
+    probed.write_cobs_packet(&packets[0])?;
+    let mut received = vec![0u8; packets[0].len()];
+    master_file.read_exact(&mut received)?;
+    assert_eq!(received, packets[0]);
+
+    // Closing PTY master triggers hangup -> poll_connection clears fd and marks disconnected!
+    drop(master_file);
+    drop(slave_keepalive);
+    probed.poll_connection(10_000);
+    assert!(
+        !probed.is_connected(),
+        "hangup on closed PTY must clear RealUsbTerminalTransport fd"
+    );
+    assert_eq!(probed.device_path(), None);
+
+    // 5. Full RealUsb Adapter 1 HwBroker constructs and ticks cleanly headlessly without hardware.
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut real_broker = HwBroker::new(
+        HwBrokerConfig {
+            live_os_proc_watch: false,
+            ..HwBrokerConfig::default()
+        },
+        clock,
+    )?;
+    assert_eq!(real_broker.status().adapter_mode, "real_usb");
+    assert!(!real_broker.pad().is_connected());
+    assert!(!real_broker.terminal().is_connected());
+    let (_, events) = real_broker.tick(Duration::ZERO)?;
+    assert!(events.is_empty());
     Ok(())
 }
