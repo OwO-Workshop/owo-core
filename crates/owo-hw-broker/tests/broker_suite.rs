@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,24 +8,23 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    CaptureRequest, CaptureResult, ClientIdentity, Clock, CtlClient, DrawCmd,
-    EventSubscribeParams, HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole,
-    ServiceCallParams, StateGetParams,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CtlClient, DrawCmd, EventSubscribeParams,
+    HelloParams, InjectBatchParams, InjectEvent, PeerRole, ServiceCallParams, StateGetParams,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_hw_broker::{
-    AdapterMode, AssetUploadParams, AudioPolicy, DISPLAY_HEIGHT, DISPLAY_WIDTH, DrawRequestParams,
-    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, HwBroker, HwBrokerConfig, LeaseAcquireParams,
-    LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
-    PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, PadActor, PadKey, RAW_HID_USAGE_PAGE,
-    RealUsbTerminalTransport, STATE_KEY_DISPLAY_ACTIVE, SimWindowBridge, SimWindowLayout,
-    TerminalActor, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
-    VirtualPadTransport, VirtualTerminalTransport, build_ability_manifest, compute_asset_blake3,
-    encode_draw_batch_cobs, rgb8_to_rgb565, run_headless_self_capture, run_owod_service_loop,
-    run_sim_attach_client_loop, sha256_hex,
+    build_ability_manifest, compute_asset_blake3, encode_draw_batch_cobs, rgb8_to_rgb565,
+    run_headless_self_capture, run_owod_service_loop, run_sim_attach_client_loop, sha256_hex,
+    AdapterMode, AssetUploadParams, AudioPolicy, DrawRequestParams, HwBroker, HwBrokerConfig,
+    LeaseAcquireParams, LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, PadActor, PadKey,
+    RealUsbTerminalTransport, SimWindowBridge, SimWindowLayout, TerminalActor, VirtualPadTransport,
+    VirtualTerminalTransport, DISPLAY_HEIGHT, DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
+    MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
+    RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD,
+    USB_VID_OWO_TERMINAL,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -113,12 +112,10 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
 
     let abilities = build_ability_manifest();
     abilities.validate()?;
-    assert!(
-        abilities
-            .surfaces
-            .iter()
-            .any(|s| s.surface == "hw" && s.supports_capture && s.supports_inject)
-    );
+    assert!(abilities
+        .surfaces
+        .iter()
+        .any(|s| s.surface == "hw" && s.supports_capture && s.supports_inject));
     for expected_cmd in [
         "hw.status",
         "hw.lease_acquire",
@@ -328,8 +325,14 @@ fn terminal_enforces_250ms_usb_settle_cobs_under_2kb_and_psram_blit() -> TestRes
         commands: blit_cmds,
     })?;
     assert!(draw_out.visible);
-    assert_eq!(broker.leases().live_framebuffer().pixel_at(10, 12), Some(red));
-    assert_eq!(broker.leases().live_framebuffer().pixel_at(13, 15), Some(red));
+    assert_eq!(
+        broker.leases().live_framebuffer().pixel_at(10, 12),
+        Some(red)
+    );
+    assert_eq!(
+        broker.leases().live_framebuffer().pixel_at(13, 15),
+        Some(red)
+    );
     assert_eq!(broker.leases().live_framebuffer().pixel_at(14, 15), Some(0));
     Ok(())
 }
@@ -352,32 +355,28 @@ fn four_tier_lease_priority_preemption_0rtt_shadow_resume_ttl_and_audio_mute() -
     let _ = broker.advance_ms(300);
 
     // Tier 3 overlay MUST reject ttl_ms > 60_000 fail-closed.
-    assert!(
-        broker
-            .lease_acquire(&LeaseAcquireParams {
-                tier: 3,
-                owner_id: "overlay-bad".into(),
-                owner_pid: 3000,
-                pidversion: 1,
-                ttl_ms: MAX_OVERLAY_TTL_MS + 1,
-                audio_policy: AudioPolicy::Mute,
-            })
-            .is_err()
-    );
+    assert!(broker
+        .lease_acquire(&LeaseAcquireParams {
+            tier: 3,
+            owner_id: "overlay-bad".into(),
+            owner_pid: 3000,
+            pidversion: 1,
+            ttl_ms: MAX_OVERLAY_TTL_MS + 1,
+            audio_policy: AudioPolicy::Mute,
+        })
+        .is_err());
 
     // Lower tiers MUST reject AudioPolicy::Mute fail-closed.
-    assert!(
-        broker
-            .lease_acquire(&LeaseAcquireParams {
-                tier: 2,
-                owner_id: "interactive-bad".into(),
-                owner_pid: 2000,
-                pidversion: 1,
-                ttl_ms: 10_000,
-                audio_policy: AudioPolicy::Mute,
-            })
-            .is_err()
-    );
+    assert!(broker
+        .lease_acquire(&LeaseAcquireParams {
+            tier: 2,
+            owner_id: "interactive-bad".into(),
+            owner_pid: 2000,
+            pidversion: 1,
+            ttl_ms: 10_000,
+            audio_policy: AudioPolicy::Mute,
+        })
+        .is_err());
 
     let c0 = rgb8_to_rgb565(0, 0, 255); // Tier 0 blue
     let c1 = rgb8_to_rgb565(0, 255, 0); // Tier 1 green
@@ -462,14 +461,12 @@ fn four_tier_lease_priority_preemption_0rtt_shadow_resume_ttl_and_audio_mute() -
     assert_eq!(broker.leases().live_framebuffer().pixel_at(5, 5), Some(c3));
 
     // Release Tier 3 -> rejects wrong owner_id, then accepts matching owner_id -> 0-RTT resume!
-    assert!(
-        broker
-            .lease_release(&LeaseReleaseParams {
-                lease_id: l3.lease_id.clone(),
-                owner_id: "intruder".into(),
-            })
-            .is_err()
-    );
+    assert!(broker
+        .lease_release(&LeaseReleaseParams {
+            lease_id: l3.lease_id.clone(),
+            owner_id: "intruder".into(),
+        })
+        .is_err());
     let tr3 = broker.lease_release(&LeaseReleaseParams {
         lease_id: l3.lease_id,
         owner_id: "tier3".into(),
@@ -576,8 +573,8 @@ fn real_kqueue_evfilt_proc_auto_releases_lease_on_child_exit_with_0rtt_resume() 
 }
 
 #[test]
-fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_symlinks()
--> TestResult {
+fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_symlinks() -> TestResult
+{
     let tmp = unique_tmp_dir("cap")?;
     let _cleanup = DirCleanup(tmp.clone());
 
@@ -626,57 +623,47 @@ fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_sym
     }
 
     // Reject path traversal (`..`), `.` segment, non-.png path, symlink target, and symlink parent dir.
-    assert!(
-        broker
-            .capture(&CaptureRequest {
-                out_path: Some(format!("{}/not-a-png.txt", tmp.display())),
-                ..CaptureRequest::default()
-            })
-            .is_err()
-    );
+    assert!(broker
+        .capture(&CaptureRequest {
+            out_path: Some(format!("{}/not-a-png.txt", tmp.display())),
+            ..CaptureRequest::default()
+        })
+        .is_err());
 
-    assert!(
-        broker
-            .capture(&CaptureRequest {
-                out_path: Some(format!("{}/../escape.png", tmp.display())),
-                ..CaptureRequest::default()
-            })
-            .is_err()
-    );
-    assert!(
-        broker
-            .capture(&CaptureRequest {
-                out_path: Some(format!("{}/./dot.png", tmp.display())),
-                ..CaptureRequest::default()
-            })
-            .is_err()
-    );
+    assert!(broker
+        .capture(&CaptureRequest {
+            out_path: Some(format!("{}/../escape.png", tmp.display())),
+            ..CaptureRequest::default()
+        })
+        .is_err());
+    assert!(broker
+        .capture(&CaptureRequest {
+            out_path: Some(format!("{}/./dot.png", tmp.display())),
+            ..CaptureRequest::default()
+        })
+        .is_err());
 
     let real_file = tmp.join("real.png");
     fs::write(&real_file, b"sentinel")?;
     let sym_dest = tmp.join("sym-dest.png");
     symlink(&real_file, &sym_dest)?;
-    assert!(
-        broker
-            .capture(&CaptureRequest {
-                out_path: Some(sym_dest.to_string_lossy().into_owned()),
-                ..CaptureRequest::default()
-            })
-            .is_err()
-    );
+    assert!(broker
+        .capture(&CaptureRequest {
+            out_path: Some(sym_dest.to_string_lossy().into_owned()),
+            ..CaptureRequest::default()
+        })
+        .is_err());
 
     let real_dir = tmp.join("real-dir");
     fs::create_dir_all(&real_dir)?;
     let sym_dir = tmp.join("sym-dir");
     symlink(&real_dir, &sym_dir)?;
-    assert!(
-        broker
-            .capture(&CaptureRequest {
-                out_path: Some(sym_dir.join("out.png").to_string_lossy().into_owned()),
-                ..CaptureRequest::default()
-            })
-            .is_err()
-    );
+    assert!(broker
+        .capture(&CaptureRequest {
+            out_path: Some(sym_dir.join("out.png").to_string_lossy().into_owned()),
+            ..CaptureRequest::default()
+        })
+        .is_err());
     Ok(())
 }
 
@@ -825,14 +812,13 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     }
     assert!(discovered_hw, "hw service must register online on owod");
 
-    // Verify `hw.display_active` is published in `StateTable`.
-    let state_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-        StateGetParams {
+    // Verify `hw.display_active` is published in `StateTable` and auto-wakes for `--sim-window`.
+    let state_params: Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(StateGetParams {
             service_id: Some("hw".into()),
             key: Some(STATE_KEY_DISPLAY_ACTIVE.into()),
             host_id: None,
-        },
-    )?)?;
+        })?)?;
     let state_res = client.call("state.get", state_params)?;
     let entries = state_res
         .get("entries")
@@ -844,18 +830,24 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
             .get("payload")
             .and_then(|p| p.get("active"))
             .and_then(Value::as_bool),
-        Some(false)
+        Some(true)
+    );
+    assert_eq!(
+        entries[0]
+            .get("payload")
+            .and_then(|p| p.get("terminal_connected"))
+            .and_then(Value::as_bool),
+        Some(true)
     );
 
     // Subscribe to `hw.input.key` on `owod` EventBus.
-    let sub_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-        EventSubscribeParams {
+    let sub_params: Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(EventSubscribeParams {
             topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
             hub_epoch: None,
             since_seq: None,
             extra: Map::new(),
-        },
-    )?)?;
+        })?)?;
     let _ = client.call("events.subscribe", sub_params)?;
 
     // Helper for invoking `service.call("hw", action, args)`.
@@ -910,13 +902,12 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     assert!(sim_bridge.frame_seq() > seq_before);
 
     // Verify `hw.display_active` updated to active=true on `owod` StateTable.
-    let active_state_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-        StateGetParams {
+    let active_state_params: Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(StateGetParams {
             service_id: Some("hw".into()),
             key: Some(STATE_KEY_DISPLAY_ACTIVE.into()),
             host_id: None,
-        },
-    )?)?;
+        })?)?;
     let active_state = client.call("state.get", active_state_params)?;
     let active_entries = active_state
         .get("entries")
@@ -931,14 +922,13 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     );
 
     // Verify Infinite-Loop Guardrail #1 on live `owod`: zero `hw.input.key` events emitted by `hw.draw`!
-    let replay_check_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-        EventSubscribeParams {
+    let replay_check_params: Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(EventSubscribeParams {
             topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
             hub_epoch,
             since_seq: Some(1),
             extra: Map::new(),
-        },
-    )?)?;
+        })?)?;
     let replay_before_input = client.call("events.subscribe", replay_check_params)?;
     let events_after_draw = replay_before_input
         .get("replayed_events")
@@ -1010,14 +1000,13 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     // Verify all 4 `hw.input.key` events (k1 down/up + K3 down/up) arrived on `owod`'s live EventBus!
     let mut observed_bus_events = 0usize;
     for _ in 0..20 {
-        let replay_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-            EventSubscribeParams {
+        let replay_params: Map<String, Value> =
+            serde_json::from_value(serde_json::to_value(EventSubscribeParams {
                 topics: vec![EVENT_TOPIC_INPUT_KEY.to_owned()],
                 hub_epoch,
                 since_seq: Some(seq_before_input),
                 extra: Map::new(),
-            },
-        )?)?;
+            })?)?;
         let replay_res = client.call("events.subscribe", replay_params)?;
         observed_bus_events = replay_res
             .get("replayed_events")
@@ -1046,6 +1035,7 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     );
 
     let attach_bridge = Arc::new(SimWindowBridge::new());
+    let attach_seq_before = attach_bridge.frame_seq();
     let attach_shutdown = Arc::new(AtomicBool::new(false));
     let attach_sock = sock_path.clone();
     let attach_b = Arc::clone(&attach_bridge);
@@ -1060,7 +1050,8 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         .events_emitted();
     attach_bridge.push_key_click(PadKey::K2);
     let mut attach_delivered = false;
-    for _ in 0..30 {
+    let mut attach_frame_synced = false;
+    for _ in 0..40 {
         let count_now = broker_arc
             .lock()
             .map_err(|_| "lock poisoned")?
@@ -1068,15 +1059,33 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
             .events_emitted();
         if count_now >= count_before_attach + 2 {
             attach_delivered = true;
+        }
+        if attach_bridge.frame_seq() > attach_seq_before {
+            attach_frame_synced = true;
+        }
+        if attach_delivered && attach_frame_synced {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
     attach_shutdown.store(true, Ordering::Release);
     let _ = attach_thread.join();
     assert!(
         attach_delivered,
         "--sim-attach client must forward K2 clicks through owod without Conflict"
+    );
+    assert!(
+        attach_frame_synced,
+        "--sim-attach client must sync live 600x450 framebuffer frames into SimWindowBridge"
+    );
+    let synced_rgba = attach_bridge
+        .snapshot_rgba()
+        .ok_or("expected synced RGBA frame in attach_bridge")?;
+    let expected_teal = owo_hw_broker::rgb565_to_rgba8(teal);
+    assert_eq!(
+        &synced_rgba[0..4],
+        &expected_teal,
+        "--sim-attach synced pixel (0,0) must match the live teal framebuffer"
     );
 
     shutdown.store(true, Ordering::Release);
@@ -1160,7 +1169,10 @@ fn atomic_draw_rollback_and_incremental_shadow_resume_preserve_consistency() -> 
         ],
     });
     assert!(bad_draw.is_err());
-    assert_eq!(broker.leases().live_framebuffer().pixel_at(15, 15), Some(fg));
+    assert_eq!(
+        broker.leases().live_framebuffer().pixel_at(15, 15),
+        Some(fg)
+    );
 
     // Preempt with Tier 3, then release Tier 3 -> resume_cmds MUST replay BOTH Clear+FillRect AND DrawText!
     let (l3, _) = broker.lease_acquire(&LeaseAcquireParams {
@@ -1264,7 +1276,11 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
         ],
         extra: Map::new(),
     })?;
-    let keys: Vec<&str> = out.events_emitted.iter().map(|e| e.key_id.as_str()).collect();
+    let keys: Vec<&str> = out
+        .events_emitted
+        .iter()
+        .map(|e| e.key_id.as_str())
+        .collect();
     assert_eq!(keys, vec!["k1", "k1", "k2", "k2", "k3", "k3"]);
 
     let mut fb = owo_hw_broker::Rgb565Framebuffer::default();
@@ -1274,5 +1290,231 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
     let rgba = fb.to_rgba8();
     let shifted_idx = (10 * 600 + 12) * 4;
     assert_eq!(&rgba[shifted_idx..shifted_idx + 4], &[255, 255, 255, 255]);
+    Ok(())
+}
+
+#[test]
+fn sim_window_cold_boot_auto_wakes_while_headless_virtual_starts_asleep() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sim_broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let sim_state = sim_broker.display_active_state();
+    assert!(
+        sim_state.active,
+        "--sim-window must auto-wake hw.display_active.active == true on cold boot"
+    );
+    assert!(sim_state.terminal_connected);
+    assert_eq!(sim_state.active_lease_id, None);
+    assert_eq!(sim_broker.status().display_active, sim_state);
+
+    let mut headless = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let initial = headless.display_active_state();
+    assert!(
+        !initial.active,
+        "HeadlessVirtual must stay asleep until woken or leased"
+    );
+    assert!(initial.terminal_connected);
+
+    let wake_out = headless.dispatch_action("wake", &Map::new())?;
+    assert!(wake_out.state_dirty);
+    assert!(headless.display_active_state().active);
+
+    let sleep_out = headless.dispatch_action("sleep", &Map::new())?;
+    assert!(sleep_out.state_dirty);
+    assert!(!headless.display_active_state().active);
+
+    // Pad key press wakes display automatically.
+    let _ = headless.inject(&InjectBatchParams {
+        surface: Some("hw".into()),
+        events: vec![InjectEvent::HardwareKey {
+            key_id: "k1".into(),
+            pressed: true,
+        }],
+        extra: Map::new(),
+    })?;
+    assert!(
+        headless.display_active_state().active,
+        "pad key press must auto-wake display_active"
+    );
+    Ok(())
+}
+
+#[test]
+fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
+    let bridge = Arc::new(SimWindowBridge::new());
+    let (seq0, rgba0) = bridge
+        .snapshot_with_seq()
+        .ok_or("expected initial snapshot_with_seq")?;
+    assert_eq!(seq0, bridge.frame_seq());
+    assert_eq!(
+        rgba0.len(),
+        (DISPLAY_WIDTH as usize) * (DISPLAY_HEIGHT as usize) * 4
+    );
+    // Standby HUD must not be a flat dead-black rectangle.
+    let first_px = [rgba0[0], rgba0[1], rgba0[2], rgba0[3]];
+    assert!(
+        rgba0.as_chunks::<4>().0.iter().any(|&px| px != first_px),
+        "initial SimWindowBridge standby HUD must draw visible UI pixels"
+    );
+
+    assert_eq!(
+        owo_hw_broker::sim_window::map_sim_key_char("1"),
+        Some(PadKey::K1)
+    );
+    assert_eq!(
+        owo_hw_broker::sim_window::map_sim_key_char("2"),
+        Some(PadKey::K2)
+    );
+    assert_eq!(
+        owo_hw_broker::sim_window::map_sim_key_char("3"),
+        Some(PadKey::K3)
+    );
+    assert_eq!(owo_hw_broker::sim_window::map_sim_key_char("x"), None);
+
+    // True press/hold timing with key-repeat deduplication.
+    let clock = Arc::new(ManualClock::new(5_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    broker.attach_sim_bridge(Arc::clone(&bridge));
+
+    assert!(bridge.push_key_event(PadKey::K2, true));
+    assert!(
+        !bridge.push_key_event(PadKey::K2, true),
+        "duplicate press while already held must be deduplicated"
+    );
+    assert_eq!(bridge.pressed_mask(), PadKey::K2.bit());
+    let (_, down_events) = broker.tick(Duration::ZERO)?;
+    assert_eq!(down_events.len(), 1);
+    assert_eq!(down_events[0].key_id, "k2");
+    assert!(down_events[0].pressed);
+    let down_ts = down_events[0].timestamp_ms;
+
+    // Hold for 650 ms (>= 600 ms hold threshold), then release.
+    let _ = broker.advance_ms(650);
+    assert!(bridge.push_key_event(PadKey::K2, false));
+    assert!(
+        !bridge.push_key_event(PadKey::K2, false),
+        "duplicate release must be deduplicated"
+    );
+    assert_eq!(bridge.pressed_mask(), 0);
+    let (_, up_events) = broker.tick(Duration::ZERO)?;
+    assert_eq!(up_events.len(), 1);
+    assert_eq!(up_events[0].key_id, "k2");
+    assert!(!up_events[0].pressed);
+    assert_eq!(
+        up_events[0].timestamp_ms.saturating_sub(down_ts),
+        650,
+        "hold duration between press and release must be preserved"
+    );
+
+    // True 3-key chord across separate press events within <= 60 ms.
+    assert!(bridge.push_key_event(PadKey::K1, true));
+    let (_, _) = broker.tick(Duration::ZERO)?;
+    let _ = broker.advance_ms(20);
+    assert!(bridge.push_key_event(PadKey::K2, true));
+    let (_, _) = broker.tick(Duration::ZERO)?;
+    let _ = broker.advance_ms(20);
+    assert!(bridge.push_key_event(PadKey::K3, true));
+    assert_eq!(
+        bridge.pressed_mask(),
+        PadKey::K1.bit() | PadKey::K2.bit() | PadKey::K3.bit()
+    );
+    let (_, chord_events) = broker.tick(Duration::ZERO)?;
+    assert_eq!(chord_events.len(), 1);
+    assert_eq!(
+        chord_events[0].chord.as_deref(),
+        Some(&["k1".to_owned(), "k2".to_owned(), "k3".to_owned()][..])
+    );
+    Ok(())
+}
+
+#[test]
+fn display_active_semantic_dedup_suppresses_frame_seq_spam() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: 64 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker.advance_ms(300);
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 1,
+        owner_id: "dedup-owner".into(),
+        owner_pid: 9001,
+        pidversion: 1,
+        ttl_ms: 30_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let state_before = broker.display_active_state();
+    for step in 0..5u16 {
+        let _ = broker.draw(&DrawRequestParams {
+            lease_id: lease.lease_id.clone(),
+            commands: vec![
+                DrawCmd::Clear {
+                    color_rgb565: step.saturating_mul(100),
+                },
+                DrawCmd::Present,
+            ],
+        })?;
+    }
+    let state_after = broker.display_active_state();
+    assert!(state_after.frame_seq >= state_before.frame_seq + 5);
+    assert!(
+        state_before.semantic_eq(&state_after),
+        "frame_seq increments alone must NOT break DisplayActiveState::semantic_eq"
+    );
+    assert_ne!(
+        state_before, state_after,
+        "full struct equality still sees frame_seq advance"
+    );
+
+    let _ = broker.lease_release(&LeaseReleaseParams {
+        lease_id: lease.lease_id,
+        owner_id: "dedup-owner".into(),
+    })?;
+    let state_released = broker.display_active_state();
+    assert!(
+        !state_after.semantic_eq(&state_released),
+        "lease release must trigger semantic change"
+    );
     Ok(())
 }

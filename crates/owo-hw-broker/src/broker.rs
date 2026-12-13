@@ -4,39 +4,41 @@
 //! Enforces Infinite-Loop Guardrail #1 structurally: `hw.draw` is strictly one-way output and
 //! never emits `hw.input.*` events.
 
+use std::ffi::c_ulong;
+use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient,
-    CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec, FEATURE_RPC_CANCEL,
-    HelloParams, InjectBatchParams, InjectEvent, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, PollInterest,
+    wait_ready, write_frame, AbilityManifest, CaptureRequest, CaptureResult, ClientIdentity, Clock,
+    CommandSpec, CtlClient, CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec,
+    HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole, PollInterest,
     RegisterParams, RiskTier, ServiceCallParams, StatePublishParams, SummaryState, SurfaceSpec,
-    UptimeClock, wait_ready, write_frame,
+    UptimeClock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::cobs::{
-    AssetUploadOutcome, DEFAULT_PSRAM_BUDGET_BYTES, PsramAssetCache, encode_draw_batch_cobs,
+    encode_draw_batch_cobs, AssetUploadOutcome, PsramAssetCache, DEFAULT_PSRAM_BUDGET_BYTES,
 };
 use crate::error::HwError;
-use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH, Rgb565Framebuffer, resolve_owo_home};
+use crate::framebuffer::{resolve_owo_home, Rgb565Framebuffer, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::lease::{
     DisplayActiveState, LeaseAcquireParams, LeaseOwnerIdentity, LeaseTransition, SurfaceLease,
     SurfaceLeaseStack,
 };
-use crate::sim_window::{SimWindowBridge, SimWindowLayout};
+use crate::sim_window::{render_standby_hud_rgba, SimWindowBridge, SimWindowLayout};
 use crate::usb::{
     PadActor, PadKey, PadKeyEvent, PadTransport, RealUsbPadTransport, RealUsbTerminalTransport,
-    TerminalActor, TerminalSubmitOutcome, TerminalTransport, USB_SETTLE_DELAY_MS,
-    USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL, VirtualPadTransport, VirtualTerminalTransport,
+    TerminalActor, TerminalSubmitOutcome, TerminalTransport, VirtualPadTransport,
+    VirtualTerminalTransport, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 
 /// Registered service identifier on `owod`.
@@ -291,6 +293,18 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 true,
             ),
+            cmd(
+                "wake",
+                "Wake the hardware display panel so hw.display_active becomes true.",
+                RiskTier::Write,
+                true,
+            ),
+            cmd(
+                "sleep",
+                "Clear explicit display wake so hw.display_active reflects active leases only.",
+                RiskTier::Write,
+                true,
+            ),
         ],
         events: vec![EventSpec {
             topic: EVENT_TOPIC_INPUT_KEY.to_owned(),
@@ -401,6 +415,10 @@ impl HwBroker {
         let virtual_pad = adapter_mode != AdapterMode::RealUsb && pad_transport.is_connected();
         let virtual_terminal =
             adapter_mode != AdapterMode::RealUsb && term_transport.is_connected();
+        let initial_awake = adapter_mode == AdapterMode::SimWindow
+            || (adapter_mode == AdapterMode::RealUsb && term_transport.is_connected());
+        let mut leases = SurfaceLeaseStack::new(live_os_proc_watch)?;
+        leases.set_display_awake(initial_awake);
         Ok(Self {
             adapter_mode,
             virtual_pad,
@@ -410,7 +428,7 @@ impl HwBroker {
             last_draw_mono_ms: connected_at_ms,
             pad: PadActor::new(pad_transport),
             terminal: TerminalActor::new(term_transport, connected_at_ms),
-            leases: SurfaceLeaseStack::new(live_os_proc_watch)?,
+            leases,
             psram: PsramAssetCache::new(psram_budget_bytes),
             owo_home,
             socket_path: None,
@@ -421,9 +439,12 @@ impl HwBroker {
     }
 
     /// Attaches a [`SimWindowBridge`] so every visible frame updates the live macOS simulator
-    /// window and every `K1`/`K2`/`K3` button click feeds the pad actor.
+    /// window and every `K1`/`K2`/`K3` button press feeds the pad actor.
     pub fn attach_sim_bridge(&mut self, bridge: Arc<SimWindowBridge>) {
-        bridge.publish_rgba_frame(self.leases.live_framebuffer().to_rgba8());
+        self.leases.set_display_awake(true);
+        if self.leases.active_tier().is_some() {
+            bridge.publish_rgba_frame(self.leases.live_framebuffer().to_rgba8());
+        }
         self.sim_bridge = Some(bridge);
     }
 
@@ -457,7 +478,9 @@ impl HwBroker {
     /// Builds the current `hw.display_active` state projection.
     #[must_use]
     pub fn display_active_state(&self) -> DisplayActiveState {
-        self.leases.display_active_state()
+        let mut state = self.leases.display_active_state();
+        state.terminal_connected = self.terminal.is_connected() || self.sim_bridge.is_some();
+        state
     }
 
     /// Returns adaptive poll interval (`16 ms` active / `250 ms` completely idle).
@@ -495,7 +518,7 @@ impl HwBroker {
             psram_used_bytes: self.psram.used_bytes(),
             psram_capacity_bytes: self.psram.capacity_bytes(),
             psram_asset_count: self.psram.len(),
-            display_active: self.leases.display_active_state(),
+            display_active: self.display_active_state(),
             leases: self.leases.list_leases(),
         }
     }
@@ -548,12 +571,19 @@ impl HwBroker {
             }
         }
         let key_events = self.pad.poll_events(now)?;
+        if key_events.iter().any(|ev| ev.pressed) && !self.leases.display_awake() {
+            self.leases.set_display_awake(true);
+            state_dirty = true;
+        }
 
         Ok((state_dirty, key_events))
     }
 
     /// Handles a manual owner-exit signal (for deterministic synthetic-PID tests).
-    pub fn handle_owner_exit(&mut self, owner: LeaseOwnerIdentity) -> Result<LeaseTransition, HwError> {
+    pub fn handle_owner_exit(
+        &mut self,
+        owner: LeaseOwnerIdentity,
+    ) -> Result<LeaseTransition, HwError> {
         let now = self.now_mono_ms();
         let tr = self.leases.handle_owner_exit(owner);
         let _ = self.apply_lease_transition(&tr, now)?;
@@ -588,7 +618,10 @@ impl HwBroker {
     }
 
     /// Uploads an RGB565 asset into the BLAKE3 PSRAM cache.
-    pub fn asset_upload(&mut self, params: AssetUploadParams) -> Result<AssetUploadOutcome, HwError> {
+    pub fn asset_upload(
+        &mut self,
+        params: AssetUploadParams,
+    ) -> Result<AssetUploadOutcome, HwError> {
         self.psram
             .upload_rgb565(params.width, params.height, params.pixels_rgb565)
     }
@@ -617,9 +650,7 @@ impl HwBroker {
         self.last_draw_mono_ms = now;
 
         let terminal_outcome = if visible {
-            let outcome = self
-                .terminal
-                .submit_encoded_packets(encoded_packets, now)?;
+            let outcome = self.terminal.submit_encoded_packets(encoded_packets, now)?;
             self.sync_sim_window_frame();
             Some(outcome)
         } else {
@@ -726,6 +757,9 @@ impl HwBroker {
         emitted: &mut Vec<PadKeyEvent>,
     ) -> Result<(), HwError> {
         self.pad.inject_key(key, pressed)?;
+        if pressed && !self.leases.display_awake() {
+            self.leases.set_display_awake(true);
+        }
         let now = self.now_mono_ms();
         emitted.extend(self.pad.poll_events(now)?);
         Ok(())
@@ -857,12 +891,14 @@ impl HwBroker {
             }
             "inject" => {
                 let params: InjectBatchParams = from_json_map(arguments, "hw.inject")?;
+                let was_awake = self.leases.display_awake();
                 let outcome = self.inject(&params)?;
                 let emitted = outcome.events_emitted.clone();
                 let res = to_json_map(&outcome)?;
                 Ok(ActionDispatchOutcome {
                     result: res,
-                    state_dirty: outcome.advanced_ms > 0,
+                    state_dirty: outcome.advanced_ms > 0
+                        || self.leases.display_awake() != was_awake,
                     emitted_input_events: emitted,
                 })
             }
@@ -885,7 +921,41 @@ impl HwBroker {
                     emitted_input_events: Vec::new(),
                 })
             }
-            other => Err(HwError::MethodNotFound(format!("unknown hw action '{other}'"))),
+            "wake" => {
+                self.leases.set_display_awake(true);
+                let state = self.display_active_state();
+                let mut res = Map::new();
+                res.insert("active".into(), Value::Bool(state.active));
+                res.insert("display_awake".into(), Value::Bool(true));
+                res.insert(
+                    "terminal_connected".into(),
+                    Value::Bool(state.terminal_connected),
+                );
+                Ok(ActionDispatchOutcome {
+                    result: res,
+                    state_dirty: true,
+                    emitted_input_events: Vec::new(),
+                })
+            }
+            "sleep" => {
+                self.leases.set_display_awake(false);
+                let state = self.display_active_state();
+                let mut res = Map::new();
+                res.insert("active".into(), Value::Bool(state.active));
+                res.insert("display_awake".into(), Value::Bool(false));
+                res.insert(
+                    "terminal_connected".into(),
+                    Value::Bool(state.terminal_connected),
+                );
+                Ok(ActionDispatchOutcome {
+                    result: res,
+                    state_dirty: true,
+                    emitted_input_events: Vec::new(),
+                })
+            }
+            other => Err(HwError::MethodNotFound(format!(
+                "unknown hw action '{other}'"
+            ))),
         }
     }
 
@@ -903,7 +973,9 @@ impl HwBroker {
             return Ok(false);
         }
         if !tr.resume_cmds.is_empty() {
-            let _ = self.terminal.submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
+            let _ = self
+                .terminal
+                .submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
         }
         self.sync_sim_window_frame();
         Ok(true)
@@ -911,7 +983,12 @@ impl HwBroker {
 
     fn sync_sim_window_frame(&self) {
         if let Some(ref bridge) = self.sim_bridge {
-            bridge.publish_rgba_frame(self.leases.live_framebuffer().to_rgba8());
+            let rgba = if self.leases.active_tier().is_some() {
+                self.leases.live_framebuffer().to_rgba8()
+            } else {
+                render_standby_hud_rgba()
+            };
+            bridge.publish_rgba_frame(rgba);
         }
     }
 
@@ -1034,22 +1111,16 @@ pub fn run_owod_service_loop(
 
         let env = match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
             Ok(e) => e,
-            Err(CtlError::Io { ref source, .. })
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                ) =>
-            {
-                return Ok(());
-            }
+            Err(err) if is_clean_eof_error(&err) => return Ok(()),
             Err(err) => return Err(HwError::Ctl(err)),
         };
 
         match env {
             Envelope::Ping { ts_ms } => {
                 write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+            }
+            Envelope::Notify { ref method, .. } if method == "hub.draining" => {
+                return Ok(());
             }
             Envelope::Pong { .. } | Envelope::Notify { .. } => {}
             Envelope::Req { id, method, params } => {
@@ -1142,8 +1213,9 @@ pub fn run_owod_service_loop(
 }
 
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
-/// service over `owod.sock`: forwards `K1`/`K2`/`K3` button clicks via `service.call("hw", "inject")`
-/// without registering a duplicate `service_id = "hw"`.
+/// service over `owod.sock`: forwards `K1`/`K2`/`K3` key edges via `service.call("hw", "inject")`,
+/// polls `hw.status` / `hw.capture` to sync live `600x450` frames into `bridge`, answers `Ping`
+/// with `Pong`, handles `hub.draining`, and survives transient RPC errors without closing the UI.
 pub fn run_sim_attach_client_loop(
     socket_path: &Path,
     bridge: Arc<SimWindowBridge>,
@@ -1173,7 +1245,51 @@ pub fn run_sim_attach_client_loop(
         required_features: Vec::new(),
     })?;
 
+    let max_frame_bytes = client.max_frame_bytes();
+    let mut next_req_id = client.next_request_id();
+    let mut stream = client.into_inner();
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    static SIM_ATTACH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SIM_ATTACH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let capture_tmp = TempFileCleanup(PathBuf::from(format!(
+        "/tmp/owo-hw-sim-attach-{pid}-{seq}.png"
+    )));
+    let capture_tmp_str = capture_tmp.0.to_string_lossy().into_owned();
+
+    let mut last_synced_frame_seq: Option<u64> = None;
+    let mut last_had_active_lease = false;
+    let mut last_poll = Instant::now()
+        .checked_sub(Duration::from_millis(50))
+        .unwrap_or_else(Instant::now);
+
     while !shutdown.load(Ordering::Acquire) && !bridge.is_shutdown() {
+        // 1. Service inbound hub frames (`Ping` -> `Pong`, `hub.draining` -> clean exit).
+        match wait_ready(
+            stream.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_millis(16),
+        ) {
+            Ok(ready) if ready.readable => {
+                match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
+                    Ok(Envelope::Ping { ts_ms }) => {
+                        write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+                    }
+                    Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_clean_eof_error(&err) => return Ok(()),
+                    Err(err) => return Err(HwError::Ctl(err)),
+                }
+            }
+            Ok(ready) if ready.hangup => return Ok(()),
+            Ok(_) => {}
+            Err(err) => return Err(HwError::Ctl(err)),
+        }
+
+        // 2. Forward pending K1/K2/K3 press/release edges without crashing on transient RPC errors.
         let actions = bridge.drain_key_actions();
         if !actions.is_empty() {
             let events: Vec<InjectEvent> = actions
@@ -1188,22 +1304,344 @@ pub fn run_sim_attach_client_loop(
                 events,
                 extra: Map::new(),
             };
-            let call = ServiceCallParams {
-                service_id: HW_SERVICE_ID.to_owned(),
-                action: "inject".to_owned(),
-                arguments: to_json_map(&batch)?,
-                timeout_ms: Some(2_000),
-                call_stack: Vec::new(),
-                deadline_unix_ms: None,
-                idempotency_key: None,
-                target_host: None,
-                approval_token: None,
-            };
-            let _ = client.call("service.call", to_json_map(&call)?)?;
+            match sim_attach_hw_call(
+                &mut stream,
+                &mut next_req_id,
+                max_frame_bytes,
+                "inject",
+                to_json_map(&batch)?,
+            ) {
+                Ok(SimAttachCall::Ok(_)) => {}
+                Ok(SimAttachCall::Draining) => return Ok(()),
+                Ok(SimAttachCall::RemoteError(err)) => {
+                    eprintln!(
+                        "owo-hw-broker sim-attach hw.inject transient error ({:?}): {}",
+                        err.code, err.message
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
-        std::thread::sleep(Duration::from_millis(16));
+
+        // 3. Poll `hw.status` (~30 Hz) and sync `hw.capture` pixels whenever `frame_seq` advances.
+        if last_poll.elapsed() >= Duration::from_millis(33) {
+            last_poll = Instant::now();
+            let status_map = match sim_attach_hw_call(
+                &mut stream,
+                &mut next_req_id,
+                max_frame_bytes,
+                "status",
+                Map::new(),
+            ) {
+                Ok(SimAttachCall::Ok(map)) => map,
+                Ok(SimAttachCall::Draining) => return Ok(()),
+                Ok(SimAttachCall::RemoteError(err)) => {
+                    eprintln!(
+                        "owo-hw-broker sim-attach hw.status transient error ({:?}): {}",
+                        err.code, err.message
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let display_obj = status_obj_field(&status_map, "display_active");
+            let frame_seq = display_obj
+                .and_then(|d| d.get("frame_seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let has_active_lease = display_obj
+                .and_then(|d| d.get("active_tier"))
+                .is_some_and(|v| !v.is_null());
+
+            if has_active_lease {
+                if last_synced_frame_seq != Some(frame_seq) {
+                    let cap_req = CaptureRequest {
+                        surface: Some(HW_SERVICE_ID.to_owned()),
+                        out_path: Some(capture_tmp_str.clone()),
+                        width: Some(DISPLAY_WIDTH),
+                        height: Some(DISPLAY_HEIGHT),
+                        scale: Some(1.0),
+                        include_layout_rects: false,
+                        host_id: None,
+                        extra: Map::new(),
+                    };
+                    match sim_attach_hw_call(
+                        &mut stream,
+                        &mut next_req_id,
+                        max_frame_bytes,
+                        "capture",
+                        to_json_map(&cap_req)?,
+                    ) {
+                        Ok(SimAttachCall::Ok(cap_map)) => {
+                            let png_path = cap_map
+                                .get("png_path")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&capture_tmp_str);
+                            match fs::read(png_path)
+                                .map_err(HwError::Io)
+                                .and_then(|bytes| decode_rgba_png(&bytes))
+                            {
+                                Ok((w, h, rgba)) if w == DISPLAY_WIDTH && h == DISPLAY_HEIGHT => {
+                                    bridge.publish_rgba_frame(rgba);
+                                    last_synced_frame_seq = Some(frame_seq);
+                                    last_had_active_lease = true;
+                                }
+                                Ok((w, h, _)) => {
+                                    eprintln!(
+                                        "owo-hw-broker sim-attach unexpected capture dimensions {w}x{h}"
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "owo-hw-broker sim-attach capture decode error: {err}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(SimAttachCall::Draining) => return Ok(()),
+                        Ok(SimAttachCall::RemoteError(err)) => {
+                            eprintln!(
+                                "owo-hw-broker sim-attach hw.capture transient error ({:?}): {}",
+                                err.code, err.message
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            } else if last_had_active_lease {
+                bridge.publish_rgba_frame(render_standby_hud_rgba());
+                last_synced_frame_seq = None;
+                last_had_active_lease = false;
+            }
+        }
     }
     Ok(())
+}
+
+struct TempFileCleanup(PathBuf);
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+enum SimAttachCall {
+    Ok(Map<String, Value>),
+    RemoteError(owo_ctl::ErrorObject),
+    Draining,
+}
+
+fn sim_attach_hw_call<S: io::Read + io::Write>(
+    stream: &mut S,
+    next_req_id: &mut u64,
+    max_frame_bytes: usize,
+    action: &str,
+    arguments: Map<String, Value>,
+) -> Result<SimAttachCall, HwError> {
+    const MAX_INTERLEAVED_ENVELOPES: usize = 512;
+    let call = ServiceCallParams {
+        service_id: HW_SERVICE_ID.to_owned(),
+        action: action.to_owned(),
+        arguments,
+        timeout_ms: Some(2_000),
+        call_stack: Vec::new(),
+        deadline_unix_ms: None,
+        idempotency_key: None,
+        target_host: None,
+        approval_token: None,
+    };
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.saturating_add(2);
+    let env = Envelope::Req {
+        id: req_id,
+        method: "service.call".to_owned(),
+        params: to_json_map(&call)?,
+    };
+    write_frame(stream, &env, max_frame_bytes)?;
+
+    for _ in 0..=MAX_INTERLEAVED_ENVELOPES {
+        match owo_ctl::read_frame(stream, max_frame_bytes) {
+            Ok(Envelope::ResOk { id, result }) if id == req_id => {
+                return Ok(SimAttachCall::Ok(result));
+            }
+            Ok(Envelope::ResErr { id, error }) if id == req_id => {
+                return Ok(SimAttachCall::RemoteError(error));
+            }
+            Ok(Envelope::Ping { ts_ms }) => {
+                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+            }
+            Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
+                return Ok(SimAttachCall::Draining);
+            }
+            Ok(Envelope::Notify { .. } | Envelope::Pong { .. }) => {}
+            Ok(other) => {
+                return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+                    "unexpected envelope in sim-attach awaiting id {req_id}: {other:?}"
+                ))));
+            }
+            Err(err) if is_clean_eof_error(&err) => return Ok(SimAttachCall::Draining),
+            Err(err) => return Err(HwError::Ctl(err)),
+        }
+    }
+    Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+        "exceeded {MAX_INTERLEAVED_ENVELOPES} interleaved frames in sim-attach"
+    ))))
+}
+
+fn status_obj_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
+    map.get(key).and_then(Value::as_object)
+}
+
+fn is_clean_eof_error(err: &CtlError) -> bool {
+    match err {
+        CtlError::Io { source, .. } => matches!(
+            source.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+        ),
+        CtlError::InvalidFrame(msg) => {
+            msg.starts_with("unexpected EOF while reading frame header (0/")
+        }
+        _ => false,
+    }
+}
+
+#[link(name = "z")]
+unsafe extern "C" {
+    fn uncompress(
+        dest: *mut u8,
+        dest_len: *mut c_ulong,
+        source: *const u8,
+        source_len: c_ulong,
+    ) -> std::ffi::c_int;
+}
+
+/// Decodes an 8-bit RGBA PNG (such as emitted by `hw.capture`) via system `libz` with zero
+/// external crate dependencies.
+fn decode_rgba_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), HwError> {
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png.len() < SIG.len() || png[..SIG.len()] != SIG {
+        return Err(HwError::PngEncoding("invalid PNG signature".into()));
+    }
+    let mut pos = SIG.len();
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut saw_ihdr = false;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let chunk_type = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return Err(HwError::PngEncoding("PNG chunk length overflow".into()));
+        };
+        let Some(next_pos) = data_end.checked_add(4) else {
+            return Err(HwError::PngEncoding("PNG chunk CRC overflow".into()));
+        };
+        if next_pos > png.len() {
+            return Err(HwError::PngEncoding("truncated PNG chunk".into()));
+        }
+        let data = &png[data_start..data_end];
+        if chunk_type == b"IHDR" {
+            if data.len() != 13 {
+                return Err(HwError::PngEncoding("invalid IHDR length".into()));
+            }
+            width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            if data[8] != 8 || data[9] != 6 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+                return Err(HwError::PngEncoding(
+                    "unsupported PNG pixel format (expected 8-bit RGBA non-interlaced)".into(),
+                ));
+            }
+            saw_ihdr = true;
+        } else if chunk_type == b"IDAT" {
+            idat.extend_from_slice(data);
+        } else if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if !saw_ihdr || width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(HwError::PngEncoding(
+            "missing or out-of-range PNG IHDR dimensions".into(),
+        ));
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| HwError::PngEncoding("PNG row size overflow".into()))?;
+    let expected_raw = row_bytes
+        .checked_add(1)
+        .and_then(|r| r.checked_mul(height as usize))
+        .ok_or_else(|| HwError::PngEncoding("PNG raw buffer overflow".into()))?;
+
+    let mut raw = vec![0u8; expected_raw];
+    let mut dest_len = c_ulong::try_from(expected_raw)
+        .map_err(|_| HwError::PngEncoding("PNG buffer exceeds zlib limit".into()))?;
+    let src_len = c_ulong::try_from(idat.len())
+        .map_err(|_| HwError::PngEncoding("PNG IDAT exceeds zlib limit".into()))?;
+    // SAFETY: `raw` has length `dest_len` and `idat` has length `src_len`.
+    let rc = unsafe { uncompress(raw.as_mut_ptr(), &raw mut dest_len, idat.as_ptr(), src_len) };
+    if rc != 0 || (dest_len as usize) != expected_raw {
+        return Err(HwError::PngEncoding(format!(
+            "zlib uncompress failed (rc={rc}, out={dest_len}, expected={expected_raw})"
+        )));
+    }
+
+    let mut rgba = vec![0u8; row_bytes.saturating_mul(height as usize)];
+    for row in 0..(height as usize) {
+        let src_offset = row * (row_bytes + 1);
+        let filter = raw[src_offset];
+        let scanline = &raw[src_offset + 1..src_offset + 1 + row_bytes];
+        let dst_offset = row * row_bytes;
+        for i in 0..row_bytes {
+            let x = scanline[i];
+            let a = if i >= 4 { rgba[dst_offset + i - 4] } else { 0 };
+            let b = if row > 0 {
+                rgba[dst_offset - row_bytes + i]
+            } else {
+                0
+            };
+            let c = if row > 0 && i >= 4 {
+                rgba[dst_offset - row_bytes + i - 4]
+            } else {
+                0
+            };
+            rgba[dst_offset + i] = match filter {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(b),
+                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => x.wrapping_add(paeth_predictor(a, b, c)),
+                other => {
+                    return Err(HwError::PngEncoding(format!(
+                        "unsupported PNG filter byte {other}"
+                    )));
+                }
+            };
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = i32::from(a);
+    let bi = i32::from(b);
+    let ci = i32::from(c);
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
 }
 
 fn publish_display_state_if_changed<W: io::Write>(
@@ -1212,7 +1650,10 @@ fn publish_display_state_if_changed<W: io::Write>(
     last_published: &mut Option<DisplayActiveState>,
     max_frame_bytes: usize,
 ) -> Result<(), HwError> {
-    if last_published.as_ref() == Some(state) {
+    if last_published
+        .as_ref()
+        .is_some_and(|prev| prev.semantic_eq(state))
+    {
         return Ok(());
     }
     let publish = StatePublishParams {
@@ -1456,4 +1897,37 @@ pub fn run_headless_self_capture(
         extra: Map::new(),
     };
     broker.capture(&req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rgba_png_round_trips_and_rejects_corrupt_input() -> Result<(), HwError> {
+        let mut rgba = vec![0u8; 4 * 3 * 4];
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (idx as u8).wrapping_mul(17);
+            px[1] = (idx as u8).wrapping_mul(31);
+            px[2] = (idx as u8).wrapping_mul(53);
+            px[3] = 255;
+        }
+        let png = crate::hash::encode_rgba_png(4, 3, &rgba)?;
+        let (w, h, decoded) = decode_rgba_png(&png)?;
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(decoded, rgba);
+
+        assert!(decode_rgba_png(b"not-a-png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clean_eof_helper_matches_zero_byte_header_close() {
+        assert!(is_clean_eof_error(&CtlError::InvalidFrame(
+            "unexpected EOF while reading frame header (0/4 bytes)".to_owned()
+        )));
+        assert!(!is_clean_eof_error(&CtlError::InvalidFrame(
+            "unexpected EOF while reading frame header (2/4 bytes)".to_owned()
+        )));
+    }
 }
