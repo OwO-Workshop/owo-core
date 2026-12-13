@@ -1,8 +1,11 @@
-//! Temporary floating bottom-right FPS counter and 60-sample frame-time graph for live debug
-//! builds (`OwO-Workshop/owo-core-v2#99`).
+//! Temporary floating bottom-right FPS counter, process telemetry strip (CPU%, physical RAM,
+//! Metal GPU%), and 60-sample frame-time graph for live debug builds (`#99`, `#106`).
 //!
 //! Strictly wired into live `--window` presentation when `owo_ctl::metrics::DEBUG_METRICS_ENABLED`
 //! is `true`; never emitted during `--headless-capture` or non-debug release builds.
+
+use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 use crate::render_target::{ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign};
 
@@ -13,21 +16,30 @@ pub const FPS_HISTORY_CAPACITY: usize = 60;
 pub const Z_DEBUG_OVERLAY: u8 = u8::MAX;
 
 /// Card width in logical points.
-pub const CARD_WIDTH_PT: f64 = 168.0;
+pub const CARD_WIDTH_PT: f64 = 192.0;
 /// Card height in logical points.
-pub const CARD_HEIGHT_PT: f64 = 66.0;
+pub const CARD_HEIGHT_PT: f64 = 82.0;
 /// Right viewport margin in logical points.
 pub const RIGHT_MARGIN_PT: f64 = 12.0;
 /// Bottom viewport margin in logical points (clears the 28pt telemetry bar by 8pt).
 pub const BOTTOM_MARGIN_PT: f64 = 36.0;
 
-const GRAPH_PLOT_WIDTH_PT: f64 = 144.0;
+const GRAPH_PLOT_WIDTH_PT: f64 = 168.0;
 const GRAPH_PLOT_HEIGHT_PT: f64 = 32.0;
 const GRAPH_PLOT_OFFSET_X_PT: f64 = 12.0;
-const GRAPH_PLOT_OFFSET_Y_PT: f64 = 26.0;
+const GRAPH_PLOT_OFFSET_Y_PT: f64 = 42.0;
 const WELL_BORDER_PT: f64 = 1.0;
 const BAR_WIDTH_PT: f64 = 2.0;
 const BAR_PITCH_PT: f64 = GRAPH_PLOT_WIDTH_PT / (FPS_HISTORY_CAPACITY as f64);
+
+/// Minimum interval between Darwin `proc_pid_rusage` syscalls (~2 Hz).
+pub const PROCESS_USAGE_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// Reference 120Hz frame budget in milliseconds used as the GPU utilization floor.
+const TARGET_120HZ_FRAME_MS: f32 = 1000.0 / 120.0;
+/// Upper display clamp for process CPU percentage (allows multi-core Apple Silicon >100%).
+const MAX_DISPLAY_CPU_PCT: f64 = 999.0;
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Top of the graph Y-axis in milliseconds (`0..=25ms`).
 const GRAPH_MAX_MS: f64 = 25.0;
@@ -57,9 +69,176 @@ pub const COLOR_AMBER: ColorRgba = ColorRgba::rgb(0xFB, 0xBF, 0x24);
 pub const COLOR_RED: ColorRgba = ColorRgba::rgb(0xF8, 0x71, 0x71);
 /// Neutral readout color when no samples have been recorded yet.
 pub const COLOR_MUTED: ColorRgba = ColorRgba::rgb(0x94, 0xA3, 0xB8);
+/// Soft light slate color (`#CBD5E1`) for the compact CPU/RAM/GPU telemetry strip.
+pub const COLOR_TELEMETRY: ColorRgba = ColorRgba::rgb(0xCB, 0xD5, 0xE1);
 
 const COLOR_GUIDE_120HZ: ColorRgba = ColorRgba::rgba(0x4A, 0xDE, 0x80, 76);
 const COLOR_GUIDE_60HZ: ColorRgba = ColorRgba::rgba(0xFB, 0xBF, 0x24, 76);
+
+/// Snapshot of this process's live CPU utilization and physical memory footprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessResourceUsage {
+    /// Process CPU utilization percentage over the most recent sampling window (`>= 0.0`).
+    pub cpu_pct: f32,
+    /// Physical memory footprint in bytes (matches macOS Activity Monitor Memory column).
+    pub phys_footprint_bytes: u64,
+}
+
+/// Throttled zero-subprocess process CPU% & physical RAM sampler (~2 Hz).
+///
+/// On macOS, queries `libc::proc_pid_rusage(getpid(), RUSAGE_INFO_V4, ...)` at most once every
+/// [`PROCESS_USAGE_SAMPLE_INTERVAL`] (`500 ms`), avoiding syscalls on hot 120 FPS frames.
+/// On non-macOS targets, returns `None` cleanly.
+#[derive(Debug, Clone)]
+pub struct ProcessUsageSampler {
+    last_sample_at: Option<Instant>,
+    last_cpu_ticks: Option<u64>,
+    cached: Option<ProcessResourceUsage>,
+    #[cfg(target_os = "macos")]
+    timebase_numer: u32,
+    #[cfg(target_os = "macos")]
+    timebase_denom: u32,
+}
+
+impl Default for ProcessUsageSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessUsageSampler {
+    /// Creates a new sampler with no prior readings.
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let (timebase_numer, timebase_denom) = query_mach_timebase();
+        Self {
+            last_sample_at: None,
+            last_cpu_ticks: None,
+            cached: None,
+            #[cfg(target_os = "macos")]
+            timebase_numer,
+            #[cfg(target_os = "macos")]
+            timebase_denom,
+        }
+    }
+
+    /// Returns the cached process usage, refreshing via OS rusage at most once every
+    /// [`PROCESS_USAGE_SAMPLE_INTERVAL`] (`500 ms`).
+    pub fn sample_if_due(&mut self, now: Instant) -> Option<ProcessResourceUsage> {
+        if let Some(prev) = self.last_sample_at {
+            if now.saturating_duration_since(prev) < PROCESS_USAGE_SAMPLE_INTERVAL {
+                return self.cached;
+            }
+        }
+        self.sample_at(now)
+    }
+
+    /// Forces an immediate process usage sample and updates the internal cache.
+    pub fn sample_now(&mut self) -> Option<ProcessResourceUsage> {
+        self.sample_at(Instant::now())
+    }
+
+    /// Returns the most recently cached reading without invoking any syscall.
+    #[must_use]
+    pub const fn cached(&self) -> Option<ProcessResourceUsage> {
+        self.cached
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample_at(&mut self, now: Instant) -> Option<ProcessResourceUsage> {
+        let raw = read_darwin_rusage()?;
+        let total_ticks = raw.user_time.saturating_add(raw.system_time);
+        let cpu_pct = match (self.last_sample_at, self.last_cpu_ticks) {
+            (Some(prev_at), Some(prev_ticks)) => {
+                let wall_ns = now.saturating_duration_since(prev_at).as_nanos();
+                let delta_ticks = total_ticks.saturating_sub(prev_ticks);
+                compute_cpu_pct_from_ticks(
+                    delta_ticks,
+                    wall_ns,
+                    self.timebase_numer,
+                    self.timebase_denom,
+                )
+            }
+            _ => 0.0,
+        };
+        let reading = ProcessResourceUsage {
+            cpu_pct,
+            phys_footprint_bytes: raw.phys_footprint_bytes,
+        };
+        self.last_sample_at = Some(now);
+        self.last_cpu_ticks = Some(total_ticks);
+        self.cached = Some(reading);
+        Some(reading)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn sample_at(&mut self, now: Instant) -> Option<ProcessResourceUsage> {
+        self.last_sample_at = Some(now);
+        self.last_cpu_ticks = None;
+        self.cached = None;
+        None
+    }
+}
+
+/// Computes Metal GPU utilization percentage (`0.0..=100.0`) against the active frame interval
+/// (floored at the 120Hz budget `8.333ms`). Returns `None` when `gpu_ms` is absent, negative, or
+/// non-finite.
+#[must_use]
+pub fn compute_gpu_pct(gpu_ms: Option<f32>, frame_dt_ms: f32) -> Option<f32> {
+    let gpu = gpu_ms?;
+    if !gpu.is_finite() || gpu < 0.0 {
+        return None;
+    }
+    let budget_ms = if frame_dt_ms.is_finite() && frame_dt_ms > TARGET_120HZ_FRAME_MS {
+        frame_dt_ms
+    } else {
+        TARGET_120HZ_FRAME_MS
+    };
+    let pct = (f64::from(gpu) / f64::from(budget_ms)) * 100.0;
+    if pct.is_finite() {
+        Some(pct.clamp(0.0, 100.0) as f32)
+    } else {
+        None
+    }
+}
+
+/// Formats the compact single-line HUD telemetry strip (`CPU X%  RAM XM  GPU X%`).
+#[must_use]
+pub fn format_process_telemetry_line(
+    usage: Option<ProcessResourceUsage>,
+    gpu_ms: Option<f32>,
+    frame_dt_ms: f32,
+) -> String {
+    let mut out = String::with_capacity(32);
+    match usage {
+        Some(u) if u.cpu_pct.is_finite() && u.cpu_pct >= 0.0 => {
+            let cpu = u.cpu_pct.clamp(0.0, MAX_DISPLAY_CPU_PCT as f32).round() as u32;
+            let _ = write!(out, "CPU {cpu}%");
+        }
+        _ => out.push_str("CPU --"),
+    }
+    match usage {
+        Some(u) => {
+            let mib_rounded = ((u.phys_footprint_bytes as f64) / BYTES_PER_MIB).round() as u64;
+            if mib_rounded >= 1024 {
+                let gib = (u.phys_footprint_bytes as f64) / BYTES_PER_GIB;
+                let _ = write!(out, "  RAM {gib:.1}G");
+            } else {
+                let _ = write!(out, "  RAM {mib_rounded}M");
+            }
+        }
+        None => out.push_str("  RAM --"),
+    }
+    match compute_gpu_pct(gpu_ms, frame_dt_ms) {
+        Some(pct) => {
+            let pct_u = pct.round() as u32;
+            let _ = write!(out, "  GPU {pct_u}%");
+        }
+        None => out.push_str("  GPU --"),
+    }
+    out
+}
 
 /// Single rendered frame sample stored inline in [`FpsHistory`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -234,12 +413,25 @@ pub fn card_rect(width_pt: f64, height_pt: f64) -> Rect {
 }
 
 /// Appends the temporary floating bottom-right FPS counter and 60-sample frame-time bar graph
-/// onto `scene` at [`Z_DEBUG_OVERLAY`].
+/// onto `scene` at [`Z_DEBUG_OVERLAY`] without live process/GPU telemetry.
 pub fn append_fps_overlay(
     scene: &mut RenderScene,
     width_pt: f64,
     height_pt: f64,
     history: &FpsHistory,
+) {
+    append_fps_overlay_with_usage(scene, width_pt, height_pt, history, None, None);
+}
+
+/// Appends the temporary floating bottom-right FPS counter, process CPU%/RAM/GPU% telemetry strip,
+/// and 60-sample frame-time bar graph onto `scene` at [`Z_DEBUG_OVERLAY`].
+pub fn append_fps_overlay_with_usage(
+    scene: &mut RenderScene,
+    width_pt: f64,
+    height_pt: f64,
+    history: &FpsHistory,
+    process_usage: Option<ProcessResourceUsage>,
+    gpu_ms: Option<f32>,
 ) {
     if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
         return;
@@ -264,7 +456,7 @@ pub fn append_fps_overlay(
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
 
-    // 2. Inset dark graph well wrapping the exact 144x32pt bar plot area cleanly inside a 1pt border.
+    // 2. Inset dark graph well wrapping the exact 168x32pt bar plot area cleanly inside a 1pt border.
     let plot_x = card.x + GRAPH_PLOT_OFFSET_X_PT;
     let plot_y = card.y + GRAPH_PLOT_OFFSET_Y_PT;
     scene.push_quad(
@@ -330,7 +522,7 @@ pub fn append_fps_overlay(
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
 
-    // 5. Header row: bold FPS left, compact render_ms right (colored against displayed rounded values).
+    // 5. Row 1: bold FPS left, compact render_ms right (colored against displayed rounded values).
     let fps = history.rolling_fps();
     let (fps_label, fps_tint) = if fps <= 0.0 {
         ("-- FPS".to_owned(), COLOR_MUTED)
@@ -350,7 +542,7 @@ pub fn append_fps_overlay(
     scene.push_text(
         SceneText::new(
             "fps-overlay-fps",
-            Rect::new(card.x + 12.0, header_y, 82.0, header_h),
+            Rect::new(card.x + 12.0, header_y, 96.0, header_h),
             fps_label,
             11.0,
             true,
@@ -362,7 +554,7 @@ pub fn append_fps_overlay(
     scene.push_text(
         SceneText::new(
             "fps-overlay-ms",
-            Rect::new(card.x + 94.0, header_y, 62.0, header_h),
+            Rect::new(card.x + 108.0, header_y, 72.0, header_h),
             ms_label,
             10.0,
             false,
@@ -371,6 +563,98 @@ pub fn append_fps_overlay(
         )
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
+
+    // 6. Row 2: compact process CPU%, physical RAM, and Metal GPU% telemetry strip.
+    let frame_budget_ms = if fps > 0.0 {
+        (1000.0 / fps).max(TARGET_120HZ_FRAME_MS)
+    } else {
+        TARGET_120HZ_FRAME_MS
+    };
+    let telemetry_label = format_process_telemetry_line(process_usage, gpu_ms, frame_budget_ms);
+    scene.push_text(
+        SceneText::new(
+            "fps-overlay-telemetry",
+            Rect::new(card.x + 12.0, card.y + 23.0, GRAPH_PLOT_WIDTH_PT, 14.0),
+            telemetry_label,
+            9.5,
+            false,
+            COLOR_TELEMETRY,
+            TextAlign::Left,
+        )
+        .with_z_layer(Z_DEBUG_OVERLAY),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn query_mach_timebase() -> (u32, u32) {
+    let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `info` is a stack-allocated plain-old-data C struct matching Darwin's `mach_timebase_info_data_t`.
+    let kr = unsafe { mach_timebase_info(&raw mut info) };
+    if kr == 0 && info.numer > 0 && info.denom > 0 {
+        (info.numer, info.denom)
+    } else {
+        (1, 1)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct DarwinRusageSample {
+    user_time: u64,
+    system_time: u64,
+    phys_footprint_bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn read_darwin_rusage() -> Option<DarwinRusageSample> {
+    // SAFETY: `libc::rusage_info_v4` is a plain-old-data C struct of integers and a byte array.
+    let mut rinfo: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `getpid()` has no preconditions and always returns the current process PID.
+    let pid = unsafe { libc::getpid() };
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: `rinfo` is stack-allocated and matches `libc::RUSAGE_INFO_V4`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut rinfo).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(DarwinRusageSample {
+        user_time: rinfo.ri_user_time,
+        system_time: rinfo.ri_system_time,
+        phys_footprint_bytes: rinfo.ri_phys_footprint,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn compute_cpu_pct_from_ticks(delta_ticks: u64, wall_ns: u128, numer: u32, denom: u32) -> f32 {
+    if wall_ns == 0 || numer == 0 || denom == 0 {
+        return 0.0;
+    }
+    let cpu_ns = (u128::from(delta_ticks).saturating_mul(u128::from(numer))) / u128::from(denom);
+    let pct = ((cpu_ns as f64) / (wall_ns as f64)) * 100.0;
+    if pct.is_finite() {
+        pct.clamp(0.0, MAX_DISPLAY_CPU_PCT) as f32
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -486,9 +770,9 @@ mod tests {
             &h,
         );
 
-        // Card + well + 3 bars + 2 guide lines = 7 quads; 2 header texts.
+        // Card + well + 3 bars + 2 guide lines = 7 quads; 2 header texts + 1 telemetry strip = 3 texts.
         assert_eq!(scene.quads.len(), 7);
-        assert_eq!(scene.texts.len(), 2);
+        assert_eq!(scene.texts.len(), 3);
 
         const { assert!(Z_DEBUG_OVERLAY > Z_MODAL_ORNAMENT) };
         for q in &scene.quads {
@@ -611,6 +895,172 @@ mod tests {
         assert_eq!(s_red.texts[0].color, COLOR_RED);
         assert_eq!(s_red.texts[1].text, "20.0ms");
         assert_eq!(s_red.texts[1].color, COLOR_RED);
+        assert_eq!(s_red.texts[2].id, "fps-overlay-telemetry");
+        assert_eq!(s_red.texts[2].text, "CPU --  RAM --  GPU --");
+        assert_eq!(s_red.texts[2].color, COLOR_TELEMETRY);
+    }
+
+    #[test]
+    fn format_process_telemetry_line_handles_real_fallback_gb_and_non_finite_edges() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+
+        // Real CPU, MiB RAM, and 120Hz Metal GPU (~0.6ms / 8.333ms = 7.2% -> 7%).
+        let real = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: 2.6,
+                phys_footprint_bytes: 64 * mib,
+            }),
+            Some(0.6),
+            8.333_333,
+        );
+        assert_eq!(real, "CPU 3%  RAM 64M  GPU 7%");
+
+        // CPU fallback (gpu_ms = None) shows GPU --.
+        let cpu_fallback = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: 12.4,
+                phys_footprint_bytes: 142 * mib,
+            }),
+            None,
+            16.666_666,
+        );
+        assert_eq!(cpu_fallback, "CPU 12%  RAM 142M  GPU --");
+
+        // >= 1024 MiB switches cleanly to X.XG GiB formatting (including rounding edge 1023.8 MiB).
+        let exact_gib = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: 8.0,
+                phys_footprint_bytes: gib,
+            }),
+            Some(4.166_667),
+            8.333_333,
+        );
+        assert_eq!(exact_gib, "CPU 8%  RAM 1.0G  GPU 50%");
+
+        let large_gib = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: 145.2,
+                phys_footprint_bytes: gib + 512 * mib,
+            }),
+            Some(12.0),
+            8.333_333,
+        );
+        assert_eq!(large_gib, "CPU 145%  RAM 1.5G  GPU 100%");
+
+        let rounding_boundary = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: 0.0,
+                phys_footprint_bytes: 1024 * mib - 100_000,
+            }),
+            Some(0.0),
+            8.333_333,
+        );
+        assert_eq!(rounding_boundary, "CPU 0%  RAM 1.0G  GPU 0%");
+
+        // Non-finite and negative inputs never panic or emit NaN/Inf.
+        let nan_inputs = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: f32::NAN,
+                phys_footprint_bytes: 0,
+            }),
+            Some(f32::INFINITY),
+            f32::NAN,
+        );
+        assert_eq!(nan_inputs, "CPU --  RAM 0M  GPU --");
+
+        let neg_inputs = format_process_telemetry_line(
+            Some(ProcessResourceUsage {
+                cpu_pct: -4.5,
+                phys_footprint_bytes: 32 * mib,
+            }),
+            Some(-1.2),
+            -8.0,
+        );
+        assert_eq!(neg_inputs, "CPU --  RAM 32M  GPU --");
+
+        // Absent process usage and GPU renders clean placeholders.
+        assert_eq!(
+            format_process_telemetry_line(None, None, 0.0),
+            "CPU --  RAM --  GPU --"
+        );
+    }
+
+    #[test]
+    fn overlay_with_usage_renders_live_telemetry_row_inside_card_bounds() {
+        let mut h = FpsHistory::new();
+        for _ in 0..10 {
+            h.record(0.4, 8.333_333);
+        }
+        let mut scene = RenderScene::new(
+            DEFAULT_CAPTURE_WIDTH,
+            DEFAULT_CAPTURE_HEIGHT,
+            2.0,
+            ColorRgba::rgb(16, 18, 22),
+            "slate-dark",
+            DisplayMode::Boring,
+        );
+        append_fps_overlay_with_usage(
+            &mut scene,
+            f64::from(DEFAULT_CAPTURE_WIDTH),
+            f64::from(DEFAULT_CAPTURE_HEIGHT),
+            &h,
+            Some(ProcessResourceUsage {
+                cpu_pct: 4.2,
+                phys_footprint_bytes: 48 * 1024 * 1024,
+            }),
+            Some(0.6),
+        );
+
+        let card = card_rect(
+            f64::from(DEFAULT_CAPTURE_WIDTH),
+            f64::from(DEFAULT_CAPTURE_HEIGHT),
+        );
+        assert_eq!(scene.texts.len(), 3);
+        let row2 = &scene.texts[2];
+        assert_eq!(row2.id, "fps-overlay-telemetry");
+        assert_eq!(row2.text, "CPU 4%  RAM 48M  GPU 7%");
+        assert_eq!(row2.z_layer, Z_DEBUG_OVERLAY);
+        assert!(row2.x >= card.x && row2.x + row2.width <= card.right());
+        assert!(row2.y >= card.y && row2.y + row2.height <= card.bottom());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_macos_process_usage_sampler_returns_valid_footprint_cpu_and_throttles() {
+        use std::time::Instant;
+
+        let mut sampler = ProcessUsageSampler::new();
+        assert!(sampler.cached().is_none());
+
+        let first = sampler.sample_now();
+        assert!(first.is_some(), "macOS proc_pid_rusage should succeed");
+        if let Some(reading) = first {
+            assert!(
+                reading.phys_footprint_bytes > 0,
+                "expected non-zero physical footprint, got {}",
+                reading.phys_footprint_bytes
+            );
+            assert!(reading.cpu_pct.is_finite() && reading.cpu_pct >= 0.0);
+        }
+
+        // Throttled call within 500ms returns cached value without error.
+        let cached = sampler.sample_if_due(Instant::now());
+        assert_eq!(cached, first);
+
+        // Brief CPU work followed by immediate resample produces valid non-negative finite CPU%.
+        let mut acc: u64 = 0;
+        for i in 0..200_000u64 {
+            acc = acc.wrapping_add(i.wrapping_mul(31));
+        }
+        std::hint::black_box(acc);
+
+        let second = sampler.sample_now();
+        assert!(second.is_some());
+        if let Some(reading) = second {
+            assert!(reading.phys_footprint_bytes > 0);
+            assert!(reading.cpu_pct.is_finite() && reading.cpu_pct >= 0.0);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -634,12 +1084,18 @@ mod tests {
             "slate-dark",
             DisplayMode::Boring,
         );
+        let sample_usage = Some(ProcessResourceUsage {
+            cpu_pct: 3.4,
+            phys_footprint_bytes: 64 * 1024 * 1024,
+        });
         let mut overlay_scene = base_scene.clone();
-        append_fps_overlay(
+        append_fps_overlay_with_usage(
             &mut overlay_scene,
             f64::from(DEFAULT_CAPTURE_WIDTH),
             f64::from(DEFAULT_CAPTURE_HEIGHT),
             &history,
+            sample_usage,
+            Some(0.6),
         );
 
         let mut target = SceneRasterTarget::new().map_err(|e| e.to_string())?;
@@ -705,11 +1161,13 @@ mod tests {
 
             let t1 = Instant::now();
             let mut s = base_scene.clone();
-            append_fps_overlay(
+            append_fps_overlay_with_usage(
                 &mut s,
                 f64::from(DEFAULT_CAPTURE_WIDTH),
                 f64::from(DEFAULT_CAPTURE_HEIGHT),
                 &history,
+                sample_usage,
+                Some(0.6),
             );
             let _ = target
                 .render_frame_into(&s, &mut overlay_buf)

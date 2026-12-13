@@ -173,7 +173,7 @@ mod macos_window {
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
     use owo_mux::audio_queue::CoreAudioBackend;
-    use owo_mux::fps_overlay::{append_fps_overlay, FpsHistory};
+    use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory, ProcessUsageSampler};
     use owo_mux::frame_pacing::{
         compute_frame_demand, FrameAction, WindowOcclusionState, PROMOTION_MAX_HZ,
         STANDARD_REFRESH_HZ,
@@ -608,6 +608,7 @@ mod macos_window {
         ewma_render_us: f64,
         last_title_update: Instant,
         fps_history: FpsHistory,
+        process_usage: ProcessUsageSampler,
         last_frame_at: Option<Instant>,
         logical_w: u32,
         logical_h: u32,
@@ -850,11 +851,18 @@ mod macos_window {
             let present_started = Instant::now();
             let debug_scene_opt = if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
                 let mut debug_scene = scene.clone();
-                append_fps_overlay(
+                let gpu_ms = match &self.backend {
+                    WindowBackend::Metal { renderer, .. } => renderer.last_gpu_ms(),
+                    WindowBackend::RasterFallback { .. } => None,
+                };
+                let process_usage = self.process_usage.sample_if_due(present_started);
+                append_fps_overlay_with_usage(
                     &mut debug_scene,
                     f64::from(scene.logical_width),
                     f64::from(scene.logical_height),
                     &self.fps_history,
+                    process_usage,
+                    gpu_ms,
                 );
                 Some(debug_scene)
             } else {
@@ -2375,6 +2383,7 @@ mod macos_window {
             ewma_render_us: 0.0,
             last_title_update: Instant::now(),
             fps_history: FpsHistory::new(),
+            process_usage: ProcessUsageSampler::new(),
             last_frame_at: None,
             logical_w: w,
             logical_h: h,

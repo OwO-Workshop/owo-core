@@ -336,7 +336,7 @@ fn metal_renderer_matches_full_2880x1800_fun_ancient_temple_boring_and_fps_overl
     for y in y0..y1 {
         for x in x0..x1 {
             if let Some(px) = gpu_fun.pixel_at(x, y) {
-                if px.g > 180 && px.g > px.r + 60 {
+                if px.g > 180 && px.g > px.r.saturating_add(60) {
                     overlay_green_px += 1;
                 }
             }
