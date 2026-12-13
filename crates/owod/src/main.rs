@@ -245,6 +245,24 @@ fn run_serve(
     data_dir: Option<PathBuf>,
     launchd_fd: Option<RawFd>,
 ) -> Result<(), String> {
+    // Raise soft `RLIMIT_NOFILE` to >= 4096 (bounded by kernel hard limit) before adopting/binding
+    // sockets or opening SQLite/kqueue descriptors. Non-fatal if capped by the kernel hard limit.
+    match owod::raise_rlimit_nofile(owod::TARGET_RLIMIT_NOFILE) {
+        Ok(report) if report.capped_by_hard_limit => {
+            eprintln!(
+                "owod: warning: RLIMIT_NOFILE soft limit capped at {} (hard={}, target={})",
+                report.effective_soft, report.hard_limit, report.target
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!(
+                "owod: warning: failed to raise RLIMIT_NOFILE to {}: {err}",
+                owod::TARGET_RLIMIT_NOFILE
+            );
+        }
+    }
+
     let sock = match socket_path {
         Some(p) => p,
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,

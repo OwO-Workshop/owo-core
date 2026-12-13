@@ -10,15 +10,19 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use owo_ctl::{is_valid_service_id, resolve_socket_path, validate_socket_path};
+use owo_ctl::{
+    is_valid_service_id, parse_legacy_owo_toml, resolve_socket_path, validate_socket_path,
+    LEGACY_TOML_IMPORT_TAG,
+};
 use serde_json::{json, Map, Value};
 
 use crate::lifecycle::{
     atomic_restore_db_from_snapshot, read_db_versions_file, read_sqlite_header_user_version,
     write_db_versions_file, DbVersionRecord, DB_VERSIONS_FILENAME,
 };
-use crate::rpc_client::RpcError;
+use crate::rpc_client::{RpcClient, RpcError};
 use crate::{
     append_suffix, check_no_symlink_components_under, check_not_symlink, copy_atomic_0600,
     ensure_dir_0700, ensure_external_dir, harden_regular_file_0600, io_err,
@@ -29,6 +33,12 @@ use crate::{
 
 /// Maximum component or backup manifest size accepted (`64 KiB`).
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Maximum legacy v1 `~/.config/owo/owo.toml` size accepted for migration (`256 KiB`).
+const MAX_LEGACY_TOML_BYTES: u64 = 256 * 1024;
+
+/// RPC timeout for `config.import_batch` during `owo doctor --fix` legacy `owo.toml` migration.
+const LEGACY_MIGRATION_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum `archive_rel_path` length (`"dbs/"` + `service_id` (<=32) + `"/"` + `rel_path` (<=256)).
 const MAX_ARCHIVE_REL_PATH_BYTES: usize = 320;
@@ -794,6 +804,11 @@ pub fn run_doctor_with_options(
         }
     }
 
+    // 5. Detect (and with `--fix`, migrate) legacy v1 `~/.config/owo/owo.toml` into `owo.db`.
+    if let Some(legacy_path) = default_legacy_owo_toml_path() {
+        check_or_migrate_legacy_owo_toml(&legacy_path, socket_path, fix, &mut checks);
+    }
+
     let fixed_count = checks.iter().filter(|c| c.status == "fixed").count();
     let warn_count = checks.iter().filter(|c| c.status == "warn").count();
     let failed_count = checks.iter().filter(|c| c.status == "failed").count();
@@ -808,6 +823,292 @@ pub fn run_doctor_with_options(
         failed_count,
         checks,
     })
+}
+
+fn default_legacy_owo_toml_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let home_path = PathBuf::from(home);
+    reject_traversal(&home_path, "HOME").ok()?;
+    Some(home_path.join(".config").join("owo").join("owo.toml"))
+}
+
+/// Validates and (when `fix = true`) migrates a legacy v1 `~/.config/owo/owo.toml` file into
+/// `owod`'s `owo.db` via `config.import_batch` (`tag: "legacy-owo-toml"`), rejecting secret-typed
+/// keys with macOS Keychain guidance and archiving the migrated file to `.migrated` for idempotency.
+pub fn check_or_migrate_legacy_owo_toml(
+    legacy_path: &Path,
+    socket_path: &Path,
+    fix: bool,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let target_str = legacy_path.display().to_string();
+    if let Some(parent) = legacy_path.parent() {
+        if let Err(err) = check_not_symlink(parent) {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("refused symlinked legacy config directory: {err}"),
+                fix_hint: Some("Replace symlinked ~/.config/owo with a real directory".to_owned()),
+            });
+            return;
+        }
+    }
+    let meta = match check_not_symlink(legacy_path) {
+        Ok(Some(m)) => m,
+        Ok(None) => return,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("refused symlinked legacy owo.toml: {err}"),
+                fix_hint: Some(
+                    "Remove the symlink or replace it with a regular 0600 file before migrating"
+                        .to_owned(),
+                ),
+            });
+            return;
+        }
+    };
+    if !meta.is_file() {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: "legacy owo.toml path is not a regular file".to_owned(),
+            fix_hint: Some(
+                "Remove or replace the non-regular entry at ~/.config/owo/owo.toml".to_owned(),
+            ),
+        });
+        return;
+    }
+    let expected_uid = owo_ctl::transport::current_euid();
+    let mode = meta.permissions().mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: format!(
+                "refused insecure legacy owo.toml (uid={}, expected_uid={expected_uid}, mode={mode:04o}); must be same-UID and 0600/0644",
+                meta.uid()
+            ),
+            fix_hint: Some("Run `chmod 0600 ~/.config/owo/owo.toml` and retry `owo doctor --fix`".to_owned()),
+        });
+        return;
+    }
+    if meta.len() > MAX_LEGACY_TOML_BYTES {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: format!(
+                "legacy owo.toml exceeds {MAX_LEGACY_TOML_BYTES}-byte safety cap ({} bytes)",
+                meta.len()
+            ),
+            fix_hint: Some("Inspect ~/.config/owo/owo.toml for unintended large data".to_owned()),
+        });
+        return;
+    }
+
+    let file = match open_regular_nofollow(legacy_path) {
+        Ok(f) => f,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("failed to open legacy owo.toml: {err}"),
+                fix_hint: Some("Verify read permissions on ~/.config/owo/owo.toml".to_owned()),
+            });
+            return;
+        }
+    };
+    let mut raw = Vec::new();
+    if let Err(err) = Read::take(file, MAX_LEGACY_TOML_BYTES + 1).read_to_end(&mut raw) {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: format!("failed to read legacy owo.toml: {err}"),
+            fix_hint: None,
+        });
+        return;
+    }
+    if raw.len() as u64 > MAX_LEGACY_TOML_BYTES {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: format!(
+                "legacy owo.toml exceeded {MAX_LEGACY_TOML_BYTES}-byte limit while reading"
+            ),
+            fix_hint: None,
+        });
+        return;
+    }
+    let content = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("legacy owo.toml is not valid UTF-8: {err}"),
+                fix_hint: None,
+            });
+            return;
+        }
+    };
+
+    let parsed = match parse_legacy_owo_toml(&content) {
+        Ok(p) => p,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("failed to parse legacy owo.toml: {err}"),
+                fix_hint: Some("Fix syntax errors in ~/.config/owo/owo.toml and retry".to_owned()),
+            });
+            return;
+        }
+    };
+
+    if !fix {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "warn".to_owned(),
+            target: Some(target_str),
+            message: format!(
+                "legacy v1 owo.toml detected ({} non-secret key(s) ready to migrate, {} secret key(s) require Keychain)",
+                parsed.entries.len(),
+                parsed.rejected_secrets.len()
+            ),
+            fix_hint: Some(
+                "Run `owo doctor --fix` while `owod` is running to import non-secret keys into owo.db"
+                    .to_owned(),
+            ),
+        });
+        return;
+    }
+
+    if !parsed.entries.is_empty() {
+        let mut rpc = match RpcClient::connect(socket_path, LEGACY_MIGRATION_RPC_TIMEOUT) {
+            Ok(client) => client,
+            Err(err) => {
+                checks.push(DoctorCheckResult {
+                    id: "legacy.owo_toml".to_owned(),
+                    status: "warn".to_owned(),
+                    target: Some(target_str),
+                    message: format!(
+                        "cannot migrate legacy owo.toml while owod is offline at {}: {err}",
+                        socket_path.display()
+                    ),
+                    fix_hint: Some(
+                        "Start `owod` (`owo daemon start`) and re-run `owo doctor --fix`"
+                            .to_owned(),
+                    ),
+                });
+                return;
+            }
+        };
+        let entries_val = match serde_json::to_value(&parsed.entries) {
+            Ok(v) => v,
+            Err(err) => {
+                checks.push(DoctorCheckResult {
+                    id: "legacy.owo_toml".to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(target_str),
+                    message: format!("failed to encode legacy owo.toml entries: {err}"),
+                    fix_hint: None,
+                });
+                return;
+            }
+        };
+        let mut params = Map::new();
+        params.insert("entries".to_owned(), entries_val);
+        params.insert(
+            "tag".to_owned(),
+            Value::String(LEGACY_TOML_IMPORT_TAG.to_owned()),
+        );
+        if let Err(err) = rpc.call_raw("config.import_batch", params) {
+            checks.push(DoctorCheckResult {
+                id: "legacy.owo_toml".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(target_str),
+                message: format!("config.import_batch rejected legacy owo.toml: {err}"),
+                fix_hint: Some(
+                    "Inspect invalid keys in ~/.config/owo/owo.toml and retry".to_owned(),
+                ),
+            });
+            return;
+        }
+    }
+
+    let archive_path = append_suffix(legacy_path, ".migrated");
+    if let Err(err) = check_not_symlink(&archive_path) {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(archive_path.display().to_string()),
+            message: format!("refused symlink at legacy archive destination: {err}"),
+            fix_hint: Some("Remove the symlink at ~/.config/owo/owo.toml.migrated".to_owned()),
+        });
+        return;
+    }
+    if let Err(err) = fs::rename(legacy_path, &archive_path) {
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(target_str),
+            message: format!(
+                "imported legacy owo.toml into owo.db but failed to archive to '{}': {err}",
+                archive_path.display()
+            ),
+            fix_hint: Some(
+                "Manually rename ~/.config/owo/owo.toml to ~/.config/owo/owo.toml.migrated"
+                    .to_owned(),
+            ),
+        });
+        return;
+    }
+    let _ = fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o600));
+
+    checks.push(DoctorCheckResult {
+        id: "legacy.owo_toml".to_owned(),
+        status: "fixed".to_owned(),
+        target: Some(archive_path.display().to_string()),
+        message: format!(
+            "migrated {} non-secret key(s) from legacy owo.toml into owo.db (tag '{}') and archived file",
+            parsed.entries.len(),
+            LEGACY_TOML_IMPORT_TAG
+        ),
+        fix_hint: None,
+    });
+
+    if !parsed.rejected_secrets.is_empty() {
+        let key_names: Vec<&str> = parsed
+            .rejected_secrets
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect();
+        checks.push(DoctorCheckResult {
+            id: "legacy.owo_toml.secrets".to_owned(),
+            status: "warn".to_owned(),
+            target: Some(archive_path.display().to_string()),
+            message: format!(
+                "rejected {} secret key(s) [{}] — plaintext secrets are never stored in owo.db",
+                key_names.len(),
+                key_names.join(", ")
+            ),
+            fix_hint: Some(
+                "Store secret values in macOS Keychain and configure 'keychain://<service>/<account>' references via `owo config set`"
+                    .to_owned(),
+            ),
+        });
+    }
 }
 
 /// Backs up all SQLite databases discovered dynamically via component `storage.sqlite_dbs[]`

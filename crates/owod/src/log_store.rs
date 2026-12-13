@@ -14,16 +14,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    Clock, ErrorCode, EventLaggedParams, LogLevel, REDACTED, UptimeClock, redact_fields, strip_ansi,
+    redact_fields, strip_ansi, Clock, ErrorCode, EventLaggedParams, LogLevel, UptimeClock, REDACTED,
 };
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, TransactionBehavior, params_from_iter};
+use rusqlite::{params_from_iter, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::db_migrations::{
-    DbError, DbOpenOptions, now_unix_ms, open_hardened_connection, open_readonly_connection,
-    update_db_versions_json, wal_checkpoint_truncate, wal_path,
+    now_unix_ms, open_hardened_connection, open_readonly_connection, update_db_versions_json,
+    wal_checkpoint_truncate, wal_path, DbError, DbOpenOptions,
 };
 
 /// Default hard disk cap for `~/.owo/global/db/owo-log.db` (`64 MiB`, `CHARTER.md` §10.6).
@@ -662,6 +662,22 @@ impl LogStore {
     /// `seq` under the queue lock, fans out to drop-oldest subscribers, and enqueues for the
     /// `50ms`/500-row batched writer.
     pub fn emit(&self, input: LogEmitInput) -> Result<u64, LogStoreError> {
+        self.emit_inner(input, false)
+    }
+
+    /// Non-blocking internal journal append (for HFT wire replay `LogKind::Rpc` and periodic
+    /// `StateTable` checkpoints): persists identically via the bounded MPSC queue and fans out
+    /// only to live subscribers that explicitly filtered for `input.kind` so default `log.subscribe`
+    /// streams are never flooded by internal control-plane traffic.
+    pub fn emit_journal(&self, input: LogEmitInput) -> Result<u64, LogStoreError> {
+        self.emit_inner(input, true)
+    }
+
+    fn emit_inner(
+        &self,
+        input: LogEmitInput,
+        require_explicit_kind_sub: bool,
+    ) -> Result<u64, LogStoreError> {
         let service = scrub_text(&input.service).trim().to_owned();
         if service.is_empty() || service.len() > 64 {
             return Err(LogStoreError::InvalidParams(
@@ -715,6 +731,9 @@ impl LogStore {
 
             if let Ok(subs) = self.shared.subscribers.lock() {
                 for sub in subs.iter() {
+                    if require_explicit_kind_sub && sub.filter.kind != Some(record.kind) {
+                        continue;
+                    }
                     sub.push(record.clone());
                 }
             }
@@ -950,12 +969,11 @@ impl LogStore {
             }
 
             let level = level_raw.parse::<LogLevel>().unwrap_or(LogLevel::Info);
-            let payload: Value = serde_json::from_str(&payload_raw).map_err(|source| {
-                LogStoreError::Json {
+            let payload: Value =
+                serde_json::from_str(&payload_raw).map_err(|source| LogStoreError::Json {
                     context: "decode log payload_json".into(),
                     source,
-                }
-            })?;
+                })?;
             results.push(LogRecord {
                 seq: u64::try_from(seq).unwrap_or(0),
                 ts_ms: u64::try_from(ts_ms).unwrap_or(0),
@@ -1172,7 +1190,9 @@ fn run_writer_loop(
             }
             if should_exit && guard.entries.is_empty() {
                 if let Err(err) = wal_checkpoint_truncate(&conn) {
-                    guard.last_write_error.get_or_insert_with(|| err.to_string());
+                    guard
+                        .last_write_error
+                        .get_or_insert_with(|| err.to_string());
                 }
                 guard.flush_completed = guard.flush_requested;
                 guard.writer_dead = true;
@@ -1202,12 +1222,11 @@ fn flush_batch_to_sqlite(conn: &mut Connection, batch: &[LogRecord]) -> Result<(
             )
             .map_err(|err| LogStoreError::sqlite("prepare log insert", err))?;
         for rec in batch {
-            let payload_json = serde_json::to_string(&rec.payload).map_err(|source| {
-                LogStoreError::Json {
+            let payload_json =
+                serde_json::to_string(&rec.payload).map_err(|source| LogStoreError::Json {
                     context: "encode log payload_json".into(),
                     source,
-                }
-            })?;
+                })?;
             stmt.execute(rusqlite::params![
                 i64::try_from(rec.seq).unwrap_or(i64::MAX),
                 i64::try_from(rec.ts_ms).unwrap_or(i64::MAX),
@@ -1579,7 +1598,9 @@ fn scrub_object_post_redact(map: Map<String, Value>) -> Map<String, Value> {
 fn scrub_post_redact_value(v: Value) -> Value {
     match v {
         Value::Object(inner) => Value::Object(scrub_object_post_redact(inner)),
-        Value::Array(items) => Value::Array(items.into_iter().map(scrub_post_redact_value).collect()),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(scrub_post_redact_value).collect())
+        }
         Value::String(s) => Value::String(scrub_text(&s)),
         other => other,
     }

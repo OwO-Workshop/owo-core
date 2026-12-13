@@ -2381,3 +2381,268 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
 
     Ok(())
 }
+
+#[test]
+fn cli_replay_from_seq_queries_rpc_kind_and_reduces_params_redacted() -> TestResult {
+    let tmp = TempTestDir::new("replay-from-seq")?;
+    let sock_path = tmp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        let mut session = CtlServerSession::new(stream, peer);
+        let cfg = ServerConfig::default();
+        let snapshot = HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 3,
+        };
+        let _ = session
+            .accept_hello(&cfg, "ses_0000000000000009".to_owned(), snapshot)
+            .map_err(|e| e.to_string())?;
+        let env = session.recv_envelope().map_err(|e| e.to_string())?;
+        let Envelope::Req { id, method, params } = env else {
+            return Err(format!("expected Req, got {env:?}"));
+        };
+        if method != "log.query" {
+            return Err(format!("expected log.query, got {method}"));
+        }
+        if params.get("kind") != Some(&Value::String("rpc".to_owned())) {
+            return Err(format!("expected kind=rpc, got {params:?}"));
+        }
+        if params.get("since_seq") != Some(&Value::from(4_u64)) {
+            return Err(format!(
+                "expected since_seq=4 for --from-seq 5, got {params:?}"
+            ));
+        }
+        let mut result = Map::new();
+        result.insert(
+            "records".to_owned(),
+            json!([
+                {
+                    "seq": 5,
+                    "ts_ms": 1_000,
+                    "ts_mono_ns": 5_000_000_000_u64,
+                    "service": "owod",
+                    "kind": "rpc",
+                    "message": "config.set",
+                    "payload": {
+                        "actor": "cli",
+                        "method": "config.set",
+                        "config_rev": 3,
+                        "params_redacted": {
+                            "entries": [{ "key": "display.mode", "value": "fun" }]
+                        }
+                    }
+                },
+                {
+                    "seq": 6,
+                    "ts_ms": 1_100,
+                    "ts_mono_ns": 5_100_000_000_u64,
+                    "service": "owod",
+                    "kind": "rpc",
+                    "message": "state.publish",
+                    "payload": {
+                        "actor": "echo",
+                        "method": "state.publish",
+                        "config_rev": 3,
+                        "params_redacted": {
+                            "service_id": "echo",
+                            "key": "status",
+                            "token": "[REDACTED]"
+                        }
+                    }
+                }
+            ]),
+        );
+        session
+            .send_response_ok(id, result)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let bin = env!("CARGO_BIN_EXE_owo");
+    let out = std::process::Command::new(bin)
+        .args(["replay", "--from-seq", "5", "--limit", "20"])
+        .env("OWO_CTL_SOCK", &sock_path)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "owo replay --from-seq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(rep.get("seq"), Some(&Value::from(6)));
+    assert_eq!(rep.get("mode"), Some(&Value::String("fun".to_owned())));
+    assert_eq!(rep.get("config_rev"), Some(&Value::from(3)));
+    assert_eq!(
+        rep.get("last_method"),
+        Some(&Value::String("state.publish".to_owned()))
+    );
+    assert_eq!(rep.get("frame_count"), Some(&Value::from(2)));
+
+    server
+        .join()
+        .map_err(|_| "mock replay server panicked")?
+        .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[test]
+fn doctor_fix_migrates_legacy_owo_toml_rejects_secrets_and_is_idempotent() -> TestResult {
+    let tmp = TempTestDir::new("legacy-toml-doctor")?;
+    let fake_home = tmp.path().join("home");
+    let owo_home = fake_home.join(".owo");
+    setup_base_owo_home(&owo_home)?;
+
+    let legacy_dir = fake_home.join(".config").join("owo");
+    fs::create_dir_all(&legacy_dir)?;
+    let legacy_toml_path = legacy_dir.join("owo.toml");
+    fs::write(
+        &legacy_toml_path,
+        r#"
+[display]
+mode = "fun"
+audio = true
+
+[auth]
+api_key = "sk-ant-plaintext-secret-must-not-migrate"
+"#,
+    )?;
+    fs::set_permissions(&legacy_toml_path, fs::Permissions::from_mode(0o644))?;
+
+    let sock_path = owo_home.join("global").join("run").join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server = thread::spawn(move || -> Result<Map<String, Value>, String> {
+        let mut captured = Map::new();
+        // `owo doctor` first probes `owod.sock` with a connect/close check, then connects to send
+        // `config.import_batch`. Accept connections until we handle `config.import_batch`.
+        for _ in 0..8 {
+            let Ok((stream, peer)) = listener.accept_verified() else {
+                continue;
+            };
+            let mut session = CtlServerSession::new(stream, peer);
+            let cfg = ServerConfig::default();
+            let snapshot = HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            };
+            if session
+                .accept_hello(&cfg, "ses_0000000000000011".to_owned(), snapshot)
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(Envelope::Req { id, method, params }) = session.recv_envelope() {
+                if method == "config.import_batch" {
+                    captured = params;
+                    let mut ok = Map::new();
+                    ok.insert("config_rev".to_owned(), Value::from(2_u64));
+                    ok.insert("applied_count".to_owned(), Value::from(2_u64));
+                    session
+                        .send_response_ok(id, ok)
+                        .map_err(|e| e.to_string())?;
+                    break;
+                }
+            }
+        }
+        Ok(captured)
+    });
+
+    let bin = env!("CARGO_BIN_EXE_owo");
+    let first = std::process::Command::new(bin)
+        .args(["doctor", "--fix"])
+        .env("HOME", &fake_home)
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .output()?;
+    assert!(
+        first.status.success(),
+        "owo doctor --fix failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        !first_stdout.contains("sk-ant-plaintext-secret"),
+        "doctor output leaked raw secret"
+    );
+    let first_json: Value = serde_json::from_slice(&first.stdout)?;
+    let checks = first_json
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or("missing checks array")?;
+    assert!(
+        checks.iter().any(
+            |c| c.get("id") == Some(&Value::String("legacy.owo_toml".into()))
+                && c.get("status") == Some(&Value::String("fixed".into()))
+        ),
+        "expected legacy.owo_toml fixed check, got {checks:?}"
+    );
+    assert!(
+        checks.iter().any(|c| c.get("id")
+            == Some(&Value::String("legacy.owo_toml.secrets".into()))
+            && c.get("status") == Some(&Value::String("warn".into()))),
+        "expected legacy.owo_toml.secrets warning, got {checks:?}"
+    );
+
+    // Original file was archived to `.migrated` with 0600 permissions.
+    assert!(!legacy_toml_path.exists());
+    let archived = legacy_dir.join("owo.toml.migrated");
+    assert!(archived.exists());
+    assert_eq!(
+        fs::symlink_metadata(&archived)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Verify exact `config.import_batch` wire payload sent to `owod`.
+    let captured = server
+        .join()
+        .map_err(|_| "mock doctor owod server panicked")?
+        .map_err(std::io::Error::other)?;
+    assert_eq!(
+        captured.get("tag"),
+        Some(&Value::String("legacy-owo-toml".to_owned()))
+    );
+    let entries_json = serde_json::to_string(&captured)?;
+    assert!(entries_json.contains("display.mode"));
+    assert!(entries_json.contains("display.audio"));
+    assert!(!entries_json.contains("auth.api_key"));
+    assert!(!entries_json.contains("sk-ant-plaintext-secret"));
+
+    // Second run is idempotent (no legacy.owo_toml check fires once archived).
+    let second = std::process::Command::new(bin)
+        .args(["doctor", "--fix"])
+        .env("HOME", &fake_home)
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .output()?;
+    assert!(second.status.success());
+    let second_json: Value = serde_json::from_slice(&second.stdout)?;
+    let second_checks = second_json
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or("missing second checks array")?;
+    assert!(
+        !second_checks
+            .iter()
+            .any(|c| c.get("id") == Some(&Value::String("legacy.owo_toml".into()))),
+        "second run must be idempotent without re-migrating"
+    );
+
+    // Negative check: symlinked legacy owo.toml fails closed.
+    let target_file = tmp.path().join("outside.toml");
+    fs::write(&target_file, "mode = \"fun\"\n")?;
+    std::os::unix::fs::symlink(&target_file, &legacy_toml_path)?;
+    let mut sym_checks = Vec::new();
+    owo_cli::doctor_backup::check_or_migrate_legacy_owo_toml(
+        &legacy_toml_path,
+        &sock_path,
+        true,
+        &mut sym_checks,
+    );
+    assert_eq!(sym_checks.len(), 1);
+    assert_eq!(sym_checks[0].status, "failed");
+
+    Ok(())
+}

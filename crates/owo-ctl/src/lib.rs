@@ -6,6 +6,7 @@ pub mod clock;
 pub mod codec;
 pub mod error;
 pub mod io_poll;
+pub mod legacy_toml;
 pub mod logging;
 pub mod metrics;
 pub mod model;
@@ -84,10 +85,15 @@ pub use codec::{
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
+pub use legacy_toml::{
+    LEGACY_TOML_IMPORT_TAG, LegacyTomlParseResult, RejectedSecretKey, is_legacy_secret_key,
+    parse_legacy_owo_toml,
+};
 pub use logging::{
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
     MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
-    REDACTED, default_log_dir, format_rfc3339_utc, parse_owo_log_env, redact_fields, strip_ansi,
+    REDACTED, default_log_dir, default_log_dir_with, format_rfc3339_utc, parse_owo_log_env,
+    redact_fields, strip_ansi,
 };
 pub use metrics::{
     DEBUG_METRICS_ENABLED, MetricRollup, MetricSample, MetricSink, MetricSpan, MetricValue,

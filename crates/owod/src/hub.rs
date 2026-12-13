@@ -19,18 +19,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, encode_inband_frame,
-    is_valid_service_id, parse_wire_header, send_stream_fd, validate_peering_notification,
-    validate_product_write_scope, AbilitiesGetParams, BorrowedRawEnvelope, Clock,
-    ComponentListParams, ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession,
-    CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams,
-    FrameDecoder, FrameHeaderKind, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, InbandFrame, InflightTracker, PeerAuthPolicy,
-    PeerCodeSigningIdentity, PeerRole, ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams,
-    ResolvedPeerAuth, RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus,
-    StateDeltaParams, StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams,
-    StreamCreditParams, StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
-    APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS,
-    MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
+    is_legacy_secret_key, is_valid_service_id, parse_wire_header, recv_stream_fd, redact_fields,
+    send_stream_fd, validate_peering_notification, validate_product_write_scope,
+    AbilitiesGetParams, BorrowedRawEnvelope, Clock, ComponentListParams, ConfigSetEntry,
+    ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject,
+    EventEmitParams, EventSubscribeParams, FrameDecoder, FrameHeaderKind, HealthReportParams,
+    HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, InbandFrame,
+    InflightTracker, LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole, ProtocolCompat,
+    RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams, RpcCancelResult,
+    ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams,
+    StateWatchParams, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenParams,
+    StreamTransport, ThemePreset, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS,
+    FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
+    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, REDACTED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -41,8 +42,8 @@ use crate::config_store::{
 };
 use crate::db_migrations::now_unix_ms;
 use crate::log_store::{
-    LogEmitInput, LogQueryFilter, LogStore, LogStoreConfig, LogStoreError, LogSubscribeFilter,
-    LogSubscription, LogSubscriptionItem,
+    LogEmitInput, LogKind, LogQueryFilter, LogStore, LogStoreConfig, LogStoreError,
+    LogSubscribeFilter, LogSubscription, LogSubscriptionItem,
 };
 use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
 use crate::registry::{
@@ -874,6 +875,7 @@ pub struct MicrokernelHub {
     socket_path: Option<PathBuf>,
     draining: Option<HubDrainingParams>,
     enforce_live_pid_watch: bool,
+    rpc_journal_count: u64,
 }
 
 impl MicrokernelHub {
@@ -953,6 +955,7 @@ impl MicrokernelHub {
             socket_path: None,
             draining: None,
             enforce_live_pid_watch: false,
+            rpc_journal_count: 0,
         })
     }
 
@@ -1719,6 +1722,7 @@ impl MicrokernelHub {
             | "config.workspace_set"
             | "config.workspace_list"
             | "config.workspace_resolve" => {
+                let journal_params = is_journaled_config_mutation(method).then(|| params.clone());
                 let (out, changed) = execute_config_request(
                     &self.config_store,
                     &self.config_rev,
@@ -1730,12 +1734,19 @@ impl MicrokernelHub {
                 )?;
                 if let Some(outcome) = changed {
                     self.emit_config_changed(&outcome);
+                    if !outcome.dry_run {
+                        if let Some(raw_params) = journal_params {
+                            let actor = ctx.service_id.as_deref().unwrap_or(&ctx.client_id);
+                            self.record_rpc_journal(Some(&ctx.session_id), actor, method, raw_params);
+                        }
+                    }
                 }
                 Ok(out)
             }
 
             // 3. `state.*` / `events.*` primitive family
             "state.publish" => {
+                let journal_params = params.clone();
                 let parsed: StatePublishWireParams = parse_params(params, method)?;
                 if self.enforce_live_pid_watch
                     && !self
@@ -1768,6 +1779,8 @@ impl MicrokernelHub {
                     now_unix_ms(),
                     self.clock.now_ms(),
                 )?;
+                let actor = ctx.service_id.as_deref().unwrap_or(&ctx.client_id);
+                self.record_rpc_journal(Some(&ctx.session_id), actor, "state.publish", journal_params);
                 to_result_map(&delta)
             }
             "state.get" => {
@@ -2135,6 +2148,164 @@ impl MicrokernelHub {
             hop_count: None,
         });
     }
+
+    /// Pushes a non-blocking `LogKind::Rpc` wire-replay record (`seq`, `ts_mono_ns`, `actor`,
+    /// `method`, `params_redacted`, `config_rev`) into `LogStore`'s bounded queue, plus periodic
+    /// compact `StateTable` checkpoints every `WIRE_REPLAY_CHECKPOINT_INTERVAL` mutating RPCs.
+    pub fn record_rpc_journal(
+        &mut self,
+        session_id: Option<&str>,
+        actor: &str,
+        method: &str,
+        params: Map<String, Value>,
+    ) {
+        let now_mono_ms = self.clock.now_ms();
+        let ts_mono_ns = now_mono_ms.saturating_mul(1_000_000);
+        let config_rev = self.config_rev.load(Ordering::Acquire);
+        let params_redacted = redact_rpc_journal_params(params);
+
+        let mut payload = Map::new();
+        payload.insert("actor".into(), Value::String(actor.to_owned()));
+        payload.insert("method".into(), Value::String(method.to_owned()));
+        payload.insert("params_redacted".into(), Value::Object(params_redacted));
+        payload.insert("config_rev".into(), Value::from(config_rev));
+
+        let _ = self.log_store.emit_journal(LogEmitInput {
+            ts_ms: None,
+            ts_mono_ns: Some(ts_mono_ns),
+            level: LogLevel::Info,
+            service: "owod".to_owned(),
+            session_id: session_id.map(str::to_owned),
+            op_id: None,
+            kind: LogKind::Rpc,
+            message: method.to_owned(),
+            payload: Value::Object(payload),
+        });
+
+        self.rpc_journal_count = self.rpc_journal_count.saturating_add(1);
+        if self
+            .rpc_journal_count
+            .is_multiple_of(WIRE_REPLAY_CHECKPOINT_INTERVAL)
+        {
+            self.emit_state_checkpoint(ts_mono_ns, now_mono_ms, config_rev);
+        }
+    }
+
+    fn emit_state_checkpoint(&self, ts_mono_ns: u64, now_mono_ms: u64, config_rev: u64) {
+        let query = StateGetParams {
+            service_id: None,
+            key: None,
+            host_id: None,
+        };
+        let Ok(snapshot) = self.state_table.get(&query, now_mono_ms) else {
+            return;
+        };
+        let entries: Vec<Value> = snapshot
+            .entries
+            .into_iter()
+            .take(WIRE_REPLAY_CHECKPOINT_MAX_ENTRIES)
+            .map(|entry| {
+                let mut m = Map::new();
+                m.insert("service_id".into(), Value::String(entry.service_id));
+                m.insert("key".into(), Value::String(entry.key));
+                m.insert(
+                    "summary_state".into(),
+                    serde_json::to_value(entry.summary_state).unwrap_or(Value::Null),
+                );
+                m.insert(
+                    "payload".into(),
+                    Value::Object(redact_rpc_journal_params(entry.payload)),
+                );
+                Value::Object(m)
+            })
+            .collect();
+
+        let mut checkpoint = Map::new();
+        checkpoint.insert("config_rev".into(), Value::from(config_rev));
+        checkpoint.insert(
+            "state_seq".into(),
+            Value::from(self.state_table.latest_seq()),
+        );
+        checkpoint.insert("entry_count".into(), Value::from(entries.len() as u64));
+        checkpoint.insert("entries".into(), Value::Array(entries));
+
+        let _ = self.log_store.emit_journal(LogEmitInput {
+            ts_ms: None,
+            ts_mono_ns: Some(ts_mono_ns),
+            level: LogLevel::Info,
+            service: "owod".to_owned(),
+            session_id: None,
+            op_id: None,
+            kind: LogKind::State,
+            message: "state.checkpoint".to_owned(),
+            payload: Value::Object(checkpoint),
+        });
+    }
+}
+
+/// Periodic compact `StateTable` checkpoint interval in journaled mutating RPCs.
+const WIRE_REPLAY_CHECKPOINT_INTERVAL: u64 = 64;
+
+/// Maximum state entries embedded in one compact `StateTable` checkpoint record.
+const WIRE_REPLAY_CHECKPOINT_MAX_ENTRIES: usize = 64;
+
+/// Maximum raw `service.call` JSON bytes parsed for wire-replay `params_redacted` capture
+/// (larger payloads record metadata + byte count only to protect the HFT hot path).
+const MAX_JOURNALED_SERVICE_CALL_BYTES: usize = 4_096;
+
+fn is_journaled_config_mutation(method: &str) -> bool {
+    matches!(
+        method,
+        "config.set" | "config.import_batch" | "config.rollback" | "config.undo"
+    )
+}
+
+fn redact_rpc_journal_params(params: Map<String, Value>) -> Map<String, Value> {
+    let scrubbed = redact_fields(params);
+    scrub_sibling_secret_entries_map(scrubbed)
+}
+
+fn scrub_sibling_secret_entries_map(map: Map<String, Value>) -> Map<String, Value> {
+    let sibling_secret = map
+        .get("key")
+        .or_else(|| map.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(is_legacy_secret_key);
+    map.into_iter()
+        .map(|(k, v)| {
+            if sibling_secret && matches!(k.as_str(), "value" | "old_value" | "new_value") {
+                let keep_ref = matches!(&v, Value::Null)
+                    || matches!(&v, Value::String(s) if s.starts_with("keychain://"));
+                if keep_ref {
+                    (k, v)
+                } else {
+                    (k, Value::String(REDACTED.to_owned()))
+                }
+            } else {
+                (k, scrub_sibling_secret_entries_value(v))
+            }
+        })
+        .collect()
+}
+
+fn scrub_sibling_secret_entries_value(val: Value) -> Value {
+    match val {
+        Value::Object(map) => Value::Object(scrub_sibling_secret_entries_map(map)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(scrub_sibling_secret_entries_value)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+struct RpcJournalEntry {
+    session_id: String,
+    actor: String,
+    method: String,
+    params: Map<String, Value>,
 }
 
 /// Executes a `config.*` request against `store` without requiring a `MicrokernelHub` lock,
@@ -2451,6 +2622,7 @@ enum WorkerJob {
     ConfigRpc {
         peer_token: usize,
         req_id: u64,
+        session_id: String,
         store: Arc<Mutex<ConfigStore>>,
         config_rev: Arc<AtomicU64>,
         role: PeerRole,
@@ -2482,7 +2654,8 @@ enum WorkerCompletion {
         peer_token: usize,
         req_id: u64,
         result: Result<Map<String, Value>, CtlError>,
-        config_changed: Option<ConfigWriteOutcome>,
+        config_changed: Option<Box<ConfigWriteOutcome>>,
+        journal: Option<Box<RpcJournalEntry>>,
     },
 }
 
@@ -2685,11 +2858,13 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                 req_id,
                 result,
                 config_changed: None,
+                journal: None,
             }
         }
         WorkerJob::ConfigRpc {
             peer_token,
             req_id,
+            session_id,
             store,
             config_rev,
             role,
@@ -2697,28 +2872,47 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
             client_id,
             method,
             params,
-        } => match execute_config_request(
-            &store,
-            &config_rev,
-            role,
-            service_id.as_deref(),
-            &client_id,
-            &method,
-            params,
-        ) {
-            Ok((out, changed)) => WorkerCompletion::RpcResult {
-                peer_token,
-                req_id,
-                result: Ok(out),
-                config_changed: changed,
-            },
-            Err(err) => WorkerCompletion::RpcResult {
-                peer_token,
-                req_id,
-                result: Err(err),
-                config_changed: None,
-            },
-        },
+        } => {
+            let journal_params = is_journaled_config_mutation(&method).then(|| params.clone());
+            match execute_config_request(
+                &store,
+                &config_rev,
+                role,
+                service_id.as_deref(),
+                &client_id,
+                &method,
+                params,
+            ) {
+                Ok((out, changed)) => {
+                    let journal = if changed.as_ref().is_some_and(|o| !o.dry_run) {
+                        journal_params.map(|raw_params| {
+                            Box::new(RpcJournalEntry {
+                                session_id,
+                                actor: service_id.unwrap_or(client_id),
+                                method,
+                                params: raw_params,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    WorkerCompletion::RpcResult {
+                        peer_token,
+                        req_id,
+                        result: Ok(out),
+                        config_changed: changed.map(Box::new),
+                        journal,
+                    }
+                }
+                Err(err) => WorkerCompletion::RpcResult {
+                    peer_token,
+                    req_id,
+                    result: Err(err),
+                    config_changed: None,
+                    journal: None,
+                },
+            }
+        }
     }
 }
 
@@ -2736,6 +2930,22 @@ struct ForwardedCallHandle {
     target_req_id: u64,
 }
 
+/// Non-blocking state while awaiting the caller's single `SCM_RIGHTS` `O_RDONLY` regular-file FD
+/// immediately following a `stream.open` (`transport: "fd", fd_kind: "blob"`) request.
+struct PendingBlobHandoff {
+    req_id: u64,
+    stream_id: u32,
+    target_token: usize,
+    purpose: String,
+    res_map: Map<String, Value>,
+    deadline_mono_ms: u64,
+}
+
+enum PendingBlobStatus {
+    Waiting,
+    Completed,
+}
+
 enum OutboundItem {
     Bytes { data: Vec<u8>, offset: usize },
     FdHandoff { tag: [u8; 4], fd: OwnedFd },
@@ -2748,6 +2958,7 @@ struct ActivePeer {
     inflight: InflightTracker,
     pending: HashMap<u64, PendingForward>,
     forwarded_calls: HashMap<u64, ForwardedCallHandle>,
+    pending_blob: Option<PendingBlobHandoff>,
     registered_service: Option<String>,
 }
 
@@ -3306,6 +3517,9 @@ impl ReactorRuntime {
                 for waiter in active.pending.values() {
                     consider(waiter.deadline_mono_ms);
                 }
+                if let Some(ref blob) = active.pending_blob {
+                    consider(blob.deadline_mono_ms);
+                }
             }
         }
 
@@ -3345,6 +3559,35 @@ impl ReactorRuntime {
             .collect();
         for token in timed_out_peers {
             self.disconnect_peer(token);
+        }
+
+        // 1b. Expire pending `stream.open` (`fd_kind: "blob"`) SCM_RIGHTS handoffs past deadline.
+        let mut expired_blobs: Vec<(usize, PendingBlobHandoff)> = Vec::new();
+        for (&token, peer) in &mut self.peers {
+            if let PeerPhase::Active(ref mut active) = peer.phase {
+                if active
+                    .pending_blob
+                    .as_ref()
+                    .is_some_and(|b| now_mono_ms >= b.deadline_mono_ms)
+                {
+                    if let Some(blob) = active.pending_blob.take() {
+                        expired_blobs.push((token, blob));
+                    }
+                }
+            }
+        }
+        for (caller_token, blob) in expired_blobs {
+            if let Ok(mut guard) = self.hub.lock() {
+                let _ = guard.stream_broker.close_stream(blob.stream_id);
+            }
+            self.finish_peer_request_err(
+                caller_token,
+                blob.req_id,
+                ErrorObject::new(
+                    ErrorCode::Timeout,
+                    "timed out waiting for caller SCM_RIGHTS blob FD",
+                ),
+            );
         }
 
         // 2. Sweep timed-out forwarded RPC waiters and arm on-demand 2s health probes.
@@ -3568,11 +3811,23 @@ impl ReactorRuntime {
                     req_id,
                     result,
                     config_changed,
+                    journal,
                 } => {
-                    if let Some(outcome) = config_changed {
+                    if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
-                            guard.emit_config_changed(&outcome);
-                            need_flush_subs = true;
+                            if let Some(outcome) = config_changed {
+                                guard.emit_config_changed(&outcome);
+                                need_flush_subs = true;
+                            }
+                            if let Some(entry) = journal {
+                                guard.record_rpc_journal(
+                                    Some(&entry.session_id),
+                                    &entry.actor,
+                                    &entry.method,
+                                    entry.params,
+                                );
+                                need_flush_subs = true;
+                            }
                         }
                     }
                     match result {
@@ -3600,6 +3855,26 @@ impl ReactorRuntime {
         let mut saw_eof = false;
 
         while total_read < MAX_READ_BYTES_PER_TURN {
+            let has_pending_blob = matches!(
+                self.peers.get(&token),
+                Some(PeerState {
+                    close_after_flush: false,
+                    phase: PeerPhase::Active(active),
+                    ..
+                }) if active.pending_blob.is_some()
+            );
+            if has_pending_blob {
+                match self.try_complete_pending_blob(token) {
+                    PendingBlobStatus::Waiting => break,
+                    PendingBlobStatus::Completed => {
+                        total_read = total_read.saturating_add(1);
+                        if !self.peers.contains_key(&token) {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
             let Some(peer) = self.peers.get_mut(&token) else {
                 return;
             };
@@ -3802,6 +4077,7 @@ impl ReactorRuntime {
                 inflight,
                 pending: HashMap::new(),
                 forwarded_calls: HashMap::new(),
+                pending_blob: None,
                 registered_service: hello.client.service_id,
             }));
         }
@@ -3836,6 +4112,10 @@ impl ReactorRuntime {
                 };
                 if peer.close_after_flush {
                     return false;
+                }
+                if matches!(&peer.phase, PeerPhase::Active(active) if active.pending_blob.is_some())
+                {
+                    return true;
                 }
                 peer.decoder.next_raw_wire_frame()
             };
@@ -4005,11 +4285,12 @@ impl ReactorRuntime {
             }
         };
 
-        let (role, service_id, client_id) = match self.peers.get(&token) {
+        let (session_id, role, service_id, client_id) = match self.peers.get(&token) {
             Some(PeerState {
                 phase: PeerPhase::Active(active),
                 ..
             }) => (
+                active.ctx.session_id.clone(),
                 active.ctx.role,
                 active.ctx.service_id.clone(),
                 active.ctx.client_id.clone(),
@@ -4063,6 +4344,7 @@ impl ReactorRuntime {
                     WorkerJob::ConfigRpc {
                         peer_token: token,
                         req_id,
+                        session_id,
                         store,
                         config_rev,
                         role,
@@ -4364,6 +4646,45 @@ impl ReactorRuntime {
         }
 
         self.enqueue_bytes(target_token, forwarded.wire_frame);
+
+        // Journal the dispatched `service.call` non-blockingly after enqueuing the wire frame
+        // so the HFT forwarding hot path incurs zero added latency before target delivery.
+        let mut call_params = Map::new();
+        call_params.insert(
+            "service_id".into(),
+            Value::String(forwarded.routing.service_id),
+        );
+        call_params.insert("action".into(), Value::String(forwarded.routing.action));
+        call_params.insert(
+            "timeout_ms".into(),
+            Value::from(forwarded.routing.effective_timeout_ms),
+        );
+        if params_raw.get().len() <= MAX_JOURNALED_SERVICE_CALL_BYTES {
+            if let Ok(Value::Object(parsed_obj)) = serde_json::from_str::<Value>(params_raw.get()) {
+                if let Some(args) = parsed_obj.get("arguments") {
+                    call_params.insert("arguments".into(), args.clone());
+                }
+            }
+        } else {
+            let mut trunc = Map::new();
+            trunc.insert(
+                "_truncated_bytes".into(),
+                Value::from(params_raw.get().len() as u64),
+            );
+            call_params.insert("arguments".into(), Value::Object(trunc));
+        }
+        if let Ok(mut guard) = self.hub.lock() {
+            let actor = caller_ctx
+                .service_id
+                .as_deref()
+                .unwrap_or(&caller_ctx.client_id);
+            guard.record_rpc_journal(
+                Some(&caller_ctx.session_id),
+                actor,
+                "service.call",
+                call_params,
+            );
+        }
     }
 
     fn handle_live_service_start(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
@@ -4981,6 +5302,56 @@ impl ReactorRuntime {
                         );
                         Ok(())
                     })
+                } else if brokered.result.fd_kind == Some(StreamFdKind::Blob) {
+                    let (already_pending, has_trailing_plain_bytes) =
+                        match self.peers.get(&caller_token) {
+                            Some(PeerState {
+                                decoder,
+                                phase: PeerPhase::Active(active),
+                                ..
+                            }) => (active.pending_blob.is_some(), decoder.buffered_len() > 0),
+                            _ => (false, false),
+                        };
+                    if already_pending {
+                        Err(CtlError::stream(
+                            ErrorCode::TooManyInflight,
+                            "a blob FD handoff is already pending on this connection",
+                        ))
+                    } else if has_trailing_plain_bytes {
+                        // A valid `SCM_RIGHTS` sendmsg stops `read(2)` at the control-message
+                        // boundary; trailing plain bytes in `decoder` mean 0 FDs were attached.
+                        if let Some(peer) = self.peers.get_mut(&caller_token) {
+                            peer.close_after_flush = true;
+                        }
+                        Err(CtlError::InvalidFrame(
+                            "expected 1 FD via SCM_RIGHTS for blob stream.open, received 0 (plain trailing bytes)".into(),
+                        ))
+                    } else {
+                        let deadline_mono_ms = self
+                            .now_mono_ms()
+                            .saturating_add(SLOW_CONSUMER_WRITE_DEADLINE_MS);
+                        if let Some(PeerState {
+                            phase: PeerPhase::Active(active),
+                            ..
+                        }) = self.peers.get_mut(&caller_token)
+                        {
+                            active.pending_blob = Some(PendingBlobHandoff {
+                                req_id,
+                                stream_id,
+                                target_token,
+                                purpose: params.purpose.clone(),
+                                res_map,
+                                deadline_mono_ms,
+                            });
+                            let _ = self.try_complete_pending_blob(caller_token);
+                            Ok(())
+                        } else {
+                            Err(CtlError::stream(
+                                ErrorCode::Unavailable,
+                                "caller disconnected before blob FD handoff",
+                            ))
+                        }
+                    }
                 } else {
                     self.finish_peer_request_ok(caller_token, req_id, res_map);
                     Ok(())
@@ -4993,6 +5364,89 @@ impl ReactorRuntime {
                 let _ = guard.stream_broker.close_stream(stream_id);
             }
             self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+        }
+    }
+
+    fn try_complete_pending_blob(&mut self, caller_token: usize) -> PendingBlobStatus {
+        let Some(raw_fd) = self.peers.get(&caller_token).map(|p| p.stream.as_raw_fd()) else {
+            return PendingBlobStatus::Completed;
+        };
+        let mut marker = [0u8; 4];
+        match recv_stream_fd(raw_fd, &mut marker, StreamFdKind::Blob) {
+            Ok((_n, blob_fd)) => {
+                let pending = match self.peers.get_mut(&caller_token) {
+                    Some(PeerState {
+                        phase: PeerPhase::Active(active),
+                        ..
+                    }) => active.pending_blob.take(),
+                    _ => None,
+                };
+                let Some(pending) = pending else {
+                    drop(blob_fd);
+                    return PendingBlobStatus::Completed;
+                };
+                if !self.peers.contains_key(&pending.target_token) {
+                    drop(blob_fd);
+                    if let Ok(mut guard) = self.hub.lock() {
+                        let _ = guard.stream_broker.close_stream(pending.stream_id);
+                    }
+                    self.finish_peer_request_err(
+                        caller_token,
+                        pending.req_id,
+                        ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            "target service disconnected during blob stream.open",
+                        )
+                        .with_retryable(true),
+                    );
+                    return PendingBlobStatus::Completed;
+                }
+                let stream_tag = pending.stream_id.to_be_bytes();
+                match self.enqueue_service_stream_open_fd(
+                    pending.target_token,
+                    pending.stream_id,
+                    &pending.purpose,
+                    "blob",
+                    stream_tag,
+                    blob_fd,
+                ) {
+                    Ok(()) => {
+                        self.finish_peer_request_ok(caller_token, pending.req_id, pending.res_map);
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = self.hub.lock() {
+                            let _ = guard.stream_broker.close_stream(pending.stream_id);
+                        }
+                        self.finish_peer_request_err(
+                            caller_token,
+                            pending.req_id,
+                            err.to_error_object(),
+                        );
+                    }
+                }
+                PendingBlobStatus::Completed
+            }
+            Err(CtlError::Timeout(_)) => PendingBlobStatus::Waiting,
+            Err(err) => {
+                let pending = match self.peers.get_mut(&caller_token) {
+                    Some(PeerState {
+                        phase: PeerPhase::Active(active),
+                        ..
+                    }) => active.pending_blob.take(),
+                    _ => None,
+                };
+                if let Some(pending) = pending {
+                    if let Ok(mut guard) = self.hub.lock() {
+                        let _ = guard.stream_broker.close_stream(pending.stream_id);
+                    }
+                    self.finish_peer_request_err(
+                        caller_token,
+                        pending.req_id,
+                        err.to_error_object(),
+                    );
+                }
+                PendingBlobStatus::Completed
+            }
         }
     }
 
@@ -5038,7 +5492,7 @@ impl ReactorRuntime {
         target_id: u64,
         reason: Option<&str>,
     ) -> Result<RpcCancelResult, CtlError> {
-        let (res, should_emit, fwd_handle) = {
+        let (res, should_emit, fwd_handle, cancelled_blob_stream) = {
             let Some(PeerState {
                 phase: PeerPhase::Active(active),
                 ..
@@ -5055,8 +5509,24 @@ impl ReactorRuntime {
             } else {
                 None
             };
-            (res, should_emit, fwd)
+            let blob_sid = if should_emit
+                && active
+                    .pending_blob
+                    .as_ref()
+                    .is_some_and(|b| b.req_id == target_id)
+            {
+                active.pending_blob.take().map(|b| b.stream_id)
+            } else {
+                None
+            };
+            (res, should_emit, fwd, blob_sid)
         };
+
+        if let Some(stream_id) = cancelled_blob_stream {
+            if let Ok(mut guard) = self.hub.lock() {
+                let _ = guard.stream_broker.close_stream(stream_id);
+            }
+        }
 
         if should_emit {
             for inflight in self.inflight_cold_starts.values_mut() {
