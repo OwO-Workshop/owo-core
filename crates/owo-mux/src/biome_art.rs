@@ -110,6 +110,9 @@ pub fn append_biome_backdrop(
     now_ms: u64,
     reduce_motion: bool,
 ) {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return;
+    }
     let t_ms = if reduce_motion { 0 } else { now_ms };
     let max_dim = width.max(height);
 
@@ -855,6 +858,15 @@ fn append_grid_lines(
     h_color: ColorRgba,
     v_color: ColorRgba,
 ) {
+    if !width.is_finite()
+        || !height.is_finite()
+        || !step.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || step <= 0.0
+    {
+        return;
+    }
     let mut y = 0.0;
     let mut yi = 0usize;
     while y < height {
@@ -885,6 +897,13 @@ pub fn append_biome_frame_texture(
     frame_rect: Rect,
     z_layer: u8,
 ) {
+    if !frame_rect.x.is_finite()
+        || !frame_rect.y.is_finite()
+        || !frame_rect.width.is_finite()
+        || !frame_rect.height.is_finite()
+    {
+        return;
+    }
     let inner = Rect::new(
         frame_rect.x + 2.0,
         frame_rect.y + 2.0,
@@ -895,6 +914,33 @@ pub fn append_biome_frame_texture(
         return;
     }
     match biome_id {
+        "cozy-studio" => {
+            // 12x12px repeating radial pegboard holes (3x3 rgba(0,0,0,87)) inside the panel.
+            let mut y = inner.y + 6.0;
+            let mut row = 0usize;
+            while y + 3.0 <= inner.bottom() {
+                let mut x = inner.x + 6.0;
+                let mut col = 0usize;
+                while x + 3.0 <= inner.right() {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("ftex_studio_{row}_{col}"),
+                            "decoration",
+                            x,
+                            y,
+                            3.0,
+                            3.0,
+                            rgba(0, 0, 0, 87),
+                        )
+                        .with_z_layer(z_layer),
+                    );
+                    x += 12.0;
+                    col += 1;
+                }
+                y += 12.0;
+                row += 1;
+            }
+        }
         "christmas" => {
             let mut y = inner.y + 10.0;
             let mut idx = 0usize;
@@ -1268,6 +1314,7 @@ fn push_led_bank(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z
         (rgb(0xf5, 0x9e, 0x0b), 1_800, 500),
         (rgb(0x4a, 0xde, 0x80), 1_200, 700),
     ];
+    let led_z = z.saturating_add(1);
     for (i, (col, period, del)) in leds.iter().enumerate() {
         let on = step_phase(t_ms, *period, *del, 2) < 0.5;
         let alpha = if on { 255 } else { 64 };
@@ -1284,7 +1331,7 @@ fn push_led_bank(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z
                     rgba(col.r, col.g, col.b, 40),
                     rgba(col.r, col.g, col.b, 0),
                 ],
-                z,
+                led_z,
             ));
         }
         scene.push_quad(
@@ -1297,7 +1344,7 @@ fn push_led_bank(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z
                 6.0,
                 rgba(col.r, col.g, col.b, alpha),
             )
-            .with_z_layer(z),
+            .with_z_layer(led_z),
         );
     }
 }
@@ -1353,6 +1400,7 @@ fn push_pine_garland(
         let b2_on = step_phase(t_ms, 1_300, ((i + 3) as u64) * 310, 2) < 0.5;
         let a1 = if b1_on { 255 } else { 110 };
         let a2 = if b2_on { 255 } else { 110 };
+        let bulb_z = z.saturating_add(1);
         scene.push_quad(
             SceneQuad::new(
                 format!("{id}_b1_{i}"),
@@ -1363,7 +1411,7 @@ fn push_pine_garland(
                 6.0,
                 rgba(c1.r, c1.g, c1.b, a1),
             )
-            .with_z_layer(z),
+            .with_z_layer(bulb_z),
         );
         if sx + 48.0 <= x + width {
             scene.push_quad(
@@ -1376,7 +1424,7 @@ fn push_pine_garland(
                     6.0,
                     rgba(c2.r, c2.g, c2.b, a2),
                 )
-                .with_z_layer(z),
+                .with_z_layer(bulb_z),
             );
         }
     }
@@ -1698,7 +1746,7 @@ fn push_bunting_banner(
                 6.0,
                 rgba(0xfb, 0xbf, 0x24, if on { 255 } else { 110 }),
             )
-            .with_z_layer(z),
+            .with_z_layer(z.saturating_add(1)),
         );
     }
 }
@@ -1951,30 +1999,17 @@ pub fn append_helper_hallway_scene(
 ) {
     let t_ms = if reduce_motion { 0 } else { now_ms };
     let p = room_palette(biome_id);
-    let mut c = PixelCanvas::new(300, 44);
-    c.rect(0, 0, 300, 44, p.bg);
-    c.rect(0, 34, 300, 10, p.floor);
-    c.rect(0, 34, 300, 1, p.hi);
-    c.rect(20, 37, 260, 3, rgba(p.acc.r, p.acc.g, p.acc.b, 71));
-    for cx in [26, 98, 198, 270] {
-        c.rect(cx, 0, 8, 34, p.floor);
-        c.rect(cx + 1, 0, 2, 34, p.hi);
-        c.rect(cx + 12, 10, 3, 5, p.acc);
-        c.rect(cx + 12, 8, 3, 2, p.sub);
-    }
-    c.rect(132, 6, 36, 28, rgba(0, 0, 0, 107));
-    c.rect(132, 6, 36, 2, p.hi);
-    c.rect(132, 6, 2, 28, p.hi);
-    c.rect(166, 6, 2, 28, p.hi);
+    let bg_pixels = helper_hallway_sprite(biome_id);
 
     let z = crate::render_target::Z_MODAL;
     scene.push_sprite(
-        SceneSprite::new("helper_hallway_bg", hallway_rect, 300, 44, c.into_arc()).with_z_layer(z),
+        SceneSprite::new("helper_hallway_bg", hallway_rect, 300, 44, bg_pixels).with_z_layer(z),
     );
 
-    // Soft sconce glow halos on the 3 visible hallway wall sconces.
+    // Soft sconce glow halos above the hallway backdrop sprite (`z + 1`).
+    let glow_z = z.saturating_add(1);
     let pulse = 0.85 + 0.15 * step_phase(t_ms, 600, 0, 3);
-    for (i, cx) in [39.5f64, 111.5, 211.5].iter().enumerate() {
+    for (i, cx) in [39.5f64, 111.5, 211.5, 283.5].iter().enumerate() {
         let gx = hallway_rect.x + (*cx / 300.0) * hallway_rect.width;
         let gy = hallway_rect.y + (11.0 / 44.0) * hallway_rect.height;
         scene.push_glow(SceneGlow::new(
@@ -1983,11 +2018,11 @@ pub fn append_helper_hallway_scene(
             gy,
             18.0,
             [
-                rgba(p.acc.r, p.acc.g, p.acc.b, (100.0 * pulse) as u8),
-                rgba(p.acc.r, p.acc.g, p.acc.b, (35.0 * pulse) as u8),
+                rgba(p.acc.r, p.acc.g, p.acc.b, (115.0 * pulse) as u8),
+                rgba(p.acc.r, p.acc.g, p.acc.b, (42.0 * pulse) as u8),
                 rgba(p.acc.r, p.acc.g, p.acc.b, 0),
             ],
-            z,
+            glow_z,
         ));
     }
 }
@@ -2000,35 +2035,66 @@ pub fn append_dressing_room_scene(
     room_rect: Rect,
     z_layer: u8,
 ) {
-    let p = room_palette(biome_id);
-    let mut c = PixelCanvas::new(220, 40);
-    c.rect(0, 0, 220, 40, p.bg);
-    // Stepped trapezoidal spotlight beam (94..126 at y=0 widening to 76..144 at y=32).
-    for row in 0..32i32 {
-        let frac = f64::from(row) / 32.0;
-        let left = (94.0 - 18.0 * frac).round() as i32;
-        let right = (126.0 + 18.0 * frac).round() as i32;
-        c.rect(left, row, right - left, 1, rgba(p.acc.r, p.acc.g, p.acc.b, 36));
-    }
-    // Mirror on left.
-    c.rect(18, 6, 22, 24, p.floor);
-    c.rect(20, 8, 18, 20, rgba(p.sub.r, p.sub.g, p.sub.b, 56));
-    c.rect(22, 10, 4, 2, rgba(255, 255, 255, 115));
-    // Wardrobe rack on right.
-    c.rect(178, 8, 24, 2, p.hi);
-    c.rect(182, 10, 2, 20, p.floor);
-    c.rect(196, 10, 2, 20, p.floor);
-    c.rect(186, 12, 6, 4, rgba(p.acc.r, p.acc.g, p.acc.b, 178));
-    // Floor & pedestal.
-    c.rect(0, 30, 220, 10, p.floor);
-    c.rect(0, 30, 220, 1, p.hi);
-    c.rect(82, 27, 56, 5, p.hi);
-    c.rect(86, 25, 48, 2, p.acc);
-
+    let pixels = dressing_room_sprite(biome_id);
     scene.push_sprite(
-        SceneSprite::new("buddy_dressing_room", room_rect, 220, 40, c.into_arc())
-            .with_z_layer(z_layer),
+        SceneSprite::new("buddy_dressing_room", room_rect, 220, 40, pixels).with_z_layer(z_layer),
     );
+}
+
+fn helper_hallway_sprite(biome_id: &str) -> Arc<Vec<u8>> {
+    static HALLWAYS: OnceLock<[Arc<Vec<u8>>; 10]> = OnceLock::new();
+    let table = HALLWAYS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let p = room_palette(ALL_BIOME_IDS[i]);
+            let mut c = PixelCanvas::new(300, 44);
+            c.rect(0, 0, 300, 44, p.bg);
+            c.rect(0, 34, 300, 10, p.floor);
+            c.rect(0, 34, 300, 1, p.hi);
+            c.rect(20, 37, 260, 3, rgba(p.acc.r, p.acc.g, p.acc.b, 71));
+            for cx in [26, 98, 198, 270] {
+                c.rect(cx, 0, 8, 34, p.floor);
+                c.rect(cx + 1, 0, 2, 34, p.hi);
+                c.rect(cx + 12, 10, 3, 5, p.acc);
+                c.rect(cx + 12, 8, 3, 2, p.sub);
+            }
+            c.rect(132, 6, 36, 28, rgba(0, 0, 0, 107));
+            c.rect(132, 6, 36, 2, p.hi);
+            c.rect(132, 6, 2, 28, p.hi);
+            c.rect(166, 6, 2, 28, p.hi);
+            c.into_arc()
+        })
+    });
+    Arc::clone(&table[biome_slot_index(biome_id)])
+}
+
+fn dressing_room_sprite(biome_id: &str) -> Arc<Vec<u8>> {
+    static DRESSING: OnceLock<[Arc<Vec<u8>>; 10]> = OnceLock::new();
+    let table = DRESSING.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let p = room_palette(ALL_BIOME_IDS[i]);
+            let mut c = PixelCanvas::new(220, 40);
+            c.rect(0, 0, 220, 40, p.bg);
+            for row in 0..32i32 {
+                let frac = f64::from(row) / 32.0;
+                let left = (94.0 - 18.0 * frac).round() as i32;
+                let right = (126.0 + 18.0 * frac).round() as i32;
+                c.rect(left, row, right - left, 1, rgba(p.acc.r, p.acc.g, p.acc.b, 36));
+            }
+            c.rect(18, 6, 22, 24, p.floor);
+            c.rect(20, 8, 18, 20, rgba(p.sub.r, p.sub.g, p.sub.b, 56));
+            c.rect(22, 10, 4, 2, rgba(255, 255, 255, 115));
+            c.rect(178, 8, 24, 2, p.hi);
+            c.rect(182, 10, 2, 20, p.floor);
+            c.rect(196, 10, 2, 20, p.floor);
+            c.rect(186, 12, 6, 4, rgba(p.acc.r, p.acc.g, p.acc.b, 178));
+            c.rect(0, 30, 220, 10, p.floor);
+            c.rect(0, 30, 220, 1, p.hi);
+            c.rect(82, 27, 56, 5, p.hi);
+            c.rect(86, 25, 48, 2, p.acc);
+            c.into_arc()
+        })
+    });
+    Arc::clone(&table[biome_slot_index(biome_id)])
 }
 
 // =========================================================================

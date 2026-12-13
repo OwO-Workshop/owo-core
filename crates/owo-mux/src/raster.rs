@@ -266,10 +266,11 @@ fn draw_quad(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, quad: &SceneQ
 
     // 5. Border.
     let mut bw = 0i32;
+    let max_bw = (x1 - x0).max(y1 - y0).max(0);
     if quad.border_width > 0.0 && quad.border_width.is_finite() {
         if let Some(bc) = quad.border_color {
             if bc.a > 0 {
-                bw = ((quad.border_width * scale).round() as i32).max(1);
+                bw = ((quad.border_width * scale).round() as i32).clamp(1, max_bw.max(1));
                 if r_px > 0 {
                     stroke_rounded_rect_border(buf, phys_w, (x0, y0, x1, y1), r_px, bw, bc);
                 } else {
@@ -280,10 +281,10 @@ fn draw_quad(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, quad: &SceneQ
     }
 
     // 6. Inset top-left highlight & bottom-right shadow bevels (inside the border).
-    let ix0 = x0 + bw;
-    let iy0 = y0 + bw;
-    let ix1 = x1 - bw;
-    let iy1 = y1 - bw;
+    let ix0 = x0.saturating_add(bw);
+    let iy0 = y0.saturating_add(bw);
+    let ix1 = x1.saturating_sub(bw);
+    let iy1 = y1.saturating_sub(bw);
     if ix1 > ix0 && iy1 > iy0 {
         let bevel_px = ((2.0 * scale).round() as i32).max(1);
         let bx = bevel_px.min((ix1 - ix0) / 2);
@@ -456,6 +457,9 @@ fn draw_glow_software(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, glow
     let cx = glow.x * scale;
     let cy = glow.y * scale;
     let rad = glow.radius * scale;
+    if !cx.is_finite() || !cy.is_finite() || !rad.is_finite() || rad <= 0.0 {
+        return;
+    }
     let x0 = ((cx - rad).floor() as i64).clamp(0, i64::from(phys_w)) as i32;
     let y0 = ((cy - rad).floor() as i64).clamp(0, i64::from(phys_h)) as i32;
     let x1 = ((cx + rad).ceil() as i64).clamp(0, i64::from(phys_w)) as i32;
@@ -984,7 +988,13 @@ mod macos_text {
         z_layer: u8,
     ) -> Result<(), RenderError> {
         let assets = global_font_assets()?;
-        let stride = (phys_w as usize) * 4;
+        let stride = (phys_w as usize).saturating_mul(4);
+        let required = stride.saturating_mul(phys_h as usize);
+        if rgba.len() < required {
+            return Err(RenderError::CommandExecution(
+                "glow RGBA buffer smaller than physical dimensions".into(),
+            ));
+        }
         // SAFETY: `rgba` is a valid mutable slice of `phys_w * phys_h * 4` bytes alive for
         // the lifetime of `ctx`, and `rgb_space` is a valid DeviceRGB color space.
         let ctx_ptr = unsafe {

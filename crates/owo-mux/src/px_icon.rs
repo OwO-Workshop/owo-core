@@ -263,7 +263,7 @@ impl BuddyHat {
             "wizard" => Self::Wizard,
             "santa" | "christmas" => Self::Santa,
             "scuba" | "deep-ocean" => Self::Scuba,
-            "witch" => Self::Witch,
+            "witch" | "halloween" => Self::Witch,
             "cap" => Self::Cap,
             "headphones" => Self::Headphones,
             "tophat" => Self::Tophat,
@@ -428,9 +428,15 @@ impl PixelCanvas {
 
     pub(crate) fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: ColorRgba) {
         self.rect(x, y, w, 1, color);
-        self.rect(x, y + h - 1, w, 1, color);
-        self.rect(x, y, 1, h, color);
-        self.rect(x + w - 1, y, 1, h, color);
+        if h > 1 {
+            self.rect(x, y + h - 1, w, 1, color);
+        }
+        if h > 2 {
+            self.rect(x, y + 1, 1, h - 2, color);
+            if w > 1 {
+                self.rect(x + w - 1, y + 1, 1, h - 2, color);
+            }
+        }
     }
 
     pub(crate) fn into_arc(self) -> Arc<Vec<u8>> {

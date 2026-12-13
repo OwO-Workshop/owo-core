@@ -1160,10 +1160,12 @@ impl BuddyCatalog {
                     .join("sheet.png");
                 if let Ok(bytes) = fs::read(&candidate) {
                     if let Ok((w, h, rgba)) = decode_png_rgba(&bytes) {
-                        if let Ok(sheet) =
-                            AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba)
-                        {
-                            return Some(sheet);
+                        if w == 512 && h == 256 {
+                            if let Ok(sheet) =
+                                AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba)
+                            {
+                                return Some(sheet);
+                            }
                         }
                     }
                 }

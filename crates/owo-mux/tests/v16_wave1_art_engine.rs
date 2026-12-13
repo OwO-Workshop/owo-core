@@ -6,9 +6,9 @@ use std::error::Error;
 use owo_mux::DisplayMode;
 use owo_mux::atlas_cache::{ALL_BUDDIES, BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
 use owo_mux::biome_art::{
-    ALL_BIOME_IDS, PrimaryFrameRects, append_biome_backdrop, append_dressing_room_scene,
-    append_habitat_room_scene, append_helper_hallway_scene, append_modal_ornaments,
-    append_primary_frame_ornaments,
+    ALL_BIOME_IDS, PrimaryFrameRects, append_biome_backdrop, append_biome_frame_texture,
+    append_dressing_room_scene, append_habitat_room_scene, append_helper_hallway_scene,
+    append_modal_ornaments, append_primary_frame_ornaments,
 };
 use owo_mux::palette::{PaletteKind, PaletteRegistry};
 use owo_mux::px_icon::{
@@ -623,17 +623,113 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
     assert!(frame.has_non_empty_pixels());
     assert!(count_distinct_colors(&frame.rgba_pixels) >= 5);
 
-    // Corrupt on-disk override must fail closed to embedded sheet without panicking.
-    let tmp = std::env::temp_dir().join("owo_wave1_corrupt_buddy_test");
+    // Corrupt on-disk override and wrong-dimension valid PNG must fail closed to embedded sheet.
+    let tmp = std::env::temp_dir().join(format!(
+        "owo_wave1_corrupt_buddy_test_{}",
+        std::process::id()
+    ));
     let neko_dir = tmp.join("buddy").join("global").join("buddies").join("neko");
     std::fs::create_dir_all(&neko_dir)?;
     std::fs::write(neko_dir.join("sheet.png"), b"not-a-valid-png")?;
+    // Also write a valid 16x8 PNG (wrong dimensions for 512x256 buddy sheet) for pincer.
+    let pincer_dir = tmp.join("buddy").join("global").join("buddies").join("pincer");
+    std::fs::create_dir_all(&pincer_dir)?;
+    let tiny_png = owo_mux::headless::encode_rgba_png(16, 8, &vec![255u8; 16 * 8 * 4])?;
+    std::fs::write(pincer_dir.join("sheet.png"), tiny_png)?;
+
     let fallback_catalog = BuddyCatalog::load_from_dir(Some(&tmp));
     let fallback_frame = fallback_catalog
         .frame_rgba("neko", BuddyPose::Typing, 0)
         .ok_or("expected fallback embedded frame for corrupt on-disk sheet")?;
     assert_eq!(fallback_frame.len(), 64 * 64 * 4);
+    let pincer_frame = fallback_catalog
+        .frame_rgba("pincer", BuddyPose::Typing, 0)
+        .ok_or("expected fallback embedded frame for wrong-size on-disk sheet")?;
+    assert_eq!(pincer_frame.len(), 64 * 64 * 4);
     let _ = std::fs::remove_dir_all(&tmp);
+
+    Ok(())
+}
+
+#[test]
+fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_textures()
+-> Result<(), Box<dyn Error>> {
+    let mut target = SceneRasterTarget::new()?;
+
+    // 1. Helper hallway sconce glows sit ABOVE the hallway backdrop sprite (not occluded!).
+    let mut hallway_scene = RenderScene::new(
+        320,
+        80,
+        1.0,
+        ColorRgba::rgb(10, 10, 10),
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let hallway_rect = Rect::new(10.0, 10.0, 300.0, 44.0);
+    append_helper_hallway_scene(&mut hallway_scene, "ancient-temple", hallway_rect, 0, true);
+    let rendered = target.render_frame(&hallway_scene)?;
+    // Pixel right next to sconce #0 at x=10+45=55, y=10+11=21 should be brightened by the glow
+    // vs unlit far-left wall at x=10+10=20, y=10+11=21.
+    let lit = rendered.pixel_at(55, 21).ok_or("missing lit sconce pixel")?;
+    let dark = rendered.pixel_at(20, 21).ok_or("missing dark wall pixel")?;
+    assert!(
+        lit.r > dark.r + 15,
+        "helper hallway sconce glow must sit above hallway_bg: lit={lit:?}, dark={dark:?}"
+    );
+
+    // 2. Extreme finite border_width + bevel must never overflow in debug builds.
+    let mut extreme = RenderScene::new(
+        100,
+        100,
+        1.0,
+        ColorRgba::rgb(0, 0, 0),
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    extreme.push_quad(
+        SceneQuad::new(
+            "huge_border",
+            "panel",
+            10.0,
+            10.0,
+            40.0,
+            40.0,
+            ColorRgba::rgb(20, 20, 20),
+        )
+        .with_border(ColorRgba::rgb(200, 100, 50), 1e12)
+        .with_bevel(
+            Some(ColorRgba::rgba(255, 255, 255, 50)),
+            Some(ColorRgba::rgba(0, 0, 0, 120)),
+        ),
+    );
+    let _ = target.render_frame(&extreme)?;
+
+    // 3. Non-finite dimensions must safely early-return instead of looping forever.
+    append_biome_backdrop(&mut extreme, "ancient-temple", f64::INFINITY, 500.0, 0, false);
+    append_biome_backdrop(&mut extreme, "space", f64::NAN, 500.0, 0, false);
+    append_biome_frame_texture(
+        &mut extreme,
+        "cozy-studio",
+        Rect::new(0.0, 0.0, f64::INFINITY, 100.0),
+        Z_PANEL,
+    );
+
+    // 4. All 4 textured biomes emit interior texture geometry in append_biome_frame_texture.
+    for biome_id in ["christmas", "cozy-studio", "sakura-shrine", "enchanted-forest"] {
+        let mut s = RenderScene::new(
+            120,
+            120,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_biome_frame_texture(&mut s, biome_id, Rect::new(0.0, 0.0, 100.0, 100.0), Z_PANEL);
+        assert!(
+            !s.quads.is_empty(),
+            "expected interior frame texture quads for biome '{biome_id}'"
+        );
+    }
 
     Ok(())
 }
