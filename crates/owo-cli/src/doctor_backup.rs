@@ -12,11 +12,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use owo_ctl::{is_valid_service_id, resolve_socket_path, validate_socket_path};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::lifecycle::{
-    DB_VERSIONS_FILENAME, DbVersionRecord, atomic_restore_db_from_snapshot, read_db_versions_file,
-    read_sqlite_header_user_version, write_db_versions_file,
+    atomic_restore_db_from_snapshot, read_db_versions_file, read_sqlite_header_user_version,
+    write_db_versions_file, DbVersionRecord, DB_VERSIONS_FILENAME,
 };
 use crate::rpc_client::RpcError;
 use crate::{
@@ -72,9 +72,21 @@ pub struct ComponentManifest {
     pub service_id: String,
     pub version: String,
     pub manifest_path: PathBuf,
+    pub executable_rel: Option<String>,
+    pub launch_bin_rel: Option<String>,
+    pub launch_executable_rel: Option<String>,
+    pub bundle_name: Option<String>,
     pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
     pub doctor_bin_rel: Option<String>,
     pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
+}
+
+/// Options controlling [`run_doctor_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    pub fix: bool,
+    pub strict: bool,
+    pub prefix: Option<PathBuf>,
 }
 
 /// Resolved component SQLite database discovered dynamically from `storage.sqlite_dbs[]`.
@@ -104,8 +116,10 @@ pub struct DoctorCheckResult {
 pub struct DoctorReport {
     pub ok: bool,
     pub fix_mode: bool,
+    pub strict_mode: bool,
     pub components_scanned: usize,
     pub fixed_count: usize,
+    pub warn_count: usize,
     pub failed_count: usize,
     pub checks: Vec<DoctorCheckResult>,
 }
@@ -130,8 +144,10 @@ impl DoctorReport {
         json!({
             "ok": self.ok,
             "fix_mode": self.fix_mode,
+            "strict_mode": self.strict_mode,
             "components_scanned": self.components_scanned,
             "fixed_count": self.fixed_count,
+            "warn_count": self.warn_count,
             "failed_count": self.failed_count,
             "checks": checks,
         })
@@ -199,6 +215,15 @@ pub fn resolve_component_data_dir(owo_home: &Path, service_id: &str) -> Result<P
         "buddy" => {
             let canonical = owo_home.join("buddy");
             let alt = owo_home.join("products").join("buddy");
+            if check_not_symlink(&canonical)?.is_none() && check_not_symlink(&alt)?.is_some() {
+                alt
+            } else {
+                canonical
+            }
+        }
+        "auth" => {
+            let canonical = owo_home.join("products").join("authd");
+            let alt = owo_home.join("products").join("auth");
             if check_not_symlink(&canonical)?.is_none() && check_not_symlink(&alt)?.is_some() {
                 alt
             } else {
@@ -279,8 +304,32 @@ pub fn discover_component_dbs(owo_home: &Path) -> Result<Vec<DiscoveredComponent
 
 /// Validates (and with `fix = true`, repairs) `$OWO_HOME` layout, `0700`/`0600` permissions,
 /// `owod.sock`, discovered SQLite DB headers, and component manifest `doctor` probes.
-pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<DoctorReport, RpcError> {
+pub fn run_doctor(
+    owo_home: &Path,
+    socket_path: &Path,
+    fix: bool,
+) -> Result<DoctorReport, RpcError> {
+    run_doctor_with_options(
+        owo_home,
+        socket_path,
+        DoctorOptions {
+            fix,
+            strict: false,
+            prefix: None,
+        },
+    )
+}
+
+/// Runs [`run_doctor`] with explicit `--fix`, `--strict`, and install-prefix resolution options.
+pub fn run_doctor_with_options(
+    owo_home: &Path,
+    socket_path: &Path,
+    options: DoctorOptions,
+) -> Result<DoctorReport, RpcError> {
     reject_traversal(owo_home, "OWO_HOME")?;
+    let fix = options.fix;
+    let strict = options.strict;
+    let install_prefix = resolve_install_prefix(owo_home, options.prefix.as_deref())?;
     let mut checks = Vec::new();
 
     // 1. Validate root and canonical layout directories (0700, zero intermediate or leaf symlinks).
@@ -305,7 +354,10 @@ pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<Doct
                 status: "failed".to_owned(),
                 target: Some(comp_dir.display().to_string()),
                 message: format!("components directory symlink rejected: {err}"),
-                fix_hint: Some("Replace symlink components under $OWO_HOME with real 0700 directories".to_owned()),
+                fix_hint: Some(
+                    "Replace symlink components under $OWO_HOME with real 0700 directories"
+                        .to_owned(),
+                ),
             });
         }
         Ok(()) => {
@@ -317,7 +369,9 @@ pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<Doct
                             status: "failed".to_owned(),
                             target: Some(comp_dir.display().to_string()),
                             message: format!("failed to scan component manifests: {err}"),
-                            fix_hint: Some("Verify read permissions on global/components".to_owned()),
+                            fix_hint: Some(
+                                "Verify read permissions on global/components".to_owned(),
+                            ),
                         });
                     }
                     Ok(files) => {
@@ -337,6 +391,7 @@ pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<Doct
                                     });
                                     run_component_checks(
                                         owo_home,
+                                        &install_prefix,
                                         socket_path,
                                         &manifest,
                                         fix,
@@ -396,10 +451,8 @@ pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<Doct
                     Ok(db_paths) => {
                         for db_path in db_paths {
                             if checked_dbs.insert(db_path.clone()) {
-                                let name = db_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("db");
+                                let name =
+                                    db_path.file_name().and_then(|n| n.to_str()).unwrap_or("db");
                                 check_or_fix_sqlite_db(
                                     &format!("global.db.{name}"),
                                     owo_home,
@@ -416,13 +469,16 @@ pub fn run_doctor(owo_home: &Path, socket_path: &Path, fix: bool) -> Result<Doct
     }
 
     let fixed_count = checks.iter().filter(|c| c.status == "fixed").count();
+    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
     let failed_count = checks.iter().filter(|c| c.status == "failed").count();
 
     Ok(DoctorReport {
-        ok: failed_count == 0,
+        ok: failed_count == 0 && (!strict || warn_count == 0),
         fix_mode: fix,
+        strict_mode: strict,
         components_scanned,
         fixed_count,
+        warn_count,
         failed_count,
         checks,
     })
@@ -659,25 +715,43 @@ pub fn execute_restore(owo_home: &Path, from_dir: &Path) -> Result<RestoreReport
     })
 }
 
-/// CLI entrypoint for `owo doctor [--fix]`.
+/// CLI entrypoint for `owo doctor [--fix] [--strict]`.
 pub fn run_doctor_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), RpcError> {
-    let fix = match args {
-        [] => false,
-        [flag] if flag == "--fix" => true,
-        _ => {
-            return Err(RpcError::InvalidArgument(
-                "usage: owo doctor [--fix]".to_owned(),
-            ));
+    let mut fix = false;
+    let mut strict = false;
+    for arg in args {
+        match arg.as_str() {
+            "--fix" if !fix => fix = true,
+            "--strict" if !strict => strict = true,
+            _ => {
+                return Err(RpcError::InvalidArgument(
+                    "usage: owo doctor [--fix] [--strict]".to_owned(),
+                ));
+            }
         }
-    };
+    }
     let owo_home = resolve_owo_home()?;
     let socket_path = resolve_socket_path()?;
-    let report = run_doctor(&owo_home, &socket_path, fix)?;
+    let report = run_doctor_with_options(
+        &owo_home,
+        &socket_path,
+        DoctorOptions {
+            fix,
+            strict,
+            prefix: None,
+        },
+    )?;
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
+        if report.failed_count > 0 {
+            return Err(RpcError::Protocol(format!(
+                "owo doctor found {} failing check(s); rerun with `owo doctor --fix`",
+                report.failed_count
+            )));
+        }
         return Err(RpcError::Protocol(format!(
-            "owo doctor found {} failing check(s); rerun with `owo doctor --fix`",
-            report.failed_count
+            "owo doctor --strict failed with {} warning(s)",
+            report.warn_count
         )));
     }
     Ok(())
@@ -814,12 +888,60 @@ fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
         })?
         .to_owned();
 
-    if !obj.get("launch").is_some_and(Value::is_object) {
-        return Err(RpcError::InvalidArgument(format!(
-            "component manifest '{}' missing object 'launch'",
-            path.display()
-        )));
-    }
+    let launch_obj = obj
+        .get("launch")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RpcError::InvalidArgument(format!(
+                "component manifest '{}' missing object 'launch'",
+                path.display()
+            ))
+        })?;
+
+    let executable_rel = match obj.get("executable_rel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let _ = validate_safe_rel_path(s, "executable_rel")?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'executable_rel' must be a string",
+                path.display()
+            )));
+        }
+    };
+    let launch_bin_rel = match launch_obj.get("bin_rel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let _ = validate_safe_rel_path(s, "launch.bin_rel")?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.bin_rel' must be a string",
+                path.display()
+            )));
+        }
+    };
+    let launch_executable_rel = match launch_obj.get("executable_rel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let _ = validate_safe_rel_path(s, "launch.executable_rel")?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.executable_rel' must be a string",
+                path.display()
+            )));
+        }
+    };
+    let bundle_name = obj
+        .get("bundle_name")
+        .or_else(|| launch_obj.get("bundle_name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
 
     let sqlite_dbs = parse_storage_sqlite_dbs(&obj, path)?;
     let (doctor_bin_rel, doctor_checks) = parse_doctor_section(&obj, path)?;
@@ -828,6 +950,10 @@ fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
         service_id,
         version,
         manifest_path: path.to_path_buf(),
+        executable_rel,
+        launch_bin_rel,
+        launch_executable_rel,
+        bundle_name,
         sqlite_dbs,
         doctor_bin_rel,
         doctor_checks,
@@ -871,26 +997,20 @@ fn parse_storage_sqlite_dbs(
                 path.display()
             )));
         };
-        let name = rec
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                RpcError::InvalidArgument(format!(
-                    "manifest '{}' storage.sqlite_dbs entry missing 'name'",
-                    path.display()
-                ))
-            })?;
+        let name = rec.get("name").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::InvalidArgument(format!(
+                "manifest '{}' storage.sqlite_dbs entry missing 'name'",
+                path.display()
+            ))
+        })?;
         let _ = validate_safe_filename(name, "storage.sqlite_dbs[].name")?;
 
-        let rel_path = rec
-            .get("rel_path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                RpcError::InvalidArgument(format!(
-                    "manifest '{}' storage.sqlite_dbs entry missing 'rel_path'",
-                    path.display()
-                ))
-            })?;
+        let rel_path = rec.get("rel_path").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::InvalidArgument(format!(
+                "manifest '{}' storage.sqlite_dbs entry missing 'rel_path'",
+                path.display()
+            ))
+        })?;
         let _ = validate_safe_rel_path(rel_path, "storage.sqlite_dbs[].rel_path")?;
 
         let schema_v64 = rec
@@ -1186,7 +1306,9 @@ fn check_or_fix_socket(
             status: "failed".to_owned(),
             target: Some(socket_path.display().to_string()),
             message: format!("invalid socket path: {err}"),
-            fix_hint: Some("Ensure OWO_HOME or OWO_CTL_SOCK keeps owod.sock <= 103 bytes".to_owned()),
+            fix_hint: Some(
+                "Ensure OWO_HOME or OWO_CTL_SOCK keeps owod.sock <= 103 bytes".to_owned(),
+            ),
         });
         return;
     }
@@ -1230,7 +1352,9 @@ fn check_or_fix_socket(
                     status: "failed".to_owned(),
                     target: Some(socket_path.display().to_string()),
                     message: "owod.sock exists but is not a Unix domain socket".to_owned(),
-                    fix_hint: Some("Remove non-socket file at owod.sock and restart owod".to_owned()),
+                    fix_hint: Some(
+                        "Remove non-socket file at owod.sock and restart owod".to_owned(),
+                    ),
                 });
                 return;
             }
@@ -1274,7 +1398,9 @@ fn check_or_fix_socket(
                     status: "failed".to_owned(),
                     target: Some(socket_path.display().to_string()),
                     message: format!("owod.sock mode is {mode:04o}, expected 0600"),
-                    fix_hint: Some("Restart owod to recreate owod.sock with 0600 permissions".to_owned()),
+                    fix_hint: Some(
+                        "Restart owod to recreate owod.sock with 0600 permissions".to_owned(),
+                    ),
                 });
                 return;
             }
@@ -1301,7 +1427,9 @@ fn check_or_fix_socket(
                                 status: "failed".to_owned(),
                                 target: Some(socket_path.display().to_string()),
                                 message: format!("failed to remove stale socket: {rm_err}"),
-                                fix_hint: Some("Remove stale owod.sock manually and restart owod".to_owned()),
+                                fix_hint: Some(
+                                    "Remove stale owod.sock manually and restart owod".to_owned(),
+                                ),
                             }),
                         }
                     } else {
@@ -1310,7 +1438,9 @@ fn check_or_fix_socket(
                             status: "failed".to_owned(),
                             target: Some(socket_path.display().to_string()),
                             message: "owod.sock is stale (connection refused)".to_owned(),
-                            fix_hint: Some("Run `owo doctor --fix` to remove stale socket".to_owned()),
+                            fix_hint: Some(
+                                "Run `owo doctor --fix` to remove stale socket".to_owned(),
+                            ),
                         });
                     }
                 }
@@ -1326,8 +1456,68 @@ fn check_or_fix_socket(
     }
 }
 
+/// Resolves the active install prefix for prefix-relative `path_exists` probes (`libexec/*`, `bin/*`).
+fn resolve_install_prefix(
+    owo_home: &Path,
+    explicit_prefix: Option<&Path>,
+) -> Result<PathBuf, RpcError> {
+    if let Some(prefix) = explicit_prefix {
+        reject_traversal(prefix, "OWO_PREFIX")?;
+        return Ok(prefix.to_path_buf());
+    }
+    if let Some(env_prefix) = std::env::var_os("OWO_PREFIX").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_prefix);
+        reject_traversal(&path, "OWO_PREFIX")?;
+        return Ok(path);
+    }
+    let releases_dir = owo_home.join("global").join("releases");
+    let current_link = releases_dir.join("current");
+    if let Ok(meta) = fs::symlink_metadata(&current_link) {
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = fs::read_link(&current_link) {
+                let candidate = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    releases_dir.join(link_target)
+                };
+                if reject_traversal(&candidate, "releases/current").is_ok() && candidate.is_dir() {
+                    return Ok(candidate);
+                }
+            }
+        } else if meta.is_dir() {
+            return Ok(current_link);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let is_bin_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, "bin" | "libexec"));
+            if is_bin_dir {
+                if let Some(prefix) = parent.parent() {
+                    return Ok(prefix.to_path_buf());
+                }
+            }
+            return Ok(parent.to_path_buf());
+        }
+    }
+    Ok(current_link)
+}
+
+fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> bool {
+    rel.starts_with("libexec/")
+        || rel.starts_with("bin/")
+        || rel.starts_with("share/")
+        || rel.starts_with("Applications/")
+        || manifest.executable_rel.as_deref() == Some(rel)
+        || manifest.launch_bin_rel.as_deref() == Some(rel)
+        || manifest.launch_executable_rel.as_deref() == Some(rel)
+}
+
 fn run_component_checks(
     owo_home: &Path,
+    install_prefix: &Path,
     socket_path: &Path,
     manifest: &ComponentManifest,
     fix: bool,
@@ -1357,7 +1547,9 @@ fn run_component_checks(
                 status: "failed".to_owned(),
                 target: Some(db_path.display().to_string()),
                 message: format!("component database symlink refused: {err}"),
-                fix_hint: Some("Replace symlinked path with a real 0700 dir / 0600 SQLite file".to_owned()),
+                fix_hint: Some(
+                    "Replace symlinked path with a real 0700 dir / 0600 SQLite file".to_owned(),
+                ),
             });
             continue;
         }
@@ -1391,8 +1583,12 @@ fn run_component_checks(
                     });
                     continue;
                 };
-                let target = base_dir.join(rel);
-                if let Err(err) = check_no_symlink_components_under(owo_home, &target) {
+                let (check_root, target) = if is_prefix_relative_probe_target(manifest, rel) {
+                    (install_prefix, install_prefix.join(rel))
+                } else {
+                    (owo_home, base_dir.join(rel))
+                };
+                if let Err(err) = check_no_symlink_components_under(check_root, &target) {
                     checks.push(DoctorCheckResult {
                         id: check_id,
                         status: "failed".to_owned(),
@@ -1711,14 +1907,16 @@ fn read_backup_manifest(manifest_path: &Path) -> Result<Vec<BackupDbRecord>, Rpc
             MAX_ARCHIVE_REL_PATH_BYTES,
             "backup archive_rel_path",
         )?;
-        let user_version_u64 = rec
-            .get("user_version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                RpcError::Protocol("backup entry missing integer 'user_version'".to_owned())
-            })?;
+        let user_version_u64 =
+            rec.get("user_version")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    RpcError::Protocol("backup entry missing integer 'user_version'".to_owned())
+                })?;
         let user_version = u32::try_from(user_version_u64).map_err(|_| {
-            RpcError::Protocol(format!("backup user_version {user_version_u64} exceeds u32"))
+            RpcError::Protocol(format!(
+                "backup user_version {user_version_u64} exceeds u32"
+            ))
         })?;
         let size_bytes = rec.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
         out.push(BackupDbRecord {

@@ -29,6 +29,18 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Validate v2 schemas & workspace owo-component.json manifests
+        run: python3 scripts/validate-schemas.py
+
+      - name: Validate OwO Mux .app bundle layout
+        run: bash scripts/package-mux-app.sh --check
+
+      - name: Run owo-mux micro-benchmark smoke test
+        run: cargo bench -p owo-mux --locked --bench buddy_sprites_bench -- --test
+
+      - name: Build owod binary for multi-process soak
+        run: cargo build --locked -p owod --bin owod
+
       - name: Run headless dual-capture chord->jump & standalone Pad E2E
         run: cargo test -p owo-mux --locked --test e2e_dual_surface -- --nocapture
 

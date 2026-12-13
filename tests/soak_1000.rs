@@ -6,26 +6,31 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use owo_buddyd::{BUDDY_DB_FILENAME, BuddyDb, BuddyService, BuddyServiceConfig, create_minigame};
-use owo_ctl::{Clock, CaptureRequest, ConfigSetEntry, ShmRegion};
-use owo_hw_broker::{
-    DEFAULT_PSRAM_BUDGET_BYTES, HwBroker, HwBrokerConfig, LeaseAcquireParams,
+use owo_buddyd::{create_minigame, BuddyDb, BuddyService, BuddyServiceConfig, BUDDY_DB_FILENAME};
+use owo_ctl::{
+    AbilityManifest, CaptureRequest, ClientIdentity, Clock, ConfigSetEntry, CtlClient, Envelope,
+    HelloParams, PeerRole, RegisterParams, ShmRegion, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use owo_mux::DisplayMode;
+use owo_hw_broker::{HwBroker, HwBrokerConfig, LeaseAcquireParams, DEFAULT_PSRAM_BUDGET_BYTES};
 use owo_mux::audio_queue::MockAudioBackend;
-use owo_mux::render_target::{DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MetalOffscreenTarget};
+use owo_mux::render_target::{MetalOffscreenTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::slot_canvas::{CanvasQuadSpec, ShmSlotFrame};
+use owo_mux::DisplayMode;
 use owo_packs::png_crc32;
 use owod::config_store::{ConfigStore, ConfigWriteRequest};
 use owod::db_migrations::wal_checkpoint_truncate;
 use owod::log_store::{LogEmitInput, LogKind, LogStore, LogStoreConfig};
-use serde_json::{Map, json};
+use serde_json::{json, Map};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -34,6 +39,9 @@ const MAX_RSS_GROWTH_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_OPEN_FD_DELTA: isize = 2;
 
 static SOAK_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Serializes tests inside `soak_1000` so process-wide RSS and `/dev/fd` leak checks
+/// never cross-contaminate across concurrent test threads.
+static SOAK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     path: PathBuf,
@@ -152,7 +160,11 @@ fn make_valid_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
     ihdr[8] = 8;
     ihdr[9] = 6;
     push_png_chunk(&mut out, *b"IHDR", &ihdr);
-    push_png_chunk(&mut out, *b"IDAT", &[0x78, 0x9C, 0x63, seed, 0, 0, 0, 2, 0, 1]);
+    push_png_chunk(
+        &mut out,
+        *b"IDAT",
+        &[0x78, 0x9C, 0x63, seed, 0, 0, 0, 2, 0, 1],
+    );
     push_png_chunk(&mut out, *b"IEND", &[]);
     out
 }
@@ -181,6 +193,9 @@ fn seed_buddy_pack(buddy_root: &Path, seed_byte: u8) -> TestResult {
 
 #[test]
 fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult {
+    let _guard = SOAK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let tmp = TempDir::new("1000")?;
     let buddy_root = tmp.path().join("buddy");
     let db_dir = tmp.path().join("db");
@@ -203,8 +218,10 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
         LogStoreConfig::new(db_dir.join("owo-log.db")),
         Arc::clone(&clock_dyn),
     )?;
-    let (mut buddy_svc, _) =
-        BuddyService::new_manual(BuddyServiceConfig::new(buddy_root.clone()), Arc::clone(&clock_dyn))?;
+    let (mut buddy_svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root.clone()),
+        Arc::clone(&clock_dyn),
+    )?;
     let mut hw_broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
@@ -450,5 +467,437 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
         fd_delta <= MAX_OPEN_FD_DELTA,
         "open FDs leaked by {fd_delta} across {SOAK_CYCLES} cycles (baseline={baseline_fds}, end={end_fds})"
     );
+    Ok(())
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn kill_and_wait(&mut self) -> io::Result<()> {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait()?;
+        }
+        Ok(())
+    }
+
+    fn wait_exit_within(&mut self, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+        let Some(mut child) = self.child.take() else {
+            return Err("child already exited".to_owned());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "owod did not exit within {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("try_wait owod failed: {err}"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn resolve_or_build_owod_bin() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(env_bin) = env::var_os("OWO_SOAK_OWOD_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?
+        .to_path_buf();
+    let target_dir = env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
+
+    // Fast path: check existing built binary under target/debug or target/release (or current_exe ancestor).
+    for candidate in [
+        target_dir.join("debug/owod"),
+        target_dir.join("release/owod"),
+    ] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().skip(1) {
+            let sibling = anc.join("owod");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo_bin)
+        .current_dir(&workspace_root)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "owod",
+            "--bin",
+            "owod",
+            "--message-format=json",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to build owod binary for multi-process soak: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+            if val.get("reason").and_then(serde_json::Value::as_str) == Some("compiler-artifact") {
+                if let Some(exec) = val.get("executable").and_then(serde_json::Value::as_str) {
+                    let p = PathBuf::from(exec);
+                    if p.file_name().and_then(|n| n.to_str()) == Some("owod") && p.is_file() {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    }
+    let fallback = target_dir.join("debug/owod");
+    if fallback.is_file() {
+        return Ok(fallback);
+    }
+    Err(format!(
+        "owod binary not found after build in '{}'",
+        target_dir.display()
+    )
+    .into())
+}
+
+fn make_hello_params(role: PeerRole, service_id: Option<&str>, tag: &str) -> HelloParams {
+    HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
+        role,
+        client: ClientIdentity {
+            service_id: service_id.map(ToOwned::to_owned),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            instance_id: format!("soak-{tag}-{}", std::process::id()),
+        },
+        capabilities: Vec::new(),
+        features: Vec::new(),
+        required_features: Vec::new(),
+    }
+}
+
+fn connect_with_retry(
+    sock_path: &Path,
+    role: PeerRole,
+    service_id: Option<&str>,
+    tag: &str,
+    timeout: Duration,
+) -> Result<(CtlClient<UnixStream>, owo_ctl::HelloResult), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match CtlClient::connect(sock_path, Duration::from_secs(2)) {
+            Ok(mut client) => {
+                let hello = client.handshake(&make_hello_params(role, service_id, tag))?;
+                return Ok((client, hello));
+            }
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "failed to connect to '{}' within {}ms: {err}",
+                        sock_path.display(),
+                        timeout.as_millis()
+                    )
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn rpc_call(
+    client: &mut CtlClient<UnixStream>,
+    method: &str,
+    params: Map<String, serde_json::Value>,
+) -> Result<Map<String, serde_json::Value>, Box<dyn std::error::Error>> {
+    let req_id = client.send_request(method, params)?;
+    for _ in 0..64 {
+        match client.recv_envelope()? {
+            Envelope::ResOk { id, result } if id == req_id => return Ok(result),
+            Envelope::ResErr { id, error } if id == req_id => {
+                return Err(format!("RPC {method} error: {error:?}").into());
+            }
+            Envelope::Ping { ts_ms } => client.send_pong(ts_ms)?,
+            Envelope::Notify { .. } | Envelope::Pong { .. } => {}
+            other => {
+                return Err(format!("unexpected envelope for {method}: {other:?}").into());
+            }
+        }
+    }
+    Err(format!("too many interleaved frames waiting for {method}").into())
+}
+
+fn json_map(
+    v: serde_json::Value,
+) -> Result<Map<String, serde_json::Value>, Box<dyn std::error::Error>> {
+    v.as_object()
+        .cloned()
+        .ok_or_else(|| "expected JSON object".into())
+}
+
+#[test]
+fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> TestResult {
+    let _guard = SOAK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let owod_bin = resolve_or_build_owod_bin()?;
+    let tmp = TempDir::new("mp")?;
+    let owo_home = tmp.path().join("h");
+    for rel in ["global", "global/db", "global/run", "global/components"] {
+        let dir = owo_home.join(rel);
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+    }
+    let sock_path = owo_home.join("global/run/owod.sock");
+
+    let baseline_rss = current_rss_bytes();
+    let baseline_fds = count_open_fds();
+
+    let mut expected_mode: Option<&str> = None;
+    let mut last_config_rev = 0u64;
+    let mut prev_hub_epoch = 0u64;
+
+    const CRASH_CYCLES: usize = 3;
+    for cycle in 1..=CRASH_CYCLES {
+        let mut child = ChildGuard::new(
+            Command::new(&owod_bin)
+                .args(["serve", "--socket"])
+                .arg(&sock_path)
+                .env("OWO_HOME", &owo_home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        let (mut cli, hello) = connect_with_retry(
+            &sock_path,
+            PeerRole::Client,
+            None,
+            &format!("cli-{cycle}"),
+            Duration::from_secs(5),
+        )?;
+        let hub_epoch = hello
+            .hub_epoch
+            .ok_or("missing hub_epoch in hello response")?;
+        assert!(hub_epoch > 0, "hub_epoch must be non-zero");
+        assert!(
+            hub_epoch != prev_hub_epoch,
+            "cold-restarted owod must mint a fresh hub_epoch (prev={prev_hub_epoch}, cur={hub_epoch})"
+        );
+        prev_hub_epoch = hub_epoch;
+
+        // Verify health.get and WAL-persisted config continuity from the prior SIGKILLed run.
+        let health = rpc_call(&mut cli, "health.get", Map::new())?;
+        assert_eq!(
+            health.get("service").and_then(serde_json::Value::as_str),
+            Some("owod")
+        );
+        assert_eq!(
+            health.get("draining").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+
+        if let Some(prev_mode) = expected_mode {
+            assert!(
+                hello.snapshot.config_rev >= last_config_rev,
+                "config_rev regressed across SIGKILL restart: {} < {last_config_rev}",
+                hello.snapshot.config_rev
+            );
+            let cfg_get = rpc_call(
+                &mut cli,
+                "config.get",
+                json_map(json!({ "key": "display.mode" }))?,
+            )?;
+            assert_eq!(
+                cfg_get.get("value").and_then(serde_json::Value::as_str),
+                Some(prev_mode),
+                "display.mode did not survive SIGKILL + WAL recovery on cycle {cycle}"
+            );
+        }
+
+        // Write a new durable config revision & verify live state.publish -> state.get across two peers.
+        let next_mode = if cycle % 2 == 1 { "fun" } else { "boring" };
+        let set_res = rpc_call(
+            &mut cli,
+            "config.set",
+            json_map(json!({
+                "entries": [{ "key": "display.mode", "value": next_mode }]
+            }))?,
+        )?;
+        let new_rev = set_res
+            .get("config_rev")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("missing config_rev in config.set response")?;
+        assert!(
+            new_rev > last_config_rev,
+            "config_rev must advance monotonically across crash cycles ({new_rev} <= {last_config_rev})"
+        );
+        last_config_rev = new_rev;
+        expected_mode = Some(next_mode);
+
+        let (mut prod, _) = connect_with_retry(
+            &sock_path,
+            PeerRole::Product,
+            Some("soakprod"),
+            &format!("prod-{cycle}"),
+            Duration::from_secs(2),
+        )?;
+        let reg_params = RegisterParams {
+            service_id: "soakprod".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            host_id: None,
+            capabilities: vec!["state".to_owned()],
+            abilities: AbilityManifest::default(),
+            extra: Map::new(),
+        };
+        let reg_res = rpc_call(
+            &mut prod,
+            "service.register",
+            json_map(serde_json::to_value(reg_params)?)?,
+        )?;
+        assert_eq!(
+            reg_res
+                .get("registered")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let _ = rpc_call(
+            &mut prod,
+            "state.publish",
+            json_map(json!({
+                "service_id": "soakprod",
+                "key": "status",
+                "summary_state": "working",
+                "payload": { "cycle": cycle }
+            }))?,
+        )?;
+        let state_get = rpc_call(
+            &mut cli,
+            "state.get",
+            json_map(json!({ "service_id": "soakprod" }))?,
+        )?;
+        let entries = state_get
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing state.get entries")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].get("key").and_then(serde_json::Value::as_str),
+            Some("status")
+        );
+
+        if cycle < CRASH_CYCLES {
+            // Hard SIGKILL mid-flight while sockets are open: leaves stale owod.sock & WAL files.
+            child.kill_and_wait()?;
+            drop(prod);
+            drop(cli);
+        } else {
+            // Final cycle: clean SIGTERM drain and exit verification.
+            drop(prod);
+            drop(cli);
+            let pid = child.pid().ok_or("missing owod child pid")?;
+            let pid_i32 = libc::pid_t::try_from(pid)?;
+            // SAFETY: `pid_i32` is our live child process owned by `child`.
+            let rc = unsafe { libc::kill(pid_i32, libc::SIGTERM) };
+            assert_eq!(rc, 0, "SIGTERM to owod child failed");
+            let status = child
+                .wait_exit_within(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            assert!(
+                status.success(),
+                "owod did not exit cleanly on SIGTERM: {status:?}"
+            );
+        }
+    }
+
+    // Verify owo.db survived SIGKILL crash cycles with intact WAL checkpoint & final config value.
+    let cfg_store = ConfigStore::open(&owo_home.join("global/db/owo.db"))?;
+    assert!(
+        wal_checkpoint_truncate(cfg_store.connection())?,
+        "owo.db WAL checkpoint failed after multi-process SIGKILL cycles"
+    );
+    let persisted = cfg_store.get("display.mode")?;
+    assert_eq!(
+        persisted.as_ref().and_then(|entry| entry.value.as_str()),
+        expected_mode
+    );
+    drop(cfg_store);
+
+    let end_rss = current_rss_bytes();
+    let end_fds = count_open_fds();
+    let rss_growth = end_rss.saturating_sub(baseline_rss);
+    let fd_delta = (end_fds as isize) - (baseline_fds as isize);
+    assert!(
+        rss_growth <= MAX_RSS_GROWTH_BYTES,
+        "multi-process soak RSS grew {rss_growth} bytes (limit {MAX_RSS_GROWTH_BYTES})"
+    );
+    assert!(
+        fd_delta <= MAX_OPEN_FD_DELTA,
+        "multi-process soak leaked {fd_delta} FDs (baseline={baseline_fds}, end={end_fds})"
+    );
+
     Ok(())
 }

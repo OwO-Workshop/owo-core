@@ -17,7 +17,7 @@
     "sqlite_dbs": [
       {
         "name": "authd.db",
-        "rel_path": "products/authd/authd.db",
+        "rel_path": "authd.db",
         "schema_version": 1,
         "backup": true,
         "rollback": true
@@ -29,7 +29,7 @@
       {
         "id": "authd-db-header",
         "kind": "sqlite_header",
-        "target_rel": "products/authd/authd.db",
+        "target_rel": "authd.db",
         "fix_hint": "Run owo doctor --fix to verify or restore authd.db from its .lkg snapshot"
       }
     ]

@@ -8,7 +8,8 @@
 //! - [`daemon_cmd`]: macOS LaunchAgent lifecycle (`owo daemon <install|start|stop|restart|status>`).
 //! - [`lifecycle`]: atomic `owo update --from-dir` (`<= 5s` health check + auto-rollback) and
 //!   offline `owo rollback` via direct SQLite header `[60..64]` inspection.
-//! - [`doctor_backup`]: `owo doctor [--fix]` and manifest-driven `owo backup` / `owo restore`.
+//! - [`doctor_backup`]: `owo doctor [--fix] [--strict]` and manifest-driven `owo backup` / `owo restore`.
+//! - [`replay`]: deterministic `owo replay` event-stream reducer matching the `Cmd+M x2` Wire Inspector.
 //! - [`bridge_cmd`]: signed Zone B2 `owo bridge-stdio` entrypoint for `ssh <host> owo bridge-stdio`.
 
 pub mod bridge_cmd;
@@ -17,6 +18,7 @@ pub mod daemon_cmd;
 pub mod doctor_backup;
 pub mod lifecycle;
 pub mod mcp;
+pub mod replay;
 pub mod rpc_client;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -43,6 +45,7 @@ pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
     "rollback",
     "backup",
     "restore",
+    "replay",
     "mcp",
     "bridge-stdio",
 ];
@@ -220,9 +223,11 @@ Usage:
   owo update --from-dir <path>          Atomically swap releases/current with <=5s health rollback
   owo rollback [--to-release <id>] [--dry-run]
                                         Offline release + SQLite header [60..64] rollback
-  owo doctor [--fix]                    Validate and repair ~/.owo/ layout, perms, sockets & manifests
+  owo doctor [--fix] [--strict]         Validate and repair ~/.owo/ layout, perms, sockets & manifests
   owo backup [--out <dir>]              Back up component SQLite DBs declared in storage.sqlite_dbs[]
   owo restore --from <dir>              Restore component SQLite DBs safely with 0600 perms
+  owo replay [--input <jsonl|->] [--until-seq <seq>] [--limit <n>]
+                                        Deterministically reduce recorded wire/log events
   owo bridge-stdio [options]            Run signed stdio peer-OwO bridge (`ssh <host> owo bridge-stdio`)";
 
 fn run_capture_cmd<W: Write>(
@@ -341,6 +346,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
         "doctor" => doctor_backup::run_doctor_cli(args, stdout),
         "backup" => doctor_backup::run_backup_cli(args, stdout),
         "restore" => doctor_backup::run_restore_cli(args, stdout),
+        "replay" => replay::run_replay_cli(args, stdin, stdout),
         "bridge-stdio" => bridge_cmd::run_bridge_stdio_with_io(args, stdout),
         other => Err(RpcError::InvalidArgument(format!(
             "unsupported local bootstrap command '{other}'"

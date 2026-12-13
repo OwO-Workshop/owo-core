@@ -660,11 +660,54 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     if failures:
         raise SchemaError("Fixture validation failed:\n  " + "\n  ".join(failures))
 
+    # Validate all workspace crates/*/owo-component.json manifests against owo-component.schema.json.
+    manifest_files = sorted((repo_root / "crates").glob("*/owo-component.json"))
+    required_manifests = {
+        "crates/owo-authd/owo-component.json",
+        "crates/owo-buddyd/owo-component.json",
+        "crates/owo-hw-broker/owo-component.json",
+        "crates/owo-mux/owo-component.json",
+        "crates/owo-ptyd/owo-component.json",
+        "crates/owo-stats/owo-component.json",
+    }
+    found_rel = {str(p.relative_to(repo_root).as_posix()) for p in manifest_files}
+    missing_manifests = sorted(required_manifests - found_rel)
+    if missing_manifests:
+        failures.append(f"Missing required component manifests: {missing_manifests}")
+
+    seen_service_ids: dict[str, str] = {}
+    for mpath in manifest_files:
+        rel_label = str(mpath.relative_to(repo_root).as_posix())
+        instance = _load_json(mpath)
+        errs = check_adr_0002(instance, rel_label)
+        errs.extend(
+            validate_instance(
+                registry,
+                "owo-component.schema.json",
+                registry.docs["owo-component.schema.json"],
+                instance,
+            )
+        )
+        if isinstance(instance, dict):
+            sid = instance.get("service_id")
+            if isinstance(sid, str):
+                prev = seen_service_ids.get(sid)
+                if prev is not None:
+                    errs.append(f"duplicate service_id '{sid}' (already declared in {prev})")
+                else:
+                    seen_service_ids[sid] = rel_label
+        if errs:
+            failures.append(f"WORKSPACE manifest failed ({rel_label}): " + "; ".join(errs))
+
+    if failures:
+        raise SchemaError("Component manifest validation failed:\n  " + "\n  ".join(failures))
+
     return {
         "ok": True,
         "schemas": len(expected_files),
         "valid_fixtures": len(valid_files),
         "invalid_fixtures": len(invalid_files),
+        "workspace_manifests": len(manifest_files),
         "valid_by_schema": valid_counts,
         "invalid_by_schema": invalid_counts,
     }
@@ -702,7 +745,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"ok: validated {summary['schemas']} schemas, "
             f"{summary['valid_fixtures']} valid fixtures, "
-            f"{summary['invalid_fixtures']} invalid fixtures rejected."
+            f"{summary['invalid_fixtures']} invalid fixtures rejected, "
+            f"{summary['workspace_manifests']} workspace component manifests."
         )
     return 0
 
