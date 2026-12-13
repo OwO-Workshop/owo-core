@@ -25,6 +25,27 @@ const OP_BLIT_ASSET: u8 = 0x04;
 const OP_DRAW_TEXT: u8 = 0x05;
 const OP_SET_BRIGHTNESS: u8 = 0x06;
 const OP_PRESENT: u8 = 0x07;
+/// Terminal buzzer/tone opcode (`hw.tone`) inside COBS wire version 1.
+pub const OP_TONE: u8 = 0x08;
+
+/// Minimum audible tone frequency in Hertz (`20 Hz`, matching `owo_ctl::AudioCmd::PlayTone`).
+pub const MIN_TONE_FREQ_HZ: u16 = 20;
+/// Maximum audible tone frequency in Hertz (`20 kHz`, matching `owo_ctl::AudioCmd::PlayTone`).
+pub const MAX_TONE_FREQ_HZ: u16 = 20_000;
+/// Minimum tone duration in milliseconds (`1 ms`).
+pub const MIN_TONE_DURATION_MS: u16 = 1;
+/// Maximum tone duration in milliseconds (`10 s`, matching `owo_ctl::AudioCmd::PlayTone`).
+pub const MAX_TONE_DURATION_MS: u16 = 10_000;
+/// Default buzzer PWM duty cycle percentage (`50%` square wave).
+pub const DEFAULT_TONE_DUTY: u8 = 50;
+/// Minimum valid buzzer PWM duty cycle percentage (`1%`).
+pub const MIN_TONE_DUTY: u8 = 1;
+/// Maximum valid buzzer PWM duty cycle percentage (`100%`).
+pub const MAX_TONE_DUTY: u8 = 100;
+/// Default buzzer output volume percentage (`100%`).
+pub const DEFAULT_TONE_VOLUME: u8 = 100;
+/// Maximum valid buzzer output volume percentage (`100%`).
+pub const MAX_TONE_VOLUME: u8 = 100;
 
 const BLIT_FLAG_SRC_X: u8 = 1 << 0;
 const BLIT_FLAG_SRC_Y: u8 = 1 << 1;
@@ -268,7 +289,8 @@ pub fn encode_draw_batch_cobs(cmds: &[DrawCmd]) -> Result<Vec<Vec<u8>>, HwError>
         current_raw.extend_from_slice(&cmd_scratch);
         current_raw[1] = current_count.saturating_add(1);
 
-        let fits_current = current_count < u8::MAX && cobs_encoded_len(&current_raw) < MAX_COBS_PACKET_BYTES;
+        let fits_current =
+            current_count < u8::MAX && cobs_encoded_len(&current_raw) < MAX_COBS_PACKET_BYTES;
         if fits_current {
             current_count += 1;
             continue;
@@ -463,6 +485,127 @@ fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [
         .ok_or_else(|| HwError::InvalidParams("truncated DrawCmd packet".into()))?;
     *cursor = end;
     Ok(slice)
+}
+
+/// Validated generic buzzer/tone payload encoded into an `OwO Terminal` COBS packet (`hw.tone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TonePacket {
+    pub freq_hz: u16,
+    pub duration_ms: u16,
+    pub duty: u8,
+    pub volume: u8,
+}
+
+impl TonePacket {
+    /// Validates bounded tone parameters fail-closed before any encoding or I/O.
+    pub fn validate(&self) -> Result<(), HwError> {
+        if !(MIN_TONE_FREQ_HZ..=MAX_TONE_FREQ_HZ).contains(&self.freq_hz) {
+            return Err(HwError::InvalidParams(format!(
+                "hw.tone freq_hz {} outside {MIN_TONE_FREQ_HZ}..={MAX_TONE_FREQ_HZ}",
+                self.freq_hz
+            )));
+        }
+        if !(MIN_TONE_DURATION_MS..=MAX_TONE_DURATION_MS).contains(&self.duration_ms) {
+            return Err(HwError::InvalidParams(format!(
+                "hw.tone duration_ms {} outside {MIN_TONE_DURATION_MS}..={MAX_TONE_DURATION_MS}",
+                self.duration_ms
+            )));
+        }
+        if !(MIN_TONE_DUTY..=MAX_TONE_DUTY).contains(&self.duty) {
+            return Err(HwError::InvalidParams(format!(
+                "hw.tone duty {} outside {MIN_TONE_DUTY}..={MAX_TONE_DUTY}",
+                self.duty
+            )));
+        }
+        if self.volume > MAX_TONE_VOLUME {
+            return Err(HwError::InvalidParams(format!(
+                "hw.tone volume {} exceeds {MAX_TONE_VOLUME}",
+                self.volume
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Encodes one validated [`TonePacket`] into a `< 2 KB` COBS-framed `OwO Terminal` packet.
+pub fn encode_tone_packet_cobs(tone: &TonePacket) -> Result<Vec<u8>, HwError> {
+    tone.validate()?;
+    let mut raw = Vec::with_capacity(9);
+    raw.push(DRAW_WIRE_VERSION);
+    raw.push(1u8);
+    raw.push(OP_TONE);
+    raw.extend_from_slice(&tone.freq_hz.to_le_bytes());
+    raw.extend_from_slice(&tone.duration_ms.to_le_bytes());
+    raw.push(tone.duty);
+    raw.push(tone.volume);
+    let encoded = cobs_encode(&raw);
+    if encoded.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: encoded.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    Ok(encoded)
+}
+
+/// Decodes and validates one COBS-framed `OwO Terminal` [`TonePacket`].
+pub fn decode_tone_packet_cobs(packet: &[u8]) -> Result<TonePacket, HwError> {
+    if packet.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: packet.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    let raw = cobs_decode(packet)?;
+    if raw.len() != 9 {
+        return Err(HwError::InvalidParams(format!(
+            "decoded TonePacket length {} must be 9 bytes",
+            raw.len()
+        )));
+    }
+    if raw[0] != DRAW_WIRE_VERSION {
+        return Err(HwError::InvalidParams(format!(
+            "unsupported TonePacket wire version {}",
+            raw[0]
+        )));
+    }
+    if raw[1] != 1 {
+        return Err(HwError::InvalidParams(format!(
+            "TonePacket command count {} must be 1",
+            raw[1]
+        )));
+    }
+    if raw[2] != OP_TONE {
+        return Err(HwError::InvalidParams(format!(
+            "unexpected TonePacket opcode 0x{:02X}",
+            raw[2]
+        )));
+    }
+    let tone = TonePacket {
+        freq_hz: u16::from_le_bytes([raw[3], raw[4]]),
+        duration_ms: u16::from_le_bytes([raw[5], raw[6]]),
+        duty: raw[7],
+        volume: raw[8],
+    };
+    tone.validate()?;
+    Ok(tone)
+}
+
+/// Validates any `< 2 KB` COBS-framed `OwO Terminal` packet (`DrawCmd` batch or `TonePacket`).
+pub fn validate_terminal_packet_cobs(packet: &[u8]) -> Result<(), HwError> {
+    if packet.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: packet.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    let raw = cobs_decode(packet)?;
+    if raw.get(2) == Some(&OP_TONE) {
+        let _ = decode_tone_packet_cobs(packet)?;
+    } else {
+        let _ = decode_draw_packet_cobs(packet)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +890,10 @@ mod tests {
         cmds.push(DrawCmd::Present);
 
         let packets = encode_draw_batch_cobs(&cmds)?;
-        assert!(packets.len() >= 2, "large batch must split into < 2 KB packets");
+        assert!(
+            packets.len() >= 2,
+            "large batch must split into < 2 KB packets"
+        );
         let mut decoded_all = Vec::new();
         for pkt in &packets {
             assert!(
@@ -783,6 +929,72 @@ mod tests {
         assert!(cache.get(&first.asset_blake3).is_some());
         assert!(cache.get(&second.asset_blake3).is_none());
         assert!(cache.get(&third.asset_blake3).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tone_packet_cobs_round_trips_and_rejects_out_of_range_values() -> Result<(), HwError> {
+        let tone = TonePacket {
+            freq_hz: 880,
+            duration_ms: 250,
+            duty: DEFAULT_TONE_DUTY,
+            volume: 75,
+        };
+        let encoded = encode_tone_packet_cobs(&tone)?;
+        assert!(encoded.len() < MAX_COBS_PACKET_BYTES);
+        assert_eq!(decode_tone_packet_cobs(&encoded)?, tone);
+        validate_terminal_packet_cobs(&encoded)?;
+
+        // Out-of-range frequency/duration/duty/volume rejected fail-closed.
+        for bad in [
+            TonePacket {
+                freq_hz: 0,
+                duration_ms: 100,
+                duty: 50,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: MAX_TONE_FREQ_HZ + 1,
+                duration_ms: 100,
+                duty: 50,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: 440,
+                duration_ms: 0,
+                duty: 50,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: 440,
+                duration_ms: MAX_TONE_DURATION_MS + 1,
+                duty: 50,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: 440,
+                duration_ms: 100,
+                duty: 0,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: 440,
+                duration_ms: 100,
+                duty: 101,
+                volume: 100,
+            },
+            TonePacket {
+                freq_hz: 440,
+                duration_ms: 100,
+                duty: 50,
+                volume: 101,
+            },
+        ] {
+            assert!(matches!(
+                encode_tone_packet_cobs(&bad),
+                Err(HwError::InvalidParams(_))
+            ));
+        }
         Ok(())
     }
 }
