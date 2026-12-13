@@ -21,6 +21,7 @@ use owo_ctl::{
     CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
 
+use crate::metal_renderer::MetalSceneRenderer;
 use crate::raster::SceneRasterTarget;
 use crate::render_target::{
     BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene,
@@ -1365,9 +1366,17 @@ pub struct HeadlessMuxHost<T: MuxRenderTarget, C: Clock> {
     capture_seq: u64,
 }
 
+impl<C: Clock> HeadlessMuxHost<MetalSceneRenderer, C> {
+    /// Creates a [`HeadlessMuxHost`] backed by the live Apple Silicon [`MetalSceneRenderer`]
+    /// offscreen `MTLTexture` path (same 4-pipeline MSL shaders as `--window`).
+    pub fn new_metal(clock: C) -> Result<Self, RenderError> {
+        Ok(Self::new(MetalSceneRenderer::new()?, clock))
+    }
+}
+
 impl<C: Clock> HeadlessMuxHost<SceneRasterTarget, C> {
-    /// Creates a [`HeadlessMuxHost`] backed by [`SceneRasterTarget`] for 100% pixel parity with
-    /// the live macOS `OwoMuxView` window.
+    /// Creates a [`HeadlessMuxHost`] backed by the CPU [`SceneRasterTarget`] fallback and
+    /// visual-parity reference renderer.
     pub fn new_raster(clock: C) -> Result<Self, RenderError> {
         Ok(Self::new(SceneRasterTarget::new()?, clock))
     }
@@ -1605,6 +1614,11 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             extra: serde_json::Map::new(),
         };
 
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "renderer".to_owned(),
+            serde_json::Value::String(self.target.backend_name().to_owned()),
+        );
         let result = CaptureResult {
             png_path,
             width: frame.width,
@@ -1620,7 +1634,7 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
                 None
             },
             artifact: Some(artifact),
-            extra: serde_json::Map::new(),
+            extra,
         };
         // Validate DTO BEFORE writing to disk so invalid metadata never leaves an orphan PNG.
         result.validate()?;

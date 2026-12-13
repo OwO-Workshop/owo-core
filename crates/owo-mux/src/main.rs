@@ -1,12 +1,13 @@
-//! `owo-mux` binary entrypoint wiring [`SceneRasterTarget`], [`MuxSlotBridge`], [`MuxSkin`],
-//! [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and interactive macOS [`OwoMuxView`]
-//! for both headless (`--headless`, `--headless-capture`) and windowed (`--window`) execution
-//! (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
+//! `owo-mux` binary entrypoint wiring [`MetalSceneRenderer`], [`SceneRasterTarget`],
+//! [`MuxSlotBridge`], [`MuxSkin`], [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and
+//! interactive macOS [`OwoMuxView`] for both headless (`--headless`, `--headless-capture`) and
+//! windowed (`--window`) execution (`OwO-Workshop/owo-core-v2#12`, `#65`, `#137`, `CHARTER.md`
+//! §§5, 9, 10).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,17 +15,45 @@ use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::{CaptureModal, CapturePopover, HeadlessCaptureState};
 use owo_mux::live_data::{resolve_release_current_binary, BinaryWatch};
+use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::RenderError;
+use owo_mux::render_target::{MuxRenderTarget, RenderError, RenderScene, RenderedFrame};
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::TARGET_REFRESH_HZ;
 use serde_json::{Map, Value};
+
+/// Maximum mean absolute channel difference (0..255) allowed by `--verify-parity`
+/// (matches `tests/metal_renderer.rs` full-frame Fun Ancient Temple parity budget).
+const PARITY_MAX_MEAN_ABS_DIFF: f64 = 3.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RendererPreference {
+    #[default]
+    Auto,
+    Metal,
+    Raster,
+}
+
+impl RendererPreference {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "metal" => Ok(Self::Metal),
+            "raster" | "cpu" => Ok(Self::Raster),
+            other => Err(format!(
+                "invalid --renderer '{other}' (expected auto | metal | raster | cpu)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
     headless_capture: Option<Option<String>>,
     headless: bool,
     window: bool,
+    renderer: RendererPreference,
+    verify_parity: bool,
     socket: Option<PathBuf>,
     owo_home: Option<PathBuf>,
     buddy_installed: bool,
@@ -132,11 +161,40 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
                 idx += if next_val.is_some() { 2 } else { 1 };
                 opts.headless_capture = Some(next_val);
             }
-            other => return Err(format!("unknown argument '{other}' (try --help)")),
+            "--renderer" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("--renderer requires auto | metal | raster | cpu".to_owned());
+                };
+                opts.renderer = RendererPreference::parse(val)?;
+                idx += 2;
+            }
+            "--verify-parity" => {
+                opts.verify_parity = true;
+                idx += 1;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--renderer=") {
+                    opts.renderer = RendererPreference::parse(val)?;
+                    idx += 1;
+                } else {
+                    return Err(format!("unknown argument '{other}' (try --help)"));
+                }
+            }
         }
     }
     if opts.headless && opts.window {
         return Err("--headless and --window cannot be combined".to_owned());
+    }
+    if opts.verify_parity {
+        if opts.headless_capture.is_none() {
+            return Err("--verify-parity requires --headless-capture".to_owned());
+        }
+        if opts.renderer == RendererPreference::Raster {
+            return Err(
+                "--verify-parity requires Metal GPU (cannot combine with --renderer raster/cpu)"
+                    .to_owned(),
+            );
+        }
     }
     Ok(opts)
 }
@@ -148,9 +206,11 @@ Usage:
   owo-mux [OPTIONS]
 
 Options:
-  --headless                    Connect to owod.sock headlessly with SceneRasterTarget + MuxSlotBridge
+  --headless                    Connect to owod.sock headlessly with MetalSceneRenderer (CPU fallback) + MuxSlotBridge
   --window                      Launch interactive macOS AppKit OwoMuxView NSWindow host
-  --headless-capture [out.png]  Render one offscreen Variant #16 PNG via SceneRasterTarget
+  --headless-capture [out.png]  Render one offscreen Variant #16 PNG via MetalSceneRenderer (CPU fallback)
+  --renderer <mode>             Headless renderer backend: auto (default), metal, raster (or cpu)
+  --verify-parity               With --headless-capture, verify Metal GPU vs CPU raster parity (MAD <= 3.0)
   --biome <id>                  Select one of 10 Fun biomes (ancient-temple, space, christmas, ...)
   --palette <id>                Select one of 4 Boring palettes (slate-dark, graphite, paper-light, nord-clean)
   --popover <auth|biome>        Open top-bar Auth or Biome/Palette popover before capture
@@ -2628,12 +2688,120 @@ mod macos_window {
     }
 }
 
+enum CaptureRenderTarget {
+    Metal(Box<MetalSceneRenderer>),
+    Raster(Box<SceneRasterTarget>),
+    MetalParity {
+        metal: Box<MetalSceneRenderer>,
+        raster: Box<SceneRasterTarget>,
+        max_mad: f64,
+        last_mad_bits: Arc<AtomicU64>,
+    },
+}
+
+impl CaptureRenderTarget {
+    fn resolve(pref: RendererPreference) -> Result<Self, RenderError> {
+        Self::resolve_with(pref, MetalSceneRenderer::new, SceneRasterTarget::new)
+    }
+
+    fn resolve_with<FM, FR>(
+        pref: RendererPreference,
+        make_metal: FM,
+        make_raster: FR,
+    ) -> Result<Self, RenderError>
+    where
+        FM: FnOnce() -> Result<MetalSceneRenderer, RenderError>,
+        FR: FnOnce() -> Result<SceneRasterTarget, RenderError>,
+    {
+        match pref {
+            RendererPreference::Auto => match make_metal() {
+                Ok(metal) => Ok(Self::Metal(Box::new(metal))),
+                Err(err) => {
+                    eprintln!(
+                        "owo-mux: Metal GPU unavailable ({err}); falling back to CPU SceneRasterTarget"
+                    );
+                    Ok(Self::Raster(Box::new(make_raster()?)))
+                }
+            },
+            RendererPreference::Metal => Ok(Self::Metal(Box::new(make_metal()?))),
+            RendererPreference::Raster => Ok(Self::Raster(Box::new(make_raster()?))),
+        }
+    }
+
+    fn resolve_parity(max_mad: f64) -> Result<(Self, Arc<AtomicU64>), RenderError> {
+        let metal = Box::new(MetalSceneRenderer::new()?);
+        let raster = Box::new(SceneRasterTarget::new()?);
+        let last_mad_bits = Arc::new(AtomicU64::new(f64::NAN.to_bits()));
+        Ok((
+            Self::MetalParity {
+                metal,
+                raster,
+                max_mad,
+                last_mad_bits: Arc::clone(&last_mad_bits),
+            },
+            last_mad_bits,
+        ))
+    }
+}
+
+fn mean_abs_channel_diff(a: &[u8], b: &[u8]) -> Result<f64, RenderError> {
+    if a.len() != b.len() {
+        return Err(RenderError::CommandExecution(format!(
+            "parity framebuffer size mismatch: metal={} bytes, cpu={} bytes",
+            a.len(),
+            b.len()
+        )));
+    }
+    if a.is_empty() {
+        return Ok(0.0);
+    }
+    let total: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    Ok((total as f64) / (a.len() as f64))
+}
+
+impl MuxRenderTarget for CaptureRenderTarget {
+    fn render_frame(&mut self, scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
+        match self {
+            Self::Metal(metal) => metal.render_frame(scene),
+            Self::Raster(raster) => raster.render_frame(scene),
+            Self::MetalParity {
+                metal,
+                raster,
+                max_mad,
+                last_mad_bits,
+            } => {
+                let gpu_frame = metal.render_frame(scene)?;
+                let cpu_frame = raster.render_frame(scene)?;
+                let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels)?;
+                last_mad_bits.store(mad.to_bits(), Ordering::Release);
+                if !mad.is_finite() || mad > *max_mad {
+                    return Err(RenderError::CommandExecution(format!(
+                        "Metal vs CPU raster parity check failed: MAD {mad:.3} exceeds {max_mad:.1}"
+                    )));
+                }
+                Ok(gpu_frame)
+            }
+        }
+    }
+
+    fn backend_name(&self) -> &str {
+        match self {
+            Self::Metal(metal) | Self::MetalParity { metal, .. } => metal.backend_name(),
+            Self::Raster(raster) => raster.backend_name(),
+        }
+    }
+}
+
 fn build_capture_runtime<C: Clock>(
     opts: &CliOpts,
     clock: C,
+    target: CaptureRenderTarget,
     use_demo_workspace: bool,
-) -> Result<MuxRuntime<SceneRasterTarget, C, MockAudioBackend>, RenderError> {
-    let target = SceneRasterTarget::new()?;
+) -> Result<MuxRuntime<CaptureRenderTarget, C, MockAudioBackend>, RenderError> {
     let now_ms = clock.now_ms();
     let mut rt = if use_demo_workspace {
         MuxRuntime::new_demo(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
@@ -2711,8 +2879,25 @@ fn main() -> ExitCode {
             host_id: None,
             extra: Map::new(),
         };
-        let res = build_capture_runtime(&opts, UptimeClock::new(), true)
-            .and_then(|mut rt| rt.capture(&req))
+        let target_res = if opts.verify_parity {
+            CaptureRenderTarget::resolve_parity(PARITY_MAX_MEAN_ABS_DIFF)
+                .map(|(t, mad)| (t, Some(mad)))
+        } else {
+            CaptureRenderTarget::resolve(opts.renderer).map(|t| (t, None))
+        };
+        let res = target_res
+            .and_then(|(target, parity_mad_bits)| {
+                let mut rt = build_capture_runtime(&opts, UptimeClock::new(), target, true)?;
+                let mut cap = rt.capture(&req)?;
+                if let Some(mad_bits) = parity_mad_bits {
+                    let mad = f64::from_bits(mad_bits.load(Ordering::Acquire));
+                    if let Some(num) = serde_json::Number::from_f64(mad) {
+                        cap.extra
+                            .insert("parity_mad".to_owned(), Value::Number(num));
+                    }
+                }
+                Ok(cap)
+            })
             .and_then(|cap| {
                 serde_json::to_string_pretty(&cap)
                     .map_err(|e| RenderError::CommandExecution(e.to_string()))
@@ -2740,7 +2925,14 @@ fn main() -> ExitCode {
                 }
             },
         };
-        let rt = match build_capture_runtime(&opts, UptimeClock::new(), false) {
+        let target = match CaptureRenderTarget::resolve(opts.renderer) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("owo-mux headless renderer init error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let rt = match build_capture_runtime(&opts, UptimeClock::new(), target, false) {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(err) => {
                 eprintln!("owo-mux headless init error: {err}");
@@ -2910,6 +3102,114 @@ mod tests {
         assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());
         assert!(parse_args(&["--modal".into(), "bogus".into()]).is_err());
         assert!(parse_args(&["--tab".into(), "bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_args_handles_renderer_modes_and_verify_parity() {
+        let default_cap = parse_args(&["--headless-capture".into()]);
+        assert!(matches!(
+            default_cap,
+            Ok(o) if o.renderer == RendererPreference::Auto && !o.verify_parity
+        ));
+
+        let metal_parity = parse_args(&[
+            "--headless-capture".into(),
+            "--renderer".into(),
+            "metal".into(),
+            "--verify-parity".into(),
+        ]);
+        assert!(matches!(
+            metal_parity,
+            Ok(o) if o.renderer == RendererPreference::Metal && o.verify_parity
+        ));
+
+        let raster_flag = parse_args(&["--renderer".into(), "raster".into()]);
+        assert!(matches!(
+            raster_flag,
+            Ok(o) if o.renderer == RendererPreference::Raster
+        ));
+
+        let cpu_eq = parse_args(&["--renderer=cpu".into()]);
+        assert!(matches!(
+            cpu_eq,
+            Ok(o) if o.renderer == RendererPreference::Raster
+        ));
+
+        assert!(parse_args(&["--renderer".into()]).is_err());
+        assert!(parse_args(&["--renderer".into(), "bogus".into()]).is_err());
+        assert!(parse_args(&["--renderer=".into()]).is_err());
+        assert!(parse_args(&["--verify-parity".into()]).is_err());
+        assert!(parse_args(&[
+            "--headless-capture".into(),
+            "--renderer=cpu".into(),
+            "--verify-parity".into(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn capture_render_target_resolves_metal_fallback_and_fail_fast() {
+        let metal_err = || Err(RenderError::MetalUnavailable("simulated no GPU".into()));
+        let raster_err = || Err(RenderError::MetalUnavailable("no raster".into()));
+
+        // `metal` mode must fail fast without falling back to CPU raster.
+        let strict_metal =
+            CaptureRenderTarget::resolve_with(RendererPreference::Metal, metal_err, raster_err);
+        assert!(matches!(
+            strict_metal,
+            Err(RenderError::MetalUnavailable(_))
+        ));
+
+        #[cfg(target_os = "macos")]
+        {
+            // `auto` mode falls back cleanly to CPU `SceneRasterTarget` when Metal is unavailable.
+            let fallback = CaptureRenderTarget::resolve_with(
+                RendererPreference::Auto,
+                metal_err,
+                SceneRasterTarget::new,
+            );
+            assert!(matches!(
+                fallback,
+                Ok(CaptureRenderTarget::Raster(ref r)) if r.backend_name() == "CoreText+RGBA8"
+            ));
+
+            // `raster`/`cpu` mode bypasses Metal initialization entirely.
+            let forced_cpu = CaptureRenderTarget::resolve_with(
+                RendererPreference::Raster,
+                metal_err,
+                SceneRasterTarget::new,
+            );
+            assert!(matches!(
+                forced_cpu,
+                Ok(CaptureRenderTarget::Raster(ref r)) if r.backend_name() == "CoreText+RGBA8"
+            ));
+        }
+    }
+
+    #[test]
+    fn mean_abs_channel_diff_computes_exact_and_rejects_mismatch() {
+        assert_eq!(mean_abs_channel_diff(&[], &[]).ok(), Some(0.0));
+        assert_eq!(
+            mean_abs_channel_diff(&[10, 20, 30, 40], &[12, 18, 30, 44]).ok(),
+            Some(2.0)
+        );
+        assert!(mean_abs_channel_diff(&[1, 2], &[1]).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok((mut strict_parity, _)) = CaptureRenderTarget::resolve_parity(-0.1) {
+                let scene = RenderScene::new(
+                    64,
+                    64,
+                    1.0,
+                    owo_mux::render_target::ColorRgba::rgb(12, 14, 18),
+                    "slate-dark",
+                    owo_mux::DisplayMode::Boring,
+                );
+                let err = strict_parity.render_frame(&scene);
+                assert!(matches!(err, Err(RenderError::CommandExecution(_))));
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
