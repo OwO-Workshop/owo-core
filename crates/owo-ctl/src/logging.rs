@@ -843,7 +843,8 @@ fn ensure_log_dir(dir: &Path) -> io::Result<()> {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "refusing group/world-writable log directory ({mode:04o}): {}",
+                        "refusing group/world-writable log directory '{}' (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0700 '{}'` or remove it manually",
+                        dir.display(),
                         dir.display()
                     ),
                 ));
@@ -880,6 +881,16 @@ fn open_log_file(path: &Path) -> io::Result<File> {
         ));
     }
     let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing group/world-writable log file '{}' (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0600 '{}'` or remove it manually",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
     if mode & 0o077 != 0 {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
@@ -1338,6 +1349,66 @@ mod tests {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         assert_eq!(parsed["session_id"], REDACTED);
         assert_eq!(parsed["request_id"], "req_ok");
+        Ok(())
+    }
+
+    #[test]
+    fn open_log_file_fails_closed_on_group_or_world_writable_files() -> io::Result<()> {
+        let dir = temp_test_dir("writable-log-file")?;
+        let log_dir = dir.join("logs");
+        fs::DirBuilder::new().mode(0o700).create(&log_dir)?;
+        let log_file = log_dir.join("mux.jsonl");
+        fs::write(&log_file, "")?;
+
+        let logger = OwoLogger::new(LoggerConfig {
+            service: "mux".into(),
+            level: LogLevel::Info,
+            log_dir: Some(log_dir.clone()),
+            max_file_bytes: 4096,
+            max_rotated_files: 2,
+            env_override: None,
+        })?;
+
+        for bad_mode in [0o666_u32, 0o660_u32] {
+            fs::set_permissions(&log_file, fs::Permissions::from_mode(bad_mode))?;
+            let err = match logger.log(LogLevel::Info, "mux", "test.writable", Map::new()) {
+                Ok(()) => {
+                    return Err(io::Error::other(format!(
+                        "expected PermissionDenied for {bad_mode:04o} log file"
+                    )));
+                }
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&log_file.display().to_string()),
+                "missing path in: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{bad_mode:04o}")),
+                "missing octal mode in: {msg}"
+            );
+            assert!(
+                msg.contains("chmod 0600"),
+                "missing chmod guidance in: {msg}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&log_file)?.permissions().mode() & 0o777,
+                bad_mode,
+                "log file mode must remain untouched on fail-closed"
+            );
+        }
+
+        // Safe auto-heal regression: read-excessive 0644 log file still tightens to 0600.
+        fs::set_permissions(&log_file, fs::Permissions::from_mode(0o644))?;
+        logger.log(LogLevel::Info, "mux", "test.safe_heal", Map::new())?;
+        assert_eq!(
+            fs::symlink_metadata(&log_file)?.permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

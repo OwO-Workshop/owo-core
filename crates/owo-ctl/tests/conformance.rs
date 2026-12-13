@@ -3779,3 +3779,125 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }
+
+#[test]
+fn fail_closed_on_group_and_world_writable_socket_dir_and_lockfile() -> TestResult {
+    // 1. Group/world-writable socket directories (0777, 0775) fail closed without fchmod.
+    for bad_dir_mode in [0o777_u32, 0o775_u32] {
+        let dir = TempTestDir::create(&format!("bad-sockdir-{bad_dir_mode:o}"))?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(bad_dir_mode))?;
+
+        let err = ensure_socket_dir(dir.path())
+            .err()
+            .ok_or("ensure_socket_dir must fail closed on group/world-writable dir")?;
+        assert!(
+            matches!(err, CtlError::InsecurePermissions { mode, .. } if (mode & 0o777) == bad_dir_mode),
+            "expected InsecurePermissions({bad_dir_mode:#o}), got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&dir.path().display().to_string()),
+            "missing path in: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{bad_dir_mode:04o}")),
+            "missing octal mode in: {msg}"
+        );
+        assert!(
+            msg.contains("chmod 0700"),
+            "missing chmod guidance in: {msg}"
+        );
+
+        let after_mode = fs::symlink_metadata(dir.path())?.permissions().mode() & 0o777;
+        assert_eq!(
+            after_mode, bad_dir_mode,
+            "socket dir mode must remain untouched on fail-closed"
+        );
+
+        let sock_path = dir.path().join("owod.sock");
+        let bind_err = CtlUnixListener::bind(&sock_path)
+            .err()
+            .ok_or("bind must fail closed on group/world-writable dir")?;
+        assert!(matches!(bind_err, CtlError::InsecurePermissions { .. }));
+        assert_eq!(
+            fs::symlink_metadata(dir.path())?.permissions().mode() & 0o777,
+            bad_dir_mode
+        );
+    }
+
+    // 2. Group/world-writable lockfile (0666, 0660) fails closed without fchmod.
+    for bad_lock_mode in [0o666_u32, 0o660_u32] {
+        let dir = TempTestDir::create(&format!("bad-lock-{bad_lock_mode:o}"))?;
+        let lock_path = dir.path().join(owo_ctl::DEFAULT_LOCK_NAME);
+        fs::write(&lock_path, b"")?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(bad_lock_mode))?;
+
+        let sock_path = dir.path().join("owod.sock");
+        let err = CtlUnixListener::bind(&sock_path)
+            .err()
+            .ok_or("bind must fail closed on group/world-writable lockfile")?;
+        assert!(
+            matches!(err, CtlError::InsecurePermissions { mode, .. } if (mode & 0o777) == bad_lock_mode),
+            "expected InsecurePermissions({bad_lock_mode:#o}), got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&lock_path.display().to_string()),
+            "missing path in: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{bad_lock_mode:04o}")),
+            "missing octal mode in: {msg}"
+        );
+        assert!(
+            msg.contains("chmod 0600"),
+            "missing chmod guidance in: {msg}"
+        );
+
+        let after_mode = fs::symlink_metadata(&lock_path)?.permissions().mode() & 0o777;
+        assert_eq!(
+            after_mode, bad_lock_mode,
+            "lockfile mode must remain untouched on fail-closed"
+        );
+    }
+
+    // 3. Pre-existing stale 0666 socket file fails closed without unlinking or chmod.
+    {
+        let dir = TempTestDir::create("bad-stale-sock")?;
+        let sock_path = dir.path().join("owod.sock");
+        let raw = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        drop(raw);
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666))?;
+
+        let err = CtlUnixListener::bind(&sock_path)
+            .err()
+            .ok_or("bind must fail closed on pre-existing 0666 socket")?;
+        assert!(
+            matches!(err, CtlError::InsecurePermissions { mode, .. } if (mode & 0o777) == 0o666),
+            "expected InsecurePermissions(0666), got {err:?}"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&sock_path)?.permissions().mode() & 0o777,
+            0o666,
+            "stale 0666 socket must remain untouched on fail-closed"
+        );
+    }
+
+    // 4. Safe auto-heal regression: read-excessive 0644 lockfile tightens to 0600.
+    {
+        let dir = TempTestDir::create("safe-lock-0644")?;
+        let lock_path = dir.path().join(owo_ctl::DEFAULT_LOCK_NAME);
+        fs::write(&lock_path, b"")?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))?;
+
+        let sock_path = dir.path().join("owod.sock");
+        let listener = CtlUnixListener::bind(&sock_path)?;
+        assert_eq!(
+            fs::symlink_metadata(&lock_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        drop(listener);
+    }
+
+    Ok(())
+}

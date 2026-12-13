@@ -22,7 +22,7 @@ pub mod rpc_client;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -604,7 +604,9 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<(), RpcError> {
         .map_err(|err| io_err(format!("fsync dir '{}'", dir.display()), err))
 }
 
-/// Creates `dir` (recursively) at `0700` if missing, refusing symlinks and tightening drifted perms.
+/// Creates `dir` (recursively) at `0700` if missing, refusing symlinks, failing closed on wrong
+/// owner UID or group/world-writable modes (`mode & 0o022 != 0`), and tightening safe drifted
+/// read/exec-excessive perms to `0700`.
 pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), RpcError> {
     ensure_dir_internal(dir, true)
 }
@@ -636,7 +638,7 @@ fn ensure_dir_internal(dir: &Path, tighten_existing: bool) -> Result<(), RpcErro
             dir.display()
         )));
     }
-    if tighten_existing && (meta.permissions().mode() & 0o777) != 0o700 {
+    if tighten_existing {
         let dir_fd = OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
@@ -653,24 +655,75 @@ fn ensure_dir_internal(dir: &Path, tighten_existing: bool) -> Result<(), RpcErro
             .map_err(|err| io_err(format!("fstat dir '{}'", dir.display()), err))?;
         if !fd_meta.is_dir() {
             return Err(RpcError::InvalidArgument(format!(
-                "'{}' ceased to be a directory before chmod",
+                "'{}' ceased to be a directory before permission check",
                 dir.display()
             )));
         }
-        dir_fd
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|err| io_err(format!("chmod 0700 '{}'", dir.display()), err))?;
+        let expected_uid = owo_ctl::transport::current_euid();
+        let uid = fd_meta.uid();
+        let mode = fd_meta.permissions().mode() & 0o777;
+        if uid != expected_uid {
+            return Err(RpcError::Ctl(CtlError::InsecurePermissions {
+                path: dir.to_path_buf(),
+                mode,
+                uid,
+                expected_uid,
+                reason: "directory is not owned by the current effective user".into(),
+            }));
+        }
+        if (mode & 0o022) != 0 {
+            return Err(RpcError::Ctl(CtlError::InsecurePermissions {
+                path: dir.to_path_buf(),
+                mode,
+                uid,
+                expected_uid,
+                reason: format!(
+                    "refusing group/world-writable directory (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0700 '{}'` or remove it manually",
+                    dir.display()
+                ),
+            }));
+        }
+        if mode != 0o700 {
+            dir_fd
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|err| io_err(format!("chmod 0700 '{}'", dir.display()), err))?;
+        }
     }
     Ok(())
 }
 
-/// Hardens an existing regular file to `0600` via `O_NOFOLLOW` FD (immune to symlink races).
+/// Hardens an existing regular file to `0600` via `O_NOFOLLOW` FD (immune to symlink races),
+/// failing closed on wrong owner UID or group/world-writable modes (`mode & 0o022 != 0`).
 pub(crate) fn harden_regular_file_0600(path: &Path) -> Result<(), RpcError> {
     let file = open_regular_nofollow(path)?;
     let meta = file
         .metadata()
         .map_err(|err| io_err(format!("fstat '{}'", path.display()), err))?;
-    if (meta.permissions().mode() & 0o777) != 0o600 {
+    let expected_uid = owo_ctl::transport::current_euid();
+    let uid = meta.uid();
+    let mode = meta.permissions().mode() & 0o777;
+    if uid != expected_uid {
+        return Err(RpcError::Ctl(CtlError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: "file is not owned by the current effective user".into(),
+        }));
+    }
+    if (mode & 0o022) != 0 {
+        return Err(RpcError::Ctl(CtlError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: format!(
+                "refusing group/world-writable file (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0600 '{}'` or remove it manually",
+                path.display()
+            ),
+        }));
+    }
+    if mode != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| io_err(format!("chmod 0600 '{}'", path.display()), err))?;
     }

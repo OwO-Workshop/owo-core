@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -1100,8 +1100,37 @@ fn check_or_fix_dir_0700(
                 });
                 return;
             }
+            let expected_uid = owo_ctl::transport::current_euid();
+            let uid = meta.uid();
             let mode = meta.permissions().mode() & 0o777;
-            if mode == 0o700 {
+            if uid != expected_uid {
+                checks.push(DoctorCheckResult {
+                    id: id.to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(dir.display().to_string()),
+                    message: format!(
+                        "directory owned by uid {uid}, expected {expected_uid} (mode {mode:04o})"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering and fix ownership/permissions manually (not auto-fixed by `owo doctor --fix`)",
+                        dir.display()
+                    )),
+                });
+            } else if (mode & 0o022) != 0 {
+                checks.push(DoctorCheckResult {
+                    id: id.to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(dir.display().to_string()),
+                    message: format!(
+                        "refusing group/world-writable directory (mode {mode:04o}, possible tampering)"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering, then remove it or run `chmod 0700 '{}'` manually (not auto-fixed by `owo doctor --fix`)",
+                        dir.display(),
+                        dir.display()
+                    )),
+                });
+            } else if mode == 0o700 {
                 checks.push(DoctorCheckResult {
                     id: id.to_owned(),
                     status: "ok".to_owned(),
@@ -1115,15 +1144,19 @@ fn check_or_fix_dir_0700(
                         id: id.to_owned(),
                         status: "fixed".to_owned(),
                         target: Some(dir.display().to_string()),
-                        message: format!("tightened directory permissions from {mode:#o} to 0700"),
+                        message: format!("tightened directory permissions from {mode:04o} to 0700"),
                         fix_hint: None,
                     }),
                     Err(err) => checks.push(DoctorCheckResult {
                         id: id.to_owned(),
                         status: "failed".to_owned(),
                         target: Some(dir.display().to_string()),
-                        message: format!("failed to tighten permissions from {mode:#o}: {err}"),
-                        fix_hint: Some(format!("chmod 0700 '{}'", dir.display())),
+                        message: format!("failed to tighten permissions from {mode:04o}: {err}"),
+                        fix_hint: Some(format!(
+                            "Inspect '{}' for tampering, then run `chmod 0700 '{}'` manually",
+                            dir.display(),
+                            dir.display()
+                        )),
                     }),
                 }
             } else {
@@ -1131,7 +1164,7 @@ fn check_or_fix_dir_0700(
                     id: id.to_owned(),
                     status: "failed".to_owned(),
                     target: Some(dir.display().to_string()),
-                    message: format!("directory mode is {mode:#o}, expected 0700"),
+                    message: format!("directory mode is {mode:04o}, expected 0700"),
                     fix_hint: Some(
                         "Run `owo doctor --fix` to tighten permissions to 0700".to_owned(),
                     ),
@@ -1201,13 +1234,46 @@ fn check_or_fix_socket(
                 });
                 return;
             }
+            let expected_uid = owo_ctl::transport::current_euid();
+            let uid = meta.uid();
             let mode = meta.permissions().mode() & 0o777;
+            if uid != expected_uid {
+                checks.push(DoctorCheckResult {
+                    id: "socket.owod.mode".to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(socket_path.display().to_string()),
+                    message: format!(
+                        "owod.sock owned by uid {uid}, expected {expected_uid} (mode {mode:04o})"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering, remove it manually, and restart owod",
+                        socket_path.display()
+                    )),
+                });
+                return;
+            }
+            if (mode & 0o022) != 0 {
+                checks.push(DoctorCheckResult {
+                    id: "socket.owod.mode".to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(socket_path.display().to_string()),
+                    message: format!(
+                        "refusing group/world-writable owod.sock (mode {mode:04o}, possible tampering)"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering, remove it or run `chmod 0600 '{}'` manually, and restart owod",
+                        socket_path.display(),
+                        socket_path.display()
+                    )),
+                });
+                return;
+            }
             if mode != 0o600 {
                 checks.push(DoctorCheckResult {
                     id: "socket.owod.mode".to_owned(),
                     status: "failed".to_owned(),
                     target: Some(socket_path.display().to_string()),
-                    message: format!("owod.sock mode is {mode:#o}, expected 0600"),
+                    message: format!("owod.sock mode is {mode:04o}, expected 0600"),
                     fix_hint: Some("Restart owod to recreate owod.sock with 0600 permissions".to_owned()),
                 });
                 return;
@@ -1500,13 +1566,42 @@ fn check_or_fix_target_mode(
         }),
         Ok(Some(meta)) => {
             let expected = if meta.is_dir() { 0o700 } else { 0o600 };
+            let expected_uid = owo_ctl::transport::current_euid();
+            let uid = meta.uid();
             let mode = meta.permissions().mode() & 0o777;
-            if mode == expected {
+            if uid != expected_uid {
+                checks.push(DoctorCheckResult {
+                    id: id.to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(target.display().to_string()),
+                    message: format!(
+                        "path owned by uid {uid}, expected {expected_uid} (mode {mode:04o})"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering and fix ownership/permissions manually (not auto-fixed by `owo doctor --fix`)",
+                        target.display()
+                    )),
+                });
+            } else if (mode & 0o022) != 0 {
+                checks.push(DoctorCheckResult {
+                    id: id.to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(target.display().to_string()),
+                    message: format!(
+                        "refusing group/world-writable path (mode {mode:04o}, possible tampering)"
+                    ),
+                    fix_hint: Some(format!(
+                        "Inspect '{}' for tampering, then remove it or run `chmod {expected:04o} '{}'` manually (not auto-fixed by `owo doctor --fix`)",
+                        target.display(),
+                        target.display()
+                    )),
+                });
+            } else if mode == expected {
                 checks.push(DoctorCheckResult {
                     id: id.to_owned(),
                     status: "ok".to_owned(),
                     target: Some(target.display().to_string()),
-                    message: format!("permissions are {expected:#o}"),
+                    message: format!("permissions are {expected:04o}"),
                     fix_hint: None,
                 });
             } else if fix {
@@ -1520,7 +1615,7 @@ fn check_or_fix_target_mode(
                         id: id.to_owned(),
                         status: "fixed".to_owned(),
                         target: Some(target.display().to_string()),
-                        message: format!("tightened permissions from {mode:#o} to {expected:#o}"),
+                        message: format!("tightened permissions from {mode:04o} to {expected:04o}"),
                         fix_hint: None,
                     }),
                     Err(err) => checks.push(DoctorCheckResult {
@@ -1528,7 +1623,11 @@ fn check_or_fix_target_mode(
                         status: "failed".to_owned(),
                         target: Some(target.display().to_string()),
                         message: format!("failed to tighten permissions: {err}"),
-                        fix_hint: fix_hint.map(ToOwned::to_owned),
+                        fix_hint: Some(format!(
+                            "Inspect '{}' for tampering, then run `chmod {expected:04o} '{}'` manually",
+                            target.display(),
+                            target.display()
+                        )),
                     }),
                 }
             } else {
@@ -1536,7 +1635,7 @@ fn check_or_fix_target_mode(
                     id: id.to_owned(),
                     status: "failed".to_owned(),
                     target: Some(target.display().to_string()),
-                    message: format!("permissions are {mode:#o}, expected {expected:#o}"),
+                    message: format!("permissions are {mode:04o}, expected {expected:04o}"),
                     fix_hint: fix_hint
                         .map(ToOwned::to_owned)
                         .or_else(|| Some("Run `owo doctor --fix`".to_owned())),

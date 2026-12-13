@@ -478,12 +478,22 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, DbError> {
             .map_err(|err| DbError::io(format!("mkdir 0700 '{}'", parent.display()), err))?;
     }
 
-    let Some(meta) = ensure_not_symlink(parent)? else {
-        return Err(DbError::InvalidPath(format!(
-            "database parent '{}' vanished after creation",
-            parent.display()
-        )));
-    };
+    // Open directory with `O_NOFOLLOW` so UID/mode checks and any safe `fchmod` operate on
+    // a pinned FD immune to racing symlink swaps.
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                DbError::SymlinkRefused(parent.to_path_buf())
+            } else {
+                DbError::io(format!("open dir '{}'", parent.display()), err)
+            }
+        })?;
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| DbError::io(format!("fstat dir '{}'", parent.display()), err))?;
     if !meta.is_dir() {
         return Err(DbError::InvalidPath(format!(
             "database parent '{}' is not a directory",
@@ -491,22 +501,29 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, DbError> {
         )));
     }
     let expected_uid = current_euid();
+    let mode = meta.mode() & 0o777;
     if meta.uid() != expected_uid {
         return Err(DbError::InsecurePermissions {
             path: parent.to_path_buf(),
-            mode: meta.mode() & 0o777,
+            mode,
             uid: meta.uid(),
             expected_uid,
             reason: "parent directory is not owned by current user".into(),
         });
     }
-    if (meta.mode() & 0o077) != 0 {
-        // Open directory with `O_NOFOLLOW` so `fchmod` cannot follow a racing symlink swap.
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(parent)
-            .map_err(|err| DbError::io(format!("open dir '{}'", parent.display()), err))?;
+    if (mode & 0o022) != 0 {
+        return Err(DbError::InsecurePermissions {
+            path: parent.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: format!(
+                "refusing group/world-writable directory (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0700 '{}'` or remove it manually",
+                parent.display()
+            ),
+        });
+    }
+    if (mode & 0o077) != 0 {
         dir_fd
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|err| DbError::io(format!("fchmod 0700 '{}'", parent.display()), err))?;
@@ -516,7 +533,8 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, DbError> {
 }
 
 /// Opens `path` with `O_NOFOLLOW` (if it exists), verifies regular-file type + owner UID,
-/// and enforces `0600` permissions via `fchmod` (immune to symlink TOCTOU).
+/// fails closed on group/world-writable modes (`mode & 0o022 != 0`), and tightens safe
+/// read-excessive modes to `0600` via `fchmod` (immune to symlink TOCTOU).
 fn harden_regular_file_0600(path: &Path) -> Result<(), DbError> {
     let file = match OpenOptions::new()
         .read(true)
@@ -541,26 +559,39 @@ fn harden_regular_file_0600(path: &Path) -> Result<(), DbError> {
         )));
     }
     let expected_uid = current_euid();
+    let mode = meta.mode() & 0o777;
     if meta.uid() != expected_uid {
         return Err(DbError::InsecurePermissions {
             path: path.to_path_buf(),
-            mode: meta.mode() & 0o777,
+            mode,
             uid: meta.uid(),
             expected_uid,
             reason: "file is not owned by current user".into(),
         });
     }
-    if (meta.mode() & 0o777) != 0o600 {
+    if (mode & 0o022) != 0 {
+        return Err(DbError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: format!(
+                "refusing group/world-writable file (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0600 '{}'` or remove it manually",
+                path.display()
+            ),
+        });
+    }
+    if mode != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| DbError::io(format!("fchmod 0600 '{}'", path.display()), err))?;
         let verified = file
             .metadata()
             .map_err(|err| DbError::io(format!("verify fstat '{}'", path.display()), err))?;
-        let mode = verified.mode() & 0o777;
-        if mode != 0o600 {
+        let verified_mode = verified.mode() & 0o777;
+        if verified_mode != 0o600 {
             return Err(DbError::InsecurePermissions {
                 path: path.to_path_buf(),
-                mode,
+                mode: verified_mode,
                 uid: verified.uid(),
                 expected_uid,
                 reason: "file permissions must be 0600".into(),
