@@ -92,6 +92,7 @@ pub struct ProcessResourceUsage {
 #[derive(Debug, Clone)]
 pub struct ProcessUsageSampler {
     last_sample_at: Option<Instant>,
+    #[cfg(target_os = "macos")]
     last_cpu_ticks: Option<u64>,
     cached: Option<ProcessResourceUsage>,
     #[cfg(target_os = "macos")]
@@ -114,6 +115,7 @@ impl ProcessUsageSampler {
         let (timebase_numer, timebase_denom) = query_mach_timebase();
         Self {
             last_sample_at: None,
+            #[cfg(target_os = "macos")]
             last_cpu_ticks: None,
             cached: None,
             #[cfg(target_os = "macos")]
@@ -139,15 +141,14 @@ impl ProcessUsageSampler {
         self.sample_at(Instant::now())
     }
 
-    /// Returns the most recently cached reading without invoking any syscall.
-    #[must_use]
-    pub const fn cached(&self) -> Option<ProcessResourceUsage> {
-        self.cached
-    }
-
     #[cfg(target_os = "macos")]
     fn sample_at(&mut self, now: Instant) -> Option<ProcessResourceUsage> {
-        let raw = read_darwin_rusage()?;
+        let Some(raw) = read_darwin_rusage() else {
+            // Back off for the full sample interval even on syscall failure.
+            self.last_sample_at = Some(now);
+            self.cached = None;
+            return None;
+        };
         let total_ticks = raw.user_time.saturating_add(raw.system_time);
         let cpu_pct = match (self.last_sample_at, self.last_cpu_ticks) {
             (Some(prev_at), Some(prev_ticks)) => {
@@ -175,7 +176,6 @@ impl ProcessUsageSampler {
     #[cfg(not(target_os = "macos"))]
     fn sample_at(&mut self, now: Instant) -> Option<ProcessResourceUsage> {
         self.last_sample_at = Some(now);
-        self.last_cpu_ticks = None;
         self.cached = None;
         None
     }
@@ -185,7 +185,7 @@ impl ProcessUsageSampler {
 /// (floored at the 120Hz budget `8.333ms`). Returns `None` when `gpu_ms` is absent, negative, or
 /// non-finite.
 #[must_use]
-pub fn compute_gpu_pct(gpu_ms: Option<f32>, frame_dt_ms: f32) -> Option<f32> {
+fn compute_gpu_pct(gpu_ms: Option<f32>, frame_dt_ms: f32) -> Option<f32> {
     let gpu = gpu_ms?;
     if !gpu.is_finite() || gpu < 0.0 {
         return None;
@@ -212,14 +212,13 @@ pub fn format_process_telemetry_line(
 ) -> String {
     let mut out = String::with_capacity(32);
     match usage {
-        Some(u) if u.cpu_pct.is_finite() && u.cpu_pct >= 0.0 => {
-            let cpu = u.cpu_pct.clamp(0.0, MAX_DISPLAY_CPU_PCT as f32).round() as u32;
-            let _ = write!(out, "CPU {cpu}%");
-        }
-        _ => out.push_str("CPU --"),
-    }
-    match usage {
         Some(u) => {
+            if u.cpu_pct.is_finite() && u.cpu_pct >= 0.0 {
+                let cpu = u.cpu_pct.clamp(0.0, MAX_DISPLAY_CPU_PCT as f32).round() as u32;
+                let _ = write!(out, "CPU {cpu}%");
+            } else {
+                out.push_str("CPU --");
+            }
             let mib_rounded = ((u.phys_footprint_bytes as f64) / BYTES_PER_MIB).round() as u64;
             if mib_rounded >= 1024 {
                 let gib = (u.phys_footprint_bytes as f64) / BYTES_PER_GIB;
@@ -228,7 +227,7 @@ pub fn format_process_telemetry_line(
                 let _ = write!(out, "  RAM {mib_rounded}M");
             }
         }
-        None => out.push_str("  RAM --"),
+        None => out.push_str("CPU --  RAM --"),
     }
     match compute_gpu_pct(gpu_ms, frame_dt_ms) {
         Some(pct) => {
@@ -566,7 +565,7 @@ pub fn append_fps_overlay_with_usage(
 
     // 6. Row 2: compact process CPU%, physical RAM, and Metal GPU% telemetry strip.
     let frame_budget_ms = if fps > 0.0 {
-        (1000.0 / fps).max(TARGET_120HZ_FRAME_MS)
+        1000.0 / fps
     } else {
         TARGET_120HZ_FRAME_MS
     };
@@ -620,8 +619,7 @@ struct DarwinRusageSample {
 fn read_darwin_rusage() -> Option<DarwinRusageSample> {
     // SAFETY: `libc::rusage_info_v4` is a plain-old-data C struct of integers and a byte array.
     let mut rinfo: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    // SAFETY: `getpid()` has no preconditions and always returns the current process PID.
-    let pid = unsafe { libc::getpid() };
+    let pid = i32::try_from(std::process::id()).ok()?;
     if pid <= 0 {
         return None;
     }
@@ -1028,10 +1026,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn live_macos_process_usage_sampler_returns_valid_footprint_cpu_and_throttles() {
-        use std::time::Instant;
-
         let mut sampler = ProcessUsageSampler::new();
-        assert!(sampler.cached().is_none());
+        assert!(sampler.cached.is_none());
 
         let first = sampler.sample_now();
         assert!(first.is_some(), "macOS proc_pid_rusage should succeed");
