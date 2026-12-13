@@ -142,10 +142,13 @@ pub use model::{
     validate_third_party_service_id, verify_approval_peer_scope,
 };
 pub use peer::{
-    AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,
-    PeerCodeSigningIdentity, VerifiedPeer, is_launchd_socket_activation_peer, is_pid_descendant_of,
-    parent_pid, validate_audit_token_fields, validate_peer_code_signing,
-    verify_client_peer_with_policy, verify_peer, verify_peer_with_policy,
+    AuditToken, COMPILED_TEAM_ID, CallerOrigin, ENV_ALLOW_ADHOC_PEER_AUTH,
+    ENV_ENFORCE_CODE_SIGNING, INVALID_AUDIT_TOKEN, LaunchdActivationOutcome, MAX_PID_ANCESTRY_HOPS,
+    PeerAuthPolicy, PeerCodeSigningIdentity, ResolvedPeerAuth, VerifiedPeer,
+    is_launchd_socket_activation_peer, is_pid_descendant_of, parent_pid, query_self_code_signing,
+    resolve_current_build_peer_auth, resolve_peer_auth_for_build, validate_audit_token_fields,
+    validate_launchd_activation_peer, validate_peer_code_signing, verify_client_peer_with_policy,
+    verify_peer, verify_peer_with_policy,
 };
 pub use reconnect::{
     BackoffConfig, ReconnectMachine, ReconnectState, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,

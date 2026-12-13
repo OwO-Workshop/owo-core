@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use owo_ctl::{
-    resolve_socket_path, set_fd_cloexec, CtlUnixListener, HubDrainingReason, LogLevel,
-    LoggerConfig, MetricSample, OwoLogger, PeerAuthPolicy, DEBUG_METRICS_ENABLED,
+    resolve_current_build_peer_auth, resolve_socket_path, set_fd_cloexec, CtlUnixListener,
+    HubDrainingReason, LogLevel, LoggerConfig, MetricSample, OwoLogger, DEBUG_METRICS_ENABLED,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde::{Deserialize, Serialize};
@@ -250,6 +250,12 @@ fn run_serve(
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,
     };
 
+    // Resolve build-mode Security.framework / Team-ID enforcement policy FIRST (`PROG-075`),
+    // failing closed before binding/adopting any socket if a Developer ID release build lacks
+    // a valid Team ID or disagrees with `OWO_TEAM_ID`.
+    let resolved_auth = resolve_current_build_peer_auth()
+        .map_err(|err| format!("resolve peer auth policy: {err}"))?;
+
     // Adopt and verify any inherited `--launchd-fd` or macOS `launch_activate_socket("owod")` FD
     // BEFORE opening SQLite/kqueue descriptors so FD numbers can never alias.
     let listener = match launchd_fd {
@@ -258,22 +264,26 @@ fn run_serve(
             // validated fail-closed by `CtlUnixListener::from_launchd_fd_with_policy` before any
             // other descriptors are opened by this process.
             let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            CtlUnixListener::from_launchd_fd_with_policy(owned, &sock, PeerAuthPolicy::default())
-                .map_err(|err| format!("adopt launchd fd {raw_fd}: {err}"))?
+            CtlUnixListener::from_launchd_fd_with_policy(
+                owned,
+                &sock,
+                resolved_auth.peer_policy.clone(),
+            )
+            .map_err(|err| format!("adopt launchd fd {raw_fd}: {err}"))?
         }
         None => match try_adopt_launchd_socket("owod")? {
             Some(owned) => CtlUnixListener::from_launchd_fd_with_policy(
                 owned,
                 &sock,
-                PeerAuthPolicy::default(),
+                resolved_auth.peer_policy.clone(),
             )
             .map_err(|err| format!("adopt launchd socket 'owod' at {}: {err}", sock.display()))?,
-            None => CtlUnixListener::bind_with_policy(&sock, PeerAuthPolicy::default())
+            None => CtlUnixListener::bind_with_policy(&sock, resolved_auth.peer_policy.clone())
                 .map_err(|err| format!("bind owod socket {}: {err}", sock.display()))?,
         },
     };
 
-    let cfg = match data_dir {
+    let mut cfg = match data_dir {
         Some(dir) => HubConfig::in_dir(&dir),
         None => {
             let db_path = owod::db_migrations::default_owo_db_path()
@@ -288,6 +298,7 @@ fn run_serve(
             HubConfig::in_global_root(&global_root)
         }
     };
+    cfg.apply_signing_policy(&resolved_auth);
 
     let log_level = if DEBUG_METRICS_ENABLED {
         LogLevel::Debug

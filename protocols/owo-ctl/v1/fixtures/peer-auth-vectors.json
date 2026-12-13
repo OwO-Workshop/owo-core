@@ -1,0 +1,566 @@
+{
+  "protocol": "owo-ctl/2.0.0",
+  "description": "Golden deterministic peer authentication vectors for Darwin audit_token_t validation, launchd socket activation fallback, and Security.framework code-signing / Team-ID policy.",
+  "audit_token_vectors": [
+    {
+      "id": "valid_same_uid_full_match",
+      "description": "Same-UID peer with matching EUID, EGID, and PID passes",
+      "audit_token": [501, 501, 20, 501, 20, 4242, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": 4242,
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "valid_same_uid_optional_fields_omitted",
+      "description": "Same-UID peer passes when optional EGID and PID checks are omitted",
+      "audit_token": [501, 501, 20, 501, 20, 4242, 0, 7],
+      "expected_euid": 501,
+      "expected_egid": null,
+      "expected_pid": null,
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "valid_cold_launchd_pid1_token",
+      "description": "Cold launchd token (euid=0, egid=0, pid=1) passes when expected_euid=0",
+      "audit_token": [0, 0, 0, 0, 0, 1, 0, 1],
+      "expected_euid": 0,
+      "expected_egid": 0,
+      "expected_pid": 1,
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "reject_all_zero_token",
+      "description": "All-zero audit_token_t fails closed",
+      "audit_token": [0, 0, 0, 0, 0, 0, 0, 0],
+      "expected_euid": 501,
+      "expected_egid": null,
+      "expected_pid": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_invalid_audit_token_sentinel",
+      "description": "INVALID_AUDIT_TOKEN ([u32::MAX; 8]) fails closed",
+      "audit_token": [4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295],
+      "expected_euid": 501,
+      "expected_egid": null,
+      "expected_pid": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_euid_mismatch",
+      "description": "Different-UID audit token fails closed with PeerUidMismatch",
+      "audit_token": [502, 502, 20, 502, 20, 4242, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": 4242,
+      "expected_ok": false,
+      "expected_error": "peer_uid_mismatch"
+    },
+    {
+      "id": "reject_egid_mismatch",
+      "description": "Mismatched EGID fails closed",
+      "audit_token": [501, 501, 21, 501, 21, 4242, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": 4242,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_zero_pid",
+      "description": "Zero PID in audit_token_t fails closed",
+      "audit_token": [501, 501, 20, 501, 20, 0, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_overflow_pid",
+      "description": "PID exceeding i32::MAX (negative when cast to pid_t) fails closed",
+      "audit_token": [501, 501, 20, 501, 20, 2147483648, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": null,
+      "expected_pid": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_pid_mismatch",
+      "description": "Mismatched PID vs LOCAL_PEERPID fails closed",
+      "audit_token": [501, 501, 20, 501, 20, 4243, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": 4242,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "reject_non_positive_expected_pid",
+      "description": "Non-positive expected_pid fails closed",
+      "audit_token": [501, 501, 20, 501, 20, 4242, 0, 1],
+      "expected_euid": 501,
+      "expected_egid": 20,
+      "expected_pid": 0,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    }
+  ],
+  "launchd_activation_vectors": [
+    {
+      "id": "direct_same_uid_debug_server",
+      "description": "Server-side same-UID direct peer passes under debug unsigned policy",
+      "peer_uid": 501,
+      "peer_gid": 20,
+      "peer_pid": 4242,
+      "expected_uid": 501,
+      "audit_token": [501, 501, 20, 501, 20, 4242, 0, 1],
+      "allow_launchd_activation": false,
+      "verify_code_signing": false,
+      "expected_ok": true,
+      "expected_outcome": "direct_same_uid",
+      "expected_verify_code_signing": false,
+      "expected_error": null
+    },
+    {
+      "id": "direct_same_uid_release_client",
+      "description": "Client-side same-UID direct peer passes and requires code-signing check under release policy",
+      "peer_uid": 501,
+      "peer_gid": 20,
+      "peer_pid": 4242,
+      "expected_uid": 501,
+      "audit_token": [501, 501, 20, 501, 20, 4242, 0, 1],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": true,
+      "expected_outcome": "direct_same_uid",
+      "expected_verify_code_signing": true,
+      "expected_error": null
+    },
+    {
+      "id": "different_uid_non_root_rejected",
+      "description": "Different non-root UID always fails closed with PeerUidMismatch",
+      "peer_uid": 502,
+      "peer_gid": 20,
+      "peer_pid": 4242,
+      "expected_uid": 501,
+      "audit_token": [502, 502, 20, 502, 20, 4242, 0, 1],
+      "allow_launchd_activation": true,
+      "verify_code_signing": false,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_uid_mismatch"
+    },
+    {
+      "id": "cold_launchd_pid1_client_unsigned_policy",
+      "description": "Cold launchd fallback (uid=0, pid=1) accepted on client under unsigned policy",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 1,
+      "expected_uid": 501,
+      "audit_token": [0, 0, 0, 0, 0, 1, 0, 1],
+      "allow_launchd_activation": true,
+      "verify_code_signing": false,
+      "expected_ok": true,
+      "expected_outcome": "cold_launchd",
+      "expected_verify_code_signing": false,
+      "expected_error": null
+    },
+    {
+      "id": "cold_launchd_pid1_client_signed_policy",
+      "description": "Cold launchd fallback (uid=0, pid=1) accepted on client under signed policy before post-handshake reverify",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 1,
+      "expected_uid": 501,
+      "audit_token": [0, 0, 0, 0, 0, 1, 0, 1],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": true,
+      "expected_outcome": "cold_launchd",
+      "expected_verify_code_signing": false,
+      "expected_error": null
+    },
+    {
+      "id": "cold_launchd_pid1_server_always_rejected",
+      "description": "Server-side listener always rejects uid=0 pid=1",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 1,
+      "expected_uid": 501,
+      "audit_token": [0, 0, 0, 0, 0, 1, 0, 1],
+      "allow_launchd_activation": false,
+      "verify_code_signing": true,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_uid_mismatch"
+    },
+    {
+      "id": "cold_launchd_pid1_bad_token_rejected",
+      "description": "Cold launchd with all-zero audit token fails closed",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 1,
+      "expected_uid": 501,
+      "audit_token": [0, 0, 0, 0, 0, 0, 0, 0],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "warm_launchd_handoff_client_unsigned_policy",
+      "description": "Warm launchd handoff (uid=0, pid>1, token.euid=expected_uid) accepted on client under unsigned policy",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 5150,
+      "expected_uid": 501,
+      "audit_token": [501, 501, 20, 501, 20, 5150, 0, 12],
+      "allow_launchd_activation": true,
+      "verify_code_signing": false,
+      "expected_ok": true,
+      "expected_outcome": "warm_handoff",
+      "expected_verify_code_signing": false,
+      "expected_error": null
+    },
+    {
+      "id": "warm_launchd_handoff_client_signed_policy",
+      "description": "Warm launchd handoff (uid=0, pid>1, token.euid=expected_uid) enforces code signing under release policy",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 5150,
+      "expected_uid": 501,
+      "audit_token": [501, 501, 20, 501, 20, 5150, 0, 12],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": true,
+      "expected_outcome": "warm_handoff",
+      "expected_verify_code_signing": true,
+      "expected_error": null
+    },
+    {
+      "id": "warm_launchd_handoff_wrong_token_uid_rejected",
+      "description": "Warm launchd handoff fails closed when audit_token EUID belongs to another user",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 5150,
+      "expected_uid": 501,
+      "audit_token": [502, 502, 20, 502, 20, 5150, 0, 12],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_uid_mismatch"
+    },
+    {
+      "id": "warm_launchd_handoff_server_always_rejected",
+      "description": "Server-side listener always rejects warm launchd handoff",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 5150,
+      "expected_uid": 501,
+      "audit_token": [501, 501, 20, 501, 20, 5150, 0, 12],
+      "allow_launchd_activation": false,
+      "verify_code_signing": false,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_uid_mismatch"
+    },
+    {
+      "id": "non_launchd_root_process_rejected",
+      "description": "Arbitrary root peer (uid=0, pid=42, token.euid=0) fails closed with PeerUidMismatch",
+      "peer_uid": 0,
+      "peer_gid": 0,
+      "peer_pid": 42,
+      "expected_uid": 501,
+      "audit_token": [0, 0, 0, 0, 0, 42, 0, 1],
+      "allow_launchd_activation": true,
+      "verify_code_signing": true,
+      "expected_ok": false,
+      "expected_outcome": null,
+      "expected_verify_code_signing": null,
+      "expected_error": "peer_uid_mismatch"
+    }
+  ],
+  "code_signing_vectors": [
+    {
+      "id": "matching_team_id_explicit_required_pass",
+      "description": "Same Developer ID Team ID passes when required_team_id is explicitly configured",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.macros",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "matching_team_id_inferred_from_self_pass",
+      "description": "Same Developer ID Team ID passes when inferred from self_identity",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.speak",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "mismatched_team_id_explicit_required_fail",
+      "description": "Different Developer ID Team ID fails closed against explicit required_team_id",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "com.other.tool",
+        "team_identifier": "OTHER99999",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "mismatched_team_id_inferred_from_self_fail",
+      "description": "Different Developer ID Team ID fails closed against inferred self Team ID",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "com.other.tool",
+        "team_identifier": "OTHER99999",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "adhoc_peer_rejected_against_dev_id_self",
+      "description": "Ad-hoc signed peer fails closed against Developer ID release binary",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "local-dev-client",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "adhoc_peer_rejected_when_required_team_id_set",
+      "description": "Ad-hoc peer fails closed whenever required_team_id is explicitly set even if self is ad-hoc",
+      "self_identity": {
+        "signing_identifier": "local-dev-owod",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "local-dev-client",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "adhoc_self_allows_adhoc_peer_when_required_team_id_unset",
+      "description": "Ad-hoc local build permits valid ad-hoc peer only when required_team_id is unset",
+      "self_identity": {
+        "signing_identifier": "local-dev-owod",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "local-dev-client",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "adhoc_self_allows_dev_id_peer_matching_required_team_id",
+      "description": "Ad-hoc self accepts Developer ID peer matching explicit required_team_id",
+      "self_identity": {
+        "signing_identifier": "local-dev-client",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": true,
+      "expected_error": null
+    },
+    {
+      "id": "dev_id_self_without_team_id_fails_closed",
+      "description": "Non-adhoc signed self process missing kSecCodeInfoTeamIdentifier fails closed",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": null,
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.macros",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "dev_id_peer_missing_team_id_fails_closed",
+      "description": "Non-adhoc peer missing team_identifier fails closed against Developer ID self",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.macros",
+        "team_identifier": null,
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "invalid_self_signature_fails_closed",
+      "description": "Invalid self code signature always fails closed",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": false
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.macros",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "invalid_peer_signature_fails_closed",
+      "description": "Invalid or tampered peer code signature always fails closed",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "dev.owo.macros",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": false
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "missing_peer_signing_identifier_fails_closed",
+      "description": "Unsigned peer without kSecCodeInfoIdentifier fails closed",
+      "self_identity": {
+        "signing_identifier": "dev.owo.owod",
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": null,
+        "team_identifier": "TEAM123456",
+        "is_adhoc": false,
+        "is_valid": true
+      },
+      "required_team_id": "TEAM123456",
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    },
+    {
+      "id": "empty_peer_signing_identifier_fails_closed",
+      "description": "Peer with empty kSecCodeInfoIdentifier fails closed",
+      "self_identity": {
+        "signing_identifier": "local-dev-owod",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "peer_identity": {
+        "signing_identifier": "",
+        "team_identifier": null,
+        "is_adhoc": true,
+        "is_valid": true
+      },
+      "required_team_id": null,
+      "expected_ok": false,
+      "expected_error": "peer_auth"
+    }
+  ]
+}
