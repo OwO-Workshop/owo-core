@@ -104,10 +104,10 @@ pub fn validate_audit_token_fields(
         }
     }
     let token_pid = audit_token[AUDIT_TOKEN_PID_INDEX];
-    if token_pid == 0 {
-        return Err(CtlError::PeerAuth(
-            "LOCAL_PEERTOKEN contains zero pid".into(),
-        ));
+    if token_pid == 0 || token_pid > i32::MAX as u32 {
+        return Err(CtlError::PeerAuth(format!(
+            "LOCAL_PEERTOKEN contains invalid pid {token_pid}"
+        )));
     }
     if let Some(pid) = expected_pid
         && (pid <= 0 || token_pid != pid as u32)
@@ -181,6 +181,182 @@ pub fn validate_peer_code_signing(
     Ok(())
 }
 
+/// Compiled-in Developer ID Team ID (`OWO_TEAM_ID`), when set at build time.
+pub const COMPILED_TEAM_ID: Option<&str> = option_env!("OWO_TEAM_ID");
+
+/// Opt-in environment flag (`OWO_ALLOW_ADHOC_PEER_AUTH=1`) permitting ad-hoc local release testing
+/// ONLY when neither `OWO_TEAM_ID` nor a Developer ID signature is present.
+pub const ENV_ALLOW_ADHOC_PEER_AUTH: &str = "OWO_ALLOW_ADHOC_PEER_AUTH";
+
+/// Opt-in environment flag (`OWO_ENFORCE_CODE_SIGNING=1`) enabling release-mode code-signing
+/// enforcement in debug builds.
+pub const ENV_ENFORCE_CODE_SIGNING: &str = "OWO_ENFORCE_CODE_SIGNING";
+
+/// Resolved peer authentication settings shared between the UDS listener ([`PeerAuthPolicy`])
+/// and `owod`'s [`crate::ServerConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPeerAuth {
+    pub peer_policy: PeerAuthPolicy,
+    pub enforce_team_id_for_owo: bool,
+}
+
+/// Inspects the current process's offline code-signing identity via macOS `Security.framework`
+/// (`SecCodeCopySelf` + `SecCodeCheckValidity(kSecCSNoNetworkAccess)`).
+pub fn query_self_code_signing() -> Result<PeerCodeSigningIdentity, CtlError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::query_self_code_signing()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CtlError::PeerAuth(
+            "Security.framework code-signing inspection is only supported on macOS".into(),
+        ))
+    }
+}
+
+/// Pure, testable builder resolving listener [`PeerAuthPolicy`] and `enforce_team_id_for_owo`
+/// for debug vs release builds, compiled `OWO_TEAM_ID`, and self code-signing identity.
+pub fn resolve_peer_auth_for_build(
+    is_release_build: bool,
+    compiled_team_id: Option<&str>,
+    self_identity: Option<&PeerCodeSigningIdentity>,
+    force_enforce_in_debug: bool,
+    allow_adhoc_override: bool,
+) -> Result<ResolvedPeerAuth, CtlError> {
+    if !is_release_build && !force_enforce_in_debug {
+        return Ok(ResolvedPeerAuth {
+            peer_policy: PeerAuthPolicy::default(),
+            enforce_team_id_for_owo: false,
+        });
+    }
+
+    let configured_team = compiled_team_id.map(str::trim).filter(|t| !t.is_empty());
+
+    if let Some(team) = configured_team {
+        if let Some(self_id) = self_identity {
+            if !self_id.is_valid {
+                return Err(CtlError::PeerAuth(
+                    "current process code signature is invalid (fail-closed)".into(),
+                ));
+            }
+            if !self_id.is_adhoc {
+                let self_team = self_id
+                    .team_identifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
+                if self_team != Some(team) {
+                    return Err(CtlError::PeerAuth(format!(
+                        "current Developer ID team identifier {self_team:?} does not match compiled OWO_TEAM_ID '{team}' (fail-closed)"
+                    )));
+                }
+            }
+        }
+        return Ok(ResolvedPeerAuth {
+            peer_policy: PeerAuthPolicy {
+                verify_code_signing: true,
+                required_team_id: Some(team.to_owned()),
+                ..PeerAuthPolicy::default()
+            },
+            enforce_team_id_for_owo: true,
+        });
+    }
+
+    let Some(self_id) = self_identity else {
+        return Err(CtlError::PeerAuth(
+            "release build requires OWO_TEAM_ID or verified self code-signing identity (fail-closed)"
+                .into(),
+        ));
+    };
+    if !self_id.is_valid {
+        return Err(CtlError::PeerAuth(
+            "current process code signature is invalid (fail-closed)".into(),
+        ));
+    }
+    if !self_id.is_adhoc {
+        let Some(team) = self_id
+            .team_identifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return Err(CtlError::PeerAuth(
+                "Developer ID release build lacks kSecCodeInfoTeamIdentifier (fail-closed)".into(),
+            ));
+        };
+        return Ok(ResolvedPeerAuth {
+            peer_policy: PeerAuthPolicy {
+                verify_code_signing: true,
+                required_team_id: Some(team.to_owned()),
+                ..PeerAuthPolicy::default()
+            },
+            enforce_team_id_for_owo: true,
+        });
+    }
+
+    // Explicit ad-hoc local-dev escape hatch applies ONLY when self is ad-hoc and OWO_TEAM_ID is unset.
+    if allow_adhoc_override {
+        return Ok(ResolvedPeerAuth {
+            peer_policy: PeerAuthPolicy::default(),
+            enforce_team_id_for_owo: false,
+        });
+    }
+    Ok(ResolvedPeerAuth {
+        peer_policy: PeerAuthPolicy {
+            verify_code_signing: true,
+            required_team_id: None,
+            ..PeerAuthPolicy::default()
+        },
+        enforce_team_id_for_owo: true,
+    })
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Resolves the active build's [`ResolvedPeerAuth`] policy using `cfg!(not(debug_assertions))`,
+/// compiled `OWO_TEAM_ID`, and offline `SecCodeCopySelf` inspection on macOS.
+pub fn resolve_current_build_peer_auth() -> Result<ResolvedPeerAuth, CtlError> {
+    let is_release = cfg!(not(debug_assertions));
+    let force_enforce = env_flag_enabled(ENV_ENFORCE_CODE_SIGNING);
+    let allow_adhoc_override = env_flag_enabled(ENV_ALLOW_ADHOC_PEER_AUTH);
+    if !is_release && !force_enforce {
+        return Ok(ResolvedPeerAuth {
+            peer_policy: PeerAuthPolicy::default(),
+            enforce_team_id_for_owo: false,
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    let self_identity = Some(query_self_code_signing()?);
+    #[cfg(not(target_os = "macos"))]
+    let self_identity: Option<PeerCodeSigningIdentity> = {
+        if COMPILED_TEAM_ID
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .is_none()
+        {
+            return Ok(ResolvedPeerAuth {
+                peer_policy: PeerAuthPolicy::default(),
+                enforce_team_id_for_owo: false,
+            });
+        }
+        None
+    };
+
+    resolve_peer_auth_for_build(
+        is_release,
+        COMPILED_TEAM_ID,
+        self_identity.as_ref(),
+        force_enforce,
+        allow_adhoc_override,
+    )
+}
+
 /// Returns `true` iff `(peer_uid, peer_pid)` identifies macOS `launchd` (UID 0, PID 1)
 /// owning a LaunchAgent `SockPathName` listening socket on behalf of the user's GUI domain.
 #[must_use]
@@ -203,9 +379,8 @@ fn peer_syscall_error(context: &str, err: std::io::Error) -> CtlError {
 }
 
 /// Verified outcome of a macOS `launchd` socket-activation peer policy check.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaunchdActivationOutcome {
+pub enum LaunchdActivationOutcome {
     /// Same-UID direct peer (no `launchd` handoff).
     DirectSameUid { verify_code_signing: bool },
     /// Cold `launchd` (`uid == 0, pid == 1`): accepted under both unsigned and signed policies
@@ -229,8 +404,7 @@ enum LaunchdActivationOutcome {
 ///
 /// Server-side callers (`allow_launchd_activation == false`) ALWAYS fail closed with
 /// [`CtlError::PeerUidMismatch`] whenever `peer_uid != expected_uid`.
-#[cfg(any(target_os = "macos", test))]
-fn validate_launchd_activation_peer(
+pub fn validate_launchd_activation_peer(
     peer_uid: u32,
     peer_gid: u32,
     peer_pid: i32,
@@ -605,7 +779,7 @@ mod macos {
         })
     }
 
-    fn query_self_code_signing() -> Result<PeerCodeSigningIdentity, CtlError> {
+    pub(super) fn query_self_code_signing() -> Result<PeerCodeSigningIdentity, CtlError> {
         let mut self_raw: *const c_void = ptr::null();
         // SAFETY: `self_raw` receives a retained SecCodeRef on success.
         let status = unsafe { SecCodeCopySelf(K_SEC_CS_DEFAULT_FLAGS, &mut self_raw) };

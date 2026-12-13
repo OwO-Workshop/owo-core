@@ -2810,3 +2810,131 @@ fn workspace_uri_parser_and_config_workspace_rpc_resolve_without_log_leak(
     server.stop();
     Ok(())
 }
+
+#[test]
+fn release_policy_builder_enforces_team_id_on_reserved_namespace_and_shm(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+
+    let dev_id_self = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.owod".into()),
+        team_identifier: Some("TEAM123456".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let dev_id_missing_team = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.owod".into()),
+        team_identifier: None,
+        is_adhoc: false,
+        is_valid: true,
+    };
+
+    // 1. Developer ID release build lacking Team ID fails closed before serving.
+    assert!(matches!(
+        owo_ctl::resolve_peer_auth_for_build(true, None, Some(&dev_id_missing_team), false, false),
+        Err(owo_ctl::CtlError::PeerAuth(_))
+    ));
+
+    // 2. Valid release policy enables both listener code-signing and hub Team-ID enforcement.
+    let resolved =
+        owo_ctl::resolve_peer_auth_for_build(true, None, Some(&dev_id_self), false, false)?;
+    assert!(resolved.peer_policy.verify_code_signing);
+    assert!(resolved.enforce_team_id_for_owo);
+    assert_eq!(
+        resolved.peer_policy.required_team_id.as_deref(),
+        Some("TEAM123456")
+    );
+
+    let cfg = HubConfig::in_dir(tmp.path()).with_signing_policy(&resolved);
+    assert!(cfg.server.enforce_team_id_for_owo);
+    assert_eq!(cfg.server.required_team_id.as_deref(), Some("TEAM123456"));
+    let mut hub = MicrokernelHub::open(cfg)?;
+
+    let register_owo_params = || -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        to_map(serde_json::to_value(sample_register_params(
+            "owo-macros",
+            std::process::id(),
+        ))?)
+    };
+
+    // 3. Ad-hoc and mismatched-Team-ID peers fail closed on reserved `owo-*` registration.
+    let mut adhoc_ctx = make_session("adhoc-prod", PeerRole::Product, None, 8101, 1, 1, true);
+    adhoc_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("local.macros".into()),
+        team_identifier: None,
+        is_adhoc: true,
+        is_valid: true,
+    });
+    let adhoc_reg_err = hub
+        .dispatch_request(&mut adhoc_ctx, "service.register", register_owo_params()?)
+        .err()
+        .ok_or("expected Forbidden for ad-hoc peer registering reserved owo-macros")?;
+    assert_eq!(adhoc_reg_err.error_code(), ErrorCode::Forbidden);
+
+    let mut wrong_team_ctx = make_session("wrong-team", PeerRole::Product, None, 8102, 2, 2, true);
+    wrong_team_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("com.evil.macros".into()),
+        team_identifier: Some("OTHER99999".into()),
+        is_adhoc: false,
+        is_valid: true,
+    });
+    let wrong_reg_err = hub
+        .dispatch_request(
+            &mut wrong_team_ctx,
+            "service.register",
+            register_owo_params()?,
+        )
+        .err()
+        .ok_or("expected Forbidden for mismatched Team ID registering reserved owo-macros")?;
+    assert_eq!(wrong_reg_err.error_code(), ErrorCode::Forbidden);
+
+    // 4. Matching Developer ID Team-ID peer succeeds on reserved `owo-*` registration.
+    let mut matching_ctx = make_session("valid-team", PeerRole::Product, None, 8103, 3, 3, true);
+    matching_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.macros".into()),
+        team_identifier: Some("TEAM123456".into()),
+        is_adhoc: false,
+        is_valid: true,
+    });
+    let reg_res = hub.dispatch_request(
+        &mut matching_ctx,
+        "service.register",
+        register_owo_params()?,
+    )?;
+    assert_eq!(reg_res["registered"], json!(true));
+
+    // 5. Ad-hoc and mismatched-Team-ID peers fail closed on `shm` stream.open, while matching succeeds.
+    for (label, ctx) in [
+        ("adhoc", &mut adhoc_ctx),
+        ("wrong-team", &mut wrong_team_ctx),
+    ] {
+        let shm_err = hub
+            .dispatch_request(
+                ctx,
+                "stream.open",
+                to_map(json!({
+                    "service_id": "owo-macros",
+                    "purpose": "audio.rms",
+                    "transports": ["shm"],
+                    "max_bytes": 4096
+                }))?,
+            )
+            .err()
+            .ok_or_else(|| format!("expected UnsupportedTransport for {label} peer shm open"))?;
+        assert_eq!(shm_err.error_code(), ErrorCode::UnsupportedTransport);
+    }
+
+    let shm_ok = hub.dispatch_request(
+        &mut matching_ctx,
+        "stream.open",
+        to_map(json!({
+            "service_id": "owo-macros",
+            "purpose": "audio.rms",
+            "transports": ["shm"],
+            "max_bytes": 4096
+        }))?,
+    )?;
+    assert_eq!(shm_ok["transport"], json!("shm"));
+
+    Ok(())
+}

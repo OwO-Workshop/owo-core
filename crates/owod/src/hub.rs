@@ -26,9 +26,9 @@ use owo_ctl::{
     FrameDecoder, FrameHeaderKind, HealthReportParams, HelloSnapshot, HubDrainingParams,
     HubDrainingReason, HubHandoffMode, InbandFrame, InflightTracker, PeerAuthPolicy,
     PeerCodeSigningIdentity, PeerRole, ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams,
-    RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus, StateDeltaParams,
-    StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
-    StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
+    ResolvedPeerAuth, RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus,
+    StateDeltaParams, StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams,
+    StreamCreditParams, StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
     APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS,
     MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
 };
@@ -554,7 +554,31 @@ impl HubConfig {
         cfg.component_dirs = component_dirs;
         cfg.app_bundle_dirs = default_app_bundle_dirs();
         cfg.shm_dir = Some(global_dir.join("run").join("shm"));
+        #[cfg(not(debug_assertions))]
+        {
+            match owo_ctl::resolve_current_build_peer_auth() {
+                Ok(resolved) => cfg.apply_signing_policy(&resolved),
+                Err(_) => {
+                    // Fail closed on reserved `owo-*` / `shm` if release self-inspection fails.
+                    cfg.server.enforce_team_id_for_owo = true;
+                    cfg.server.required_team_id = None;
+                }
+            }
+        }
         cfg
+    }
+
+    /// Applies resolved code-signing and Team-ID enforcement settings onto `self.server`.
+    pub fn apply_signing_policy(&mut self, resolved: &ResolvedPeerAuth) {
+        self.server.enforce_team_id_for_owo = resolved.enforce_team_id_for_owo;
+        self.server.required_team_id = resolved.peer_policy.required_team_id.clone();
+    }
+
+    /// Builder variant of [`HubConfig::apply_signing_policy`].
+    #[must_use]
+    pub fn with_signing_policy(mut self, resolved: &ResolvedPeerAuth) -> Self {
+        self.apply_signing_policy(resolved);
+        self
     }
 
     /// Builds the priority-ordered [`ComponentScanRoot`] list for this configuration.
@@ -2860,9 +2884,22 @@ impl HubServer {
         self.control.waker.wake();
     }
 
+    fn listener_peer_auth_policy(hub: &MicrokernelHub) -> PeerAuthPolicy {
+        if hub.config.server.enforce_team_id_for_owo {
+            PeerAuthPolicy {
+                verify_code_signing: true,
+                required_team_id: hub.config.server.required_team_id.clone(),
+                ..PeerAuthPolicy::default()
+            }
+        } else {
+            PeerAuthPolicy::default()
+        }
+    }
+
     /// Binds a new `0600` `AF_UNIX` listener at `socket_path` and starts serving `hub`.
     pub fn bind(socket_path: &Path, hub: MicrokernelHub) -> Result<Self, CtlError> {
-        let listener = CtlUnixListener::bind_with_policy(socket_path, PeerAuthPolicy::default())?;
+        let policy = Self::listener_peer_auth_policy(&hub);
+        let listener = CtlUnixListener::bind_with_policy(socket_path, policy)?;
         Self::start_with_listener(listener, hub)
     }
 
@@ -2873,11 +2910,8 @@ impl HubServer {
         socket_path: &Path,
         hub: MicrokernelHub,
     ) -> Result<Self, CtlError> {
-        let listener = CtlUnixListener::from_launchd_fd_with_policy(
-            fd,
-            socket_path,
-            PeerAuthPolicy::default(),
-        )?;
+        let policy = Self::listener_peer_auth_policy(&hub);
+        let listener = CtlUnixListener::from_launchd_fd_with_policy(fd, socket_path, policy)?;
         Self::start_with_listener(listener, hub)
     }
 

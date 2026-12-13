@@ -22,13 +22,15 @@ use owo_ctl::{
     EventSubscribeParams, FrameDecoder, HealthGetParams, HealthGetResult, HealthReportParams,
     HelloParams, HelloResult, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
     INVALID_AUDIT_TOKEN, JobCancelParams, JobCancelResult, JobProgressParams, JobState,
-    JobStatusParams, JobStatusResult, LEGACY_V1_VERSION_STR, LifecycleCloseWindowsParams,
+    JobStatusParams, JobStatusResult, LEGACY_V1_VERSION_STR, LaunchdActivationOutcome,
+    LifecycleCloseWindowsParams,
     LifecycleCloseWindowsResult, LifecycleQuitParams, LifecycleQuitResult, MAX_FRAME_BYTES,
     MAX_JSON_DEPTH,
     MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
     PROTOCOL_VERSION, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole, PollInterest,
     ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport, ProtocolVersion, ReconnectMachine,
-    ReconnectState, RegisterParams, RiskTier, ServerConfig, ServiceHealthStatus, SplitStream,
+    ReconnectState, RegisterParams, ResolvedPeerAuth, RiskTier, ServerConfig, ServiceHealthStatus,
+    SplitStream,
     StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StatePublishParams,
     StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, ThemePreset, ThemeSetParams,
     UiActiveSurfaceParams, UiActiveSurfaceResult, UiCloseParams, UiCloseResult, UiMode,
@@ -38,7 +40,8 @@ use owo_ctl::{
     UpdatePrepareResult, UpdateServiceDiff, check_json_depth, classify_compat, decode_frame,
     encode_frame, ensure_socket_dir, event_topic_matches_service, is_pid_descendant_of,
     is_valid_config_file, is_valid_event_topic, is_valid_job_progress_topic, is_valid_state_key,
-    is_valid_surface_id, negotiate, resolve_socket_path_with, validate_audit_token_fields,
+    is_valid_surface_id, negotiate, query_self_code_signing, resolve_peer_auth_for_build,
+    resolve_socket_path_with, validate_audit_token_fields, validate_launchd_activation_peer,
     validate_peer_code_signing, validate_socket_path, verify_approval_peer_scope,
     verify_socket_file, wait_ready,
 };
@@ -3897,6 +3900,376 @@ fn fail_closed_on_group_and_world_writable_socket_dir_and_lockfile() -> TestResu
             0o600
         );
         drop(listener);
+    }
+
+    Ok(())
+}
+
+fn parse_audit_token_array(
+    val: &Value,
+    label: &str,
+) -> Result<AuditToken, Box<dyn std::error::Error>> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{label}: audit_token must be an array"))?;
+    if arr.len() != 8 {
+        return Err(format!("{label}: audit_token must have 8 words, got {}", arr.len()).into());
+    }
+    let mut token = [0u32; 8];
+    for (idx, word) in arr.iter().enumerate() {
+        let num = word
+            .as_u64()
+            .ok_or_else(|| format!("{label}: audit_token[{idx}] must be an unsigned integer"))?;
+        token[idx] = u32::try_from(num)
+            .map_err(|_| format!("{label}: audit_token[{idx}] overflows u32: {num}"))?;
+    }
+    Ok(token)
+}
+
+fn parse_code_signing_identity(
+    val: &Value,
+    label: &str,
+) -> Result<PeerCodeSigningIdentity, Box<dyn std::error::Error>> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("{label}: identity must be an object"))?;
+    let signing_identifier = match obj.get("signing_identifier") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        other => return Err(format!("{label}: invalid signing_identifier {other:?}").into()),
+    };
+    let team_identifier = match obj.get("team_identifier") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        other => return Err(format!("{label}: invalid team_identifier {other:?}").into()),
+    };
+    let is_adhoc = obj
+        .get("is_adhoc")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{label}: missing bool is_adhoc"))?;
+    let is_valid = obj
+        .get("is_valid")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{label}: missing bool is_valid"))?;
+    Ok(PeerCodeSigningIdentity {
+        signing_identifier,
+        team_identifier,
+        is_adhoc,
+        is_valid,
+    })
+}
+
+fn classify_peer_auth_error(err: &CtlError) -> &'static str {
+    match err {
+        CtlError::PeerUidMismatch { .. } => "peer_uid_mismatch",
+        CtlError::PeerAuth(_) => "peer_auth",
+        _ => "other",
+    }
+}
+
+#[test]
+fn golden_peer_auth_vectors_parity_and_build_policy() -> TestResult {
+    let raw = fs::read_to_string(fixtures_dir().join("peer-auth-vectors.json"))?;
+    let doc: Value = serde_json::from_str(&raw)?;
+
+    // 1. `audit_token_vectors` -> `validate_audit_token_fields`
+    let audit_vectors = doc
+        .get("audit_token_vectors")
+        .and_then(Value::as_array)
+        .ok_or("missing audit_token_vectors array")?;
+    if audit_vectors.len() < 10 {
+        return Err(format!(
+            "expected >= 10 audit_token_vectors, got {}",
+            audit_vectors.len()
+        )
+        .into());
+    }
+    for vec in audit_vectors {
+        let id = vec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("vector missing id")?;
+        let token =
+            parse_audit_token_array(vec.get("audit_token").ok_or("missing audit_token")?, id)?;
+        let expected_euid = u32::try_from(
+            vec.get("expected_euid")
+                .and_then(Value::as_u64)
+                .ok_or("missing expected_euid")?,
+        )?;
+        let expected_egid = match vec.get("expected_egid") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(u32::try_from(v.as_u64().ok_or("invalid expected_egid")?)?),
+        };
+        let expected_pid = match vec.get("expected_pid") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(i32::try_from(v.as_i64().ok_or("invalid expected_pid")?)?),
+        };
+        let expected_ok = vec
+            .get("expected_ok")
+            .and_then(Value::as_bool)
+            .ok_or("missing expected_ok")?;
+        let expected_error = vec.get("expected_error").and_then(Value::as_str);
+
+        let res = validate_audit_token_fields(&token, expected_euid, expected_egid, expected_pid);
+        match (expected_ok, res) {
+            (true, Ok(())) => {}
+            (false, Err(err)) => {
+                assert_eq!(
+                    Some(classify_peer_auth_error(&err)),
+                    expected_error,
+                    "audit_token vector '{id}' error mismatch: {err:?}"
+                );
+            }
+            (true, Err(err)) => {
+                return Err(
+                    format!("audit_token vector '{id}' unexpectedly failed: {err:?}").into(),
+                );
+            }
+            (false, Ok(())) => {
+                return Err(format!("audit_token vector '{id}' unexpectedly passed").into());
+            }
+        }
+    }
+
+    // 2. `launchd_activation_vectors` -> `validate_launchd_activation_peer`
+    let launchd_vectors = doc
+        .get("launchd_activation_vectors")
+        .and_then(Value::as_array)
+        .ok_or("missing launchd_activation_vectors array")?;
+    if launchd_vectors.len() < 10 {
+        return Err(format!(
+            "expected >= 10 launchd_activation_vectors, got {}",
+            launchd_vectors.len()
+        )
+        .into());
+    }
+    for vec in launchd_vectors {
+        let id = vec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("vector missing id")?;
+        let peer_uid = u32::try_from(
+            vec.get("peer_uid")
+                .and_then(Value::as_u64)
+                .ok_or("missing peer_uid")?,
+        )?;
+        let peer_gid = u32::try_from(
+            vec.get("peer_gid")
+                .and_then(Value::as_u64)
+                .ok_or("missing peer_gid")?,
+        )?;
+        let peer_pid = i32::try_from(
+            vec.get("peer_pid")
+                .and_then(Value::as_i64)
+                .ok_or("missing peer_pid")?,
+        )?;
+        let expected_uid = u32::try_from(
+            vec.get("expected_uid")
+                .and_then(Value::as_u64)
+                .ok_or("missing expected_uid")?,
+        )?;
+        let token =
+            parse_audit_token_array(vec.get("audit_token").ok_or("missing audit_token")?, id)?;
+        let allow_launchd = vec
+            .get("allow_launchd_activation")
+            .and_then(Value::as_bool)
+            .ok_or("missing allow_launchd_activation")?;
+        let verify_code_signing = vec
+            .get("verify_code_signing")
+            .and_then(Value::as_bool)
+            .ok_or("missing verify_code_signing")?;
+        let expected_ok = vec
+            .get("expected_ok")
+            .and_then(Value::as_bool)
+            .ok_or("missing expected_ok")?;
+        let expected_outcome = vec.get("expected_outcome").and_then(Value::as_str);
+        let expected_verify = vec
+            .get("expected_verify_code_signing")
+            .and_then(Value::as_bool);
+        let expected_error = vec.get("expected_error").and_then(Value::as_str);
+
+        let policy = PeerAuthPolicy {
+            verify_code_signing,
+            ..PeerAuthPolicy::default()
+        };
+        let res = validate_launchd_activation_peer(
+            peer_uid,
+            peer_gid,
+            peer_pid,
+            expected_uid,
+            &token,
+            &policy,
+            allow_launchd,
+        );
+        match (expected_ok, res) {
+            (true, Ok(outcome)) => {
+                let (actual_name, actual_verify) = match outcome {
+                    LaunchdActivationOutcome::DirectSameUid {
+                        verify_code_signing,
+                    } => ("direct_same_uid", verify_code_signing),
+                    LaunchdActivationOutcome::ColdLaunchd => ("cold_launchd", false),
+                    LaunchdActivationOutcome::WarmHandoff {
+                        verify_code_signing,
+                    } => ("warm_handoff", verify_code_signing),
+                };
+                assert_eq!(
+                    Some(actual_name),
+                    expected_outcome,
+                    "launchd vector '{id}' outcome mismatch"
+                );
+                assert_eq!(
+                    Some(actual_verify),
+                    expected_verify,
+                    "launchd vector '{id}' verify_code_signing mismatch"
+                );
+            }
+            (false, Err(err)) => {
+                assert_eq!(
+                    Some(classify_peer_auth_error(&err)),
+                    expected_error,
+                    "launchd vector '{id}' error mismatch: {err:?}"
+                );
+            }
+            (true, Err(err)) => {
+                return Err(format!("launchd vector '{id}' unexpectedly failed: {err:?}").into());
+            }
+            (false, Ok(outcome)) => {
+                return Err(
+                    format!("launchd vector '{id}' unexpectedly passed: {outcome:?}").into(),
+                );
+            }
+        }
+    }
+
+    // 3. `code_signing_vectors` -> `validate_peer_code_signing`
+    let signing_vectors = doc
+        .get("code_signing_vectors")
+        .and_then(Value::as_array)
+        .ok_or("missing code_signing_vectors array")?;
+    if signing_vectors.len() < 12 {
+        return Err(format!(
+            "expected >= 12 code_signing_vectors, got {}",
+            signing_vectors.len()
+        )
+        .into());
+    }
+    for vec in signing_vectors {
+        let id = vec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("vector missing id")?;
+        let self_id = parse_code_signing_identity(
+            vec.get("self_identity").ok_or("missing self_identity")?,
+            id,
+        )?;
+        let peer_id = parse_code_signing_identity(
+            vec.get("peer_identity").ok_or("missing peer_identity")?,
+            id,
+        )?;
+        let required_team_id = vec.get("required_team_id").and_then(Value::as_str);
+        let expected_ok = vec
+            .get("expected_ok")
+            .and_then(Value::as_bool)
+            .ok_or("missing expected_ok")?;
+        let expected_error = vec.get("expected_error").and_then(Value::as_str);
+
+        let res = validate_peer_code_signing(&self_id, &peer_id, required_team_id);
+        match (expected_ok, res) {
+            (true, Ok(())) => {}
+            (false, Err(err)) => {
+                assert_eq!(
+                    Some(classify_peer_auth_error(&err)),
+                    expected_error,
+                    "code_signing vector '{id}' error mismatch: {err:?}"
+                );
+            }
+            (true, Err(err)) => {
+                return Err(
+                    format!("code_signing vector '{id}' unexpectedly failed: {err:?}").into(),
+                );
+            }
+            (false, Ok(())) => {
+                return Err(format!("code_signing vector '{id}' unexpectedly passed").into());
+            }
+        }
+    }
+
+    // 4. `resolve_peer_auth_for_build` covers debug vs release, Team-ID derivation, and fail-closed.
+    let dev_id_self = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.owod".into()),
+        team_identifier: Some("TEAM123456".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let dev_id_no_team = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.owod".into()),
+        team_identifier: None,
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let adhoc_self = PeerCodeSigningIdentity {
+        signing_identifier: Some("owod-local".into()),
+        team_identifier: None,
+        is_adhoc: true,
+        is_valid: true,
+    };
+
+    let debug_resolved: ResolvedPeerAuth =
+        resolve_peer_auth_for_build(false, None, Some(&dev_id_self), false, false)?;
+    assert!(!debug_resolved.peer_policy.verify_code_signing);
+    assert!(!debug_resolved.enforce_team_id_for_owo);
+    assert_eq!(debug_resolved.peer_policy.required_team_id, None);
+
+    let release_inferred =
+        resolve_peer_auth_for_build(true, None, Some(&dev_id_self), false, false)?;
+    assert!(release_inferred.peer_policy.verify_code_signing);
+    assert!(release_inferred.enforce_team_id_for_owo);
+    assert_eq!(
+        release_inferred.peer_policy.required_team_id.as_deref(),
+        Some("TEAM123456")
+    );
+
+    // Signed Developer ID release ignores `allow_adhoc_override`.
+    let release_signed_no_downgrade =
+        resolve_peer_auth_for_build(true, None, Some(&dev_id_self), false, true)?;
+    assert_eq!(release_signed_no_downgrade, release_inferred);
+
+    // Developer ID release lacking Team ID MUST fail closed.
+    assert!(matches!(
+        resolve_peer_auth_for_build(true, None, Some(&dev_id_no_team), false, false),
+        Err(CtlError::PeerAuth(_))
+    ));
+    // Mismatched compiled OWO_TEAM_ID vs Developer ID self Team ID MUST fail closed.
+    assert!(matches!(
+        resolve_peer_auth_for_build(true, Some("OTHER99999"), Some(&dev_id_self), false, false),
+        Err(CtlError::PeerAuth(_))
+    ));
+    // Ad-hoc release without override enforces verify_code_signing + enforce_team_id_for_owo.
+    let release_adhoc = resolve_peer_auth_for_build(true, None, Some(&adhoc_self), false, false)?;
+    assert!(release_adhoc.peer_policy.verify_code_signing);
+    assert!(release_adhoc.enforce_team_id_for_owo);
+    assert_eq!(release_adhoc.peer_policy.required_team_id, None);
+
+    // Explicit ad-hoc override works ONLY on unsigned/ad-hoc release without OWO_TEAM_ID.
+    let release_adhoc_opt_out =
+        resolve_peer_auth_for_build(true, None, Some(&adhoc_self), false, true)?;
+    assert!(!release_adhoc_opt_out.peer_policy.verify_code_signing);
+    assert!(!release_adhoc_opt_out.enforce_team_id_for_owo);
+
+    #[cfg(target_os = "macos")]
+    {
+        let live_self = query_self_code_signing()?;
+        assert!(
+            live_self.is_valid,
+            "live test binary self signature should be valid"
+        );
+        assert!(
+            live_self
+                .signing_identifier
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "live test binary should expose kSecCodeInfoIdentifier"
+        );
     }
 
     Ok(())
