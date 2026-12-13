@@ -4,114 +4,21 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 
 use owo_ctl::{
-    validate_peering_notification, CtlError, ErrorCode, InbandFrame, INBAND_STREAM_ID_LEN,
-    MAX_FRAME_BYTES, MAX_OPEN_STREAMS_PER_PEER,
+    CtlError, ErrorCode, InbandFrame, INBAND_STREAM_ID_LEN, MAX_FRAME_BYTES,
+    MAX_OPEN_STREAMS_PER_PEER,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+pub use owo_ctl::{
+    StreamCloseParams, StreamCreditParams, FEATURE_STREAM_CREDIT, MAX_CREDIT_WINDOW_BYTES,
+    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
+};
 
 use crate::BridgeError;
-
-/// Feature name advertised on `hello` for bridged `stream.credit` backpressure.
-pub const FEATURE_STREAM_CREDIT: &str = "stream_credit";
-
-/// Control-plane notification method granting additional inbound bytes on an `inband` stream.
-pub const METHOD_STREAM_CREDIT: &str = "stream.credit";
-
-/// Control-plane notification method closing a bridged `inband` stream and releasing credits.
-pub const METHOD_STREAM_CLOSE: &str = "stream.close";
 
 /// Default initial bidirectional credit window per bridged stream (`256 KiB`).
 pub const DEFAULT_INITIAL_CREDIT_BYTES: u64 = 256 * 1024;
 
-/// Hard upper bound on any single stream's credit window (`4 MiB`).
-pub const MAX_CREDIT_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-
 /// Default maximum buffered outbound bytes per stream while waiting for peer `stream.credit`.
 pub const DEFAULT_MAX_QUEUED_BYTES_PER_STREAM: usize = 1024 * 1024;
-
-/// Wire parameters for `Notify { method: "stream.credit", params }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamCreditParams {
-    pub stream_id: u32,
-    pub grant_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hop_count: Option<u8>,
-}
-
-impl StreamCreditParams {
-    /// Validates `stream.credit` parameters fail-closed.
-    pub fn validate(&self) -> Result<(), BridgeError> {
-        if self.stream_id == 0 {
-            return Err(BridgeError::Ctl(CtlError::InvalidParams(
-                "stream.credit stream_id must be >= 1".into(),
-            )));
-        }
-        if self.grant_bytes == 0 || self.grant_bytes > MAX_CREDIT_WINDOW_BYTES {
-            return Err(BridgeError::Ctl(CtlError::InvalidParams(format!(
-                "stream.credit grant_bytes {} outside 1..={MAX_CREDIT_WINDOW_BYTES}",
-                self.grant_bytes
-            ))));
-        }
-        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
-        Ok(())
-    }
-
-    /// Serializes into a JSON object map for an `owo-ctl` `Envelope::Notify`.
-    pub fn to_json_map(&self) -> Result<Map<String, Value>, BridgeError> {
-        self.validate()?;
-        let val = serde_json::to_value(self).map_err(|err| {
-            BridgeError::Ctl(CtlError::InvalidFrame(format!(
-                "serialize stream.credit params: {err}"
-            )))
-        })?;
-        match val {
-            Value::Object(map) => Ok(map),
-            _ => Err(BridgeError::Ctl(CtlError::InvalidFrame(
-                "stream.credit params did not serialize to object".into(),
-            ))),
-        }
-    }
-}
-
-/// Wire parameters for `Notify { method: "stream.close", params }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamCloseParams {
-    pub stream_id: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hop_count: Option<u8>,
-}
-
-impl StreamCloseParams {
-    /// Validates `stream.close` parameters fail-closed.
-    pub fn validate(&self) -> Result<(), BridgeError> {
-        if self.stream_id == 0 {
-            return Err(BridgeError::Ctl(CtlError::InvalidParams(
-                "stream.close stream_id must be >= 1".into(),
-            )));
-        }
-        if let Some(ref reason) = self.reason {
-            if reason.is_empty()
-                || reason.len() > 256
-                || reason.bytes().any(|b| b < 0x20 || b == 0x7F)
-            {
-                return Err(BridgeError::Ctl(CtlError::InvalidParams(
-                    "stream.close reason must be 1..=256 printable bytes".into(),
-                )));
-            }
-        }
-        validate_peering_notification(self.origin_host.as_deref(), self.hop_count, None)?;
-        Ok(())
-    }
-}
 
 /// Snapshot of credit window and queued bytes for one active bridged `inband` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

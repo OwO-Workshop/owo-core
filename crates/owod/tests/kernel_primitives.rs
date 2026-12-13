@@ -17,11 +17,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MAX_OPEN_STREAMS_PER_PEER, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerCodeSigningIdentity, PeerRole, RegisterParams, ServiceHealthStatus,
-    ShmRegion, StreamFdKind, StreamOpenParams, StreamOpenResult, StreamTransport, UptimeClock,
-    connect_verified, decode_borrowed_raw_payload, read_frame, recv_stream_fd, write_frame,
+    AbilityManifest, CBOR_RESERVED_BIT, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode,
+    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT,
+    HelloParams, HubDrainingParams, HubDrainingReason, HubHandoffMode, MAX_CREDIT_WINDOW_BYTES,
+    MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_OPEN_STREAMS_PER_PEER, METHOD_STREAM_CLOSE,
+    METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION, PeerCodeSigningIdentity, PeerRole,
+    RegisterParams, RpcCancelResult, ServiceHealthStatus, ShmRegion, StreamCloseParams,
+    StreamCreditParams, StreamFdKind, StreamOpenParams, StreamOpenResult, StreamTransport,
+    UptimeClock, WireFrame, connect_verified, decode_borrowed_raw_payload, read_frame,
+    read_wire_frame, recv_stream_fd, write_frame, write_inband_frame,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub, SessionContext};
 use owod::log_store::LogSubscriptionItem;
@@ -1897,5 +1901,780 @@ fn hub_draining_graceful_launchd_handoff_preserves_socket()
         "launchd-managed owod.sock must NOT be unlinked on graceful drain"
     );
 
+    Ok(())
+}
+
+#[test]
+fn live_inband_round_trip_and_bit30_unknown_stream_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Register target service.
+    let mut svc = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "inband-svc",
+        Some("inband-svc"),
+        true,
+    )?;
+    let _ = svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "inband-svc",
+            std::process::id(),
+        ))?)?,
+    )?;
+
+    // Connect caller and unauthorized third-party peer.
+    let caller = connect_client(&sock_path, PeerRole::Client, "inband-caller", None, false)?;
+    let intruder = connect_client(&sock_path, PeerRole::Client, "inband-intruder", None, false)?;
+
+    let mut caller_io = caller.into_inner();
+    let mut svc_io = svc.into_inner();
+    let mut intruder_io = intruder.into_inner();
+
+    // Open an `inband` stream over live HubServer.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 3,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "inband-svc",
+                "purpose": "pty.inband",
+                "transports": ["inband"]
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let res = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    let Envelope::ResOk { id: 3, result } = res else {
+        return Err(format!("expected ResOk for inband stream.open, got {res:?}").into());
+    };
+    let opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(opened.transport, StreamTransport::Inband);
+    assert_eq!(opened.fd_kind, None);
+    let sid = opened.stream_id;
+
+    // Target MUST receive `stream.open` notification (no FD).
+    let target_notify = read_frame(&mut svc_io, MAX_FRAME_BYTES)?;
+    match target_notify {
+        Envelope::Notify { method, params, .. } if method == "stream.open" => {
+            assert_eq!(params.get("stream_id"), Some(&json!(sid)));
+            assert_eq!(params.get("purpose"), Some(&json!("pty.inband")));
+            assert_eq!(params.get("transport"), Some(&json!("inband")));
+        }
+        other => {
+            return Err(format!("expected stream.open Notify at target, got {other:?}").into());
+        }
+    }
+
+    // Send `bit 31` InbandFrame payloads in BOTH directions without disconnect.
+    write_inband_frame(
+        &mut caller_io,
+        sid,
+        b"caller-to-svc-bin\x00\xff",
+        MAX_FRAME_BYTES,
+    )?;
+    match read_wire_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        WireFrame::Inband(frame) => {
+            assert_eq!(frame.stream_id, sid);
+            assert_eq!(frame.payload, b"caller-to-svc-bin\x00\xff");
+        }
+        other => return Err(format!("expected Inband frame at target, got {other:?}").into()),
+    }
+
+    write_inband_frame(&mut svc_io, sid, b"svc-to-caller-reply", MAX_FRAME_BYTES)?;
+    match read_wire_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        WireFrame::Inband(frame) => {
+            assert_eq!(frame.stream_id, sid);
+            assert_eq!(frame.payload, b"svc-to-caller-reply");
+        }
+        other => return Err(format!("expected Inband frame at caller, got {other:?}").into()),
+    }
+
+    // Unknown stream_id (9999), stream_id=0, and unauthorized intruder frame targeting `sid`
+    // MUST fail closed (never forwarded to target).
+    write_inband_frame(
+        &mut intruder_io,
+        sid,
+        b"spoofed-by-intruder",
+        MAX_FRAME_BYTES,
+    )?;
+    write_inband_frame(&mut caller_io, 9999, b"unknown-stream-id", MAX_FRAME_BYTES)?;
+    write_inband_frame(&mut caller_io, 0, b"zero-stream-id", MAX_FRAME_BYTES)?;
+    // Send a legitimate sentinel frame afterward; target MUST receive ONLY the sentinel.
+    write_inband_frame(
+        &mut caller_io,
+        sid,
+        b"sentinel-after-invalid",
+        MAX_FRAME_BYTES,
+    )?;
+    match read_wire_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        WireFrame::Inband(frame) => {
+            assert_eq!(frame.stream_id, sid);
+            assert_eq!(frame.payload, b"sentinel-after-invalid");
+        }
+        other => return Err(format!("expected sentinel Inband frame, got {other:?}").into()),
+    }
+
+    // Reserved `bit 30` CBOR header MUST fail closed and disconnect the peer.
+    let bad_client = connect_client(&sock_path, PeerRole::Client, "bit30-peer", None, false)?;
+    let mut bad_io = bad_client.into_inner();
+    let cbor_word = CBOR_RESERVED_BIT | 8u32;
+    let mut raw_bad = Vec::with_capacity(12);
+    raw_bad.extend_from_slice(&cbor_word.to_be_bytes());
+    raw_bad.extend_from_slice(b"12345678");
+    bad_io.write_all(&raw_bad)?;
+    bad_io.flush()?;
+    bad_io.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut eof_probe = [0u8; 1];
+    let n = bad_io.read(&mut eof_probe)?;
+    assert_eq!(
+        n, 0,
+        "bit 30 reserved frame must disconnect peer fail-closed"
+    );
+
+    // Existing healthy caller connection remains fully alive after inband traffic.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Ping { ts_ms: 42 },
+        MAX_FRAME_BYTES,
+    )?;
+    assert_eq!(
+        read_frame(&mut caller_io, MAX_FRAME_BYTES)?,
+        Envelope::Pong { ts_ms: 42 }
+    );
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn live_stream_credit_and_stream_close_routing_and_quota_release()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+
+    // Headless validation check on MicrokernelHub::dispatch_notify for invalid stream.credit.
+    {
+        let mut unit_hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("unit")))?;
+        let mut ctx = make_session("credit-cli", PeerRole::Client, None, 8101, 1, 1, false);
+        let opened = unit_hub.dispatch_request(
+            &mut ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "alpha",
+                "purpose": "pty.u",
+                "transports": ["inband"]
+            }))?,
+        )?;
+        let sid = opened
+            .get("stream_id")
+            .and_then(Value::as_u64)
+            .ok_or("missing stream_id")? as u32;
+        for bad_params in [
+            json!({ "stream_id": 0, "grant_bytes": 1024 }),
+            json!({ "stream_id": sid, "grant_bytes": 0 }),
+            json!({ "stream_id": sid, "grant_bytes": MAX_CREDIT_WINDOW_BYTES + 1 }),
+        ] {
+            let err = unit_hub
+                .dispatch_notify(&mut ctx, METHOD_STREAM_CREDIT, to_map(bad_params)?)
+                .err()
+                .ok_or("expected InvalidParams for bad stream.credit")?;
+            assert_eq!(err.error_code(), ErrorCode::InvalidParams);
+        }
+    }
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Verify `hello` negotiates `stream_credit` feature.
+    let mut svc_hello = make_hello(PeerRole::Product, "credit-svc", Some("credit-svc"), false);
+    svc_hello.features.push(FEATURE_STREAM_CREDIT.to_owned());
+    svc_hello
+        .required_features
+        .push(FEATURE_STREAM_CREDIT.to_owned());
+    let (svc_stream, svc_peer) = connect_verified(&sock_path, Duration::from_secs(2))?;
+    let mut svc = CtlClient::from_stream(svc_stream, svc_peer);
+    let svc_hello_res = svc.handshake(&svc_hello)?;
+    assert!(
+        svc_hello_res
+            .features
+            .iter()
+            .any(|f| f == FEATURE_STREAM_CREDIT),
+        "hello must negotiate stream_credit"
+    );
+    let _ = svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "credit-svc",
+            std::process::id(),
+        ))?)?,
+    )?;
+
+    let mut cli_hello = make_hello(PeerRole::Client, "credit-cli", None, false);
+    cli_hello.features.push(FEATURE_STREAM_CREDIT.to_owned());
+    cli_hello
+        .required_features
+        .push(FEATURE_STREAM_CREDIT.to_owned());
+    let (cli_stream, cli_peer) = connect_verified(&sock_path, Duration::from_secs(2))?;
+    let mut cli = CtlClient::from_stream(cli_stream, cli_peer);
+    let cli_hello_res = cli.handshake(&cli_hello)?;
+    assert!(
+        cli_hello_res
+            .features
+            .iter()
+            .any(|f| f == FEATURE_STREAM_CREDIT)
+    );
+
+    let mut caller_io = cli.into_inner();
+    let mut svc_io = svc.into_inner();
+
+    // Open MAX_OPEN_STREAMS_PER_PEER (32) inband streams so quota is full.
+    let mut stream_ids = Vec::with_capacity(MAX_OPEN_STREAMS_PER_PEER);
+    let mut next_id = 3u64;
+    for i in 0..MAX_OPEN_STREAMS_PER_PEER {
+        write_frame(
+            &mut caller_io,
+            &Envelope::Req {
+                id: next_id,
+                method: "stream.open".into(),
+                params: to_map(json!({
+                    "service_id": "credit-svc",
+                    "purpose": format!("pty.s{i}"),
+                    "transports": ["inband"]
+                }))?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        next_id += 2;
+        let Envelope::ResOk { result, .. } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+            return Err(format!("expected ResOk for stream #{i}").into());
+        };
+        let opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+        stream_ids.push(opened.stream_id);
+        let notify = read_frame(&mut svc_io, MAX_FRAME_BYTES)?;
+        assert!(matches!(notify, Envelope::Notify { ref method, .. } if method == "stream.open"));
+    }
+
+    // 33rd stream fails with TooManyInflight.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: next_id,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "credit-svc",
+                "purpose": "pty.overflow",
+                "transports": ["inband"]
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    next_id += 2;
+    let overflow_res = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    assert!(matches!(
+        overflow_res,
+        Envelope::ResErr { ref error, .. } if error.code == ErrorCode::TooManyInflight
+    ));
+
+    let sid = stream_ids[0];
+
+    // Unauthorized third-party peer MUST NOT be able to inject stream.credit or close `sid`.
+    let intruder = connect_client(&sock_path, PeerRole::Client, "credit-intruder", None, false)?;
+    let mut intruder_io = intruder.into_inner();
+    write_frame(
+        &mut intruder_io,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CREDIT.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: StreamCreditParams {
+                stream_id: sid,
+                grant_bytes: 1_024,
+                origin_host: None,
+                hop_count: None,
+            }
+            .to_json_map()?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    write_frame(
+        &mut intruder_io,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CLOSE.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: StreamCloseParams {
+                stream_id: sid,
+                reason: Some("spoof".into()),
+                origin_host: None,
+                hop_count: None,
+            }
+            .to_json_map()?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Send invalid stream.credit notifies first (stream_id=0, grant_bytes=0, > 4 MiB) — MUST fail closed.
+    for bad in [
+        json!({ "stream_id": 0, "grant_bytes": 1024 }),
+        json!({ "stream_id": sid, "grant_bytes": 0 }),
+        json!({ "stream_id": sid, "grant_bytes": MAX_CREDIT_WINDOW_BYTES + 1 }),
+    ] {
+        write_frame(
+            &mut caller_io,
+            &Envelope::Notify {
+                method: METHOD_STREAM_CREDIT.to_owned(),
+                seq: None,
+                ts_ms: None,
+                params: to_map(bad)?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+    }
+
+    // Valid stream.credit (caller -> target) arrives cleanly without any of the invalid ones.
+    let grant_c2s = StreamCreditParams {
+        stream_id: sid,
+        grant_bytes: 65_536,
+        origin_host: None,
+        hop_count: None,
+    };
+    write_frame(
+        &mut caller_io,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CREDIT.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: grant_c2s.to_json_map()?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        Envelope::Notify { method, params, .. } if method == METHOD_STREAM_CREDIT => {
+            let parsed: StreamCreditParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed, grant_c2s);
+        }
+        other => return Err(format!("expected stream.credit at target, got {other:?}").into()),
+    }
+
+    // Valid stream.credit at 4 MiB max boundary (target -> caller).
+    let grant_s2c = StreamCreditParams {
+        stream_id: sid,
+        grant_bytes: MAX_CREDIT_WINDOW_BYTES,
+        origin_host: None,
+        hop_count: None,
+    };
+    write_frame(
+        &mut svc_io,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CREDIT.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: grant_s2c.to_json_map()?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::Notify { method, params, .. } if method == METHOD_STREAM_CREDIT => {
+            let parsed: StreamCreditParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed, grant_s2c);
+        }
+        other => return Err(format!("expected stream.credit at caller, got {other:?}").into()),
+    }
+
+    // stream.close forwards to target AND frees the StreamBroker quota slot!
+    let close_msg = StreamCloseParams {
+        stream_id: sid,
+        reason: Some("eof".into()),
+        origin_host: None,
+        hop_count: None,
+    };
+    write_frame(
+        &mut caller_io,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CLOSE.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: close_msg.to_json_map()?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        Envelope::Notify { method, params, .. } if method == METHOD_STREAM_CLOSE => {
+            let parsed: StreamCloseParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed, close_msg);
+        }
+        other => return Err(format!("expected stream.close at target, got {other:?}").into()),
+    }
+
+    // Opening a new stream now succeeds because the quota slot was released!
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: next_id,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "credit-svc",
+                "purpose": "pty.reopened",
+                "transports": ["inband"]
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let reopened = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    assert!(
+        matches!(reopened, Envelope::ResOk { .. }),
+        "stream.close must free StreamBroker quota slot, got {reopened:?}"
+    );
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn live_inflight_tracker_limits_and_rpc_cancel_req_and_notify()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Register a slow target service that holds forwarded calls until we inspect/reply.
+    let mut svc = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "slow-svc",
+        Some("slow-svc"),
+        false,
+    )?;
+    let _ = svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "slow-svc",
+            std::process::id(),
+        ))?)?,
+    )?;
+    let mut svc_io = svc.into_inner();
+
+    let caller = connect_client(&sock_path, PeerRole::Client, "cancel-caller", None, false)?;
+    let mut caller_io = caller.into_inner();
+
+    // 1. Even client req.id MUST be rejected with InvalidFrame.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 4,
+            method: "service.health".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResErr { id: 4, error } => {
+            assert_eq!(error.code, ErrorCode::InvalidFrame);
+        }
+        other => {
+            return Err(format!("expected InvalidFrame for even req.id, got {other:?}").into());
+        }
+    }
+
+    // 2. Send active forwarded service.call (id=3) and verify duplicate req.id=3 is rejected.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 3,
+            method: "service.call".into(),
+            params: to_map(json!({
+                "service_id": "slow-svc",
+                "action": "sleep",
+                "arguments": { "n": 1 }
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::Req {
+        id: target_id_1,
+        method: fwd_method_1,
+        ..
+    } = read_frame(&mut svc_io, MAX_FRAME_BYTES)?
+    else {
+        return Err("expected forwarded service.call #1 at slow-svc".into());
+    };
+    assert_eq!(fwd_method_1, "service.call");
+    assert_eq!(target_id_1 % 2, 0);
+
+    // Duplicate in-flight id=3 -> InvalidFrame (does NOT cancel original id=3).
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 3,
+            method: "service.health".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResErr { id: 3, error } => {
+            assert_eq!(error.code, ErrorCode::InvalidFrame);
+        }
+        other => {
+            return Err(
+                format!("expected InvalidFrame for duplicate req.id, got {other:?}").into(),
+            );
+        }
+    }
+
+    // 3. Cancel active forwarded service.call (id=3) via Req rpc.cancel.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 5,
+            method: "rpc.cancel".into(),
+            params: to_map(json!({ "target_id": 3, "reason": "user_abort" }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let r1 = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    let r2 = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    let mut saw_cancelled_3 = false;
+    let mut saw_cancel_ok_5 = false;
+    for frame in [r1, r2] {
+        match frame {
+            Envelope::ResErr { id: 3, error } => {
+                assert_eq!(error.code, ErrorCode::Cancelled);
+                saw_cancelled_3 = true;
+            }
+            Envelope::ResOk { id: 5, result } => {
+                let parsed: RpcCancelResult = serde_json::from_value(Value::Object(result))?;
+                assert_eq!(parsed.target_id, 3);
+                assert!(parsed.cancelled);
+                assert!(!parsed.already_completed);
+                saw_cancel_ok_5 = true;
+            }
+            other => return Err(format!("unexpected frame after Req rpc.cancel: {other:?}").into()),
+        }
+    }
+    assert!(saw_cancelled_3 && saw_cancel_ok_5);
+
+    // Target service MUST receive forwarded rpc.cancel notification for target_id_1.
+    match read_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        Envelope::Notify { method, params, .. } if method == "rpc.cancel" => {
+            assert_eq!(params.get("target_id"), Some(&json!(target_id_1)));
+            assert_eq!(params.get("reason"), Some(&json!("user_abort")));
+        }
+        other => {
+            return Err(
+                format!("expected forwarded rpc.cancel Notify at target, got {other:?}").into(),
+            );
+        }
+    }
+
+    // Target sends a LATE ResOk for target_id_1 — MUST be suppressed!
+    write_frame(
+        &mut svc_io,
+        &Envelope::ResOk {
+            id: target_id_1,
+            result: to_map(json!({ "late": true }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Duplicate Req rpc.cancel for id=3 -> cancelled: false, already_completed: true
+    // (and if late ResOk had leaked, we would read id=3 here instead of id=7!).
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 7,
+            method: "rpc.cancel".into(),
+            params: to_map(json!({ "target_id": 3 }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResOk { id: 7, result } => {
+            let parsed: RpcCancelResult = serde_json::from_value(Value::Object(result))?;
+            assert_eq!(parsed.target_id, 3);
+            assert!(!parsed.cancelled);
+            assert!(parsed.already_completed);
+        }
+        other => {
+            return Err(format!("expected ResOk for duplicate rpc.cancel, got {other:?}").into());
+        }
+    }
+
+    // 4. Cancel active forwarded service.call (id=9) via one-way Notify rpc.cancel.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 9,
+            method: "service.call".into(),
+            params: to_map(json!({
+                "service_id": "slow-svc",
+                "action": "sleep",
+                "arguments": { "n": 2 }
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::Req {
+        id: target_id_2, ..
+    } = read_frame(&mut svc_io, MAX_FRAME_BYTES)?
+    else {
+        return Err("expected forwarded service.call #2 at slow-svc".into());
+    };
+
+    write_frame(
+        &mut caller_io,
+        &Envelope::Notify {
+            method: "rpc.cancel".into(),
+            seq: None,
+            ts_ms: None,
+            params: to_map(json!({ "target_id": 9, "reason": "notify_abort" }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Caller receives exactly one ResErr(Cancelled) for id=9.
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResErr { id: 9, error } => {
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        }
+        other => return Err(format!("expected ResErr(Cancelled) for id=9, got {other:?}").into()),
+    }
+
+    // Target receives forwarded rpc.cancel for target_id_2 and emits a LATE ResErr (suppressed).
+    match read_frame(&mut svc_io, MAX_FRAME_BYTES)? {
+        Envelope::Notify { method, params, .. } if method == "rpc.cancel" => {
+            assert_eq!(params.get("target_id"), Some(&json!(target_id_2)));
+            assert_eq!(params.get("reason"), Some(&json!("notify_abort")));
+        }
+        other => {
+            return Err(
+                format!("expected forwarded rpc.cancel #2 at target, got {other:?}").into(),
+            );
+        }
+    }
+    write_frame(
+        &mut svc_io,
+        &Envelope::ResErr {
+            id: target_id_2,
+            error: owo_ctl::ErrorObject::new(ErrorCode::InternalError, "late error"),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Late cancel after normal completion (id=11) -> cancelled: false, already_completed: true.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 11,
+            method: "service.health".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    assert!(matches!(
+        read_frame(&mut caller_io, MAX_FRAME_BYTES)?,
+        Envelope::ResOk { id: 11, .. }
+    ));
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 13,
+            method: "rpc.cancel".into(),
+            params: to_map(json!({ "target_id": 11 }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResOk { id: 13, result } => {
+            let parsed: RpcCancelResult = serde_json::from_value(Value::Object(result))?;
+            assert_eq!(parsed.target_id, 11);
+            assert!(!parsed.cancelled);
+            assert!(parsed.already_completed);
+        }
+        other => return Err(format!("expected late cancel ResOk for id=11, got {other:?}").into()),
+    }
+
+    // 5. Exceeding MAX_INFLIGHT_REQUESTS (32) MUST return TooManyInflight, and Notify rpc.cancel
+    // frees a slot even at 32/32!
+    for i in 0..MAX_INFLIGHT_REQUESTS {
+        let req_id = 101 + (i as u64) * 2;
+        write_frame(
+            &mut caller_io,
+            &Envelope::Req {
+                id: req_id,
+                method: "service.call".into(),
+                params: to_map(json!({
+                    "service_id": "slow-svc",
+                    "action": "hold",
+                    "arguments": { "slot": i }
+                }))?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let _ = read_frame(&mut svc_io, MAX_FRAME_BYTES)?;
+    }
+
+    let overflow_id = 101 + (MAX_INFLIGHT_REQUESTS as u64) * 2;
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: overflow_id,
+            method: "service.health".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResErr { id, error } if id == overflow_id => {
+            assert_eq!(error.code, ErrorCode::TooManyInflight);
+        }
+        other => {
+            return Err(format!("expected TooManyInflight on 33rd req, got {other:?}").into());
+        }
+    }
+
+    // One-way Notify rpc.cancel frees slot 101 so the next request succeeds.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Notify {
+            method: "rpc.cancel".into(),
+            seq: None,
+            ts_ms: None,
+            params: to_map(json!({ "target_id": 101 }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+        Envelope::ResErr { id: 101, error } => {
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        }
+        other => return Err(format!("expected Cancelled for id=101, got {other:?}").into()),
+    }
+
+    let recovered_id = overflow_id + 2;
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: recovered_id,
+            method: "service.health".into(),
+            params: Map::new(),
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    assert!(matches!(
+        read_frame(&mut caller_io, MAX_FRAME_BYTES)?,
+        Envelope::ResOk { id, .. } if id == recovered_id
+    ));
+
+    server.stop();
     Ok(())
 }

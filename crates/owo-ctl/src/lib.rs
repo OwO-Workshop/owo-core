@@ -105,20 +105,23 @@ pub use model::{
     ConfigValidateParams, ConfigValidateResult, ConfigValidationIssue, DrawCmd, Envelope,
     EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe,
     EventSubscribeParams, EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
+    FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus,
+    HealthGetParams, HealthGetResult,
     HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
     HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams, InjectEvent,
     JobCancel, JobCancelParams, JobCancelResult, JobProgress, JobProgressParams, JobState,
     JobStatus, JobStatusParams, JobStatusResult, LastError, LayoutRect, LifecycleCloseWindows,
     LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuit, LifecycleQuitParams,
-    LifecycleQuitResult, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_NOTIFICATION_HOP_COUNT,
-    MAX_STATE_KEYS_PER_SERVICE, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger,
+    LifecycleQuitResult, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
+    MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE, METHOD_STREAM_CLOSE,
+    METHOD_STREAM_CREDIT, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger,
     PeerRole, ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, ReadinessState,
     Register, RegisterParams, RegisterResult, ReplayCursor, Reversibility, RiskTier, RpcCancel,
     RpcCancelParams, RpcCancelResult, ServiceCall, ServiceCallParams, ServiceHealthStatus,
     StateDelta, StateDeltaParams, StateEntry, StateGet, StateGetParams, StateGetResult,
-    StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult, StreamOpen,
-    StreamOpenParams, StreamOpenResult, SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
+    StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult,
+    StreamCloseParams, StreamCreditParams, StreamOpen, StreamOpenParams, StreamOpenResult,
+    SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
     ThemeSet, ThemeSetParams, ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams,
     UiActiveSurfaceResult, UiClose, UiCloseParams, UiCloseResult, UiMode, UiOpen, UiOpenParams,
     UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams, UpdateApplyResult,
@@ -148,7 +151,9 @@ pub use reconnect::{
     BackoffConfig, ReconnectMachine, ReconnectState, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
     is_security_error,
 };
-pub use server::{CtlServerSession, ServerConfig, negotiate_features, negotiate_hello};
+pub use server::{
+    CtlServerSession, InflightTracker, ServerConfig, negotiate_features, negotiate_hello,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use sim::{
     CtlListener, CtlTransport, InMemoryListener, InMemoryTransport, PeerAuth, SimClock, SimPeerAuth,

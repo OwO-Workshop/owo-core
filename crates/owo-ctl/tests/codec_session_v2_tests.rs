@@ -21,12 +21,13 @@ use owo_ctl::{
     AuditToken, BorrowedRawEnvelope, CallerOrigin, ClientIdentity, ConfigChangedParams, CtlClient,
     CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
     EventLaggedParams, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    FrameDecoder, HelloParams, HelloSnapshot, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE,
-    MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_JSON_DEPTH, MAX_NOTIFICATION_HOP_COUNT,
-    MAX_STATE_KEYS_PER_SERVICE, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
+    FEATURE_STREAM_CREDIT, FrameDecoder, HelloParams, HelloSnapshot, InflightTracker,
+    MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES, MAX_FRAME_BYTES,
+    MAX_INFLIGHT_REQUESTS, MAX_JSON_DEPTH, MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE,
+    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
     PeerCodeSigningIdentity, PeerReverifyFn, PeerRole, RawEnvelope, RawWireFrame, RpcCancelParams,
-    RpcCancelResult, ServerConfig, ServiceCallParams, StateDeltaParams, StreamOpenParams,
-    ThemePreset, VerifiedPeer, WireFrame, decode_borrowed_raw_payload, decode_frame,
+    RpcCancelResult, ServerConfig, ServiceCallParams, StateDeltaParams, StreamCloseParams,
+    StreamCreditParams, StreamOpenParams, ThemePreset, VerifiedPeer, WireFrame, decode_borrowed_raw_payload, decode_frame,
     decode_raw_frame, decode_raw_wire_frame, decode_wire_frame, encode_borrowed_raw_frame,
     encode_frame, encode_raw_frame, encode_wire_frame, enforce_call_deadline,
     event_topic_matches_service, is_async_op_worker_crashed, is_canonical_noop_config_value,
@@ -1424,6 +1425,135 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     assert!(cli.has_feature(FEATURE_SCM_RIGHTS));
     assert_eq!(res.hub_epoch, Some(3));
     srv_handle.join().map_err(|_| "uds thread panicked")??;
+
+    Ok(())
+}
+
+#[test]
+fn stream_credit_params_default_feature_and_inflight_tracker_into_parts() -> TestResult {
+    // ServerConfig::default() advertises stream_credit and negotiates it in hello.
+    let cfg = ServerConfig::default();
+    assert!(cfg.features.iter().any(|f| f == FEATURE_STREAM_CREDIT));
+    assert_eq!(METHOD_STREAM_CREDIT, "stream.credit");
+    assert_eq!(METHOD_STREAM_CLOSE, "stream.close");
+    let hello_res = negotiate_hello(
+        &cfg,
+        &sample_hello(
+            vec![FEATURE_INBAND_STREAMS.into(), FEATURE_STREAM_CREDIT.into()],
+            vec![FEATURE_STREAM_CREDIT.into()],
+        ),
+        "ses_aabbccddeeff0011".into(),
+        sample_snapshot(),
+    )?;
+    assert!(
+        hello_res
+            .features
+            .iter()
+            .any(|f| f == FEATURE_STREAM_CREDIT)
+    );
+
+    // StreamCreditParams validates 1..=4 MiB and rejects stream_id=0 / grant_bytes=0 / > 4 MiB.
+    let valid_credit = StreamCreditParams {
+        stream_id: 7,
+        grant_bytes: MAX_CREDIT_WINDOW_BYTES,
+        origin_host: None,
+        hop_count: None,
+    };
+    let map = valid_credit.to_json_map()?;
+    assert_eq!(map.get("stream_id"), Some(&json!(7)));
+    assert_eq!(
+        map.get("grant_bytes"),
+        Some(&json!(MAX_CREDIT_WINDOW_BYTES))
+    );
+
+    for bad in [
+        StreamCreditParams {
+            stream_id: 0,
+            grant_bytes: 1024,
+            origin_host: None,
+            hop_count: None,
+        },
+        StreamCreditParams {
+            stream_id: 1,
+            grant_bytes: 0,
+            origin_host: None,
+            hop_count: None,
+        },
+        StreamCreditParams {
+            stream_id: 1,
+            grant_bytes: MAX_CREDIT_WINDOW_BYTES + 1,
+            origin_host: None,
+            hop_count: None,
+        },
+    ] {
+        assert_eq!(
+            bad.validate().err().map(|e| e.error_code()),
+            Some(ErrorCode::InvalidParams)
+        );
+    }
+
+    // StreamCloseParams validates stream_id >= 1 and printable bounded reason.
+    let valid_close = StreamCloseParams {
+        stream_id: 7,
+        reason: Some("eof".into()),
+        origin_host: None,
+        hop_count: None,
+    };
+    assert_eq!(valid_close.to_json_map()?.get("stream_id"), Some(&json!(7)));
+    assert_eq!(
+        StreamCloseParams {
+            stream_id: 0,
+            reason: None,
+            origin_host: None,
+            hop_count: None,
+        }
+        .validate()
+        .err()
+        .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        StreamCloseParams {
+            stream_id: 1,
+            reason: Some("bad\nreason".into()),
+            origin_host: None,
+            hop_count: None,
+        }
+        .validate()
+        .err()
+        .map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+
+    // Public InflightTracker and CtlServerSession::into_parts preserve tracking state.
+    let mut tracker = InflightTracker::new();
+    tracker.track_incoming(3)?;
+    assert_eq!(tracker.active_count(), 1);
+    assert!(tracker.is_active(3));
+    assert_eq!(
+        tracker.track_incoming(4).err().map(|e| e.error_code()),
+        Some(ErrorCode::InvalidFrame)
+    );
+    assert_eq!(
+        tracker.track_incoming(3).err().map(|e| e.error_code()),
+        Some(ErrorCode::InvalidFrame)
+    );
+    let (cancel_res, should_emit) = tracker.cancel(3, Some("abort"))?;
+    assert!(cancel_res.cancelled);
+    assert!(!cancel_res.already_completed);
+    assert!(should_emit);
+    assert!(!tracker.complete(3));
+    let (dup_res, should_emit_dup) = tracker.cancel(3, None)?;
+    assert!(!dup_res.cancelled);
+    assert!(dup_res.already_completed);
+    assert!(!should_emit_dup);
+
+    let (a, _b) = UnixStream::pair()?;
+    let mut srv = CtlServerSession::new(a, sample_peer(501, 4242, None));
+    srv.track_incoming_request(9)?;
+    let (_stream, preserved) = srv.into_parts();
+    assert!(preserved.is_active(9));
+    assert_eq!(preserved.active_count(), 1);
 
     Ok(())
 }
