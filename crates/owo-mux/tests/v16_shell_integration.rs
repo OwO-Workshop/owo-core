@@ -3665,7 +3665,7 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
     live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
         session_id: active_id.clone(),
         title: "live".into(),
-        folder: String::new(),
+        folder_id: None,
         host: "macbook".into(),
         workspace: "owo".into(),
         cwd: None,
@@ -3688,7 +3688,7 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
     live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
         session_id: active_id,
         title: "live".into(),
-        folder: String::new(),
+        folder_id: None,
         host: "macbook".into(),
         workspace: "owo".into(),
         cwd: None,

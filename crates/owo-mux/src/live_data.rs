@@ -140,7 +140,7 @@ pub struct IssuesRefresh {
 pub struct LivePtySessionMeta {
     pub session_id: String,
     pub title: String,
-    pub folder: String,
+    pub folder_id: Option<String>,
     pub host: String,
     pub workspace: String,
     pub cwd: Option<PathBuf>,
@@ -1682,12 +1682,12 @@ pub fn map_ptyd_sessions(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| workspace.clone(), ToOwned::to_owned);
-        let folder = rec
+        let folder_id = rec
             .get("folder_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| "LOCAL".to_owned(), ToOwned::to_owned);
+            .map(ToOwned::to_owned);
         let host = rec
             .get("host_id")
             .and_then(Value::as_str)
@@ -1701,7 +1701,7 @@ pub fn map_ptyd_sessions(
         out.push(LivePtySessionMeta {
             session_id: session_id.to_owned(),
             title,
-            folder,
+            folder_id,
             host,
             workspace,
             cwd,

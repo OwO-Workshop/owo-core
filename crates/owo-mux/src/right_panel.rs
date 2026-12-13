@@ -45,6 +45,27 @@ impl RightPanelTab {
             Self::Files => "Artifacts",
         }
     }
+
+    /// Canonical lowercase slug persisted in `owod` `mux.workspace`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tickets => "tickets",
+            Self::Speak => "speak",
+            Self::Files => "files",
+        }
+    }
+
+    /// Parses a persisted right-panel tab slug.
+    #[must_use]
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tickets" => Some(Self::Tickets),
+            "speak" => Some(Self::Speak),
+            "files" | "artifacts" => Some(Self::Files),
+            _ => None,
+        }
+    }
 }
 
 /// Live OwO Speak capture status displayed in the Right Panel `Speak` tab.

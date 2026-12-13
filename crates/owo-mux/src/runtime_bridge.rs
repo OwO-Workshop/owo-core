@@ -7,18 +7,18 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
     recv_stream_fd, wait_ready, write_frame, AbilityManifest, ArtifactRef, AudioCmd,
-    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
-    Envelope, ErrorCode, EventSubscribeParams, HelloParams, InjectBatchParams, LayoutRect,
-    PeerAuthPolicy, PeerRole, PollInterest, RegisterParams, RiskTier, ShmRegion, StateWatchParams,
-    StreamFdKind, StreamOpenParams, StreamTransport, SurfaceSpec, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, HelloParams,
+    InjectBatchParams, LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, RegisterParams,
+    RiskTier, ShmRegion, StateWatchParams, StreamFdKind, StreamOpenParams, StreamTransport,
+    SurfaceSpec, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -47,8 +47,8 @@ use crate::render_target::{
 };
 use crate::right_panel::ArtifactEntry;
 use crate::shell::{
-    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PtyShellAction, RefreshRequest,
-    ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
+    RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -117,6 +117,22 @@ pub enum MuxExitReason {
     ShutdownSignal,
     HubDisconnected,
 }
+
+/// Snapshot of display settings persisted in `owod` global `config_kv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedDisplayState {
+    pub mode: String,
+    pub palette: String,
+    pub biome: String,
+    pub audio: bool,
+    pub reduce_motion: bool,
+}
+
+const CONFIG_WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
+const CONFIG_WRITE_MAX_WAIT: Duration = Duration::from_millis(400);
+const CONFIG_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+static CONFIG_WRITER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct ArcClock<C: Clock>(Arc<C>);
@@ -726,6 +742,47 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn is_audio_disposed(&self) -> bool {
         !self.audio.is_queue_alive() && self.audio.is_effectively_muted()
+    }
+
+    #[must_use]
+    pub const fn display_audio_enabled(&self) -> bool {
+        self.audio.display_audio_enabled()
+    }
+
+    pub fn set_display_audio_enabled(&mut self, enabled: bool) {
+        self.audio.set_display_audio_enabled(enabled);
+    }
+
+    /// Captures the current display settings for `owod` global `config.set` persistence.
+    #[must_use]
+    pub fn persisted_display_state(&self) -> PersistedDisplayState {
+        PersistedDisplayState {
+            mode: self.display_mode().as_str().to_owned(),
+            palette: self.shell.boring_palette_id().to_owned(),
+            biome: self.shell.fun_biome_id().to_owned(),
+            audio: self.audio.display_audio_enabled(),
+            reduce_motion: self.shell.reduce_motion(),
+        }
+    }
+
+    /// Captures the current workspace layout for `owod` `"mux.workspace"` persistence.
+    #[must_use]
+    pub fn persisted_workspace_state(&self) -> PersistedMuxWorkspace {
+        self.shell.persisted_workspace_state()
+    }
+
+    /// Removes PTY tracking state for a closed session so stale IDs are never reused.
+    pub fn remove_closed_pty_mapping(&mut self, ui_session_id: &str, pty_session_id: &str) {
+        self.pty_id_by_session.remove(ui_session_id);
+        self.pty_id_by_session.remove(pty_session_id);
+        self.session_activity.remove(ui_session_id);
+        self.session_activity.remove(pty_session_id);
+        if self.live_pty_session_id.as_deref() == Some(pty_session_id)
+            || self.live_pty_session_id.as_deref() == Some(ui_session_id)
+        {
+            let active_ui = self.shell.left_rail().active_session_id().to_owned();
+            self.live_pty_session_id = self.pty_id_by_session.get(&active_ui).cloned();
+        }
     }
 
     #[must_use]
@@ -1362,6 +1419,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn apply_live_ptyd_sessions(&mut self, ptyd_map: &Map<String, Value>) -> bool {
         let sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
         if sessions.is_empty() {
+            self.shell.clear_pending_workspace_restore();
             return false;
         }
         let now_ms = self.clock.now_ms();
@@ -1400,12 +1458,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.apply_system_metrics(cpu, memory, volumes);
     }
 
-    /// Applies `config_kv` keys (`display.mode`, `display.biome`, `display.audio`,
-    /// `mux.skin`, `accessibility.reduce_motion`, `buddy.enabled`).
+    /// Applies `config_kv` keys (`display.mode`, `display.palette`, `display.biome`,
+    /// `display.audio`, `display.reduce_motion`/`accessibility.reduce_motion`, `mux.skin`,
+    /// `mux.workspace`, `buddy.enabled`).
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
     ) -> Result<DisplayMode, RenderError> {
+        let now = self.clock.now_ms();
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
             if !enabled && self.shell.buddy_installed() {
                 self.bridge.detach_shm();
@@ -1422,7 +1482,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     ))));
                 }
             };
-            let effective = self.shell.set_display_mode(requested);
+            let effective = self.shell.set_display_mode_recorded(requested, now);
             self.audio.set_display_mode(effective);
             self.custom_skin_override = false;
             if effective == DisplayMode::Boring {
@@ -1445,34 +1505,37 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some(palette) = cfg.get("display.palette").and_then(Value::as_str) {
             self.custom_skin_override = false;
-            let _ = self.shell.select_boring_palette(palette);
-            let now = self.clock.now_ms();
-            let _ = self.shell.settings_mut().set_value(
-                "display.palette",
-                Value::String(palette.to_owned()),
-                now,
-            );
+            if self.shell.select_boring_palette(palette) {
+                let _ = self.shell.settings_mut().set_value(
+                    "display.palette",
+                    Value::String(palette.to_owned()),
+                    now,
+                );
+            }
         }
 
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             self.custom_skin_override = false;
-            if self.shell.effective_display_mode() == DisplayMode::Fun {
-                let _ = self.shell.select_fun_biome(biome);
-                let now = self.clock.now_ms();
+            let matched_fun_biome = self.shell.select_fun_biome(biome);
+            if matched_fun_biome {
                 let _ = self.shell.settings_mut().set_value(
                     "display.biome",
                     Value::String(biome.to_owned()),
                     now,
                 );
-                self.skin = MuxSkin::from_registry(
-                    self.shell.palette_registry(),
-                    DisplayMode::Fun,
-                    DEFAULT_BORING_PALETTE,
-                    biome,
-                    self.shell.buddy_installed(),
-                );
-                let _ = self.bridge.seed_fun_ambient_if_idle();
-            } else {
+                if self.shell.effective_display_mode() == DisplayMode::Fun {
+                    self.skin = MuxSkin::from_registry(
+                        self.shell.palette_registry(),
+                        DisplayMode::Fun,
+                        DEFAULT_BORING_PALETTE,
+                        biome,
+                        self.shell.buddy_installed(),
+                    );
+                    let _ = self.bridge.seed_fun_ambient_if_idle();
+                }
+            } else if self.shell.effective_display_mode() == DisplayMode::Boring
+                && cfg.get("display.palette").is_none()
+            {
                 let _ = self.shell.select_boring_palette(biome);
             }
         }
@@ -1482,13 +1545,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         if let Some(reduce) = cfg
-            .get("accessibility.reduce_motion")
-            .or_else(|| cfg.get("display.reduce_motion"))
+            .get("display.reduce_motion")
+            .or_else(|| cfg.get("accessibility.reduce_motion"))
             .and_then(Value::as_bool)
         {
             self.pacer.set_reduce_motion(reduce);
-            let now = self.clock.now_ms();
             self.shell.set_reduce_motion(reduce, now);
+        }
+
+        if let Some(ws_val) = cfg.get("mux.workspace") {
+            if let Ok(ws) = serde_json::from_value::<PersistedMuxWorkspace>(ws_val.clone()) {
+                self.shell.apply_persisted_workspace(ws);
+            }
         }
 
         if let Some(skin_raw) = cfg.get("mux.skin").and_then(Value::as_str) {
@@ -1500,6 +1568,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.custom_skin_override = !outcome.fell_back_to_boring;
         }
 
+        self.sync_skin_from_shell();
         self.host.set_display(
             self.skin.active_id(),
             self.shell.effective_display_mode(),
@@ -1905,6 +1974,295 @@ enum PendingMuxReq {
         pty_session_id: String,
     },
     PtySessionResize,
+    PtySessionClose,
+}
+
+fn connect_config_client(
+    socket_path: &Path,
+    origin_client_id: &str,
+) -> Result<CtlClient<UnixStream>, CtlError> {
+    let mut client = CtlClient::connect_with_policy(
+        socket_path,
+        Duration::from_millis(500),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: origin_client_id.to_owned(),
+        },
+        capabilities: vec!["config.set".to_owned()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    Ok(client)
+}
+
+fn build_config_set_params(
+    origin_client_id: &str,
+    entries: Vec<ConfigSetEntry>,
+) -> Result<Map<String, Value>, CtlError> {
+    let params = ConfigSetParams {
+        entries,
+        client_id: Some(origin_client_id.to_owned()),
+        ..ConfigSetParams::default()
+    };
+    match serde_json::to_value(&params) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(CtlError::InvalidParams(
+            "serialize config.set params failed".into(),
+        )),
+    }
+}
+
+/// Persists global `owod` configuration entries via a `PeerRole::Client` `CtlClient` session.
+///
+/// `run_owod_mux_loop` connects as `PeerRole::Product`, which `owod` rejects with `Forbidden`
+/// for global `display.*` writes; using `PeerRole::Client` persists settings cleanly in `owo.db`
+/// with `origin_client_id` echo suppression.
+pub fn write_owod_global_config(
+    socket_path: &Path,
+    origin_client_id: &str,
+    entries: Vec<ConfigSetEntry>,
+) -> Result<Map<String, Value>, CtlError> {
+    if entries.is_empty() {
+        return Ok(Map::new());
+    }
+    let mut client = connect_config_client(socket_path, origin_client_id)?;
+    let params = build_config_set_params(origin_client_id, entries)?;
+    client.call("config.set", params)
+}
+
+fn diff_persisted_entries(
+    prev_display: Option<&PersistedDisplayState>,
+    cur_display: &PersistedDisplayState,
+    prev_workspace: Option<&PersistedMuxWorkspace>,
+    cur_workspace: Option<&PersistedMuxWorkspace>,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if let Some(prev) = prev_display {
+        if cur_display.mode != prev.mode {
+            out.push((
+                "display.mode".to_owned(),
+                Value::String(cur_display.mode.clone()),
+            ));
+        }
+        if cur_display.palette != prev.palette {
+            out.push((
+                "display.palette".to_owned(),
+                Value::String(cur_display.palette.clone()),
+            ));
+        }
+        if cur_display.biome != prev.biome {
+            out.push((
+                "display.biome".to_owned(),
+                Value::String(cur_display.biome.clone()),
+            ));
+        }
+        if cur_display.audio != prev.audio {
+            out.push(("display.audio".to_owned(), Value::Bool(cur_display.audio)));
+        }
+        if cur_display.reduce_motion != prev.reduce_motion {
+            out.push((
+                "display.reduce_motion".to_owned(),
+                Value::Bool(cur_display.reduce_motion),
+            ));
+        }
+    }
+    if let (Some(prev_ws), Some(cur_ws)) = (prev_workspace, cur_workspace) {
+        if cur_ws != prev_ws {
+            if let Ok(val) = serde_json::to_value(cur_ws) {
+                out.push(("mux.workspace".to_owned(), val));
+            }
+        }
+    }
+    out
+}
+
+struct ConfigSyncState {
+    origin_client_id: String,
+    last_display: Option<PersistedDisplayState>,
+    last_workspace: Option<PersistedMuxWorkspace>,
+    pending_entries: BTreeMap<String, Value>,
+    first_dirty_at: Option<Instant>,
+    last_dirty_at: Option<Instant>,
+    retry_after: Option<Instant>,
+    writer: Option<CtlClient<UnixStream>>,
+}
+
+impl ConfigSyncState {
+    fn new() -> Self {
+        let pid = std::process::id().max(1);
+        let seq = CONFIG_WRITER_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            origin_client_id: format!("owo-mux-cfg-{pid}-{seq}"),
+            last_display: None,
+            last_workspace: None,
+            pending_entries: BTreeMap::new(),
+            first_dirty_at: None,
+            last_dirty_at: None,
+            retry_after: None,
+            writer: None,
+        }
+    }
+
+    fn arm_display_baseline(&mut self, display: PersistedDisplayState) {
+        self.last_display = Some(display);
+    }
+
+    fn arm_workspace_baseline(&mut self, ws: PersistedMuxWorkspace) {
+        self.last_workspace = Some(ws);
+    }
+
+    fn should_suppress_echo(&self, payload: Option<&Map<String, Value>>) -> bool {
+        payload
+            .and_then(|p| p.get("origin_client_id"))
+            .and_then(Value::as_str)
+            == Some(self.origin_client_id.as_str())
+    }
+
+    fn on_remote_config_applied(
+        &mut self,
+        cfg_map: &Map<String, Value>,
+        display: PersistedDisplayState,
+        ws: PersistedMuxWorkspace,
+    ) {
+        self.last_display = Some(display);
+        if self.last_workspace.is_some() {
+            self.last_workspace = Some(ws);
+        }
+        for key in cfg_map.keys() {
+            self.pending_entries.remove(key);
+        }
+        if self.pending_entries.is_empty() {
+            self.first_dirty_at = None;
+            self.last_dirty_at = None;
+        }
+    }
+
+    fn observe(
+        &mut self,
+        display: PersistedDisplayState,
+        workspace: Option<PersistedMuxWorkspace>,
+        now: Instant,
+    ) {
+        if self.last_display.is_none() {
+            self.last_display = Some(display);
+            if let Some(ws) = workspace {
+                self.last_workspace = Some(ws);
+            }
+            return;
+        }
+        let changes = diff_persisted_entries(
+            self.last_display.as_ref(),
+            &display,
+            self.last_workspace.as_ref(),
+            workspace.as_ref(),
+        );
+        self.last_display = Some(display);
+        if let Some(ws) = workspace {
+            self.last_workspace = Some(ws);
+        }
+        if !changes.is_empty() {
+            for (k, v) in changes {
+                self.pending_entries.insert(k, v);
+            }
+            self.first_dirty_at.get_or_insert(now);
+            self.last_dirty_at = Some(now);
+        }
+    }
+
+    fn flush_if_due(&mut self, socket_path: &Path, now: Instant, force: bool) {
+        if self.pending_entries.is_empty() {
+            return;
+        }
+        if !force {
+            if self.retry_after.is_some_and(|t| now < t) {
+                return;
+            }
+            let debounce_ready = self
+                .last_dirty_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= CONFIG_WRITE_DEBOUNCE);
+            let max_wait_ready = self
+                .first_dirty_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= CONFIG_WRITE_MAX_WAIT);
+            if !debounce_ready && !max_wait_ready {
+                return;
+            }
+        }
+
+        let entries: Vec<ConfigSetEntry> = self
+            .pending_entries
+            .iter()
+            .map(|(key, value)| ConfigSetEntry {
+                key: key.clone(),
+                value: value.clone(),
+                extra: Map::new(),
+            })
+            .collect();
+        let params = match build_config_set_params(&self.origin_client_id, entries) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("owo-mux config.set serialize warning: {err}");
+                self.pending_entries.clear();
+                self.first_dirty_at = None;
+                self.last_dirty_at = None;
+                return;
+            }
+        };
+
+        let mut res = if let Some(ref mut client) = self.writer {
+            client.call("config.set", params.clone())
+        } else {
+            match connect_config_client(socket_path, &self.origin_client_id) {
+                Ok(mut client) => {
+                    let r = client.call("config.set", params.clone());
+                    if r.is_ok() {
+                        self.writer = Some(client);
+                    }
+                    r
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        if res.is_err() && self.writer.is_some() {
+            self.writer = None;
+            res = match connect_config_client(socket_path, &self.origin_client_id) {
+                Ok(mut client) => {
+                    let r = client.call("config.set", params);
+                    if r.is_ok() {
+                        self.writer = Some(client);
+                    }
+                    r
+                }
+                Err(err) => Err(err),
+            };
+        }
+
+        match res {
+            Ok(_) => {
+                self.pending_entries.clear();
+                self.first_dirty_at = None;
+                self.last_dirty_at = None;
+                self.retry_after = None;
+            }
+            Err(err) => {
+                self.writer = None;
+                self.retry_after = Some(now + CONFIG_WRITE_RETRY_BACKOFF);
+                eprintln!("owo-mux config.set persist warning: {err}");
+            }
+        }
+    }
 }
 
 fn send_req<W: io::Write>(
@@ -2123,6 +2481,32 @@ fn request_pty_session_resize<W: io::Write>(
     )
 }
 
+fn request_pty_session_close<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_close".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionClose,
+    )
+}
+
 fn startup_call<S: io::Read + io::Write>(
     stream: &mut S,
     max_frame_bytes: usize,
@@ -2211,12 +2595,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         Map::new(),
         &mut queued_notifies,
     )?;
-    if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
-        let mut guard = runtime
-            .lock()
-            .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
-        let _ = guard.apply_config_map(cfg_map)?;
-    }
+    let startup_cfg = match cfg_res.get("config") {
+        Some(Value::Object(cfg_map)) => Some(cfg_map.clone()),
+        _ => None,
+    };
 
     let ev_sub = EventSubscribeParams {
         topics: vec![
@@ -2281,6 +2663,20 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
                 guard.apply_state_delta(svc_id, key, false, payload);
             }
+        }
+    }
+
+    let mut config_sync = ConfigSyncState::new();
+    {
+        let mut guard = runtime
+            .lock()
+            .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+        if let Some(ref cfg_map) = startup_cfg {
+            let _ = guard.apply_config_map(cfg_map)?;
+        }
+        config_sync.arm_display_baseline(guard.persisted_display_state());
+        if !guard.shell().is_live_workspace() || !ptyd_seen {
+            config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
         }
     }
 
@@ -2373,11 +2769,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let payload = params.get("payload").and_then(Value::as_object);
-            let needs_cfg = if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
-                guard.apply_event(topic, p)
-            } else {
-                topic == "config.changed"
-            };
+            let needs_cfg =
+                if topic == "config.changed" && config_sync.should_suppress_echo(payload) {
+                    false
+                } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
+                    guard.apply_event(topic, p)
+                } else {
+                    topic == "config.changed"
+                };
             if needs_cfg {
                 send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes)?;
             }
@@ -2399,6 +2798,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             rows,
             actions,
             force_owod_refresh,
+            display_snapshot,
+            workspace_snapshot,
         ) = {
             let mut guard = runtime
                 .lock()
@@ -2423,6 +2824,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
             let force_owod_refresh = guard.take_owod_refresh_requested();
+            let display_snapshot = guard.persisted_display_state();
+            let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
+            let workspace_snapshot = workspace_ready.then(|| guard.persisted_workspace_state());
             (
                 mode,
                 shm_attached,
@@ -2437,8 +2841,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 rows,
                 actions,
                 force_owod_refresh,
+                display_snapshot,
+                workspace_snapshot,
             )
         };
+
+        let now_cfg = Instant::now();
+        config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
+        config_sync.flush_if_due(socket_path, now_cfg, false);
 
         if force_owod_refresh {
             last_health_at = None;
@@ -2710,6 +3120,23 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         Err(err) => eprintln!("owo-mux pty reconnect failed: {err}"),
                     }
                 }
+                PtyShellAction::CloseSession { session_id } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_close(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                    ) {
+                        eprintln!("owo-mux pty session_close failed: {err}");
+                    }
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.remove_closed_pty_mapping(&session_id, target_pty);
+                    }
+                }
             }
         }
 
@@ -2802,21 +3229,24 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let payload = params.get("payload").and_then(Value::as_object);
-                    let needs_cfg = if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
-                        let ts = guard.clock.now_ms();
-                        guard.shell_mut().monitor_wire_mut().record_wire_frame(
-                            ts,
-                            "owod",
-                            "owo-mux",
-                            topic,
-                            18,
-                            96,
-                            Value::Object(p.clone()),
-                        );
-                        guard.apply_event(topic, p)
-                    } else {
-                        topic == "config.changed"
-                    };
+                    let needs_cfg =
+                        if topic == "config.changed" && config_sync.should_suppress_echo(payload) {
+                            false
+                        } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
+                            let ts = guard.clock.now_ms();
+                            guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                                ts,
+                                "owod",
+                                "owo-mux",
+                                topic,
+                                18,
+                                96,
+                                Value::Object(p.clone()),
+                            );
+                            guard.apply_event(topic, p)
+                        } else {
+                            topic == "config.changed"
+                        };
                     if needs_cfg {
                         send_config_get(
                             &mut stream,
@@ -2877,10 +3307,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     if let Some(Value::Object(cfg_map)) = result.get("config") {
                         if let Ok(mut guard) = runtime.lock() {
                             let _ = guard.apply_config_map(cfg_map);
+                            config_sync.on_remote_config_applied(
+                                cfg_map,
+                                guard.persisted_display_state(),
+                                guard.persisted_workspace_state(),
+                            );
                         }
                     }
                 }
-                Some(PendingMuxReq::LogSubscribe | PendingMuxReq::PtySessionResize) => {}
+                Some(
+                    PendingMuxReq::LogSubscribe
+                    | PendingMuxReq::PtySessionResize
+                    | PendingMuxReq::PtySessionClose,
+                ) => {}
                 Some(PendingMuxReq::ServiceHealth) => {
                     health_pending = false;
                     if let Ok(mut guard) = runtime.lock() {
@@ -2906,13 +3345,16 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                 }
                 Some(PendingMuxReq::PtySessionList) => {
+                    let first_list = !pty_list_checked;
                     pty_list_checked = true;
                     pty_list_pending = false;
                     pty_bootstrap_pending = false;
                     let attach_active = if let Ok(mut guard) = runtime.lock() {
-                        if guard.apply_live_ptyd_sessions(&result)
-                            && !guard.shell().terminal().is_attached()
-                        {
+                        let had_live = guard.apply_live_ptyd_sessions(&result);
+                        if first_list {
+                            config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
+                        }
+                        if had_live && !guard.shell().terminal().is_attached() {
                             Some(guard.shell().left_rail().active_session_id().to_owned())
                         } else {
                             None
@@ -3059,6 +3501,35 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             },
             _ => {}
         }
+    }
+
+    // Final flush on clean shutdown so last close / display / workspace edits are never lost.
+    if let Ok(mut guard) = runtime.lock() {
+        let pty_map = guard.pty_id_by_session.clone();
+        let final_actions = guard.shell_mut().take_pty_actions();
+        for action in final_actions {
+            if let PtyShellAction::CloseSession { session_id } = action {
+                let target_pty = pty_map
+                    .get(&session_id)
+                    .map_or(session_id.as_str(), String::as_str);
+                let _ = request_pty_session_close(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    target_pty,
+                );
+                guard.remove_closed_pty_mapping(&session_id, target_pty);
+            }
+        }
+        let is_live_ws = guard.shell().is_live_workspace();
+        let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
+        let display_snapshot = guard.persisted_display_state();
+        let workspace_snapshot = workspace_ready.then(|| guard.persisted_workspace_state());
+        drop(guard);
+        let now_end = Instant::now();
+        config_sync.observe(display_snapshot, workspace_snapshot, now_end);
+        config_sync.flush_if_due(socket_path, now_end, true);
     }
 
     Ok(MuxExitReason::ShutdownSignal)
@@ -3354,6 +3825,74 @@ mod tests {
                 .ok_or("fun cfg 2")?,
         )?;
         assert!(rt.shell().buddy_sheet().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn config_sync_coalesces_diffs_and_suppresses_self_echo(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut sync = ConfigSyncState::new();
+        let base_display = PersistedDisplayState {
+            mode: "boring".into(),
+            palette: "slate-dark".into(),
+            biome: "ancient-temple".into(),
+            audio: false,
+            reduce_motion: false,
+        };
+        let t0 = Instant::now();
+        sync.arm_display_baseline(base_display.clone());
+
+        // Identical state produces zero pending writes.
+        sync.observe(base_display.clone(), None, t0);
+        assert!(sync.pending_entries.is_empty());
+
+        // Rapid biome edits coalesce to the latest biome value without touching unchanged keys.
+        let mut d1 = base_display.clone();
+        d1.biome = "space".into();
+        sync.observe(d1, None, t0 + Duration::from_millis(10));
+
+        let mut d2 = base_display;
+        d2.biome = "sakura-shrine".into();
+        d2.reduce_motion = true;
+        sync.observe(d2.clone(), None, t0 + Duration::from_millis(20));
+
+        assert_eq!(sync.pending_entries.len(), 2);
+        assert_eq!(
+            sync.pending_entries.get("display.biome"),
+            Some(&json!("sakura-shrine"))
+        );
+        assert_eq!(
+            sync.pending_entries.get("display.reduce_motion"),
+            Some(&json!(true))
+        );
+
+        // Self-originated config.changed is suppressed; remote origin is accepted.
+        let self_payload = json!({ "origin_client_id": sync.origin_client_id });
+        assert!(sync.should_suppress_echo(self_payload.as_object()));
+        let remote_payload = json!({ "origin_client_id": "owo-cli-other" });
+        assert!(!sync.should_suppress_echo(remote_payload.as_object()));
+
+        // Remote config apply drops overwritten keys from pending writes.
+        let remote_cfg = json!({ "display.biome": "deep-ocean" });
+        let ws = PersistedMuxWorkspace {
+            version: 1,
+            active_session_id: None,
+            right_panel_open: true,
+            right_panel_tab: "tickets".into(),
+            folders: Vec::new(),
+            sessions: Vec::new(),
+            habitat_buddy_id: None,
+            habitat_hat: None,
+            habitat_accessory: None,
+        };
+        let mut d3 = d2;
+        d3.biome = "deep-ocean".into();
+        sync.on_remote_config_applied(remote_cfg.as_object().ok_or("obj")?, d3, ws);
+        assert!(!sync.pending_entries.contains_key("display.biome"));
+        assert_eq!(
+            sync.pending_entries.get("display.reduce_motion"),
+            Some(&json!(true))
+        );
         Ok(())
     }
 }
