@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use owo_ctl::LayoutRect;
+use owo_ctl::{InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::atlas_cache::{decode_png_rgba, AtlasSpriteSheet};
+use owo_mux::clock::ManualClock;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::{
     LeftRailState, SessionLinkState, SessionStatus, KEYBAR_KEY_COUNT, KEYBAR_SPECS,
@@ -16,9 +17,12 @@ use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite};
 #[cfg(feature = "embedded-fun-assets")]
 use owo_mux::render_target::{Z_PANEL, Z_POPOVER};
+use owo_mux::shell::BoringShell;
 #[cfg(feature = "embedded-fun-assets")]
-use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary, TopBarState};
+use owo_mux::top_bar::AuthProviderSummary;
+use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use owo_mux::DisplayMode;
+use serde_json::{json, Map};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1038,6 +1042,197 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         .find(|q| q.id == "keybar")
         .ok_or("missing tight keybar")?;
     assert!(tight_keybar.y + tight_keybar.height <= 160.0 + f64::EPSILON);
+
+    Ok(())
+}
+
+#[test]
+fn ticket_139_empty_auth_pill_is_neutral_not_green_ok() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
+    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+
+    let mut disabled_demo = TopBarState::default_boring();
+    for prov in &mut disabled_demo.auth_providers {
+        prov.enabled = false;
+    }
+
+    for top_bar in [TopBarState::empty_live(), disabled_demo] {
+        assert_eq!(top_bar.fresh_auth_counts(), (0, 0));
+        assert_eq!(
+            top_bar.auth_summary_status(),
+            AuthProviderStatus::Unconfigured
+        );
+        assert_ne!(top_bar.auth_summary_status(), AuthProviderStatus::Fresh);
+        assert_ne!(AuthProviderStatus::Unconfigured.accessible_shape(), "✓");
+
+        for theme in [&boring_theme, &fun_theme] {
+            assert_eq!(
+                AuthProviderStatus::Unconfigured.lamp_color(theme),
+                theme.tokens.muted
+            );
+            assert_ne!(
+                AuthProviderStatus::Unconfigured.lamp_color(theme),
+                theme.tokens.ok
+            );
+
+            let mut scene =
+                RenderScene::new(1024, 80, 2.0, theme.tokens.bg, "clean-studio", theme.mode);
+            let mut hits = Vec::new();
+            top_bar.append_top_bar_scene(0.0, 0.0, 1024.0, 46.0, theme, &mut scene, &mut hits);
+
+            let lamp = scene
+                .quads
+                .iter()
+                .find(|q| q.id == "top_bar_auth_lamp")
+                .ok_or("missing top_bar_auth_lamp")?;
+            assert_eq!(lamp.color, theme.tokens.muted);
+            assert_ne!(lamp.color, theme.tokens.ok);
+            assert!(
+                !scene.quads.iter().any(|q| q.id == "top_bar_auth_lamp_glow"),
+                "unconfigured auth pill must not render a lit lamp glow"
+            );
+
+            let shape = scene
+                .texts
+                .iter()
+                .find(|t| t.id == "top_bar_auth_shape")
+                .ok_or("missing top_bar_auth_shape")?;
+            assert_eq!(shape.text, "-");
+            assert_ne!(shape.text, "✓");
+            assert_eq!(shape.color, theme.tokens.muted);
+
+            let count = scene
+                .texts
+                .iter()
+                .find(|t| t.id == "top_bar_auth_count")
+                .ok_or("missing top_bar_auth_count")?;
+            assert_eq!(count.text, "--");
+            assert_ne!(count.text, "ok");
+
+            let legacy_quads = top_bar.build_quads(1024.0, theme);
+            let legacy_lamp = legacy_quads
+                .iter()
+                .find(|q| q.id == "auth_lamp")
+                .ok_or("missing legacy auth_lamp")?;
+            assert_eq!(legacy_lamp.color, theme.tokens.muted);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ticket_139_auth_switch_confirm_setting_gates_handoff_on_click_and_enter() -> TestResult {
+    let clock = ManualClock::new(1_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    assert!(shell.auth_switch_confirm_enabled());
+
+    shell.top_bar_mut().toggle_auth_popover();
+    assert!(shell.top_bar_mut().select_auth_provider("claude"));
+
+    let click_claude_team = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            target_id: Some("auth_profile_claude_team-pro".to_owned()),
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".to_owned()),
+            count: 1,
+        }],
+        surface: None,
+        extra: Map::new(),
+    };
+
+    // With default auth.switch_confirm = true, clicking Tier 2 profile stages handoff confirmation.
+    let _ = shell.inject_batch(&click_claude_team, &clock)?;
+    assert!(
+        shell.top_bar().pending_handoff.is_some(),
+        "auth.switch_confirm = true must stage pending handoff on click"
+    );
+    let claude_before = shell
+        .top_bar()
+        .auth_providers
+        .iter()
+        .find(|p| p.id == "claude")
+        .ok_or("missing claude")?;
+    assert_eq!(claude_before.profile, "personal");
+
+    // Disable auth.switch_confirm in Settings -> click switches immediately without handoff.
+    shell.top_bar_mut().cancel_pending_handoff();
+    shell
+        .settings_mut()
+        .set_value("auth.switch_confirm", json!(false), 1_100)?;
+    assert!(!shell.auth_switch_confirm_enabled());
+
+    let _ = shell.inject_batch(&click_claude_team, &clock)?;
+    assert!(
+        shell.top_bar().pending_handoff.is_none(),
+        "auth.switch_confirm = false must switch immediately without pending handoff on click"
+    );
+    let claude_after = shell
+        .top_bar()
+        .auth_providers
+        .iter()
+        .find(|p| p.id == "claude")
+        .ok_or("missing claude")?;
+    assert_eq!(claude_after.profile, "team-pro");
+
+    // Keyboard Enter with auth.switch_confirm = false switches Tier 2 provider ("agy") immediately.
+    assert!(shell.top_bar_mut().select_auth_provider("agy"));
+    let agy_target_idx = shell
+        .top_bar()
+        .auth_focusable_items()
+        .iter()
+        .position(|it| *it == AuthFocusItem::Profile("personal".to_owned()))
+        .ok_or("missing agy personal focus item")?;
+    shell.top_bar_mut().auth_focused_idx = Some(agy_target_idx);
+    let enter_batch = InjectBatchParams {
+        events: vec![InjectEvent::KeyTap {
+            key: "Enter".to_owned(),
+            modifiers: Vec::new(),
+            count: 1,
+        }],
+        surface: None,
+        extra: Map::new(),
+    };
+    let _ = shell.inject_batch(&enter_batch, &clock)?;
+    assert!(
+        shell.top_bar().pending_handoff.is_none(),
+        "auth.switch_confirm = false must switch immediately on Enter"
+    );
+    let agy_after = shell
+        .top_bar()
+        .auth_providers
+        .iter()
+        .find(|p| p.id == "agy")
+        .ok_or("missing agy")?;
+    assert_eq!(agy_after.profile, "personal");
+
+    // Re-enabling auth.switch_confirm = true restores handoff confirmation on Enter ("codex").
+    shell
+        .settings_mut()
+        .set_value("auth.switch_confirm", json!(true), 1_200)?;
+    assert!(shell.auth_switch_confirm_enabled());
+    assert!(shell.top_bar_mut().select_auth_provider("codex"));
+    let codex_target_idx = shell
+        .top_bar()
+        .auth_focusable_items()
+        .iter()
+        .position(|it| *it == AuthFocusItem::Profile("work-api".to_owned()))
+        .ok_or("missing codex work-api focus item")?;
+    shell.top_bar_mut().auth_focused_idx = Some(codex_target_idx);
+    let _ = shell.inject_batch(&enter_batch, &clock)?;
+    assert!(
+        shell.top_bar().pending_handoff.is_some(),
+        "auth.switch_confirm = true must stage pending handoff on Enter"
+    );
+    let codex_after = shell
+        .top_bar()
+        .auth_providers
+        .iter()
+        .find(|p| p.id == "codex")
+        .ok_or("missing codex")?;
+    assert_eq!(codex_after.profile, "ok");
 
     Ok(())
 }

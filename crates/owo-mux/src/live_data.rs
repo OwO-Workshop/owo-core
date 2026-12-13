@@ -1121,7 +1121,7 @@ fn auth_provider_meta(id: &str) -> (&'static str, &'static str, u8) {
     match id {
         "gh" | "github" => ("GH", "GitHub CLI & SSH signing", 1),
         "aws" => ("AWS", "AWS SSO / STS session", 1),
-        "tailscale" => ("TS", "Tailscale mesh identity", 1),
+        "ts" | "tailscale" => ("TS", "Tailscale mesh identity", 1),
         "agy" | "gemini" => ("AGY", "Antigravity agent OAuth", 2),
         "claude" => ("Claude", "Claude Code CLI session", 2),
         "codex" => ("Codex", "OpenAI Codex CLI token", 3),
@@ -1152,7 +1152,10 @@ fn contains_secret_marker(raw: &str) -> bool {
     .any(|marker| low.contains(marker))
 }
 
-fn canonical_auth_provider_key(id: &str) -> String {
+/// Normalizes fleet auth provider aliases (`gh`/`github`, `agy`/`gemini`, `ts`/`tailscale`)
+/// case-insensitively so CLI probes, `owo-authd`, and Settings `auth.enabled_providers` match.
+#[must_use]
+pub fn canonical_auth_provider_key(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
         "gh" | "github" => "github".to_owned(),
         "agy" | "gemini" => "gemini".to_owned(),
@@ -1472,7 +1475,7 @@ pub fn map_auth_list_to_providers(
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
+                .map(canonical_auth_provider_key)
                 .collect()
         })
         .unwrap_or_default();
@@ -1541,7 +1544,8 @@ pub fn map_auth_list_to_providers(
                     2
                 }
             });
-        let enabled = enabled_set.is_empty() || enabled_set.contains(&prov_id);
+        let enabled =
+            enabled_set.is_empty() || enabled_set.contains(&canonical_auth_provider_key(&prov_id));
         out.push(AuthProviderSummary {
             id: prov_id,
             label: label.to_owned(),

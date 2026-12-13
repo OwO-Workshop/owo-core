@@ -15,23 +15,23 @@ use owo_mux::clock::ManualClock;
 use owo_mux::headless::{HeadlessCaptureState, RIGHT_PANEL_WIDTH, SESSION_TILE_HEIGHT};
 use owo_mux::left_rail::{SessionLinkState, SessionStatus};
 use owo_mux::live_data::{
-    artifact_entry_from_ref, artifact_kind_from_path, classify_ticket_status, compute_cpu_sample,
-    extract_artifact_refs, format_relative_age, format_ttl_remaining, is_external_open_artifact,
-    local_hostname, map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
-    map_speak_dictations, merge_artifacts, merge_auth_providers, open_artifact_externally,
-    parse_agy_auth_status, parse_gh_auth_status, parse_gh_issues_json, parse_tailscale_auth_status,
-    read_file_preview, resolve_artifacts_dir, resolve_release_current_binary, sample_cpu_cores,
-    sample_memory, sample_volumes, scan_artifacts_dir, workspace_name_from_cwd, BinaryWatch,
-    IssuesRefresh, LiveDataPoller, LiveDataProbes, LiveDataUpdate, TicketStatus,
-    GITHUB_ISSUES_INTERVAL,
+    artifact_entry_from_ref, artifact_kind_from_path, canonical_auth_provider_key,
+    classify_ticket_status, compute_cpu_sample, extract_artifact_refs, format_relative_age,
+    format_ttl_remaining, is_external_open_artifact, local_hostname, map_auth_list_to_providers,
+    map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
+    merge_auth_providers, open_artifact_externally, parse_agy_auth_status, parse_gh_auth_status,
+    parse_gh_issues_json, parse_tailscale_auth_status, read_file_preview, resolve_artifacts_dir,
+    resolve_release_current_binary, sample_cpu_cores, sample_memory, sample_volumes,
+    scan_artifacts_dir, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
+    LiveDataProbes, LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
-use owo_mux::shell::{BoringShell, PtyShellAction, RefreshRequest};
-use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary};
+use owo_mux::shell::{AuthShellAction, BoringShell, PtyShellAction, RefreshRequest};
+use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, AuthProviderSummary};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3253,5 +3253,201 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     ptyd_daemon.stop();
     server.stop();
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> TestResult {
+    assert_eq!(canonical_auth_provider_key("gh"), "github");
+    assert_eq!(canonical_auth_provider_key("GitHub"), "github");
+    assert_eq!(canonical_auth_provider_key("agy"), "gemini");
+    assert_eq!(canonical_auth_provider_key("GEMINI"), "gemini");
+    assert_eq!(canonical_auth_provider_key("ts"), "tailscale");
+    assert_eq!(canonical_auth_provider_key("tailscale"), "tailscale");
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(100),
+        target,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+
+    let cli_all_fresh = vec![
+        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
+        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
+        parse_tailscale_auth_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"mbp"},"CurrentTailnet":{"Name":"dev.ts.net"}}"#,
+        ),
+    ];
+    rt.apply_cli_auth_providers(cli_all_fresh);
+
+    // Default Settings `auth.enabled_providers` uses ["gh", "aws", "tailscale", "agy", "claude", "codex"].
+    // Syncing from Settings must match canonical keys so CLI-probed "gemini" and "github" stay enabled!
+    rt.shell_mut().sync_shell_from_settings();
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "gemini"));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "github"));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "tailscale"));
+
+    // Restricting Settings to ["gh", "ts"] keeps github + tailscale enabled and disables gemini.
+    rt.shell_mut()
+        .settings_mut()
+        .set_value("auth.enabled_providers", json!(["gh", "ts"]), 200)?;
+    rt.shell_mut().sync_shell_from_settings();
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (2, 2));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "github"));
+    assert!(rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "tailscale"));
+    assert!(!rt
+        .shell()
+        .top_bar()
+        .enabled_auth_providers()
+        .iter()
+        .any(|p| p.id == "gemini"));
+
+    // `map_auth_list_to_providers` also matches canonical aliases in `enabled_providers`.
+    let now_ms = 1_700_000_000_000u64;
+    let alias_list = json!({
+        "enabled_providers": ["gh", "agy", "ts"],
+        "profiles": [
+            { "provider": "github", "profile": "work", "status": "fresh", "tier": "tier1_instant", "is_active": true },
+            { "provider": "gemini", "profile": "team", "status": "fresh", "tier": "tier2_resume", "is_active": true },
+            { "provider": "tailscale", "profile": "corp", "status": "fresh", "tier": "tier1_instant", "is_active": true }
+        ]
+    });
+    let mapped = map_auth_list_to_providers(alias_list.as_object().ok_or("obj")?, now_ms);
+    assert_eq!(mapped.len(), 3);
+    assert!(mapped.iter().all(|p| p.enabled));
+    Ok(())
+}
+
+#[test]
+fn ticket_139_simulate_expired_gated_out_of_live_workspace_but_active_in_demo() -> TestResult {
+    let clock = ManualClock::new(1_000);
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+
+    assert!(rt.shell().top_bar().live_mode);
+
+    let cli_all_fresh = vec![
+        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
+        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
+        parse_tailscale_auth_status(
+            true,
+            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
+        ),
+    ];
+    rt.apply_cli_auth_providers(cli_all_fresh);
+    rt.shell_mut().top_bar_mut().toggle_auth_popover();
+
+    // Live workspace mode MUST omit SimulateExpired from focusable items, rendered text, and hit rects.
+    assert!(!rt
+        .shell()
+        .top_bar()
+        .auth_focusable_items()
+        .contains(&AuthFocusItem::SimulateExpired));
+    let (scene, hits) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let text = all_scene_text(&scene);
+    assert!(
+        !text.contains("Simulate Expired"),
+        "live workspace Auth popover must not render Simulate Expired"
+    );
+    assert!(
+        !hits.iter().any(|h| h.id == "auth_action_expire"),
+        "live workspace Auth popover must not expose auth_action_expire hit target"
+    );
+    assert!(hits.iter().any(|h| h.id == "auth_action_relogin"));
+    assert!(hits.iter().any(|h| h.id == "auth_action_configure"));
+
+    // Injecting a synthetic click on `auth_action_expire` or calling `simulate_expired_active_provider`
+    // in live mode must neither mutate provider status nor enqueue a Logout RPC.
+    let _ = rt.shell_mut().take_auth_actions();
+    let click_expire = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            target_id: Some("auth_action_expire".to_owned()),
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".to_owned()),
+            count: 1,
+        }],
+        surface: None,
+        extra: Map::new(),
+    };
+    let expire_click_res = rt.shell_mut().inject_batch(&click_expire, &clock);
+    assert!(
+        expire_click_res.is_err(),
+        "live workspace must reject auth_action_expire as an unknown target_id"
+    );
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
+    let actions = rt.shell_mut().take_auth_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, AuthShellAction::Logout { .. })),
+        "live workspace must not dispatch Logout via Simulate Expired"
+    );
+    assert!(!rt
+        .shell_mut()
+        .top_bar_mut()
+        .simulate_expired_active_provider());
+    assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
+
+    // Demo/fixture mode MUST keep Simulate Expired rendered, focusable, and functional.
+    let mut demo = BoringShell::with_v16_demo_workspace();
+    assert!(!demo.top_bar().live_mode);
+    demo.top_bar_mut().toggle_auth_popover();
+    assert!(demo.top_bar_mut().select_auth_provider("gh"));
+    assert!(demo
+        .top_bar()
+        .auth_focusable_items()
+        .contains(&AuthFocusItem::SimulateExpired));
+    let (demo_scene, demo_hits) =
+        demo.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
+    assert!(demo_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Simulate Expired"));
+    assert!(demo_hits.iter().any(|h| h.id == "auth_action_expire"));
+    let _ = demo.inject_batch(&click_expire, &clock)?;
+    let gh = demo
+        .top_bar()
+        .auth_providers
+        .iter()
+        .find(|p| p.id == "gh")
+        .ok_or("missing demo gh")?;
+    assert_eq!(gh.status, AuthProviderStatus::NeedsLogin);
     Ok(())
 }
