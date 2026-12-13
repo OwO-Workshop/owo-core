@@ -20,6 +20,9 @@ use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAli
 /// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
 pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
 
+/// Maximum retained scrollback bytes per terminal session (`CHARTER.md` §10 item 6: `4 MiB`).
+pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = 4 * 1024 * 1024;
+
 /// Errors returned by VT100 terminal screen or `socketpair` stream operations.
 #[derive(Debug)]
 pub enum TerminalError {
@@ -124,6 +127,7 @@ pub struct Vt100Screen {
     cells: Vec<Vec<TerminalCell>>,
     scrollback: VecDeque<String>,
     scrollback_cells: VecDeque<Vec<TerminalCell>>,
+    scrollback_bytes: usize,
     scroll_offset: usize,
     cursor_row: u16,
     cursor_col: u16,
@@ -148,6 +152,7 @@ impl Vt100Screen {
             cells: vec![vec![TerminalCell::default(); 80]; 24],
             scrollback: VecDeque::new(),
             scrollback_cells: VecDeque::new(),
+            scrollback_bytes: 0,
             scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
@@ -174,6 +179,7 @@ impl Vt100Screen {
             cells: vec![vec![TerminalCell::default(); usize::from(cols)]; usize::from(rows)],
             scrollback: VecDeque::new(),
             scrollback_cells: VecDeque::new(),
+            scrollback_bytes: 0,
             scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
@@ -219,6 +225,12 @@ impl Vt100Screen {
         &self.scrollback
     }
 
+    /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
+    #[must_use]
+    pub const fn scrollback_bytes(&self) -> usize {
+        self.scrollback_bytes
+    }
+
     /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
     #[must_use]
     pub const fn scroll_offset(&self) -> usize {
@@ -240,25 +252,32 @@ impl Vt100Screen {
         self.scroll_offset = 0;
     }
 
+    /// Zero-allocation slice lookup for visible row `row_idx` (`0..self.rows`) at the current `scroll_offset`.
+    #[must_use]
+    pub fn viewport_row(&self, row_idx: usize) -> Option<&[TerminalCell]> {
+        if row_idx >= usize::from(self.rows) {
+            return None;
+        }
+        let total_sb = self.scrollback_cells.len();
+        let offset = self.scroll_offset.min(total_sb);
+        let abs_idx = (total_sb - offset) + row_idx;
+        if abs_idx < total_sb {
+            self.scrollback_cells.get(abs_idx).map(Vec::as_slice)
+        } else {
+            self.cells.get(abs_idx - total_sb).map(Vec::as_slice)
+        }
+    }
+
     /// Returns the `rows` visible grid rows accounting for `scroll_offset`, normalized to `cols`.
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
-        let total_sb = self.scrollback_cells.len();
-        let offset = self.scroll_offset.min(total_sb);
-        let start = total_sb - offset;
         let cols = usize::from(self.cols);
         let rows = usize::from(self.rows);
         let mut out = Vec::with_capacity(rows);
 
         for i in 0..rows {
-            let abs_idx = start + i;
-            let src = if abs_idx < total_sb {
-                self.scrollback_cells.get(abs_idx)
-            } else {
-                self.cells.get(abs_idx - total_sb)
-            };
             let mut row = vec![TerminalCell::default(); cols];
-            if let Some(cells) = src {
+            if let Some(cells) = self.viewport_row(i) {
                 for (c, cell) in cells.iter().take(cols).enumerate() {
                     row[c] = *cell;
                 }
@@ -476,17 +495,28 @@ impl Vt100Screen {
             self.cursor_row += 1;
         } else {
             let mut evicted = self.cells.remove(0);
-            let text: String = evicted.iter().map(|c| c.ch).collect();
-            self.scrollback.push_back(text.trim_end().to_owned());
+            let raw_text: String = evicted.iter().map(|c| c.ch).collect();
+            let text = raw_text.trim_end().to_owned();
             let trimmed_len = evicted
                 .iter()
                 .rposition(|c| *c != TerminalCell::default())
                 .map_or(0, |idx| idx + 1);
             evicted.truncate(trimmed_len);
+            let line_bytes =
+                text.len() + evicted.len().saturating_mul(std::mem::size_of::<TerminalCell>());
+            self.scrollback.push_back(text);
             self.scrollback_cells.push_back(evicted);
-            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES {
-                let _ = self.scrollback.pop_front();
-                let _ = self.scrollback_cells.pop_front();
+            self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
+            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES
+                || (self.scrollback_bytes > MAX_VIEWER_SCROLLBACK_BYTES
+                    && self.scrollback.len() > 1)
+            {
+                let dropped_text = self.scrollback.pop_front();
+                let dropped_cells = self.scrollback_cells.pop_front();
+                let dropped_bytes = dropped_text.map_or(0, |s| s.len())
+                    + dropped_cells
+                        .map_or(0, |v| v.len().saturating_mul(std::mem::size_of::<TerminalCell>()));
+                self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
             }
             if self.scroll_offset > 0 {
                 self.scroll_offset = self
@@ -513,12 +543,18 @@ impl Vt100Screen {
         if raw_params.starts_with(['?', '>', '<', '=']) {
             return;
         }
-        let nums: Vec<u16> = raw_params
+        let nums: Vec<Option<u16>> = raw_params
             .split(';')
-            .map(|part| part.parse::<u16>().unwrap_or(0))
+            .map(|part| {
+                if part.is_empty() {
+                    Some(0)
+                } else {
+                    part.parse::<u16>().ok()
+                }
+            })
             .collect();
-        let p0 = nums.first().copied().unwrap_or(0);
-        let p1 = nums.get(1).copied().unwrap_or(0);
+        let p0 = nums.first().and_then(|v| *v).unwrap_or(0);
+        let p1 = nums.get(1).and_then(|v| *v).unwrap_or(0);
 
         match cmd {
             'A' => self.cursor_row = self.cursor_row.saturating_sub(p0.max(1)),
@@ -598,7 +634,10 @@ impl Vt100Screen {
             'm' => {
                 let mut idx = 0usize;
                 while idx < nums.len() {
-                    let code = nums[idx];
+                    let Some(code) = nums[idx] else {
+                        idx += 1;
+                        continue;
+                    };
                     match code {
                         0 => {
                             self.active_fg = None;
@@ -618,12 +657,13 @@ impl Vt100Screen {
                         }
                         38 | 48 => {
                             // Consume 256-color (`5;N`) or 24-bit truecolor (`2;R;G;B`) sub-params
-                            // so channel values never execute as SGR commands.
-                            let mode = nums.get(idx + 1).copied();
+                            // so channel values (or unsupported sub-modes) never execute as SGR commands.
+                            let mode = nums.get(idx + 1).copied().flatten();
                             match mode {
                                 Some(5) => {
-                                    if let Some(color_idx) = nums.get(idx + 2).copied() {
-                                        let color = TerminalColor::Indexed((color_idx & 0xFF) as u8);
+                                    if let Some(color_idx) = nums.get(idx + 2).copied().flatten() {
+                                        let color =
+                                            TerminalColor::Indexed(color_idx.min(255) as u8);
                                         if code == 38 {
                                             self.active_fg = Some(color);
                                         } else {
@@ -635,14 +675,14 @@ impl Vt100Screen {
                                 }
                                 Some(2) => {
                                     if let (Some(r), Some(g), Some(b)) = (
-                                        nums.get(idx + 2).copied(),
-                                        nums.get(idx + 3).copied(),
-                                        nums.get(idx + 4).copied(),
+                                        nums.get(idx + 2).copied().flatten(),
+                                        nums.get(idx + 3).copied().flatten(),
+                                        nums.get(idx + 4).copied().flatten(),
                                     ) {
                                         let color = TerminalColor::Rgb(
-                                            (r & 0xFF) as u8,
-                                            (g & 0xFF) as u8,
-                                            (b & 0xFF) as u8,
+                                            r.min(255) as u8,
+                                            g.min(255) as u8,
+                                            b.min(255) as u8,
                                         );
                                         if code == 38 {
                                             self.active_fg = Some(color);
@@ -653,7 +693,7 @@ impl Vt100Screen {
                                     idx += 5;
                                     continue;
                                 }
-                                _ => {}
+                                _ => break,
                             }
                         }
                         39 => self.active_fg = None,
@@ -1123,7 +1163,10 @@ impl PtyStreamTerminal {
         let comp_y = term_y + term_h + gap;
         let tele_y = comp_y + composer_h + gap;
 
-        let border_w = if is_fun { 2.0 } else { 1.0 };
+        let pane_rect = SceneQuad::new("terminal_pane", "terminal", x, y, width, height, t.bg);
+        hit_rects.push(pane_rect.to_layout_rect());
+        scene.push_quad(pane_rect);
+
         let mut frame_quad = SceneQuad::new(
             "terminal_viewport",
             "terminal_viewport",
@@ -1133,21 +1176,25 @@ impl PtyStreamTerminal {
             term_h,
             t.term_bg,
         )
-        .with_border(t.border, border_w);
+        .with_border(t.border, t.border_px);
         if is_fun {
-            frame_quad = frame_quad.with_shadow(4.0, 4.0, t.shadow_alpha);
+            frame_quad = frame_quad.with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha);
         }
         hit_rects.push(frame_quad.to_layout_rect());
         scene.push_quad(frame_quad);
 
+        // Fixed 2px banner inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
+        let banner_inset = 2.0;
         let show_offline =
             self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
         let banner_h = if show_offline {
             append_offline_banner(
-                inner_x + border_w,
-                term_y + border_w,
-                (inner_w - border_w * 2.0).max(16.0),
-                (term_h - border_w * 2.0).max(0.0),
+                PaneRect {
+                    x: inner_x + banner_inset,
+                    y: term_y + banner_inset,
+                    w: (inner_w - banner_inset * 2.0).max(16.0),
+                    h: (term_h - banner_inset * 2.0).max(0.0),
+                },
                 theme,
                 scene,
                 hit_rects,
@@ -1156,12 +1203,15 @@ impl PtyStreamTerminal {
             0.0
         };
 
+        let content_inset = t.border_px.max(banner_inset);
         append_vt100_grid(
             &self.screen,
-            inner_x,
-            term_y + border_w + banner_h,
-            inner_w,
-            (term_h - border_w * 2.0 - banner_h).max(0.0),
+            PaneRect {
+                x: inner_x,
+                y: term_y + content_inset + banner_h,
+                w: inner_w,
+                h: (term_h - content_inset * 2.0 - banner_h).max(0.0),
+            },
             theme,
             scene,
         );
@@ -1208,14 +1258,17 @@ struct PaneRect {
 }
 
 fn append_offline_banner(
-    x: f64,
-    y: f64,
-    w: f64,
-    max_h: f64,
+    rect: PaneRect,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) -> f64 {
+    let PaneRect {
+        x,
+        y,
+        w,
+        h: max_h,
+    } = rect;
     let banner_h = 28.0_f64.min(max_h);
     if banner_h < 18.0 {
         return 0.0;
@@ -1231,9 +1284,13 @@ fn append_offline_banner(
         t.warn,
     ));
 
-    let btn_w = 88.0_f64.min((w * 0.3).max(48.0));
+    if w < 64.0 {
+        return banner_h;
+    }
+
+    let btn_w = 88.0_f64.min((w * 0.3).max(48.0)).min((w - 16.0).max(0.0));
     let btn_h = (banner_h - 6.0).max(16.0);
-    let btn_x = (x + w - btn_w - 8.0).max(x + 4.0);
+    let btn_x = (x + w - btn_w - 8.0).max(x + 8.0);
     let btn_y = y + (banner_h - btn_h) * 0.5;
     let btn_quad = SceneQuad::new(
         "terminal_reconnect",
@@ -1248,19 +1305,21 @@ fn append_offline_banner(
     hit_rects.push(btn_quad.to_layout_rect());
     scene.push_quad(btn_quad);
 
-    let msg_w = (btn_x - x - 16.0).max(16.0);
-    scene.push_text(SceneText {
-        id: "terminal_link_banner_text".into(),
-        x: x + 10.0,
-        y: y + 4.0,
-        width: msg_w,
-        height: (banner_h - 8.0).max(12.0),
-        text: "LINK DISCONNECTED · RECONNECTING".into(),
-        font_size: 11.0,
-        bold: true,
-        color: contrast_on(t.warn),
-        align: TextAlign::Left,
-    });
+    let msg_w = (btn_x - x - 16.0).max(0.0);
+    if msg_w >= 16.0 {
+        scene.push_text(SceneText {
+            id: "terminal_link_banner_text".into(),
+            x: x + 10.0,
+            y: y + 4.0,
+            width: msg_w,
+            height: (banner_h - 8.0).max(12.0),
+            text: "LINK DISCONNECTED · RECONNECTING".into(),
+            font_size: 11.0,
+            bold: true,
+            color: contrast_on(t.warn),
+            align: TextAlign::Left,
+        });
+    }
     scene.push_text(SceneText {
         id: "terminal_reconnect_label".into(),
         x: btn_x,
@@ -1316,32 +1375,63 @@ fn effective_cell_style(
     }
 }
 
+fn push_cursor_quad(
+    scene: &mut RenderScene,
+    cursor_x: f64,
+    cursor_y: f64,
+    grid_right: f64,
+    grid_bottom: f64,
+    accent: ColorRgba,
+) {
+    if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
+        scene.push_quad(SceneQuad::new(
+            "terminal_cursor",
+            "decoration",
+            cursor_x,
+            cursor_y,
+            TERM_CELL_WIDTH,
+            TERM_LINE_HEIGHT,
+            accent,
+        ));
+    }
+}
+
 fn append_vt100_grid(
     screen: &Vt100Screen,
-    inner_x: f64,
-    content_y: f64,
-    inner_w: f64,
-    content_h: f64,
+    rect: PaneRect,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
 ) {
+    let PaneRect {
+        x: inner_x,
+        y: content_y,
+        w: inner_w,
+        h: content_h,
+    } = rect;
     let t = &theme.tokens;
     let grid_x = inner_x + 12.0;
     let grid_y = content_y + 8.0;
     let grid_w = (inner_w - 24.0).max(16.0);
+    let grid_right = grid_x + grid_w;
     let grid_bottom = content_y + content_h - 6.0;
     if grid_y + TERM_LINE_HEIGHT > grid_bottom {
         return;
     }
 
-    let rows = screen.visible_viewport_rows();
-    let (cur_row, cur_col) = screen.cursor();
+    let row_count = usize::from(screen.rows());
+    let (raw_row, raw_col) = screen.cursor();
+    let cur_row = raw_row.min(screen.rows().saturating_sub(1));
+    let cur_col = raw_col.min(screen.cols().saturating_sub(1));
     let live_cursor = screen.scroll_offset() == 0;
 
     let is_empty_buffer = live_cursor
-        && rows.iter().all(|row| {
-            row.iter()
-                .all(|c| c.ch == ' ' && c.fg.is_none() && c.bg.is_none() && !c.inverse)
+        && screen.scrollback().is_empty()
+        && (0..row_count).all(|idx| {
+            screen.viewport_row(idx).is_none_or(|row| {
+                row.iter().all(|c| {
+                    c.ch == ' ' && c.fg.is_none() && c.bg.is_none() && !c.bold && !c.inverse
+                })
+            })
         });
 
     if is_empty_buffer {
@@ -1357,29 +1447,26 @@ fn append_vt100_grid(
             color: t.muted,
             align: TextAlign::Left,
         });
-        let cursor_x = grid_x + f64::from(cur_col) * TERM_CELL_WIDTH;
-        let cursor_y = grid_y + f64::from(cur_row) * TERM_LINE_HEIGHT;
-        if cursor_x + TERM_CELL_WIDTH <= grid_x + grid_w
-            && cursor_y + TERM_LINE_HEIGHT <= grid_bottom
-        {
-            scene.push_quad(SceneQuad::new(
-                "terminal_cursor",
-                "decoration",
-                cursor_x,
-                cursor_y,
-                TERM_CELL_WIDTH,
-                TERM_LINE_HEIGHT,
-                t.accent,
-            ));
-        }
+        // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
+        push_cursor_quad(
+            scene,
+            grid_x,
+            grid_y + TERM_LINE_HEIGHT,
+            grid_right,
+            grid_bottom,
+            t.accent,
+        );
         return;
     }
 
-    for (row_idx, row_cells) in rows.iter().enumerate() {
+    for row_idx in 0..row_count {
         let row_y = grid_y + (row_idx as f64) * TERM_LINE_HEIGHT;
         if row_y + TERM_LINE_HEIGHT > grid_bottom {
             break;
         }
+        let Some(row_cells) = screen.viewport_row(row_idx) else {
+            continue;
+        };
 
         let is_cursor_row = live_cursor && row_idx == usize::from(cur_row);
         let cursor_col_idx = usize::from(cur_col);
@@ -1391,7 +1478,7 @@ fn append_vt100_grid(
         let mut col = 0usize;
         while col < last_non_trivial {
             let run_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
-            if run_x >= grid_x + grid_w {
+            if run_x >= grid_right {
                 break;
             }
             let first_cursor = is_cursor_row && col == cursor_col_idx;
@@ -1403,7 +1490,7 @@ fn append_vt100_grid(
 
             while col < last_non_trivial {
                 let next_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
-                if next_x >= grid_x + grid_w {
+                if next_x >= grid_right {
                     break;
                 }
                 let next_cursor = is_cursor_row && col == cursor_col_idx;
@@ -1417,7 +1504,7 @@ fn append_vt100_grid(
 
             if let Some(bg_color) = style.bg {
                 let raw_w = ((col - start_col) as f64) * TERM_CELL_WIDTH;
-                let clipped_w = raw_w.min(grid_x + grid_w - run_x);
+                let clipped_w = raw_w.min(grid_right - run_x);
                 if clipped_w > 0.0 {
                     scene.push_quad(SceneQuad::new(
                         format!("term_bg_{row_idx}_{start_col}"),
@@ -1436,7 +1523,7 @@ fn append_vt100_grid(
                     id: format!("term_run_{row_idx}_{start_col}"),
                     x: run_x,
                     y: row_y,
-                    width: (grid_x + grid_w - run_x).max(1.0),
+                    width: (grid_right - run_x).max(1.0),
                     height: TERM_LINE_HEIGHT,
                     text,
                     font_size: TERM_FONT_SIZE,
@@ -1448,18 +1535,14 @@ fn append_vt100_grid(
         }
 
         if is_cursor_row {
-            let cursor_x = grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH;
-            if cursor_x + TERM_CELL_WIDTH <= grid_x + grid_w {
-                scene.push_quad(SceneQuad::new(
-                    "terminal_cursor",
-                    "decoration",
-                    cursor_x,
-                    row_y,
-                    TERM_CELL_WIDTH,
-                    TERM_LINE_HEIGHT,
-                    t.accent,
-                ));
-            }
+            push_cursor_quad(
+                scene,
+                grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH,
+                row_y,
+                grid_right,
+                grid_bottom,
+                t.accent,
+            );
         }
     }
 }
@@ -1502,28 +1585,48 @@ fn append_composer(
         align: TextAlign::Left,
     });
 
-    let (body_text, body_color) = if draft.is_empty() {
-        (
-            "Type command or message · Enter to send · Tab to indent".to_owned(),
-            t.muted,
-        )
-    } else if draft.contains('\n') {
-        (draft.replace('\n', " "), t.text)
+    if draft.is_empty() {
+        scene.push_text(SceneText {
+            id: "terminal_composer_text".into(),
+            x: x + 28.0,
+            y: text_y,
+            width: (w - 40.0).max(16.0),
+            height: 18.0,
+            text: "Type command or message · Enter to send · Tab to indent".into(),
+            font_size: 12.0,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        return;
+    }
+
+    let normalized = draft.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let visible: &[&str] = if lines.len() > 2 {
+        &lines[lines.len() - 2..]
     } else {
-        (draft.to_owned(), t.text)
+        &lines
     };
-    scene.push_text(SceneText {
-        id: "terminal_composer_text".into(),
-        x: x + 28.0,
-        y: text_y,
-        width: (w - 40.0).max(16.0),
-        height: 18.0,
-        text: body_text,
-        font_size: 12.0,
-        bold: false,
-        color: body_color,
-        align: TextAlign::Left,
-    });
+    let start_y = if visible.len() == 1 { text_y } else { y + 6.0 };
+    for (idx, line) in visible.iter().enumerate() {
+        scene.push_text(SceneText {
+            id: if idx == 0 {
+                "terminal_composer_text".into()
+            } else {
+                format!("terminal_composer_text_{idx}")
+            },
+            x: x + 28.0,
+            y: start_y + (idx as f64) * 15.0,
+            width: (w - 40.0).max(16.0),
+            height: 16.0,
+            text: (*line).to_owned(),
+            font_size: 12.0,
+            bold: false,
+            color: t.text,
+            align: TextAlign::Left,
+        });
+    }
 }
 
 fn append_telemetry_strip(
@@ -1555,12 +1658,13 @@ fn append_telemetry_strip(
     items.push(("SSD", telemetry.ssd_pct));
 
     let pad_x = 10.0;
-    let gap = 10.0;
+    let gap = 8.0;
     let count = items.len() as f64;
     let usable_w = (w - pad_x * 2.0 - gap * (count - 1.0)).max(24.0);
     let col_w = (usable_w / count).max(16.0);
 
-    for (idx, (label, pct)) in items.iter().enumerate() {
+    for (idx, (label, raw_pct)) in items.iter().enumerate() {
+        let pct = (*raw_pct).min(100);
         let col_x = x + pad_x + (idx as f64) * (col_w + gap);
         let slug = label.to_ascii_lowercase();
         scene.push_text(SceneText {
@@ -1592,8 +1696,8 @@ fn append_telemetry_strip(
         );
 
         let inner_w = (col_w - 2.0).max(0.0);
-        let frac = f64::from((*pct).min(100)) / 100.0;
-        let fill_w = if *pct == 0 {
+        let frac = f64::from(pct) / 100.0;
+        let fill_w = if pct == 0 {
             0.0
         } else {
             (inner_w * frac).max(2.0).min(inner_w)
@@ -1606,7 +1710,7 @@ fn append_telemetry_strip(
                 track_y + 1.0,
                 fill_w,
                 3.0,
-                telemetry_threshold_color(*pct, theme),
+                telemetry_threshold_color(pct, theme),
             ));
         }
     }

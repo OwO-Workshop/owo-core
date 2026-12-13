@@ -4,9 +4,6 @@
 //! Pillar 6 telemetry omission + thresholds, and real `0xProto` CoreText PNG rendering
 //! (`OwO-Workshop/owo-core-v2#63`).
 
-use std::fs;
-use std::path::PathBuf;
-
 use owo_ctl::LayoutRect;
 use owo_mux::DisplayMode;
 use owo_mux::headless::encode_rgba_png;
@@ -15,7 +12,7 @@ use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteRegistr
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame};
 use owo_mux::terminal_pane::{
-    PtyStreamTerminal, TelemetryStripData, TerminalColor, Vt100Screen,
+    MAX_VIEWER_SCROLLBACK_BYTES, PtyStreamTerminal, TelemetryStripData, TerminalColor, Vt100Screen,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -57,15 +54,6 @@ fn has_pixel_color(
     false
 }
 
-fn write_temp_png(name: &str, frame: &RenderedFrame) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join("owo-mux-v16-term-tests");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
-    let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
-    fs::write(&path, png)?;
-    Ok(path)
-}
-
 #[test]
 fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     let mut screen = Vt100Screen::new(80, 12)?;
@@ -102,10 +90,19 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     assert_eq!(r0[14].ch, 'I');
     assert!(r0[14].inverse);
 
-    // Truncated truecolor/256-color SGR never mis-executes channels or panics
-    screen.feed_bytes(b"\r\n\x1b[38;2;10;20\x1b[48;5mZ");
+    // Truncated truecolor/256-color SGR, unsupported 38;3, colon subparams, and >255 channels
+    // never mis-execute as SGR 0/1 or panic.
+    screen.feed_bytes(
+        b"\r\n\x1b[38;2;10;20\x1b[48;5mZ\x1b[38;3;1mN\x1b[38;2;300;10;20mC\x1b[38:2::1:2:3mK",
+    );
     let r1 = &screen.visible_viewport_rows()[1];
     assert_eq!(r1[0].ch, 'Z');
+    assert_eq!(r1[1].ch, 'N');
+    assert!(!r1[1].bold, "unsupported 38;3;1m must not execute trailing 1 as bold");
+    assert_eq!(r1[2].ch, 'C');
+    assert_eq!(r1[2].fg, Some(TerminalColor::Rgb(255, 10, 20)));
+    assert_eq!(r1[3].ch, 'K');
+    assert_eq!(r1[3].fg, Some(TerminalColor::Rgb(255, 10, 20)));
 
     // Cursor over a non-space character yields readable contrast fg without bg quad hiding cursor
     let registry = PaletteRegistry::new();
@@ -115,7 +112,24 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
         DEFAULT_FUN_BIOME,
         false,
     );
-    let mut term = PtyStreamTerminal::new("cur-char", 40, 4)?;
+    let mut term = PtyStreamTerminal::new("cur-char", 4, 4)?;
+    *term.screen_mut() = Vt100Screen::new(4, 4)?;
+    // Pending-wrap at end of 4-col row ("abcd" leaves cursor_col == 4) must clamp to col 3
+    term.screen_mut().feed_bytes(b"abcd");
+    let mut wrap_scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut wrap_hits = Vec::new();
+    term.append_terminal_scene(0.0, 0.0, 400.0, 300.0, &theme, &mut wrap_scene, &mut wrap_hits);
+    let wrap_cursor = wrap_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_cursor")
+        .ok_or("missing pending-wrap cursor")?;
+    assert!(
+        (wrap_cursor.x - (10.0 + 12.0 + 3.0 * 8.06)).abs() < 0.01,
+        "pending-wrap cursor must clamp to col 3, got x={}",
+        wrap_cursor.x
+    );
+
     *term.screen_mut() = Vt100Screen::new(40, 4)?;
     term.screen_mut().feed_bytes(b"abc\x1b[D");
     let mut scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
@@ -353,6 +367,17 @@ fn append_terminal_scene_renders_ansi_grid_composer_telemetry_and_omits_missing(
             0,
             rendered_fun.width,
             rendered_fun.height,
+            ColorRgba::rgb(255, 120, 40)
+        ),
+        "truecolor RGB(255, 120, 40) glyphs must appear in rendered pixels"
+    );
+    assert!(
+        has_pixel_color(
+            &rendered_fun,
+            0,
+            0,
+            rendered_fun.width,
+            rendered_fun.height,
             fun_theme.tokens.accent
         ),
         "cursor / prompt accent color must appear in rendered pixels"
@@ -371,13 +396,41 @@ fn append_terminal_scene_renders_ansi_grid_composer_telemetry_and_omits_missing(
         "expected crisp 0xProto terminal glyph pixels, got {term_glyph_px}"
     );
 
-    // Verify Boring PNG also renders cleanly and matches PNG signature
+    // §3.4 Strict Layout Invariance: Boring and Fun hit_rects must be bit-identical even when offline
+    let mut scene_boring_offline = RenderScene::new(
+        800,
+        620,
+        1.0,
+        boring_theme.tokens.bg,
+        &boring_theme.skin,
+        boring_theme.mode,
+    );
+    let mut hit_boring_offline = Vec::new();
+    term.append_terminal_scene(
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &boring_theme,
+        &mut scene_boring_offline,
+        &mut hit_boring_offline,
+    );
+    assert_eq!(hit_boring_offline, hit_fun);
+    assert!(hit_fun.iter().any(|r| r.id == "terminal_pane"));
+
+    // Verify Boring + Fun PNG encoding in memory (zero orphaned temp files)
     let mut target_boring = SceneRasterTarget::new()?;
     let rendered_boring = target_boring.render_frame(&scene_omitted)?;
-    let fun_png_path = write_temp_png("v16-term-fun.png", &rendered_fun)?;
-    let boring_png_path = write_temp_png("v16-term-boring.png", &rendered_boring)?;
-    let fun_bytes = fs::read(&fun_png_path)?;
-    let boring_bytes = fs::read(&boring_png_path)?;
+    let fun_bytes = encode_rgba_png(
+        rendered_fun.width,
+        rendered_fun.height,
+        &rendered_fun.rgba_pixels,
+    )?;
+    let boring_bytes = encode_rgba_png(
+        rendered_boring.width,
+        rendered_boring.height,
+        &rendered_boring.rgba_pixels,
+    )?;
     assert_eq!(&fun_bytes[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(&boring_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
@@ -430,13 +483,14 @@ fn empty_terminal_shows_welcome_line_and_empty_composer_shows_placeholder() -> T
         "connected session without link_offline must not emit terminal_reconnect button"
     );
 
-    // Scrolled up into history hides the live block cursor
-    term.screen_mut()
-        .feed_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n");
+    // Scrolled up into history hides the live block cursor (via PtyStreamTerminal wrappers)
     let mut screen_small = Vt100Screen::new(40, 3)?;
     screen_small.feed_bytes(b"a\r\nb\r\nc\r\nd\r\n");
-    screen_small.scroll_lines(1);
     *term.screen_mut() = screen_small;
+    term.scroll_lines(1);
+    assert_eq!(term.scroll_offset(), 1);
+    assert_eq!(term.visible_viewport_rows().len(), 3);
+
     let mut scrolled_scene =
         RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
     let mut scrolled_hits = Vec::new();
@@ -456,6 +510,71 @@ fn empty_terminal_shows_welcome_line_and_empty_composer_shows_placeholder() -> T
             .any(|q| q.id == "terminal_cursor"),
         "block cursor must hide when scrolled up into scrollback"
     );
+
+    // CSI 2J clear after prior scrollback must NOT falsely display the welcome line
+    term.scroll_to_bottom();
+    assert_eq!(term.scroll_offset(), 0);
+    term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H");
+    let mut cleared_scene =
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut cleared_hits = Vec::new();
+    term.append_terminal_scene(
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &theme,
+        &mut cleared_scene,
+        &mut cleared_hits,
+    );
+    assert!(
+        !cleared_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "term_welcome_line"),
+        "clear (CSI 2J) on session with scrollback must not re-show welcome line"
+    );
+
+    // Over-100% telemetry clamps to 100%, composer expands Tab and multi-line drafts,
+    // and scrollback respects MAX_VIEWER_SCROLLBACK_BYTES (4 MiB).
+    term.push_composer_text("if true {\n\techo ok\n}");
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(150),
+        five_h_pct: None,
+        seven_d_pct: None,
+        cpu_pct: 250,
+        ram_pct: 10,
+        ssd_pct: 20,
+        link_offline: false,
+    });
+    assert_eq!(term.telemetry().cpu_pct, 250);
+    let mut clamped_scene =
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut clamped_hits = Vec::new();
+    term.append_terminal_scene(
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &theme,
+        &mut clamped_scene,
+        &mut clamped_hits,
+    );
+    assert!(
+        clamped_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "CTX 100%")
+            && clamped_scene.texts.iter().any(|t| t.text == "CPU 100%")
+    );
+    assert!(
+        clamped_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "  echo ok"),
+        "composer must expand Tab and preserve multi-line structure"
+    );
+    assert!(term.screen().scrollback_bytes() <= MAX_VIEWER_SCROLLBACK_BYTES);
 
     Ok(())
 }
