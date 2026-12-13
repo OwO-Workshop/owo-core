@@ -47,16 +47,16 @@ use crate::render_target::{
 };
 use crate::right_panel::ArtifactEntry;
 use crate::shell::{
-    load_buddy_sprite_sheet, BoringShell, LivePluginSlot, LiveRemoteHostSlot, MuxSlotId,
-    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam,
-    BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, AuthShellAction, BoringShell, LivePluginSlot, LiveRemoteHostSlot,
+    MuxSlotId, PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome,
+    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
 use crate::terminal_pane::{TerminalError, Vt100Screen};
-use crate::top_bar::AuthProviderSummary;
+use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
 use crate::DisplayMode;
 
 /// Canonical `owod` service identifier for `OwO Mux`.
@@ -1429,6 +1429,98 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.authd_online = true;
         self.authd_providers = map_auth_list_to_providers(auth_map, current_unix_ms());
         self.sync_live_auth_providers();
+
+        let active_session = self.shell.left_rail().active_session_id().to_owned();
+        let server_handoff = auth_map
+            .get("pending_handoffs")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    let obj = item.as_object()?;
+                    if obj.get("status").and_then(Value::as_str) == Some("pending_confirm") {
+                        parse_pending_handoff_from_authd(obj, &active_session)
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(handoff) = server_handoff {
+            self.shell
+                .top_bar_mut()
+                .apply_auth_handoff_from_authd(handoff);
+        } else if self
+            .shell
+            .top_bar()
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|h| h.handoff_id.is_some())
+        {
+            self.shell.top_bar_mut().cancel_pending_handoff();
+        }
+    }
+
+    /// Applies a live `owo-authd` `auth.switch` RPC response into `TopBarState` without
+    /// fabricating local confirmation state.
+    pub fn apply_auth_switch_result(&mut self, result: &Map<String, Value>) {
+        self.authd_online = true;
+        let status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if status == "awaiting_confirmation" {
+            if let Some(handoff_obj) = result.get("handoff").and_then(Value::as_object) {
+                let active_session = self.shell.left_rail().active_session_id().to_owned();
+                if let Some(handoff) =
+                    parse_pending_handoff_from_authd(handoff_obj, &active_session)
+                {
+                    self.shell
+                        .top_bar_mut()
+                        .apply_auth_handoff_from_authd(handoff);
+                }
+            }
+            return;
+        }
+        if result.get("applied").and_then(Value::as_bool) == Some(true) {
+            self.shell.top_bar_mut().cancel_pending_handoff();
+            if let (Some(prov), Some(target)) = (
+                result.get("provider").and_then(Value::as_str),
+                result.get("target_profile").and_then(Value::as_str),
+            ) {
+                if let Some(slot) = self
+                    .shell
+                    .top_bar_mut()
+                    .auth_providers
+                    .iter_mut()
+                    .find(|p| p.id.eq_ignore_ascii_case(prov) || (prov == "gh" && p.id == "github"))
+                {
+                    slot.profile = target.to_owned();
+                    slot.status = AuthProviderStatus::Fresh;
+                }
+            }
+        }
+    }
+
+    /// Applies a live `owo-authd` `auth.switch_confirm` RPC response into `TopBarState`.
+    pub fn apply_auth_switch_confirm_result(&mut self, result: &Map<String, Value>) {
+        self.authd_online = true;
+        self.shell.top_bar_mut().cancel_pending_handoff();
+        if result.get("applied").and_then(Value::as_bool) == Some(true) {
+            if let (Some(prov), Some(target)) = (
+                result.get("provider").and_then(Value::as_str),
+                result.get("target_profile").and_then(Value::as_str),
+            ) {
+                if let Some(slot) = self
+                    .shell
+                    .top_bar_mut()
+                    .auth_providers
+                    .iter_mut()
+                    .find(|p| p.id.eq_ignore_ascii_case(prov) || (prov == "gh" && p.id == "github"))
+                {
+                    slot.profile = target.to_owned();
+                    slot.status = AuthProviderStatus::Fresh;
+                }
+            }
+        }
     }
 
     fn sync_live_auth_providers(&mut self) {
@@ -2294,6 +2386,11 @@ enum PendingMuxReq {
     LogSubscribe,
     ServiceHealth,
     AuthList,
+    AuthSwitch,
+    AuthSwitchConfirm,
+    AuthLogin,
+    AuthLogout,
+    AuthProbe,
     SpeakDictationList,
     PtySessionList,
     PtyBoxStatus,
@@ -2809,6 +2906,128 @@ fn request_service_call_empty<W: io::Write>(
     )
 }
 
+/// Encodes a queued [`AuthShellAction`] into the `(action, arguments)` payload for an `owod`
+/// `service.call` targeting `service_id = "auth"`.
+#[must_use]
+pub fn encode_auth_shell_action(action: &AuthShellAction) -> (&'static str, Map<String, Value>) {
+    let mut args = Map::new();
+    match action {
+        AuthShellAction::Switch {
+            provider,
+            profile,
+            active_sessions,
+        } => {
+            args.insert("provider".into(), Value::String(provider.clone()));
+            args.insert("profile".into(), Value::String(profile.clone()));
+            args.insert("require_immediate".into(), Value::Bool(false));
+            if !active_sessions.is_empty() {
+                args.insert(
+                    "active_sessions".into(),
+                    Value::Array(
+                        active_sessions
+                            .iter()
+                            .map(|s| Value::String(s.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            ("switch", args)
+        }
+        AuthShellAction::SwitchConfirm {
+            handoff_id,
+            approve,
+        } => {
+            args.insert("handoff_id".into(), Value::String(handoff_id.clone()));
+            args.insert("approve".into(), Value::Bool(*approve));
+            ("switch_confirm", args)
+        }
+        AuthShellAction::Login { provider, profile } => {
+            args.insert("provider".into(), Value::String(provider.clone()));
+            args.insert("profile".into(), Value::String(profile.clone()));
+            ("login", args)
+        }
+        AuthShellAction::Logout { provider, profile } => {
+            args.insert("provider".into(), Value::String(provider.clone()));
+            if let Some(prof) = profile {
+                args.insert("profile".into(), Value::String(prof.clone()));
+            }
+            ("logout", args)
+        }
+        AuthShellAction::Probe { provider, profile } => {
+            if let Some(prov) = provider {
+                args.insert("provider".into(), Value::String(prov.clone()));
+            }
+            if let Some(prof) = profile {
+                args.insert("profile".into(), Value::String(prof.clone()));
+            }
+            ("probe", args)
+        }
+    }
+}
+
+fn request_auth_shell_action<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    action: &AuthShellAction,
+) -> Result<(), CtlError> {
+    let (action_name, args) = encode_auth_shell_action(action);
+    let kind = match action {
+        AuthShellAction::Switch { .. } => PendingMuxReq::AuthSwitch,
+        AuthShellAction::SwitchConfirm { .. } => PendingMuxReq::AuthSwitchConfirm,
+        AuthShellAction::Login { .. } => PendingMuxReq::AuthLogin,
+        AuthShellAction::Logout { .. } => PendingMuxReq::AuthLogout,
+        AuthShellAction::Probe { .. } => PendingMuxReq::AuthProbe,
+    };
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("auth".to_owned()));
+    params.insert("action".into(), Value::String(action_name.to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        kind,
+    )
+}
+
+fn parse_pending_handoff_from_authd(
+    obj: &Map<String, Value>,
+    active_session: &str,
+) -> Option<PendingHandoff> {
+    let handoff_id = obj.get("handoff_id").and_then(Value::as_str)?.to_owned();
+    let provider_id = obj.get("provider").and_then(Value::as_str)?.to_owned();
+    let target_profile = obj.get("to_profile").and_then(Value::as_str)?.to_owned();
+    let from_profile = obj
+        .get("from_profile")
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_owned();
+    let handoff_markdown = obj
+        .get("handoff_markdown")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let session_id = if active_session.trim().is_empty() {
+        handoff_id.clone()
+    } else {
+        active_session.to_owned()
+    };
+    Some(PendingHandoff {
+        handoff_id: Some(handoff_id.clone()),
+        provider_id: provider_id.clone(),
+        from_profile,
+        target_profile: target_profile.clone(),
+        session_id: session_id.clone(),
+        handoff_path: format!("<scratch>/handoff-{handoff_id}.md"),
+        secret_ref: format!("keychain://dev.owo.authd.local.{provider_id}/{target_profile}"),
+        handoff_markdown,
+    })
+}
+
 fn request_pty_stream_open<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -3233,6 +3452,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             cols,
             rows,
             actions,
+            auth_actions,
             force_owod_refresh,
             display_snapshot,
             workspace_snapshot,
@@ -3259,6 +3479,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let cols = guard.shell().terminal().screen().cols();
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
+            let auth_actions = guard.shell_mut().take_auth_actions();
             let force_owod_refresh = guard.take_owod_refresh_requested();
             let display_snapshot = guard.persisted_display_state();
             let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
@@ -3276,6 +3497,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 cols,
                 rows,
                 actions,
+                auth_actions,
                 force_owod_refresh,
                 display_snapshot,
                 workspace_snapshot,
@@ -3513,6 +3735,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     eprintln!("owo-mux pty bootstrap request failed: {err}");
                     pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
                 }
+            }
+        }
+
+        // 3b. Forward queued UI Fleet Auth actions (`auth.switch`, `auth.switch_confirm`, `auth.login`, `auth.logout`, `auth.probe`).
+        for auth_action in auth_actions {
+            if let Err(err) = request_auth_shell_action(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                &auth_action,
+            ) {
+                eprintln!("owo-mux auth RPC dispatch failed: {err}");
             }
         }
 
@@ -3905,6 +4140,65 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         guard.apply_auth_list(&result);
                     }
                 }
+                Some(PendingMuxReq::AuthSwitch) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.apply_auth_switch_result(&result);
+                    }
+                    if !auth_pending
+                        && request_service_call_empty(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "auth",
+                            "list",
+                            PendingMuxReq::AuthList,
+                        )
+                        .is_ok()
+                    {
+                        auth_pending = true;
+                        last_auth_at = Some(Instant::now());
+                    }
+                }
+                Some(PendingMuxReq::AuthSwitchConfirm) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.apply_auth_switch_confirm_result(&result);
+                    }
+                    if !auth_pending
+                        && request_service_call_empty(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "auth",
+                            "list",
+                            PendingMuxReq::AuthList,
+                        )
+                        .is_ok()
+                    {
+                        auth_pending = true;
+                        last_auth_at = Some(Instant::now());
+                    }
+                }
+                Some(
+                    PendingMuxReq::AuthLogin | PendingMuxReq::AuthLogout | PendingMuxReq::AuthProbe,
+                ) => {
+                    if !auth_pending
+                        && request_service_call_empty(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "auth",
+                            "list",
+                            PendingMuxReq::AuthList,
+                        )
+                        .is_ok()
+                    {
+                        auth_pending = true;
+                        last_auth_at = Some(Instant::now());
+                    }
+                }
                 Some(PendingMuxReq::SpeakDictationList) => {
                     speak_pending = false;
                     if let Ok(mut guard) = runtime.lock() {
@@ -4049,6 +4343,29 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
                 Some(PendingMuxReq::AuthList) => {
                     auth_pending = false;
+                }
+                Some(
+                    PendingMuxReq::AuthSwitch
+                    | PendingMuxReq::AuthSwitchConfirm
+                    | PendingMuxReq::AuthLogin
+                    | PendingMuxReq::AuthLogout
+                    | PendingMuxReq::AuthProbe,
+                ) => {
+                    if !auth_pending
+                        && request_service_call_empty(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "auth",
+                            "list",
+                            PendingMuxReq::AuthList,
+                        )
+                        .is_ok()
+                    {
+                        auth_pending = true;
+                        last_auth_at = Some(Instant::now());
+                    }
                 }
                 Some(PendingMuxReq::SpeakDictationList) => {
                     speak_pending = false;

@@ -85,12 +85,14 @@ pub struct AuthProviderSummary {
 /// Pending Tier 2/3 Agent Handoff preview (strictly `x-owo-secret-ref://`, zero raw secrets).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoff {
+    pub handoff_id: Option<String>,
     pub provider_id: String,
     pub from_profile: String,
     pub target_profile: String,
     pub session_id: String,
     pub handoff_path: String,
     pub secret_ref: String,
+    pub handoff_markdown: Option<String>,
 }
 
 /// Outcome of requesting an auth profile switch inside the Auth popover.
@@ -122,6 +124,7 @@ pub struct TopBarState {
     pub active_auth_provider_id: String,
     pub auth_providers: Vec<AuthProviderSummary>,
     pub auth_online: bool,
+    pub auth_live_rpc: bool,
     pub pending_handoff: Option<PendingHandoff>,
     pub auth_focused_idx: Option<usize>,
     pub palette_focused_idx: Option<usize>,
@@ -211,6 +214,7 @@ impl TopBarState {
                 },
             ],
             auth_online: true,
+            auth_live_rpc: false,
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
@@ -227,6 +231,7 @@ impl TopBarState {
             active_auth_provider_id: String::new(),
             auth_providers: Vec::new(),
             auth_online: false,
+            auth_live_rpc: false,
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
@@ -236,6 +241,9 @@ impl TopBarState {
     /// Replaces the live fleet auth provider list from `owo-authd` `auth.list`.
     pub fn apply_live_auth_providers(&mut self, providers: Vec<AuthProviderSummary>, online: bool) {
         self.auth_online = online;
+        if online {
+            self.auth_live_rpc = true;
+        }
         self.auth_providers = providers;
         if !self
             .auth_providers
@@ -545,15 +553,32 @@ impl TopBarState {
             });
         }
         let handoff = PendingHandoff {
+            handoff_id: None,
             provider_id: provider_id.to_owned(),
             from_profile: prov.profile.clone(),
             target_profile: target_profile.to_owned(),
             session_id: session_id.to_owned(),
             handoff_path: format!("<scratch>/handoff-{session_id}.md"),
             secret_ref: format!("x-owo-secret-ref://{provider_id}/{target_profile}"),
+            handoff_markdown: None,
         };
         self.pending_handoff = Some(handoff.clone());
         Ok(AuthSwitchOutcome::AwaitingHandoffConfirm(handoff))
+    }
+
+    /// Marks `provider_id` as actively switching while an `auth.switch` / `auth.switch_confirm`
+    /// RPC is in flight to `owo-authd`.
+    pub fn mark_provider_switching(&mut self, provider_id: &str) -> bool {
+        let Some(prov) = self.auth_providers.iter_mut().find(|p| p.id == provider_id) else {
+            return false;
+        };
+        prov.status = AuthProviderStatus::Switching;
+        true
+    }
+
+    /// Applies a server-issued Tier 2/3 [`PendingHandoff`] returned by `owo-authd`.
+    pub fn apply_auth_handoff_from_authd(&mut self, handoff: PendingHandoff) {
+        self.pending_handoff = Some(handoff);
     }
 
     pub fn confirm_pending_handoff(&mut self) -> Option<String> {
@@ -1901,16 +1926,29 @@ impl TopBarState {
                         .with_border(t.border, 1.0)
                         .with_z_layer(Z_POPOVER),
                     );
-                    let lines = [
-                        "# Agent Auth Handoff".to_owned(),
-                        format!("session: {}", handoff.session_id),
-                        format!(
-                            "provider: {} ({} -> {})",
-                            handoff.provider_id, handoff.from_profile, handoff.target_profile
-                        ),
-                        format!("tier: {} (clean context handoff)", prov.tier),
-                        format!("secret_ref: {}", handoff.secret_ref),
-                    ];
+                    let lines: Vec<String> = match handoff
+                        .handoff_markdown
+                        .as_deref()
+                        .filter(|md| !md.trim().is_empty())
+                    {
+                        Some(md) => md
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(5)
+                            .map(|l| l.chars().take(64).collect())
+                            .collect(),
+                        None => vec![
+                            "# Agent Auth Handoff".to_owned(),
+                            format!("session: {}", handoff.session_id),
+                            format!(
+                                "provider: {} ({} -> {})",
+                                handoff.provider_id, handoff.from_profile, handoff.target_profile
+                            ),
+                            format!("tier: {} (clean context handoff)", prov.tier),
+                            format!("secret_ref: {}", handoff.secret_ref),
+                        ],
+                    };
                     for (l_idx, line) in lines.iter().enumerate() {
                         push_text(
                             scene,

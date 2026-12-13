@@ -48,6 +48,8 @@ pub enum AuthError {
     IntegrityCheckFailed { path: PathBuf, details: String },
     /// Keychain backend error (never embeds raw credential material).
     Keychain { context: String, details: String },
+    /// Live CLI auth switch command failed (details are sanitized and secret-free).
+    CommandFailed { command: String, details: String },
     /// Underlying filesystem error.
     Io { context: String, source: io::Error },
     /// Underlying SQLite error.
@@ -82,6 +84,7 @@ impl AuthError {
             Self::InvalidSqliteHeader { .. }
             | Self::IntegrityCheckFailed { .. }
             | Self::Keychain { .. }
+            | Self::CommandFailed { .. }
             | Self::Io { .. }
             | Self::Sqlite { .. }
             | Self::Json { .. }
@@ -198,6 +201,9 @@ impl fmt::Display for AuthError {
             }
             Self::Keychain { context, details } => {
                 write!(f, "keychain error ({context}): {details}")
+            }
+            Self::CommandFailed { command, details } => {
+                write!(f, "auth command '{command}' failed: {details}")
             }
             Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
             Self::Sqlite { context, source } => write!(f, "SQLite error ({context}): {source}"),

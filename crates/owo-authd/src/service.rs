@@ -4,6 +4,7 @@
 //! `AbilityManifest`, and bounded Functional State Ownership (`StateTable`) projections.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -204,6 +205,86 @@ pub trait ProbeRunner: Send + Sync {
     fn probe(&self, target: &ProbeTarget) -> Result<ProbeOutcome, AuthError>;
 }
 
+/// Captured output from a live Tier 1 CLI switch command (`gh`, `tailscale`, `aws`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCommandOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl SwitchCommandOutput {
+    /// Returns `true` when the CLI exited with status `0`.
+    #[must_use]
+    pub const fn success(&self) -> bool {
+        self.status_code == 0
+    }
+}
+
+/// Injectable command runner seam for executing Tier 1 CLI auth switches (`gh`, `tailscale`,
+/// `aws`) without shell interpolation so tests stay 100% deterministic and never mutate host logins.
+pub trait SwitchExecutor: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> Result<SwitchCommandOutput, AuthError>;
+}
+
+/// Production [`SwitchExecutor`] backed by `std::process::Command` with direct argv execution
+/// (zero shell interpolation).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemSwitchExecutor;
+
+impl SwitchExecutor for SystemSwitchExecutor {
+    fn run(&self, program: &str, args: &[String]) -> Result<SwitchCommandOutput, AuthError> {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|err| AuthError::io(format!("spawn '{program}'"), err))?;
+        Ok(SwitchCommandOutput {
+            status_code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Builds the validated direct-argv CLI command for a Tier 1 provider switch (`gh`, `tailscale`,
+/// `aws`). Returns `Ok(None)` for Tier 2/3 providers that switch via Agent Handoff.
+pub fn build_tier1_switch_command(
+    provider: AuthProvider,
+    profile: &str,
+) -> Result<Option<(&'static str, Vec<String>)>, AuthError> {
+    validate_slug("profile", profile)?;
+    let cmd = match provider {
+        AuthProvider::Gh => Some((
+            "gh",
+            vec![
+                "auth".to_owned(),
+                "switch".to_owned(),
+                "--user".to_owned(),
+                profile.to_owned(),
+            ],
+        )),
+        AuthProvider::Tailscale => {
+            Some(("tailscale", vec!["switch".to_owned(), profile.to_owned()]))
+        }
+        AuthProvider::Aws => Some((
+            "aws",
+            vec![
+                "configure".to_owned(),
+                "list".to_owned(),
+                "--profile".to_owned(),
+                profile.to_owned(),
+            ],
+        )),
+        AuthProvider::Agy
+        | AuthProvider::Gemini
+        | AuthProvider::Claude
+        | AuthProvider::Codex
+        | AuthProvider::Kimi
+        | AuthProvider::Grok => None,
+    };
+    Ok(cmd)
+}
+
 /// Metadata-only per-profile result entry returned by `auth.probe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeEntry {
@@ -311,6 +392,7 @@ pub struct AuthService<K: KeychainBackend> {
     keychain: K,
     config: AuthConfig,
     probe_runner: Option<Box<dyn ProbeRunner>>,
+    switch_executor: Option<Box<dyn SwitchExecutor>>,
     seq: AtomicU64,
 }
 
@@ -324,6 +406,7 @@ impl<K: KeychainBackend> AuthService<K> {
             keychain,
             config,
             probe_runner: None,
+            switch_executor: None,
             seq: AtomicU64::new(1),
         }
     }
@@ -332,6 +415,12 @@ impl<K: KeychainBackend> AuthService<K> {
     /// zero-network local metadata/Keychain-existence evaluator).
     pub fn set_probe_runner(&mut self, runner: Box<dyn ProbeRunner>) {
         self.probe_runner = Some(runner);
+    }
+
+    /// Installs a [`SwitchExecutor`] invoked by Tier 1 `auth.switch` (`gh`, `tailscale`, `aws`).
+    /// Production `owo-authd --serve` installs [`SystemSwitchExecutor`]; tests can inject a mock.
+    pub fn set_switch_executor(&mut self, executor: Box<dyn SwitchExecutor>) {
+        self.switch_executor = Some(executor);
     }
 
     /// Replaces the active [`AuthConfig`] (e.g. after syncing `config.get` / `config.changed`).
@@ -554,6 +643,175 @@ impl<K: KeychainBackend> AuthService<K> {
         let now = now_unix_ms();
 
         if !tier.requires_handoff() {
+            if self.switch_executor.is_some() {
+                if let Some((program, args)) =
+                    build_tier1_switch_command(req.provider, &req.profile)?
+                {
+                    if req.provider.affects_tunnel() {
+                        let switch_id = self.next_id("sw", now);
+                        let rec = TunnelRecord {
+                            host_id: host_id.clone(),
+                            provider: req.provider,
+                            state: TunnelState::Reconnecting,
+                            target_profile: Some(req.profile.clone()),
+                            switch_id: Some(switch_id.clone()),
+                            reason: Some("tunnel-affecting auth switch in progress".to_owned()),
+                            updated_at_unix_ms: now,
+                        };
+                        let previous_profile = self.store.activate_profile_with_tunnel(
+                            &host_id,
+                            req.provider,
+                            &req.profile,
+                            Some(ProfileStatus::Reconnecting),
+                            Some(&rec),
+                        )?;
+
+                        let run_res = match self.switch_executor.as_deref() {
+                            Some(exec) => exec.run(program, &args),
+                            None => unreachable_executor_err(program),
+                        };
+                        match run_res {
+                            Ok(out) if out.success() => {
+                                let connected =
+                                    self.complete_reconnect(&ReconnectCompleteRequest {
+                                        host_id: Some(host_id.clone()),
+                                        provider: req.provider,
+                                        switch_id: Some(switch_id),
+                                    })?;
+                                return Ok(SwitchResult {
+                                    host_id,
+                                    provider: req.provider,
+                                    tier,
+                                    target_profile: req.profile.clone(),
+                                    previous_profile,
+                                    applied: true,
+                                    status: SwitchStatus::Completed,
+                                    requires_confirm: false,
+                                    handoff: None,
+                                    tunnel: Some(connected),
+                                });
+                            }
+                            Ok(out) => {
+                                let detail = sanitize_cli_failure(
+                                    program,
+                                    Some(out.status_code),
+                                    &out.stderr,
+                                    &out.stdout,
+                                );
+                                let _ = self.fail_reconnect(&ReconnectFailRequest {
+                                    host_id: Some(host_id.clone()),
+                                    provider: req.provider,
+                                    switch_id: Some(switch_id),
+                                    reason: detail.clone(),
+                                });
+                                if let Some(ref prev) = previous_profile {
+                                    if prev != &req.profile {
+                                        let _ = self.store.activate_profile_with_tunnel(
+                                            &host_id,
+                                            req.provider,
+                                            prev,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                                return Err(AuthError::CommandFailed {
+                                    command: program.to_owned(),
+                                    details: detail,
+                                });
+                            }
+                            Err(err) => {
+                                let detail =
+                                    sanitize_cli_failure(program, None, &err.to_string(), "");
+                                let _ = self.fail_reconnect(&ReconnectFailRequest {
+                                    host_id: Some(host_id.clone()),
+                                    provider: req.provider,
+                                    switch_id: Some(switch_id),
+                                    reason: detail.clone(),
+                                });
+                                if let Some(ref prev) = previous_profile {
+                                    if prev != &req.profile {
+                                        let _ = self.store.activate_profile_with_tunnel(
+                                            &host_id,
+                                            req.provider,
+                                            prev,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                                return Err(AuthError::CommandFailed {
+                                    command: program.to_owned(),
+                                    details: detail,
+                                });
+                            }
+                        }
+                    } else {
+                        let run_res = match self.switch_executor.as_deref() {
+                            Some(exec) => exec.run(program, &args),
+                            None => unreachable_executor_err(program),
+                        };
+                        match run_res {
+                            Ok(out) if out.success() => {
+                                let previous_profile = self.store.activate_profile_with_tunnel(
+                                    &host_id,
+                                    req.provider,
+                                    &req.profile,
+                                    Some(ProfileStatus::Fresh),
+                                    None,
+                                )?;
+                                return Ok(SwitchResult {
+                                    host_id,
+                                    provider: req.provider,
+                                    tier,
+                                    target_profile: req.profile.clone(),
+                                    previous_profile,
+                                    applied: true,
+                                    status: SwitchStatus::Completed,
+                                    requires_confirm: false,
+                                    handoff: None,
+                                    tunnel: None,
+                                });
+                            }
+                            Ok(out) => {
+                                let detail = sanitize_cli_failure(
+                                    program,
+                                    Some(out.status_code),
+                                    &out.stderr,
+                                    &out.stdout,
+                                );
+                                let _ = self.store.update_profile_probe(
+                                    &host_id,
+                                    req.provider,
+                                    &req.profile,
+                                    ProfileStatus::NeedsLogin,
+                                    target.expires_at_unix_ms,
+                                );
+                                return Err(AuthError::CommandFailed {
+                                    command: program.to_owned(),
+                                    details: detail,
+                                });
+                            }
+                            Err(err) => {
+                                let detail =
+                                    sanitize_cli_failure(program, None, &err.to_string(), "");
+                                let _ = self.store.update_profile_probe(
+                                    &host_id,
+                                    req.provider,
+                                    &req.profile,
+                                    ProfileStatus::NeedsLogin,
+                                    target.expires_at_unix_ms,
+                                );
+                                return Err(AuthError::CommandFailed {
+                                    command: program.to_owned(),
+                                    details: detail,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             let (status_override, tunnel) = if req.provider.affects_tunnel() {
                 let switch_id = self.next_id("sw", now);
                 let rec = TunnelRecord {
@@ -657,7 +915,9 @@ impl<K: KeychainBackend> AuthService<K> {
             });
         }
 
-        // Auto-magic mode (`auth.switch_confirm == false`): atomically activates + logs handoff.
+        // Auto-magic mode (`auth.switch_confirm == false`): resolve Keychain ref in memory
+        // (zeroizing on drop; never written to SQLite/logs) then atomically activate + log handoff.
+        let _resolved_child_env = self.resolve_child_env(&host_id, req.provider, &req.profile)?;
         let mut record = HandoffRecord {
             handoff_id,
             host_id: host_id.clone(),
@@ -701,6 +961,13 @@ impl<K: KeychainBackend> AuthService<K> {
             return Err(AuthError::ProviderDisabled {
                 provider: existing.provider.as_str().to_owned(),
             });
+        }
+
+        if req.approve {
+            // Verify/resolve target Keychain credential in memory before applying handoff
+            // (zeroized on drop; never persisted to SQLite, StateTable, or logs).
+            let _resolved_child_env =
+                self.resolve_child_env(&host_id, existing.provider, &existing.to_profile)?;
         }
 
         let (resolved, previous_profile) =
@@ -1658,4 +1925,45 @@ pub(crate) fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>,
             "serialized action result was not a JSON object".to_owned(),
         )),
     }
+}
+
+fn unreachable_executor_err(program: &str) -> Result<SwitchCommandOutput, AuthError> {
+    Err(AuthError::CommandFailed {
+        command: program.to_owned(),
+        details: "switch executor unavailable".to_owned(),
+    })
+}
+
+fn sanitize_cli_failure(program: &str, code: Option<i32>, stderr: &str, stdout: &str) -> String {
+    let raw = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    let candidate = if raw.is_empty() {
+        match code {
+            Some(c) => format!("{program} exited with status {c}"),
+            None => format!("{program} execution failed"),
+        }
+    } else if crate::secret_guard::reject_raw_credentials("cli_output", raw).is_err() {
+        match code {
+            Some(c) => format!("{program} exited with status {c} (output redacted)"),
+            None => format!("{program} execution failed (output redacted)"),
+        }
+    } else {
+        let single_line: String = raw
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(180)
+            .collect();
+        if single_line.is_empty() {
+            format!("{program} exited with status {}", code.unwrap_or(-1))
+        } else {
+            single_line
+        }
+    };
+    candidate
 }

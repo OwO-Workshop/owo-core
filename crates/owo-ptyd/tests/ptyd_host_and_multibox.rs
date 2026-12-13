@@ -1239,3 +1239,222 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
     let _ = svc.close_session("ses-offline-q")?;
     Ok(())
 }
+
+#[test]
+fn live_owod_ptyd_auth_handoff_auto_wires_owod_rotation_hook_and_injects_env() -> TestResult {
+    let scratch = ScratchDir::new("ptyd-live-auth-hook")?;
+    let sock_path = scratch.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(scratch.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Register a mock `auth` product on `owod` serving `auth.list` with a target `config_dir`.
+    let auth_list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let auth_calls_clone = Arc::clone(&auth_list_calls);
+    let auth_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let auth_stop_clone = Arc::clone(&auth_stop);
+    let auth_sock = sock_path.clone();
+    let target_cfg_dir = scratch.path().join("claude-work-cfg");
+    let target_cfg_str = target_cfg_dir.display().to_string();
+    let target_cfg_for_thread = target_cfg_str.clone();
+    let auth_handle = thread::spawn(move || -> Result<(), String> {
+        let mut client =
+            CtlClient::connect(&auth_sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                instance_id: "mock-auth-for-ptyd".to_owned(),
+                version: "2.0.0".to_owned(),
+                pid: std::process::id(),
+                service_id: Some("auth".to_owned()),
+            },
+            capabilities: vec!["state".to_owned()],
+            features: Vec::new(),
+            required_features: Vec::new(),
+        };
+        let _ = client.handshake(&hello).map_err(|e| e.to_string())?;
+        let reg = json!({
+            "service_id": "auth",
+            "version": "2.0.0",
+            "pid": std::process::id(),
+            "capabilities": ["state"],
+            "abilities": {
+                "commands": [{
+                    "name": "auth.list",
+                    "description": "mock auth list",
+                    "input_schema": { "type": "object" },
+                    "output_schema": { "type": "object" },
+                    "risk_tier": "read_only",
+                    "requires_approval": false,
+                    "async_job": false,
+                    "idempotent": true,
+                    "deprecated": false
+                }],
+                "events": [],
+                "surfaces": [],
+                "macro_layers": []
+            }
+        });
+        let _ = client
+            .call(
+                "service.register",
+                reg.as_object().cloned().ok_or_else(|| "reg".to_owned())?,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut s = client.into_inner();
+        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+        while !auth_stop_clone.load(std::sync::atomic::Ordering::Acquire) {
+            match owo_ctl::read_frame(&mut s, MAX_FRAME_BYTES) {
+                Ok(owo_ctl::Envelope::Req { id, method, params }) if method == "service.call" => {
+                    if params.get("action").and_then(Value::as_str) == Some("list") {
+                        auth_calls_clone.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    let res = json!({
+                        "host_id": "local",
+                        "enabled_providers": ["claude"],
+                        "switch_confirm": true,
+                        "profiles": [{
+                            "host_id": "local",
+                            "provider": "claude",
+                            "tier": "tier2_resume",
+                            "profile": "team-pro",
+                            "account_label": "claude-team",
+                            "status": "fresh",
+                            "config_dir": target_cfg_for_thread,
+                            "has_credential": true,
+                            "is_active": true,
+                            "updated_at_unix_ms": 1
+                        }],
+                        "tunnels": [],
+                        "pending_handoffs": []
+                    });
+                    let _ = owo_ctl::write_frame(
+                        &mut s,
+                        &owo_ctl::Envelope::ResOk {
+                            id,
+                            result: res.as_object().cloned().unwrap_or_default(),
+                        },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+                Ok(owo_ctl::Envelope::Ping { ts_ms }) => {
+                    let _ = owo_ctl::write_frame(
+                        &mut s,
+                        &owo_ctl::Envelope::Pong { ts_ms },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+        }
+        Ok(())
+    });
+
+    thread::sleep(Duration::from_millis(80));
+
+    // Start `PtydDaemon` with default `PtydConfig::in_dir` (`NoopAuthRotationHook`), proving
+    // `PtydDaemon::start` automatically replaces it with `OwodAuthRotationHook`.
+    let mut cfg = PtydConfig::in_dir(scratch.path());
+    cfg.handoff_grace_ms = 20;
+    let svc = PtydService::open(cfg)?;
+    let mut daemon = PtydDaemon::start(sock_path.clone(), svc)?;
+    assert!(wait_until(Duration::from_secs(3), || daemon.is_connected()));
+
+    let mut admin = connect_mux_client(&sock_path, "ptyd-handoff-admin")?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "s-claude-live",
+                "title": "Claude Live",
+                "program": "/bin/sh",
+                "args": ["-c", "echo CFG=$CLAUDE_CONFIG_DIR PROF=$OWO_AUTH_PROFILE; cat"],
+                "provider": "claude",
+                "auth_profile": "personal",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+
+    // Invoke `ptyd.auth_handoff` using `owo-authd`'s `tier2_resume` wire string.
+    let handoff_res = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "auth_handoff",
+            "arguments": {
+                "provider": "claude",
+                "target_profile": "team-pro",
+                "tier": "tier2_resume"
+            }
+        }))?,
+    )?;
+    assert_eq!(
+        handoff_res
+            .get("restarted_sessions")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        auth_list_calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "OwodAuthRotationHook must query owo-authd auth.list instead of silently no-oping"
+    );
+
+    // Verify respawned PTY received `CLAUDE_CONFIG_DIR` resolved from `owo-authd` and updated `OWO_AUTH_PROFILE`.
+    let expected_env = format!("CFG={target_cfg_str} PROF=team-pro");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_env = false;
+    while Instant::now() < deadline {
+        let got = admin
+            .call(
+                "service.call",
+                to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "action": "session_scrollback",
+                    "arguments": { "session_id": "s-claude-live" }
+                }))
+                .unwrap_or_default(),
+            )
+            .ok()
+            .and_then(|r| r.get("text").and_then(Value::as_str).map(str::to_owned));
+        if got.is_some_and(|text| text.contains(&expected_env)) {
+            saw_env = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_env,
+        "expected respawned PTY scrollback to include '{expected_env}'"
+    );
+
+    // Verify `StateTable` projection updated cleanly.
+    let state = admin.call(
+        "state.get",
+        to_map(json!({ "service_id": SERVICE_ID, "key": "overview" }))?,
+    )?;
+    assert_eq!(
+        state
+            .get("entries")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|e| e.get("payload"))
+            .and_then(|p| p.get("live_pty_count"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    auth_stop.store(true, std::sync::atomic::Ordering::Release);
+    daemon.stop();
+    server.stop();
+    let _ = auth_handle.join();
+    Ok(())
+}

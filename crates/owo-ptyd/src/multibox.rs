@@ -9,18 +9,18 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use owo_ctl::{
-    ArtifactRef, Clock, ErrorCode, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, UptimeClock,
-    is_valid_host_id,
+    is_valid_host_id, ArtifactRef, Clock, ErrorCode, UptimeClock, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    CachedArtifactRecord, DbError, PtydStore, current_euid, ensure_hardened_dir,
-    harden_regular_file_0600, now_unix_ms,
+    current_euid, ensure_hardened_dir, harden_regular_file_0600, now_unix_ms, CachedArtifactRecord,
+    DbError, PtydStore,
 };
 
 /// Mandatory macOS sleep/wake resume grace window (`3,000 ms` on `CLOCK_UPTIME_RAW`).
@@ -136,7 +136,10 @@ impl fmt::Display for MultiBoxError {
                 "SSH ControlMaster unavailable for host '{host_id}': {details}"
             ),
             Self::TransferFailed { host_id, details } => {
-                write!(f, "remote artifact transfer failed for '{host_id}': {details}")
+                write!(
+                    f,
+                    "remote artifact transfer failed for '{host_id}': {details}"
+                )
             }
             Self::ChecksumMismatch {
                 host_id,
@@ -296,7 +299,10 @@ impl BoxLinkTracker {
     }
 
     /// Marks a successful probe/heartbeat on `host_id`, transitioning to `connected` and clearing grace/errors.
-    pub fn record_probe_success(&mut self, host_id: &str) -> Result<BoxLinkSnapshot, MultiBoxError> {
+    pub fn record_probe_success(
+        &mut self,
+        host_id: &str,
+    ) -> Result<BoxLinkSnapshot, MultiBoxError> {
         let now = self.clock.now_ms();
         let entry = self
             .boxes
@@ -337,7 +343,10 @@ impl BoxLinkTracker {
         let in_grace = entry.grace_until_mono_ms.is_some_and(|until| now < until);
 
         if in_grace {
-            let prev_hard = entry.pending_grace_failure.as_ref().is_some_and(|(_, h)| *h);
+            let prev_hard = entry
+                .pending_grace_failure
+                .as_ref()
+                .is_some_and(|(_, h)| *h);
             entry.pending_grace_failure = Some((reason, hard_offline || prev_hard));
             entry.link_state = LinkState::Reconnecting;
         } else {
@@ -510,9 +519,9 @@ fn validate_remote_artifact_path(path: &str) -> Result<(), MultiBoxError> {
 }
 
 fn validate_control_path_str(control_path: &Path) -> Result<&str, MultiBoxError> {
-    let cp = control_path.to_str().ok_or_else(|| {
-        MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into())
-    })?;
+    let cp = control_path
+        .to_str()
+        .ok_or_else(|| MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into()))?;
     if cp.is_empty()
         || cp
             .chars()
@@ -651,11 +660,7 @@ impl ArtifactPuller {
     /// Creates an [`ArtifactPuller`] storing cached files in `cache_root` and probing
     /// OpenSSH ControlMaster sockets in `control_dir`.
     #[must_use]
-    pub fn new(
-        cache_root: PathBuf,
-        control_dir: PathBuf,
-        runner: Arc<dyn CommandRunner>,
-    ) -> Self {
+    pub fn new(cache_root: PathBuf, control_dir: PathBuf, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             cache_root,
             control_dir,
@@ -879,6 +884,7 @@ impl ArtifactPuller {
 #[serde(rename_all = "snake_case")]
 pub enum AuthSwitchTier {
     Tier1Instant,
+    #[serde(alias = "tier2_resume")]
     Tier2Handoff,
     Tier3Handoff,
 }
@@ -905,6 +911,23 @@ pub trait AuthRotationHook: Send + Sync {
         tier: AuthSwitchTier,
         handoff_files: &[PathBuf],
     ) -> Result<(), MultiBoxError>;
+
+    /// Optional provider-specific environment overrides (`AWS_PROFILE`, `CODEX_HOME`,
+    /// `CLAUDE_CONFIG_DIR`, etc.) injected into respawned PTY processes strictly in memory.
+    fn resolve_spawn_env(
+        &self,
+        _provider: &str,
+        _target_profile: &str,
+        _tier: AuthSwitchTier,
+    ) -> Result<Vec<(String, String)>, MultiBoxError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns `true` only for [`NoopAuthRotationHook`] so [`crate::PtydDaemon::start`] can
+    /// auto-wire the live `owod`-backed hook without overriding custom hooks in tests.
+    fn is_noop(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op auth rotation hook used when `owo-authd` has already rotated credentials
@@ -922,6 +945,36 @@ impl AuthRotationHook for NoopAuthRotationHook {
     ) -> Result<(), MultiBoxError> {
         Ok(())
     }
+
+    fn is_noop(&self) -> bool {
+        true
+    }
+}
+
+/// Builds non-secret provider-specific environment overrides (`AWS_PROFILE`, `CODEX_HOME`,
+/// `CLAUDE_CONFIG_DIR`, `OWO_AUTH_CONFIG_DIR`) for a rotated `(provider, target_profile)`.
+#[must_use]
+pub fn provider_profile_env_vars(
+    provider: &str,
+    target_profile: &str,
+    config_dir: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if provider == "aws" && !target_profile.is_empty() {
+        env.push(("AWS_PROFILE".to_owned(), target_profile.to_owned()));
+    }
+    if let Some(dir) = config_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r'))
+    {
+        match provider {
+            "codex" => env.push(("CODEX_HOME".to_owned(), dir.to_owned())),
+            "claude" => env.push(("CLAUDE_CONFIG_DIR".to_owned(), dir.to_owned())),
+            _ => {}
+        }
+        env.push(("OWO_AUTH_CONFIG_DIR".to_owned(), dir.to_owned()));
+    }
+    env
 }
 
 /// Summary of an executed Tier 1 / Tier 2 / Tier 3 auth handoff flow.
@@ -1097,23 +1150,83 @@ struct Sha256 {
 
 impl Sha256 {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
     const fn new() -> Self {
         Self {
             state: [
-                0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
-                0x1f83_d9ab, 0x5be0_cd19,
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
             ],
             block: [0u8; 64],
             block_len: 0,
@@ -1122,7 +1235,9 @@ impl Sha256 {
     }
 
     fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
+        self.total_bits = self
+            .total_bits
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
         if self.block_len > 0 {
             let need = 64 - self.block_len;
             let take = need.min(data.len());

@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_authd::{
-    AuthConfig, AuthDaemon, AuthService, AuthStore, COMPONENT_MANIFEST_JSON, MacOsKeychainBackend,
     default_authd_db_path, reject_raw_credentials, validate_component_manifest,
-    validate_concrete_host_id,
+    validate_concrete_host_id, AuthConfig, AuthDaemon, AuthService, AuthStore,
+    MacOsKeychainBackend, SystemSwitchExecutor, COMPONENT_MANIFEST_JSON,
 };
 
 fn main() -> ExitCode {
@@ -99,9 +99,11 @@ fn run() -> Result<(), String> {
             };
 
             let (store, _outcome) = AuthStore::open(&db).map_err(|e| e.to_string())?;
-            let service = AuthService::new(store, MacOsKeychainBackend::new(), AuthConfig::default());
-            let mut daemon =
-                AuthDaemon::connect(&sock, Duration::from_secs(2), service).map_err(|e| e.to_string())?;
+            let mut service =
+                AuthService::new(store, MacOsKeychainBackend::new(), AuthConfig::default());
+            service.set_switch_executor(Box::new(SystemSwitchExecutor));
+            let mut daemon = AuthDaemon::connect(&sock, Duration::from_secs(2), service)
+                .map_err(|e| e.to_string())?;
             let shutdown = Arc::new(AtomicBool::new(false));
             daemon.run_until(&shutdown).map_err(|e| e.to_string())
         }
