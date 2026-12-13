@@ -8,12 +8,14 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_cli::daemon_cmd::{
-    execute_daemon, parse_daemon_args, render_owod_plist, CommandOutput, DaemonAction, DaemonEnv,
-    LaunchctlRunner, LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
+    execute_daemon, execute_daemon_with_roots, parse_daemon_args, render_component_plist,
+    render_owod_plist, CommandOutput, DaemonAction, DaemonEnv, LaunchctlRunner,
+    LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
-    discover_component_dbs, discover_component_manifests, execute_backup, execute_restore,
-    run_doctor, run_doctor_with_options, DoctorOptions,
+    discover_component_dbs, discover_component_manifests, discover_component_manifests_in_roots,
+    execute_backup, execute_restore, run_doctor, run_doctor_with_options, DoctorOptions,
+    ManifestDiscoveryRoots,
 };
 use owo_cli::lifecycle::{
     execute_offline_rollback, execute_update_from_dir, parse_rollback_args, parse_update_args,
@@ -281,12 +283,18 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
         label: OWOD_LAUNCHD_LABEL.to_owned(),
     };
 
-    // Dry-run renders plist matching `owod serve --socket <sock>` without mutating disk.
+    // Dry-run renders plist matching `owod serve --socket <sock>` with KeepAlive=false and
+    // Sockets.owod socket activation without mutating disk.
     let xml = render_owod_plist(&env)?;
     assert!(xml.contains(OWOD_LAUNCHD_LABEL));
     assert!(xml.contains("<string>serve</string>"));
     assert!(xml.contains("<string>--socket</string>"));
-    assert!(!xml.contains("<key>Sockets</key>"));
+    assert!(xml.contains("<key>KeepAlive</key>\n  <false/>"));
+    assert!(!xml.contains("<key>KeepAlive</key>\n  <true/>"));
+    assert!(xml.contains("<key>Sockets</key>"));
+    assert!(xml.contains("<key>owod</key>"));
+    assert!(xml.contains(&format!("<string>{}</string>", env.socket_path.display())));
+    assert!(xml.contains("<key>SockPathMode</key>\n      <integer>384</integer>"));
 
     let mut dry_runner = FakeLaunchctl::new(Vec::new());
     let dry_report = execute_daemon(
@@ -299,16 +307,25 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
     assert!(dry_runner.calls.is_empty());
     assert!(legacy_plist.exists());
 
-    // Real install removes legacy plist, writes canonical plist at 0600, and preserves plist_dir mode.
-    let mut runner = FakeLaunchctl::new(vec![CommandOutput {
-        exit_code: 0,
-        stdout: String::new(),
-        stderr: String::new(),
-    }]);
+    // Real install removes legacy plist, writes canonical plist at 0600, bootstraps dev.owo.owod,
+    // and preserves plist_dir mode.
+    let mut runner = FakeLaunchctl::new(vec![
+        CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    ]);
     let install_report =
         execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner)?;
     assert!(install_report.plist_installed);
     assert!(install_report.legacy_removed);
+    assert_eq!(install_report.loaded, Some(true));
     assert!(!legacy_plist.exists());
     let plist_path = plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist"));
     let mode = fs::symlink_metadata(&plist_path)?.permissions().mode() & 0o777;
@@ -320,10 +337,17 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
     );
     assert_eq!(
         runner.calls,
-        vec![vec![
-            "bootout".to_owned(),
-            format!("gui/501/{LEGACY_CONTROL_UI_LABEL}"),
-        ]]
+        vec![
+            vec![
+                "bootout".to_owned(),
+                format!("gui/501/{LEGACY_CONTROL_UI_LABEL}"),
+            ],
+            vec![
+                "bootstrap".to_owned(),
+                "gui/501".to_owned(),
+                plist_path.display().to_string(),
+            ],
+        ]
     );
 
     // Start -> bootstrap gui/501 <plist>
@@ -2042,6 +2066,318 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
         .join()
         .map_err(|_| "mock replay owod server thread panicked")?;
     server_res.map_err(std::io::Error::other)?;
+
+    Ok(())
+}
+
+#[test]
+fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> TestResult {
+    let tmp = TempTestDir::new("decl-launchagent")?;
+    let prefix = tmp.path().join("install-prefix");
+    let prefix_comps = prefix.join("share/owo/components");
+    fs::create_dir_all(&prefix_comps)?;
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(prefix.join("share"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(prefix.join("share/owo"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&prefix_comps, fs::Permissions::from_mode(0o700))?;
+
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    let mock_apps = tmp.path().join("MockApps");
+    let mock_mux_res = mock_apps.join("OwO Mux.app/Contents/Resources");
+    fs::create_dir_all(&mock_mux_res)?;
+    for d in [
+        mock_apps.as_path(),
+        mock_apps.join("OwO Mux.app").as_path(),
+        mock_apps.join("OwO Mux.app/Contents").as_path(),
+        mock_mux_res.as_path(),
+    ] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    }
+
+    // Priority 1: <prefix>/share/owo/components/ptyd.json (overrides global duplicate).
+    let prefix_ptyd_path = prefix_comps.join("ptyd.json");
+    fs::write(
+        &prefix_ptyd_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.1.0",
+            "launch": {
+                "label": "dev.owo.ptyd",
+                "bin_rel": "libexec/owo-ptyd",
+                "args": ["serve"],
+                "env": { "OWO_PTY_MODE": "v2" },
+                "keep_alive": true,
+                "run_at_load": true
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&prefix_ptyd_path, fs::Permissions::from_mode(0o600))?;
+
+    // Lower-priority duplicate in global/components must lose to prefix.
+    write_component_manifest(
+        &owo_home,
+        "ptyd.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.ptyd.shadow",
+                "bin_rel": "libexec/owo-ptyd-shadow"
+            }
+        }),
+    )?;
+
+    // Priority 2: $OWO_HOME/global/components/hw.json (on-demand daemon with ${OWO_HOME} arg).
+    write_component_manifest(
+        &owo_home,
+        "hw.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "hw",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.hw-broker",
+                "executable_rel": "libexec/owo-hw-broker",
+                "args": ["--socket", "${OWO_HOME}/global/run/owod.sock"],
+                "keep_alive": false,
+                "on_demand": true
+            }
+        }),
+    )?;
+
+    // Priority 3: Mock OwO Mux.app bundle manifest (GUI app bundle; must NOT emit a daemon plist).
+    let mux_manifest = mock_mux_res.join("owo-component.json");
+    fs::write(
+        &mux_manifest,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "mux",
+            "version": "2.0.0",
+            "bundle_name": "OwO Mux.app",
+            "launch": {
+                "bundle_name": "OwO Mux.app",
+                "label": "dev.owo.mux",
+                "bin_rel": "libexec/owo-mux",
+                "on_demand": true
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&mux_manifest, fs::Permissions::from_mode(0o600))?;
+
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: Some(prefix.clone()),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: vec![mock_apps.clone()],
+    };
+    let manifests = discover_component_manifests_in_roots(&roots)?;
+    assert_eq!(manifests.len(), 3);
+    let ptyd = manifests
+        .iter()
+        .find(|m| m.service_id == "ptyd")
+        .ok_or("missing ptyd manifest")?;
+    assert_eq!(ptyd.version, "2.1.0");
+    assert_eq!(ptyd.owning_root, prefix);
+    assert_eq!(ptyd.launch_label.as_deref(), Some("dev.owo.ptyd"));
+    let mux = manifests
+        .iter()
+        .find(|m| m.service_id == "mux")
+        .ok_or("missing mux manifest")?;
+    assert_eq!(
+        mux.app_bundle_path.as_deref(),
+        Some(mock_apps.join("OwO Mux.app").as_path())
+    );
+
+    // Plant retired + conflicting plists alongside an unrelated third-party plist.
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    fs::set_permissions(&plist_dir, fs::Permissions::from_mode(0o755))?;
+    let legacy_ui = plist_dir.join(format!("{LEGACY_CONTROL_UI_LABEL}.plist"));
+    let legacy_com = plist_dir.join("com.owo.broker.plist");
+    let rogue_sock = plist_dir.join("org.example.rogue.plist");
+    let unrelated = plist_dir.join("org.example.keep.plist");
+    fs::write(
+        &legacy_ui,
+        "<plist><dict><key>Label</key><string>dev.owo.control-ui</string></dict></plist>",
+    )?;
+    fs::write(
+        &legacy_com,
+        "<plist><dict><key>Label</key><string>com.owo.broker</string></dict></plist>",
+    )?;
+    fs::write(
+        &rogue_sock,
+        "<plist><dict><key>Label</key><string>org.example.rogue</string><key>SockPathName</key><string>/tmp/broker.sock</string></dict></plist>",
+    )?;
+    fs::write(
+        &unrelated,
+        "<plist><dict><key>Label</key><string>org.example.keep</string></dict></plist>",
+    )?;
+
+    let env = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: plist_dir.clone(),
+        uid: 501,
+        owod_bin: prefix.join("libexec/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+    };
+
+    // Dry-run mutates nothing and invokes zero launchctl commands.
+    let mut dry_runner = FakeLaunchctl::new(Vec::new());
+    let dry_report = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: true },
+        &env,
+        &roots,
+        &mut dry_runner,
+    )?;
+    assert!(dry_report.dry_run);
+    assert!(dry_runner.calls.is_empty());
+    assert!(legacy_ui.exists() && legacy_com.exists() && rogue_sock.exists());
+    assert_eq!(dry_report.component_plists.len(), 2);
+
+    // Real install sweeps retired/conflicting plists, installs+bootstraps dev.owo.owod and
+    // discovered daemon component plists (dev.owo.ptyd, dev.owo.hw-broker) at 0600.
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    let report = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
+    assert!(report.plist_installed);
+    assert!(report.legacy_removed);
+    assert_eq!(report.loaded, Some(true));
+    assert!(!legacy_ui.exists(), "dev.owo.control-ui must be swept");
+    assert!(!legacy_com.exists(), "com.owo.* must be swept");
+    assert!(!rogue_sock.exists(), "broker.sock claimer must be swept");
+    assert!(unrelated.exists(), "unrelated plist must stay untouched");
+
+    // Verify owod plist has KeepAlive=false and Sockets.owod.
+    let owod_plist_path = plist_dir.join("dev.owo.owod.plist");
+    let owod_xml = fs::read_to_string(&owod_plist_path)?;
+    assert!(owod_xml.contains("<key>KeepAlive</key>\n  <false/>"));
+    assert!(!owod_xml.contains("<key>KeepAlive</key>\n  <true/>"));
+    assert!(owod_xml.contains("<key>Sockets</key>"));
+    assert!(owod_xml.contains("<key>owod</key>"));
+    assert_eq!(
+        fs::symlink_metadata(&owod_plist_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Verify component plists were written at 0600 with resolved prefix-relative binary paths.
+    let ptyd_plist = plist_dir.join("dev.owo.ptyd.plist");
+    let hw_plist = plist_dir.join("dev.owo.hw-broker.plist");
+    let mux_plist = plist_dir.join("dev.owo.mux.plist");
+    assert!(ptyd_plist.exists());
+    assert!(hw_plist.exists());
+    assert!(
+        !mux_plist.exists(),
+        ".app bundle component must not install a daemon LaunchAgent plist"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&ptyd_plist)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&hw_plist)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let ptyd_xml = fs::read_to_string(&ptyd_plist)?;
+    assert!(ptyd_xml.contains(&prefix.join("libexec/owo-ptyd").display().to_string()));
+    assert!(ptyd_xml.contains("<key>OWO_PTY_MODE</key>\n    <string>v2</string>"));
+    assert!(ptyd_xml.contains("<key>KeepAlive</key>\n  <true/>"));
+    assert!(ptyd_xml.contains("<key>RunAtLoad</key>\n  <true/>"));
+
+    let hw_xml = fs::read_to_string(&hw_plist)?;
+    assert!(hw_xml.contains(&prefix.join("libexec/owo-hw-broker").display().to_string()));
+    assert!(hw_xml.contains(&format!(
+        "<string>{}/global/run/owod.sock</string>",
+        owo_home.display()
+    )));
+    assert!(hw_xml.contains("<key>KeepAlive</key>\n  <false/>"));
+    assert!(hw_xml.contains("<key>RunAtLoad</key>\n  <false/>"));
+
+    // Verify render_component_plist rejects traversal paths fail-closed.
+    assert!(render_component_plist(&env, ptyd, Path::new("/tmp/../evil")).is_err());
+
+    // Verify launchctl calls bootstrapped dev.owo.owod and both discovered component plists.
+    assert!(runner
+        .calls
+        .iter()
+        .any(|c| c == &vec!["bootout".to_owned(), "gui/501/com.owo.broker".to_owned()]));
+    assert!(runner.calls.iter().any(|c| c
+        == &vec![
+            "bootstrap".to_owned(),
+            "gui/501".to_owned(),
+            owod_plist_path.display().to_string()
+        ]));
+    assert!(runner.calls.iter().any(|c| c
+        == &vec![
+            "bootstrap".to_owned(),
+            "gui/501".to_owned(),
+            ptyd_plist.display().to_string()
+        ]));
+    assert!(runner.calls.iter().any(|c| c
+        == &vec![
+            "bootstrap".to_owned(),
+            "gui/501".to_owned(),
+            hw_plist.display().to_string()
+        ]));
+
+    // Negative multi-root discovery security checks:
+    // 1. Group-writable manifest fails closed.
+    let bad_dir = TempTestDir::new("cli-bad-perm")?;
+    let bad_home = bad_dir.path().join("owo-home");
+    setup_base_owo_home(&bad_home)?;
+    write_component_manifest(
+        &bad_home,
+        "loose.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "loose",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/loose" }
+        }),
+    )?;
+    fs::set_permissions(
+        bad_home.join("global/components/loose.json"),
+        fs::Permissions::from_mode(0o660),
+    )?;
+    assert!(
+        discover_component_manifests_in_roots(&ManifestDiscoveryRoots {
+            install_prefix: None,
+            owo_home: bad_home,
+            app_bundle_dirs: Vec::new(),
+        })
+        .is_err()
+    );
+
+    // 2. Traversal in launch.bin_rel fails closed.
+    let bad_trav = TempTestDir::new("cli-bad-trav")?;
+    let trav_home = bad_trav.path().join("owo-home");
+    setup_base_owo_home(&trav_home)?;
+    write_component_manifest(
+        &trav_home,
+        "trav.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "trav",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "../libexec/evil" }
+        }),
+    )?;
+    assert!(
+        discover_component_manifests_in_roots(&ManifestDiscoveryRoots {
+            install_prefix: None,
+            owo_home: trav_home,
+            app_bundle_dirs: Vec::new(),
+        })
+        .is_err()
+    );
 
     Ok(())
 }

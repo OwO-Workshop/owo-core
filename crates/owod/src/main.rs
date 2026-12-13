@@ -184,6 +184,62 @@ fn clear_signal_wake_fd() {
     }
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn launch_activate_socket(
+        name: *const libc::c_char,
+        fds: *mut *mut libc::c_int,
+        cnt: *mut libc::size_t,
+    ) -> libc::c_int;
+}
+
+/// Attempts to adopt a `launchd` `Sockets.owod` pre-bound listening FD on macOS.
+///
+/// Returns `Ok(Some(fd))` when launched by `launchd` with `Sockets.owod`, `Ok(None)` when
+/// launched directly outside `launchd` (`ESRCH`/`ENOENT`/`EALREADY`), or `Err` on fatal error.
+fn try_adopt_launchd_socket(socket_name: &str) -> Result<Option<OwnedFd>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let c_name = std::ffi::CString::new(socket_name)
+            .map_err(|_| format!("invalid launchd socket name '{socket_name}'"))?;
+        let mut fds: *mut libc::c_int = std::ptr::null_mut();
+        let mut cnt: libc::size_t = 0;
+        // SAFETY: `launch_activate_socket` populates `fds` (malloc'd) and `cnt` when returning 0.
+        let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds, &mut cnt) };
+        if rc != 0 {
+            if matches!(rc, libc::ESRCH | libc::ENOENT | libc::EALREADY) {
+                return Ok(None);
+            }
+            return Err(format!(
+                "launch_activate_socket('{socket_name}') failed with errno {rc}"
+            ));
+        }
+        if fds.is_null() || cnt == 0 {
+            if !fds.is_null() {
+                // SAFETY: `fds` was allocated by `launch_activate_socket`.
+                unsafe { libc::free(fds.cast::<libc::c_void>()) };
+            }
+            return Ok(None);
+        }
+        // SAFETY: `fds` points to `cnt >= 1` valid listening descriptors returned by launchd.
+        let adopted = unsafe {
+            let slice = std::slice::from_raw_parts(fds, cnt);
+            let first = slice[0];
+            for &extra in &slice[1..] {
+                let _ = libc::close(extra);
+            }
+            libc::free(fds.cast::<libc::c_void>());
+            OwnedFd::from_raw_fd(first)
+        };
+        Ok(Some(adopted))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = socket_name;
+        Ok(None)
+    }
+}
+
 fn run_serve(
     socket_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -194,8 +250,8 @@ fn run_serve(
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,
     };
 
-    // Adopt and verify any inherited `--launchd-fd` BEFORE opening SQLite/kqueue descriptors
-    // so an invalid CLI fd can never alias and close a newly opened hub descriptor.
+    // Adopt and verify any inherited `--launchd-fd` or macOS `launch_activate_socket("owod")` FD
+    // BEFORE opening SQLite/kqueue descriptors so FD numbers can never alias.
     let listener = match launchd_fd {
         Some(raw_fd) => {
             // SAFETY: Caller explicitly passed an inherited launchd listening descriptor (`>= 3`),
@@ -205,8 +261,16 @@ fn run_serve(
             CtlUnixListener::from_launchd_fd_with_policy(owned, &sock, PeerAuthPolicy::default())
                 .map_err(|err| format!("adopt launchd fd {raw_fd}: {err}"))?
         }
-        None => CtlUnixListener::bind_with_policy(&sock, PeerAuthPolicy::default())
-            .map_err(|err| format!("bind owod socket {}: {err}", sock.display()))?,
+        None => match try_adopt_launchd_socket("owod")? {
+            Some(owned) => CtlUnixListener::from_launchd_fd_with_policy(
+                owned,
+                &sock,
+                PeerAuthPolicy::default(),
+            )
+            .map_err(|err| format!("adopt launchd socket 'owod' at {}: {err}", sock.display()))?,
+            None => CtlUnixListener::bind_with_policy(&sock, PeerAuthPolicy::default())
+                .map_err(|err| format!("bind owod socket {}: {err}", sock.display()))?,
+        },
     };
 
     let cfg = match data_dir {

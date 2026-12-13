@@ -4,10 +4,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,18 +19,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, encode_inband_frame,
-    parse_wire_header, send_stream_fd, validate_peering_notification, validate_product_write_scope,
-    AbilitiesGetParams, BorrowedRawEnvelope, Clock, ComponentInfo, ComponentListParams,
-    ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, FrameDecoder, FrameHeaderKind,
-    HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    InbandFrame, InflightTracker, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
-    ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams, RpcCancelParams, RpcCancelResult,
-    ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams,
-    StateWatchParams, StreamCloseParams, StreamCreditParams, StreamOpenParams, StreamTransport,
-    ThemePreset, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
-    FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT,
+    is_valid_service_id, parse_wire_header, send_stream_fd, validate_peering_notification,
+    validate_product_write_scope, AbilitiesGetParams, BorrowedRawEnvelope, Clock,
+    ComponentListParams, ConfigSetEntry, ConfigSetParams, CtlError, CtlServerSession,
+    CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams,
+    FrameDecoder, FrameHeaderKind, HealthReportParams, HelloSnapshot, HubDrainingParams,
+    HubDrainingReason, HubHandoffMode, InbandFrame, InflightTracker, PeerAuthPolicy,
+    PeerCodeSigningIdentity, PeerRole, ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams,
+    RpcCancelParams, RpcCancelResult, ServerConfig, ServiceHealthStatus, StateDeltaParams,
+    StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
+    StreamOpenParams, StreamTransport, ThemePreset, UptimeClock, VerifiedPeer,
+    APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS,
+    MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -43,8 +46,10 @@ use crate::log_store::{
 };
 use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
 use crate::registry::{
-    EvictedService, EvictionReason, OwnerIdentity, ProcExitWatcher, ServiceHealthRecord,
-    ServiceRegistry, ValidatedCall, DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
+    default_app_bundle_dirs, derive_install_prefix, infer_owning_root_for_component_dir,
+    ComponentLaunchSpec, ComponentScanRoot, DiscoveredComponent, EvictedService, EvictionReason,
+    OwnerIdentity, ProcExitWatcher, ServiceHealthRecord, ServiceRegistry, ValidatedCall,
+    DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
 };
 use crate::state_bus::{
     next_monotonic_seq, CleanupSummary, EventBus, EventDelivery, EventSubscribeOutcome,
@@ -61,6 +66,438 @@ pub const KERNEL_PRIMITIVES: [&str; 5] = [
     "stream.open",
 ];
 
+/// Default transparent on-demand cold-start registration timeout (`5s`, `v2-master.md`).
+pub const DEFAULT_COLD_START_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum stderr tail bytes captured from a failing cold-start launch.
+const MAX_STDERR_TAIL_BYTES: usize = 512;
+
+/// Outcome of cold-starting a discovered component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    pub pid: Option<u32>,
+    pub method: String,
+    pub detail: Option<String>,
+}
+
+/// Structured failure returned when cold-starting or stopping a component fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchFailure {
+    pub message: String,
+    pub stderr_tail: Option<String>,
+    pub recovery_cmd: String,
+}
+
+/// Injectable seam for cold-starting and stopping discovered components (`PROG-038`).
+pub trait ComponentLauncher: Send + Sync {
+    fn start_component(
+        &self,
+        service_id: &str,
+        spec: &ComponentLaunchSpec,
+        socket_path: Option<&Path>,
+    ) -> Result<LaunchOutcome, LaunchFailure>;
+
+    fn stop_component(
+        &self,
+        service_id: &str,
+        spec: Option<&ComponentLaunchSpec>,
+        running_pid: Option<i32>,
+    ) -> Result<String, LaunchFailure>;
+
+    /// Optional non-blocking peek of any stderr emitted by a directly spawned component process.
+    fn recent_stderr_tail(&self, _service_id: &str) -> Option<String> {
+        None
+    }
+}
+
+struct SpawnedProcess {
+    child: Child,
+    stderr: Option<ChildStderr>,
+    stderr_buf: Vec<u8>,
+}
+
+impl SpawnedProcess {
+    fn drain_stderr_nonblocking(&mut self) {
+        let Some(ref mut stderr) = self.stderr else {
+            return;
+        };
+        let mut chunk = [0u8; 256];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.stderr_buf.extend_from_slice(&chunk[..n]);
+                    if self.stderr_buf.len() > MAX_STDERR_TAIL_BYTES * 2 {
+                        let keep_from = self.stderr_buf.len() - MAX_STDERR_TAIL_BYTES;
+                        self.stderr_buf.drain(..keep_from);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn stderr_tail(&mut self) -> Option<String> {
+        self.drain_stderr_nonblocking();
+        tail_utf8(&self.stderr_buf)
+    }
+}
+
+/// Production [`ComponentLauncher`] dispatching `.app` bundles via `/usr/bin/open -g -a`,
+/// LaunchAgents via `/bin/launchctl kickstart`, and verified prefix-relative binaries directly.
+#[derive(Default)]
+pub struct SystemComponentLauncher {
+    spawned: Mutex<HashMap<String, SpawnedProcess>>,
+}
+
+impl SystemComponentLauncher {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn spawn_direct(
+        &self,
+        service_id: &str,
+        bin_path: &Path,
+        spec: &ComponentLaunchSpec,
+        socket_path: Option<&Path>,
+    ) -> Result<LaunchOutcome, LaunchFailure> {
+        verify_launch_binary(bin_path).map_err(|msg| LaunchFailure {
+            message: msg,
+            stderr_tail: None,
+            recovery_cmd: "owo doctor".to_owned(),
+        })?;
+
+        let owo_home_str = std::env::var("OWO_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| spec.owning_root.display().to_string());
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| a.replace("${OWO_HOME}", &owo_home_str))
+            .collect();
+
+        let mut cmd = Command::new(bin_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in &spec.env {
+            cmd.env(k, v.replace("${OWO_HOME}", &owo_home_str));
+        }
+        if let Some(sock) = socket_path {
+            cmd.env("OWO_CTL_SOCK", sock);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| LaunchFailure {
+            message: format!("failed to spawn '{}': {err}", bin_path.display()),
+            stderr_tail: None,
+            recovery_cmd: format!("owo doctor && owo component restart {service_id}"),
+        })?;
+
+        let pid = child.id();
+        let mut stderr = child.stderr.take();
+        if let Some(ref s) = stderr {
+            set_fd_nonblocking(s.as_raw_fd());
+        }
+
+        // Briefly check whether the process crashed immediately on startup so we surface stderr
+        // right away instead of waiting for the full 5s cold-start timeout.
+        let mut proc_rec = SpawnedProcess {
+            child,
+            stderr: stderr.take(),
+            stderr_buf: Vec::new(),
+        };
+        for _ in 0..8 {
+            proc_rec.drain_stderr_nonblocking();
+            match proc_rec.child.try_wait() {
+                Ok(Some(status)) => {
+                    proc_rec.drain_stderr_nonblocking();
+                    if !status.success() {
+                        return Err(LaunchFailure {
+                            message: format!(
+                                "component '{}' exited immediately with status {}",
+                                service_id,
+                                status.code().unwrap_or(1)
+                            ),
+                            stderr_tail: tail_utf8(&proc_rec.stderr_buf),
+                            recovery_cmd: format!(
+                                "owo doctor && owo component restart {service_id}"
+                            ),
+                        });
+                    }
+                    return Ok(LaunchOutcome {
+                        pid: Some(pid),
+                        method: "direct_exec".to_owned(),
+                        detail: None,
+                    });
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+
+        if let Ok(mut map) = self.spawned.lock() {
+            if let Some(mut old) = map.insert(service_id.to_owned(), proc_rec) {
+                let _ = old.child.try_wait();
+            }
+        }
+
+        Ok(LaunchOutcome {
+            pid: Some(pid),
+            method: "direct_exec".to_owned(),
+            detail: None,
+        })
+    }
+}
+
+impl Drop for SystemComponentLauncher {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.spawned.lock() {
+            for (_, mut proc_rec) in map.drain() {
+                let _ = proc_rec.child.kill();
+                let _ = proc_rec.child.wait();
+            }
+        }
+    }
+}
+
+impl ComponentLauncher for SystemComponentLauncher {
+    fn start_component(
+        &self,
+        service_id: &str,
+        spec: &ComponentLaunchSpec,
+        socket_path: Option<&Path>,
+    ) -> Result<LaunchOutcome, LaunchFailure> {
+        if let Some(bundle_path) = spec.resolved_bundle_path() {
+            verify_launch_bundle(&bundle_path).map_err(|msg| LaunchFailure {
+                message: msg,
+                stderr_tail: None,
+                recovery_cmd: format!("open -a '{}'", bundle_path.display()),
+            })?;
+            let out = Command::new("/usr/bin/open")
+                .args(["-g", "-a"])
+                .arg(&bundle_path)
+                .output()
+                .map_err(|err| LaunchFailure {
+                    message: format!(
+                        "failed to launch app bundle '{}': {err}",
+                        bundle_path.display()
+                    ),
+                    stderr_tail: None,
+                    recovery_cmd: format!("open -a '{}'", bundle_path.display()),
+                })?;
+            if out.status.success() {
+                return Ok(LaunchOutcome {
+                    pid: None,
+                    method: "open_app".to_owned(),
+                    detail: None,
+                });
+            }
+            return Err(LaunchFailure {
+                message: format!(
+                    "open -g -a '{}' failed (exit {})",
+                    bundle_path.display(),
+                    out.status.code().unwrap_or(1)
+                ),
+                stderr_tail: tail_utf8(&out.stderr),
+                recovery_cmd: format!("open -a '{}'", bundle_path.display()),
+            });
+        }
+
+        if let Some(ref label) = spec.label {
+            // SAFETY: `geteuid()` is thread-safe and infallible.
+            let uid = unsafe { libc::geteuid() };
+            let target = format!("gui/{uid}/{label}");
+            let out = Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .output();
+            match out {
+                Ok(res) if res.status.success() => {
+                    return Ok(LaunchOutcome {
+                        pid: None,
+                        method: "launchctl_kickstart".to_owned(),
+                        detail: None,
+                    });
+                }
+                Ok(res) => {
+                    if let Some(bin_path) = spec.resolved_executable() {
+                        if verify_launch_binary(&bin_path).is_ok() {
+                            return self.spawn_direct(service_id, &bin_path, spec, socket_path);
+                        }
+                    }
+                    return Err(LaunchFailure {
+                        message: format!(
+                            "launchctl kickstart '{target}' failed (exit {})",
+                            res.status.code().unwrap_or(1)
+                        ),
+                        stderr_tail: tail_utf8(&res.stderr),
+                        recovery_cmd: format!("owo daemon install && launchctl kickstart {target}"),
+                    });
+                }
+                Err(err) => {
+                    if let Some(bin_path) = spec.resolved_executable() {
+                        if verify_launch_binary(&bin_path).is_ok() {
+                            return self.spawn_direct(service_id, &bin_path, spec, socket_path);
+                        }
+                    }
+                    return Err(LaunchFailure {
+                        message: format!(
+                            "failed to run /bin/launchctl kickstart '{target}': {err}"
+                        ),
+                        stderr_tail: None,
+                        recovery_cmd: format!("owo daemon install && launchctl kickstart {target}"),
+                    });
+                }
+            }
+        }
+
+        if let Some(bin_path) = spec.resolved_executable() {
+            return self.spawn_direct(service_id, &bin_path, spec, socket_path);
+        }
+
+        Err(LaunchFailure {
+            message: format!("component '{service_id}' declares no launchable target"),
+            stderr_tail: None,
+            recovery_cmd: "owo doctor".to_owned(),
+        })
+    }
+
+    fn stop_component(
+        &self,
+        service_id: &str,
+        spec: Option<&ComponentLaunchSpec>,
+        running_pid: Option<i32>,
+    ) -> Result<String, LaunchFailure> {
+        if let Ok(mut map) = self.spawned.lock() {
+            if let Some(mut proc_rec) = map.remove(service_id) {
+                let _ = proc_rec.child.kill();
+                let _ = proc_rec.child.wait();
+                return Ok("terminated spawned component process".to_owned());
+            }
+        }
+
+        if let Some(label) = spec.and_then(|s| s.label.as_deref()) {
+            // SAFETY: `geteuid()` is thread-safe and infallible.
+            let uid = unsafe { libc::geteuid() };
+            let target = format!("gui/{uid}/{label}");
+            if let Ok(out) = Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .output()
+            {
+                if out.status.success() {
+                    return Ok(format!("booted out launchd service '{target}'"));
+                }
+            }
+        }
+
+        if let Some(pid) = running_pid {
+            let self_pid = std::process::id() as i32;
+            if pid > 0 && pid != self_pid {
+                // SAFETY: Sending SIGTERM to a verified registered peer PID is POSIX-safe.
+                let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+                if rc == 0 {
+                    return Ok(format!("sent SIGTERM to pid {pid}"));
+                }
+            }
+        }
+
+        Ok("stop signal dispatched".to_owned())
+    }
+
+    fn recent_stderr_tail(&self, service_id: &str) -> Option<String> {
+        let mut map = self.spawned.lock().ok()?;
+        let rec = map.get_mut(service_id)?;
+        rec.stderr_tail()
+    }
+}
+
+fn set_fd_nonblocking(fd: RawFd) {
+    // SAFETY: `fcntl(F_GETFL/F_SETFL, O_NONBLOCK)` on an owned pipe descriptor is safe.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+}
+
+fn tail_utf8(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = if bytes.len() > MAX_STDERR_TAIL_BYTES {
+        &bytes[bytes.len() - MAX_STDERR_TAIL_BYTES..]
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(slice).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn verify_launch_binary(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("stat component binary '{}': {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked component binary '{}'",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "component binary '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let expected_uid = unsafe { libc::geteuid() };
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        return Err(format!(
+            "component binary '{}' has insecure uid/mode (uid={}, mode={mode:04o})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    if (mode & 0o111) == 0 {
+        return Err(format!(
+            "component binary '{}' is not executable (mode={mode:04o})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_launch_bundle(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("stat app bundle '{}': {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked app bundle '{}'",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "app bundle '{}' is not a directory",
+            path.display()
+        ));
+    }
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let expected_uid = unsafe { libc::geteuid() };
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        return Err(format!(
+            "app bundle '{}' has insecure uid/mode (uid={}, mode={mode:04o})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
 /// Configuration for initializing a [`MicrokernelHub`].
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -68,9 +505,12 @@ pub struct HubConfig {
     pub owo_log_db_path: PathBuf,
     pub shm_dir: Option<PathBuf>,
     pub component_dirs: Vec<PathBuf>,
+    pub app_bundle_dirs: Vec<PathBuf>,
+    pub install_prefix: Option<PathBuf>,
     pub server: ServerConfig,
     pub boot_reconcile_window_ms: u64,
     pub hung_eviction_ms: u64,
+    pub cold_start_timeout_ms: u64,
 }
 
 impl HubConfig {
@@ -88,20 +528,56 @@ impl HubConfig {
             owo_log_db_path: root_dir.join("owo-log.db"),
             shm_dir: Some(root_dir.join("shm")),
             component_dirs: vec![root_dir.join("components")],
+            app_bundle_dirs: Vec::new(),
+            install_prefix: None,
             server,
             boot_reconcile_window_ms: DEFAULT_BOOT_RECONCILE_WINDOW_MS,
             hung_eviction_ms: DEFAULT_HUNG_EVICTION_MS,
+            cold_start_timeout_ms: DEFAULT_COLD_START_TIMEOUT_MS,
         }
     }
 
     /// Constructs a [`HubConfig`] matching the canonical `~/.owo/global/` layout (`CHARTER.md` §4):
-    /// `global/db/{owo.db,owo-log.db}`, `global/components/`, and `global/run/shm/`.
+    /// `global/db/{owo.db,owo-log.db}`, priority-ordered multi-root component discovery
+    /// (`<install_prefix>/share/owo/components/`, `global/components/`, `/Applications/OwO *.app`,
+    /// `~/Applications/OwO *.app`), and `global/run/shm/`.
     #[must_use]
     pub fn in_global_root(global_dir: &Path) -> Self {
         let mut cfg = Self::in_dir(&global_dir.join("db"));
-        cfg.component_dirs = vec![global_dir.join("components")];
+        let install_prefix = derive_install_prefix();
+        let mut component_dirs = Vec::new();
+        if let Some(ref prefix) = install_prefix {
+            component_dirs.push(prefix.join("share").join("owo").join("components"));
+        }
+        component_dirs.push(global_dir.join("components"));
+        cfg.install_prefix = install_prefix;
+        cfg.component_dirs = component_dirs;
+        cfg.app_bundle_dirs = default_app_bundle_dirs();
         cfg.shm_dir = Some(global_dir.join("run").join("shm"));
         cfg
+    }
+
+    /// Builds the priority-ordered [`ComponentScanRoot`] list for this configuration.
+    #[must_use]
+    pub fn component_scan_roots(&self) -> Vec<ComponentScanRoot> {
+        let mut roots = Vec::with_capacity(
+            self.component_dirs
+                .len()
+                .saturating_add(self.app_bundle_dirs.len()),
+        );
+        for dir in &self.component_dirs {
+            roots.push(ComponentScanRoot::ComponentsDir {
+                owning_root: infer_owning_root_for_component_dir(
+                    dir,
+                    self.install_prefix.as_deref(),
+                ),
+                dir: dir.clone(),
+            });
+        }
+        for app_dir in &self.app_bundle_dirs {
+            roots.push(ComponentScanRoot::AppBundlesDir(app_dir.clone()));
+        }
+        roots
     }
 }
 
@@ -321,6 +797,18 @@ struct EventUnsubscribeWireParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct ServiceStartWireParams {
+    service_id: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceStopWireParams {
+    service_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct WireErrorCodeHeader {
     code: ErrorCode,
 }
@@ -340,6 +828,8 @@ pub struct MicrokernelHub {
     log_subscriptions: HashMap<u64, LogSubscription>,
     stream_broker: StreamBroker,
     proc_watcher: ProcExitWatcher,
+    launcher: Arc<dyn ComponentLauncher>,
+    socket_path: Option<PathBuf>,
     draining: Option<HubDrainingParams>,
     enforce_live_pid_watch: bool,
 }
@@ -370,11 +860,17 @@ impl MicrokernelHub {
         )
         .map_err(log_err_to_ctl)?;
 
-        let registry = ServiceRegistry::with_windows(
+        let mut registry = ServiceRegistry::with_windows(
             boot_started_ms,
             config.boot_reconcile_window_ms,
             config.hung_eviction_ms,
         );
+        // Run an initial best-effort multi-root component manifest scan at startup so cold-start
+        // and `service.component.list` work immediately without requiring an explicit rescan RPC.
+        // Errors on tampered roots remain observable fail-closed via `service.component.rescan`.
+        let initial_roots = config.component_scan_roots();
+        let _ = registry.rescan_component_roots(&initial_roots);
+
         let state_table = StateTable::new(hub_epoch, Arc::clone(&shared_seq));
         let event_bus = EventBus::new(
             hub_epoch,
@@ -411,9 +907,42 @@ impl MicrokernelHub {
             log_subscriptions: HashMap::new(),
             stream_broker,
             proc_watcher,
+            launcher: Arc::new(SystemComponentLauncher::new()),
+            socket_path: None,
             draining: None,
             enforce_live_pid_watch: false,
         })
+    }
+
+    /// Replaces the [`ComponentLauncher`] used for on-demand cold-start, `service.start`, and
+    /// `service.stop` (builder pattern for deterministic tests).
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: Arc<dyn ComponentLauncher>) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
+    /// Replaces the [`ComponentLauncher`] in place.
+    pub fn set_launcher(&mut self, launcher: Arc<dyn ComponentLauncher>) {
+        self.launcher = launcher;
+    }
+
+    /// Returns a cloned handle to the configured [`ComponentLauncher`].
+    #[must_use]
+    pub fn launcher(&self) -> Arc<dyn ComponentLauncher> {
+        Arc::clone(&self.launcher)
+    }
+
+    /// Returns the configured transparent cold-start timeout in milliseconds (`<= 5s`).
+    #[must_use]
+    pub const fn cold_start_timeout_ms(&self) -> u64 {
+        self.config.cold_start_timeout_ms
+    }
+
+    /// Returns the priority-ordered component scan roots for this hub.
+    #[must_use]
+    pub fn component_scan_roots(&self) -> Vec<ComponentScanRoot> {
+        self.config.component_scan_roots()
     }
 
     /// Returns the hub's [`ServerConfig`].
@@ -510,8 +1039,8 @@ impl MicrokernelHub {
         Arc::clone(&self.log_store)
     }
 
-    fn component_dirs(&self) -> Vec<PathBuf> {
-        self.config.component_dirs.clone()
+    fn socket_path_clone(&self) -> Option<PathBuf> {
+        self.socket_path.clone()
     }
 
     const fn is_draining(&self) -> bool {
@@ -1008,8 +1537,8 @@ impl MicrokernelHub {
                 Ok(out)
             }
             "service.component.rescan" | "component.rescan" => {
-                let dirs = self.config.component_dirs.clone();
-                let res = self.registry.rescan_components(&dirs)?;
+                let roots = self.config.component_scan_roots();
+                let res = self.registry.rescan_component_roots(&roots)?;
                 to_result_map(&res)
             }
             "service.component.list" | "component.list" => {
@@ -1020,6 +1549,118 @@ impl MicrokernelHub {
                 };
                 let res = self.registry.components(parsed.include_stopped);
                 to_result_map(&res)
+            }
+            "service.start" => {
+                let parsed: ServiceStartWireParams = parse_params(params, method)?;
+                if !is_valid_service_id(&parsed.service_id) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid service_id '{}'",
+                        parsed.service_id
+                    )));
+                }
+                if let Some(svc) = self.registry.get(&parsed.service_id) {
+                    if svc.online {
+                        let mut out = Map::new();
+                        out.insert("started".into(), Value::Bool(true));
+                        out.insert("already_running".into(), Value::Bool(true));
+                        out.insert("service_id".into(), Value::String(parsed.service_id));
+                        if let Ok(pid) = u32::try_from(svc.owner.pid) {
+                            out.insert("pid".into(), Value::from(pid));
+                        }
+                        return Ok(out);
+                    }
+                }
+                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
+                let outcome = self
+                    .launcher
+                    .start_component(&parsed.service_id, &spec, self.socket_path.as_deref())
+                    .map_err(|failure| {
+                        cold_start_error(
+                            ErrorCode::Unavailable,
+                            &parsed.service_id,
+                            "cold_start_failed",
+                            &failure.message,
+                            failure.stderr_tail.as_deref(),
+                            &failure.recovery_cmd,
+                        )
+                    })?;
+                let mut out = Map::new();
+                out.insert("started".into(), Value::Bool(true));
+                out.insert("already_running".into(), Value::Bool(false));
+                out.insert("service_id".into(), Value::String(parsed.service_id));
+                out.insert("method".into(), Value::String(outcome.method));
+                if let Some(pid) = outcome.pid {
+                    out.insert("pid".into(), Value::from(pid));
+                }
+                if let Some(detail) = outcome.detail {
+                    out.insert("detail".into(), Value::String(detail));
+                }
+                Ok(out)
+            }
+            "service.stop" => {
+                let parsed: ServiceStopWireParams = parse_params(params, method)?;
+                if !is_valid_service_id(&parsed.service_id) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "invalid service_id '{}'",
+                        parsed.service_id
+                    )));
+                }
+                let running_pid = self
+                    .registry
+                    .get(&parsed.service_id)
+                    .filter(|svc| svc.online)
+                    .map(|svc| svc.owner.pid);
+                let spec = self.registry.launch_spec(&parsed.service_id).cloned();
+                let known_component = self.registry.component_info(&parsed.service_id).is_some();
+                if running_pid.is_none() && !known_component {
+                    return Err(cold_start_error(
+                        ErrorCode::Unavailable,
+                        &parsed.service_id,
+                        "unknown_component",
+                        &format!("service '{}' is not registered or discovered", parsed.service_id),
+                        None,
+                        "owo component list",
+                    ));
+                }
+                if running_pid.is_none()
+                    && !spec.as_ref().is_some_and(ComponentLaunchSpec::is_launchable)
+                {
+                    return Err(cold_start_error(
+                        ErrorCode::Unavailable,
+                        &parsed.service_id,
+                        "cold_start_unsupported",
+                        &format!(
+                            "component '{}' is not running and has no launch spec",
+                            parsed.service_id
+                        ),
+                        None,
+                        "owo doctor",
+                    ));
+                }
+                let detail = self
+                    .launcher
+                    .stop_component(&parsed.service_id, spec.as_ref(), running_pid)
+                    .map_err(|failure| {
+                        cold_start_error(
+                            ErrorCode::Unavailable,
+                            &parsed.service_id,
+                            "stop_failed",
+                            &failure.message,
+                            failure.stderr_tail.as_deref(),
+                            &failure.recovery_cmd,
+                        )
+                    })?;
+                let now_mono = self.clock.now_ms();
+                let was_running = self
+                    .registry
+                    .mark_service_stopped(&parsed.service_id, now_mono)
+                    .is_some();
+                let mut out = Map::new();
+                out.insert("stopped".into(), Value::Bool(true));
+                out.insert("was_running".into(), Value::Bool(was_running));
+                out.insert("service_id".into(), Value::String(parsed.service_id));
+                out.insert("detail".into(), Value::String(detail));
+                Ok(out)
             }
 
             // 2. `config.*` primitive family
@@ -1688,7 +2329,22 @@ enum WorkerJob {
     ComponentRescan {
         peer_token: usize,
         req_id: u64,
-        dirs: Vec<PathBuf>,
+        roots: Vec<ComponentScanRoot>,
+    },
+    ColdStartLaunch {
+        service_id: String,
+        spec: ComponentLaunchSpec,
+        launcher: Arc<dyn ComponentLauncher>,
+        socket_path: Option<PathBuf>,
+    },
+    StopComponent {
+        peer_token: usize,
+        req_id: u64,
+        service_id: String,
+        spec: Option<ComponentLaunchSpec>,
+        running_pid: Option<i32>,
+        was_running: bool,
+        launcher: Arc<dyn ComponentLauncher>,
     },
     LogQuery {
         peer_token: usize,
@@ -1713,7 +2369,18 @@ enum WorkerCompletion {
     ComponentRescan {
         peer_token: usize,
         req_id: u64,
-        result: Result<BTreeMap<String, ComponentInfo>, CtlError>,
+        result: Result<BTreeMap<String, DiscoveredComponent>, CtlError>,
+    },
+    ColdStartLaunched {
+        service_id: String,
+        result: Result<LaunchOutcome, LaunchFailure>,
+    },
+    ComponentStopped {
+        peer_token: usize,
+        req_id: u64,
+        service_id: String,
+        was_running: bool,
+        result: Result<String, LaunchFailure>,
     },
     RpcResult {
         peer_token: usize,
@@ -1861,12 +2528,39 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
         WorkerJob::ComponentRescan {
             peer_token,
             req_id,
-            dirs,
+            roots,
         } => {
-            let result = ServiceRegistry::scan_component_dirs(&dirs);
+            let result = ServiceRegistry::scan_component_roots(&roots);
             WorkerCompletion::ComponentRescan {
                 peer_token,
                 req_id,
+                result,
+            }
+        }
+        WorkerJob::ColdStartLaunch {
+            service_id,
+            spec,
+            launcher,
+            socket_path,
+        } => {
+            let result = launcher.start_component(&service_id, &spec, socket_path.as_deref());
+            WorkerCompletion::ColdStartLaunched { service_id, result }
+        }
+        WorkerJob::StopComponent {
+            peer_token,
+            req_id,
+            service_id,
+            spec,
+            running_pid,
+            was_running,
+            launcher,
+        } => {
+            let result = launcher.stop_component(&service_id, spec.as_ref(), running_pid);
+            WorkerCompletion::ComponentStopped {
+                peer_token,
+                req_id,
+                service_id,
+                was_running,
                 result,
             }
         }
@@ -2125,6 +2819,7 @@ impl HubServer {
     ) -> Result<Self, CtlError> {
         listener.set_nonblocking(true)?;
         hub.enforce_live_pid_watch = true;
+        hub.socket_path = Some(listener.path().to_path_buf());
         let launchd_managed = listener.is_launchd_managed();
         let proc_watcher_fd = hub.proc_watcher_fd();
 
@@ -2154,6 +2849,7 @@ impl HubServer {
                     worker_pool,
                     peers: HashMap::new(),
                     session_to_token: HashMap::new(),
+                    inflight_cold_starts: HashMap::new(),
                     next_seq: 1,
                     next_token: TOKEN_PEER_BASE,
                 };
@@ -2243,6 +2939,26 @@ impl Drop for HubServer {
     }
 }
 
+enum ColdStartWaiterKind {
+    ServiceCall { params_raw: Box<RawValue> },
+    ServiceStart,
+}
+
+struct ColdStartWaiter {
+    caller_token: usize,
+    caller_req_id: u64,
+    deadline_mono_ms: u64,
+    kind: ColdStartWaiterKind,
+}
+
+struct InflightColdStart {
+    deadline_mono_ms: u64,
+    timeout_budget_ms: u64,
+    launch_detail: Option<String>,
+    recovery_cmd: String,
+    waiters: Vec<ColdStartWaiter>,
+}
+
 struct ReactorRuntime {
     listener: CtlUnixListener,
     reactor: Reactor,
@@ -2251,6 +2967,7 @@ struct ReactorRuntime {
     worker_pool: WorkerPool,
     peers: HashMap<usize, PeerState>,
     session_to_token: HashMap<String, usize>,
+    inflight_cold_starts: HashMap<String, InflightColdStart>,
     next_seq: u64,
     next_token: usize,
 }
@@ -2486,6 +3203,13 @@ impl ReactorRuntime {
             }
         }
 
+        for inflight in self.inflight_cold_starts.values() {
+            consider(inflight.deadline_mono_ms);
+            for waiter in &inflight.waiters {
+                consider(waiter.deadline_mono_ms);
+            }
+        }
+
         if let Ok(guard) = self.hub.lock() {
             if let Some(dl) = guard.next_maintenance_deadline_ms() {
                 consider(dl);
@@ -2566,7 +3290,62 @@ impl ReactorRuntime {
             );
         }
 
-        // 3. Maintenance sweep: EVFILT_PROC exits, TTL expiry, and 2s hung-daemon eviction.
+        // 3. Sweep timed-out cold-start waiters (`<= 5s` bounded registration timeout).
+        let mut timed_out_cold_starts: Vec<(String, u64, Option<String>, String, ColdStartWaiter)> =
+            Vec::new();
+        let mut empty_cold_starts: Vec<String> = Vec::new();
+        for (service_id, inflight) in &mut self.inflight_cold_starts {
+            let group_expired = now_mono_ms >= inflight.deadline_mono_ms;
+            let mut remaining = Vec::new();
+            for waiter in inflight.waiters.drain(..) {
+                if group_expired || now_mono_ms >= waiter.deadline_mono_ms {
+                    timed_out_cold_starts.push((
+                        service_id.clone(),
+                        inflight.timeout_budget_ms,
+                        inflight.launch_detail.clone(),
+                        inflight.recovery_cmd.clone(),
+                        waiter,
+                    ));
+                } else {
+                    remaining.push(waiter);
+                }
+            }
+            inflight.waiters = remaining;
+            if group_expired || inflight.waiters.is_empty() {
+                empty_cold_starts.push(service_id.clone());
+            }
+        }
+        for service_id in empty_cold_starts {
+            self.inflight_cold_starts.remove(&service_id);
+        }
+        if !timed_out_cold_starts.is_empty() {
+            let launcher = self.hub.lock().ok().map(|g| g.launcher());
+            for (service_id, budget_ms, launch_detail, recovery_cmd, waiter) in
+                timed_out_cold_starts
+            {
+                let stderr_tail = launcher
+                    .as_ref()
+                    .and_then(|l| l.recent_stderr_tail(&service_id))
+                    .or(launch_detail);
+                let err = cold_start_error(
+                    ErrorCode::Timeout,
+                    &service_id,
+                    "cold_start_timeout",
+                    &format!(
+                        "cold-start for service '{service_id}' timed out after {budget_ms}ms waiting for service.register"
+                    ),
+                    stderr_tail.as_deref(),
+                    &recovery_cmd,
+                );
+                self.finish_peer_request_err(
+                    waiter.caller_token,
+                    waiter.caller_req_id,
+                    err.to_error_object(),
+                );
+            }
+        }
+
+        // 4. Maintenance sweep: EVFILT_PROC exits, TTL expiry, and 2s hung-daemon eviction.
         let evicted = self
             .hub
             .lock()
@@ -2600,7 +3379,7 @@ impl ReactorRuntime {
                 } => {
                     let reply = result.and_then(|discovered| {
                         let mut guard = self.hub.lock().map_err(|_| CtlError::LockPoisoned)?;
-                        let res = guard.registry_mut().apply_scanned_components(discovered);
+                        let res = guard.registry_mut().apply_discovered_components(discovered);
                         to_result_map(&res)
                     });
                     match reply {
@@ -2610,6 +3389,74 @@ impl ReactorRuntime {
                         }
                     }
                 }
+                WorkerCompletion::ColdStartLaunched { service_id, result } => match result {
+                    Ok(outcome) => {
+                        if let Some(inflight) = self.inflight_cold_starts.get_mut(&service_id) {
+                            if outcome.detail.is_some() {
+                                inflight.launch_detail = outcome.detail;
+                            }
+                        }
+                        // If the service registered before the launch worker finished, resume now.
+                        let already_online = self.hub.lock().ok().is_some_and(|g| {
+                            g.registry().get(&service_id).is_some_and(|s| s.online)
+                        });
+                        if already_online {
+                            self.resume_cold_start_waiters(&service_id);
+                        }
+                    }
+                    Err(failure) => {
+                        let already_online = self.hub.lock().ok().is_some_and(|g| {
+                            g.registry().get(&service_id).is_some_and(|s| s.online)
+                        });
+                        if already_online {
+                            self.resume_cold_start_waiters(&service_id);
+                        } else if let Some(inflight) = self.inflight_cold_starts.remove(&service_id)
+                        {
+                            let err = cold_start_error(
+                                ErrorCode::Unavailable,
+                                &service_id,
+                                "cold_start_failed",
+                                &failure.message,
+                                failure.stderr_tail.as_deref(),
+                                &failure.recovery_cmd,
+                            );
+                            for waiter in inflight.waiters {
+                                self.finish_peer_request_err(
+                                    waiter.caller_token,
+                                    waiter.caller_req_id,
+                                    err.to_error_object(),
+                                );
+                            }
+                        }
+                    }
+                },
+                WorkerCompletion::ComponentStopped {
+                    peer_token,
+                    req_id,
+                    service_id,
+                    was_running,
+                    result,
+                } => match result {
+                    Ok(detail) => {
+                        let mut out = Map::new();
+                        out.insert("stopped".into(), Value::Bool(true));
+                        out.insert("was_running".into(), Value::Bool(was_running));
+                        out.insert("service_id".into(), Value::String(service_id));
+                        out.insert("detail".into(), Value::String(detail));
+                        self.finish_peer_request_ok(peer_token, req_id, out);
+                    }
+                    Err(failure) => {
+                        let err = cold_start_error(
+                            ErrorCode::Unavailable,
+                            &service_id,
+                            "stop_failed",
+                            &failure.message,
+                            failure.stderr_tail.as_deref(),
+                            &failure.recovery_cmd,
+                        );
+                        self.finish_peer_request_err(peer_token, req_id, err.to_error_object());
+                    }
+                },
                 WorkerCompletion::RpcResult {
                     peer_token,
                     req_id,
@@ -3012,6 +3859,10 @@ impl ReactorRuntime {
                     }
                 } else if method == "service.call" {
                     self.handle_live_service_call(token, id, params.as_ref());
+                } else if method == "service.start" {
+                    self.handle_live_service_start(token, id, params.get());
+                } else if method == "service.stop" {
+                    self.handle_live_service_stop(token, id, params.get());
                 } else if method == "stream.open" {
                     self.handle_live_stream_open(token, id, params.get());
                 } else if is_worker_offloaded_method(&method) {
@@ -3086,7 +3937,7 @@ impl ReactorRuntime {
                 "service.component.rescan" | "component.rescan" => WorkerJob::ComponentRescan {
                     peer_token: token,
                     req_id,
-                    dirs: guard.component_dirs(),
+                    roots: guard.component_scan_roots(),
                 },
                 "log.query" => match parse_params::<LogQueryFilter>(parsed_map, method) {
                     Ok(filter) => WorkerJob::LogQuery {
@@ -3132,6 +3983,7 @@ impl ReactorRuntime {
     ) {
         let parsed_map: Result<Map<String, Value>, CtlError> = serde_json::from_str(raw_params)
             .map_err(|err| CtlError::InvalidParams(format!("invalid params object: {err}")));
+        let mut newly_registered_service: Option<String> = None;
         let outcome = match parsed_map {
             Ok(map) => {
                 let Some(PeerPhase::Active(ref mut active)) =
@@ -3146,6 +3998,7 @@ impl ReactorRuntime {
                     .and_then(|mut g| g.dispatch_request(&mut active.ctx, method, map));
                 if res.is_ok() && matches!(method, "service.register" | "register") {
                     active.registered_service = active.ctx.service_id.clone();
+                    newly_registered_service = active.ctx.service_id.clone();
                 }
                 res
             }
@@ -3154,6 +4007,11 @@ impl ReactorRuntime {
         match outcome {
             Ok(ok_map) => self.finish_peer_request_ok(token, req_id, ok_map),
             Err(err) => self.finish_peer_request_err(token, req_id, err.to_error_object()),
+        }
+        // Resume any pending cold-start waiters AFTER sending `service.register` `ResOk` so the
+        // newly registered service observes its registration ack before any forwarded calls.
+        if let Some(service_id) = newly_registered_service {
+            self.resume_cold_start_waiters(&service_id);
         }
         self.flush_hub_subscriptions();
     }
@@ -3245,6 +4103,16 @@ impl ReactorRuntime {
         caller_req_id: u64,
         params_raw: &RawValue,
     ) {
+        self.dispatch_live_service_call(caller_token, caller_req_id, params_raw, true);
+    }
+
+    fn dispatch_live_service_call(
+        &mut self,
+        caller_token: usize,
+        caller_req_id: u64,
+        params_raw: &RawValue,
+        allow_cold_start: bool,
+    ) {
         let (caller_ctx, caller_max) = match self.peers.get(&caller_token) {
             Some(PeerState {
                 phase: PeerPhase::Active(active),
@@ -3311,6 +4179,28 @@ impl ReactorRuntime {
         let (target_token, forwarded, now_mono) = match prep_result {
             Ok(triple) => triple,
             Err(err) => {
+                if allow_cold_start {
+                    if let Some(target_service_id) = extract_offline_service_id(&err) {
+                        let caller_timeout =
+                            serde_json::from_str::<BorrowedServiceCallHeader<'_>>(params_raw.get())
+                                .ok()
+                                .and_then(|h| h.timeout_ms);
+                        if let Ok(owned_params) = RawValue::from_string(params_raw.get().to_owned())
+                        {
+                            if self.try_enqueue_cold_start(
+                                &target_service_id,
+                                caller_token,
+                                caller_req_id,
+                                caller_timeout,
+                                ColdStartWaiterKind::ServiceCall {
+                                    params_raw: owned_params,
+                                },
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                }
                 self.finish_peer_request_err(caller_token, caller_req_id, err.to_error_object());
                 return;
             }
@@ -3368,6 +4258,366 @@ impl ReactorRuntime {
         }
 
         self.enqueue_bytes(target_token, forwarded.wire_frame);
+    }
+
+    fn handle_live_service_start(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
+        let parsed: ServiceStartWireParams = match serde_json::from_str(raw_params) {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::InvalidParams(format!("invalid service.start params: {err}"))
+                        .to_error_object(),
+                );
+                return;
+            }
+        };
+        if !is_valid_service_id(&parsed.service_id) {
+            self.finish_peer_request_err(
+                caller_token,
+                req_id,
+                CtlError::InvalidParams(format!("invalid service_id '{}'", parsed.service_id))
+                    .to_error_object(),
+            );
+            return;
+        }
+
+        let already_online_or_err = {
+            let Ok(guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            if guard.is_draining() {
+                Err(CtlError::stream(
+                    ErrorCode::Unavailable,
+                    "hub is draining for graceful handoff; reconnect after backoff",
+                ))
+            } else if let Some(svc) = guard.registry().get(&parsed.service_id) {
+                if svc.online {
+                    let mut out = Map::new();
+                    out.insert("started".into(), Value::Bool(true));
+                    out.insert("already_running".into(), Value::Bool(true));
+                    out.insert(
+                        "service_id".into(),
+                        Value::String(parsed.service_id.clone()),
+                    );
+                    if let Ok(pid) = u32::try_from(svc.owner.pid) {
+                        out.insert("pid".into(), Value::from(pid));
+                    }
+                    Ok(Some(out))
+                } else {
+                    resolve_launchable_spec(guard.registry(), &parsed.service_id).map(|_| None)
+                }
+            } else {
+                resolve_launchable_spec(guard.registry(), &parsed.service_id).map(|_| None)
+            }
+        };
+
+        match already_online_or_err {
+            Ok(Some(ok_map)) => {
+                self.finish_peer_request_ok(caller_token, req_id, ok_map);
+            }
+            Err(err) => {
+                self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+            }
+            Ok(None) => {
+                let requested_timeout = parsed
+                    .timeout_ms
+                    .map(|ms| ms.clamp(100, DEFAULT_COLD_START_TIMEOUT_MS));
+                if !self.try_enqueue_cold_start(
+                    &parsed.service_id,
+                    caller_token,
+                    req_id,
+                    requested_timeout,
+                    ColdStartWaiterKind::ServiceStart,
+                ) {
+                    let err = cold_start_error(
+                        ErrorCode::Unavailable,
+                        &parsed.service_id,
+                        "cold_start_unsupported",
+                        &format!("unable to schedule cold-start for '{}'", parsed.service_id),
+                        None,
+                        "owo doctor",
+                    );
+                    self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                }
+            }
+        }
+    }
+
+    fn handle_live_service_stop(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
+        let parsed: ServiceStopWireParams = match serde_json::from_str(raw_params) {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::InvalidParams(format!("invalid service.stop params: {err}"))
+                        .to_error_object(),
+                );
+                return;
+            }
+        };
+        if !is_valid_service_id(&parsed.service_id) {
+            self.finish_peer_request_err(
+                caller_token,
+                req_id,
+                CtlError::InvalidParams(format!("invalid service_id '{}'", parsed.service_id))
+                    .to_error_object(),
+            );
+            return;
+        }
+
+        let stop_plan = {
+            let Ok(mut guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            if guard.is_draining() {
+                Err(CtlError::stream(
+                    ErrorCode::Unavailable,
+                    "hub is draining for graceful handoff; reconnect after backoff",
+                ))
+            } else {
+                let running_info = guard
+                    .registry()
+                    .get(&parsed.service_id)
+                    .filter(|svc| svc.online)
+                    .map(|svc| (svc.owner.pid, svc.session_id.clone()));
+                let spec = guard.registry().launch_spec(&parsed.service_id).cloned();
+                let known_component = guard
+                    .registry()
+                    .component_info(&parsed.service_id)
+                    .is_some();
+                if running_info.is_none() && !known_component {
+                    Err(cold_start_error(
+                        ErrorCode::Unavailable,
+                        &parsed.service_id,
+                        "unknown_component",
+                        &format!(
+                            "service '{}' is not registered or discovered",
+                            parsed.service_id
+                        ),
+                        None,
+                        "owo component list",
+                    ))
+                } else if running_info.is_none()
+                    && !spec
+                        .as_ref()
+                        .is_some_and(ComponentLaunchSpec::is_launchable)
+                {
+                    Err(cold_start_error(
+                        ErrorCode::Unavailable,
+                        &parsed.service_id,
+                        "cold_start_unsupported",
+                        &format!(
+                            "component '{}' is not running and has no launch spec",
+                            parsed.service_id
+                        ),
+                        None,
+                        "owo doctor",
+                    ))
+                } else {
+                    let now_mono = guard.now_mono_ms();
+                    let evicted = guard
+                        .registry_mut()
+                        .mark_service_stopped(&parsed.service_id, now_mono);
+                    Ok((running_info, spec, evicted, guard.launcher()))
+                }
+            }
+        };
+
+        let (running_info, spec, evicted, launcher) = match stop_plan {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                return;
+            }
+        };
+
+        if let Some((_pid, ref session_id)) = running_info {
+            if let Some(&target_token) = self.session_to_token.get(session_id) {
+                let mut quit_params = Map::new();
+                quit_params.insert(
+                    "service_id".into(),
+                    Value::String(parsed.service_id.clone()),
+                );
+                quit_params.insert("reason".into(), Value::String("service.stop".to_owned()));
+                self.enqueue_envelope(
+                    target_token,
+                    &Envelope::Notify {
+                        method: "lifecycle.quit".to_owned(),
+                        seq: None,
+                        ts_ms: Some(now_unix_ms()),
+                        params: quit_params,
+                    },
+                );
+                self.fail_all_waiters(target_token, &parsed.service_id, "stopped");
+            }
+        }
+
+        // Also fail any pending cold-start waiters for this service.
+        if let Some(inflight) = self.inflight_cold_starts.remove(&parsed.service_id) {
+            let err = cold_start_error(
+                ErrorCode::Unavailable,
+                &parsed.service_id,
+                "service_stopped",
+                &format!(
+                    "service '{}' was stopped during cold-start",
+                    parsed.service_id
+                ),
+                None,
+                &format!("owo component restart {}", parsed.service_id),
+            );
+            for waiter in inflight.waiters {
+                self.finish_peer_request_err(
+                    waiter.caller_token,
+                    waiter.caller_req_id,
+                    err.to_error_object(),
+                );
+            }
+        }
+
+        let job = WorkerJob::StopComponent {
+            peer_token: caller_token,
+            req_id,
+            service_id: parsed.service_id,
+            spec,
+            running_pid: running_info.map(|(pid, _)| pid),
+            was_running: evicted.is_some(),
+            launcher,
+        };
+        if let Err(err) = self.worker_pool.try_submit(job) {
+            self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+        }
+    }
+
+    /// Coalesces a caller onto an in-flight singleflight cold-start for `service_id`, or launches
+    /// one via the blocking [`WorkerPool`] without holding `hub.lock()`.
+    fn try_enqueue_cold_start(
+        &mut self,
+        service_id: &str,
+        caller_token: usize,
+        caller_req_id: u64,
+        explicit_timeout_ms: Option<u64>,
+        kind: ColdStartWaiterKind,
+    ) -> bool {
+        let lookup = {
+            let Ok(guard) = self.hub.lock() else {
+                return false;
+            };
+            if guard.is_draining() {
+                return false;
+            }
+            let now_mono = guard.now_mono_ms();
+            if guard.registry().is_in_boot_reconcile(now_mono) {
+                return false;
+            }
+            let Some(spec) = guard
+                .registry()
+                .launch_spec(service_id)
+                .filter(|s| s.is_launchable())
+                .cloned()
+            else {
+                return false;
+            };
+            (
+                spec,
+                guard.launcher(),
+                guard.socket_path_clone(),
+                now_mono,
+                guard.cold_start_timeout_ms(),
+            )
+        };
+
+        let (spec, launcher, socket_path, now_mono, default_budget_ms) = lookup;
+        let group_budget_ms = default_budget_ms.max(50);
+        let group_deadline = now_mono.saturating_add(group_budget_ms);
+        let waiter_budget_ms = explicit_timeout_ms
+            .map(|ms| ms.min(group_budget_ms))
+            .unwrap_or(group_budget_ms)
+            .max(50);
+        let waiter_deadline = now_mono.saturating_add(waiter_budget_ms);
+        let waiter = ColdStartWaiter {
+            caller_token,
+            caller_req_id,
+            deadline_mono_ms: waiter_deadline,
+            kind,
+        };
+
+        if let Some(existing) = self.inflight_cold_starts.get_mut(service_id) {
+            existing.waiters.push(waiter);
+            return true;
+        }
+
+        let recovery_cmd = format!("owo component restart {service_id}");
+        let job = WorkerJob::ColdStartLaunch {
+            service_id: service_id.to_owned(),
+            spec,
+            launcher,
+            socket_path,
+        };
+        if self.worker_pool.try_submit(job).is_err() {
+            return false;
+        }
+        self.inflight_cold_starts.insert(
+            service_id.to_owned(),
+            InflightColdStart {
+                deadline_mono_ms: group_deadline,
+                timeout_budget_ms: group_budget_ms,
+                launch_detail: None,
+                recovery_cmd,
+                waiters: vec![waiter],
+            },
+        );
+        true
+    }
+
+    fn resume_cold_start_waiters(&mut self, service_id: &str) {
+        let Some(inflight) = self.inflight_cold_starts.remove(service_id) else {
+            return;
+        };
+        let pid = self.hub.lock().ok().and_then(|g| {
+            g.registry()
+                .get(service_id)
+                .filter(|s| s.online)
+                .and_then(|s| u32::try_from(s.owner.pid).ok())
+        });
+        for waiter in inflight.waiters {
+            if !self.peers.contains_key(&waiter.caller_token) {
+                continue;
+            }
+            match waiter.kind {
+                ColdStartWaiterKind::ServiceStart => {
+                    let mut out = Map::new();
+                    out.insert("started".into(), Value::Bool(true));
+                    out.insert("already_running".into(), Value::Bool(false));
+                    out.insert("service_id".into(), Value::String(service_id.to_owned()));
+                    if let Some(p) = pid {
+                        out.insert("pid".into(), Value::from(p));
+                    }
+                    self.finish_peer_request_ok(waiter.caller_token, waiter.caller_req_id, out);
+                }
+                ColdStartWaiterKind::ServiceCall { params_raw } => {
+                    // Retry exactly once (`allow_cold_start = false`) so forwarding can never loop.
+                    self.dispatch_live_service_call(
+                        waiter.caller_token,
+                        waiter.caller_req_id,
+                        params_raw.as_ref(),
+                        false,
+                    );
+                }
+            }
+        }
     }
 
     fn handle_live_inband_frame(&mut self, sender_token: usize, inband: InbandFrame) {
@@ -3703,6 +4953,11 @@ impl ReactorRuntime {
         };
 
         if should_emit {
+            for inflight in self.inflight_cold_starts.values_mut() {
+                inflight
+                    .waiters
+                    .retain(|w| !(w.caller_token == token && w.caller_req_id == target_id));
+            }
             let msg = match reason {
                 Some(r) => format!("request {target_id} cancelled: {r}"),
                 None => format!("request {target_id} cancelled"),
@@ -3813,6 +5068,9 @@ impl ReactorRuntime {
     }
 
     fn disconnect_peer(&mut self, token: usize) {
+        for inflight in self.inflight_cold_starts.values_mut() {
+            inflight.waiters.retain(|w| w.caller_token != token);
+        }
         let Some(peer) = self.peers.remove(&token) else {
             return;
         };
@@ -4055,6 +5313,83 @@ impl ReactorRuntime {
             }
         }
     }
+}
+
+fn resolve_launchable_spec(
+    registry: &ServiceRegistry,
+    service_id: &str,
+) -> Result<ComponentLaunchSpec, CtlError> {
+    if let Some(spec) = registry.launch_spec(service_id) {
+        if spec.is_launchable() {
+            return Ok(spec.clone());
+        }
+        return Err(cold_start_error(
+            ErrorCode::Unavailable,
+            service_id,
+            "cold_start_unsupported",
+            &format!("component '{service_id}' does not declare a launchable target"),
+            None,
+            "owo doctor",
+        ));
+    }
+    if registry.component_info(service_id).is_some() {
+        return Err(cold_start_error(
+            ErrorCode::Unavailable,
+            service_id,
+            "cold_start_unsupported",
+            &format!("component '{service_id}' does not declare a launch spec"),
+            None,
+            "owo doctor",
+        ));
+    }
+    Err(cold_start_error(
+        ErrorCode::Unavailable,
+        service_id,
+        "unknown_component",
+        &format!("component '{service_id}' is not discovered in any component manifest root"),
+        None,
+        "owo component list",
+    ))
+}
+
+fn extract_offline_service_id(err: &CtlError) -> Option<String> {
+    let CtlError::Remote(obj) = err else {
+        return None;
+    };
+    if obj.code != ErrorCode::Unavailable {
+        return None;
+    }
+    let data = obj.data.as_ref()?;
+    if data.get("reason").and_then(Value::as_str) != Some("offline") {
+        return None;
+    }
+    data.get("service_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn cold_start_error(
+    code: ErrorCode,
+    service_id: &str,
+    reason: &str,
+    message: &str,
+    stderr_tail: Option<&str>,
+    recovery_cmd: &str,
+) -> CtlError {
+    let mut data = Map::new();
+    data.insert("service_id".into(), Value::String(service_id.to_owned()));
+    data.insert("reason".into(), Value::String(reason.to_owned()));
+    data.insert(
+        "recovery_cmd".into(),
+        Value::String(recovery_cmd.to_owned()),
+    );
+    if let Some(tail) = stderr_tail.filter(|s| !s.is_empty()) {
+        data.insert("stderr_tail".into(), Value::String(tail.to_owned()));
+    }
+    let obj = ErrorObject::new(code, message)
+        .with_retryable(matches!(code, ErrorCode::Timeout | ErrorCode::Unavailable))
+        .with_data(data);
+    CtlError::Remote(obj)
 }
 
 fn is_worker_offloaded_method(method: &str) -> bool {

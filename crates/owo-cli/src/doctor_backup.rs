@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,9 @@ use crate::rpc_client::RpcError;
 use crate::{
     append_suffix, check_no_symlink_components_under, check_not_symlink, copy_atomic_0600,
     ensure_dir_0700, ensure_external_dir, harden_regular_file_0600, io_err,
-    is_socket_actively_listening, now_unix_ms, read_json_object_bounded, reject_traversal,
-    resolve_owo_home, validate_safe_filename, validate_safe_rel_path, validate_safe_rel_path_max,
-    write_atomic_0600_external, write_pretty_json,
+    is_socket_actively_listening, now_unix_ms, open_regular_nofollow, read_json_object_bounded,
+    reject_traversal, resolve_owo_home, validate_safe_filename, validate_safe_rel_path,
+    validate_safe_rel_path_max, write_atomic_0600_external, write_pretty_json,
 };
 
 /// Maximum component or backup manifest size accepted (`64 KiB`).
@@ -66,19 +66,85 @@ pub struct ComponentDoctorCheckSpec {
     pub fix_hint: Option<String>,
 }
 
-/// Validated `owo-component.json` v2 manifest subset needed for doctor, rollback, and backup.
+/// Validated `owo-component.json` v2 manifest subset needed for doctor, rollback, backup,
+/// and declarative LaunchAgent bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentManifest {
     pub service_id: String,
     pub version: String,
     pub manifest_path: PathBuf,
+    pub owning_root: PathBuf,
+    pub app_bundle_path: Option<PathBuf>,
     pub executable_rel: Option<String>,
+    pub launch_label: Option<String>,
     pub launch_bin_rel: Option<String>,
     pub launch_executable_rel: Option<String>,
+    pub launch_args: Vec<String>,
+    pub launch_env: BTreeMap<String, String>,
+    pub launch_keep_alive: bool,
+    pub launch_run_at_load: bool,
+    pub launch_on_demand: bool,
     pub bundle_name: Option<String>,
     pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
     pub doctor_bin_rel: Option<String>,
     pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
+}
+
+impl ComponentManifest {
+    /// Resolves the prefix-relative daemon binary path (`launch.bin_rel`, `launch.executable_rel`,
+    /// or top-level `executable_rel`) against `owning_root`.
+    #[must_use]
+    pub fn resolved_daemon_bin(&self) -> Option<PathBuf> {
+        let rel = self
+            .launch_bin_rel
+            .as_deref()
+            .or(self.launch_executable_rel.as_deref())
+            .or(self.executable_rel.as_deref())?;
+        Some(self.owning_root.join(rel))
+    }
+
+    /// Returns `true` when this manifest declares a background daemon LaunchAgent (`launch.label`
+    /// plus a prefix-relative binary) rather than an interactive `.app` bundle.
+    #[must_use]
+    pub fn is_daemon_launch_agent(&self) -> bool {
+        self.launch_label.is_some()
+            && self.resolved_daemon_bin().is_some()
+            && self.bundle_name.is_none()
+            && self.app_bundle_path.is_none()
+    }
+}
+
+/// Priority-ordered roots scanned during multi-root `owo-component.json` discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestDiscoveryRoots {
+    pub install_prefix: Option<PathBuf>,
+    pub owo_home: PathBuf,
+    pub app_bundle_dirs: Vec<PathBuf>,
+}
+
+/// Builds the canonical priority-ordered multi-root discovery configuration:
+/// 1. `<install_prefix>/share/owo/components/`
+/// 2. `$OWO_HOME/global/components/`
+/// 3. `/Applications/OwO *.app/Contents/Resources/owo-component.json`
+/// 4. `~/Applications/OwO *.app/Contents/Resources/owo-component.json`
+pub fn default_manifest_discovery_roots(
+    owo_home: &Path,
+    explicit_prefix: Option<&Path>,
+) -> Result<ManifestDiscoveryRoots, RpcError> {
+    reject_traversal(owo_home, "OWO_HOME")?;
+    let install_prefix = resolve_install_prefix_opt(owo_home, explicit_prefix)?;
+    let mut app_bundle_dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if reject_traversal(&home_path, "HOME").is_ok() {
+            app_bundle_dirs.push(home_path.join("Applications"));
+        }
+    }
+    Ok(ManifestDiscoveryRoots {
+        install_prefix,
+        owo_home: owo_home.to_path_buf(),
+        app_bundle_dirs,
+    })
 }
 
 /// Options controlling [`run_doctor_with_options`].
@@ -245,37 +311,211 @@ pub fn resolve_component_data_dir(owo_home: &Path, service_id: &str) -> Result<P
     Ok(dir)
 }
 
-/// Scans `$OWO_HOME/global/components/*.json` and parses all v2 `owo-component.json` manifests
-/// fail-closed (rejecting symlinks, `_` in `service_id`, duplicates, traversal, and side-sockets).
+/// Scans all canonical priority-ordered component roots (`<prefix>/share/owo/components/`,
+/// `$OWO_HOME/global/components/`, `/Applications/OwO *.app`, `~/Applications/OwO *.app`) and
+/// parses v2 `owo-component.json` manifests fail-closed.
 pub fn discover_component_manifests(owo_home: &Path) -> Result<Vec<ComponentManifest>, RpcError> {
-    reject_traversal(owo_home, "OWO_HOME")?;
-    let comp_dir = owo_home.join("global").join("components");
-    check_no_symlink_components_under(owo_home, &comp_dir)?;
-    let Some(meta) = check_not_symlink(&comp_dir)? else {
-        return Ok(Vec::new());
-    };
-    if !meta.is_dir() {
-        return Err(RpcError::InvalidArgument(format!(
-            "components path '{}' is not a directory",
-            comp_dir.display()
-        )));
+    let roots = default_manifest_discovery_roots(owo_home, None)?;
+    discover_component_manifests_in_roots(&roots)
+}
+
+/// Scans explicit priority-ordered [`ManifestDiscoveryRoots`], deduplicating by `service_id`
+/// across roots (first root wins) while failing closed on duplicates within the same root,
+/// symlinks (`O_NOFOLLOW`), foreign UID, group/world-writable dirs/manifests (`0o022`), and
+/// path traversal.
+pub fn discover_component_manifests_in_roots(
+    roots: &ManifestDiscoveryRoots,
+) -> Result<Vec<ComponentManifest>, RpcError> {
+    reject_traversal(&roots.owo_home, "OWO_HOME")?;
+    let expected_uid = owo_ctl::transport::current_euid();
+    let mut by_service: BTreeMap<String, ComponentManifest> = BTreeMap::new();
+
+    // 1. Priority 1: <install_prefix>/share/owo/components/*.json
+    if let Some(ref prefix) = roots.install_prefix {
+        reject_traversal(prefix, "install_prefix")?;
+        let prefix_comp_dir = prefix.join("share").join("owo").join("components");
+        if let Some(json_paths) = scan_verified_flat_dir(&prefix_comp_dir, expected_uid)? {
+            merge_root_manifests(&json_paths, prefix, None, expected_uid, &mut by_service)?;
+        }
     }
 
-    let json_paths = list_sorted_with_ext(&comp_dir, "json")?;
-    let mut by_service: BTreeMap<String, ComponentManifest> = BTreeMap::new();
+    // 2. Priority 2: $OWO_HOME/global/components/*.json
+    let global_comp_dir = roots.owo_home.join("global").join("components");
+    check_no_symlink_components_under(&roots.owo_home, &global_comp_dir)?;
+    if let Some(json_paths) = scan_verified_flat_dir(&global_comp_dir, expected_uid)? {
+        let owning_root = roots
+            .install_prefix
+            .clone()
+            .unwrap_or_else(|| roots.owo_home.join("global"));
+        merge_root_manifests(
+            &json_paths,
+            &owning_root,
+            None,
+            expected_uid,
+            &mut by_service,
+        )?;
+    }
+
+    // 3 & 4. Priority 3+: <apps_dir>/OwO *.app/Contents/Resources/owo-component.json
+    for apps_dir in &roots.app_bundle_dirs {
+        reject_traversal(apps_dir, "app_bundle_dir")?;
+        let Some(entries) = scan_verified_app_bundles_dir(apps_dir, expected_uid)? else {
+            continue;
+        };
+        let mut seen_in_root: BTreeSet<String> = BTreeSet::new();
+        for app_path in entries {
+            let Some(name) = app_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("OwO ") || !name.ends_with(".app") {
+                continue;
+            }
+            verify_bundle_chain(&app_path, expected_uid)?;
+            let manifest_path = app_path
+                .join("Contents")
+                .join("Resources")
+                .join("owo-component.json");
+            if check_not_symlink(&manifest_path)?.is_none() {
+                continue;
+            }
+            let manifest = load_component_manifest(
+                &manifest_path,
+                &app_path,
+                Some(app_path.clone()),
+                expected_uid,
+            )?;
+            if !seen_in_root.insert(manifest.service_id.clone()) {
+                return Err(RpcError::InvalidArgument(format!(
+                    "duplicate component manifest for service_id '{}' in '{}'",
+                    manifest.service_id,
+                    apps_dir.display()
+                )));
+            }
+            by_service
+                .entry(manifest.service_id.clone())
+                .or_insert(manifest);
+        }
+    }
+
+    Ok(by_service.into_values().collect())
+}
+
+fn merge_root_manifests(
+    json_paths: &[PathBuf],
+    owning_root: &Path,
+    app_bundle_path: Option<PathBuf>,
+    expected_uid: u32,
+    by_service: &mut BTreeMap<String, ComponentManifest>,
+) -> Result<(), RpcError> {
+    let mut seen_in_root: BTreeMap<String, PathBuf> = BTreeMap::new();
     for path in json_paths {
-        let manifest = load_component_manifest(&path)?;
-        if let Some(prev) = by_service.get(&manifest.service_id) {
+        let manifest =
+            load_component_manifest(path, owning_root, app_bundle_path.clone(), expected_uid)?;
+        if let Some(prev) = seen_in_root.get(&manifest.service_id) {
             return Err(RpcError::InvalidArgument(format!(
                 "duplicate component manifest for service_id '{}' ('{}' conflicts with '{}')",
                 manifest.service_id,
                 path.display(),
-                prev.manifest_path.display()
+                prev.display()
             )));
         }
-        by_service.insert(manifest.service_id.clone(), manifest);
+        seen_in_root.insert(manifest.service_id.clone(), path.clone());
+        by_service
+            .entry(manifest.service_id.clone())
+            .or_insert(manifest);
     }
-    Ok(by_service.into_values().collect())
+    Ok(())
+}
+
+fn scan_verified_flat_dir(dir: &Path, expected_uid: u32) -> Result<Option<Vec<PathBuf>>, RpcError> {
+    let Some(meta) = check_not_symlink(dir)? else {
+        return Ok(None);
+    };
+    if !meta.is_dir() {
+        return Err(RpcError::InvalidArgument(format!(
+            "components path '{}' is not a directory",
+            dir.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: "component directory must be same-UID and not group/world writable".into(),
+        }));
+    }
+    list_sorted_with_ext(dir, "json").map(Some)
+}
+
+fn scan_verified_app_bundles_dir(
+    dir: &Path,
+    expected_uid: u32,
+) -> Result<Option<Vec<PathBuf>>, RpcError> {
+    let Some(meta) = check_not_symlink(dir)? else {
+        return Ok(None);
+    };
+    if !meta.is_dir() {
+        return Err(RpcError::InvalidArgument(format!(
+            "app bundles path '{}' is not a directory",
+            dir.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    let is_system_apps = dir == Path::new("/Applications");
+    let insecure = if is_system_apps {
+        (mode & 0o002) != 0
+    } else {
+        meta.uid() != expected_uid || (mode & 0o022) != 0
+    };
+    if insecure {
+        return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: "app bundles directory must not be insecurely writable or foreign-owned".into(),
+        }));
+    }
+    let mut entries = Vec::new();
+    for entry_res in
+        fs::read_dir(dir).map_err(|err| io_err(format!("read_dir '{}'", dir.display()), err))?
+    {
+        let entry =
+            entry_res.map_err(|err| io_err(format!("read_dir entry '{}'", dir.display()), err))?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+    Ok(Some(entries))
+}
+
+fn verify_bundle_chain(app_path: &Path, expected_uid: u32) -> Result<(), RpcError> {
+    let contents = app_path.join("Contents");
+    let resources = contents.join("Resources");
+    for dir in [app_path, contents.as_path(), resources.as_path()] {
+        let Some(meta) = check_not_symlink(dir)? else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Err(RpcError::InvalidArgument(format!(
+                "app bundle path '{}' is not a directory",
+                dir.display()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+            return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+                path: dir.to_path_buf(),
+                mode,
+                uid: meta.uid(),
+                expected_uid,
+                reason: "app bundle directory must be same-UID and not group/world writable".into(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves every component SQLite database declared in installed `owo-component.json` manifests.
@@ -343,82 +583,168 @@ pub fn run_doctor_with_options(
     // 2. Validate owod.sock path, permissions, and stale-socket status.
     check_or_fix_socket(owo_home, socket_path, fix, &mut checks);
 
-    // 3. Scan component manifests & evaluate declared storage.sqlite_dbs[] + doctor.checks[].
+    // 3. Scan component manifests across multi-roots & evaluate storage.sqlite_dbs[] + doctor.checks[].
     let mut components_scanned = 0usize;
     let mut checked_dbs: BTreeSet<PathBuf> = BTreeSet::new();
-    let comp_dir = owo_home.join("global").join("components");
-    match check_no_symlink_components_under(owo_home, &comp_dir) {
-        Err(err) => {
-            checks.push(DoctorCheckResult {
-                id: "components.dir".to_owned(),
-                status: "failed".to_owned(),
-                target: Some(comp_dir.display().to_string()),
-                message: format!("components directory symlink rejected: {err}"),
-                fix_hint: Some(
-                    "Replace symlink components under $OWO_HOME with real 0700 directories"
-                        .to_owned(),
-                ),
-            });
+    let expected_uid = owo_ctl::transport::current_euid();
+    let discovery_roots = default_manifest_discovery_roots(owo_home, options.prefix.as_deref())?;
+    let mut seen_services: BTreeSet<String> = BTreeSet::new();
+
+    let mut flat_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    if let Some(ref prefix) = discovery_roots.install_prefix {
+        flat_roots.push((
+            prefix.join("share").join("owo").join("components"),
+            prefix.clone(),
+            false,
+        ));
+    }
+    flat_roots.push((
+        owo_home.join("global").join("components"),
+        install_prefix.clone(),
+        true,
+    ));
+
+    for (comp_dir, owning_root, under_owo_home) in flat_roots {
+        if under_owo_home {
+            if let Err(err) = check_no_symlink_components_under(owo_home, &comp_dir) {
+                checks.push(DoctorCheckResult {
+                    id: "components.dir".to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(comp_dir.display().to_string()),
+                    message: format!("components directory symlink rejected: {err}"),
+                    fix_hint: Some(
+                        "Replace symlink components under $OWO_HOME with real 0700 directories"
+                            .to_owned(),
+                    ),
+                });
+                continue;
+            }
         }
-        Ok(()) => {
-            if matches!(check_not_symlink(&comp_dir), Ok(Some(ref m)) if m.is_dir()) {
-                match list_sorted_with_ext(&comp_dir, "json") {
-                    Err(err) => {
-                        checks.push(DoctorCheckResult {
-                            id: "components.dir.read".to_owned(),
-                            status: "failed".to_owned(),
-                            target: Some(comp_dir.display().to_string()),
-                            message: format!("failed to scan component manifests: {err}"),
-                            fix_hint: Some(
-                                "Verify read permissions on global/components".to_owned(),
-                            ),
-                        });
-                    }
-                    Ok(files) => {
-                        for path in files {
-                            components_scanned += 1;
-                            match load_component_manifest(&path) {
-                                Ok(manifest) => {
-                                    checks.push(DoctorCheckResult {
-                                        id: format!("component.{}.manifest", manifest.service_id),
-                                        status: "ok".to_owned(),
-                                        target: Some(path.display().to_string()),
-                                        message: format!(
-                                            "valid v2 manifest for '{}' (v{})",
-                                            manifest.service_id, manifest.version
-                                        ),
-                                        fix_hint: None,
-                                    });
-                                    run_component_checks(
-                                        owo_home,
-                                        &install_prefix,
-                                        socket_path,
-                                        &manifest,
-                                        fix,
-                                        &mut checked_dbs,
-                                        &mut checks,
-                                    );
+        if matches!(check_not_symlink(&comp_dir), Ok(Some(ref m)) if m.is_dir()) {
+            match list_sorted_with_ext(&comp_dir, "json") {
+                Err(err) => {
+                    checks.push(DoctorCheckResult {
+                        id: "components.dir.read".to_owned(),
+                        status: "failed".to_owned(),
+                        target: Some(comp_dir.display().to_string()),
+                        message: format!("failed to scan component manifests: {err}"),
+                        fix_hint: Some("Verify read permissions on components dir".to_owned()),
+                    });
+                }
+                Ok(files) => {
+                    for path in files {
+                        match load_component_manifest(&path, &owning_root, None, expected_uid) {
+                            Ok(manifest) => {
+                                if !seen_services.insert(manifest.service_id.clone()) {
+                                    continue;
                                 }
-                                Err(err) => {
-                                    checks.push(DoctorCheckResult {
-                                        id: format!(
-                                            "component.manifest.{}",
-                                            path.file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("unknown")
-                                        ),
-                                        status: "failed".to_owned(),
-                                        target: Some(path.display().to_string()),
-                                        message: format!("invalid component manifest: {err}"),
-                                        fix_hint: Some(
-                                            "Fix or remove the invalid owo-component.json manifest"
-                                                .to_owned(),
-                                        ),
-                                    });
-                                }
+                                components_scanned += 1;
+                                checks.push(DoctorCheckResult {
+                                    id: format!("component.{}.manifest", manifest.service_id),
+                                    status: "ok".to_owned(),
+                                    target: Some(path.display().to_string()),
+                                    message: format!(
+                                        "valid v2 manifest for '{}' (v{})",
+                                        manifest.service_id, manifest.version
+                                    ),
+                                    fix_hint: None,
+                                });
+                                run_component_checks(
+                                    owo_home,
+                                    &manifest.owning_root,
+                                    socket_path,
+                                    &manifest,
+                                    fix,
+                                    &mut checked_dbs,
+                                    &mut checks,
+                                );
+                            }
+                            Err(err) => {
+                                components_scanned += 1;
+                                checks.push(DoctorCheckResult {
+                                    id: format!(
+                                        "component.manifest.{}",
+                                        path.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("unknown")
+                                    ),
+                                    status: "failed".to_owned(),
+                                    target: Some(path.display().to_string()),
+                                    message: format!("invalid component manifest: {err}"),
+                                    fix_hint: Some(
+                                        "Fix or remove the invalid owo-component.json manifest"
+                                            .to_owned(),
+                                    ),
+                                });
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    for apps_dir in &discovery_roots.app_bundle_dirs {
+        let Ok(Some(entries)) = scan_verified_app_bundles_dir(apps_dir, expected_uid) else {
+            continue;
+        };
+        for app_path in entries {
+            let Some(name) = app_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("OwO ") || !name.ends_with(".app") {
+                continue;
+            }
+            if verify_bundle_chain(&app_path, expected_uid).is_err() {
+                continue;
+            }
+            let manifest_path = app_path
+                .join("Contents")
+                .join("Resources")
+                .join("owo-component.json");
+            if !matches!(check_not_symlink(&manifest_path), Ok(Some(_))) {
+                continue;
+            }
+            match load_component_manifest(
+                &manifest_path,
+                &app_path,
+                Some(app_path.clone()),
+                expected_uid,
+            ) {
+                Ok(manifest) => {
+                    if !seen_services.insert(manifest.service_id.clone()) {
+                        continue;
+                    }
+                    components_scanned += 1;
+                    checks.push(DoctorCheckResult {
+                        id: format!("component.{}.manifest", manifest.service_id),
+                        status: "ok".to_owned(),
+                        target: Some(manifest_path.display().to_string()),
+                        message: format!(
+                            "valid v2 bundle manifest for '{}' (v{})",
+                            manifest.service_id, manifest.version
+                        ),
+                        fix_hint: None,
+                    });
+                    run_component_checks(
+                        owo_home,
+                        &install_prefix,
+                        socket_path,
+                        &manifest,
+                        fix,
+                        &mut checked_dbs,
+                        &mut checks,
+                    );
+                }
+                Err(err) => {
+                    components_scanned += 1;
+                    checks.push(DoctorCheckResult {
+                        id: format!("component.bundle.{name}"),
+                        status: "failed".to_owned(),
+                        target: Some(manifest_path.display().to_string()),
+                        message: format!("invalid bundle component manifest: {err}"),
+                        fix_hint: Some("Reinstall the OwO app bundle".to_owned()),
+                    });
                 }
             }
         }
@@ -843,8 +1169,57 @@ fn list_sorted_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>, RpcError>
     Ok(out)
 }
 
-fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
-    let obj = read_json_object_bounded(path, MAX_MANIFEST_BYTES, "component manifest")?;
+fn load_component_manifest(
+    path: &Path,
+    owning_root: &Path,
+    app_bundle_path: Option<PathBuf>,
+    expected_uid: u32,
+) -> Result<ComponentManifest, RpcError> {
+    reject_traversal(path, "component manifest")?;
+    // Open once with `O_NOFOLLOW`, verify UID/mode on the opened FD (`fstat`), and read with a
+    // hard 64 KiB bound from that same FD to eliminate TOCTOU races.
+    let file = open_regular_nofollow(path)?;
+    let meta = file.metadata().map_err(|err| {
+        io_err(
+            format!("fstat component manifest '{}'", path.display()),
+            err,
+        )
+    })?;
+    let mode = meta.permissions().mode() & 0o7777;
+    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: "component manifest must be same-UID and not group/world writable".into(),
+        }));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| io_err(format!("read component manifest '{}'", path.display()), err))?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(RpcError::Protocol(format!(
+            "component manifest '{}' exceeds {MAX_MANIFEST_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
+        RpcError::InvalidArgument(format!(
+            "invalid JSON in component manifest '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let obj = match parsed {
+        Value::Object(map) => map,
+        _ => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' must be a JSON object",
+                path.display()
+            )));
+        }
+    };
 
     if obj.contains_key("direct_socket_path") || obj.contains_key("unix_path") {
         return Err(RpcError::InvalidArgument(format!(
@@ -911,6 +1286,16 @@ fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
             )));
         }
     };
+    let launch_label = match launch_obj.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.label' must be a string",
+                path.display()
+            )));
+        }
+    };
     let launch_bin_rel = match launch_obj.get("bin_rel") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -937,6 +1322,95 @@ fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
             )));
         }
     };
+    let mut launch_args = Vec::new();
+    if let Some(args_val) = launch_obj.get("args") {
+        let Some(arr) = args_val.as_array() else {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.args' must be an array",
+                path.display()
+            )));
+        };
+        if arr.len() > 32 {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' exceeds 32 launch.args entries",
+                path.display()
+            )));
+        }
+        for item in arr {
+            let Some(arg) = item.as_str() else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' launch.args entries must be strings",
+                    path.display()
+                )));
+            };
+            if arg.is_empty()
+                || arg.len() > 256
+                || arg.contains('\0')
+                || arg == ".."
+                || arg.contains("../")
+                || arg.contains("/..")
+            {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' has invalid launch.args entry '{arg}'",
+                    path.display()
+                )));
+            }
+            launch_args.push(arg.to_owned());
+        }
+    }
+    let mut launch_env = BTreeMap::new();
+    if let Some(env_val) = launch_obj.get("env") {
+        let Some(map) = env_val.as_object() else {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.env' must be an object",
+                path.display()
+            )));
+        };
+        if map.len() > 32 {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' exceeds 32 launch.env entries",
+                path.display()
+            )));
+        }
+        for (k, v) in map {
+            let kb = k.as_bytes();
+            if kb.is_empty()
+                || kb.len() > 64
+                || !(kb[0].is_ascii_alphabetic() || kb[0] == b'_')
+                || !kb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' has invalid launch.env key '{k}'",
+                    path.display()
+                )));
+            }
+            let Some(vs) = v.as_str() else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' launch.env value for '{k}' must be a string",
+                    path.display()
+                )));
+            };
+            if vs.len() > 256 || vs.contains('\0') {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' has invalid launch.env value for '{k}'",
+                    path.display()
+                )));
+            }
+            launch_env.insert(k.clone(), vs.to_owned());
+        }
+    }
+    let launch_keep_alive = launch_obj
+        .get("keep_alive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let launch_run_at_load = launch_obj
+        .get("run_at_load")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let launch_on_demand = launch_obj
+        .get("on_demand")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let bundle_name = obj
         .get("bundle_name")
         .or_else(|| launch_obj.get("bundle_name"))
@@ -950,9 +1424,17 @@ fn load_component_manifest(path: &Path) -> Result<ComponentManifest, RpcError> {
         service_id,
         version,
         manifest_path: path.to_path_buf(),
+        owning_root: owning_root.to_path_buf(),
+        app_bundle_path,
         executable_rel,
+        launch_label,
         launch_bin_rel,
         launch_executable_rel,
+        launch_args,
+        launch_env,
+        launch_keep_alive,
+        launch_run_at_load,
+        launch_on_demand,
         bundle_name,
         sqlite_dbs,
         doctor_bin_rel,
@@ -1456,19 +1938,20 @@ fn check_or_fix_socket(
     }
 }
 
-/// Resolves the active install prefix for prefix-relative `path_exists` probes (`libexec/*`, `bin/*`).
-fn resolve_install_prefix(
+/// Resolves an optional install prefix from explicit override, `OWO_PREFIX`, `releases/current`,
+/// or `current_exe()` walking up `bin/`/`libexec/`.
+fn resolve_install_prefix_opt(
     owo_home: &Path,
     explicit_prefix: Option<&Path>,
-) -> Result<PathBuf, RpcError> {
+) -> Result<Option<PathBuf>, RpcError> {
     if let Some(prefix) = explicit_prefix {
         reject_traversal(prefix, "OWO_PREFIX")?;
-        return Ok(prefix.to_path_buf());
+        return Ok(Some(prefix.to_path_buf()));
     }
     if let Some(env_prefix) = std::env::var_os("OWO_PREFIX").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(env_prefix);
         reject_traversal(&path, "OWO_PREFIX")?;
-        return Ok(path);
+        return Ok(Some(path));
     }
     let releases_dir = owo_home.join("global").join("releases");
     let current_link = releases_dir.join("current");
@@ -1481,11 +1964,11 @@ fn resolve_install_prefix(
                     releases_dir.join(link_target)
                 };
                 if reject_traversal(&candidate, "releases/current").is_ok() && candidate.is_dir() {
-                    return Ok(candidate);
+                    return Ok(Some(candidate));
                 }
             }
         } else if meta.is_dir() {
-            return Ok(current_link);
+            return Ok(Some(current_link));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1496,13 +1979,28 @@ fn resolve_install_prefix(
                 .is_some_and(|n| matches!(n, "bin" | "libexec"));
             if is_bin_dir {
                 if let Some(prefix) = parent.parent() {
-                    return Ok(prefix.to_path_buf());
+                    return Ok(Some(prefix.to_path_buf()));
                 }
             }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves the active install prefix for prefix-relative `path_exists` probes (`libexec/*`, `bin/*`).
+fn resolve_install_prefix(
+    owo_home: &Path,
+    explicit_prefix: Option<&Path>,
+) -> Result<PathBuf, RpcError> {
+    if let Some(prefix) = resolve_install_prefix_opt(owo_home, explicit_prefix)? {
+        return Ok(prefix);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
             return Ok(parent.to_path_buf());
         }
     }
-    Ok(current_link)
+    Ok(owo_home.join("global").join("releases").join("current"))
 }
 
 fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> bool {
