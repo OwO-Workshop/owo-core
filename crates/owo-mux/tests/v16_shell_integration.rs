@@ -1969,9 +1969,10 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
         "releasing hold-to-delete at 800ms must delete zero sessions"
     );
 
-    // 2. Hold Escape for 800ms then KeyUp("Escape") -> instant cancel!
+    // 2. Focus LeftRail, hold Escape for 800ms then KeyUp("Escape") -> instant cancel!
     let _ = shell.inject_batch(
         &batch(vec![
+            key_tap("ArrowLeft", &["cmd"], 1),
             InjectEvent::KeyDown {
                 key: "Escape".into(),
                 modifiers: Vec::new(),
@@ -1980,6 +1981,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
         ]),
         &clock,
     )?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
     assert!(shell.active_hold_delete().is_some());
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::KeyUp {
@@ -2077,10 +2079,11 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
         .iter()
         .any(|s| s.id == "mini-shell"));
 
-    // 5. Holding Escape on active session to 1600ms deletes active session and switches cleanly!
+    // 5. Focus LeftRail, hold Escape on active session to 1600ms -> deletes active session and switches cleanly!
     let doomed_active = shell.left_rail().active_session_id().to_owned();
     let _ = shell.inject_batch(
         &batch(vec![
+            key_tap("ArrowLeft", &["cmd"], 1),
             InjectEvent::KeyDown {
                 key: "Escape".into(),
                 modifiers: Vec::new(),
@@ -3716,5 +3719,367 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
     )?;
     assert_eq!(live_shell.terminal().screen().rows(), 30);
     assert_last_row_visible(&mut live_shell, 1_440, 900, "SOFT_WRAP_4_LINES")?;
+    Ok(())
+}
+
+#[test]
+fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave() -> TestResult {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::net::UnixStream;
+
+    let clock = ManualClock::new(120_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    let (client_stream, mut pty_peer) = UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    let drain_pty = |peer: &mut UnixStream| -> Result<Vec<u8>, std::io::Error> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    };
+
+    let initial_count = shell.left_rail().sessions().len();
+    assert!(initial_count >= 3);
+
+    // 1. Terminal focus (focused_panel == None): Esc hold never arms/deletes; Esc tap forwards 0x1b.
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyHold {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            duration_ms: 1_600,
+        }]),
+        &clock,
+    )?;
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    // macOS initial press dispatches KeyDown("Escape") + KeyTap("Escape"): must forward 0x1b and never delete.
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            key_tap("Escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+    assert_eq!(
+        drain_pty(&mut pty_peer)?,
+        b"\x1b",
+        "Escape in Terminal (focused_panel == None) must immediately forward 0x1b to PTY"
+    );
+
+    // 2. Center Terminal focus (focused_panel == Some(PanelFocus::Center)): never deletes; forwards 0x1b.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("ArrowLeft", &["cmd"], 1),
+            key_tap("ArrowRight", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::Center));
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyHold {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            duration_ms: 1_600,
+        }]),
+        &clock,
+    )?;
+    assert!(!res.hold_delete_triggered);
+
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            key_tap("Escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+    assert_eq!(
+        drain_pty(&mut pty_peer)?,
+        b"\x1b",
+        "Escape with PanelFocus::Center must immediately forward 0x1b to attached PTY"
+    );
+
+    // 3. Typing in Composer: Esc hold never arms/deletes.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text {
+                text: "draft".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+    let _ = drain_pty(&mut pty_peer)?;
+
+    // 4. Right Panel focus (Some(PanelFocus::RightPanel)): holding Escape never arms or deletes.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_viewport"),
+            key_tap("ArrowRight", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyHold {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            duration_ms: 1_600,
+        }]),
+        &clock,
+    )?;
+    assert!(!res.hold_delete_triggered);
+
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            key_tap("Escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.focused_panel(), None);
+    assert!(shell.active_hold_delete().is_none());
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+    assert!(
+        drain_pty(&mut pty_peer)?.is_empty(),
+        "Escape on RightPanel must clear focus without forwarding 0x1b to PTY"
+    );
+
+    // 5. Left Rail focus (Some(PanelFocus::LeftRail)): KeyDown+KeyTap keeps hold armed; KeyUp cancels; 1600ms deletes.
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            key_tap("Escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 800 },
+        ]),
+        &clock,
+    )?;
+    assert!(
+        shell.active_hold_delete().is_some(),
+        "macOS KeyDown+KeyTap on LeftRail must keep active_hold_delete intact until KeyUp or 1600ms"
+    );
+    assert!(
+        drain_pty(&mut pty_peer)?.is_empty(),
+        "Escape on LeftRail must NOT forward 0x1b to PTY"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+        }]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_none());
+    assert_eq!(shell.left_rail().sessions().len(), initial_count);
+
+    // Full 1600ms hold on LeftRail deletes active session and switches cleanly.
+    let doomed_active = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+            },
+            key_tap("Escape", &[], 1),
+            InjectEvent::AdvanceMs { ms: 1_600 },
+        ]),
+        &clock,
+    )?;
+    assert!(res.hold_delete_triggered);
+    assert!(shell.active_hold_delete().is_none());
+    assert_eq!(shell.left_rail().sessions().len(), initial_count - 1);
+    assert_ne!(shell.left_rail().active_session_id(), doomed_active);
+    assert!(drain_pty(&mut pty_peer)?.is_empty());
+
+    // KeyHold("Escape", 1600) triggers ONLY when LeftRail is focused.
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    let res = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyHold {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            duration_ms: 1_600,
+        }]),
+        &clock,
+    )?;
+    assert!(res.hold_delete_triggered);
+
+    // 6. Close-button pointer-leave cancel: stays armed inside button rect, cancels immediately on leave.
+    let count_before_close = shell.left_rail().sessions().len();
+    assert!(count_before_close >= 2);
+    let target_sid = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id != shell.left_rail().active_session_id())
+        .map(|s| s.id.clone())
+        .ok_or("expected at least two sessions")?;
+    let close_target_id = format!("session_close_{target_sid}");
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let close_rect = rects
+        .iter()
+        .find(|r| r.id == close_target_id)
+        .ok_or("missing session_close hit rect")?;
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                target_id: Some(close_target_id.clone()),
+            },
+            InjectEvent::AdvanceMs { ms: 800 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_some());
+
+    // PointerMove still inside session_close_<sid> keeps the hold armed.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerMove {
+            x: close_rect.x + close_rect.width * 0.5,
+            y: close_rect.y + close_rect.height * 0.5,
+        }]),
+        &clock,
+    )?;
+    assert!(
+        shell.active_hold_delete().is_some(),
+        "PointerMove within session_close_<sid> must keep hold armed"
+    );
+
+    // PointerMove off session_close_<sid> immediately clears active_hold_delete and deletes zero sessions.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerMove {
+            x: (close_rect.x - 20.0).max(0.0),
+            y: close_rect.y + close_rect.height * 0.5,
+        }]),
+        &clock,
+    )?;
+    assert!(
+        shell.active_hold_delete().is_none(),
+        "PointerMove off session_close_<sid> must immediately cancel close-button hold"
+    );
+    let res = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 1_000 }]), &clock)?;
+    assert!(!res.hold_delete_triggered);
+    assert_eq!(shell.left_rail().sessions().len(), count_before_close);
+    assert!(shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .any(|s| s.id == target_sid));
+
+    // Window pointer exit (`clear_hover`) also cancels an active close-button hold cleanly.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                target_id: Some(close_target_id),
+            },
+            InjectEvent::AdvanceMs { ms: 800 },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.active_hold_delete().is_some());
+    assert!(shell.clear_hover());
+    assert!(shell.active_hold_delete().is_none());
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 1_000 }]), &clock)?;
+    assert_eq!(shell.left_rail().sessions().len(), count_before_close);
     Ok(())
 }
