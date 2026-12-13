@@ -1,4 +1,4 @@
-//! Canonical domain model for `owo-authd`: the 8 fleet auth providers, 3-tier switch
+//! Canonical domain model for `owo-authd`: the 9 fleet auth providers, 3-tier switch
 //! classification, configurable `auth.enabled_providers` / `auth.switch_confirm`, strict
 //! `host_id` scoping via `owo-ctl`, and tunnel `reconnecting` state machine types.
 
@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use owo_ctl::{RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, validate_host_id};
+use owo_ctl::{validate_host_id, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AuthError;
@@ -15,12 +15,13 @@ use crate::error::AuthError;
 /// and `auth.*` config write ownership).
 pub const AUTH_SERVICE_ID: &str = "auth";
 
-/// All 8 supported fleet authentication providers in canonical display order.
-pub const ALL_PROVIDERS: [AuthProvider; 8] = [
+/// All 9 supported fleet authentication providers in canonical display order.
+pub const ALL_PROVIDERS: [AuthProvider; 9] = [
     AuthProvider::Gh,
     AuthProvider::Aws,
     AuthProvider::Tailscale,
     AuthProvider::Agy,
+    AuthProvider::Gemini,
     AuthProvider::Claude,
     AuthProvider::Codex,
     AuthProvider::Kimi,
@@ -35,6 +36,7 @@ pub enum AuthProvider {
     Aws,
     Tailscale,
     Agy,
+    Gemini,
     Claude,
     Codex,
     Kimi,
@@ -50,6 +52,7 @@ impl AuthProvider {
             Self::Aws => "aws",
             Self::Tailscale => "tailscale",
             Self::Agy => "agy",
+            Self::Gemini => "gemini",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Kimi => "kimi",
@@ -62,7 +65,9 @@ impl AuthProvider {
     pub const fn switch_tier(self) -> SwitchTier {
         match self {
             Self::Gh | Self::Aws | Self::Tailscale => SwitchTier::Tier1Instant,
-            Self::Agy | Self::Claude | Self::Kimi | Self::Grok => SwitchTier::Tier2Resume,
+            Self::Agy | Self::Gemini | Self::Claude | Self::Kimi | Self::Grok => {
+                SwitchTier::Tier2Resume
+            }
             Self::Codex => SwitchTier::Tier3Handoff,
         }
     }
@@ -75,17 +80,17 @@ impl AuthProvider {
     }
 
     /// Default environment variable name used when injecting a Keychain credential directly
-    /// into a child process environment (`v2-master.md` §3.3).
+    /// into a child process environment (`v2-master.md` §3.3, `v2-auth-feasibility.html`).
     #[must_use]
     pub const fn child_env_var(self) -> &'static str {
         match self {
             Self::Gh => "GH_TOKEN",
-            Self::Aws => "AWS_SESSION_TOKEN",
+            Self::Aws => "AWS_PROFILE",
             Self::Tailscale => "TS_AUTHKEY",
-            Self::Agy => "AGY_API_KEY",
+            Self::Agy | Self::Gemini => "GEMINI_API_KEY",
             Self::Claude => "ANTHROPIC_API_KEY",
             Self::Codex => "OPENAI_API_KEY",
-            Self::Kimi => "MOONSHOT_API_KEY",
+            Self::Kimi => "KIMI_API_KEY",
             Self::Grok => "XAI_API_KEY",
         }
     }
@@ -106,12 +111,13 @@ impl FromStr for AuthProvider {
             "aws" => Ok(Self::Aws),
             "tailscale" => Ok(Self::Tailscale),
             "agy" => Ok(Self::Agy),
+            "gemini" => Ok(Self::Gemini),
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "kimi" => Ok(Self::Kimi),
             "grok" => Ok(Self::Grok),
             other => Err(AuthError::InvalidParams(format!(
-                "unknown auth provider '{other}'; expected one of: gh, aws, tailscale, agy, claude, codex, kimi, grok"
+                "unknown auth provider '{other}'; expected one of: gh, aws, tailscale, agy, gemini, claude, codex, kimi, grok"
             ))),
         }
     }
@@ -124,7 +130,7 @@ pub enum SwitchTier {
     /// Instant zero-restart switch (`gh`, `aws`, `tailscale`).
     Tier1Instant,
     /// Cross-account Agent Handoff Markdown flow; same-account refresh supports `--resume`
-    /// (`agy`, `claude`, `kimi`, `grok`).
+    /// (`agy`, `gemini`, `claude`, `kimi`, `grok`).
     Tier2Resume,
     /// Stop -> swap `CODEX_HOME` -> fresh session + Agent Handoff Markdown flow (`codex`).
     Tier3Handoff,

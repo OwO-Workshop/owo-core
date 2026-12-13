@@ -15,19 +15,21 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::AuthError;
 use crate::model::{
-    AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord,
-    SwitchTier, TunnelRecord, TunnelState, validate_concrete_host_id, validate_query_host_id,
-    validate_slug,
+    validate_concrete_host_id, validate_query_host_id, validate_slug, AuthProvider, HandoffRecord,
+    HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchTier, TunnelRecord,
+    TunnelState,
 };
 use crate::secret_guard::{reject_raw_credentials, validate_keychain_uri};
 
@@ -310,7 +312,12 @@ fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, AuthError> {
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
             return Err(AuthError::SymlinkRefused(parent.to_path_buf()));
         }
-        Err(err) => return Err(AuthError::io(format!("open dir '{}'", parent.display()), err)),
+        Err(err) => {
+            return Err(AuthError::io(
+                format!("open dir '{}'", parent.display()),
+                err,
+            ))
+        }
     };
 
     let meta = dir_fd
@@ -412,12 +419,11 @@ fn harden_db_and_sidecars(db_path: &Path) -> Result<(), AuthError> {
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]`.
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, AuthError> {
-    let mut file = open_regular_nofollow_0600(db_path)?.ok_or_else(|| {
-        AuthError::InvalidSqliteHeader {
+    let mut file =
+        open_regular_nofollow_0600(db_path)?.ok_or_else(|| AuthError::InvalidSqliteHeader {
             path: db_path.to_path_buf(),
             reason: "file does not exist".to_owned(),
-        }
-    })?;
+        })?;
 
     let mut header = [0u8; SQLITE_HEADER_MIN_LEN];
     file.read_exact(&mut header)
@@ -659,17 +665,17 @@ fn update_db_versions_json(
         .to_owned();
 
     let versions_path = parent.join(DB_VERSIONS_FILENAME);
-    let mut records: BTreeMap<String, DbVersionRecord> =
-        if let Some(mut file) = open_regular_nofollow_0600(&versions_path)? {
-            let mut content = String::new();
-            file.read_to_string(&mut content).map_err(|err| {
-                AuthError::io(format!("read '{}'", versions_path.display()), err)
-            })?;
-            serde_json::from_str(&content)
-                .map_err(|err| AuthError::json(format!("parse '{}'", versions_path.display()), err))?
-        } else {
-            BTreeMap::new()
-        };
+    let mut records: BTreeMap<String, DbVersionRecord> = if let Some(mut file) =
+        open_regular_nofollow_0600(&versions_path)?
+    {
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .map_err(|err| AuthError::io(format!("read '{}'", versions_path.display()), err))?;
+        serde_json::from_str(&content)
+            .map_err(|err| AuthError::json(format!("parse '{}'", versions_path.display()), err))?
+    } else {
+        BTreeMap::new()
+    };
 
     let backup_name = pre_migration_backup
         .and_then(|p| p.file_name())
@@ -782,7 +788,10 @@ pub fn apply_migrations(
             })?;
         tx.execute_batch(migration.sql).map_err(|err| {
             AuthError::sqlite(
-                format!("execute migration v{} ({})", migration.version, migration.name),
+                format!(
+                    "execute migration v{} ({})",
+                    migration.version, migration.name
+                ),
                 err,
             )
         })?;
@@ -897,12 +906,8 @@ impl AuthStore {
         Ok(ok)
     }
 
-    /// Inserts or updates a metadata-only profile row (rejecting any raw credential text).
-    ///
-    /// If `set_active == true` and a *different* active profile already exists for
-    /// `(host_id, provider)`, fails closed with [`AuthError::Conflict`] so callers cannot
-    /// bypass `auth.switch` / `auth.switch_confirm` / tunnel `reconnecting`.
-    pub fn upsert_profile(&mut self, input: &UpsertProfileInput) -> Result<ProfileRecord, AuthError> {
+    /// Validates metadata fields on an [`UpsertProfileInput`] without mutating SQLite.
+    pub(crate) fn validate_profile_input(input: &UpsertProfileInput) -> Result<String, AuthError> {
         let host_id = validate_concrete_host_id(Some(&input.host_id))?;
         validate_slug("profile", &input.profile)?;
         validate_metadata_text("account_label", &input.account_label, 128)?;
@@ -917,6 +922,19 @@ impl AuthStore {
         if let Some(ref kc_ref) = input.keychain_ref {
             validate_keychain_uri("keychain_ref", kc_ref)?;
         }
+        Ok(host_id)
+    }
+
+    /// Inserts or updates a metadata-only profile row (rejecting any raw credential text).
+    ///
+    /// If `set_active == true` and a *different* active profile already exists for
+    /// `(host_id, provider)`, fails closed with [`AuthError::Conflict`] so callers cannot
+    /// bypass `auth.switch` / `auth.switch_confirm` / tunnel `reconnecting`.
+    pub fn upsert_profile(
+        &mut self,
+        input: &UpsertProfileInput,
+    ) -> Result<ProfileRecord, AuthError> {
+        let host_id = Self::validate_profile_input(input)?;
 
         let now = now_unix_ms();
         let tx = self
@@ -1019,6 +1037,49 @@ impl AuthStore {
         }
         self.get_profile(&host, provider, profile)?
             .ok_or_else(|| AuthError::NotFound("profile vanished after update".to_owned()))
+    }
+
+    /// Atomically clears `keychain_ref`, resets `expires_at_unix_ms`, sets `status = needs_login`,
+    /// and deactivates (`is_active = 0`) an existing profile on logout.
+    pub fn logout_profile(
+        &mut self,
+        host_id: &str,
+        provider: AuthProvider,
+        profile: &str,
+    ) -> Result<ProfileRecord, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        validate_slug("profile", profile)?;
+        let now_i64 = i64::try_from(now_unix_ms())
+            .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+        let updated = self
+            .conn
+            .execute(
+                r#"
+                UPDATE auth_profiles
+                SET keychain_ref = NULL,
+                    expires_at_unix_ms = NULL,
+                    status = ?1,
+                    is_active = 0,
+                    updated_at_unix_ms = ?2
+                WHERE host_id = ?3 AND provider = ?4 AND profile = ?5
+                "#,
+                params![
+                    ProfileStatus::NeedsLogin.as_str(),
+                    now_i64,
+                    host,
+                    provider.as_str(),
+                    profile
+                ],
+            )
+            .map_err(|err| AuthError::sqlite("logout auth_profiles", err))?;
+        if updated == 0 {
+            return Err(AuthError::NotFound(format!(
+                "profile '{profile}' not found for provider '{}' on host '{host}'",
+                provider.as_str()
+            )));
+        }
+        self.get_profile(&host, provider, profile)?
+            .ok_or_else(|| AuthError::NotFound("profile vanished after logout".to_owned()))
     }
 
     /// Updates health probe metadata (`status`, `expires_at_unix_ms`) for an existing profile.
@@ -1145,8 +1206,14 @@ impl AuthStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| AuthError::sqlite("begin activate_profile_with_tunnel", err))?;
 
-        let prev =
-            activate_profile_tx(&tx, &host, provider, target_profile, status_override, now_i64)?;
+        let prev = activate_profile_tx(
+            &tx,
+            &host,
+            provider,
+            target_profile,
+            status_override,
+            now_i64,
+        )?;
         if let Some(t) = tunnel {
             upsert_tunnel_tx(&tx, t)?;
         }

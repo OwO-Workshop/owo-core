@@ -1,35 +1,37 @@
 //! Comprehensive unit and end-to-end integration tests for `owo-authd`:
 //! - Hardened `0600` WAL + `fullfsync=ON` + pre-migration `VACUUM INTO .pre-v<N>.bak` + downgrade refusal
 //! - Keychain-only secret boundary (zero raw credential bytes in `authd.db`, `StateTable`, or Markdown)
-//! - Configurable `auth.enabled_providers` across all 8 providers (`gh`, `aws`, `tailscale`, `agy`, `claude`, `codex`, `kimi`, `grok`)
+//! - Configurable `auth.enabled_providers` across all 9 providers (`gh`, `aws`, `tailscale`, `agy`, `gemini`, `claude`, `codex`, `kimi`, `grok`)
 //! - 3-tier switching (Tier 1 instant vs Tier 2/3 Agent Handoff Markdown gated by `auth.switch_confirm`)
 //! - Strict concrete `host_id` scoping and tunnel `reconnecting` state machine
 //! - Live `owod::hub::HubServer` integration (`service.register`, `service.call`, `config.get`, Functional State Ownership `state.publish`/`state.get`)
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use owo_authd::{
-    ALL_PROVIDERS, AUTH_SERVICE_ID, AuthConfig, AuthDaemon, AuthError, AuthProvider, AuthService,
-    AuthStore, COMPONENT_MANIFEST_JSON, CredentialBlob, HandoffStatus, KeychainRef,
-    MemoryKeychainBackend, Migration, ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest,
-    SessionRecord, SwitchConfirmRequest, SwitchRequest, SwitchStatus, SwitchTier, TunnelState,
-    UpsertProfileInput, auth_ability_manifest, authd_db_migrations, lkg_path,
-    pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
-    switch_tier_for_provider, validate_component_manifest, validate_concrete_host_id,
-    validate_keychain_uri,
+    auth_ability_manifest, authd_db_migrations, lkg_path, pre_migration_backup_path,
+    read_sqlite_header_user_version, reject_raw_credentials, switch_tier_for_provider,
+    validate_component_manifest, validate_concrete_host_id, validate_keychain_uri, AuthConfig,
+    AuthDaemon, AuthError, AuthProvider, AuthService, AuthStore, CredentialBlob, HandoffStatus,
+    KeychainBackend, KeychainRef, LoginRequest, LogoutRequest, MacOsKeychainBackend,
+    MemoryKeychainBackend, Migration, ProbeOutcome, ProbeRequest, ProbeRunner, ProbeTarget,
+    ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest, SessionRecord,
+    SwitchConfirmRequest, SwitchRequest, SwitchStatus, SwitchTier, TunnelState, UpsertProfileInput,
+    ALL_PROVIDERS, AUTH_SERVICE_ID, COMPONENT_MANIFEST_JSON,
 };
 use owo_ctl::{
-    ClientIdentity, CtlClient, ErrorCode, FEATURE_RPC_CANCEL, HelloParams, MAX_FRAME_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, StatePublishParams, SummaryState, connect_verified,
+    connect_verified, ClientIdentity, CtlClient, ErrorCode, HelloParams, PeerRole,
+    StatePublishParams, SummaryState, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -108,25 +110,57 @@ fn connect_client(
 
 #[test]
 fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(ALL_PROVIDERS.len(), 8);
-    assert_eq!(switch_tier_for_provider("gh"), Some(SwitchTier::Tier1Instant));
-    assert_eq!(switch_tier_for_provider("aws"), Some(SwitchTier::Tier1Instant));
+    assert_eq!(ALL_PROVIDERS.len(), 9);
+    assert_eq!(
+        switch_tier_for_provider("gh"),
+        Some(SwitchTier::Tier1Instant)
+    );
+    assert_eq!(
+        switch_tier_for_provider("aws"),
+        Some(SwitchTier::Tier1Instant)
+    );
     assert_eq!(
         switch_tier_for_provider("tailscale"),
         Some(SwitchTier::Tier1Instant)
     );
-    assert_eq!(switch_tier_for_provider("agy"), Some(SwitchTier::Tier2Resume));
+    assert_eq!(
+        switch_tier_for_provider("agy"),
+        Some(SwitchTier::Tier2Resume)
+    );
+    assert_eq!(
+        switch_tier_for_provider("gemini"),
+        Some(SwitchTier::Tier2Resume)
+    );
+    assert_eq!("gemini".parse::<AuthProvider>()?, AuthProvider::Gemini);
+    assert!(!AuthProvider::Gemini.affects_tunnel());
     assert_eq!(
         switch_tier_for_provider("claude"),
         Some(SwitchTier::Tier2Resume)
     );
-    assert_eq!(switch_tier_for_provider("kimi"), Some(SwitchTier::Tier2Resume));
-    assert_eq!(switch_tier_for_provider("grok"), Some(SwitchTier::Tier2Resume));
+    assert_eq!(
+        switch_tier_for_provider("kimi"),
+        Some(SwitchTier::Tier2Resume)
+    );
+    assert_eq!(
+        switch_tier_for_provider("grok"),
+        Some(SwitchTier::Tier2Resume)
+    );
     assert_eq!(
         switch_tier_for_provider("codex"),
         Some(SwitchTier::Tier3Handoff)
     );
     assert_eq!(switch_tier_for_provider("unknown"), None);
+
+    // Canonical child process environment variable names (v2-master.md & v2-auth-feasibility.html).
+    assert_eq!(AuthProvider::Gh.child_env_var(), "GH_TOKEN");
+    assert_eq!(AuthProvider::Aws.child_env_var(), "AWS_PROFILE");
+    assert_eq!(AuthProvider::Tailscale.child_env_var(), "TS_AUTHKEY");
+    assert_eq!(AuthProvider::Agy.child_env_var(), "GEMINI_API_KEY");
+    assert_eq!(AuthProvider::Gemini.child_env_var(), "GEMINI_API_KEY");
+    assert_eq!(AuthProvider::Claude.child_env_var(), "ANTHROPIC_API_KEY");
+    assert_eq!(AuthProvider::Codex.child_env_var(), "OPENAI_API_KEY");
+    assert_eq!(AuthProvider::Kimi.child_env_var(), "KIMI_API_KEY");
+    assert_eq!(AuthProvider::Grok.child_env_var(), "XAI_API_KEY");
 
     let manifest = validate_component_manifest(COMPONENT_MANIFEST_JSON)?;
     assert_eq!(
@@ -149,14 +183,20 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
 
     let abilities = auth_ability_manifest()?;
     assert!(abilities.commands.iter().any(|c| c.name == "auth.switch"));
-    assert!(abilities.commands.iter().any(|c| c.name == "auth.switch_confirm"));
+    assert!(abilities
+        .commands
+        .iter()
+        .any(|c| c.name == "auth.switch_confirm"));
     assert!(abilities.commands.iter().any(|c| c.name == "auth.list"));
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.login"));
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.logout"));
+    assert!(abilities.commands.iter().any(|c| c.name == "auth.probe"));
     Ok(())
 }
 
 #[test]
-fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal()
--> Result<(), Box<dyn std::error::Error>> {
+fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("products").join("authd").join("authd.db");
 
@@ -245,8 +285,8 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal()
 }
 
 #[test]
-fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs()
--> Result<(), Box<dyn std::error::Error>> {
+fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("authd.db");
     let (store, _) = AuthStore::open(&db_path)?;
@@ -311,10 +351,7 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs()
         keychain_ref: None,
         set_active: false,
     });
-    assert!(matches!(
-        label_err,
-        Err(AuthError::SecretRejected { .. })
-    ));
+    assert!(matches!(label_err, Err(AuthError::SecretRejected { .. })));
     assert!(matches!(
         reject_raw_credentials("metadata", &sample_gh),
         Err(AuthError::SecretRejected { .. })
@@ -354,14 +391,16 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs()
     // Deleting credential removes from Keychain and clears URI metadata.
     assert!(svc.delete_credential("local", AuthProvider::Gh, "work")?);
     assert_eq!(svc.keychain().entry_count()?, 0);
-    assert!(svc.resolve_child_env("local", AuthProvider::Gh, "work")?.is_none());
+    assert!(svc
+        .resolve_child_env("local", AuthProvider::Gh, "work")?
+        .is_none());
 
     Ok(())
 }
 
 #[test]
-fn enabled_providers_filters_active_providers_and_rejects_disabled_switches()
--> Result<(), Box<dyn std::error::Error>> {
+fn enabled_providers_filters_active_providers_and_rejects_disabled_switches(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
     let cfg = AuthConfig::from_provider_names(["gh", "aws", "tailscale", "agy"], true)?;
@@ -372,6 +411,7 @@ fn enabled_providers_filters_active_providers_and_rejects_disabled_switches()
         (AuthProvider::Aws, "prod"),
         (AuthProvider::Tailscale, "corp"),
         (AuthProvider::Agy, "work"),
+        (AuthProvider::Gemini, "work"),
         (AuthProvider::Claude, "personal"),
         (AuthProvider::Codex, "work"),
         (AuthProvider::Kimi, "main"),
@@ -430,8 +470,8 @@ fn enabled_providers_filters_active_providers_and_rejects_disabled_switches()
 }
 
 #[test]
-fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm()
--> Result<(), Box<dyn std::error::Error>> {
+fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
     let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
@@ -439,7 +479,12 @@ fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm()
     for (provider, active, target, dir) in [
         (AuthProvider::Gh, "personal", "work", None),
         (AuthProvider::Claude, "personal", "work", None),
-        (AuthProvider::Codex, "personal", "work", Some("~/.codex-work")),
+        (
+            AuthProvider::Codex,
+            "personal",
+            "work",
+            Some("~/.codex-work"),
+        ),
     ] {
         svc.upsert_profile(&UpsertProfileInput {
             host_id: "local".to_owned(),
@@ -508,9 +553,15 @@ fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm()
     assert!(claude_pending.requires_confirm);
     let claude_handoff = claude_pending.handoff.ok_or("expected handoff")?;
     assert_eq!(claude_handoff.status, HandoffStatus::PendingConfirm);
-    assert!(claude_handoff.handoff_markdown.contains("# Agent Handoff: claude (local)"));
-    assert!(claude_handoff.handoff_markdown.contains("handoff-ses_claude_01.md"));
-    assert!(claude_handoff.handoff_markdown.contains("auth.switch_confirm"));
+    assert!(claude_handoff
+        .handoff_markdown
+        .contains("# Agent Handoff: claude (local)"));
+    assert!(claude_handoff
+        .handoff_markdown
+        .contains("handoff-ses_claude_01.md"));
+    assert!(claude_handoff
+        .handoff_markdown
+        .contains("auth.switch_confirm"));
     // Active profile MUST still be "personal" before confirmation.
     assert_eq!(
         svc.store()
@@ -619,8 +670,8 @@ fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm()
 }
 
 #[test]
-fn host_id_scoping_and_tunnel_reconnecting_state_transitions()
--> Result<(), Box<dyn std::error::Error>> {
+fn host_id_scoping_and_tunnel_reconnecting_state_transitions(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
     let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
@@ -681,11 +732,10 @@ fn host_id_scoping_and_tunnel_reconnecting_state_transitions()
             .map(|p| p.profile),
         Some("dev".to_owned())
     );
-    assert!(
-        svc.store()
-            .get_tunnel_state("local", AuthProvider::Aws)?
-            .is_none()
-    );
+    assert!(svc
+        .store()
+        .get_tunnel_state("local", AuthProvider::Aws)?
+        .is_none());
 
     // Mismatched switch_id fails closed.
     assert!(matches!(
@@ -745,8 +795,8 @@ fn host_id_scoping_and_tunnel_reconnecting_state_transitions()
 }
 
 #[test]
-fn live_owod_integration_publishes_readonly_state_and_routes_service_calls()
--> Result<(), Box<dyn std::error::Error>> {
+fn live_owod_integration_publishes_readonly_state_and_routes_service_calls(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
@@ -899,7 +949,11 @@ fn live_owod_integration_publishes_readonly_state_and_routes_service_calls()
     let forbidden_res = rogue.call("state.publish", to_map(serde_json::to_value(rogue_pub)?)?);
     match forbidden_res {
         Err(owo_ctl::CtlError::Remote(err)) => assert_eq!(err.code, ErrorCode::Forbidden),
-        other => return Err(format!("expected FORBIDDEN cross-owner state.publish, got {other:?}").into()),
+        other => {
+            return Err(
+                format!("expected FORBIDDEN cross-owner state.publish, got {other:?}").into(),
+            )
+        }
     }
 
     shutdown.store(true, Ordering::Release);
@@ -909,8 +963,8 @@ fn live_owod_integration_publishes_readonly_state_and_routes_service_calls()
 }
 
 #[test]
-fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds()
--> Result<(), Box<dyn std::error::Error>> {
+fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Multi-byte UTF-8 error message > 1000 bytes must truncate cleanly without panicking.
     let long_utf8 = "é".repeat(700);
     let err_obj = AuthError::InvalidParams(long_utf8).to_error_object();
@@ -995,7 +1049,10 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds()
     }
     let fleet = pubs.first().ok_or("missing fleet pub")?;
     assert_eq!(
-        fleet.payload.get("hosts_truncated").and_then(Value::as_bool),
+        fleet
+            .payload
+            .get("hosts_truncated")
+            .and_then(Value::as_bool),
         Some(true)
     );
     let local_pub = pubs
@@ -1017,5 +1074,449 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds()
         Some(40)
     );
 
+    Ok(())
+}
+
+struct StubProbeRunner {
+    next_status: ProfileStatus,
+    next_expires_at: Option<u64>,
+}
+
+impl ProbeRunner for StubProbeRunner {
+    fn probe(&self, target: &ProbeTarget) -> Result<ProbeOutcome, AuthError> {
+        let status = if target.has_credential {
+            self.next_status
+        } else {
+            ProfileStatus::NeedsLogin
+        };
+        Ok(ProbeOutcome {
+            status,
+            expires_at_unix_ms: self.next_expires_at,
+        })
+    }
+}
+
+#[test]
+fn auth_login_logout_probe_rpcs_and_gemini_env_vars_work_end_to_end(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let cfg = AuthConfig::from_provider_names(["gh", "aws", "agy", "gemini", "kimi"], true)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), cfg);
+
+    // 1. auth.login with supplied credential stores strictly in Keychain (zero secret in SQLite/JSON).
+    let sample_gemini_key = format!(
+        "{}FixtureGeminiKey0123456789abcdef",
+        ["A", "I", "z", "a"].concat()
+    );
+    let (login_map, mutated) = svc.dispatch_action(
+        "auth.login",
+        json!({
+            "host_id": "local",
+            "provider": "gemini",
+            "profile": "work",
+            "account_label": "gemini-work@example",
+            "credential": sample_gemini_key,
+        }),
+    )?;
+    assert!(mutated);
+    assert_eq!(
+        login_map.get("status").and_then(Value::as_str),
+        Some("fresh")
+    );
+    assert_eq!(
+        login_map.get("is_active").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        login_map.get("has_credential").and_then(Value::as_bool),
+        Some(true)
+    );
+    let expected_uri = KeychainRef::for_profile("local", AuthProvider::Gemini, "work")?.to_uri();
+    assert_eq!(
+        login_map.get("keychain_ref").and_then(Value::as_str),
+        Some(expected_uri.as_str())
+    );
+    let login_json = serde_json::to_string(&login_map)?;
+    assert!(!login_json.contains(&sample_gemini_key));
+
+    // Flush WAL and verify zero raw credential bytes exist in authd.db.
+    assert!(svc.store().checkpoint_truncate()?);
+    let raw_db_bytes = fs::read(&db_path)?;
+    assert!(
+        !raw_db_bytes
+            .windows(sample_gemini_key.len())
+            .any(|w| w == sample_gemini_key.as_bytes()),
+        "raw credential bytes leaked into authd.db after auth.login"
+    );
+
+    // Verify child env var resolution for Gemini, Agy, Aws, and Kimi.
+    let (env_var, blob) = svc
+        .resolve_child_env("local", AuthProvider::Gemini, "work")?
+        .ok_or("expected gemini child env")?;
+    assert_eq!(env_var, "GEMINI_API_KEY");
+    assert_eq!(blob.as_str()?, sample_gemini_key);
+
+    for (provider, expected_env, sample_val) in [
+        (AuthProvider::Agy, "GEMINI_API_KEY", "agy-sample-token-1234"),
+        (AuthProvider::Aws, "AWS_PROFILE", "prod-sso-profile"),
+        (AuthProvider::Kimi, "KIMI_API_KEY", "kimi-sample-token-5678"),
+    ] {
+        let _ = svc.login(&LoginRequest {
+            host_id: Some("local".to_owned()),
+            provider,
+            profile: "main".to_owned(),
+            account_label: Some(format!("{}-main", provider.as_str())),
+            config_dir: None,
+            expires_at_unix_ms: None,
+            status: None,
+            set_active: None,
+            credential: Some(CredentialBlob::from_utf8(sample_val)?),
+        })?;
+        let (resolved_env, resolved_blob) = svc
+            .resolve_child_env("local", provider, "main")?
+            .ok_or("expected resolved child env")?;
+        assert_eq!(resolved_env, expected_env);
+        assert_eq!(resolved_blob.as_str()?, sample_val);
+    }
+
+    // auth.login rejects conflicting set_active without touching Keychain.
+    let conflict_login = svc.dispatch_action(
+        "auth.login",
+        json!({
+            "host_id": "local",
+            "provider": "gemini",
+            "profile": "second",
+            "set_active": true,
+            "credential": "gemini-conflict-secret-9999",
+        }),
+    );
+    match conflict_login {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::Conflict),
+        Ok(_) => return Err("expected Conflict for active-profile override login".into()),
+    }
+    assert!(!svc.keychain().has_credential(&KeychainRef::for_profile(
+        "local",
+        AuthProvider::Gemini,
+        "second"
+    )?)?);
+
+    // Default zero-network auth.probe detects expired credentials cleanly without a custom runner.
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Gh,
+        profile: "expired".to_owned(),
+        account_label: Some("gh-expired".to_owned()),
+        config_dir: None,
+        expires_at_unix_ms: Some(1_000),
+        status: Some(ProfileStatus::Fresh),
+        set_active: Some(false),
+        credential: Some(CredentialBlob::from_utf8("gh-expired-sample-1234")?),
+    })?;
+    let local_probe = svc.probe(&ProbeRequest {
+        host_id: Some("local".to_owned()),
+        provider: Some(AuthProvider::Gh),
+        profile: Some("expired".to_owned()),
+    })?;
+    assert_eq!(local_probe.probed_count, 1);
+    assert_eq!(local_probe.results[0].status, ProfileStatus::NeedsLogin);
+
+    // auth.login rejects disabled provider with POLICY_DENIED.
+    let disabled_login = svc.dispatch_action(
+        "auth.login",
+        json!({
+            "host_id": "local",
+            "provider": "grok",
+            "profile": "main",
+            "credential": "xai-disabled-test-0001",
+        }),
+    );
+    match disabled_login {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::PolicyDenied),
+        Ok(_) => return Err("expected PolicyDenied for disabled provider login".into()),
+    }
+
+    // auth.login without credential initiates NeedsLogin cleanly without writing Keychain.
+    let (init_login, _) = svc.dispatch_action(
+        "auth.login",
+        json!({
+            "host_id": "local",
+            "provider": "gh",
+            "profile": "personal",
+            "account_label": "octocat",
+        }),
+    )?;
+    assert_eq!(
+        init_login.get("status").and_then(Value::as_str),
+        Some("needs_login")
+    );
+    assert_eq!(
+        init_login.get("has_credential").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // 2. Register active sessions for gemini/work and verify auth.logout revokes Keychain,
+    //    clears keychain_ref, sets NeedsLogin + is_active = false, and lists affected session_ids.
+    for (sid, provider, profile) in [
+        ("ses_gem_01", AuthProvider::Gemini, "work"),
+        ("ses_gem_02", AuthProvider::Gemini, "work"),
+        ("ses_agy_01", AuthProvider::Agy, "main"),
+    ] {
+        svc.register_session(&SessionRecord {
+            host_id: "local".to_owned(),
+            session_id: sid.to_owned(),
+            provider,
+            profile: profile.to_owned(),
+            resume_session_ref: None,
+            state: "active".to_owned(),
+            updated_at_unix_ms: 1_700_000_000_000,
+        })?;
+    }
+
+    let (logout_map, logout_mutated) = svc.dispatch_action(
+        "auth.logout",
+        json!({
+            "host_id": "local",
+            "provider": "gemini",
+        }),
+    )?;
+    assert!(logout_mutated);
+    assert_eq!(
+        logout_map.get("profile").and_then(Value::as_str),
+        Some("work")
+    );
+    assert_eq!(
+        logout_map.get("status").and_then(Value::as_str),
+        Some("needs_login")
+    );
+    assert_eq!(
+        logout_map.get("is_active").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        logout_map
+            .get("credential_deleted")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let session_ids: Vec<&str> = logout_map
+        .get("session_ids")
+        .and_then(Value::as_array)
+        .ok_or("expected session_ids array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(session_ids, vec!["ses_gem_01", "ses_gem_02"]);
+
+    let gemini_rec = svc
+        .store()
+        .get_profile("local", AuthProvider::Gemini, "work")?
+        .ok_or("expected gemini profile row")?;
+    assert_eq!(gemini_rec.status, ProfileStatus::NeedsLogin);
+    assert!(!gemini_rec.is_active);
+    assert!(gemini_rec.keychain_ref.is_none());
+    assert!(!svc.keychain().has_credential(&KeychainRef::for_profile(
+        "local",
+        AuthProvider::Gemini,
+        "work"
+    )?)?);
+
+    // auth.logout rejects disabled provider with POLICY_DENIED.
+    let disabled_logout = svc.logout(&LogoutRequest {
+        host_id: Some("local".to_owned()),
+        provider: AuthProvider::Grok,
+        profile: None,
+    });
+    match disabled_logout {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::PolicyDenied),
+        Ok(_) => return Err("expected PolicyDenied for disabled provider logout".into()),
+    }
+
+    // 3. auth.probe respects auth.enabled_providers and uses injectable ProbeRunner (zero Zone B1 net I/O).
+    let disabled_probe = svc.dispatch_action(
+        "auth.probe",
+        json!({
+            "host_id": "local",
+            "provider": "grok",
+        }),
+    );
+    match disabled_probe {
+        Err(err) => assert_eq!(err.error_code(), ErrorCode::PolicyDenied),
+        Ok(_) => return Err("expected PolicyDenied for disabled provider probe".into()),
+    }
+
+    svc.set_probe_runner(Box::new(StubProbeRunner {
+        next_status: ProfileStatus::Expiring,
+        next_expires_at: Some(1_900_000_000_000),
+    }));
+    let (probe_map, probe_mutated) = svc.dispatch_action(
+        "auth.probe",
+        json!({
+            "host_id": "local",
+            "provider": "agy",
+            "profile": "main",
+        }),
+    )?;
+    assert!(probe_mutated);
+    assert_eq!(
+        probe_map.get("probed_count").and_then(Value::as_u64),
+        Some(1)
+    );
+    let agy_after = svc
+        .store()
+        .get_profile("local", AuthProvider::Agy, "main")?
+        .ok_or("expected agy profile")?;
+    assert_eq!(agy_after.status, ProfileStatus::Expiring);
+    assert_eq!(agy_after.expires_at_unix_ms, Some(1_900_000_000_000));
+    let probe_json = serde_json::to_string(&probe_map)?;
+    assert!(!probe_json.contains("agy-sample-token-1234"));
+
+    // Probing all enabled providers on host_id = "all" succeeds cleanly and filters disabled ones.
+    let probe_all = svc.probe(&ProbeRequest {
+        host_id: Some("all".to_owned()),
+        provider: None,
+        profile: None,
+    })?;
+    assert_eq!(probe_all.probed_count, 6);
+    assert!(probe_all
+        .results
+        .iter()
+        .all(|e| e.provider != AuthProvider::Grok));
+
+    // Verify MacOsKeychainBackend attribute descriptor enforces WhenUnlockedThisDeviceOnly & non-sync.
+    let key_ref = KeychainRef::for_profile("local", AuthProvider::Gemini, "work")?;
+    let attrs = MacOsKeychainBackend::item_attributes(&key_ref, true)?;
+    assert_eq!(attrs.class, "kSecClassGenericPassword");
+    assert_eq!(
+        attrs.accessible,
+        "kSecAttrAccessibleWhenUnlockedThisDeviceOnly"
+    );
+    assert!(!attrs.synchronizable);
+    assert!(attrs.has_value_data);
+    let attrs_dbg = format!("{attrs:?}");
+    assert!(attrs_dbg.contains("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"));
+
+    Ok(())
+}
+
+#[test]
+fn live_owod_routes_auth_login_logout_probe_rpcs() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-auth-rpc", None)?;
+    let _ = cli.call(
+        "config.set",
+        to_map(json!({
+            "entries": [
+                { "key": "auth.enabled_providers", "value": ["gh", "gemini", "agy"] },
+                { "key": "auth.switch_confirm", "value": true }
+            ]
+        }))?,
+    )?;
+
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let auth_svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), auth_svc)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&shutdown_clone));
+
+    // Verify auth.login, auth.logout, auth.probe are advertised in service.discover.
+    let discovered = cli.call(
+        "service.discover",
+        to_map(json!({ "service_id": AUTH_SERVICE_ID }))?,
+    )?;
+    let discovered_str = serde_json::to_string(&discovered)?;
+    assert!(discovered_str.contains("auth.login"));
+    assert!(discovered_str.contains("auth.logout"));
+    assert!(discovered_str.contains("auth.probe"));
+
+    // Call auth.login over owod.sock for gemini with a synthetic credential.
+    let sample_secret = synthetic_api_fixture("LiveLogin");
+    let login_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "login",
+            "arguments": {
+                "host_id": "local",
+                "provider": "gemini",
+                "profile": "prod",
+                "account_label": "gemini-prod",
+                "credential": sample_secret,
+            }
+        }))?,
+    )?;
+    assert_eq!(
+        login_res.get("status").and_then(Value::as_str),
+        Some("fresh")
+    );
+    assert!(!serde_json::to_string(&login_res)?.contains(&sample_secret));
+
+    // Call auth.probe over owod.sock.
+    let probe_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "probe",
+            "arguments": {
+                "host_id": "local",
+                "provider": "gemini",
+            }
+        }))?,
+    )?;
+    assert_eq!(
+        probe_res.get("probed_count").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // Disabled provider rejected with POLICY_DENIED over owod.sock.
+    let denied = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "probe",
+            "arguments": {
+                "host_id": "local",
+                "provider": "codex",
+            }
+        }))?,
+    );
+    match denied {
+        Err(owo_ctl::CtlError::Remote(err)) => assert_eq!(err.code, ErrorCode::PolicyDenied),
+        other => return Err(format!("expected PolicyDenied, got {other:?}").into()),
+    }
+
+    // Call auth.logout over owod.sock.
+    let logout_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "logout",
+            "arguments": {
+                "host_id": "local",
+                "provider": "gemini",
+            }
+        }))?,
+    )?;
+    assert_eq!(
+        logout_res.get("status").and_then(Value::as_str),
+        Some("needs_login")
+    );
+    assert_eq!(
+        logout_res
+            .get("credential_deleted")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    shutdown.store(true, Ordering::Release);
+    server.stop();
+    let _ = daemon_handle.join();
     Ok(())
 }
