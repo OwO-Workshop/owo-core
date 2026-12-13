@@ -169,7 +169,7 @@ mod macos_window {
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
     use owo_mux::audio_queue::CoreAudioBackend;
@@ -622,7 +622,6 @@ mod macos_window {
         timer_ptr: usize,
         shutdown: Arc<AtomicBool>,
         started_at: Instant,
-        last_metrics_at: Instant,
         dirty: bool,
     }
 
@@ -1356,10 +1355,6 @@ mod macos_window {
                     let occ = ui.surface.query_occlusion();
                     let now_ns =
                         u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    let sample_metrics = ui.last_metrics_at.elapsed() >= Duration::from_secs(1);
-                    if sample_metrics {
-                        ui.last_metrics_at = Instant::now();
-                    }
                     if let Ok(mut rt) = ui.runtime.lock() {
                         let now_ms = now_ns / 1_000_000;
                         if rt.shell_mut().poll_pending_chords(now_ms) {
@@ -1383,8 +1378,7 @@ mod macos_window {
                                 ui.dirty = true;
                             }
                         }
-                        if sample_metrics {
-                            rt.sample_local_telemetry();
+                        if rt.poll_live_data() {
                             ui.dirty = true;
                         }
                         rt.pacer_mut()
@@ -1766,7 +1760,6 @@ mod macos_window {
                 timer_ptr: timer.as_ptr() as usize,
                 shutdown: Arc::clone(&shutdown),
                 started_at: Instant::now(),
-                last_metrics_at: Instant::now(),
                 dirty: true,
             });
         }
@@ -1808,7 +1801,15 @@ fn build_capture_runtime<C: Clock>(
     let mut rt = if use_demo_workspace {
         MuxRuntime::new_demo(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
     } else {
-        MuxRuntime::new(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
+        let mut live = MuxRuntime::new_live(
+            clock,
+            target,
+            MockAudioBackend::new(),
+            opts.buddy_installed,
+            None,
+        )?;
+        live.start_live_poller();
+        live
     };
     if let Some(ref home) = opts.owo_home {
         rt = rt.with_owo_home(home.clone());
@@ -1915,11 +1916,12 @@ fn main() -> ExitCode {
             };
             let clock = UptimeClock::new();
             let init_ms = clock.now_ms();
-            let mut rt = match MuxRuntime::new_demo(
+            let mut rt = match MuxRuntime::new_live(
                 clock,
                 target,
                 owo_mux::audio_queue::CoreAudioBackend::new(),
                 opts.buddy_installed,
+                None,
             ) {
                 Ok(r) => r,
                 Err(err) => {
@@ -1927,6 +1929,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            rt.start_live_poller();
             if let Some(ref home) = opts.owo_home {
                 rt = rt.with_owo_home(home.clone());
             }

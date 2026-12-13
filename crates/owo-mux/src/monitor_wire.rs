@@ -44,6 +44,8 @@ pub struct MonitorSnapshot {
     pub sys_ssd_total_gb: f32,
     pub ext_ssd_used_gb: f32,
     pub ext_ssd_total_tb: f32,
+    pub ext_ssd_label: Option<String>,
+    pub has_agent_telemetry: bool,
     pub session_label: String,
     pub ctx_pct: u8,
     pub pace_5h_pct: u8,
@@ -69,6 +71,8 @@ impl MonitorSnapshot {
             sys_ssd_total_gb: 228.0,
             ext_ssd_used_gb: 612.0,
             ext_ssd_total_tb: 1.8,
+            ext_ssd_label: None,
+            has_agent_telemetry: true,
             session_label: "OWO-MUX · CLAUDE".into(),
             ctx_pct: 34,
             pace_5h_pct: 28,
@@ -119,6 +123,41 @@ impl MonitorSnapshot {
                     mem_mb: 19,
                 },
             ],
+        }
+    }
+
+    /// Truthful empty live snapshot (`OwO-Workshop/owo-core-v2#95`, Pillar 6):
+    /// zero fabricated agent percentages, zero fake daemon online/memory metrics.
+    #[must_use]
+    pub fn empty_live() -> Self {
+        Self {
+            cpu_cores: Vec::new(),
+            ram_active_gb: 0.0,
+            ram_wired_gb: 0.0,
+            ram_cached_gb: 0.0,
+            ram_total_gb: 0.0,
+            ssd_used_pct: 0,
+            sys_ssd_used_gb: 0.0,
+            sys_ssd_total_gb: 0.0,
+            ext_ssd_used_gb: 0.0,
+            ext_ssd_total_tb: 0.0,
+            ext_ssd_label: None,
+            has_agent_telemetry: false,
+            session_label: String::new(),
+            ctx_pct: 0,
+            pace_5h_pct: 0,
+            pace_7d_pct: 0,
+            pace_5h_reset: String::new(),
+            pace_7d_reset: String::new(),
+            daemons: crate::live_data::CANONICAL_DAEMONS
+                .iter()
+                .map(|(_, display)| DaemonHealthRow {
+                    name: (*display).to_owned(),
+                    online: false,
+                    cpu_pct: 0.0,
+                    mem_mb: 0,
+                })
+                .collect(),
         }
     }
 }
@@ -266,6 +305,10 @@ pub struct MonitorWireState {
     wire_paused: bool,
     selected_seq: Option<u64>,
     replay_seq: Option<u64>,
+    live_mode: bool,
+    active_pty_session: Option<String>,
+    active_pty_fd: Option<i32>,
+    shm_attached: bool,
     pub reduce_motion: bool,
 }
 
@@ -287,6 +330,10 @@ impl MonitorWireState {
             wire_paused: false,
             selected_seq: None,
             replay_seq: None,
+            live_mode: false,
+            active_pty_session: None,
+            active_pty_fd: None,
+            shm_attached: false,
             reduce_motion: false,
         };
         state.record_wire_frame(
@@ -362,6 +409,51 @@ impl MonitorWireState {
             json!({ "transport": "SCM_RIGHTS 4KiB shm", "encrypt": false, "storage": "0600-sqlite" }),
         );
         state
+    }
+
+    /// Creates a truthful live Monitor / Wire Inspector state (`OwO-Workshop/owo-core-v2#95`):
+    /// starts with ZERO synthetic wire frames, ZERO fabricated daemon/agent metrics, and real
+    /// live PTY fd / SHM attachment status.
+    #[must_use]
+    pub fn new_live() -> Self {
+        Self {
+            mode: MonitorOverlay::Closed,
+            snapshot: MonitorSnapshot::empty_live(),
+            wire_frames: Vec::new(),
+            next_seq: 1,
+            wire_filter: String::new(),
+            wire_paused: false,
+            selected_seq: None,
+            replay_seq: None,
+            live_mode: true,
+            active_pty_session: None,
+            active_pty_fd: None,
+            shm_attached: false,
+            reduce_motion: false,
+        }
+    }
+
+    /// Updates the live SCM_RIGHTS footer strip with the real active PTY session/fd and SHM state.
+    pub fn set_live_scm_info(
+        &mut self,
+        session_id: Option<String>,
+        pty_fd: Option<i32>,
+        shm_attached: bool,
+    ) {
+        self.active_pty_session = session_id;
+        self.active_pty_fd = pty_fd;
+        self.shm_attached = shm_attached;
+    }
+
+    /// Updates only the active PTY session and file descriptor without clobbering SHM state.
+    pub fn set_live_pty_info(&mut self, session_id: Option<String>, pty_fd: Option<i32>) {
+        self.active_pty_session = session_id;
+        self.active_pty_fd = pty_fd;
+    }
+
+    /// Updates only the live Buddy SHM attachment flag without clobbering PTY fd info.
+    pub fn set_live_shm_attached(&mut self, attached: bool) {
+        self.shm_attached = attached;
     }
 
     /// Variant `#16` invariant: Monitor and Wire views are strictly tab-less (ZERO tab bar).
@@ -885,56 +977,76 @@ impl MonitorWireState {
             &format!("CPU {avg_cpu}% | {} CORES", self.snapshot.cpu_cores.len()),
         );
 
-        // 8 distinct per-core vertical bar boxes C0..C7 (28px track, flush green fill)
+        // Per-core vertical bar boxes C0..CN (up to 16 cores on Apple Silicon; 28px track)
         let cores_x = bx + 10.0;
         let cores_w = (bw - 20.0).max(24.0);
-        let n = self.snapshot.cpu_cores.len().clamp(1, 8);
-        let gap = 6.0_f64.min(cores_w * 0.025);
-        let bar_w = ((cores_w - gap * (n as f64 - 1.0)) / (n as f64)).max(4.0);
         let track_h = 28.0;
         let track_fill = subtle_track_bg(sink.theme);
-        for (idx, &pct) in self.snapshot.cpu_cores.iter().take(8).enumerate() {
-            let cx = cores_x + (idx as f64) * (bar_w + gap);
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_modal_core_track_{idx}"),
-                    "decoration",
-                    cx,
-                    content_y,
-                    bar_w,
-                    track_h,
-                    track_fill,
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_MODAL),
-            );
-            let frac = f64::from(pct.min(100)) / 100.0;
-            let fh = ((track_h - 2.0) * frac).max(2.0);
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_modal_core_fill_{idx}"),
-                    "decoration",
-                    cx + 1.0,
-                    content_y + track_h - 1.0 - fh,
-                    (bar_w - 2.0).max(2.0),
-                    fh,
-                    if pct >= 75 { t.warn } else { t.ok },
-                )
-                .with_z_layer(Z_MODAL),
-            );
+        if self.snapshot.cpu_cores.is_empty() {
             sink.scene.push_text(SceneText {
-                id: format!("monitor_modal_core_lbl_{idx}"),
-                x: cx,
-                y: content_y + track_h + 2.0,
-                width: bar_w,
-                height: 14.0,
-                text: format!("C{idx}"),
-                font_size: 9.0,
+                id: "monitor_modal_cores_empty".into(),
+                x: cores_x,
+                y: content_y + 6.0,
+                width: cores_w,
+                height: 16.0,
+                text: "Sampling per-core CPU telemetry...".into(),
+                font_size: 9.5,
                 bold: false,
                 color: t.muted,
-                align: TextAlign::Center,
+                align: TextAlign::Left,
                 z_layer: Z_MODAL,
             });
+        } else {
+            let n = self.snapshot.cpu_cores.len().clamp(1, 16);
+            let gap = if n > 8 {
+                4.0
+            } else {
+                6.0_f64.min(cores_w * 0.025)
+            };
+            let bar_w = ((cores_w - gap * (n as f64 - 1.0)) / (n as f64)).max(4.0);
+            for (idx, &pct) in self.snapshot.cpu_cores.iter().take(16).enumerate() {
+                let cx = cores_x + (idx as f64) * (bar_w + gap);
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_modal_core_track_{idx}"),
+                        "decoration",
+                        cx,
+                        content_y,
+                        bar_w,
+                        track_h,
+                        track_fill,
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                let frac = f64::from(pct.min(100)) / 100.0;
+                let fh = ((track_h - 2.0) * frac).max(2.0);
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_modal_core_fill_{idx}"),
+                        "decoration",
+                        cx + 1.0,
+                        content_y + track_h - 1.0 - fh,
+                        (bar_w - 2.0).max(2.0),
+                        fh,
+                        if pct >= 75 { t.warn } else { t.ok },
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_core_lbl_{idx}"),
+                    x: cx,
+                    y: content_y + track_h + 2.0,
+                    width: bar_w,
+                    height: 14.0,
+                    text: format!("C{idx}"),
+                    font_size: if n > 8 { 8.0 } else { 9.0 },
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+            }
         }
 
         // Stacked RAM bar (Active orange + Wired amber + Cached green) + compact legend
@@ -1064,12 +1176,13 @@ impl MonitorWireState {
         // Side-by-side External SSD (left, green) and System SSD (right, orange)
         let ssd_y = legend_y + 20.0;
         let half_w = ((cores_w - 12.0) * 0.5).max(24.0);
-        let ext_frac = if self.snapshot.ext_ssd_total_tb > 0.0 {
+        let has_ext = self.snapshot.ext_ssd_total_tb > 0.0;
+        let ext_frac = if has_ext {
             (f64::from(self.snapshot.ext_ssd_used_gb)
                 / (f64::from(self.snapshot.ext_ssd_total_tb) * 1000.0))
                 .clamp(0.0, 1.0)
         } else {
-            0.34
+            0.0
         };
         let sys_frac = if self.snapshot.sys_ssd_total_gb > 0.0 {
             (f64::from(self.snapshot.sys_ssd_used_gb) / f64::from(self.snapshot.sys_ssd_total_gb))
@@ -1077,16 +1190,22 @@ impl MonitorWireState {
         } else {
             f64::from(self.snapshot.ssd_used_pct.min(100)) / 100.0
         };
+        let ext_title = self
+            .snapshot
+            .ext_ssd_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("External SSD");
+        let ext_val = if has_ext {
+            format!(
+                "{:.0} GB / {:.1} TB",
+                self.snapshot.ext_ssd_used_gb, self.snapshot.ext_ssd_total_tb
+            )
+        } else {
+            "None mounted".to_owned()
+        };
         let ssd_specs = [
-            (
-                "External SSD",
-                format!(
-                    "{:.0} GB / {:.1} TB",
-                    self.snapshot.ext_ssd_used_gb, self.snapshot.ext_ssd_total_tb
-                ),
-                ext_frac,
-                t.ok,
-            ),
+            (ext_title, ext_val, ext_frac, t.ok),
             (
                 "System SSD",
                 format!(
@@ -1137,18 +1256,25 @@ impl MonitorWireState {
                 )
                 .with_z_layer(Z_MODAL),
             );
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_ssd_fill_{si}"),
-                    "decoration",
-                    sx,
-                    ssd_y + 16.0,
-                    (half_w * frac.clamp(0.0, 1.0)).max(2.0),
-                    7.0,
-                    *col,
-                )
-                .with_z_layer(Z_MODAL),
-            );
+            let fill_w = if *frac <= 0.0 {
+                0.0
+            } else {
+                (half_w * frac.clamp(0.0, 1.0)).max(2.0)
+            };
+            if fill_w > 0.0 {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_ssd_fill_{si}"),
+                        "decoration",
+                        sx,
+                        ssd_y + 16.0,
+                        fill_w,
+                        7.0,
+                        *col,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+            }
         }
         cy + comp_h + 10.0
     }
@@ -1162,6 +1288,48 @@ impl MonitorWireState {
         sink: &mut ModalSink<'_>,
     ) -> f64 {
         let t = &sink.theme.tokens;
+        if !self.snapshot.has_agent_telemetry {
+            let empty_h = 46.0;
+            if cy + empty_h > max_y {
+                return cy;
+            }
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    "monitor_pace_sec",
+                    "decoration",
+                    bx,
+                    cy,
+                    bw,
+                    empty_h,
+                    t.panel_2,
+                )
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_MODAL),
+            );
+            let content_y = append_modal_section_header(
+                sink,
+                "monitor_pace",
+                bx + 10.0,
+                cy + 7.0,
+                (bw - 20.0).max(24.0),
+                "AGENT CONTEXT & PACE",
+                "NONE",
+            );
+            sink.scene.push_text(SceneText {
+                id: "monitor_pace_empty".into(),
+                x: bx + 10.0,
+                y: content_y,
+                width: (bw - 20.0).max(24.0),
+                height: 14.0,
+                text: "No active agent telemetry (omitted per Pillar 6)".into(),
+                font_size: 9.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            return cy + empty_h + 10.0;
+        }
         let pace_h = 84.0;
         if cy + pace_h > max_y {
             return cy;
@@ -1367,7 +1535,7 @@ impl MonitorWireState {
                 y: row_y + 3.0,
                 width: state_w,
                 height: 16.0,
-                text: if daemon.online { "online" } else { "exited" }.to_owned(),
+                text: if daemon.online { "online" } else { "offline" }.to_owned(),
                 font_size: 9.5,
                 bold: false,
                 color: if daemon.online { t.ok } else { t.muted },
@@ -1496,7 +1664,11 @@ impl MonitorWireState {
         let toolbar_h = 28.0;
         let spark_w = (bw * 0.27).clamp(40.0, 168.0);
         let btn_w = ((bw - spark_w) * 0.16).clamp(36.0, 68.0);
-        let filter_w = (bw - spark_w - btn_w * 2.0 - 20.0).max(24.0);
+        let filter_w = if self.live_mode {
+            (bw - spark_w - btn_w - 14.0).max(24.0)
+        } else {
+            (bw - spark_w - btn_w * 2.0 - 20.0).max(24.0)
+        };
 
         let filter_quad = SceneQuad::new(
             "wire_filter_input",
@@ -1542,14 +1714,16 @@ impl MonitorWireState {
             if self.wire_paused { "Resume" } else { "Pause" },
             self.wire_paused,
         );
-        let add_x = pause_x + btn_w + 6.0;
-        push_wire_button(
-            sink,
-            "wire_add_frame",
-            [add_x, bar_y, btn_w, toolbar_h],
-            "+ Frame",
-            false,
-        );
+        if !self.live_mode {
+            let add_x = pause_x + btn_w + 6.0;
+            push_wire_button(
+                sink,
+                "wire_add_frame",
+                [add_x, bar_y, btn_w, toolbar_h],
+                "+ Frame",
+                false,
+            );
+        }
 
         let spark_x = bx + bw - spark_w;
         sink.scene.push_quad(
@@ -1664,6 +1838,22 @@ impl MonitorWireState {
 
         let filtered = self.filtered_frames();
         let mut row_y = cy + 21.0;
+        if filtered.is_empty() {
+            sink.scene.push_text(SceneText {
+                id: "wire_list_empty".into(),
+                x: bx + 8.0,
+                y: row_y + 4.0,
+                width: (bw - 16.0).max(24.0),
+                height: 16.0,
+                text: "Waiting for live owod.sock frames...".into(),
+                font_size: 9.5,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            return cy + list_h + 7.0;
+        }
         let strip_bg = wire_row_strip_bg(sink.theme);
         for frame in filtered.iter().rev().take(6) {
             if row_y + 20.0 > cy + list_h - 4.0 {
@@ -1860,12 +2050,41 @@ impl MonitorWireState {
         }
         let card_w = ((bw - 8.0) * 0.5).max(40.0);
         let pill_w = (card_w * 0.37).clamp(48.0, 108.0);
-        let scm_cards = [
-            ("SCM_RIGHTS vt100 socketpair", "<0.3ms · fd=14"),
-            ("SCM_RIGHTS rms 4KiB shm", "zero-copy · fd=19"),
-        ];
-        for (si, (title, pill)) in scm_cards.iter().enumerate() {
+        let scm_cards: [(String, String, bool); 2] = if self.live_mode {
+            let pty_title = match self.active_pty_session.as_deref() {
+                Some(sid) if !sid.is_empty() => format!("PTY socketpair · {sid}"),
+                _ => "PTY socketpair".to_owned(),
+            };
+            let (pty_pill, pty_ok) = match self.active_pty_fd {
+                Some(fd) => (format!("live · fd={fd}"), true),
+                None => ("detached".to_owned(), false),
+            };
+            let (shm_pill, shm_ok) = if self.shm_attached {
+                ("attached".to_owned(), true)
+            } else {
+                ("idle".to_owned(), false)
+            };
+            [
+                (pty_title, pty_pill, pty_ok),
+                ("Buddy slot SHM".to_owned(), shm_pill, shm_ok),
+            ]
+        } else {
+            [
+                (
+                    "SCM_RIGHTS vt100 socketpair".to_owned(),
+                    "<0.3ms · fd=14".to_owned(),
+                    true,
+                ),
+                (
+                    "SCM_RIGHTS rms 4KiB shm".to_owned(),
+                    "zero-copy · fd=19".to_owned(),
+                    true,
+                ),
+            ]
+        };
+        for (si, (title, pill, is_ok)) in scm_cards.iter().enumerate() {
             let sx = bx + (si as f64) * (card_w + 8.0);
+            let pill_col = if *is_ok { t.ok } else { t.muted };
             sink.scene.push_quad(
                 SceneQuad::new(
                     format!("wire_scm_card_{si}"),
@@ -1885,7 +2104,7 @@ impl MonitorWireState {
                 y: cy + 6.0,
                 width: (card_w - pill_w - 18.0).max(20.0),
                 height: 18.0,
-                text: (*title).to_owned(),
+                text: title.clone(),
                 font_size: 9.5,
                 bold: true,
                 color: t.text,
@@ -1902,7 +2121,7 @@ impl MonitorWireState {
                     18.0,
                     pill_bg(sink.theme),
                 )
-                .with_border(t.ok, 1.0)
+                .with_border(pill_col, 1.0)
                 .with_z_layer(Z_MODAL),
             );
             sink.scene.push_text(SceneText {
@@ -1911,10 +2130,10 @@ impl MonitorWireState {
                 y: cy + 6.0,
                 width: (pill_w - 4.0).max(12.0),
                 height: 18.0,
-                text: (*pill).to_owned(),
+                text: pill.clone(),
                 font_size: 8.5,
                 bold: false,
-                color: t.ok,
+                color: pill_col,
                 align: TextAlign::Center,
                 z_layer: Z_MODAL,
             });

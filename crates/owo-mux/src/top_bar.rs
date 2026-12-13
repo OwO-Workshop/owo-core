@@ -123,6 +123,7 @@ pub struct TopBarState {
     pub palette_popover_open: bool,
     pub active_auth_provider_id: String,
     pub auth_providers: Vec<AuthProviderSummary>,
+    pub auth_online: bool,
     pub pending_handoff: Option<PendingHandoff>,
     pub auth_focused_idx: Option<usize>,
     pub palette_focused_idx: Option<usize>,
@@ -211,9 +212,45 @@ impl TopBarState {
                     enabled: true,
                 },
             ],
+            auth_online: true,
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
+        }
+    }
+
+    /// Creates a truthful empty live top bar (`OwO-Workshop/owo-core-v2#95`) with zero fake
+    /// AWS/GH/TS/Claude providers until `owo-authd` reports real configured profiles.
+    #[must_use]
+    pub fn empty_live() -> Self {
+        Self {
+            auth_popover_open: false,
+            palette_popover_open: false,
+            active_auth_provider_id: String::new(),
+            auth_providers: Vec::new(),
+            auth_online: false,
+            pending_handoff: None,
+            auth_focused_idx: None,
+            palette_focused_idx: None,
+        }
+    }
+
+    /// Replaces the live fleet auth provider list from `owo-authd` `auth.list`.
+    pub fn apply_live_auth_providers(&mut self, providers: Vec<AuthProviderSummary>, online: bool) {
+        self.auth_online = online;
+        self.auth_providers = providers;
+        if !self
+            .auth_providers
+            .iter()
+            .any(|p| p.id == self.active_auth_provider_id)
+        {
+            self.active_auth_provider_id = self
+                .auth_providers
+                .iter()
+                .find(|p| p.enabled && p.status != AuthProviderStatus::Fresh)
+                .or_else(|| self.auth_providers.iter().find(|p| p.enabled))
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -1067,6 +1104,11 @@ impl TopBarState {
             );
         }
         if auth_w >= 82.0 {
+            let count_txt = if total == 0 {
+                "ok".to_owned()
+            } else {
+                format!("{fresh}/{total}")
+            };
             push_text(
                 scene,
                 "top_bar_auth_count",
@@ -1076,7 +1118,7 @@ impl TopBarState {
                     (auth_w - 66.0).max(14.0),
                     14.0,
                 ),
-                format!("{fresh}/{total}"),
+                count_txt,
                 9.5,
                 false,
                 t.muted,
@@ -1475,12 +1517,17 @@ impl TopBarState {
         let lx = pop_x + 10.0;
         let (fresh, total) = self.fresh_auth_counts();
 
-        // Header: "FLEET AUTH · 5/6 FRESH" + right `⌘U` keycap badge with PxIcon::Cmd
+        // Header: "FLEET AUTH · 5/6 FRESH" or truthful empty header when unconfigured
+        let auth_hdr_title = if total == 0 {
+            "FLEET AUTH · NO AUTH CONFIGURED".to_owned()
+        } else {
+            format!("FLEET AUTH · {fresh}/{total} FRESH")
+        };
         push_text(
             scene,
             "auth_popover_title",
             Rect::new(lx, cy + 2.0, (inner_w - 40.0).max(20.0), 16.0),
-            format!("FLEET AUTH · {fresh}/{total} FRESH"),
+            auth_hdr_title,
             10.0,
             true,
             t.muted,
@@ -2014,6 +2061,34 @@ impl TopBarState {
                     );
                 }
             }
+        } else if cy + 36.0 <= body_limit_y {
+            push_text(
+                scene,
+                "auth_popover_empty_title",
+                Rect::new(lx, cy + 2.0, inner_w, 16.0),
+                "No auth configured",
+                10.5,
+                true,
+                t.text,
+                TextAlign::Left,
+                Z_POPOVER,
+            );
+            let sub = if self.auth_online {
+                "Configure fleet profiles via owo auth or Settings."
+            } else {
+                "owo-authd offline — start owo-authd to manage fleet auth."
+            };
+            push_text(
+                scene,
+                "auth_popover_empty_sub",
+                Rect::new(lx, cy + 20.0, inner_w, 14.0),
+                sub,
+                9.5,
+                false,
+                t.muted,
+                TextAlign::Left,
+                Z_POPOVER,
+            );
         }
 
         // Bottom 3 action buttons (`Re-Login` amber filled, `Simulate Expired`, `Configure...`)

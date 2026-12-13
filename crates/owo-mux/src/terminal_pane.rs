@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 use owo_ctl::LayoutRect;
@@ -867,6 +868,54 @@ impl PtyStreamTerminal {
         })
     }
 
+    /// Creates a completely blank `80x24` terminal pane for live mode (`OwO-Workshop/owo-core-v2#95`)
+    /// with zero seeded demo lines, streaming 100% real `owo-ptyd` bytes once attached.
+    #[must_use]
+    pub fn default_empty_80x24(session_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
+        Self {
+            session_name: session_id.clone(),
+            session_id,
+            screen: Vt100Screen::default_80x24(),
+            stream: None,
+            link_state: SessionLinkState::Connected,
+            composer_draft: String::new(),
+            composer_cursor: 0,
+            composer_focused: false,
+            composer_history: Vec::new(),
+            composer_history_idx: None,
+            composer_stashed_draft: None,
+            last_resize: None,
+            telemetry: TelemetryStripData::default(),
+            show_agent_gauges: false,
+        }
+    }
+
+    /// Creates a completely blank `cols x rows` terminal pane for live mode with zero seeded lines.
+    pub fn new_empty(
+        session_id: impl Into<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, TerminalError> {
+        let session_id = session_id.into();
+        Ok(Self {
+            session_name: session_id.clone(),
+            session_id,
+            screen: Vt100Screen::new(cols, rows)?,
+            stream: None,
+            link_state: SessionLinkState::Connected,
+            composer_draft: String::new(),
+            composer_cursor: 0,
+            composer_focused: false,
+            composer_history: Vec::new(),
+            composer_history_idx: None,
+            composer_stashed_draft: None,
+            last_resize: None,
+            telemetry: TelemetryStripData::default(),
+            show_agent_gauges: false,
+        })
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
@@ -912,6 +961,12 @@ impl PtyStreamTerminal {
     #[must_use]
     pub fn is_attached(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Returns the raw Unix file descriptor of the attached PTY `socketpair`, if any.
+    #[must_use]
+    pub fn attached_fd(&self) -> Option<i32> {
+        self.stream.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     #[must_use]
