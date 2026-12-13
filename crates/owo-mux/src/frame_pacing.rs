@@ -414,10 +414,10 @@ impl FramePacer {
     }
 }
 
-/// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#102`).
+/// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#103`).
 ///
-/// - Minigames and active fast animations target full `display_hz` (60–120 Hz).
-/// - Visible Fun mode without `Reduce Motion` runs at a smooth `60 Hz` ambient cadence.
+/// - Minigames, fast animations, and visible Fun mode without `Reduce Motion` target full
+///   `display_hz` (60–120 Hz ProMotion) on the Metal GPU renderer.
 /// - Blinking status pips without `Reduce Motion` wake at `2 Hz`.
 /// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 FPS` `Idle`).
 #[must_use]
@@ -443,7 +443,7 @@ pub const fn compute_frame_demand(
         }
     } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
         ActivityDemand::AmbientAnimation {
-            desired_hz: STANDARD_REFRESH_HZ,
+            desired_hz: clamped_hz,
         }
     } else if !reduce_motion && has_blinking_pip {
         ActivityDemand::InteractiveStream { desired_hz: 2 }
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn compute_frame_demand_keeps_fun_ambient_smooth_and_preserves_boring_and_occlusion_idle() {
-        // Fun ambient without Reduce Motion stays smooth at 60 Hz (never 6 Hz crawl).
+        // Fun ambient without Reduce Motion scales up to full display refresh (60 Hz or 120 Hz ProMotion).
         let fun_ambient_60 =
             compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false);
         assert_eq!(
@@ -479,7 +479,7 @@ mod tests {
             compute_frame_demand(DisplayMode::Fun, 120, false, false, false, false, false);
         assert_eq!(
             fun_ambient_120,
-            ActivityDemand::AmbientAnimation { desired_hz: 60 }
+            ActivityDemand::AmbientAnimation { desired_hz: 120 }
         );
 
         // Fast motion and minigames scale up to display refresh (60 Hz or 120 Hz ProMotion).
@@ -518,12 +518,12 @@ mod tests {
             ActivityDemand::DiscreteDirty
         );
 
-        // End-to-end with FramePacer: ProMotion 120 Hz active, 60 Hz Fun ambient, 0 FPS occluded.
+        // End-to-end with FramePacer: ProMotion 120 Hz active for Fun ambient, 0 FPS occluded.
         let mut pacer = FramePacer::new(120, false);
         assert_eq!(pacer.display_max_hz(), 120);
         assert!(matches!(
             pacer.poll_frame(1_000_000, fun_ambient_120),
-            FrameAction::RenderNow { target_hz: 60, .. }
+            FrameAction::RenderNow { target_hz: 120, .. }
         ));
         pacer.set_display_max_hz(60);
         assert_eq!(pacer.display_max_hz(), 60);
