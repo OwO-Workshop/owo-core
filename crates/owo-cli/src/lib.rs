@@ -35,7 +35,7 @@ use serde_json::{json, Map, Value};
 
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::{is_third_party_plugin, McpServer};
-use crate::rpc_client::{parse_cli_arguments, validate_plugin_id, RpcClient, RpcError};
+use crate::rpc_client::{parse_service_call_arguments, validate_plugin_id, RpcClient, RpcError};
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
 pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
@@ -866,7 +866,7 @@ fn run_dynamic_service_call<W: Write>(
             "invalid service_id '{service}'"
         )));
     }
-    let arguments = parse_cli_arguments(args)?;
+    let arguments = parse_service_call_arguments(service, action, args)?;
     let mut rpc = RpcClient::connect_default()?;
     let result = rpc.dispatch_dynamic(service, action, arguments, None)?;
     write_pretty_json(stdout, &Value::Object(result))?;

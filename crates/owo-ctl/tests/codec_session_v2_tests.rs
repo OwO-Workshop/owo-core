@@ -106,7 +106,7 @@ fn sample_hello(features: Vec<String>, required_features: Vec<String>) -> HelloP
 
 fn sample_snapshot() -> HelloSnapshot {
     HelloSnapshot {
-        theme_preset: ThemePreset::OwoBrass,
+        theme_preset: Some(ThemePreset::OwoBrass),
         config_rev: 7,
     }
 }
@@ -396,7 +396,7 @@ fn handshake_features_intersection_rogue_server_and_scm_rights_local_only_gate()
         Some(ErrorCode::UnsupportedTransport)
     );
 
-    // Requiring an unsupported feature fails closed.
+    // Requiring an unsupported feature fails closed with UNSUPPORTED_FEATURE.
     let req_unknown_err = negotiate_features(
         &client_feats,
         &["quantum_cbor".into()],
@@ -405,7 +405,23 @@ fn handshake_features_intersection_rogue_server_and_scm_rights_local_only_gate()
     );
     assert_eq!(
         req_unknown_err.err().map(|e| e.error_code()),
-        Some(ErrorCode::InvalidParams)
+        Some(ErrorCode::UnsupportedFeature)
+    );
+
+    // End-to-end negotiate_hello propagates UNSUPPORTED_FEATURE when required_features is unsupported.
+    let bad_req_hello = sample_hello(
+        vec![FEATURE_INBAND_STREAMS.into()],
+        vec!["quantum_cbor".into()],
+    );
+    let hello_feat_err = negotiate_hello(
+        &ServerConfig::default(),
+        &bad_req_hello,
+        "ses_0123456789abcdef".into(),
+        sample_snapshot(),
+    );
+    assert_eq!(
+        hello_feat_err.err().map(|e| e.error_code()),
+        Some(ErrorCode::UnsupportedFeature)
     );
 
     // negotiate_hello populates features, distinct ephemeral client_id, and hub_epoch.
@@ -1158,7 +1174,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
             .negotiate_stream_open(&fd_req)
             .err()
             .map(|e| e.error_code()),
-        Some(ErrorCode::TooManyInflight)
+        Some(ErrorCode::ResourceExhausted)
     );
     local_srv.release_stream();
     assert_eq!(local_srv.negotiate_stream_open(&fd_req)?, StreamTransport::Fd);
@@ -1187,7 +1203,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     let shm_only = StreamOpenParams {
         transports: vec![StreamTransport::Shm],
         fd_kind: Some(StreamFdKind::Shm),
-        ..fd_req
+        ..fd_req.clone()
     };
     assert_eq!(
         team_enforced_unsigned
@@ -1196,6 +1212,37 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
             .map(|e| e.error_code()),
         Some(ErrorCode::UnsupportedTransport)
     );
+
+    // Reserved/future StreamTransport tokens fail closed when no supported fallback exists,
+    // and cleanly fall back to Inband when paired with a supported transport.
+    for future_transport in [
+        StreamTransport::ShmRing,
+        StreamTransport::MachPort,
+        StreamTransport::Unknown("future_rdma".into()),
+    ] {
+        let future_only = StreamOpenParams {
+            transports: vec![future_transport.clone()],
+            fd_kind: None,
+            ..fd_req.clone()
+        };
+        assert_eq!(
+            remote_srv
+                .negotiate_stream_open(&future_only)
+                .err()
+                .map(|e| e.error_code()),
+            Some(ErrorCode::UnsupportedTransport)
+        );
+        let future_with_fallback = StreamOpenParams {
+            transports: vec![future_transport, StreamTransport::Inband],
+            fd_kind: None,
+            ..fd_req.clone()
+        };
+        assert_eq!(
+            remote_srv.negotiate_stream_open(&future_with_fallback)?,
+            StreamTransport::Inband
+        );
+        remote_srv.release_stream();
+    }
 
     // --- Invariant #3: Canonical no-op config.set ---
     assert!(is_canonical_noop_config_value(

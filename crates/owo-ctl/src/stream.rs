@@ -15,7 +15,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::MAX_FRAME_BYTES;
 use crate::codec::FRAME_HEADER_LEN;
@@ -54,10 +54,12 @@ static SHM_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Negotiable `stream.open` transport modes in `owo-ctl` v2.
 ///
-/// Legacy ambient side-socket transports (`unix_path`, `direct_socket_path`) are intentionally
-/// absent and fail closed with [`ErrorCode::UnsupportedTransport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Reserved/future transports (`shm_ring`, `mach_port`, and forward-tolerant `Unknown(String)`)
+/// deserialize without crashing framing and fail closed during negotiation with
+/// [`ErrorCode::UnsupportedTransport`]. Legacy ambient side-socket transports (`unix_path`,
+/// `direct_socket_path`) are rejected fail-closed with [`ErrorCode::UnsupportedTransport`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StreamTransport {
     /// Out-of-band 1-FD POSIX `SCM_RIGHTS` handoff over `owod.sock`.
     Fd,
@@ -65,21 +67,56 @@ pub enum StreamTransport {
     Shm,
     /// Multiplexed MSB (`bit 31 = 1`) binary frames carried inline on the control stream.
     Inband,
+    /// Reserved future shared-memory ring transport (`v2-master.md` §7.1).
+    ShmRing,
+    /// Reserved future Darwin Mach port transport (`v2-master.md` §7.1).
+    MachPort,
+    /// Forward-tolerant unknown future transport token.
+    Unknown(String),
 }
 
 impl StreamTransport {
     /// Returns the canonical lowercase wire identifier.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Fd => "fd",
             Self::Shm => "shm",
             Self::Inband => "inband",
+            Self::ShmRing => "shm_ring",
+            Self::MachPort => "mach_port",
+            Self::Unknown(raw) => raw.as_str(),
         }
     }
 
+    /// Validates forward-tolerant transport tokens, rejecting legacy ambient side-socket modes
+    /// (`unix_path`, `direct_socket_path`) with [`ErrorCode::UnsupportedTransport`] and malformed
+    /// tokens (empty, `> 64` B, or ASCII control bytes) with [`ErrorCode::InvalidParams`].
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Self::Unknown(raw) = self {
+            if matches!(raw.as_str(), "unix_path" | "direct_socket_path") {
+                return Err(CtlError::stream(
+                    ErrorCode::UnsupportedTransport,
+                    format!("legacy side-socket stream transport '{raw}' is forbidden in v2"),
+                ));
+            }
+            if raw.is_empty() || raw.len() > 64 {
+                return Err(CtlError::InvalidParams(
+                    "unknown StreamTransport value length must be 1..=64 bytes".into(),
+                ));
+            }
+            if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(CtlError::InvalidParams(
+                    "unknown StreamTransport value must not contain control bytes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parses a wire transport string, failing closed with [`ErrorCode::UnsupportedTransport`]
-    /// on legacy (`unix_path`, `direct_socket_path`) or unknown transports.
+    /// on legacy (`unix_path`, `direct_socket_path`), reserved (`shm_ring`, `mach_port`), or
+    /// unknown transports.
     pub fn parse(raw: &str) -> Result<Self, CtlError> {
         match raw {
             "fd" => Ok(Self::Fd),
@@ -90,6 +127,28 @@ impl StreamTransport {
                 format!("unsupported stream transport '{raw}' (allowed: fd, shm, inband)"),
             )),
         }
+    }
+}
+
+impl Serialize for StreamTransport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamTransport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let parsed = match raw.as_str() {
+            "fd" => Self::Fd,
+            "shm" => Self::Shm,
+            "inband" => Self::Inband,
+            "shm_ring" => Self::ShmRing,
+            "mach_port" => Self::MachPort,
+            _ => Self::Unknown(raw),
+        };
+        parsed.validate().map_err(de::Error::custom)?;
+        Ok(parsed)
     }
 }
 

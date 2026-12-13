@@ -528,7 +528,7 @@ fn socket_health_checker_verifies_live_owod_sock_health_get() -> TestResult {
         let mut session = CtlServerSession::new(stream, peer);
         let cfg = ServerConfig::default();
         let snapshot = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         };
         let _ = session
@@ -2015,7 +2015,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
         let mut session = CtlServerSession::new(stream, peer);
         let cfg = ServerConfig::default();
         let snapshot = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         };
         let _ = session
@@ -2393,7 +2393,7 @@ fn cli_replay_from_seq_queries_rpc_kind_and_reduces_params_redacted() -> TestRes
         let mut session = CtlServerSession::new(stream, peer);
         let cfg = ServerConfig::default();
         let snapshot = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 3,
         };
         let _ = session
@@ -2524,7 +2524,7 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
             let mut session = CtlServerSession::new(stream, peer);
             let cfg = ServerConfig::default();
             let snapshot = HelloSnapshot {
-                theme_preset: ThemePreset::OwoBrass,
+                theme_preset: Some(ThemePreset::OwoBrass),
                 config_rev: 1,
             };
             if session

@@ -823,7 +823,7 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
         let mut session = CtlServerSession::new(stream, peer);
         let cfg = ServerConfig::default();
         let snap = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 3,
         };
         let hello = session
@@ -1231,7 +1231,7 @@ fn sim_traits_and_handshake_error_paths() -> TestResult {
         &ServerConfig::default(),
         "ses_aaaaaaaaaaaaaaaa".into(),
         HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 0,
         },
     );
@@ -1271,7 +1271,7 @@ fn sim_traits_and_handshake_error_paths() -> TestResult {
         &old_hello,
         "ses_bbbbbbbbbbbbbbbb".into(),
         HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 0,
         },
     ) {
@@ -1744,7 +1744,7 @@ fn uds_handshake_semver_negotiation_and_legacy_v1_bridge() -> TestResult {
     let listener = CtlUnixListener::bind(&sock_path)?;
 
     let snap = || HelloSnapshot {
-        theme_preset: ThemePreset::OwoBrass,
+        theme_preset: Some(ThemePreset::OwoBrass),
         config_rev: 1,
     };
 
@@ -2159,7 +2159,7 @@ fn adversarial_handshake_frames_fail_closed_without_panic() -> TestResult {
                 &cfg,
                 "ses_5555555555555555".into(),
                 HelloSnapshot {
-                    theme_preset: ThemePreset::OwoBrass,
+                    theme_preset: Some(ThemePreset::OwoBrass),
                     config_rev: 0,
                 },
             )
@@ -2607,7 +2607,7 @@ fn v2_parity_end_to_end_af_unix_rpcs() -> TestResult {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
         let mut sess = CtlServerSession::new(stream, peer);
         let snap = HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
+            theme_preset: Some(ThemePreset::OwoBrass),
             config_rev: 1,
         };
         sess.accept_hello(&ServerConfig::default(), "ses_1234567890abcdef".into(), snap)
@@ -3477,7 +3477,7 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
                 &cfg,
                 "ses_0123456789abcdef".into(),
                 HelloSnapshot {
-                    theme_preset: ThemePreset::OwoBrass,
+                    theme_preset: Some(ThemePreset::OwoBrass),
                     config_rev: 2,
                 },
             )
@@ -3732,7 +3732,7 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
                 &ServerConfig::default(),
                 "ses_1234567890abcdef".into(),
                 HelloSnapshot {
-                    theme_preset: ThemePreset::OwoBrass,
+                    theme_preset: Some(ThemePreset::OwoBrass),
                     config_rev: 1,
                 },
             )

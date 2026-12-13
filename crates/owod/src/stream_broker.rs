@@ -113,7 +113,7 @@ impl StreamBroker {
         let open_for_session = self.active_count_for_session(ctx.session_id);
         if open_for_session >= MAX_OPEN_STREAMS_PER_PEER {
             return Err(CtlError::stream(
-                ErrorCode::TooManyInflight,
+                ErrorCode::ResourceExhausted,
                 format!("open stream quota ({MAX_OPEN_STREAMS_PER_PEER}) exhausted for peer"),
             ));
         }
@@ -134,17 +134,22 @@ impl StreamBroker {
 
         // Enforce `allow_shm` on BOTH `transport: "shm"` and `transport: "fd", fd_kind: "shm"`
         // so unsigned/ad-hoc peers can never bypass Team-ID SHM gating.
-        let selected = params.transports.iter().copied().find(|t| match t {
-            StreamTransport::Fd => {
-                if params.fd_kind == Some(StreamFdKind::Shm) {
-                    allow_shm
-                } else {
-                    allow_scm
+        let selected = params
+            .transports
+            .iter()
+            .find(|t| match t {
+                StreamTransport::Fd => {
+                    if params.fd_kind == Some(StreamFdKind::Shm) {
+                        allow_shm
+                    } else {
+                        allow_scm
+                    }
                 }
-            }
-            StreamTransport::Shm => allow_shm,
-            StreamTransport::Inband => true,
-        });
+                StreamTransport::Shm => allow_shm,
+                StreamTransport::Inband => true,
+                _ => false,
+            })
+            .cloned();
         let Some(transport) = selected else {
             return Err(CtlError::stream(
                 ErrorCode::UnsupportedTransport,
@@ -154,7 +159,7 @@ impl StreamBroker {
             ));
         };
 
-        let (fd_kind, shm_bytes, socketpair, shm_handoff) = match transport {
+        let (fd_kind, shm_bytes, socketpair, shm_handoff) = match &transport {
             StreamTransport::Inband => (None, None, None, None),
             StreamTransport::Fd => {
                 let kind = params.fd_kind.unwrap_or(StreamFdKind::Socket);
@@ -185,12 +190,18 @@ impl StreamBroker {
                     Some((region, fd)),
                 )
             }
+            other => {
+                return Err(CtlError::stream(
+                    ErrorCode::UnsupportedTransport,
+                    format!("unsupported stream transport '{}'", other.as_str()),
+                ));
+            }
         };
 
         let stream_id = self.allocate_stream_id();
         let result = StreamOpenResult {
             stream_id,
-            transport,
+            transport: transport.clone(),
             fd_kind,
             shm_bytes,
             extra: Map::new(),
