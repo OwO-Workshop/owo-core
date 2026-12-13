@@ -10,6 +10,9 @@ use std::sync::LazyLock;
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
+use crate::biome_art::{
+    append_biome_frame_texture, append_space_led_bank, append_space_top_bar_pcb_corners,
+};
 use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
@@ -725,16 +728,21 @@ impl TopBarState {
 
         // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
         // outer outline, TL/BR inset bevels & shadows in Fun; clean 1px border in Boring.
-        let mut bar_quad = SceneQuad::v16_frame(
-            "top_bar",
-            Rect::new(x, y, width, height),
-            t.panel,
-            t.border,
-            is_fun,
-        )
-        .with_z_layer(Z_PANEL);
+        let bar_rect = Rect::new(x, y, width, height);
+        let mut bar_quad = SceneQuad::v16_frame("top_bar", bar_rect, t.panel, t.border, is_fun)
+            .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
+        let is_space_fun = is_fun && theme.palette_id == "space";
+        if is_fun {
+            append_biome_frame_texture(scene, &theme.palette_id, bar_rect, Z_PANEL);
+            if is_space_fun {
+                append_space_top_bar_pcb_corners(scene, bar_rect, Z_PANEL);
+            }
+        }
+        // In Space Fun mode, elevate interactive top-bar controls one sub-layer above the
+        // corner PCB traces so buttons always sit cleanly in front of decorative traces.
+        let ctrl_z = if is_space_fun { Z_PANEL + 1 } else { Z_PANEL };
 
         let item_h = AUTH_PILL_HEIGHT.min(height);
         let item_y = y + ((height - item_h) * 0.5).floor().max(0.0);
@@ -755,7 +763,7 @@ impl TopBarState {
             )
             .with_border(t.border_hi, if is_fun { 2.0 } else { 1.0 })
             .with_radius(pill_radius)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(ctrl_z),
         );
         if is_fun {
             if t.glow.a > 0 {
@@ -769,7 +777,7 @@ impl TopBarState {
                         14.0,
                         t.glow,
                     )
-                    .with_z_layer(Z_PANEL),
+                    .with_z_layer(ctrl_z),
                 );
             }
             push_px_icon(
@@ -778,7 +786,7 @@ impl TopBarState {
                 PxIcon::Brand,
                 Rect::new(brand_x + 7.0, item_y + (item_h - 12.0) * 0.5, 12.0, 12.0),
                 Some(t.accent),
-                Z_PANEL,
+                ctrl_z,
             );
         } else {
             scene.push_quad(
@@ -791,7 +799,7 @@ impl TopBarState {
                     8.0,
                     t.accent,
                 )
-                .with_z_layer(Z_PANEL),
+                .with_z_layer(ctrl_z),
             );
         }
         push_text(
@@ -808,7 +816,7 @@ impl TopBarState {
             true,
             t.text,
             TextAlign::Left,
-            Z_PANEL,
+            ctrl_z,
         );
         push_hit(
             hit_rects,
@@ -820,8 +828,24 @@ impl TopBarState {
             item_h,
         );
 
+        // Space biome inline 4-LED telemetry bank between OwO MUX and ! Auth 5/6
+        let mut auth_x = brand_x + brand_w + 8.0;
+        if is_space_fun && width >= 460.0 {
+            let led_x = auth_x;
+            let led_y = item_y + ((item_h - 14.0) * 0.5).floor();
+            append_space_led_bank(
+                scene,
+                "top_bar_space_leds",
+                led_x,
+                led_y,
+                scene.frame_time_ms,
+                false,
+                ctrl_z,
+            );
+            auth_x = led_x + 49.0 + 8.0;
+        }
+
         // Item 2: Quiet Auth tile (`top_bar_auth`, 26px tall, 1px border over rgba(0,0,0,0.30) in Fun)
-        let auth_x = brand_x + brand_w + 8.0;
         let auth_w = AUTH_TILE_WIDTH.min((x + width - pad_x - auth_x).max(0.0));
         let auth_status = self.auth_summary_status();
         let lamp_color = auth_status.lamp_color(theme);
@@ -848,7 +872,7 @@ impl TopBarState {
             )
             .with_border(auth_border, 1.0)
             .with_radius(pill_radius)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(ctrl_z),
         );
         if auth_w >= 20.0 {
             let lamp_y = item_y + (item_h - 7.0) * 0.5;
@@ -863,7 +887,7 @@ impl TopBarState {
                         11.0,
                         with_alpha(lamp_color, 64),
                     )
-                    .with_z_layer(Z_PANEL),
+                    .with_z_layer(ctrl_z),
                 );
             }
             scene.push_quad(
@@ -877,7 +901,7 @@ impl TopBarState {
                     lamp_color,
                 )
                 .with_radius(if is_fun { 0.0 } else { 3.5 })
-                .with_z_layer(Z_PANEL),
+                .with_z_layer(ctrl_z),
             );
         }
         if auth_w >= 34.0 {
@@ -890,7 +914,7 @@ impl TopBarState {
                 true,
                 lamp_color,
                 TextAlign::Center,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         if auth_w >= 64.0 {
@@ -907,7 +931,7 @@ impl TopBarState {
                     t.text
                 },
                 TextAlign::Left,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         if auth_w >= 82.0 {
@@ -925,7 +949,7 @@ impl TopBarState {
                 false,
                 t.muted,
                 TextAlign::Right,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         push_hit(
@@ -978,7 +1002,7 @@ impl TopBarState {
                 step_bg,
             )
             .with_border(t.border, 2.0)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(ctrl_z),
         );
         if is_fun {
             push_px_icon(
@@ -987,7 +1011,7 @@ impl TopBarState {
                 PxIcon::ChevronLeft,
                 Rect::new(prev_x + 7.5, item_y + (item_h - 9.0) * 0.5, 9.0, 9.0),
                 Some(t.muted),
-                Z_PANEL,
+                ctrl_z,
             );
         } else {
             push_text(
@@ -1004,7 +1028,7 @@ impl TopBarState {
                 true,
                 t.muted,
                 TextAlign::Center,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         push_hit(
@@ -1029,7 +1053,7 @@ impl TopBarState {
                 t.panel_2,
             )
             .with_border(t.accent, 2.0)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(ctrl_z),
         );
         let label_offset_x = if is_fun {
             push_px_icon(
@@ -1038,7 +1062,7 @@ impl TopBarState {
                 PxIcon::for_biome(&theme.palette_id),
                 Rect::new(picker_x + 8.0, item_y + (item_h - 12.0) * 0.5, 12.0, 12.0),
                 None,
-                Z_PANEL,
+                ctrl_z,
             );
             25.0
         } else {
@@ -1053,7 +1077,7 @@ impl TopBarState {
                     t.swatch,
                 )
                 .with_border(ColorRgba::rgba(255, 255, 255, 102), 1.0)
-                .with_z_layer(Z_PANEL),
+                .with_z_layer(ctrl_z),
             );
             23.0
         };
@@ -1071,7 +1095,7 @@ impl TopBarState {
             true,
             t.text,
             TextAlign::Left,
-            Z_PANEL,
+            ctrl_z,
         );
         if is_fun {
             push_px_icon(
@@ -1085,7 +1109,7 @@ impl TopBarState {
                     8.0,
                 ),
                 Some(t.muted),
-                Z_PANEL,
+                ctrl_z,
             );
         } else {
             push_text(
@@ -1102,7 +1126,7 @@ impl TopBarState {
                 true,
                 t.muted,
                 TextAlign::Center,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         push_hit(
@@ -1127,7 +1151,7 @@ impl TopBarState {
                 step_bg,
             )
             .with_border(t.border, 2.0)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(ctrl_z),
         );
         if is_fun {
             push_px_icon(
@@ -1136,7 +1160,7 @@ impl TopBarState {
                 PxIcon::ChevronRight,
                 Rect::new(next_x + 7.5, item_y + (item_h - 9.0) * 0.5, 9.0, 9.0),
                 Some(t.muted),
-                Z_PANEL,
+                ctrl_z,
             );
         } else {
             push_text(
@@ -1153,7 +1177,7 @@ impl TopBarState {
                 true,
                 t.muted,
                 TextAlign::Center,
-                Z_PANEL,
+                ctrl_z,
             );
         }
         push_hit(
@@ -1293,7 +1317,12 @@ impl TopBarState {
             .min(viewport_h);
 
         let pad_x = 16.0_f64.min((viewport_w * 0.05).max(4.0));
-        let auth_anchor_x = x + pad_x + BRAND_TILE_WIDTH + 8.0;
+        let space_led_shift = if is_fun && theme.palette_id == "space" && viewport_w >= 460.0 {
+            49.0 + 8.0
+        } else {
+            0.0
+        };
+        let auth_anchor_x = x + pad_x + BRAND_TILE_WIDTH + 8.0 + space_led_shift;
         let min_x = x + 8.0_f64.min((viewport_w - pop_w).max(0.0));
         let max_x = (x + viewport_w - pop_w - 8.0).max(x);
         let pop_x = auth_anchor_x.clamp(min_x, max_x);

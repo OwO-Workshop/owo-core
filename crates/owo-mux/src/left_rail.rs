@@ -148,11 +148,16 @@ impl HabitatState {
     }
 
     /// Resolves effective hat for `biome_id`, automatically equipping `BuddyHat::Santa` in
-    /// `"christmas"` when `self.hat` is [`BuddyHat::None`] (matching `07-biome-christmas.png`).
+    /// `"christmas"` and `BuddyHat::Scuba` in `"deep-ocean"` when `self.hat` is [`BuddyHat::None`]
+    /// (matching `07-biome-christmas.png` and `09-biome-deep-ocean.png`).
     #[must_use]
     pub fn effective_hat(&self, biome_id: &str) -> BuddyHat {
-        if self.hat == BuddyHat::None && biome_id == "christmas" {
-            BuddyHat::Santa
+        if self.hat == BuddyHat::None {
+            match biome_id {
+                "christmas" => BuddyHat::Santa,
+                "deep-ocean" => BuddyHat::Scuba,
+                _ => BuddyHat::None,
+            }
         } else {
             self.hat
         }
@@ -3076,6 +3081,8 @@ impl LeftRailState {
                 t.panel_2
             } else if is_fun {
                 ColorRgba::rgba(0, 0, 0, 61)
+            } else if theme.palette_id == "paper-light" {
+                ColorRgba::rgb(0xd8, 0xdd, 0xe7)
             } else {
                 t.surface
             };

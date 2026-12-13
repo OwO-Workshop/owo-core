@@ -447,6 +447,7 @@ impl SettingsViewState {
     }
 
     pub fn select_category(&mut self, category: impl Into<String>) {
+        self.search_query.clear();
         self.active_category = category.into().to_ascii_lowercase();
         self.scroll_offset = 0;
     }
@@ -457,11 +458,13 @@ impl SettingsViewState {
             return;
         }
         if index_1_based == 9 {
+            self.search_query.clear();
             self.active_category = "all".into();
             self.scroll_offset = 0;
             return;
         }
         if let Some(cat) = self.categories.get(index_1_based - 1) {
+            self.search_query.clear();
             self.active_category = cat.id.clone();
             self.scroll_offset = 0;
         }
@@ -1251,20 +1254,52 @@ impl SettingsViewState {
             align: TextAlign::Left,
             z_layer: Z_MODAL,
         });
+        let db_right = mx + modal_w - 14.0;
+        let rev_head = "config_rev: ";
+        let rev_num = format!("#{}", self.config_rev);
+        let rev_tail = format!(" · history: {} snapshots", self.history.len());
+        let tail_w = (rev_tail.chars().count() as f64) * 5.8 + 2.0;
+        let num_w = (rev_num.chars().count() as f64) * 6.0 + 2.0;
+        let head_w = (rev_head.chars().count() as f64) * 5.8 + 2.0;
+        let tail_x = (db_right - tail_w).max(mx + modal_w * 0.48);
+        let num_x = (tail_x - num_w).max(mx + modal_w * 0.44);
+        let head_x = (num_x - head_w).max(mx + modal_w * 0.40);
+        scene.push_text(SceneText {
+            id: "settings_dbbar_head".into(),
+            x: head_x,
+            y: db_y + 4.0,
+            width: head_w,
+            height: 17.0,
+            text: rev_head.into(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Right,
+            z_layer: Z_MODAL,
+        });
         scene.push_text(SceneText {
             id: "settings_dbbar_txt".into(),
-            x: mx + modal_w * 0.52,
+            x: num_x,
             y: db_y + 4.0,
-            width: (modal_w * 0.48 - 14.0).max(20.0),
+            width: num_w,
             height: 17.0,
-            text: format!(
-                "config_rev: #{} · history: {} snapshots",
-                self.config_rev,
-                self.history.len()
-            ),
+            text: rev_num,
             font_size: 9.5,
             bold: true,
             color: t.accent,
+            align: TextAlign::Right,
+            z_layer: Z_MODAL,
+        });
+        scene.push_text(SceneText {
+            id: "settings_dbbar_tail".into(),
+            x: tail_x,
+            y: db_y + 4.0,
+            width: tail_w,
+            height: 17.0,
+            text: rev_tail,
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
             align: TextAlign::Right,
             z_layer: Z_MODAL,
         });
@@ -1691,7 +1726,7 @@ impl SettingsViewState {
         sink.scene.push_quad(row_quad);
 
         let ctrl_reserve = match entry.key.as_str() {
-            "display.palette" => (rect.width * 0.50).clamp(160.0, 268.0),
+            "display.palette" => (rect.width * 0.60).clamp(160.0, 326.0),
             "buddy.brain" => (rect.width * 0.48).clamp(150.0, 240.0),
             "speak.encrypt" => (rect.width * 0.42).clamp(140.0, 210.0),
             "display.biome" => 154.0,
@@ -1783,11 +1818,25 @@ impl SettingsViewState {
             "display.palette" => {
                 let active_pal = entry.current_value.as_str().unwrap_or("slate-dark");
                 let gap = 4.0;
-                let total_w = (ctrl_reserve - 10.0).max(120.0);
-                let btn_w = ((total_w - gap * 3.0) / 4.0).max(28.0);
-                let start_x = (rect.right() - 11.0 - (btn_w * 4.0 + gap * 3.0)).max(rect.x + 11.0);
-                for (pi, (slug, lbl)) in BORING_PALETTE_BUTTONS.iter().enumerate() {
-                    let bx = start_x + (pi as f64) * (btn_w + gap);
+                let natural_widths: Vec<f64> = BORING_PALETTE_BUTTONS
+                    .iter()
+                    .map(|(_, lbl)| ((lbl.len() as f64) * 6.2 + 16.0).ceil())
+                    .collect();
+                let natural_sum: f64 = natural_widths.iter().sum();
+                let total_gaps = gap * ((BORING_PALETTE_BUTTONS.len().saturating_sub(1)) as f64);
+                let avail_btns = (ctrl_reserve - 6.0 - total_gaps).max(112.0);
+                let scale = if natural_sum > avail_btns && natural_sum > 0.0 {
+                    avail_btns / natural_sum
+                } else {
+                    1.0
+                };
+                let widths: Vec<f64> = natural_widths
+                    .iter()
+                    .map(|w| (w * scale).max(28.0))
+                    .collect();
+                let group_w: f64 = widths.iter().sum::<f64>() + total_gaps;
+                let mut bx = (rect.right() - 11.0 - group_w).max(rect.x + 11.0);
+                for ((slug, lbl), btn_w) in BORING_PALETTE_BUTTONS.iter().zip(widths) {
                     push_seg_button(
                         sink,
                         &format!("settings_val_display.palette_{slug}"),
@@ -1795,6 +1844,7 @@ impl SettingsViewState {
                         lbl,
                         active_pal == *slug,
                     );
+                    bx += btn_w + gap;
                 }
             }
             "display.biome" => {

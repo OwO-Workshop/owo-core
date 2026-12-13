@@ -1225,3 +1225,221 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
     assert!(!shell.right_panel().is_open);
     Ok(())
 }
+
+#[test]
+fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> TestResult {
+    use owo_mux::left_rail::HabitatState;
+    use owo_mux::px_icon::BuddyHat;
+    use owo_mux::shell::PtyShellAction;
+
+    // 1. Demo terminal starts sized for default 1440px viewport (~92 cols), never splitting "online".
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    assert!(
+        shell.terminal().screen().cols() >= 90,
+        "seeded demo terminal must fit >=90 cols, got {}",
+        shell.terminal().screen().cols()
+    );
+    let demo_lines = shell.terminal().screen().visible_lines().join("\n");
+    assert!(
+        demo_lines.contains("speak: online"),
+        "speak: online must not wrap mid-word:\n{demo_lines}"
+    );
+
+    // 2. Cmd+B toggles right panel AND immediately resizes active PTY/VT100 columns.
+    let cols_before = shell.terminal().screen().cols();
+    let _ = shell.take_pty_actions();
+    let clock = ManualClock::new(20_000);
+    let _ = shell.inject_batch(&batch(vec![key_tap("b", &["cmd"], 1)]), &clock)?;
+    assert!(!shell.right_panel().is_open);
+    let cols_collapsed = shell.terminal().screen().cols();
+    assert!(
+        cols_collapsed > cols_before + 20,
+        "Cmd+B collapse must expand terminal columns ({cols_before} -> {cols_collapsed})"
+    );
+    let pty_actions = shell.take_pty_actions();
+    assert!(
+        pty_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::ResizeSession { cols, .. } if *cols == cols_collapsed
+        )),
+        "Cmd+B must queue PtyShellAction::ResizeSession for live PTY"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("b", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.terminal().screen().cols(), cols_before);
+
+    // 3. Christmas Santa + Deep Ocean Scuba auto-hats apply both in HabitatState and under live
+    //    WiredHabitatSlotBridge ambient rendering.
+    let hab = HabitatState::default();
+    assert_eq!(hab.effective_hat("christmas"), BuddyHat::Santa);
+    assert_eq!(hab.effective_hat("deep-ocean"), BuddyHat::Scuba);
+    assert_eq!(hab.effective_hat("ancient-temple"), BuddyHat::None);
+
+    let target = SceneRasterTarget::new()?;
+    let mut rt = MuxRuntime::new_demo(
+        ManualClock::new(1_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+    )?;
+    for biome in ["christmas", "deep-ocean"] {
+        let _ = rt.apply_config_map(
+            json!({ "display.mode": "fun", "display.biome": biome })
+                .as_object()
+                .ok_or("obj")?,
+        )?;
+        let (scene, _) = rt.build_scene(1_440, 900, 1.0)?;
+        assert!(
+            scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_hat"),
+            "{biome} under WiredHabitatSlotBridge must still render habitat_buddy_sprite_hat"
+        );
+    }
+
+    // 4. Space top bar renders inline 4-LED bank and elevates controls above corner PCB traces;
+    //    Sakura Shrine renders shoji texture across top bar/left/right/telemetry + gutter petals;
+    //    Christmas garland and 4th of July bunting space out to <= 10 swags.
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "display.biome": "space" })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
+    let (space_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
+    assert!(space_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "top_bar_space_leds"));
+    let pcb_z = space_scene
+        .sprites
+        .iter()
+        .find(|s| s.id == "orn_pcb_top_l")
+        .map(|s| s.z_layer)
+        .ok_or("missing orn_pcb_top_l")?;
+    let brand_z = space_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "top_bar_brand")
+        .map(|q| q.z_layer)
+        .ok_or("missing top_bar_brand")?;
+    assert!(
+        brand_z > pcb_z,
+        "Space top-bar controls ({brand_z}) must render above corner PCB traces ({pcb_z})"
+    );
+
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "display.biome": "sakura-shrine" })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
+    let (sakura_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
+    assert!(sakura_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "orn_sakura_petal_0" && q.z_layer == Z_CHROME_ORNAMENT));
+    let sakura_tex_count = sakura_scene
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("ftex_sakura_"))
+        .count();
+    assert!(
+        sakura_tex_count > 60,
+        "Sakura shoji lattice must cover top bar, left rail, right panel, and telemetry strip"
+    );
+
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "display.biome": "fourth-of-july" })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
+    let (july_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let bunting_swags = july_scene
+        .sprites
+        .iter()
+        .filter(|s| s.id.starts_with("orn_july_bunting_sw_"))
+        .count();
+    assert!(
+        (8..=10).contains(&bunting_swags),
+        "4th of July bunting should space ~10 swags, got {bunting_swags}"
+    );
+
+    // 5. Wire Inspector `wire_replay_track` click AND pointer drag scrub replay_seq deterministically.
+    let _ = shell.inject_batch(
+        &batch(vec![key_tap("m", &["cmd"], 1), key_tap("m", &["cmd"], 1)]),
+        &clock,
+    )?;
+    assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::WireInspector);
+    let (_, wire_rects) = shell.build_scene(1_440, 900, 1.0, 20_000)?;
+    let track = find_rect(&wire_rects, "wire_replay_track").ok_or("missing wire_replay_track")?;
+    let click_left_x = track.x + track.width * 0.1;
+    let click_mid_y = track.y + track.height * 0.5;
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: click_left_x,
+            y: click_mid_y,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        &clock,
+    )?;
+    let seq_after_click = shell
+        .monitor_wire()
+        .replay_seq()
+        .ok_or("clicking left of wire_replay_track must enter replay mode")?;
+    let drag_mid_x = track.x + track.width * 0.55;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: click_left_x,
+                y: click_mid_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: drag_mid_x,
+                y: click_mid_y,
+            },
+            InjectEvent::PointerUp {
+                x: drag_mid_x,
+                y: click_mid_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    let seq_after_drag = shell
+        .monitor_wire()
+        .replay_seq()
+        .ok_or("dragging mid wire_replay_track must keep replay mode")?;
+    assert!(
+        seq_after_drag > seq_after_click,
+        "dragging wire_replay_track right must advance replay_seq ({seq_after_click} -> {seq_after_drag})"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 6. Buddy Customizer keyboard focus ring moves cleanly on ArrowRight across Buddy/Hat/Accessory tabs.
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
+    let (s0, _) = shell.build_scene(1_440, 900, 1.0, 21_000)?;
+    let ring0_x = s0
+        .quads
+        .iter()
+        .find(|q| q.id == "buddy_picker_focus_ring_top")
+        .map(|q| q.x)
+        .ok_or("missing buddy_picker_focus_ring_top")?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 1)]), &clock)?;
+    let (s1, _) = shell.build_scene(1_440, 900, 1.0, 21_050)?;
+    let ring1_x = s1
+        .quads
+        .iter()
+        .find(|q| q.id == "buddy_picker_focus_ring_top")
+        .map(|q| q.x)
+        .ok_or("missing moved buddy_picker_focus_ring_top")?;
+    assert!(
+        (ring1_x - ring0_x).abs() > 10.0,
+        "ArrowRight must visibly move Buddy Customizer keyboard focus ring ({ring0_x} -> {ring1_x})"
+    );
+    Ok(())
+}

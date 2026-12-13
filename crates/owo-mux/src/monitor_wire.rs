@@ -615,6 +615,24 @@ impl MonitorWireState {
         self.selected_seq = Some(clamped);
     }
 
+    /// Scrubs the replay cursor to a normalized fraction in `0.0..=1.0` across recorded frames.
+    pub fn scrub_to_fraction(&mut self, frac: f64) {
+        let Some(first) = self.wire_frames.first().map(|f| f.seq) else {
+            return;
+        };
+        let Some(last) = self.wire_frames.last().map(|f| f.seq) else {
+            return;
+        };
+        let f = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let span = last.saturating_sub(first);
+        let offset = ((span as f64) * f).round().clamp(0.0, span as f64) as u64;
+        self.scrub_to(first.saturating_add(offset));
+    }
+
     pub fn resume_live(&mut self) {
         self.replay_seq = None;
         self.selected_seq = self.wire_frames.last().map(|f| f.seq);
@@ -643,7 +661,12 @@ impl MonitorWireState {
 
         let modal_w = (viewport_w * 0.94).min(680.0).min(viewport_w);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
-        let modal_h = 620.0_f64.min((viewport_h - my - 16.0).max(120.0));
+        let desired_h: f64 = if self.mode == MonitorOverlay::Monitor {
+            578.0
+        } else {
+            620.0
+        };
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(120.0));
         if modal_w < 120.0 || modal_h < 120.0 {
             return;
         }
@@ -1148,7 +1171,7 @@ impl MonitorWireState {
                 "5H PACE",
                 self.snapshot.pace_5h_pct,
                 self.snapshot.pace_5h_reset.as_str(),
-                t.ok,
+                t.warn,
             ),
             (
                 "7D PACE",
@@ -1960,7 +1983,10 @@ impl MonitorWireState {
         .with_border(t.border, 1.0)
         .with_radius(3.0)
         .with_z_layer(Z_MODAL);
-        sink.hit_rects.push(track_quad.to_layout_rect());
+        let mut track_hit = track_quad.to_layout_rect();
+        track_hit.y = ctrl_y + 2.0;
+        track_hit.height = 18.0;
+        sink.hit_rects.push(track_hit);
         sink.scene.push_quad(track_quad);
 
         let span = max_seq.saturating_sub(min_seq).max(1) as f64;

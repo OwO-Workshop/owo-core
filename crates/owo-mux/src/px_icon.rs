@@ -473,10 +473,7 @@ pub fn px_icon_rgba(icon: PxIcon, tint: Option<ColorRgba>) -> (u32, u32, Arc<Vec
     } else {
         Some(tint.unwrap_or(DEFAULT_FG))
     };
-    let key: IconCacheKey = (
-        icon,
-        effective_tint.map(|c| [c.r, c.g, c.b, c.a]),
-    );
+    let key: IconCacheKey = (icon, effective_tint.map(|c| [c.r, c.g, c.b, c.a]));
 
     if let Ok(guard) = icon_cache().read() {
         if let Some(hit) = guard.get(&key) {
@@ -520,9 +517,7 @@ pub fn push_px_icon(
     z_layer: u8,
 ) {
     let (tex_w, tex_h, rgba_pixels) = px_icon_rgba(icon, tint);
-    scene.push_sprite(
-        SceneSprite::new(id, rect, tex_w, tex_h, rgba_pixels).with_z_layer(z_layer),
-    );
+    scene.push_sprite(SceneSprite::new(id, rect, tex_w, tex_h, rgba_pixels).with_z_layer(z_layer));
 }
 
 fn rasterize_px_icon(icon: PxIcon, fg: ColorRgba) -> Arc<Vec<u8>> {
@@ -1012,13 +1007,19 @@ fn draw_hat_body(c: &mut PixelCanvas, hat: BuddyHat, dy: i32) {
     match hat {
         BuddyHat::None | BuddyHat::Auto => {}
         BuddyHat::Santa => {
-            c.rect(5, -1 + dy, 5, 2, rgb(0xdc, 0x26, 0x26));
-            c.rect(4, 1 + dy, 8, 2, rgb(0xef, 0x44, 0x44));
-            c.rect(9, dy, 3, 2, rgb(0xb9, 0x1c, 0x1c));
-            c.rect(12, 1 + dy, 2, 2, rgb(0xf8, 0xfa, 0xfc));
-            c.rect(12, 2 + dy, 2, 1, rgb(0xe2, 0xe8, 0xf0));
-            c.rect(3, 3 + dy, 10, 2, rgb(0xf8, 0xfa, 0xfc));
-            c.rect(3, 4 + dy, 10, 1, rgb(0xcb, 0xd5, 0xe1));
+            // Red cap dome
+            c.rect(4, -1 + dy, 6, 2, rgb(0xdc, 0x26, 0x26));
+            c.rect(3, 1 + dy, 9, 2, rgb(0xef, 0x44, 0x44));
+            // Drooping right-side red tail
+            c.rect(10, dy, 3, 2, rgb(0xb9, 0x1c, 0x1c));
+            c.rect(12, 1 + dy, 2, 3, rgb(0xdc, 0x26, 0x26));
+            c.rect(13, 3 + dy, 2, 2, rgb(0xb9, 0x1c, 0x1c));
+            // Fluffy white brim
+            c.rect(2, 3 + dy, 11, 2, rgb(0xf8, 0xfa, 0xfc));
+            c.rect(2, 4 + dy, 11, 1, rgb(0xcb, 0xd5, 0xe1));
+            // Drooping right-side white pom-pom tail tip
+            c.rect(13, 4 + dy, 3, 3, rgb(0xf8, 0xfa, 0xfc));
+            c.rect(13, 6 + dy, 3, 1, rgb(0xcb, 0xd5, 0xe1));
         }
         BuddyHat::Scuba => {
             c.rect(4, dy, 8, 1, rgb(0x67, 0xe8, 0xf9));
