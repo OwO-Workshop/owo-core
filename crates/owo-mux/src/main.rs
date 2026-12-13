@@ -189,6 +189,7 @@ mod macos_window {
     };
     use owo_mux::runtime_bridge::MuxRuntime;
     use owo_mux::shell::{terminal_grid_for_viewport, RefreshRequest, WindowSurfaceSeam};
+    use owo_mux::text_editor::{format_dropped_payload, resolve_dropped_payload, DroppedPayload};
     use serde_json::Map;
 
     /// Reason the live macOS AppKit window event loop exited.
@@ -1451,6 +1452,9 @@ mod macos_window {
             48 => "Tab".to_owned(),
             51 => "Backspace".to_owned(),
             53 => "Escape".to_owned(),
+            115 => "Home".to_owned(),
+            117 => "Delete".to_owned(),
+            119 => "End".to_owned(),
             123 => "ArrowLeft".to_owned(),
             124 => "ArrowRight".to_owned(),
             125 => "ArrowDown".to_owned(),
@@ -1694,9 +1698,25 @@ mod macos_window {
         })
     }
 
-    fn extract_dragged_file_paths(sender: NonNull<c_void>) -> Vec<String> {
-        let (
-            Ok(sel_pb),
+    fn read_pasteboard_string(pb: NonNull<c_void>, pb_type_name: &str) -> Option<String> {
+        let sel_str = get_sel(c"stringForType:").ok()?;
+        let pb_type = rust_to_nsstring(pb_type_name).ok()?;
+        // SAFETY: Standard AppKit dragging pasteboard string read on main thread.
+        let ns = unsafe {
+            msg_send!(pb, sel_str, (pb_type, NonNull<c_void>) => Option<NonNull<c_void>>)
+        }?;
+        nsstring_to_rust(ns)
+    }
+
+    fn extract_dragged_payload(sender: NonNull<c_void>) -> Option<DroppedPayload> {
+        let sel_pb = get_sel(c"draggingPasteboard").ok()?;
+        // SAFETY: Main-thread AppKit dragging pasteboard access.
+        let pb = unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }?;
+
+        let mut local_files = Vec::new();
+        let mut remote_urls = Vec::new();
+
+        if let (
             Ok(arr_cls),
             Ok(sel_arr_obj),
             Ok(url_cls),
@@ -1705,8 +1725,8 @@ mod macos_window {
             Ok(sel_obj_at),
             Ok(sel_is_file),
             Ok(sel_path),
+            Ok(sel_abs_str),
         ) = (
-            get_sel(c"draggingPasteboard"),
             get_class(c"NSArray"),
             get_sel(c"arrayWithObject:"),
             get_class(c"NSURL"),
@@ -1715,54 +1735,74 @@ mod macos_window {
             get_sel(c"objectAtIndex:"),
             get_sel(c"isFileURL"),
             get_sel(c"path"),
-        )
-        else {
-            return Vec::new();
-        };
-        // SAFETY: Main-thread AppKit dragging pasteboard read for `NSURL` file URLs.
-        let Some(pb) = (unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }) else {
-            return Vec::new();
-        };
-        let Some(classes) = (unsafe {
-            msg_send!(arr_cls, sel_arr_obj, (url_cls, NonNull<c_void>) => Option<NonNull<c_void>>)
-        }) else {
-            return Vec::new();
-        };
-        let Some(objs) = (unsafe {
-            msg_send!(
-                pb,
-                sel_read,
-                (classes, NonNull<c_void>),
-                (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
-            )
-        }) else {
-            return Vec::new();
-        };
-        let count: usize = unsafe { msg_send!(objs, sel_count => usize) };
-        let mut paths = Vec::with_capacity(count);
-        for idx in 0..count {
-            let Some(url) =
-                (unsafe { msg_send!(objs, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>) })
-            else {
-                continue;
-            };
-            let is_file: i8 = unsafe { msg_send!(url, sel_is_file => i8) };
-            if is_file == 0 {
-                continue;
-            }
-            if let Some(ns_path) = unsafe { msg_send!(url, sel_path => Option<NonNull<c_void>>) } {
-                if let Some(path) = nsstring_to_rust(ns_path) {
-                    if !path.is_empty() {
-                        paths.push(path);
+            get_sel(c"absoluteString"),
+        ) {
+            // SAFETY: Main-thread AppKit dragging pasteboard read for `NSURL` objects.
+            if let Some(classes) = unsafe {
+                msg_send!(arr_cls, sel_arr_obj, (url_cls, NonNull<c_void>) => Option<NonNull<c_void>>)
+            } {
+                if let Some(objs) = unsafe {
+                    msg_send!(
+                        pb,
+                        sel_read,
+                        (classes, NonNull<c_void>),
+                        (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
+                    )
+                } {
+                    let count: usize = unsafe { msg_send!(objs, sel_count => usize) };
+                    for idx in 0..count {
+                        let Some(url) = (unsafe {
+                            msg_send!(objs, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
+                        }) else {
+                            continue;
+                        };
+                        let is_file: i8 = unsafe { msg_send!(url, sel_is_file => i8) };
+                        if is_file != 0 {
+                            if let Some(ns_path) =
+                                unsafe { msg_send!(url, sel_path => Option<NonNull<c_void>>) }
+                            {
+                                if let Some(path) = nsstring_to_rust(ns_path) {
+                                    if !path.is_empty() {
+                                        local_files.push(path);
+                                    }
+                                }
+                            }
+                        } else if let Some(ns_abs) =
+                            unsafe { msg_send!(url, sel_abs_str => Option<NonNull<c_void>>) }
+                        {
+                            if let Some(url_str) = nsstring_to_rust(ns_abs) {
+                                if !url_str.is_empty() {
+                                    remote_urls.push(url_str);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        paths
+
+        if local_files.is_empty() && remote_urls.is_empty() {
+            if let Some(url_text) = read_pasteboard_string(pb, "public.url") {
+                if !url_text.trim().is_empty() {
+                    remote_urls.push(url_text);
+                }
+            }
+        }
+
+        let plain_text = if local_files.is_empty() && remote_urls.is_empty() {
+            read_pasteboard_string(pb, "public.utf8-plain-text")
+        } else {
+            None
+        };
+
+        resolve_dropped_payload(local_files, remote_urls, plain_text)
     }
 
     fn update_file_drag_hover(this: NonNull<c_void>, sender: NonNull<c_void>) -> usize {
-        if extract_dragged_file_paths(sender).is_empty() {
+        if extract_dragged_payload(sender)
+            .and_then(|p| format_dropped_payload(&p))
+            .is_none()
+        {
             return NS_DRAG_OPERATION_NONE;
         }
         let pt = convert_dragging_point(this, sender).map(|p| (p.x, p.y));
@@ -1840,23 +1880,24 @@ mod macos_window {
         let Some(sender) = sender else {
             return 0;
         };
-        let paths = extract_dragged_file_paths(sender);
+        let payload =
+            extract_dragged_payload(sender).filter(|p| format_dropped_payload(p).is_some());
         let pt = convert_dragging_point(this, sender).unwrap_or(NSPoint { x: 0.0, y: 0.0 });
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        if paths.is_empty() {
+                        let Some(ref drop_payload) = payload else {
                             if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
                                 let _ = rt.render_window_frame(&mut ui.surface);
                                 ui.dirty = false;
                             }
                             return 0;
-                        }
-                        let _ = rt
-                            .shell_mut()
-                            .handle_dropped_files(&paths, (pt.x, pt.y), w, h);
+                        };
+                        let _ =
+                            rt.shell_mut()
+                                .handle_dropped_payload(drop_payload, (pt.x, pt.y), w, h);
                         if let Err(err) = rt.render_window_frame(&mut ui.surface) {
                             eprintln!("owo-mux file drop render warning: {err}");
                         }
@@ -2438,19 +2479,34 @@ mod macos_window {
                 }
             }
         }
-        if let (Ok(arr_cls), Ok(sel_arr_obj), Ok(sel_reg_drag), Ok(file_url_type)) = (
-            get_class(c"NSArray"),
-            get_sel(c"arrayWithObject:"),
+        if let (
+            Ok(arr_cls),
+            Ok(sel_arr_cap),
+            Ok(sel_add_obj),
+            Ok(sel_reg_drag),
+            Ok(file_url_type),
+            Ok(url_type),
+            Ok(plain_text_type),
+        ) = (
+            get_class(c"NSMutableArray"),
+            get_sel(c"arrayWithCapacity:"),
+            get_sel(c"addObject:"),
             get_sel(c"registerForDraggedTypes:"),
             rust_to_nsstring("public.file-url"),
+            rust_to_nsstring("public.url"),
+            rust_to_nsstring("public.utf8-plain-text"),
         ) {
-            // SAFETY: Registers `OwoMuxView` as a native macOS Finder file-URL drop target.
+            // SAFETY: Registers `OwoMuxView` as a native macOS drop target for local files,
+            // remote URLs (`sftp://`, `ssh://`, etc.), and plain text / remote paths.
             unsafe {
                 if let Some(types_arr) = msg_send!(
                     arr_cls,
-                    sel_arr_obj,
-                    (file_url_type, NonNull<c_void>) => Option<NonNull<c_void>>
+                    sel_arr_cap,
+                    (3usize, usize) => Option<NonNull<c_void>>
                 ) {
+                    msg_send!(types_arr, sel_add_obj, (file_url_type, NonNull<c_void>) => ());
+                    msg_send!(types_arr, sel_add_obj, (url_type, NonNull<c_void>) => ());
+                    msg_send!(types_arr, sel_add_obj, (plain_text_type, NonNull<c_void>) => ());
                     msg_send!(
                         mux_view.as_non_null(),
                         sel_reg_drag,

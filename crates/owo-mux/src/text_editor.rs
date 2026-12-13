@@ -882,6 +882,265 @@ fn is_shell_safe_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'@' | b':' | b'+' | b'-')
 }
 
+/// Normalized payload extracted from a native macOS drag-and-drop operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroppedPayload {
+    /// Local filesystem paths (`public.file-url`), POSIX shell-quoted and space-joined.
+    LocalFiles(Vec<String>),
+    /// Remote URLs (`public.url`: `sftp://...`, `ssh://...`, `https://...`, etc.).
+    RemoteUrls(Vec<String>),
+    /// Plain text or remote/local paths (`public.utf8-plain-text`: `host:/path`, `/path`, or text).
+    PlainText(String),
+}
+
+/// Formatted drag-and-drop text ready to insert into the composer or write to an attached PTY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedDrop {
+    pub text: String,
+    /// `true` for file paths and remote URLs (separates with a leading space in non-empty composer).
+    pub is_path_like: bool,
+    pub item_count: usize,
+}
+
+/// Selects the highest-priority non-empty drag-and-drop payload, strictly preferring local file
+/// URLs over remote URLs and plain text.
+#[must_use]
+pub fn resolve_dropped_payload(
+    local_files: Vec<String>,
+    remote_urls: Vec<String>,
+    plain_text: Option<String>,
+) -> Option<DroppedPayload> {
+    let files: Vec<String> = local_files.into_iter().filter(|p| !p.is_empty()).collect();
+    if !files.is_empty() {
+        return Some(DroppedPayload::LocalFiles(files));
+    }
+
+    let urls: Vec<String> = remote_urls
+        .into_iter()
+        .flat_map(|raw| {
+            sanitize_dropped_text(&raw)
+                .lines()
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !urls.is_empty() {
+        return Some(DroppedPayload::RemoteUrls(urls));
+    }
+
+    plain_text.and_then(|raw| {
+        let sanitized = sanitize_dropped_text(&raw);
+        if sanitized.trim().is_empty() {
+            None
+        } else {
+            Some(DroppedPayload::PlainText(sanitized))
+        }
+    })
+}
+
+/// Formats a [`DroppedPayload`] for clean insertion into the composer or active PTY.
+#[must_use]
+pub fn format_dropped_payload(payload: &DroppedPayload) -> Option<FormattedDrop> {
+    match payload {
+        DroppedPayload::LocalFiles(paths) => {
+            if paths.is_empty() {
+                return None;
+            }
+            let text = format_dropped_file_paths(paths);
+            if text.is_empty() {
+                return None;
+            }
+            Some(FormattedDrop {
+                text,
+                is_path_like: true,
+                item_count: paths.len(),
+            })
+        }
+        DroppedPayload::RemoteUrls(urls) => {
+            let normalized: Vec<String> = urls
+                .iter()
+                .map(|u| sanitize_dropped_text(u))
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty())
+                .map(|u| decode_file_url(&u).unwrap_or(u))
+                .collect();
+            if normalized.is_empty() {
+                return None;
+            }
+            let text = format_dropped_file_paths(&normalized);
+            Some(FormattedDrop {
+                text,
+                is_path_like: true,
+                item_count: normalized.len(),
+            })
+        }
+        DroppedPayload::PlainText(raw) => {
+            let sanitized = sanitize_dropped_text(raw);
+            if sanitized.trim().is_empty() {
+                return None;
+            }
+            let non_empty_lines: Vec<&str> = sanitized
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if !non_empty_lines.is_empty() {
+                let mut normalized_items = Vec::with_capacity(non_empty_lines.len());
+                let mut all_paths_or_urls = true;
+                for line in &non_empty_lines {
+                    if let Some(norm) = normalize_path_or_url_line(line) {
+                        normalized_items.push(norm);
+                    } else {
+                        all_paths_or_urls = false;
+                        break;
+                    }
+                }
+                if all_paths_or_urls {
+                    let text = format_dropped_file_paths(&normalized_items);
+                    return Some(FormattedDrop {
+                        text,
+                        is_path_like: true,
+                        item_count: normalized_items.len(),
+                    });
+                }
+            }
+            // Strip trailing newlines so dropping a single-line snippet into an attached PTY
+            // never auto-executes before the user presses Enter.
+            let cleaned = sanitized.trim_end_matches('\n');
+            if cleaned.trim().is_empty() {
+                return None;
+            }
+            Some(FormattedDrop {
+                text: cleaned.to_owned(),
+                is_path_like: false,
+                item_count: 1,
+            })
+        }
+    }
+}
+
+fn sanitize_dropped_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_file_url(url: &str) -> Option<String> {
+    let prefix = url.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = url.get(7..)?;
+    let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+        format!("/{after_host}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        return None;
+    };
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+                let byte = (hi << 4) | lo;
+                if !byte.is_ascii_control() {
+                    decoded.push(byte);
+                }
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok().filter(|p| !p.is_empty())
+}
+
+fn is_remote_host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b'[' | b']')
+}
+
+fn normalize_path_or_url_line(line: &str) -> Option<String> {
+    if let Some(local_path) = decode_file_url(line) {
+        return Some(local_path);
+    }
+
+    if let Some(scheme_end) = line.find("://") {
+        let scheme = &line[..scheme_end];
+        let rest = &line[scheme_end + 3..];
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if valid_scheme && !rest.is_empty() {
+            let allows_remote_spaces = matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "sftp" | "ssh" | "scp" | "rsync" | "ftp" | "ftps" | "smb" | "afp" | "nfs"
+            );
+            if allows_remote_spaces || !line.chars().any(char::is_whitespace) {
+                return Some(line.to_owned());
+            }
+        }
+    }
+
+    // Remote SCP/rsync path syntax: `host:/path`, `user@host:/path`, `[::1]:/path`, or `host:~/path`.
+    let colon_idx = if let Some(after_bracket) = line.strip_prefix('[') {
+        after_bracket.find("]:").map(|rel| rel + 2)
+    } else {
+        line.find(':')
+    };
+    if let Some(colon) = colon_idx {
+        let host = &line[..colon];
+        let remote_path = &line[colon + 1..];
+        let bracketed_ipv6 = host.starts_with('[') && host.ends_with(']');
+        let valid_host = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| is_remote_host_byte(b) || (bracketed_ipv6 && b == b':'))
+            && host.bytes().any(|b| b.is_ascii_alphanumeric());
+        if valid_host && (remote_path.starts_with('/') || remote_path.starts_with("~/")) {
+            return Some(line.to_owned());
+        }
+    }
+
+    // Absolute POSIX path: require a second `/` when spaces are present so slash commands
+    // like `/status check` remain unquoted plain text.
+    if line.starts_with('/') && line.len() > 1 {
+        let has_ws = line.chars().any(char::is_whitespace);
+        if !has_ws || line[1..].contains('/') {
+            return Some(line.to_owned());
+        }
+    }
+
+    None
+}
+
 /// Formats dropped filesystem paths for POSIX shell input, single-quoting any path containing
 /// spaces or shell metacharacters (with `'\''` escaping) while leaving safe paths unquoted.
 #[must_use]
@@ -1023,6 +1282,151 @@ mod tests {
                 "/tmp/simple.log".into(),
             ]),
             "'/tmp/my file (1).png' '/tmp/it'\\''s here.txt' /tmp/simple.log"
+        );
+    }
+
+    #[test]
+    fn resolve_dropped_payload_prefers_local_files_over_urls_and_text() {
+        let chosen = resolve_dropped_payload(
+            vec!["/tmp/local file.txt".into()],
+            vec!["sftp://dev@box/srv/remote.log".into()],
+            Some("plain fallback".into()),
+        );
+        assert_eq!(
+            chosen,
+            Some(DroppedPayload::LocalFiles(vec![
+                "/tmp/local file.txt".into()
+            ]))
+        );
+
+        let url_chosen = resolve_dropped_payload(
+            Vec::new(),
+            vec!["  sftp://dev@box/srv/remote.log  ".into()],
+            Some("plain fallback".into()),
+        );
+        assert_eq!(
+            url_chosen,
+            Some(DroppedPayload::RemoteUrls(vec![
+                "sftp://dev@box/srv/remote.log".into()
+            ]))
+        );
+
+        let text_chosen =
+            resolve_dropped_payload(Vec::new(), Vec::new(), Some("host:/var/log/app.log".into()));
+        assert_eq!(
+            text_chosen,
+            Some(DroppedPayload::PlainText("host:/var/log/app.log".into()))
+        );
+
+        assert_eq!(
+            resolve_dropped_payload(Vec::new(), Vec::new(), Some("  \r\n\t ".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn format_dropped_payload_handles_remote_urls_host_paths_file_urls_and_plain_text() {
+        let sftp = format_dropped_payload(&DroppedPayload::RemoteUrls(vec![
+            "sftp://deploy@prod.example.com/var/log/app.log".into(),
+            "ssh://dev@10.0.0.5:2222/srv/my repo".into(),
+            "https://example.com/search?q=a&b=1".into(),
+            "file:///tmp/hello%20world.txt".into(),
+        ]));
+        assert_eq!(
+            sftp,
+            Some(FormattedDrop {
+                text: "sftp://deploy@prod.example.com/var/log/app.log 'ssh://dev@10.0.0.5:2222/srv/my repo' 'https://example.com/search?q=a&b=1' '/tmp/hello world.txt'".into(),
+                is_path_like: true,
+                item_count: 4,
+            })
+        );
+
+        let remote_path = format_dropped_payload(&DroppedPayload::PlainText(
+            "prod-box:/var/log/nginx.log\nubuntu@10.0.0.5:/srv/my report.pdf\n".into(),
+        ));
+        assert_eq!(
+            remote_path,
+            Some(FormattedDrop {
+                text: "prod-box:/var/log/nginx.log 'ubuntu@10.0.0.5:/srv/my report.pdf'".into(),
+                is_path_like: true,
+                item_count: 2,
+            })
+        );
+
+        let abs_path =
+            format_dropped_payload(&DroppedPayload::PlainText("/var/tmp/report (1).txt".into()));
+        assert_eq!(
+            abs_path,
+            Some(FormattedDrop {
+                text: "'/var/tmp/report (1).txt'".into(),
+                is_path_like: true,
+                item_count: 1,
+            })
+        );
+        let slash_cmd =
+            format_dropped_payload(&DroppedPayload::PlainText("/status check\r\n".into()));
+        assert_eq!(
+            slash_cmd,
+            Some(FormattedDrop {
+                text: "/status check".into(),
+                is_path_like: false,
+                item_count: 1,
+            })
+        );
+
+        let plain = format_dropped_payload(&DroppedPayload::PlainText(
+            "cargo test \x1b[31m--workspace\0\n".into(),
+        ));
+        assert_eq!(
+            plain,
+            Some(FormattedDrop {
+                text: "cargo test [31m--workspace".into(),
+                is_path_like: false,
+                item_count: 1,
+            })
+        );
+
+        // Multi-byte UTF-8 whose byte 7 falls mid-char must never panic in `decode_file_url`.
+        let utf8_plain = format_dropped_payload(&DroppedPayload::PlainText("éééé".into()));
+        assert_eq!(
+            utf8_plain,
+            Some(FormattedDrop {
+                text: "éééé".into(),
+                is_path_like: false,
+                item_count: 1,
+            })
+        );
+
+        // IPv6 bracketed host:/path, CR-delimited URLs, and percent-encoded control bytes in file://.
+        let ipv6 =
+            format_dropped_payload(&DroppedPayload::PlainText("[::1]:/srv/my file.txt".into()));
+        assert_eq!(
+            ipv6,
+            Some(FormattedDrop {
+                text: "'[::1]:/srv/my file.txt'".into(),
+                is_path_like: true,
+                item_count: 1,
+            })
+        );
+        let cr_urls =
+            resolve_dropped_payload(Vec::new(), vec!["sftp://a/1\rsftp://b/2".into()], None);
+        assert_eq!(
+            cr_urls,
+            Some(DroppedPayload::RemoteUrls(vec![
+                "sftp://a/1".into(),
+                "sftp://b/2".into(),
+            ]))
+        );
+        let crafted_file = format_dropped_payload(&DroppedPayload::RemoteUrls(vec![
+            "file:///tmp/safe%1B%0A%00name.txt".into(),
+        ]));
+        assert_eq!(
+            crafted_file,
+            Some(FormattedDrop {
+                text: "/tmp/safename.txt".into(),
+                is_path_like: true,
+                item_count: 1,
+            })
         );
     }
 }

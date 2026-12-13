@@ -1386,12 +1386,33 @@ impl PtyStreamTerminal {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        self.append_terminal_scene_with_focus(
+            Rect::new(x, y, width, height),
+            theme,
+            !self.composer_focused,
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Appends the center terminal scene with explicit viewport focus state so callers can
+    /// render a solid cursor + subtle active viewport border when driving the PTY directly,
+    /// or a hollow outline cursor when composer, sidebars, or overlays hold keyboard focus.
+    pub fn append_terminal_scene_with_focus(
+        &self,
+        pane_rect: Rect,
+        theme: &ResolvedTheme,
+        viewport_focused: bool,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let pane = sanitize_pane(Rect::new(x, y, width, height));
+        let pane = sanitize_pane(pane_rect);
         if pane.width <= 0.0 || pane.height <= 0.0 {
             return;
         }
+        let viewport_focused = viewport_focused && !self.composer_focused;
         let main_rect = main_frame_rect(pane);
         let tele_rect = telemetry_frame_rect(pane);
 
@@ -1439,6 +1460,23 @@ impl PtyStreamTerminal {
             // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
             let frame_content_inset = 2.0;
             let content_w = (viewport_rect.width - frame_content_inset * 2.0).max(0.0);
+            let viewport_inner_h = (viewport_rect.height - frame_content_inset).max(0.0);
+            if viewport_focused && content_w > 0.0 && viewport_inner_h > 0.0 {
+                let focus_accent = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 140);
+                scene.push_quad(
+                    SceneQuad::new(
+                        "terminal_viewport_focus_border",
+                        "decoration",
+                        viewport_rect.x + frame_content_inset,
+                        viewport_rect.y + frame_content_inset,
+                        content_w,
+                        viewport_inner_h,
+                        ColorRgba::rgba(0, 0, 0, 0),
+                    )
+                    .with_border(focus_accent, 1.5)
+                    .with_z_layer(Z_PANEL),
+                );
+            }
             let show_offline =
                 self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
             let banner_h = if show_offline && content_w > 0.0 {
@@ -1447,7 +1485,7 @@ impl PtyStreamTerminal {
                         viewport_rect.x + frame_content_inset,
                         viewport_rect.y + frame_content_inset,
                         content_w,
-                        (viewport_rect.height - frame_content_inset).max(0.0),
+                        viewport_inner_h,
                     ),
                     self.link_state,
                     theme,
@@ -1465,8 +1503,9 @@ impl PtyStreamTerminal {
                         viewport_rect.x + frame_content_inset,
                         viewport_rect.y + frame_content_inset + banner_h,
                         content_w,
-                        (viewport_rect.height - frame_content_inset - banner_h).max(0.0),
+                        (viewport_inner_h - banner_h).max(0.0),
                     ),
+                    viewport_focused,
                     theme,
                     scene,
                 );
@@ -1754,9 +1793,10 @@ fn push_cursor_quad(
     grid_right: f64,
     grid_bottom: f64,
     accent: ColorRgba,
+    solid: bool,
 ) {
     if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
-        scene.push_quad(
+        let quad = if solid {
             SceneQuad::new(
                 "terminal_cursor",
                 "decoration",
@@ -1766,14 +1806,28 @@ fn push_cursor_quad(
                 TERM_LINE_HEIGHT,
                 accent,
             )
-            .with_z_layer(Z_PANEL),
-        );
+            .with_z_layer(Z_PANEL)
+        } else {
+            SceneQuad::new(
+                "terminal_cursor",
+                "decoration",
+                cursor_x,
+                cursor_y,
+                TERM_CELL_WIDTH,
+                TERM_LINE_HEIGHT,
+                ColorRgba::rgba(0, 0, 0, 0),
+            )
+            .with_border(accent, 1.5)
+            .with_z_layer(Z_PANEL)
+        };
+        scene.push_quad(quad);
     }
 }
 
 fn append_vt100_grid(
     screen: &Vt100Screen,
     rect: Rect,
+    viewport_focused: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
 ) {
@@ -1831,6 +1885,7 @@ fn append_vt100_grid(
             grid_right,
             grid_bottom,
             t.accent,
+            viewport_focused,
         );
         return;
     }
@@ -1857,7 +1912,7 @@ fn append_vt100_grid(
             if run_x >= grid_right {
                 break;
             }
-            let first_cursor = is_cursor_row && col == cursor_col_idx;
+            let first_cursor = viewport_focused && is_cursor_row && col == cursor_col_idx;
             let style = effective_cell_style(&row_cells[col], first_cursor, theme);
             let mut text = String::new();
             text.push(row_cells[col].ch);
@@ -1869,7 +1924,7 @@ fn append_vt100_grid(
                 if next_x >= grid_right {
                     break;
                 }
-                let next_cursor = is_cursor_row && col == cursor_col_idx;
+                let next_cursor = viewport_focused && is_cursor_row && col == cursor_col_idx;
                 let next_style = effective_cell_style(&row_cells[col], next_cursor, theme);
                 if next_style != style {
                     break;
@@ -1922,6 +1977,7 @@ fn append_vt100_grid(
                 grid_right,
                 grid_bottom,
                 t.accent,
+                viewport_focused,
             );
         }
     }
@@ -2126,27 +2182,29 @@ fn append_composer(
         });
     }
 
-    // Live caret placed at exact wrapped `(visual_row, visual_col)`.
-    let (caret_row, caret_col) = layout.byte_to_visual(term.composer.cursor());
-    let visible_caret_row = caret_row
-        .saturating_sub(start_row)
-        .min(COMPOSER_MAX_LINES - 1);
-    let caret_x =
-        (text_x + (caret_col as f64) * COMPOSER_CELL_WIDTH).min((text_right - 2.0).max(text_x));
-    let caret_y = text_y + (visible_caret_row as f64) * COMPOSER_LINE_HEIGHT + 1.5;
-    if caret_y + 12.0 <= text_bottom {
-        scene.push_quad(
-            SceneQuad::new(
-                "terminal_composer_caret",
-                "decoration",
-                caret_x,
-                caret_y,
-                2.0,
-                15.0,
-                t.accent,
-            )
-            .with_z_layer(Z_PANEL),
-        );
+    // Live caret placed at exact wrapped `(visual_row, visual_col)` only while composer has focus.
+    if term.composer_focused {
+        let (caret_row, caret_col) = layout.byte_to_visual(term.composer.cursor());
+        let visible_caret_row = caret_row
+            .saturating_sub(start_row)
+            .min(COMPOSER_MAX_LINES - 1);
+        let caret_x =
+            (text_x + (caret_col as f64) * COMPOSER_CELL_WIDTH).min((text_right - 2.0).max(text_x));
+        let caret_y = text_y + (visible_caret_row as f64) * COMPOSER_LINE_HEIGHT + 1.5;
+        if caret_y + 12.0 <= text_bottom {
+            scene.push_quad(
+                SceneQuad::new(
+                    "terminal_composer_caret",
+                    "decoration",
+                    caret_x,
+                    caret_y,
+                    2.0,
+                    15.0,
+                    t.accent,
+                )
+                .with_z_layer(Z_PANEL),
+            );
+        }
     }
 }
 
