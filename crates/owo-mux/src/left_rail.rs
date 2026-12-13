@@ -614,7 +614,6 @@ pub struct LeftRailState {
     inline_edit: Option<InlineEditState>,
     habitat: HabitatState,
     dragged_session_id: Option<String>,
-    drop_target_folder: Option<String>,
     drop_target: Option<DropTarget>,
     optional_folders: bool,
     pub cmd_held: bool,
@@ -703,7 +702,6 @@ impl LeftRailState {
                 ..HabitatState::default()
             },
             dragged_session_id: None,
-            drop_target_folder: None,
             drop_target: None,
             optional_folders: false,
             cmd_held: false,
@@ -834,7 +832,6 @@ impl LeftRailState {
                 ..HabitatState::default()
             },
             dragged_session_id: None,
-            drop_target_folder: None,
             drop_target: None,
             optional_folders: false,
             cmd_held: false,
@@ -886,7 +883,6 @@ impl LeftRailState {
             inline_edit: None,
             habitat: HabitatState::default(),
             dragged_session_id: None,
-            drop_target_folder: None,
             drop_target: None,
             optional_folders: true,
             cmd_held: false,
@@ -1191,6 +1187,11 @@ impl LeftRailState {
     }
 
     #[must_use]
+    pub const fn optional_folders(&self) -> bool {
+        self.optional_folders
+    }
+
+    #[must_use]
     pub fn folders(&self) -> &[FolderGroup] {
         &self.folders
     }
@@ -1251,7 +1252,6 @@ impl LeftRailState {
         }
         self.inline_edit = None;
         self.dragged_session_id = None;
-        self.drop_target_folder = None;
         self.drop_target = None;
         self.active_session_id = active_id
             .filter(|id| self.sessions.iter().any(|s| s.id == *id))
@@ -1275,15 +1275,24 @@ impl LeftRailState {
         Some(self.active_session_id.clone())
     }
 
-    /// Creates a new quick shell session (`Cmd+N`) in the target or active session's folder.
+    /// Creates a new quick shell session (`Cmd+N`) in the target or active session's folder
+    /// (or top-level ungrouped when `optional_folders` is enabled and no explicit folder is given).
     pub fn create_quick_session(&mut self, folder: Option<&str>) -> String {
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.saturating_add(1);
-        let raw_folder = folder
-            .map(str::to_owned)
-            .or_else(|| self.active_session().map(|s| s.folder.clone()))
-            .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
-        let target_folder = self.ensure_folder_exists(&raw_folder);
+        let target_folder = if self.optional_folders {
+            folder
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| self.ensure_folder_exists(f))
+                .unwrap_or_default()
+        } else {
+            let raw_folder = folder
+                .map(str::to_owned)
+                .or_else(|| self.active_session().map(|s| s.folder.clone()))
+                .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
+            self.ensure_folder_exists(&raw_folder)
+        };
         let id = format!("scratch-{seq}");
         let buddy_id = self.next_unique_buddy_id();
         let item = SessionItem {
@@ -1315,7 +1324,6 @@ impl LeftRailState {
         let prev_folder = self.sessions.remove(pos).folder;
         if self.dragged_session_id.as_deref() == Some(id) {
             self.dragged_session_id = None;
-            self.drop_target_folder = None;
             self.drop_target = None;
         } else if matches!(
             self.drop_target,
@@ -1339,9 +1347,7 @@ impl LeftRailState {
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
         }
-        if self.optional_folders {
-            self.dissolve_folder_if_empty(&prev_folder);
-        }
+        self.dissolve_folder_if_empty(&prev_folder);
         true
     }
 
@@ -1443,9 +1449,6 @@ impl LeftRailState {
             None
         };
 
-        if self.drop_target_folder.as_deref() == Some(folder_name) {
-            self.drop_target_folder = None;
-        }
         if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
             self.drop_target = None;
         }
@@ -1478,7 +1481,7 @@ impl LeftRailState {
             folder.collapsed = false;
         }
         self.sessions[pos].folder = canonical.clone();
-        if self.optional_folders && prev_folder != canonical {
+        if prev_folder != canonical {
             self.dissolve_folder_if_empty(&prev_folder);
         }
         true
@@ -1486,7 +1489,11 @@ impl LeftRailState {
 
     /// Moves `session_id` to the top-level ungrouped list at `target_index` (zero-based index
     /// among remaining ungrouped sessions) and auto-dissolves its previous folder if empty.
+    /// Returns `false` in mandatory-folder (demo) mode.
     pub fn ungroup_session(&mut self, session_id: &str, target_index: usize) -> bool {
+        if !self.optional_folders {
+            return false;
+        }
         let Some(old_pos) = self.sessions.iter().position(|s| s.id == session_id) else {
             return false;
         };
@@ -1565,16 +1572,13 @@ impl LeftRailState {
     }
 
     fn dissolve_folder_if_empty(&mut self, folder_name: &str) {
-        if folder_name.trim().is_empty() {
+        if !self.optional_folders || folder_name.trim().is_empty() {
             return;
         }
         if self.sessions.iter().any(|s| s.folder == folder_name) {
             return;
         }
         self.folders.retain(|f| f.name != folder_name);
-        if self.drop_target_folder.as_deref() == Some(folder_name) {
-            self.drop_target_folder = None;
-        }
         if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
             self.drop_target = None;
         }
@@ -1637,7 +1641,6 @@ impl LeftRailState {
     pub fn begin_session_drag(&mut self, session_id: &str) -> bool {
         if self.sessions.iter().any(|s| s.id == session_id) {
             self.dragged_session_id = Some(session_id.to_owned());
-            self.drop_target_folder = None;
             self.drop_target = None;
             true
         } else {
@@ -1647,16 +1650,11 @@ impl LeftRailState {
 
     /// Highlights `folder_name` as the active drop target during a session drag.
     pub fn set_drop_target_folder(&mut self, folder_name: Option<&str>) {
-        self.drop_target_folder = folder_name.map(str::to_owned);
         self.drop_target = folder_name.map(|f| DropTarget::IntoFolder(f.to_owned()));
     }
 
     /// Sets the active [`DropTarget`] during a live drag operation.
     pub fn set_drop_target(&mut self, target: Option<DropTarget>) {
-        self.drop_target_folder = target
-            .as_ref()
-            .and_then(DropTarget::folder_name)
-            .map(str::to_owned);
         self.drop_target = target;
     }
 
@@ -1667,7 +1665,7 @@ impl LeftRailState {
 
     #[must_use]
     pub fn drop_target_folder(&self) -> Option<&str> {
-        self.drop_target_folder.as_deref()
+        self.drop_target.as_ref().and_then(DropTarget::folder_name)
     }
 
     #[must_use]
@@ -1678,11 +1676,9 @@ impl LeftRailState {
     /// Drops the currently dragged session into `folder_name` and clears drag state.
     pub fn complete_session_drag(&mut self, folder_name: &str) -> bool {
         let Some(sid) = self.dragged_session_id.take() else {
-            self.drop_target_folder = None;
             self.drop_target = None;
             return false;
         };
-        self.drop_target_folder = None;
         self.drop_target = None;
         self.move_session_to_folder(&sid, folder_name)
     }
@@ -1690,11 +1686,9 @@ impl LeftRailState {
     /// Drops the currently dragged session into `(target_folder, target_index)` and clears drag state.
     pub fn complete_session_reorder(&mut self, target_folder: &str, target_index: usize) -> bool {
         let Some(sid) = self.dragged_session_id.take() else {
-            self.drop_target_folder = None;
             self.drop_target = None;
             return false;
         };
-        self.drop_target_folder = None;
         self.drop_target = None;
         self.reorder_session(&sid, target_folder, target_index)
     }
@@ -1702,7 +1696,6 @@ impl LeftRailState {
     /// Completes the active drag against a resolved [`DropTarget`] and clears drag state.
     pub fn complete_session_drop(&mut self, target: DropTarget) -> Option<SessionDropOutcome> {
         let sid = self.dragged_session_id.take()?;
-        self.drop_target_folder = None;
         self.drop_target = None;
         match target {
             DropTarget::GroupWithSession(target_id) => {
@@ -1758,7 +1751,6 @@ impl LeftRailState {
     /// Cancels any active session drag without mutating folder assignments.
     pub fn cancel_session_drag(&mut self) {
         self.dragged_session_id = None;
-        self.drop_target_folder = None;
         self.drop_target = None;
     }
 
@@ -3597,9 +3589,7 @@ impl LeftRailState {
                 .collect();
             let hdr_id = format!("folder_hdr_{}", folder.name);
             let del_id = format!("folder_delete_{}", folder.name);
-            let is_drop_target = self.drop_target_folder.as_deref() == Some(folder.name.as_str())
-                || self.drop_target.as_ref().and_then(DropTarget::folder_name)
-                    == Some(folder.name.as_str());
+            let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
             let hdr_hovered = opts.hovered_id == Some(hdr_id.as_str());
             let show_delete = folder_sessions.is_empty()
                 || hdr_hovered

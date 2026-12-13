@@ -5326,16 +5326,7 @@ impl BoringShell {
                     self.anim_dirty = true;
                 }
                 if self.left_rail.dragged_session_id().is_some() {
-                    let in_rail = rects.iter().find(|r| r.id == "left_rail").is_some_and(|r| {
-                        *x >= r.x && *x <= r.x + r.width && *y >= r.y && *y <= r.y + r.height
-                    });
-                    let drop = self
-                        .compute_session_drop_target(rects, *x, *y, hit.as_deref())
-                        .or_else(|| {
-                            in_rail
-                                .then(|| self.left_rail.drop_target().cloned())
-                                .flatten()
-                        });
+                    let drop = self.compute_session_drop_target(rects, *x, *y, hit.as_deref());
                     if let Some(target) = drop {
                         if let Some(outcome) = self.left_rail.complete_session_drop(target) {
                             action = match outcome {
@@ -5460,6 +5451,8 @@ impl BoringShell {
         if let Some(folder) = hit.and_then(|h| {
             h.strip_prefix("folder_hdr_")
                 .or_else(|| h.strip_prefix("folder_empty_"))
+                .or_else(|| h.strip_prefix("folder_delete_"))
+                .or_else(|| h.strip_prefix("folder_del_"))
         }) {
             return Some(DropTarget::IntoFolder(folder.to_owned()));
         }
@@ -5581,7 +5574,11 @@ impl BoringShell {
             }
         }
 
-        // Otherwise, resolve a top-level ungrouped slot (root area outside any folder).
+        // Otherwise, in optional-folders (live) mode resolve a top-level ungrouped slot
+        // (root area outside any folder); in mandatory-folder demo mode cancel cleanly.
+        if !self.left_rail.optional_folders() {
+            return None;
+        }
         let ungrouped_rects: Vec<&LayoutRect> = self
             .left_rail
             .sessions()
