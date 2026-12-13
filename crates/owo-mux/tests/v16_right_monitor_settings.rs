@@ -738,10 +738,25 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
     assert!(find_rect(&hits, "settings_rev_1").is_some());
     assert!(find_rect(&hits, "settings_val_display.mode_fun").is_some());
     assert!(find_rect(&hits, "settings_val_display.mode_boring").is_some());
-    assert!(find_rect(&hits, "settings_val_display.palette_slate-dark").is_some());
-    assert!(find_rect(&hits, "settings_val_display.palette_graphite").is_some());
-    assert!(find_rect(&hits, "settings_val_display.palette_paper-light").is_some());
-    assert!(find_rect(&hits, "settings_val_display.palette_nord-clean").is_some());
+    let pal_paper = find_rect(&hits, "settings_val_display.palette_paper-light")
+        .ok_or("missing Paper Light palette button")?;
+    let pal_slate = find_rect(&hits, "settings_val_display.palette_slate-dark")
+        .ok_or("missing Slate Dark palette button")?;
+    let pal_graphite = find_rect(&hits, "settings_val_display.palette_graphite")
+        .ok_or("missing Graphite palette button")?;
+    let pal_nord = find_rect(&hits, "settings_val_display.palette_nord-clean")
+        .ok_or("missing Nord Clean palette button")?;
+    assert!(
+        pal_paper.width >= 80.0
+            && pal_slate.width >= 72.0
+            && pal_graphite.width >= 60.0
+            && pal_nord.width >= 72.0,
+        "all 4 Boring palette buttons must fit their labels unclipped with padding (got slate={}, graphite={}, paper={}, nord={})",
+        pal_slate.width,
+        pal_graphite.width,
+        pal_paper.width,
+        pal_nord.width
+    );
     assert!(find_rect(&hits, "settings_val_display.biome_cycle").is_some());
     assert!(find_rect(&hits, "settings_toggle_display.buddy_installed").is_some());
     assert!(find_rect(&hits, "settings_toggle_display.reduce_motion").is_some());
@@ -750,14 +765,52 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         .texts
         .iter()
         .any(|t| t.text == "Storage: ~/.owo/db/owo.db (SQLite WAL)"));
-    assert!(scene
+    let db_head = scene
         .texts
         .iter()
-        .any(|t| t.text.contains("config_rev: #4 · history: 4 snapshots")));
+        .find(|t| t.id == "settings_dbbar_head")
+        .ok_or("missing settings_dbbar_head")?;
+    let db_rev = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_dbbar_txt")
+        .ok_or("missing settings_dbbar_txt")?;
+    let db_tail = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_dbbar_tail")
+        .ok_or("missing settings_dbbar_tail")?;
+    assert_eq!(db_head.text, "config_rev: ");
+    assert_eq!(db_head.color, fun.tokens.muted);
+    assert!(!db_head.bold);
+    assert_eq!(db_rev.text, "#4");
+    assert_eq!(db_rev.color, fun.tokens.accent);
+    assert!(db_rev.bold);
+    assert_eq!(db_tail.text, " · history: 4 snapshots");
+    assert_eq!(db_tail.color, fun.tokens.muted);
+    assert!(!db_tail.bold);
     assert!(scene
         .texts
         .iter()
         .any(|t| t.text.contains("Last change (rev #4)")));
+
+    // Clicking a left-rail category or pressing Cmd+1..8 must clear search_query immediately.
+    settings.set_search_query("encrypt");
+    assert_eq!(settings.search_query(), "encrypt");
+    assert!(settings.apply_click("settings_cat_display", 450));
+    assert!(
+        settings.search_query().is_empty(),
+        "clicking a category must clear active search_query"
+    );
+    assert_eq!(settings.active_category(), "display");
+    settings.set_search_query("motion");
+    settings.select_category_shortcut(2);
+    assert!(
+        settings.search_query().is_empty(),
+        "Cmd+1..8 category shortcut must clear active search_query"
+    );
+    assert_eq!(settings.active_category(), "auth");
+    settings.select_category("all");
 
     let frame = target.render_frame(&scene)?;
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;

@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::px_icon::{
-    BuddyAccessory, BuddyHat, PixelCanvas, buddy_accessory_sprite, buddy_hat_sprite,
+    buddy_accessory_sprite, buddy_hat_sprite, BuddyAccessory, BuddyHat, PixelCanvas,
 };
 use crate::render_target::{
-    ColorRgba, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM, Rect, RenderScene, SceneSprite,
+    ColorRgba, Rect, RenderScene, SceneSprite, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM,
 };
 
 /// Hard 30-day memory ceiling for `OwO Mux` sprite/atlas textures (`64 MiB`, `CHARTER.md` §10.6).
@@ -26,13 +26,33 @@ pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtlasError {
     EmptyKey,
-    InvalidDimensions { width: u32, height: u32 },
-    InvalidFrameCount { frame_count: u32, width: u32 },
-    InvalidGrid { cols: u32, rows: u32, width: u32, height: u32 },
+    InvalidDimensions {
+        width: u32,
+        height: u32,
+    },
+    InvalidFrameCount {
+        frame_count: u32,
+        width: u32,
+    },
+    InvalidGrid {
+        cols: u32,
+        rows: u32,
+        width: u32,
+        height: u32,
+    },
     InvalidPixelScale(u8),
-    PixelLengthMismatch { expected: usize, actual: usize },
-    EntryExceedsBudget { entry_bytes: usize, max_bytes: usize },
-    StalePackRev { entry_rev: u64, active_rev: u64 },
+    PixelLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    EntryExceedsBudget {
+        entry_bytes: usize,
+        max_bytes: usize,
+    },
+    StalePackRev {
+        entry_rev: u64,
+        active_rev: u64,
+    },
     InvalidPng(String),
 }
 
@@ -120,7 +140,15 @@ impl AtlasSpriteSheet {
         if frame_count == 0 || (width > 0 && !width.is_multiple_of(frame_count)) {
             return Err(AtlasError::InvalidFrameCount { frame_count, width });
         }
-        Self::build_sheet(key, pack_rev, width, height, (frame_count, 1), pixel_scale, rgba)
+        Self::build_sheet(
+            key,
+            pack_rev,
+            width,
+            height,
+            (frame_count, 1),
+            pixel_scale,
+            rgba,
+        )
     }
 
     /// Validates a multi-row `cols x rows` RGBA8 sprite grid (`pixel_scale = 1`) fail-closed.
@@ -161,14 +189,12 @@ impl AtlasSpriteSheet {
                 height,
             });
         }
-        let frame_count = cols
-            .checked_mul(rows)
-            .ok_or(AtlasError::InvalidGrid {
-                cols,
-                rows,
-                width,
-                height,
-            })?;
+        let frame_count = cols.checked_mul(rows).ok_or(AtlasError::InvalidGrid {
+            cols,
+            rows,
+            width,
+            height,
+        })?;
         if pixel_scale == 0 {
             return Err(AtlasError::InvalidPixelScale(pixel_scale));
         }
@@ -716,10 +742,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AtlasError> 
                 let compression = data[10];
                 let filter = data[11];
                 let interlace = data[12];
-                if width == 0
-                    || height == 0
-                    || width > MAX_TEXTURE_DIM
-                    || height > MAX_TEXTURE_DIM
+                if width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM
                 {
                     return Err(AtlasError::InvalidPng(format!(
                         "unsupported PNG dimensions {width}x{height}"
@@ -1226,6 +1249,17 @@ impl BuddyCatalog {
                     .with_z_layer(style.z_layer),
             );
         }
+        self.push_buddy_overlays(scene, id, rect, style);
+    }
+
+    /// Pushes optional accessory, hat, and status badge (`zZ` / `!` / `?`) overlays aligned to `rect`.
+    pub fn push_buddy_overlays(
+        &self,
+        scene: &mut RenderScene,
+        id: &str,
+        rect: Rect,
+        style: BuddyStyle<'_>,
+    ) {
         if let Some(acc_sprite) = buddy_accessory_sprite(
             &format!("{id}_acc"),
             style.accessory,

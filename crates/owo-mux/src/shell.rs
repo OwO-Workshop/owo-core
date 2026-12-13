@@ -57,6 +57,14 @@ use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
 const EMBEDDED_OWO_BOT_SHEET: &[u8] = include_bytes!("../../../spec/buddies/owo_bot/sheet.png");
 const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pincer/sheet.png");
+const V16_DEMO_TERMINAL_BYTES: &[u8] =
+    b"\x1b[2J\x1b[H\x1b[1;33m$ cargo test -p owo-mux-core\x1b[0m\r\n\
+      \x1b[32mrunning 42 tests ... ok (0.18s)\x1b[0m\r\n\
+      \x1b[37m\xe2\x9c\x93 0xProto bundled & registered via CoreText\x1b[0m\r\n\
+      \x1b[37m\xe2\x9c\x93 DEFAULT_TERMINAL_FONT_FAMILY = \"0xProto\"\x1b[0m\r\n\
+      \x1b[1;33m$ owo status\x1b[0m\r\n\
+      \x1b[32mowod: online (0.0% idle CPU, warm launchd handoff ok)\x1b[0m\r\n\
+      ptyd: online \xc2\xb7 authd: online \xc2\xb7 buddyd: online \xc2\xb7 hw-broker: online \xc2\xb7 speak: online \xc2\xb7 macros: online\r\n";
 
 /// Canonical `512x256` PNG-32 buddy sprite sheet grid (`8` columns x `4` rows of `64x64` frames).
 pub const BUDDY_SHEET_COLS: u32 = 8;
@@ -456,6 +464,8 @@ pub struct BoringShell {
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
     hold_delete_triggered: bool,
+    wire_scrub_dragging: bool,
+    seeded_demo_terminal: bool,
     last_tap: Option<(String, Vec<String>, u64)>,
     last_click_tap: Option<(String, u64)>,
     pending_cmd_n_deadline: Option<u64>,
@@ -495,15 +505,10 @@ impl BoringShell {
         let mut terminal = PtyStreamTerminal::default_80x24(active_id);
         terminal.set_session_name(active_name);
         if seed_demo_terminal {
-            terminal.screen_mut().feed_bytes(
-                b"\x1b[2J\x1b[H\x1b[1;33m$ cargo test -p owo-mux-core\x1b[0m\r\n\
-                  \x1b[32mrunning 42 tests ... ok (0.18s)\x1b[0m\r\n\
-                  \x1b[37m\xe2\x9c\x93 0xProto bundled & registered via CoreText\x1b[0m\r\n\
-                  \x1b[37m\xe2\x9c\x93 DEFAULT_TERMINAL_FONT_FAMILY = \"0xProto\"\x1b[0m\r\n\
-                  \x1b[1;33m$ owo status\x1b[0m\r\n\
-                  \x1b[32mowod: online (0.0% idle CPU, warm launchd handoff ok)\x1b[0m\r\n\
-                  ptyd: online \xc2\xb7 authd: online \xc2\xb7 buddyd: online \xc2\xb7 hw-broker: online \xc2\xb7 speak: online \xc2\xb7 macros: online\r\n",
-            );
+            let (cols, rows) =
+                terminal_grid_for_viewport(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, true);
+            let _ = terminal.resize(cols, rows);
+            terminal.screen_mut().feed_bytes(V16_DEMO_TERMINAL_BYTES);
             terminal.set_telemetry(TelemetryStripData {
                 ctx_pct: Some(34),
                 five_h_pct: Some(28),
@@ -553,6 +558,8 @@ impl BoringShell {
             focused_panel: None,
             hovered_id: None,
             hold_delete_triggered: false,
+            wire_scrub_dragging: false,
+            seeded_demo_terminal: seed_demo_terminal,
             last_tap: None,
             last_click_tap: None,
             pending_cmd_n_deadline: None,
@@ -822,6 +829,14 @@ impl BoringShell {
         }
         if state.collapse_right {
             self.right_panel.is_open = false;
+            let (cols, rows) =
+                terminal_grid_for_viewport(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, false);
+            let _ = self.terminal.resize(cols, rows);
+            if self.seeded_demo_terminal {
+                self.terminal
+                    .screen_mut()
+                    .feed_bytes(V16_DEMO_TERMINAL_BYTES);
+            }
         }
 
         self.close_all_overlays();
@@ -2272,14 +2287,14 @@ impl BoringShell {
             scene,
             theme.mode,
             "helper_modal_icon",
-            PxIcon::Buddy,
-            Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
+            PxIcon::Helper,
+            Rect::new(mx + 20.0, my + 15.0, 12.0, 12.0),
             Some(t.accent),
             Z_MODAL,
         );
         scene.push_text(SceneText {
             id: "helper_modal_title".into(),
-            x: mx + 32.0,
+            x: mx + 38.0,
             y: my + 11.0,
             width: 146.0,
             height: 20.0,
@@ -2294,7 +2309,7 @@ impl BoringShell {
         let (brain_upper, _) = self.current_helper_brain_label();
         let brain_txt = format!("BRAIN: {brain_upper}");
         let brain_w = ((brain_txt.len() as f64) * 5.8 + 14.0).clamp(90.0, 152.0);
-        let brain_x = mx + 174.0;
+        let brain_x = mx + 180.0;
         scene.push_quad(
             SceneQuad::new(
                 "helper_brain_pill",
@@ -3109,8 +3124,12 @@ impl BoringShell {
             _ => BuddyBadge::AlertBang,
         };
         let col = preview_pose.col_index(now_ms, self.reduce_motion());
-        let resolved_hat = if active_hat == BuddyHat::None && theme.palette_id == "christmas" {
-            BuddyHat::Santa
+        let resolved_hat = if active_hat == BuddyHat::None {
+            match theme.palette_id.as_str() {
+                "christmas" => BuddyHat::Santa,
+                "deep-ocean" => BuddyHat::Scuba,
+                _ => BuddyHat::None,
+            }
         } else {
             active_hat
         };
@@ -3457,6 +3476,7 @@ impl BoringShell {
                         break;
                     }
                     let is_sel = b.id == active_buddy_id;
+                    let is_focused = idx == self.buddy_picker_idx;
                     let oid = format!("buddy_opt_{}", b.id);
                     let cell = SceneQuad::new(
                         &oid,
@@ -3465,16 +3485,34 @@ impl BoringShell {
                         cy,
                         cell_w,
                         tile_h,
-                        if is_sel {
+                        if is_sel || is_focused {
                             ColorRgba::rgba(255, 255, 255, 16)
                         } else {
                             ColorRgba::rgba(0, 0, 0, 72)
                         },
                     )
-                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_border(
+                        if is_sel {
+                            t.accent
+                        } else if is_focused {
+                            t.warn
+                        } else {
+                            t.border
+                        },
+                        2.0,
+                    )
                     .with_z_layer(Z_MODAL);
                     hit_rects.push(cell.to_layout_rect());
                     scene.push_quad(cell);
+                    if is_focused {
+                        append_inset_focus_ring(
+                            scene,
+                            "buddy_picker_focus_ring",
+                            Rect::new(cx - 2.0, cy - 2.0, cell_w + 4.0, tile_h + 4.0),
+                            if is_sel { t.text } else { t.accent },
+                            Z_MODAL,
+                        );
+                    }
 
                     BuddyCatalog::global().push_buddy_composite(
                         scene,
@@ -3520,6 +3558,7 @@ impl BoringShell {
                         break;
                     }
                     let is_sel = hat == active_hat;
+                    let is_focused = idx == self.buddy_picker_idx;
                     let hid = format!("buddy_hat_{}", hat.id());
                     let cell = SceneQuad::new(
                         &hid,
@@ -3528,16 +3567,34 @@ impl BoringShell {
                         cy,
                         cell_w,
                         tile_h,
-                        if is_sel {
+                        if is_sel || is_focused {
                             ColorRgba::rgba(255, 255, 255, 16)
                         } else {
                             ColorRgba::rgba(0, 0, 0, 72)
                         },
                     )
-                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_border(
+                        if is_sel {
+                            t.accent
+                        } else if is_focused {
+                            t.warn
+                        } else {
+                            t.border
+                        },
+                        2.0,
+                    )
                     .with_z_layer(Z_MODAL);
                     hit_rects.push(cell.to_layout_rect());
                     scene.push_quad(cell);
+                    if is_focused {
+                        append_inset_focus_ring(
+                            scene,
+                            "buddy_picker_focus_ring",
+                            Rect::new(cx - 2.0, cy - 2.0, cell_w + 4.0, tile_h + 4.0),
+                            if is_sel { t.text } else { t.accent },
+                            Z_MODAL,
+                        );
+                    }
 
                     scene.push_sprite(buddy_hat_preview_sprite(
                         &format!("{hid}_spr"),
@@ -3571,6 +3628,7 @@ impl BoringShell {
                         break;
                     }
                     let is_sel = acc == active_acc;
+                    let is_focused = idx == self.buddy_picker_idx;
                     let aid = format!("buddy_acc_{}", acc.id());
                     let cell = SceneQuad::new(
                         &aid,
@@ -3579,16 +3637,34 @@ impl BoringShell {
                         cy,
                         cell_w,
                         tile_h,
-                        if is_sel {
+                        if is_sel || is_focused {
                             ColorRgba::rgba(255, 255, 255, 16)
                         } else {
                             ColorRgba::rgba(0, 0, 0, 72)
                         },
                     )
-                    .with_border(if is_sel { t.accent } else { t.border }, 2.0)
+                    .with_border(
+                        if is_sel {
+                            t.accent
+                        } else if is_focused {
+                            t.warn
+                        } else {
+                            t.border
+                        },
+                        2.0,
+                    )
                     .with_z_layer(Z_MODAL);
                     hit_rects.push(cell.to_layout_rect());
                     scene.push_quad(cell);
+                    if is_focused {
+                        append_inset_focus_ring(
+                            scene,
+                            "buddy_picker_focus_ring",
+                            Rect::new(cx - 2.0, cy - 2.0, cell_w + 4.0, tile_h + 4.0),
+                            if is_sel { t.text } else { t.accent },
+                            Z_MODAL,
+                        );
+                    }
 
                     scene.push_sprite(buddy_accessory_preview_sprite(
                         &format!("{aid}_spr"),
@@ -3712,6 +3788,15 @@ impl BoringShell {
                 let replaces_buddy = is_habitat
                     && (!desc.sprites.is_empty()
                         || desc.quads.iter().any(|q| q.kind == "shm_quad"));
+                let ambient_buddy_rect =
+                    if is_habitat && !desc.quads.iter().any(|q| q.kind == "shm_quad") {
+                        desc.sprites
+                            .iter()
+                            .find(|s| s.id == "buddy_ambient_sprite")
+                            .map(|s| (Rect::new(s.x, s.y, s.width, s.height), s.z_layer))
+                    } else {
+                        None
+                    };
                 if replaces_buddy {
                     // Prevent double-drawing left_rail buddy composite underneath live SlotCanvas/SHM.
                     scene.sprites.retain(|s| {
@@ -3720,6 +3805,32 @@ impl BoringShell {
                 }
                 scene.quads.extend(desc.quads);
                 scene.sprites.extend(desc.sprites);
+                if let Some((ambient_rect, ambient_z)) = ambient_buddy_rect {
+                    // Re-attach habitat hat (including Christmas Santa / Ocean Scuba auto-hat),
+                    // accessory, and alert `!` badge onto the live ambient SlotCanvas buddy rect.
+                    let hab = self.left_rail.habitat();
+                    let has_alert = hab.is_alert
+                        || self.left_rail.sessions().iter().any(|s| {
+                            s.status == SessionStatus::NeedsAttention || s.is_disconnected()
+                        });
+                    BuddyCatalog::global().push_buddy_overlays(
+                        &mut scene,
+                        "habitat_buddy_sprite",
+                        ambient_rect,
+                        BuddyStyle {
+                            flip_x: !hab.facing_right,
+                            hat: hab.effective_hat(&theme.palette_id),
+                            accessory: hab.accessory,
+                            badge: if has_alert {
+                                BuddyBadge::AlertBang
+                            } else {
+                                BuddyBadge::None
+                            },
+                            biome_id: &theme.palette_id,
+                            z_layer: ambient_z,
+                        },
+                    );
+                }
             }
         }
         if is_fun {
@@ -3844,6 +3955,7 @@ impl BoringShell {
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
+            let was_right_open = self.right_panel.is_open;
             let rects = self.build_hit_rects(logical_width, logical_height);
             dispatched.push(self.dispatch_event(
                 event,
@@ -3852,6 +3964,14 @@ impl BoringShell {
                 logical_width,
                 logical_height,
             )?);
+            if self.right_panel.is_open != was_right_open {
+                let (cols, rows) = terminal_grid_for_viewport(
+                    logical_width,
+                    logical_height,
+                    self.right_panel.is_open,
+                );
+                let _ = self.resize_active_terminal(cols, rows);
+            }
         }
 
         Ok(ShellInjectOutcome {
@@ -4065,8 +4185,8 @@ impl BoringShell {
                             target,
                             effective_count,
                             pt,
-                            logical_width,
-                            logical_height,
+                            rects,
+                            (logical_width, logical_height),
                             now,
                         );
                     } else {
@@ -4143,6 +4263,11 @@ impl BoringShell {
                 if let Some(ref tid) = hit {
                     if let Some(sid) = tid.strip_prefix("session_tile_") {
                         let _ = self.left_rail.begin_session_drag(sid);
+                    } else if tid == "wire_replay_track"
+                        && self.monitor_wire.mode() == MonitorOverlay::WireInspector
+                    {
+                        self.wire_scrub_dragging = true;
+                        self.scrub_wire_track_at(rects, pt.0);
                     }
                 }
                 Ok(DispatchedInput {
@@ -4156,6 +4281,11 @@ impl BoringShell {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 self.hovered_id.clone_from(&hit);
                 self.right_panel.hovered_id.clone_from(&hit);
+                if self.wire_scrub_dragging
+                    && self.monitor_wire.mode() == MonitorOverlay::WireInspector
+                {
+                    self.scrub_wire_track_at(rects, *x);
+                }
                 if self.command_palette_open {
                     if let Some(action_id) = hit
                         .as_deref()
@@ -4184,6 +4314,7 @@ impl BoringShell {
             InjectEvent::PointerUp { x, y, .. } => {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 let mut action = "pointer_up".to_owned();
+                self.wire_scrub_dragging = false;
                 if self.left_rail.dragged_session_id().is_some() {
                     let drop_folder = hit
                         .as_deref()
@@ -4320,6 +4451,7 @@ impl BoringShell {
         self.buddy_picker_target = None;
         self.right_panel.close_ticket();
         self.monitor_wire.close();
+        self.wire_scrub_dragging = false;
     }
 
     fn sync_terminal_session(&mut self) {
@@ -5040,15 +5172,28 @@ impl BoringShell {
         }
     }
 
+    fn scrub_wire_track_at(&mut self, rects: &[LayoutRect], x: f64) -> bool {
+        let Some(track) = rects.iter().find(|r| r.id == "wire_replay_track") else {
+            return false;
+        };
+        if !x.is_finite() || !track.width.is_finite() || track.width <= 0.0 {
+            return false;
+        }
+        let frac = ((x - track.x) / track.width).clamp(0.0, 1.0);
+        self.monitor_wire.scrub_to_fraction(frac);
+        true
+    }
+
     fn apply_pointer_click(
         &mut self,
         target_id: &str,
         count: u8,
         pt: (f64, f64),
-        logical_width: u32,
-        logical_height: u32,
+        rects: &[LayoutRect],
+        viewport: (u32, u32),
         now_ms: u64,
     ) -> String {
+        let (logical_width, logical_height) = viewport;
         match target_id {
             "modal_scrim" | "ticket_modal_scrim" => {
                 self.close_all_overlays();
@@ -5304,6 +5449,13 @@ impl BoringShell {
             "wire_replay_live" => {
                 self.monitor_wire.resume_live();
                 "click:wire_replay_live".to_owned()
+            }
+            "wire_replay_track" => {
+                self.scrub_wire_track_at(rects, pt.0);
+                format!(
+                    "click:wire_replay_track->seq:{:?}",
+                    self.monitor_wire.replay_seq()
+                )
             }
             "settings_close" => {
                 self.settings.close();

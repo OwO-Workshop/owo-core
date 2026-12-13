@@ -321,6 +321,14 @@ impl RightPanelState {
         .with_z_layer(Z_PANEL);
         hit_rects.push(panel_quad.to_layout_rect());
         scene.push_quad(panel_quad);
+        if is_fun {
+            biome_art::append_biome_frame_texture(
+                scene,
+                &theme.palette_id,
+                Rect::new(x, y, width, height),
+                Z_PANEL,
+            );
+        }
 
         if let Some(agent) = &self.ctx_agent {
             let mut sink = SceneSink {
@@ -341,7 +349,11 @@ impl RightPanelState {
         let tab_w = ((inner_w - tab_gap * 2.0) / 3.0).max(16.0);
         let tab_h = 26.0;
         let tab_y = y + pad;
-        let inactive_bg = card_bg(theme);
+        let inactive_bg = if is_light_theme(theme) {
+            ColorRgba::rgb(0xd8, 0xdd, 0xe7)
+        } else {
+            card_bg(theme)
+        };
         let tabs = [
             (
                 RightPanelTab::Tickets,
@@ -1770,7 +1782,7 @@ fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
 
 fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
-        theme.tokens.panel_2
+        ColorRgba::rgb(0xe2, 0xe6, 0xee)
     } else {
         ColorRgba::rgba(0, 0, 0, 97)
     }

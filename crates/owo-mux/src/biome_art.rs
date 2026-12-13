@@ -9,7 +9,7 @@
 use std::f64::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
-use crate::px_icon::{PixelCanvas, PxIcon, px_icon_sprite};
+use crate::px_icon::{px_icon_sprite, PixelCanvas, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
     Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL_ORNAMENT, Z_PANEL,
@@ -236,7 +236,15 @@ pub fn append_biome_backdrop(
                 ],
                 Z_BACKDROP,
             ));
-            append_grid_lines(scene, "bg_space", width, height, 24.0, rgba(56, 189, 248, 8), rgba(56, 189, 248, 8));
+            append_grid_lines(
+                scene,
+                "bg_space",
+                width,
+                height,
+                24.0,
+                rgba(56, 189, 248, 8),
+                rgba(56, 189, 248, 8),
+            );
             let stars: [(f64, f64, f64, u64); 15] = [
                 (0.05, 0.10, 2.0, 0),
                 (0.13, 0.26, 4.0, 800),
@@ -662,8 +670,16 @@ pub fn append_biome_backdrop(
                     Z_BACKDROP,
                 ));
                 scene.push_quad(
-                    SceneQuad::new(format!("bg_forest_spore_{i}"), "backdrop", sx, sy, 4.0, 4.0, core)
-                        .with_z_layer(Z_BACKDROP),
+                    SceneQuad::new(
+                        format!("bg_forest_spore_{i}"),
+                        "backdrop",
+                        sx,
+                        sy,
+                        4.0,
+                        4.0,
+                        core,
+                    )
+                    .with_z_layer(Z_BACKDROP),
                 );
             }
         }
@@ -706,10 +722,34 @@ pub fn append_biome_backdrop(
             ));
             let bursts: [(f64, f64, u64, ColorRgba, ColorRgba); 5] = [
                 (0.14, 0.18, 0, rgb(0xf4, 0x3f, 0x5e), rgb(0xfb, 0xbf, 0x24)),
-                (0.36, 0.26, 1100, rgb(0x60, 0xa5, 0xfa), rgb(0xf8, 0xfa, 0xfc)),
-                (0.64, 0.16, 2200, rgb(0xfb, 0xbf, 0x24), rgb(0xf4, 0x3f, 0x5e)),
-                (0.84, 0.28, 600, rgb(0xf8, 0xfa, 0xfc), rgb(0x60, 0xa5, 0xfa)),
-                (0.50, 0.66, 1700, rgb(0xf4, 0x3f, 0x5e), rgb(0x60, 0xa5, 0xfa)),
+                (
+                    0.36,
+                    0.26,
+                    1100,
+                    rgb(0x60, 0xa5, 0xfa),
+                    rgb(0xf8, 0xfa, 0xfc),
+                ),
+                (
+                    0.64,
+                    0.16,
+                    2200,
+                    rgb(0xfb, 0xbf, 0x24),
+                    rgb(0xf4, 0x3f, 0x5e),
+                ),
+                (
+                    0.84,
+                    0.28,
+                    600,
+                    rgb(0xf8, 0xfa, 0xfc),
+                    rgb(0x60, 0xa5, 0xfa),
+                ),
+                (
+                    0.50,
+                    0.66,
+                    1700,
+                    rgb(0xf4, 0x3f, 0x5e),
+                    rgb(0x60, 0xa5, 0xfa),
+                ),
             ];
             let dirs: [(f64, f64); 8] = [
                 (0.0, -28.0),
@@ -844,7 +884,14 @@ pub fn append_biome_backdrop(
             }
         }
         _ => {
-            append_biome_backdrop(scene, "ancient-temple", width, height, now_ms, reduce_motion);
+            append_biome_backdrop(
+                scene,
+                "ancient-temple",
+                width,
+                height,
+                now_ms,
+                reduce_motion,
+            );
         }
     }
 }
@@ -871,8 +918,16 @@ fn append_grid_lines(
     let mut yi = 0usize;
     while y < height {
         scene.push_quad(
-            SceneQuad::new(format!("{prefix}_h_{yi}"), "backdrop", 0.0, y, width, 1.0, h_color)
-                .with_z_layer(Z_BACKDROP),
+            SceneQuad::new(
+                format!("{prefix}_h_{yi}"),
+                "backdrop",
+                0.0,
+                y,
+                width,
+                1.0,
+                h_color,
+            )
+            .with_z_layer(Z_BACKDROP),
         );
         y += step;
         yi += 1;
@@ -881,8 +936,16 @@ fn append_grid_lines(
     let mut xi = 0usize;
     while x < width {
         scene.push_quad(
-            SceneQuad::new(format!("{prefix}_v_{xi}"), "backdrop", x, 0.0, 1.0, height, v_color)
-                .with_z_layer(Z_BACKDROP),
+            SceneQuad::new(
+                format!("{prefix}_v_{xi}"),
+                "backdrop",
+                x,
+                0.0,
+                1.0,
+                height,
+                v_color,
+            )
+            .with_z_layer(Z_BACKDROP),
         );
         x += step;
         xi += 1;
@@ -962,7 +1025,7 @@ pub fn append_biome_frame_texture(
             }
         }
         "sakura-shrine" => {
-            let mut y = inner.y + 20.0;
+            let mut y = inner.y + 32.0;
             let mut yi = 0usize;
             while y < inner.bottom() {
                 scene.push_quad(
@@ -973,14 +1036,14 @@ pub fn append_biome_frame_texture(
                         y,
                         inner.width,
                         1.0,
-                        rgba(255, 218, 230, 9),
+                        rgba(255, 218, 230, 14),
                     )
                     .with_z_layer(z_layer),
                 );
-                y += 20.0;
+                y += 32.0;
                 yi += 1;
             }
-            let mut x = inner.x + 20.0;
+            let mut x = inner.x + 32.0;
             let mut xi = 0usize;
             while x < inner.right() {
                 scene.push_quad(
@@ -991,11 +1054,11 @@ pub fn append_biome_frame_texture(
                         inner.y,
                         1.0,
                         inner.height,
-                        rgba(255, 218, 230, 9),
+                        rgba(255, 218, 230, 14),
                     )
                     .with_z_layer(z_layer),
                 );
-                x += 20.0;
+                x += 32.0;
                 xi += 1;
             }
         }
@@ -1045,14 +1108,63 @@ pub fn append_primary_frame_ornaments(
     match biome_id {
         "ancient-temple" => {
             push_torch(scene, "orn_torch_top_l", top.x - 8.0, top.y - 10.0, t_ms, z);
-            push_torch(scene, "orn_torch_top_r", top.right() - 16.0, top.y - 10.0, t_ms, z);
-            push_torch(scene, "orn_torch_left_tr", left.right() - 30.0, left.y - 14.0, t_ms, z);
-            push_vine_corner(scene, "orn_vine_left_tl", left.x - 2.0, left.y - 2.0, false, z);
-            push_side_vine(scene, "orn_vine_left_side", left.x - 4.0, left.y + 56.0, false, z);
-            push_vine_corner(scene, "orn_vine_main_tl", main.x - 2.0, main.y - 2.0, false, z);
-            push_vine_corner(scene, "orn_vine_main_tr", main.right() - 42.0, main.y - 2.0, true, z);
+            push_torch(
+                scene,
+                "orn_torch_top_r",
+                top.right() - 16.0,
+                top.y - 10.0,
+                t_ms,
+                z,
+            );
+            push_torch(
+                scene,
+                "orn_torch_left_tr",
+                left.right() - 30.0,
+                left.y - 4.0,
+                t_ms,
+                z,
+            );
+            push_vine_corner(
+                scene,
+                "orn_vine_left_tl",
+                left.x - 2.0,
+                left.y - 2.0,
+                false,
+                z,
+            );
+            push_side_vine(
+                scene,
+                "orn_vine_left_side",
+                left.x - 4.0,
+                left.y + 56.0,
+                false,
+                z,
+            );
+            push_vine_corner(
+                scene,
+                "orn_vine_main_tl",
+                main.x - 2.0,
+                main.y - 2.0,
+                false,
+                z,
+            );
+            push_vine_corner(
+                scene,
+                "orn_vine_main_tr",
+                main.right() - 42.0,
+                main.y - 2.0,
+                true,
+                z,
+            );
             if let Some(rp) = right {
-                push_vine_corner(scene, "orn_vine_right_tr", rp.right() - 42.0, rp.y - 2.0, true, z);
+                push_vine_corner(
+                    scene,
+                    "orn_vine_right_tr",
+                    rp.right() - 42.0,
+                    rp.y - 2.0,
+                    true,
+                    z,
+                );
                 push_side_vine(
                     scene,
                     "orn_vine_right_side",
@@ -1064,16 +1176,36 @@ pub fn append_primary_frame_ornaments(
             }
         }
         "space" => {
-            push_pcb_corner(scene, "orn_pcb_top_l", top.x, top.y, false, z);
-            push_pcb_corner(scene, "orn_pcb_top_r", top.right() - 56.0, top.y, true, z);
             push_pcb_corner(scene, "orn_pcb_left_tl", left.x, left.y, false, z);
-            push_led_bank(scene, "orn_led_main", main.right() - 57.0, main.y + 6.0, t_ms, z);
+            push_led_bank(
+                scene,
+                "orn_led_main",
+                main.right() - 57.0,
+                main.y + 6.0,
+                t_ms,
+                z,
+            );
             if let Some(rp) = right {
-                push_led_bank(scene, "orn_led_right", rp.right() - 57.0, rp.y + 6.0, t_ms, z);
+                push_led_bank(
+                    scene,
+                    "orn_led_right",
+                    rp.right() - 57.0,
+                    rp.y + 6.0,
+                    t_ms,
+                    z,
+                );
             }
         }
         "christmas" => {
-            push_pine_garland(scene, "orn_xmas_garland", top.x, top.bottom() - 9.0, top.width, t_ms, z);
+            push_pine_garland(
+                scene,
+                "orn_xmas_garland",
+                top.x,
+                top.bottom() - 9.0,
+                top.width,
+                t_ms,
+                z,
+            );
             push_snow_cap(scene, "orn_xmas_snow_left", left, z);
             push_snow_cap(scene, "orn_xmas_snow_main", main, z);
             if let Some(rp) = right {
@@ -1082,7 +1214,14 @@ pub fn append_primary_frame_ornaments(
         }
         "cozy-studio" => {
             push_brass_screws(scene, "orn_screw_top", top, z);
-            push_keycap_charms(scene, "orn_charms_top", top.right() - 320.0, top.bottom() - 2.0, t_ms, z);
+            push_keycap_charms(
+                scene,
+                "orn_charms_top",
+                top.right() - 320.0,
+                top.bottom() - 7.0,
+                t_ms,
+                z,
+            );
             push_brass_screws(scene, "orn_screw_left", left, z);
             push_brass_screws(scene, "orn_screw_main", main, z);
             if let Some(rp) = right {
@@ -1090,65 +1229,324 @@ pub fn append_primary_frame_ornaments(
             }
         }
         "deep-ocean" => {
-            push_sonar_beacon(scene, "orn_sonar_top", top.right() - 26.0, top.y + 7.0, t_ms, z);
-            push_kelp(scene, "orn_kelp_left", left.x - 10.0, left.bottom() - 82.0, false, z);
-            push_coral_cluster(scene, "orn_coral_left", left.right() - 58.0, left.bottom() - 34.0, true, z);
-            push_sonar_beacon(scene, "orn_sonar_main", main.right() - 26.0, main.y + 7.0, t_ms, z);
-            push_coral_cluster(scene, "orn_coral_main", main.x + 10.0, main.bottom() - 34.0, false, z);
+            push_sonar_beacon(
+                scene,
+                "orn_sonar_top",
+                top.right() - 26.0,
+                top.y + 7.0,
+                t_ms,
+                z,
+            );
+            push_kelp(
+                scene,
+                "orn_kelp_left",
+                left.x - 10.0,
+                left.bottom() - 82.0,
+                false,
+                z,
+            );
+            push_coral_cluster(
+                scene,
+                "orn_coral_left",
+                left.right() - 58.0,
+                left.bottom() - 34.0,
+                true,
+                z,
+            );
+            push_sonar_beacon(
+                scene,
+                "orn_sonar_main",
+                main.right() - 26.0,
+                main.y + 7.0,
+                t_ms,
+                z,
+            );
+            push_coral_cluster(
+                scene,
+                "orn_coral_main",
+                main.x + 10.0,
+                main.bottom() - 34.0,
+                false,
+                z,
+            );
             if let Some(rp) = right {
-                push_kelp(scene, "orn_kelp_right", rp.right() - 18.0, rp.bottom() - 82.0, true, z);
+                push_kelp(
+                    scene,
+                    "orn_kelp_right",
+                    rp.right() - 18.0,
+                    rp.bottom() - 82.0,
+                    true,
+                    z,
+                );
             }
         }
         "sakura-shrine" => {
-            push_lantern(scene, "orn_lantern_top_l", top.x - 8.0, top.y - 4.0, t_ms, z);
-            push_lantern(scene, "orn_lantern_top_r", top.right() - 18.0, top.y - 4.0, t_ms, z);
-            push_shoji_corner(scene, "orn_shoji_left", left.x - 1.0, left.y - 1.0, false, z);
-            push_shoji_corner(scene, "orn_shoji_main_tl", main.x - 1.0, main.y - 1.0, false, z);
-            push_shoji_corner(scene, "orn_shoji_main_tr", main.right() - 37.0, main.y - 1.0, true, z);
+            push_lantern(
+                scene,
+                "orn_lantern_top_l",
+                top.x - 8.0,
+                top.y - 4.0,
+                t_ms,
+                z,
+            );
+            push_lantern(
+                scene,
+                "orn_lantern_top_r",
+                top.right() - 18.0,
+                top.y - 4.0,
+                t_ms,
+                z,
+            );
+            push_shoji_corner(
+                scene,
+                "orn_shoji_left",
+                left.x - 1.0,
+                left.y - 1.0,
+                false,
+                z,
+            );
+            push_shoji_corner(
+                scene,
+                "orn_shoji_main_tl",
+                main.x - 1.0,
+                main.y - 1.0,
+                false,
+                z,
+            );
+            push_shoji_corner(
+                scene,
+                "orn_shoji_main_tr",
+                main.right() - 37.0,
+                main.y - 1.0,
+                true,
+                z,
+            );
             if let Some(rp) = right {
-                push_shoji_corner(scene, "orn_shoji_right", rp.right() - 37.0, rp.y - 1.0, true, z);
+                push_shoji_corner(
+                    scene,
+                    "orn_shoji_right",
+                    rp.right() - 37.0,
+                    rp.y - 1.0,
+                    true,
+                    z,
+                );
             }
+            push_sakura_gutter_petals(scene, frames, t_ms, z);
         }
         "cyber-arcade" => {
             push_arcade_strip(scene, "orn_arcade_top", top.x, top.y - 3.0, top.width, z);
-            push_arcade_strip(scene, "orn_arcade_left", left.x, left.y - 3.0, left.width, z);
-            push_arcade_strip(scene, "orn_arcade_main", main.x, main.y - 3.0, main.width, z);
-            push_arcade_hud(scene, "orn_arcade_hud_main", main.right() - 62.0, main.y + 7.0, t_ms, z);
+            push_arcade_strip(
+                scene,
+                "orn_arcade_left",
+                left.x,
+                left.y - 3.0,
+                left.width,
+                z,
+            );
+            push_arcade_strip(
+                scene,
+                "orn_arcade_main",
+                main.x,
+                main.y - 3.0,
+                main.width,
+                z,
+            );
+            push_arcade_hud(
+                scene,
+                "orn_arcade_hud_main",
+                main.right() - 62.0,
+                main.y + 7.0,
+                t_ms,
+                z,
+            );
             if let Some(rp) = right {
                 push_arcade_strip(scene, "orn_arcade_right", rp.x, rp.y - 3.0, rp.width, z);
             }
         }
         "enchanted-forest" => {
-            push_mushroom_cluster(scene, "orn_shroom_top_l", top.x + 6.0, top.y - 18.0, false, t_ms, z);
-            push_mushroom_cluster(scene, "orn_shroom_top_r", top.right() - 52.0, top.y - 18.0, true, t_ms, z);
-            push_mushroom_cluster(scene, "orn_shroom_left_tr", left.right() - 50.0, left.y - 18.0, true, t_ms, z);
-            push_forest_roots(scene, "orn_roots_left", left.x - 4.0, left.y + 56.0, false, z);
-            push_mushroom_cluster(scene, "orn_shroom_main_tl", main.x + 6.0, main.y - 18.0, false, t_ms, z);
+            push_mushroom_cluster(
+                scene,
+                "orn_shroom_top_l",
+                top.x + 6.0,
+                top.y - 18.0,
+                false,
+                t_ms,
+                z,
+            );
+            push_mushroom_cluster(
+                scene,
+                "orn_shroom_top_r",
+                top.right() - 52.0,
+                top.y - 18.0,
+                true,
+                t_ms,
+                z,
+            );
+            push_mushroom_cluster(
+                scene,
+                "orn_shroom_left_tr",
+                left.right() - 50.0,
+                left.y - 18.0,
+                true,
+                t_ms,
+                z,
+            );
+            push_forest_roots(
+                scene,
+                "orn_roots_left",
+                left.x - 4.0,
+                left.y + 56.0,
+                false,
+                z,
+            );
+            push_mushroom_cluster(
+                scene,
+                "orn_shroom_main_tl",
+                main.x + 6.0,
+                main.y - 18.0,
+                false,
+                t_ms,
+                z,
+            );
             if let Some(rp) = right {
-                push_mushroom_cluster(scene, "orn_shroom_right_tr", rp.right() - 52.0, rp.y - 18.0, true, t_ms, z);
-                push_forest_roots(scene, "orn_roots_right", rp.right() - 14.0, rp.bottom() - 122.0, true, z);
+                push_mushroom_cluster(
+                    scene,
+                    "orn_shroom_right_tr",
+                    rp.right() - 52.0,
+                    rp.y - 18.0,
+                    true,
+                    t_ms,
+                    z,
+                );
+                push_forest_roots(
+                    scene,
+                    "orn_roots_right",
+                    rp.right() - 14.0,
+                    rp.bottom() - 122.0,
+                    true,
+                    z,
+                );
             }
         }
         "fourth-of-july" => {
-            push_bunting_banner(scene, "orn_july_bunting", top.x, top.bottom() - 9.0, top.width, t_ms, z);
-            push_sparkler(scene, "orn_sparkler_top_l", top.x - 6.0, top.y - 10.0, t_ms, z);
-            push_sparkler(scene, "orn_sparkler_top_r", top.right() - 20.0, top.y - 10.0, t_ms, z);
-            push_sparkler(scene, "orn_sparkler_left", left.right() - 32.0, left.y - 14.0, t_ms, z);
-            push_sparkler(scene, "orn_sparkler_main_l", main.x - 6.0, main.y - 12.0, t_ms, z);
-            push_sparkler(scene, "orn_sparkler_main_r", main.right() - 20.0, main.y - 12.0, t_ms, z);
+            push_bunting_banner(
+                scene,
+                "orn_july_bunting",
+                top.x,
+                top.bottom() - 9.0,
+                top.width,
+                t_ms,
+                z,
+            );
+            push_sparkler(
+                scene,
+                "orn_sparkler_top_l",
+                top.x - 6.0,
+                top.y - 10.0,
+                t_ms,
+                z,
+            );
+            push_sparkler(
+                scene,
+                "orn_sparkler_top_r",
+                top.right() - 20.0,
+                top.y - 10.0,
+                t_ms,
+                z,
+            );
+            push_sparkler(
+                scene,
+                "orn_sparkler_left",
+                left.right() - 32.0,
+                left.y - 14.0,
+                t_ms,
+                z,
+            );
+            push_sparkler(
+                scene,
+                "orn_sparkler_main_l",
+                main.x - 6.0,
+                main.y - 12.0,
+                t_ms,
+                z,
+            );
+            push_sparkler(
+                scene,
+                "orn_sparkler_main_r",
+                main.right() - 20.0,
+                main.y - 12.0,
+                t_ms,
+                z,
+            );
             if let Some(rp) = right {
-                push_sparkler(scene, "orn_sparkler_right", rp.right() - 20.0, rp.y - 12.0, t_ms, z);
+                push_sparkler(
+                    scene,
+                    "orn_sparkler_right",
+                    rp.right() - 20.0,
+                    rp.y - 12.0,
+                    t_ms,
+                    z,
+                );
             }
         }
         "halloween" => {
-            push_jack_o_lantern(scene, "orn_pumpkin_top_l", top.x - 8.0, top.y - 10.0, t_ms, z);
-            push_jack_o_lantern(scene, "orn_pumpkin_top_r", top.right() - 22.0, top.y - 10.0, t_ms, z);
-            push_spiderweb_corner(scene, "orn_web_left_tl", left.x - 2.0, left.y - 2.0, false, z);
-            push_jack_o_lantern(scene, "orn_pumpkin_left", left.right() - 36.0, left.y - 12.0, t_ms, z);
-            push_spiderweb_corner(scene, "orn_web_main_tl", main.x - 2.0, main.y - 2.0, false, z);
-            push_spiderweb_corner(scene, "orn_web_main_tr", main.right() - 42.0, main.y - 2.0, true, z);
+            push_jack_o_lantern(
+                scene,
+                "orn_pumpkin_top_l",
+                top.x - 8.0,
+                top.y - 10.0,
+                t_ms,
+                z,
+            );
+            push_jack_o_lantern(
+                scene,
+                "orn_pumpkin_top_r",
+                top.right() - 22.0,
+                top.y - 10.0,
+                t_ms,
+                z,
+            );
+            push_spiderweb_corner(
+                scene,
+                "orn_web_left_tl",
+                left.x - 2.0,
+                left.y - 2.0,
+                false,
+                z,
+            );
+            push_jack_o_lantern(
+                scene,
+                "orn_pumpkin_left",
+                left.right() - 36.0,
+                left.y - 12.0,
+                t_ms,
+                z,
+            );
+            push_spiderweb_corner(
+                scene,
+                "orn_web_main_tl",
+                main.x - 2.0,
+                main.y - 2.0,
+                false,
+                z,
+            );
+            push_spiderweb_corner(
+                scene,
+                "orn_web_main_tr",
+                main.right() - 42.0,
+                main.y - 2.0,
+                true,
+                z,
+            );
             if let Some(rp) = right {
-                push_spiderweb_corner(scene, "orn_web_right_tr", rp.right() - 42.0, rp.y - 2.0, true, z);
+                push_spiderweb_corner(
+                    scene,
+                    "orn_web_right_tr",
+                    rp.right() - 42.0,
+                    rp.y - 2.0,
+                    true,
+                    z,
+                );
             }
         }
         _ => {
@@ -1177,7 +1575,14 @@ pub fn append_modal_ornaments(
             push_vine_corner(scene, "morn_vine_tl", m.x - 2.0, m.y - 2.0, false, z);
             push_vine_corner(scene, "morn_vine_tr", m.right() - 42.0, m.y - 2.0, true, z);
             push_side_vine(scene, "morn_vine_side_l", m.x - 4.0, m.y + 56.0, false, z);
-            push_side_vine(scene, "morn_vine_side_r", m.right() - 12.0, m.bottom() - 128.0, true, z);
+            push_side_vine(
+                scene,
+                "morn_vine_side_r",
+                m.right() - 12.0,
+                m.bottom() - 128.0,
+                true,
+                z,
+            );
         }
         "space" => {
             push_pcb_corner(scene, "morn_pcb_tl", m.x, m.y, false, z);
@@ -1186,24 +1591,70 @@ pub fn append_modal_ornaments(
         }
         "christmas" => {
             push_snow_cap(scene, "morn_snow", m, z);
-            push_pine_garland(scene, "morn_garland", m.x, m.bottom() - 8.0, m.width, t_ms, z);
+            push_pine_garland(
+                scene,
+                "morn_garland",
+                m.x,
+                m.bottom() - 8.0,
+                m.width,
+                t_ms,
+                z,
+            );
         }
         "cozy-studio" => {
             push_brass_screws(scene, "morn_screws", m, z);
-            push_keycap_charms(scene, "morn_charms", m.right() - 122.0, m.bottom() - 2.0, t_ms, z);
+            push_keycap_charms(
+                scene,
+                "morn_charms",
+                m.right() - 122.0,
+                m.bottom() - 2.0,
+                t_ms,
+                z,
+            );
         }
         "deep-ocean" => {
-            push_kelp(scene, "morn_kelp_bl", m.x - 10.0, m.bottom() - 82.0, false, z);
-            push_kelp(scene, "morn_kelp_br", m.right() - 18.0, m.bottom() - 82.0, true, z);
-            push_coral_cluster(scene, "morn_coral_bl", m.x + 10.0, m.bottom() - 34.0, false, z);
+            push_kelp(
+                scene,
+                "morn_kelp_bl",
+                m.x - 10.0,
+                m.bottom() - 82.0,
+                false,
+                z,
+            );
+            push_kelp(
+                scene,
+                "morn_kelp_br",
+                m.right() - 18.0,
+                m.bottom() - 82.0,
+                true,
+                z,
+            );
+            push_coral_cluster(
+                scene,
+                "morn_coral_bl",
+                m.x + 10.0,
+                m.bottom() - 34.0,
+                false,
+                z,
+            );
             push_sonar_beacon(scene, "morn_sonar", m.right() - 42.0, m.y - 10.0, t_ms, z);
         }
         "sakura-shrine" => {
             push_lantern(scene, "morn_lantern_l", m.x - 8.0, m.y - 4.0, t_ms, z);
-            push_lantern(scene, "morn_lantern_r", m.right() - 18.0, m.y - 4.0, t_ms, z);
+            push_lantern(
+                scene,
+                "morn_lantern_r",
+                m.right() - 18.0,
+                m.y - 4.0,
+                t_ms,
+                z,
+            );
             push_shoji_corner(scene, "morn_shoji_tl", m.x - 1.0, m.y - 1.0, false, z);
             push_shoji_corner(scene, "morn_shoji_tr", m.right() - 37.0, m.y - 1.0, true, z);
-            for (i, (xp, del)) in [(0.16, 0u64), (0.48, 1100), (0.78, 2000)].iter().enumerate() {
+            for (i, (xp, del)) in [(0.16, 0u64), (0.48, 1100), (0.78, 2000)]
+                .iter()
+                .enumerate()
+            {
                 let p = linear_phase(t_ms, 3_400, *del);
                 let px = m.x + m.width * xp;
                 let py = m.y + p * (m.height * 0.6);
@@ -1224,22 +1675,74 @@ pub fn append_modal_ornaments(
         "cyber-arcade" => {
             push_arcade_strip(scene, "morn_arcade_top", m.x, m.y - 3.0, m.width, z);
             push_arcade_strip(scene, "morn_arcade_bot", m.x, m.bottom() - 3.0, m.width, z);
-            push_arcade_hud(scene, "morn_arcade_hud", m.right() - 88.0, m.y - 13.0, t_ms, z);
+            push_arcade_hud(
+                scene,
+                "morn_arcade_hud",
+                m.right() - 88.0,
+                m.y - 13.0,
+                t_ms,
+                z,
+            );
         }
         "enchanted-forest" => {
-            push_mushroom_cluster(scene, "morn_shroom_tl", m.x + 6.0, m.y - 18.0, false, t_ms, z);
-            push_mushroom_cluster(scene, "morn_shroom_tr", m.right() - 52.0, m.y - 18.0, true, t_ms, z);
+            push_mushroom_cluster(
+                scene,
+                "morn_shroom_tl",
+                m.x + 6.0,
+                m.y - 18.0,
+                false,
+                t_ms,
+                z,
+            );
+            push_mushroom_cluster(
+                scene,
+                "morn_shroom_tr",
+                m.right() - 52.0,
+                m.y - 18.0,
+                true,
+                t_ms,
+                z,
+            );
             push_forest_roots(scene, "morn_roots_l", m.x - 4.0, m.y + 56.0, false, z);
-            push_forest_roots(scene, "morn_roots_r", m.right() - 14.0, m.bottom() - 122.0, true, z);
+            push_forest_roots(
+                scene,
+                "morn_roots_r",
+                m.right() - 14.0,
+                m.bottom() - 122.0,
+                true,
+                z,
+            );
         }
         "fourth-of-july" => {
-            push_bunting_banner(scene, "morn_bunting", m.x, m.bottom() - 8.0, m.width, t_ms, z);
+            push_bunting_banner(
+                scene,
+                "morn_bunting",
+                m.x,
+                m.bottom() - 8.0,
+                m.width,
+                t_ms,
+                z,
+            );
             push_sparkler(scene, "morn_sparkler_l", m.x - 6.0, m.y - 10.0, t_ms, z);
-            push_sparkler(scene, "morn_sparkler_r", m.right() - 20.0, m.y - 10.0, t_ms, z);
+            push_sparkler(
+                scene,
+                "morn_sparkler_r",
+                m.right() - 20.0,
+                m.y - 10.0,
+                t_ms,
+                z,
+            );
         }
         "halloween" => {
             push_jack_o_lantern(scene, "morn_pumpkin_l", m.x - 8.0, m.y - 10.0, t_ms, z);
-            push_jack_o_lantern(scene, "morn_pumpkin_r", m.right() - 22.0, m.y - 10.0, t_ms, z);
+            push_jack_o_lantern(
+                scene,
+                "morn_pumpkin_r",
+                m.right() - 22.0,
+                m.y - 10.0,
+                t_ms,
+                z,
+            );
             push_spiderweb_corner(scene, "morn_web_tl", m.x - 2.0, m.y - 2.0, false, z);
             push_spiderweb_corner(scene, "morn_web_tr", m.right() - 42.0, m.y - 2.0, true, z);
         }
@@ -1280,25 +1783,63 @@ fn push_torch(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z: u
 
 fn push_vine_corner(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
     scene.push_sprite(
-        SceneSprite::new(id, Rect::new(x, y, 44.0, 44.0), 24, 24, Arc::clone(vine_corner_sprite()))
-            .with_flip_x(flip_x)
-            .with_z_layer(z),
+        SceneSprite::new(
+            id,
+            Rect::new(x, y, 44.0, 44.0),
+            24,
+            24,
+            Arc::clone(vine_corner_sprite()),
+        )
+        .with_flip_x(flip_x)
+        .with_z_layer(z),
     );
 }
 
 fn push_side_vine(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
     scene.push_sprite(
-        SceneSprite::new(id, Rect::new(x, y, 16.0, 96.0), 8, 48, Arc::clone(side_vine_sprite()))
-            .with_flip_x(flip_x)
-            .with_z_layer(z),
+        SceneSprite::new(
+            id,
+            Rect::new(x, y, 16.0, 96.0),
+            8,
+            48,
+            Arc::clone(side_vine_sprite()),
+        )
+        .with_flip_x(flip_x)
+        .with_z_layer(z),
     );
+}
+
+/// Appends Space biome corner PCB traces inside the top bar behind interactive controls.
+pub fn append_space_top_bar_pcb_corners(scene: &mut RenderScene, top: Rect, z: u8) {
+    push_pcb_corner(scene, "orn_pcb_top_l", top.x, top.y, false, z);
+    push_pcb_corner(scene, "orn_pcb_top_r", top.right() - 56.0, top.y, true, z);
+}
+
+/// Appends the Space biome `49x14px` 4-LED bank (`#060b14` box, `#1e3a5f` border, 4 colored LEDs).
+pub fn append_space_led_bank(
+    scene: &mut RenderScene,
+    id: &str,
+    x: f64,
+    y: f64,
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let t_ms = if reduce_motion { 0 } else { now_ms };
+    push_led_bank(scene, id, x, y, t_ms, z);
 }
 
 fn push_pcb_corner(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
     scene.push_sprite(
-        SceneSprite::new(id, Rect::new(x, y, 56.0, 32.0), 28, 16, Arc::clone(pcb_corner_sprite()))
-            .with_flip_x(flip_x)
-            .with_z_layer(z),
+        SceneSprite::new(
+            id,
+            Rect::new(x, y, 56.0, 32.0),
+            28,
+            16,
+            Arc::clone(pcb_corner_sprite()),
+        )
+        .with_flip_x(flip_x)
+        .with_z_layer(z),
     );
 }
 
@@ -1378,16 +1919,18 @@ fn push_pine_garland(
         rgb(0x60, 0xa5, 0xfa),
         rgb(0xf4, 0x72, 0xb6),
     ];
-    let swag_w = 64.0;
-    let count = ((width / swag_w).ceil() as usize).clamp(1, 24);
+    let swag_w: f64 = 64.0;
+    let count = ((width / 136.0).round() as usize).clamp(1, 10);
     let step = width / (count as f64);
+    let draw_w = swag_w.min(step);
     let swag = pine_garland_swag_sprite();
+    let bulb_z = z.saturating_add(1);
     for i in 0..count {
-        let sx = x + (i as f64) * step;
+        let sx = x + (i as f64) * step + (step - draw_w) * 0.5;
         scene.push_sprite(
             SceneSprite::new(
                 format!("{id}_sw_{i}"),
-                Rect::new(sx, y, step.min(swag_w), 24.0),
+                Rect::new(sx, y, draw_w, 24.0),
                 32,
                 12,
                 Arc::clone(swag),
@@ -1400,26 +1943,57 @@ fn push_pine_garland(
         let b2_on = step_phase(t_ms, 1_300, ((i + 3) as u64) * 310, 2) < 0.5;
         let a1 = if b1_on { 255 } else { 110 };
         let a2 = if b2_on { 255 } else { 110 };
-        let bulb_z = z.saturating_add(1);
+        let b1x = sx + draw_w * 0.22;
+        let b1y = y + 11.0;
+        if b1_on {
+            scene.push_glow(SceneGlow::new(
+                format!("{id}_b1g_{i}"),
+                b1x + 3.0,
+                b1y + 3.0,
+                10.0,
+                [
+                    rgba(c1.r, c1.g, c1.b, 92),
+                    rgba(c1.r, c1.g, c1.b, 28),
+                    rgba(c1.r, c1.g, c1.b, 0),
+                ],
+                bulb_z,
+            ));
+        }
         scene.push_quad(
             SceneQuad::new(
                 format!("{id}_b1_{i}"),
                 "ornament",
-                sx + 14.0,
-                y + 11.0,
+                b1x,
+                b1y,
                 6.0,
                 6.0,
                 rgba(c1.r, c1.g, c1.b, a1),
             )
             .with_z_layer(bulb_z),
         );
-        if sx + 48.0 <= x + width {
+        let b2x = sx + draw_w * 0.66;
+        let b2y = y + 13.0;
+        if b2x + 6.0 <= x + width {
+            if b2_on {
+                scene.push_glow(SceneGlow::new(
+                    format!("{id}_b2g_{i}"),
+                    b2x + 3.0,
+                    b2y + 3.0,
+                    10.0,
+                    [
+                        rgba(c2.r, c2.g, c2.b, 92),
+                        rgba(c2.r, c2.g, c2.b, 28),
+                        rgba(c2.r, c2.g, c2.b, 0),
+                    ],
+                    bulb_z,
+                ));
+            }
             scene.push_quad(
                 SceneQuad::new(
                     format!("{id}_b2_{i}"),
                     "ornament",
-                    sx + 42.0,
-                    y + 13.0,
+                    b2x,
+                    b2y,
                     6.0,
                     6.0,
                     rgba(c2.r, c2.g, c2.b, a2),
@@ -1452,32 +2026,46 @@ fn push_brass_screws(scene: &mut RenderScene, id: &str, rect: Rect, z: u8) {
     }
 }
 
-fn push_keycap_charms(
-    scene: &mut RenderScene,
-    id: &str,
-    x: f64,
-    y: f64,
-    t_ms: u64,
-    z: u8,
-) {
+fn push_keycap_charms(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z: u8) {
     let charms: [(Option<&str>, ColorRgba, ColorRgba, u64); 4] = [
         (None, rgb(0xf5, 0x9e, 0x0b), rgb(0x1c, 0x19, 0x17), 0),
         (Some("O"), rgb(0xfe, 0xf3, 0xc7), rgb(0x29, 0x25, 0x24), 400),
         (Some("w"), rgb(0xfd, 0xba, 0x74), rgb(0x29, 0x25, 0x24), 800),
-        (Some("O"), rgb(0xfe, 0xf3, 0xc7), rgb(0x29, 0x25, 0x24), 1200),
+        (
+            Some("O"),
+            rgb(0xfe, 0xf3, 0xc7),
+            rgb(0x29, 0x25, 0x24),
+            1200,
+        ),
     ];
     for (i, (label, bg, fg, del)) in charms.iter().enumerate() {
         let sway = (linear_phase(t_ms, 3_200, *del) * TAU).sin() * 1.5;
         let cx = x + (i as f64) * 26.0 + sway;
         scene.push_quad(
-            SceneQuad::new(format!("{id}_pin_{i}"), "ornament", cx + 8.0, y, 2.0, 6.0, rgb(0xd9, 0xa0, 0x5b))
-                .with_z_layer(z),
+            SceneQuad::new(
+                format!("{id}_pin_{i}"),
+                "ornament",
+                cx + 8.0,
+                y,
+                2.0,
+                6.0,
+                rgb(0xd9, 0xa0, 0x5b),
+            )
+            .with_z_layer(z),
         );
         scene.push_quad(
-            SceneQuad::new(format!("{id}_cap_{i}"), "ornament", cx, y + 6.0, 18.0, 18.0, *bg)
-                .with_border(rgb(0x29, 0x25, 0x24), 2.0)
-                .with_shadow(2.0, 2.0, 115)
-                .with_z_layer(z),
+            SceneQuad::new(
+                format!("{id}_cap_{i}"),
+                "ornament",
+                cx,
+                y + 6.0,
+                18.0,
+                18.0,
+                *bg,
+            )
+            .with_border(rgb(0x29, 0x25, 0x24), 2.0)
+            .with_shadow(2.0, 2.0, 115)
+            .with_z_layer(z),
         );
         if let Some(ch) = label {
             scene.push_text(
@@ -1508,9 +2096,15 @@ fn push_keycap_charms(
 
 fn push_kelp(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
     scene.push_sprite(
-        SceneSprite::new(id, Rect::new(x, y, 28.0, 84.0), 16, 48, Arc::clone(kelp_sprite()))
-            .with_flip_x(flip_x)
-            .with_z_layer(z),
+        SceneSprite::new(
+            id,
+            Rect::new(x, y, 28.0, 84.0),
+            16,
+            48,
+            Arc::clone(kelp_sprite()),
+        )
+        .with_flip_x(flip_x)
+        .with_z_layer(z),
     );
 }
 
@@ -1562,8 +2156,16 @@ fn push_sonar_beacon(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u6
         );
     }
     scene.push_quad(
-        SceneQuad::new(format!("{id}_core"), "ornament", cx - 3.0, cy - 3.0, 6.0, 6.0, rgb(0x2d, 0xd4, 0xbf))
-            .with_z_layer(z),
+        SceneQuad::new(
+            format!("{id}_core"),
+            "ornament",
+            cx - 3.0,
+            cy - 3.0,
+            6.0,
+            6.0,
+            rgb(0x2d, 0xd4, 0xbf),
+        )
+        .with_z_layer(z),
     );
 }
 
@@ -1591,6 +2193,55 @@ fn push_lantern(scene: &mut RenderScene, id: &str, x: f64, y: f64, t_ms: u64, z:
         )
         .with_z_layer(z),
     );
+}
+
+fn push_sakura_gutter_petals(scene: &mut RenderScene, frames: PrimaryFrameRects, t_ms: u64, z: u8) {
+    let top = frames.top_bar;
+    let left = frames.left_rail;
+    let main = frames.main_term;
+    let p0 = (linear_phase(t_ms, 5_600, 0) * TAU).sin() * 2.5;
+    let p1 = (linear_phase(t_ms, 6_400, 1_100) * TAU).sin() * 2.5;
+    let p2 = (linear_phase(t_ms, 5_200, 2_300) * TAU).sin() * 2.0;
+
+    let mut spots = vec![
+        // Top-left gutter between top bar and left rail (matches 10-biome-sakura-shrine.png)
+        (left.x + 56.0 + p0, top.bottom() + 2.0),
+        // Inter-panel gutter between left rail and center terminal
+        (left.right() + 2.0, left.y + 168.0 + p1 * 4.0),
+        // Outer left margin gutter
+        ((left.x - 9.0).max(2.0), left.y + 320.0 + p2 * 4.0),
+    ];
+    if let Some(rp) = frames.right_panel {
+        spots.push((main.right() + 2.0, rp.y + 210.0 + p0 * 4.0));
+        spots.push((rp.x + 72.0 + p2, top.bottom() + 2.0));
+    }
+
+    for (i, (px, py)) in spots.into_iter().enumerate() {
+        scene.push_quad(
+            SceneQuad::new(
+                format!("orn_sakura_petal_sh_{i}"),
+                "ornament",
+                px + 2.0,
+                py + 2.0,
+                6.0,
+                4.0,
+                rgba(0xfb, 0xcf, 0xe8, 160),
+            )
+            .with_z_layer(z),
+        );
+        scene.push_quad(
+            SceneQuad::new(
+                format!("orn_sakura_petal_{i}"),
+                "ornament",
+                px,
+                py,
+                6.0,
+                4.0,
+                rgba(0xf9, 0xa8, 0xd4, 224),
+            )
+            .with_z_layer(z),
+        );
+    }
 }
 
 fn push_shoji_corner(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
@@ -1719,16 +2370,17 @@ fn push_bunting_banner(
     t_ms: u64,
     z: u8,
 ) {
-    let swag_w = 64.0;
-    let count = ((width / swag_w).ceil() as usize).clamp(1, 24);
+    let swag_w: f64 = 64.0;
+    let count = ((width / 136.0).round() as usize).clamp(1, 10);
     let step = width / (count as f64);
+    let draw_w = swag_w.min(step);
     let swag = bunting_swag_sprite();
     for i in 0..count {
-        let sx = x + (i as f64) * step;
+        let sx = x + (i as f64) * step + (step - draw_w) * 0.5;
         scene.push_sprite(
             SceneSprite::new(
                 format!("{id}_sw_{i}"),
-                Rect::new(sx, y, step.min(swag_w), 24.0),
+                Rect::new(sx, y, draw_w, 24.0),
                 32,
                 12,
                 Arc::clone(swag),
@@ -1740,7 +2392,7 @@ fn push_bunting_banner(
             SceneQuad::new(
                 format!("{id}_star_{i}"),
                 "ornament",
-                sx + 30.0,
+                sx + draw_w * 0.5 - 3.0,
                 y + 17.0,
                 6.0,
                 6.0,
@@ -1862,7 +2514,12 @@ pub fn append_habitat_room_scene(
     scene.push_sprite(
         SceneSprite::new(
             "hab_ground",
-            Rect::new(stage_rect.x, stage_rect.bottom() - 20.0, stage_rect.width, 20.0),
+            Rect::new(
+                stage_rect.x,
+                stage_rect.bottom() - 20.0,
+                stage_rect.width,
+                20.0,
+            ),
             130,
             10,
             ground,
@@ -1877,27 +2534,79 @@ pub fn append_habitat_room_scene(
     let (left_px, right_px) = habitat_prop_sprites(biome_id, alt_frame);
 
     scene.push_sprite(
-        SceneSprite::new("hab_prop_left", Rect::new(left_x, prop_y, 32.0, 40.0), 16, 20, left_px)
-            .with_z_layer(z),
+        SceneSprite::new(
+            "hab_prop_left",
+            Rect::new(left_x, prop_y, 32.0, 40.0),
+            16,
+            20,
+            left_px,
+        )
+        .with_z_layer(z),
     );
     scene.push_sprite(
-        SceneSprite::new("hab_prop_right", Rect::new(right_x, prop_y, 32.0, 40.0), 16, 20, right_px)
-            .with_z_layer(z),
+        SceneSprite::new(
+            "hab_prop_right",
+            Rect::new(right_x, prop_y, 32.0, 40.0),
+            16,
+            20,
+            right_px,
+        )
+        .with_z_layer(z),
     );
 }
 
 fn habitat_sky_stops(biome_id: &str) -> (ColorRgba, ColorRgba, ColorRgba) {
     match biome_id {
-        "space" => (rgb(0x06, 0x0a, 0x14), rgb(0x0b, 0x13, 0x26), rgb(0x11, 0x1d, 0x36)),
-        "christmas" => (rgb(0x0d, 0x16, 0x24), rgb(0x15, 0x22, 0x36), rgb(0x1d, 0x2d, 0x44)),
-        "cozy-studio" => (rgb(0x1b, 0x15, 0x12), rgb(0x26, 0x1d, 0x17), rgb(0x31, 0x25, 0x1d)),
-        "deep-ocean" => (rgb(0x05, 0x16, 0x22), rgb(0x08, 0x23, 0x34), rgb(0x0c, 0x31, 0x47)),
-        "sakura-shrine" => (rgb(0x1b, 0x11, 0x1c), rgb(0x29, 0x18, 0x29), rgb(0x37, 0x20, 0x34)),
-        "cyber-arcade" => (rgb(0x0b, 0x06, 0x18), rgb(0x15, 0x0a, 0x2c), rgb(0x20, 0x0e, 0x40)),
-        "enchanted-forest" => (rgb(0x0b, 0x16, 0x10), rgb(0x12, 0x24, 0x19), rgb(0x19, 0x31, 0x22)),
-        "fourth-of-july" => (rgb(0x07, 0x0b, 0x1a), rgb(0x0f, 0x17, 0x34), rgb(0x19, 0x25, 0x4d)),
-        "halloween" => (rgb(0x0c, 0x07, 0x14), rgb(0x17, 0x0e, 0x26), rgb(0x23, 0x14, 0x38)),
-        _ => (rgb(0x17, 0x11, 0x0d), rgb(0x24, 0x19, 0x11), rgb(0x2f, 0x20, 0x14)),
+        "space" => (
+            rgb(0x06, 0x0a, 0x14),
+            rgb(0x0b, 0x13, 0x26),
+            rgb(0x11, 0x1d, 0x36),
+        ),
+        "christmas" => (
+            rgb(0x0d, 0x16, 0x24),
+            rgb(0x15, 0x22, 0x36),
+            rgb(0x1d, 0x2d, 0x44),
+        ),
+        "cozy-studio" => (
+            rgb(0x1b, 0x15, 0x12),
+            rgb(0x26, 0x1d, 0x17),
+            rgb(0x31, 0x25, 0x1d),
+        ),
+        "deep-ocean" => (
+            rgb(0x05, 0x16, 0x22),
+            rgb(0x08, 0x23, 0x34),
+            rgb(0x0c, 0x31, 0x47),
+        ),
+        "sakura-shrine" => (
+            rgb(0x1b, 0x11, 0x1c),
+            rgb(0x29, 0x18, 0x29),
+            rgb(0x37, 0x20, 0x34),
+        ),
+        "cyber-arcade" => (
+            rgb(0x0b, 0x06, 0x18),
+            rgb(0x15, 0x0a, 0x2c),
+            rgb(0x20, 0x0e, 0x40),
+        ),
+        "enchanted-forest" => (
+            rgb(0x0b, 0x16, 0x10),
+            rgb(0x12, 0x24, 0x19),
+            rgb(0x19, 0x31, 0x22),
+        ),
+        "fourth-of-july" => (
+            rgb(0x07, 0x0b, 0x1a),
+            rgb(0x0f, 0x17, 0x34),
+            rgb(0x19, 0x25, 0x4d),
+        ),
+        "halloween" => (
+            rgb(0x0c, 0x07, 0x14),
+            rgb(0x17, 0x0e, 0x26),
+            rgb(0x23, 0x14, 0x38),
+        ),
+        _ => (
+            rgb(0x17, 0x11, 0x0d),
+            rgb(0x24, 0x19, 0x11),
+            rgb(0x2f, 0x20, 0x14),
+        ),
     }
 }
 
@@ -2078,7 +2787,13 @@ fn dressing_room_sprite(biome_id: &str) -> Arc<Vec<u8>> {
                 let frac = f64::from(row) / 32.0;
                 let left = (94.0 - 18.0 * frac).round() as i32;
                 let right = (126.0 + 18.0 * frac).round() as i32;
-                c.rect(left, row, right - left, 1, rgba(p.acc.r, p.acc.g, p.acc.b, 36));
+                c.rect(
+                    left,
+                    row,
+                    right - left,
+                    1,
+                    rgba(p.acc.r, p.acc.g, p.acc.b, 36),
+                );
             }
             c.rect(18, 6, 22, 24, p.floor);
             c.rect(20, 8, 18, 20, rgba(p.sub.r, p.sub.g, p.sub.b, 56));
@@ -2542,9 +3257,8 @@ fn biome_slot_index(biome_id: &str) -> usize {
 
 fn habitat_ground_sprite(biome_id: &str) -> Arc<Vec<u8>> {
     static GROUNDS: OnceLock<[Arc<Vec<u8>>; 10]> = OnceLock::new();
-    let table = GROUNDS.get_or_init(|| {
-        std::array::from_fn(|i| build_habitat_ground_sprite(ALL_BIOME_IDS[i]))
-    });
+    let table = GROUNDS
+        .get_or_init(|| std::array::from_fn(|i| build_habitat_ground_sprite(ALL_BIOME_IDS[i])));
     Arc::clone(&table[biome_slot_index(biome_id)])
 }
 
@@ -2696,15 +3410,45 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             l.rect(3, 5, 10, 7, rgb(0x0f, 0x17, 0x2a));
             l.rect(4, 6, 5, 1, rgb(0x38, 0xbd, 0xf8));
             l.rect(4, 8, 7, 1, rgb(0x22, 0xd3, 0xee));
-            l.rect(10, 6, 2, 1, if alt { rgb(0x4a, 0xde, 0x80) } else { rgb(0x16, 0x65, 0x34) });
-            l.rect(4, 10, 2, 1, if alt { rgb(0x71, 0x3f, 0x12) } else { rgb(0xfa, 0xcc, 0x15) });
+            l.rect(
+                10,
+                6,
+                2,
+                1,
+                if alt {
+                    rgb(0x4a, 0xde, 0x80)
+                } else {
+                    rgb(0x16, 0x65, 0x34)
+                },
+            );
+            l.rect(
+                4,
+                10,
+                2,
+                1,
+                if alt {
+                    rgb(0x71, 0x3f, 0x12)
+                } else {
+                    rgb(0xfa, 0xcc, 0x15)
+                },
+            );
             l.rect(7, 10, 4, 1, rgb(0x38, 0xbd, 0xf8));
             l.rect(4, 14, 8, 4, rgb(0x1e, 0x29, 0x3b));
             l.rect(2, 18, 12, 2, rgb(0x47, 0x55, 0x69));
             // Right: Power Core.
             r.rect(4, 2, 8, 2, rgb(0x47, 0x55, 0x69));
             r.rect(5, 4, 6, 12, rgb(0x0f, 0x17, 0x2a));
-            r.rect(6, 5, 4, 10, if alt { rgb(0x38, 0xbd, 0xf8) } else { rgb(0x0e, 0xa5, 0xe9) });
+            r.rect(
+                6,
+                5,
+                4,
+                10,
+                if alt {
+                    rgb(0x38, 0xbd, 0xf8)
+                } else {
+                    rgb(0x0e, 0xa5, 0xe9)
+                },
+            );
             r.rect(7, 6, 2, 8, rgb(0xe0, 0xf2, 0xfe));
             r.rect(4, 8, 8, 1, rgb(0x64, 0x74, 0x8b));
             r.rect(4, 12, 8, 1, rgb(0x64, 0x74, 0x8b));
@@ -2712,7 +3456,17 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
         }
         "christmas" => {
             // Left: Twinkling Pine Tree.
-            l.rect(7, 1, 2, 2, if alt { rgb(0xfd, 0xe0, 0x47) } else { rgb(0xfb, 0xbf, 0x24) });
+            l.rect(
+                7,
+                1,
+                2,
+                2,
+                if alt {
+                    rgb(0xfd, 0xe0, 0x47)
+                } else {
+                    rgb(0xfb, 0xbf, 0x24)
+                },
+            );
             l.rect(6, 3, 4, 3, rgb(0x22, 0xc5, 0x5e));
             l.rect(4, 6, 8, 3, rgb(0x16, 0xa3, 0x4a));
             l.rect(3, 9, 10, 4, rgb(0x15, 0x80, 0x3d));
@@ -2862,8 +3616,16 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
         "halloween" => {
             // Left: Flickering Jack-o-Lantern.
             draw_pumpkin_body(&mut l, 6);
-            let eye = if alt { rgb(0xff, 0xff, 0xff) } else { rgb(0xfe, 0xf0, 0x8a) };
-            let mouth = if alt { rgb(0xfd, 0xe0, 0x47) } else { rgb(0xfe, 0xf0, 0x8a) };
+            let eye = if alt {
+                rgb(0xff, 0xff, 0xff)
+            } else {
+                rgb(0xfe, 0xf0, 0x8a)
+            };
+            let mouth = if alt {
+                rgb(0xfd, 0xe0, 0x47)
+            } else {
+                rgb(0xfe, 0xf0, 0x8a)
+            };
             l.rect(4, 13, 2, 2, eye);
             l.rect(10, 13, 2, 2, eye);
             l.rect(4, 17, 8, 2, mouth);

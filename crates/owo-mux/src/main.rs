@@ -701,8 +701,16 @@ mod macos_window {
                     extra: Map::new(),
                 };
                 if let Ok(mut rt) = ui.runtime.lock() {
+                    let was_right_open = rt.shell().right_panel().is_open;
                     if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
+                    }
+                    if rt.shell().right_panel().is_open != was_right_open {
+                        let (cols, rows) =
+                            terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
+                        if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                            eprintln!("owo-mux panel-toggle resize warning: {err}");
+                        }
                     }
                     if render_now {
                         if let Err(err) = rt.render_window_frame(&mut ui.surface) {

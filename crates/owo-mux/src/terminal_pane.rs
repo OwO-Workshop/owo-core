@@ -2051,6 +2051,9 @@ fn append_telemetry_strip(
     bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);
+    if is_fun {
+        crate::biome_art::append_biome_frame_texture(scene, &theme.palette_id, rect, Z_PANEL);
+    }
 
     let mut items: Vec<(&'static str, u8, TelemetryTone)> = Vec::with_capacity(6);
     if show_agent_gauges {

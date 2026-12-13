@@ -219,15 +219,15 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
             "missing habitat accessory sprite for {biome_id}"
         );
 
-        // Christmas auto-Santa hat when hat == BuddyHat::None!
+        // Christmas auto-Santa & Deep Ocean auto-Scuba hat when hat == BuddyHat::None!
         let has_hat = scene
             .sprites
             .iter()
             .any(|s| s.id == "habitat_buddy_sprite_hat");
-        if biome_id == "christmas" {
+        if matches!(biome_id, "christmas" | "deep-ocean") {
             assert!(
                 has_hat,
-                "christmas biome must auto-equip Santa hat when habitat.hat == BuddyHat::None"
+                "{biome_id} biome must auto-equip its biome hat when habitat.hat == BuddyHat::None"
             );
         } else {
             assert!(
