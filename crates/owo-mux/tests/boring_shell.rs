@@ -22,30 +22,31 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect};
-use owo_mux::DisplayMode;
-use owo_mux::MonitorOverlay;
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::{
-    AUTH_PILL_HEIGHT, DEFAULT_BORING_SKIN, HeadlessMuxHost, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH,
-    SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    HeadlessMuxHost, AUTH_PILL_HEIGHT, DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH,
+    SESSION_TILE_HEIGHT, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
+    TOP_BAR_HEIGHT,
 };
 use owo_mux::left_rail::{
-    KEYBAR_COLS, KEYBAR_KEY_COUNT, KEYBAR_ROWS, KEYBAR_SPECS, KeybarKeyId, TWIN_PIP_HEIGHT,
+    KeybarKeyId, KEYBAR_COLS, KEYBAR_KEY_COUNT, KEYBAR_ROWS, KEYBAR_SPECS, TWIN_PIP_HEIGHT,
     TWIN_PIP_WIDTH,
 };
-use owo_mux::palette::{DEFAULT_BORING_PALETTE, PaletteRegistry};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
 use owo_mux::render_target::{
-    ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MetalOffscreenTarget, MuxSlotBridge,
-    RenderError, SceneQuad, SlotDescriptor,
+    ColorRgba, MetalOffscreenTarget, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor,
+    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::settings_view::{SettingScope, SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, MuxSlotId, WindowSurfaceSeam};
 use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalError};
 use owo_mux::top_bar::{AuthProviderStatus, AuthSwitchOutcome, TOP_BAR_ITEM_COUNT};
+use owo_mux::DisplayMode;
+use owo_mux::MonitorOverlay;
 use serde_json::json;
 
 struct TempDir {
@@ -163,7 +164,10 @@ fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     assert_eq!(shell.fun_assets_loaded(), 0);
 
     // Attempting to enter Fun mode while owo-buddy is uninstalled fails closed to Boring.
-    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Boring);
+    assert_eq!(
+        shell.set_display_mode(DisplayMode::Fun),
+        DisplayMode::Boring
+    );
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
@@ -224,25 +228,39 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
         .as_deref()
         .ok_or_else(|| RenderError::CommandExecution("missing layout_rects".into()))?;
 
-    // Strictly 3-item Top Bar
+    // Strictly 3-group Top Bar (Brand, Auth, Palette/Biome `< | picker | >`) with V16 14x12 padding & 46px height
     assert_eq!(shell.top_bar().items().len(), TOP_BAR_ITEM_COUNT);
     let top_bar_items: Vec<&LayoutRect> = rects
         .iter()
         .filter(|r| r.kind.as_deref() == Some("top_bar_item"))
         .collect();
-    assert_eq!(top_bar_items.len(), 3, "top bar must have strictly 3 items");
-    let top_bar = find_rect(rects, "top_bar").ok_or_else(|| RenderError::CommandExecution("missing top_bar".into()))?;
-    let mux_badge = find_rect(rects, "mux_badge").ok_or_else(|| RenderError::CommandExecution("missing mux_badge".into()))?;
-    let auth_pill = find_rect(rects, "auth_pill").ok_or_else(|| RenderError::CommandExecution("missing auth_pill".into()))?;
-    let palette_picker = find_rect(rects, "palette_picker").ok_or_else(|| RenderError::CommandExecution("missing palette_picker".into()))?;
+    assert_eq!(
+        top_bar_items.len(),
+        5,
+        "top bar must emit Brand, Auth, and `< | Picker | >` interactive hit rects"
+    );
+    let top_bar = find_rect(rects, "top_bar")
+        .ok_or_else(|| RenderError::CommandExecution("missing top_bar".into()))?;
+    let mux_badge = find_rect(rects, "top_bar_brand")
+        .ok_or_else(|| RenderError::CommandExecution("missing top_bar_brand".into()))?;
+    let auth_pill = find_rect(rects, "top_bar_auth")
+        .ok_or_else(|| RenderError::CommandExecution("missing top_bar_auth".into()))?;
+    let palette_picker = find_rect(rects, "top_bar_palette_picker")
+        .ok_or_else(|| RenderError::CommandExecution("missing top_bar_palette_picker".into()))?;
+    assert!((top_bar.x - SHELL_PAD_X).abs() < f64::EPSILON);
+    assert!((top_bar.y - SHELL_PAD_Y).abs() < f64::EPSILON);
     assert!((top_bar.height - TOP_BAR_HEIGHT).abs() < f64::EPSILON);
     assert!((mux_badge.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
     assert!((auth_pill.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
     assert!((palette_picker.height - AUTH_PILL_HEIGHT).abs() < f64::EPSILON);
 
-    // Left Rail: 288px width, 92px status strip, 62px session tiles
-    let left_rail = find_rect(rects, "left_rail").ok_or_else(|| RenderError::CommandExecution("missing left_rail".into()))?;
-    let status_strip = find_rect(rects, "status_strip").ok_or_else(|| RenderError::CommandExecution("missing status_strip".into()))?;
+    // Left Rail: 288px width, 92px status strip/habitat, 62px session tiles
+    let left_rail = find_rect(rects, "left_rail")
+        .ok_or_else(|| RenderError::CommandExecution("missing left_rail".into()))?;
+    let status_strip = find_rect(rects, "habitat_stage")
+        .ok_or_else(|| RenderError::CommandExecution("missing habitat_stage".into()))?;
+    assert!((left_rail.x - SHELL_PAD_X).abs() < f64::EPSILON);
+    assert!((left_rail.y - (SHELL_PAD_Y + TOP_BAR_HEIGHT + SHELL_GAP_Y)).abs() < f64::EPSILON);
     assert!((left_rail.width - LEFT_RAIL_WIDTH).abs() < f64::EPSILON);
     assert!((status_strip.height - STATUS_STRIP_HEIGHT).abs() < f64::EPSILON);
 
@@ -272,11 +290,23 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
         .iter()
         .filter(|r| r.kind.as_deref() == Some("keycap"))
         .collect();
-    assert_eq!(keycap_rects.len(), 8, "keybar must render 8 keys in 4x2 grid");
+    assert_eq!(
+        keycap_rects.len(),
+        8,
+        "keybar must render 8 keys in 4x2 grid"
+    );
+    let (scene_check, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
     for id in ["keycap_k", "keycap_n", "keycap_m"] {
-        let p0 = find_rect(rects, &format!("{id}_pip_0"))
+        let p0 = scene_check
+            .quads
+            .iter()
+            .find(|q| q.id == format!("{id}_pip_0"))
             .ok_or_else(|| RenderError::CommandExecution(format!("missing {id}_pip_0")))?;
-        let p1 = find_rect(rects, &format!("{id}_pip_1"))
+        let p1 = scene_check
+            .quads
+            .iter()
+            .find(|q| q.id == format!("{id}_pip_1"))
             .ok_or_else(|| RenderError::CommandExecution(format!("missing {id}_pip_1")))?;
         assert!((p0.width - TWIN_PIP_WIDTH).abs() < f64::EPSILON);
         assert!((p0.height - TWIN_PIP_HEIGHT).abs() < f64::EPSILON);
@@ -285,12 +315,22 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     }
     // Single-tap keys like Cmd+/ and Cmd+U must NOT have twin pips.
     assert!(find_rect(rects, "keycap_slash").is_some());
-    assert!(find_rect(rects, "keycap_slash_pip_0").is_none());
-    assert!(find_rect(rects, "keycap_u_pip_0").is_none());
+    assert!(!scene_check
+        .quads
+        .iter()
+        .any(|q| q.id == "keycap_slash_pip_0"));
+    assert!(!scene_check.quads.iter().any(|q| q.id == "keycap_u_pip_0"));
 
-    // 316px Right Panel
+    // Terminal Pane & 316px Right Panel with exact 12px horizontal gaps
+    let terminal_pane = find_rect(rects, "terminal_pane")
+        .ok_or_else(|| RenderError::CommandExecution("missing terminal_pane".into()))?;
     let right_panel = find_rect(rects, "right_panel")
         .ok_or_else(|| RenderError::CommandExecution("missing right_panel".into()))?;
+    assert!((terminal_pane.x - (left_rail.x + left_rail.width + SHELL_GAP_X)).abs() < f64::EPSILON);
+    assert!(
+        (right_panel.x - (terminal_pane.x + terminal_pane.width + SHELL_GAP_X)).abs()
+            < f64::EPSILON
+    );
     assert!((right_panel.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
 
     // §3.4 Strict Layout Invariant: enable Fun mode with owo-buddy installed and prove
@@ -315,7 +355,7 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
     let clock = ManualClock::new(5_000);
     let mut shell = BoringShell::new();
 
-    // Cmd+M opens tab-less System Monitor inside the 316px right panel.
+    // Cmd+M opens centered 680px tab-less System Monitor modal.
     let res = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
     assert_eq!(res.monitor_overlay, MonitorOverlay::Monitor);
     assert!(!shell.monitor_wire().has_tab_bar());
@@ -323,18 +363,16 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
     let (_, mon_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let rp = find_rect(&mon_rects, "right_panel")
         .ok_or_else(|| RenderError::CommandExecution("missing right_panel".into()))?;
-    let mv = find_rect(&mon_rects, "monitor_view")
-        .ok_or_else(|| RenderError::CommandExecution("missing monitor_view".into()))?;
+    let mv = find_rect(&mon_rects, "monitor_modal")
+        .ok_or_else(|| RenderError::CommandExecution("missing monitor_modal".into()))?;
     assert!((rp.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
-    assert!(mv.x >= rp.x && mv.x + mv.width <= rp.x + rp.width);
+    assert!((mv.width - 680.0).abs() < f64::EPSILON);
     // ZERO System/Wire tab bar in Monitor view.
-    assert!(
-        !mon_rects
-            .iter()
-            .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar"))
-    );
+    assert!(!mon_rects
+        .iter()
+        .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar")));
 
-    // Cmd+M x2 (within 300ms window) promotes to tab-less Wire Inspector.
+    // Cmd+M x2 (within 300ms window) promotes to tab-less Wire Inspector modal.
     let res = shell.inject_batch(
         &batch(vec![
             InjectEvent::AdvanceMs { ms: 100 },
@@ -346,12 +384,11 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
     assert!(!shell.monitor_wire().has_tab_bar());
 
     let (_, wire_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(find_rect(&wire_rects, "wire_inspector").is_some());
-    assert!(
-        !wire_rects
-            .iter()
-            .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar"))
-    );
+    assert!(find_rect(&wire_rects, "monitor_modal").is_some());
+    assert!(find_rect(&wire_rects, "wire_filter_input").is_some());
+    assert!(!wire_rects
+        .iter()
+        .any(|r| r.id.contains("sysmon_tab") || r.kind.as_deref() == Some("monitor_tab_bar")));
 
     // Deterministic replay scrubber steps backwards and resumes live.
     shell.monitor_wire_mut().record_wire_frame(
@@ -466,11 +503,17 @@ fn inline_rename_new_folder_and_safe_ungroup_folder_delete() -> Result<(), Rende
     shell.left_rail_mut().set_edit_draft("Infra");
     shell.inject_batch(&batch(vec![key_tap("enter", &[], 1)]), &clock)?;
     assert!(shell.left_rail().inline_edit().is_none());
-    assert!(shell.left_rail().folders().iter().any(|f| f.name == "Infra"));
+    assert!(shell
+        .left_rail()
+        .folders()
+        .iter()
+        .any(|f| f.name == "Infra"));
 
     // Move first session into "Infra" and verify safe-ungroup folder delete preserves it.
     let moved_id = shell.left_rail().sessions()[0].id.clone();
-    assert!(shell.left_rail_mut().move_session_to_folder(&moved_id, "Infra"));
+    assert!(shell
+        .left_rail_mut()
+        .move_session_to_folder(&moved_id, "Infra"));
     let outcome = shell
         .left_rail_mut()
         .delete_folder_safe("Infra")
@@ -526,7 +569,11 @@ fn inline_rename_new_folder_and_safe_ungroup_folder_delete() -> Result<(), Rende
     assert!(!shell.left_rail().folders().is_empty());
     for s in shell.left_rail().sessions() {
         assert!(
-            shell.left_rail().folders().iter().any(|f| f.name == s.folder),
+            shell
+                .left_rail()
+                .folders()
+                .iter()
+                .any(|f| f.name == s.folder),
             "session {} has orphaned folder {}",
             s.id,
             s.folder
@@ -571,8 +618,8 @@ fn vt100_terminal_stream_open_socketpair_io_and_resize() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn unified_searchable_settings_schema_rendering_readonly_and_secret_redaction()
--> Result<(), SettingsError> {
+fn unified_searchable_settings_schema_rendering_readonly_and_secret_redaction(
+) -> Result<(), SettingsError> {
     let mut settings = SettingsViewState::with_core_defaults();
 
     // Ingest a component manifest matching spec/schemas/v2/owo-component.schema.json.
@@ -657,7 +704,8 @@ fn unified_searchable_settings_schema_rendering_readonly_and_secret_redaction()
 }
 
 #[test]
-fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings() -> Result<(), Box<dyn std::error::Error>> {
+fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Non-ASCII 6-byte hex & signed "+1" hex fail closed without panicking.
     assert!(owo_mux::palette::parse_hex_rgba("#ああ").is_err());
     assert!(owo_mux::palette::parse_hex_rgba("#+1+2+3").is_err());
@@ -667,7 +715,10 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings() -> Result<(),
     shell.set_buddy_installed(true);
     // Rejecting Fun while buddy was uninstalled must NOT leave a sticky Fun request.
     let mut gated = BoringShell::new();
-    assert_eq!(gated.set_display_mode(DisplayMode::Fun), DisplayMode::Boring);
+    assert_eq!(
+        gated.set_display_mode(DisplayMode::Fun),
+        DisplayMode::Boring
+    );
     gated.set_buddy_installed(true);
     assert_eq!(gated.effective_display_mode(), DisplayMode::Boring);
 
@@ -788,7 +839,8 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings() -> Result<(),
 }
 
 #[test]
-fn pointer_interactions_auth_handoff_palettes_and_window_seam() -> Result<(), Box<dyn std::error::Error>> {
+fn pointer_interactions_auth_handoff_palettes_and_window_seam(
+) -> Result<(), Box<dyn std::error::Error>> {
     let clock = ManualClock::new(20_000);
     let mut shell = BoringShell::new();
 
@@ -815,7 +867,9 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam() -> Result<(), Bo
         .request_profile_switch("claude", "team-pro", "mux-dev", true)?;
     match t2 {
         AuthSwitchOutcome::AwaitingHandoffConfirm(ref h) => {
-            assert!(h.secret_ref.starts_with("x-owo-secret-ref://claude/team-pro"));
+            assert!(h
+                .secret_ref
+                .starts_with("x-owo-secret-ref://claude/team-pro"));
         }
         AuthSwitchOutcome::SwitchedImmediate { .. } => {
             return Err("Tier 2 switch with require_confirm must stage handoff".into());
@@ -853,12 +907,12 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam() -> Result<(), Bo
         r##"{"id":"corp-blue","label":"Corp Blue","bg":"#10141c","panel":"#18202c","accent":"#3b82f6"}"##,
     )?;
     assert_eq!(custom_id, "corp-blue");
-    assert!(
-        shell
-            .palette_registry_mut()
-            .register_custom_boring_json(r##"{"id":"bad","bg":"not-hex","panel":"#111111","accent":"#222222"}"##)
-            .is_err()
-    );
+    assert!(shell
+        .palette_registry_mut()
+        .register_custom_boring_json(
+            r##"{"id":"bad","bg":"not-hex","panel":"#111111","accent":"#222222"}"##
+        )
+        .is_err());
 
     // Double-click session tile enters inline rename; Escape cancels without mutating name.
     let orig_name = shell.left_rail().sessions()[0].name.clone();
@@ -926,7 +980,10 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam() -> Result<(), Bo
         fn backing_scale(&self) -> f64 {
             2.0
         }
-        fn present_scene(&mut self, scene: &owo_mux::render_target::RenderScene) -> Result<(), RenderError> {
+        fn present_scene(
+            &mut self,
+            scene: &owo_mux::render_target::RenderScene,
+        ) -> Result<(), RenderError> {
             self.presented_quads = scene.quads.len();
             Ok(())
         }

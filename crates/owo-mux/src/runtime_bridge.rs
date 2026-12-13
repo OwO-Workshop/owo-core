@@ -1,41 +1,46 @@
 //! Live and headless runtime wiring connecting [`SlotCanvas`], [`MuxSkin`], [`MuxAudioEngine`],
-//! [`FramePacer`], [`BoringShell`], and [`HeadlessMuxHost`] over `owod.sock`
-//! (`OwO-Workshop/owo-core-v2#12`, `CHARTER.md` §§5, 9, 10).
+//! [`FramePacer`], [`BoringShell`], [`HeadlessMuxHost`], live `owo-ptyd` PTYs, and `owod`
+//! `log.subscribe` over `owod.sock` (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
 
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, AudioCmd, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec,
-    CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams, LayoutRect, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy,
-    PeerRole, PollInterest, RegisterParams, RiskTier, ShmRegion, StateWatchParams, StreamFdKind,
-    StreamOpenParams, StreamTransport, SurfaceSpec, recv_stream_fd, wait_ready, write_frame,
+    recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd, CaptureRequest,
+    CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, Envelope, ErrorCode,
+    EventSubscribeParams, HelloParams, InjectBatchParams, LayoutRect, PeerAuthPolicy, PeerRole,
+    PollInterest, RegisterParams, RiskTier, ShmRegion, StateWatchParams, StreamFdKind,
+    StreamOpenParams, StreamTransport, SurfaceSpec, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::atlas_cache::AtlasSpriteSheet;
 use crate::audio_queue::{
-    AudioOutputBackend, MuxAudioEngine, encode_wav_pcm16_mono_22050, synthesize_tone_pcm16,
+    encode_wav_pcm16_mono_22050, synthesize_tone_pcm16, AudioOutputBackend, MuxAudioEngine,
 };
 use crate::frame_pacing::FramePacer;
 use crate::headless::{
-    HeadlessMuxHost, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
+    TOP_BAR_HEIGHT,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
-use crate::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteRegistry};
+use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use crate::render_target::{
-    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, MuxSlotBridge, RenderError,
-    RenderScene, SlotDescriptor,
+    MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SlotDescriptor,
+    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
-use crate::shell::{BoringShell, MuxSlotId, ShellInjectOutcome, WindowSurfaceSeam};
+use crate::shell::{
+    load_buddy_sprite_sheet, BoringShell, MuxSlotId, PtyShellAction, ShellInjectOutcome,
+    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+};
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
@@ -46,7 +51,9 @@ use crate::DisplayMode;
 pub const MUX_SERVICE_ID: &str = "mux";
 
 const DEFAULT_SHM_REQUEST_BYTES: u32 = 64 * 1024;
-const HABITAT_W: f64 = LEFT_RAIL_WIDTH;
+const HABITAT_X: f64 = SHELL_PAD_X + 10.0;
+const HABITAT_Y: f64 = SHELL_PAD_Y + TOP_BAR_HEIGHT + SHELL_GAP_Y + 10.0;
+const HABITAT_W: f64 = LEFT_RAIL_WIDTH - 20.0;
 const HABITAT_H: f64 = STATUS_STRIP_HEIGHT;
 
 /// Clean exit reason returned by [`run_owod_mux_loop`].
@@ -97,6 +104,8 @@ struct ShmMinigameFrameView {
 struct HabitatBridgeState {
     canvas: SlotCanvas,
     pack_rev: u64,
+    owo_home: Option<PathBuf>,
+    active_buddy_id: String,
     active_biome: String,
     active_pose: String,
     raw_shm: Option<ShmRegion>,
@@ -107,21 +116,24 @@ struct HabitatBridgeState {
 }
 
 impl HabitatBridgeState {
-    fn new() -> Self {
+    fn new(owo_home: Option<PathBuf>) -> Self {
         let bounds = LayoutRect {
             id: MuxSlotId::HabitatStrip.as_str().to_owned(),
-            x: 0.0,
-            y: TOP_BAR_HEIGHT,
+            x: HABITAT_X,
+            y: HABITAT_Y,
             width: HABITAT_W,
             height: HABITAT_H,
             kind: Some("slot".into()),
             extra: Map::new(),
         };
         let mut canvas = SlotCanvas::new(MuxSlotId::HabitatStrip.as_str(), bounds);
-        let _ = seed_atlas_for_rev(&mut canvas, 1);
+        let active_buddy_id = "owo_bot".to_owned();
+        let _ = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1);
         Self {
             canvas,
             pack_rev: 1,
+            owo_home,
+            active_buddy_id,
             active_biome: DEFAULT_FUN_BIOME.to_owned(),
             active_pose: "cozy".to_owned(),
             raw_shm: None,
@@ -140,26 +152,28 @@ impl HabitatBridgeState {
             (false, "alert" | "startled") => [251, 191, 36, 255],
             _ => [125, 211, 252, 255],
         };
+        let buddy_x = ((HABITAT_W - 40.0) * 0.5).floor();
+        let buddy_y = HABITAT_H - 14.0 - 40.0;
         let desc = AmbientSlotDescriptor {
             pack_rev: self.pack_rev,
             frame_seq: self.ambient_frame_seq,
             sprites: vec![SpriteDrawCall {
                 id: "buddy_ambient_sprite".into(),
                 atlas_key: "buddy_habitat".into(),
-                frame_index: (self.ambient_frame_seq % 4) as u32,
-                x: 16.0,
-                y: 18.0,
-                width: 48.0,
-                height: 48.0,
+                frame_index: (self.ambient_frame_seq % u64::from(BUDDY_SHEET_COLS)) as u32,
+                x: buddy_x,
+                y: buddy_y,
+                width: 40.0,
+                height: 40.0,
                 fallback_color: marker_color,
             }],
             quads: vec![CanvasQuadSpec {
                 id: "habitat_biome_bar".into(),
                 kind: "habitat_ambient".into(),
-                x: 80.0,
-                y: 72.0,
-                width: 180.0,
-                height: 6.0,
+                x: 8.0,
+                y: HABITAT_H - 8.0,
+                width: (HABITAT_W - 16.0).max(16.0),
+                height: 4.0,
                 color: marker_color,
             }],
         };
@@ -192,7 +206,6 @@ impl HabitatBridgeState {
         if let Ok(mg) = serde_json::from_slice::<ShmMinigameFrameView>(&self.raw_shm_scratch) {
             self.last_raw_shm_seq = seq;
             let ground_y = HABITAT_H - 14.0;
-            // Map hardware `player_y` (`40..=328`) smoothly inside the `92 px` habitat strip.
             let norm_y = f64::from(mg.player_y.clamp(40, 328) - 40) / 288.0;
             let sprite_y = (10.0 + norm_y * (ground_y - 34.0)).clamp(4.0, ground_y - 22.0);
             let sprite_x = ((f64::from(mg.player_x.clamp(0, 560)) / 600.0) * (HABITAT_W - 40.0))
@@ -241,7 +254,8 @@ impl HabitatBridgeState {
                 });
             }
             if mg.jumping || mg.score > 0 || mg.tick > 0 {
-                let bar_w = (24.0 + f64::from((mg.score.min(100) * 2) as u16)).min(HABITAT_W - 24.0);
+                let bar_w =
+                    (24.0 + f64::from((mg.score.min(100) * 2) as u16)).min(HABITAT_W - 24.0);
                 quads.push(CanvasQuadSpec {
                     id: "shm_mg_jump_badge".into(),
                     kind: "shm_quad".into(),
@@ -259,30 +273,38 @@ impl HabitatBridgeState {
                 quads,
             });
         }
-        // Corrupt or unrecognized shm payload: advance `last_raw_shm_seq` so we do not spin
-        // re-parsing the same bad frame, preserve LKG in `self.canvas`, and record the fault.
+        // Corrupt or unrecognized shm payload: advance `last_raw_shm_seq`, preserve LKG, count fault.
         self.last_raw_shm_seq = seq;
         self.corrupt_shm_frames = self.corrupt_shm_frames.saturating_add(1);
         Ok(())
     }
 }
 
-fn seed_atlas_for_rev(canvas: &mut SlotCanvas, pack_rev: u64) -> Result<(), SlotCanvasError> {
-    let mut pixels = vec![0u8; 64 * 16 * 4];
-    let tint = ((pack_rev * 37) % 200) as u8;
-    for chunk in pixels.as_chunks_mut::<4>().0 {
-        chunk[0] = 255u8.saturating_sub(tint / 2);
-        chunk[1] = 106u8.saturating_add(tint / 3);
-        chunk[2] = 92u8.saturating_add(tint / 4);
-        chunk[3] = 255;
-    }
-    let sheet = AtlasSpriteSheet::new("buddy_habitat", pack_rev, 64, 16, 4, 1, pixels)
+/// Loads a real `512x256` RGBA8 PNG-32 buddy sheet (`8x4` `64x64` frames) into `canvas`'s
+/// [`crate::atlas_cache::AtlasCache`] under `"buddy_habitat"`.
+fn load_habitat_atlas(
+    canvas: &mut SlotCanvas,
+    owo_home: Option<&Path>,
+    buddy_id: &str,
+    pack_rev: u64,
+) -> Result<AtlasSpriteSheet, SlotCanvasError> {
+    let decoded = load_buddy_sprite_sheet(owo_home, buddy_id, pack_rev)
         .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
+    let habitat_sheet = AtlasSpriteSheet::new_grid(
+        "buddy_habitat",
+        pack_rev,
+        decoded.width(),
+        decoded.height(),
+        BUDDY_SHEET_COLS,
+        BUDDY_SHEET_ROWS,
+        decoded.rgba().to_vec(),
+    )
+    .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
     canvas
         .atlas_mut()
-        .insert(sheet)
-        .map(|_| ())
-        .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))
+        .insert(habitat_sheet)
+        .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
+    Ok(decoded)
 }
 
 /// Thread-safe shared handle wiring [`SlotCanvas`] (`MuxSlotBridge`) into [`BoringShell`].
@@ -295,7 +317,17 @@ impl WiredHabitatSlotBridge {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HabitatBridgeState::new())),
+            inner: Arc::new(Mutex::new(HabitatBridgeState::new(None))),
+        }
+    }
+
+    pub fn set_owo_home(&self, root: PathBuf) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.owo_home = Some(root);
+            let rev = guard.pack_rev;
+            let bid = guard.active_buddy_id.clone();
+            let home = guard.owo_home.clone();
+            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
         }
     }
 
@@ -320,10 +352,7 @@ impl WiredHabitatSlotBridge {
 
     #[must_use]
     pub fn is_shm_attached(&self) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|g| g.raw_shm.is_some())
+        self.inner.lock().ok().is_some_and(|g| g.raw_shm.is_some())
     }
 
     #[must_use]
@@ -334,6 +363,13 @@ impl WiredHabitatSlotBridge {
     #[must_use]
     pub fn pack_rev(&self) -> u64 {
         self.inner.lock().map_or(1, |g| g.pack_rev)
+    }
+
+    #[must_use]
+    pub fn active_buddy_id(&self) -> String {
+        self.inner
+            .lock()
+            .map_or_else(|_| "owo_bot".to_owned(), |g| g.active_buddy_id.clone())
     }
 
     #[must_use]
@@ -364,13 +400,31 @@ impl WiredHabitatSlotBridge {
             .lock()
             .map_err(|_| SlotCanvasError::InvalidJson("slot bridge lock poisoned".into()))?;
         let mut updated_rev = None;
+        let mut buddy_changed = false;
+        if let Some(bid) = payload
+            .get("buddy_id")
+            .or_else(|| payload.get("active_buddy"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if guard.active_buddy_id != bid {
+                guard.active_buddy_id = bid.to_owned();
+                buddy_changed = true;
+            }
+        }
         if let Some(rev) = payload.get("pack_rev").and_then(Value::as_u64) {
             if rev > guard.pack_rev {
                 guard.pack_rev = rev;
                 let _ = guard.canvas.sync_pack_rev(rev, None);
-                let _ = seed_atlas_for_rev(&mut guard.canvas, rev);
+                buddy_changed = true;
                 updated_rev = Some(rev);
             }
+        }
+        if buddy_changed {
+            let rev = guard.pack_rev;
+            let bid = guard.active_buddy_id.clone();
+            let home = guard.owo_home.clone();
+            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
         }
         if let Some(biome) = payload.get("display_biome").and_then(Value::as_str) {
             guard.active_biome = biome.to_owned();
@@ -435,7 +489,9 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
                 guard.pack_rev = pack_rev;
             }
             guard.canvas.on_pack_rev(pack_rev);
-            let _ = seed_atlas_for_rev(&mut guard.canvas, pack_rev);
+            let bid = guard.active_buddy_id.clone();
+            let home = guard.owo_home.clone();
+            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, pack_rev);
         }
     }
 }
@@ -447,11 +503,16 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     shell: BoringShell,
     bridge: WiredHabitatSlotBridge,
     skin: MuxSkin,
+    custom_skin_override: bool,
     audio: MuxAudioEngine<B>,
     pacer: FramePacer,
     host: HeadlessMuxHost<T, ArcClock<C>>,
+    owo_home: Option<PathBuf>,
+    live_pty_session_id: Option<String>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
+    #[cfg(target_os = "macos")]
+    prev_cpu_ticks: Option<[u32; 4]>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -490,17 +551,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             shell,
             bridge,
             skin: MuxSkin::boring_default(),
+            custom_skin_override: false,
             audio,
             pacer: FramePacer::new_promotion(),
             host,
+            owo_home: None,
+            live_pty_session_id: None,
             minigame_active: false,
             skin_fallback_notice: None,
+            #[cfg(target_os = "macos")]
+            prev_cpu_ticks: None,
         })
     }
 
     #[must_use]
     pub fn with_owo_home(mut self, root: PathBuf) -> Self {
-        self.host = self.host.with_owo_home(root);
+        self.bridge.set_owo_home(root.clone());
+        self.host = self.host.with_owo_home(root.clone());
+        self.owo_home = Some(root);
         self
     }
 
@@ -538,8 +606,55 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &mut self.pacer
     }
 
+    #[must_use]
     pub const fn shell(&self) -> &BoringShell {
         &self.shell
+    }
+
+    pub fn shell_mut(&mut self) -> &mut BoringShell {
+        &mut self.shell
+    }
+
+    #[must_use]
+    pub fn live_pty_session_id(&self) -> Option<&str> {
+        self.live_pty_session_id.as_deref()
+    }
+
+    pub fn attach_live_pty(
+        &mut self,
+        session_id: String,
+        stream: UnixStream,
+    ) -> Result<(), RenderError> {
+        self.live_pty_session_id = Some(session_id.clone());
+        self.shell.terminal_mut().set_session_id(session_id);
+        self.shell
+            .attach_active_pty_stream(stream)
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+    }
+
+    pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
+        self.shell
+            .poll_active_terminal()
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+    }
+
+    pub fn write_active_terminal(&mut self, bytes: &[u8]) -> Result<usize, RenderError> {
+        self.shell
+            .send_terminal_input(bytes)
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))
+    }
+
+    pub fn resize_active_terminal(&mut self, cols: u16, rows: u16) -> Result<(), RenderError> {
+        let _ = self
+            .shell
+            .resize_active_terminal(cols, rows)
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Feeds a live `owod` `log.record` notification (including `metric.*` spans) into the Wire Inspector.
+    pub fn ingest_log_record(&mut self, record: &Map<String, Value>) {
+        self.shell.monitor_wire_mut().ingest_log_record(record);
     }
 
     pub fn attach_shm_fd(&mut self, fd: &OwnedFd) -> Result<(), RenderError> {
@@ -554,20 +669,100 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
         self.shell.notify_pack_rev(pack_rev);
+        self.refresh_buddy_sheet_if_fun();
     }
 
     pub fn set_buddy_installed(&mut self, installed: bool) {
         self.shell.set_buddy_installed(installed);
         if !installed {
             self.skin = MuxSkin::boring_default();
+            self.custom_skin_override = false;
             self.audio.set_display_mode(DisplayMode::Boring);
             self.bridge.detach_shm();
         }
     }
 
+    fn refresh_buddy_sheet_if_fun(&mut self) {
+        if self.shell.effective_display_mode() == DisplayMode::Fun {
+            let buddy_id = self.bridge.active_buddy_id();
+            let rev = self.bridge.pack_rev();
+            if let Ok(sheet) = load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev) {
+                self.shell.set_buddy_sheet(Some(sheet));
+            }
+        } else {
+            self.shell.set_buddy_sheet(None);
+        }
+    }
+
+    fn sync_skin_from_shell(&mut self) {
+        if self.custom_skin_override {
+            return;
+        }
+        let mode = self.shell.effective_display_mode();
+        let pid = self.shell.palette_id().to_owned();
+        if mode == DisplayMode::Boring {
+            self.skin = MuxSkin::from_registry(
+                self.shell.palette_registry(),
+                DisplayMode::Boring,
+                &pid,
+                DEFAULT_FUN_BIOME,
+                self.shell.buddy_installed(),
+            );
+        } else {
+            self.skin = MuxSkin::from_registry(
+                self.shell.palette_registry(),
+                DisplayMode::Fun,
+                DEFAULT_BORING_PALETTE,
+                &pid,
+                self.shell.buddy_installed(),
+            );
+            let _ = self.bridge.seed_fun_ambient_if_idle();
+            self.refresh_buddy_sheet_if_fun();
+        }
+        self.host
+            .set_display(self.skin.active_id(), mode, self.shell.buddy_installed());
+    }
+
+    /// Safely samples local host CPU, RAM, and SSD telemetry into the `#v16Telemetry` strip and
+    /// System Monitor gauges (fail-closed on any OS error; never panics).
+    pub fn sample_local_telemetry(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut tele = *self.shell.telemetry();
+            let mut changed = false;
+
+            if let Some(cpu_pct) = macos_metrics::sample_cpu_pct(&mut self.prev_cpu_ticks) {
+                tele.cpu_pct = cpu_pct;
+                let snap = self.shell.monitor_wire_mut().snapshot_mut();
+                snap.cpu_cores.fill(cpu_pct);
+                changed = true;
+            }
+            if let Some(ram) = macos_metrics::sample_ram() {
+                tele.ram_pct = ram.pct;
+                let snap = self.shell.monitor_wire_mut().snapshot_mut();
+                snap.ram_active_gb = ram.active_gb;
+                snap.ram_wired_gb = ram.wired_gb;
+                snap.ram_cached_gb = ram.cached_gb;
+                snap.ram_total_gb = ram.total_gb;
+                changed = true;
+            }
+            if let Some(ssd_pct) = macos_metrics::sample_root_ssd_pct() {
+                tele.ssd_pct = ssd_pct;
+                self.shell.monitor_wire_mut().snapshot_mut().ssd_used_pct = ssd_pct;
+                changed = true;
+            }
+            if changed {
+                self.shell.set_telemetry(tele);
+            }
+        }
+    }
+
     /// Applies `config_kv` keys (`display.mode`, `display.biome`, `display.audio`,
     /// `mux.skin`, `accessibility.reduce_motion`, `buddy.enabled`).
-    pub fn apply_config_map(&mut self, cfg: &Map<String, Value>) -> Result<DisplayMode, RenderError> {
+    pub fn apply_config_map(
+        &mut self,
+        cfg: &Map<String, Value>,
+    ) -> Result<DisplayMode, RenderError> {
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
             if !enabled && self.shell.buddy_installed() {
                 self.bridge.detach_shm();
@@ -586,23 +781,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             };
             let effective = self.shell.set_display_mode(requested);
             self.audio.set_display_mode(effective);
+            self.custom_skin_override = false;
             if effective == DisplayMode::Boring {
                 self.skin = MuxSkin::boring_default();
                 self.skin_fallback_notice = None;
             } else {
-                let palette_id = self.shell.palette_id();
+                let palette_id = self.shell.palette_id().to_owned();
                 self.skin = MuxSkin::from_registry(
                     self.shell.palette_registry(),
                     effective,
-                    palette_id,
-                    palette_id,
+                    &palette_id,
+                    &palette_id,
                     self.shell.buddy_installed(),
                 );
                 let _ = self.bridge.seed_fun_ambient_if_idle();
+                self.refresh_buddy_sheet_if_fun();
             }
         }
 
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
+            self.custom_skin_override = false;
             if self.shell.effective_display_mode() == DisplayMode::Fun {
                 let _ = self.shell.select_fun_biome(biome);
                 self.skin = MuxSkin::from_registry(
@@ -622,7 +820,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.audio.set_display_audio_enabled(audio_on);
         }
 
-        if let Some(reduce) = cfg.get("accessibility.reduce_motion").and_then(Value::as_bool) {
+        if let Some(reduce) = cfg
+            .get("accessibility.reduce_motion")
+            .and_then(Value::as_bool)
+        {
             self.pacer.set_reduce_motion(reduce);
         }
 
@@ -632,6 +833,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.skin_fallback_notice = outcome.fallback_notice;
             self.shell.set_display_mode(outcome.effective_mode);
             self.audio.set_display_mode(outcome.effective_mode);
+            self.custom_skin_override = !outcome.fell_back_to_boring;
         }
 
         self.host.set_display(
@@ -642,7 +844,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(self.shell.effective_display_mode())
     }
 
-    /// Processes a `StateTable` update (`buddy.ambient`, `buddy.pack_index`, `buddy.minigame`, `speak.*`, `slot.ambient.*`).
+    /// Processes a `StateTable` update (`buddy.ambient`, `buddy.pack_index`, `buddy.minigame`,
+    /// `speak.*`, `stats.*`, `slot.ambient.*`).
     pub fn apply_state_delta(
         &mut self,
         service_id: Option<&str>,
@@ -659,16 +862,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     if let Ok(Some(new_rev)) = self.bridge.update_from_ambient_payload(obj) {
                         self.shell.notify_pack_rev(new_rev);
                     }
+                    self.refresh_buddy_sheet_if_fun();
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
                     }
                 }
             } else if key == "buddy.pack_index" {
-                if let Some(rev) = payload.and_then(|p| p.get("pack_rev")).and_then(Value::as_u64) {
-                    self.shell.notify_pack_rev(rev);
+                if let Some(rev) = payload
+                    .and_then(|p| p.get("pack_rev"))
+                    .and_then(Value::as_u64)
+                {
+                    self.notify_pack_rev(rev);
                 }
             } else if key == "buddy.minigame" {
-                if let Some(active) = payload.and_then(|p| p.get("active")).and_then(Value::as_bool) {
+                if let Some(active) = payload
+                    .and_then(|p| p.get("active"))
+                    .and_then(Value::as_bool)
+                {
                     self.minigame_active = active;
                 }
             }
@@ -676,6 +886,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if key.starts_with("speak.") && matches!(service_id, None | Some("speak")) {
             let listening = !removed && is_speak_listening(payload);
             self.audio.set_speak_listening(listening);
+        }
+        if (key.starts_with("stats.") || service_id == Some("stats")) && !removed {
+            if let Some(obj) = payload {
+                self.apply_stats_payload(obj);
+            }
         }
         if key.starts_with("slot.ambient.") && !removed {
             if let Some(obj) = payload {
@@ -686,6 +901,29 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    fn apply_stats_payload(&mut self, obj: &Map<String, Value>) {
+        let mut tele = *self.shell.telemetry();
+        if let Some(v) = extract_pct_u8(obj, &["cpu_pct", "cpu"]) {
+            tele.cpu_pct = v;
+        }
+        if let Some(v) = extract_pct_u8(obj, &["ram_pct", "ram"]) {
+            tele.ram_pct = v;
+        }
+        if let Some(v) = extract_pct_u8(obj, &["ssd_pct", "ssd", "disk_pct"]) {
+            tele.ssd_pct = v;
+        }
+        if let Some(v) = extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"]) {
+            tele.ctx_pct = Some(v);
+        }
+        if let Some(v) = extract_pct_u8(obj, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]) {
+            tele.five_h_pct = Some(v);
+        }
+        if let Some(v) = extract_pct_u8(obj, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]) {
+            tele.seven_d_pct = Some(v);
+        }
+        self.shell.set_telemetry(tele);
+    }
+
     /// Processes a control-plane `event.emit` notification.
     pub fn apply_event(&mut self, topic: &str, payload: &Map<String, Value>) -> bool {
         if topic == "config.changed" {
@@ -693,14 +931,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         if topic == "buddy.pack.updated" {
             if let Some(rev) = payload.get("pack_rev").and_then(Value::as_u64) {
-                self.shell.notify_pack_rev(rev);
+                self.notify_pack_rev(rev);
             }
         } else if topic == "buddy.audio.cmd" {
             if let Ok(cmd) = serde_json::from_value::<AudioCmd>(Value::Object(payload.clone())) {
                 let _ = self.audio.apply_cmd(&cmd);
             }
         } else if topic.starts_with("speak.") {
-            self.audio.set_speak_listening(is_speak_listening(Some(payload)));
+            self.audio
+                .set_speak_listening(is_speak_listening(Some(payload)));
         }
         false
     }
@@ -713,15 +952,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         scale: f64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
+        self.sync_skin_from_shell();
         let now_ms = self.clock.now_ms();
         let (mut scene, canonical_rects) =
             self.shell
                 .build_scene(logical_width, logical_height, scale, now_ms)?;
-        self.skin.apply_to_scene(&mut scene);
+        if self.custom_skin_override {
+            self.skin.apply_to_scene(&mut scene);
+        }
         Ok((scene, canonical_rects))
     }
 
-    /// Serves `mux.capture` cleanly via `MetalOffscreenTarget` + [`WiredHabitatSlotBridge`].
+    /// Serves `mux.capture` cleanly via the configured [`MuxRenderTarget`] + [`WiredHabitatSlotBridge`].
     pub fn capture(&mut self, req: &CaptureRequest) -> Result<CaptureResult, RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.capture");
         req.validate()?;
@@ -739,10 +981,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.host.capture_scene(req, &scene, &canonical_rects)
     }
 
-    /// Serves strictly in-process `mux.inject` events against Variant `#16` geometry.
+    /// Serves strictly in-process `mux.inject` events against canonical `1440x900` Variant `#16` geometry.
     pub fn inject(&mut self, batch: &InjectBatchParams) -> Result<ShellInjectOutcome, RenderError> {
         let clock = Arc::clone(&self.clock);
-        self.shell.inject_batch(batch, clock.as_ref())
+        let outcome = self.shell.inject_batch(batch, clock.as_ref())?;
+        self.sync_skin_from_shell();
+        Ok(outcome)
+    }
+
+    /// Serves interactive events against an explicit live window `(width, height)` viewport.
+    pub fn inject_in_viewport(
+        &mut self,
+        batch: &InjectBatchParams,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        let clock = Arc::clone(&self.clock);
+        let outcome = self.shell.inject_batch_in_viewport(
+            batch,
+            clock.as_ref(),
+            logical_width,
+            logical_height,
+        )?;
+        self.sync_skin_from_shell();
+        Ok(outcome)
     }
 
     /// Presents one frame to a live [`WindowSurfaceSeam`] host sharing the identical [`MuxSlotBridge`].
@@ -761,7 +1023,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn status(&self) -> Map<String, Value> {
         let mut out = Map::new();
-        out.insert("service_id".into(), Value::String(MUX_SERVICE_ID.to_owned()));
+        out.insert(
+            "service_id".into(),
+            Value::String(MUX_SERVICE_ID.to_owned()),
+        );
         out.insert(
             "display_mode".into(),
             Value::String(self.display_mode().as_str().to_owned()),
@@ -770,7 +1035,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "skin".into(),
             Value::String(self.skin.active_id().to_owned()),
         );
-        out.insert("buddy_installed".into(), Value::Bool(self.buddy_installed()));
+        out.insert(
+            "buddy_installed".into(),
+            Value::Bool(self.buddy_installed()),
+        );
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
         out.insert(
@@ -778,17 +1046,41 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Value::from(self.bridge.corrupt_shm_frames()),
         );
         out.insert("minigame_active".into(), Value::Bool(self.minigame_active));
-        out.insert("audio_alive".into(), Value::Bool(self.audio.is_queue_alive()));
+        out.insert(
+            "audio_alive".into(),
+            Value::Bool(self.audio.is_queue_alive()),
+        );
         out.insert(
             "audio_muted".into(),
             Value::Bool(self.audio.is_effectively_muted()),
         );
+        out.insert(
+            "pty_attached".into(),
+            Value::Bool(self.shell.terminal().is_attached()),
+        );
+        if let Some(ref sid) = self.live_pty_session_id {
+            out.insert("pty_session_id".into(), Value::String(sid.clone()));
+        }
         out.insert("layout_invariant".into(), Value::Bool(true));
         if let Some(ref notice) = self.skin_fallback_notice {
             out.insert("skin_fallback_notice".into(), Value::String(notice.clone()));
         }
         out
     }
+}
+
+fn extract_pct_u8(map: &Map<String, Value>, keys: &[&str]) -> Option<u8> {
+    for key in keys {
+        if let Some(val) = map.get(*key) {
+            if let Some(n) = val.as_f64().filter(|n| n.is_finite()) {
+                return Some(n.round().clamp(0.0, 100.0) as u8);
+            }
+            if let Some(n) = val.as_u64() {
+                return Some(n.min(100) as u8);
+            }
+        }
+    }
+    None
 }
 
 fn is_speak_listening(payload: Option<&Map<String, Value>>) -> bool {
@@ -802,6 +1094,13 @@ fn is_speak_listening(payload: Option<&Map<String, Value>>) -> bool {
         .or_else(|| p.get("status"))
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("listening"))
+}
+
+fn default_user_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| s.starts_with('/') && Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/zsh".to_owned())
 }
 
 /// Builds the canonical `AbilityManifest` advertised by `owo-mux` (`service_id = "mux"`).
@@ -834,7 +1133,7 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "capture",
-                "Capture an atomic 0600 offscreen Metal PNG of the OwO Mux surface with layout_rects.",
+                "Capture an atomic 0600 PNG of the OwO Mux surface with layout_rects.",
                 RiskTier::ReadOnly,
                 true,
             ),
@@ -863,7 +1162,34 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
 
 enum PendingMuxReq {
     ConfigGet,
+    LogSubscribe,
     StreamOpenBuddyShm,
+    PtySessionCreate,
+    PtyStreamOpen { session_id: String },
+    PtySessionResize,
+}
+
+fn send_req<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    method: &str,
+    params: Map<String, Value>,
+    kind: PendingMuxReq,
+) -> Result<(), CtlError> {
+    let id = *next_req_id;
+    *next_req_id = next_req_id.saturating_add(2);
+    pending.insert(id, kind);
+    write_frame(
+        stream,
+        &Envelope::Req {
+            id,
+            method: method.to_owned(),
+            params,
+        },
+        max_frame_bytes,
+    )
 }
 
 fn send_config_get<W: io::Write>(
@@ -872,17 +1198,14 @@ fn send_config_get<W: io::Write>(
     pending: &mut HashMap<u64, PendingMuxReq>,
     max_frame_bytes: usize,
 ) -> Result<(), CtlError> {
-    let id = *next_req_id;
-    *next_req_id = next_req_id.saturating_add(2);
-    pending.insert(id, PendingMuxReq::ConfigGet);
-    write_frame(
+    send_req(
         stream,
-        &Envelope::Req {
-            id,
-            method: "config.get".to_owned(),
-            params: Map::new(),
-        },
+        next_req_id,
+        pending,
         max_frame_bytes,
+        "config.get",
+        Map::new(),
+        PendingMuxReq::ConfigGet,
     )
 }
 
@@ -893,10 +1216,6 @@ fn request_buddy_shm<W: io::Write>(
     max_frame_bytes: usize,
     shm_pending: &mut bool,
 ) -> Result<(), CtlError> {
-    let id = *next_req_id;
-    *next_req_id = next_req_id.saturating_add(2);
-    *shm_pending = true;
-    pending.insert(id, PendingMuxReq::StreamOpenBuddyShm);
     let open = StreamOpenParams {
         service_id: "buddy".to_owned(),
         purpose: "slot_canvas".to_owned(),
@@ -909,20 +1228,119 @@ fn request_buddy_shm<W: io::Write>(
     let map = match serde_json::to_value(&open) {
         Ok(Value::Object(m)) => m,
         _ => {
-            *shm_pending = false;
             return Err(CtlError::InvalidParams(
                 "serialize stream.open params failed".into(),
             ));
         }
     };
-    write_frame(
+    *shm_pending = true;
+    send_req(
         stream,
-        &Envelope::Req {
-            id,
-            method: "stream.open".to_owned(),
-            params: map,
-        },
+        next_req_id,
+        pending,
         max_frame_bytes,
+        "stream.open",
+        map,
+        PendingMuxReq::StreamOpenBuddyShm,
+    )
+}
+
+fn request_pty_session_create<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    title: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("title".into(), Value::String(title.to_owned()));
+    args.insert("program".into(), Value::String(default_user_shell()));
+    args.insert("cols".into(), Value::from(cols.max(20)));
+    args.insert("rows".into(), Value::from(rows.max(6)));
+    args.insert("spawn_pty".into(), Value::Bool(true));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_create".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionCreate,
+    )
+}
+
+fn request_pty_stream_open<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+) -> Result<(), CtlError> {
+    let open = StreamOpenParams {
+        service_id: "ptyd".to_owned(),
+        purpose: format!("pty.{session_id}"),
+        transports: vec![StreamTransport::Fd],
+        fd_kind: Some(StreamFdKind::Socket),
+        max_bytes: None,
+        host_id: None,
+        extra: Map::new(),
+    };
+    let map = match serde_json::to_value(&open) {
+        Ok(Value::Object(m)) => m,
+        _ => {
+            return Err(CtlError::InvalidParams(
+                "serialize pty stream.open params failed".into(),
+            ));
+        }
+    };
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "stream.open",
+        map,
+        PendingMuxReq::PtyStreamOpen {
+            session_id: session_id.to_owned(),
+        },
+    )
+}
+
+fn request_pty_session_resize<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, PendingMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_owned()));
+    args.insert("cols".into(), Value::from(cols.max(20)));
+    args.insert("rows".into(), Value::from(rows.max(6)));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_resize".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionResize,
     )
 }
 
@@ -967,7 +1385,8 @@ fn startup_call<S: io::Read + io::Write>(
 }
 
 /// Runs the outbound-only `owo-mux` service loop connected to `owod.sock` (`service_id = "mux"`),
-/// handling `state.delta`, `event.emit`, `stream.open` `shm` handoffs, and `mux.capture`/`mux.inject`.
+/// handling `state.delta`, `event.emit`, `log.record` (`log.subscribe`), `stream.open` buddy SHM
+/// and `owo-ptyd` `socketpair` PTY handoffs, and `mux.capture`/`mux.inject`.
 pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     socket_path: &Path,
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
@@ -1063,6 +1482,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         &mut queued_notifies,
     )?;
     let mut buddy_seen = false;
+    let mut ptyd_seen = false;
     if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
         let mut guard = runtime
             .lock()
@@ -1074,6 +1494,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 let payload = obj.get("payload").and_then(Value::as_object);
                 if svc_id == Some("buddy") {
                     buddy_seen = true;
+                }
+                if svc_id == Some("ptyd") {
+                    ptyd_seen = true;
                 }
                 guard.apply_state_delta(svc_id, key, false, payload);
             }
@@ -1104,25 +1527,58 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
 
     let mut pending: HashMap<u64, PendingMuxReq> = HashMap::new();
     let mut shm_pending = false;
+    let mut shm_stream_id: Option<u32> = None;
     let mut shm_retry_after: Option<Instant> = None;
+    let mut pty_bootstrap_pending = false;
+    let mut pty_retry_after: Option<Instant> = None;
+
+    // Best-effort live `log.subscribe` so `metric.*` spans & control-plane logs stream into Wire Inspector.
+    let _ = send_req(
+        &mut stream,
+        &mut next_req_id,
+        &mut pending,
+        max_frame_bytes,
+        "log.subscribe",
+        Map::new(),
+        PendingMuxReq::LogSubscribe,
+    );
 
     for (method, params) in queued_notifies {
         if method == "hub.draining" {
             return Ok(MuxExitReason::HubDraining);
         }
-        if method == "state.delta" {
+        if method == "log.record" {
+            if let Ok(mut guard) = runtime.lock() {
+                guard.ingest_log_record(&params);
+            }
+        } else if method == "state.delta" {
             let svc_id = params.get("service_id").and_then(Value::as_str);
-            let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
-            let removed = params.get("removed").and_then(Value::as_bool).unwrap_or(false);
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let removed = params
+                .get("removed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let payload = params.get("payload").and_then(Value::as_object);
             if svc_id == Some("buddy") && !removed {
                 buddy_seen = true;
             }
+            if svc_id == Some("ptyd") && !removed {
+                ptyd_seen = true;
+            }
             if let Ok(mut guard) = runtime.lock() {
                 guard.apply_state_delta(svc_id, key, removed, payload);
             }
-        } else if matches!(method.as_str(), "event.emit" | "events.emit" | "events.event") {
-            let topic = params.get("topic").and_then(Value::as_str).unwrap_or_default();
+        } else if matches!(
+            method.as_str(),
+            "event.emit" | "events.emit" | "events.event"
+        ) {
+            let topic = params
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let payload = params.get("payload").and_then(Value::as_object);
             let needs_cfg = if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
                 guard.apply_event(topic, p)
@@ -1136,27 +1592,135 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     }
 
     while !shutdown.load(Ordering::Acquire) {
-        {
-            let guard = runtime
+        let (mode, shm_attached, buddy_installed, pty_attached, live_pty_id, cols, rows, actions) = {
+            let mut guard = runtime
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+            if guard.shell().terminal().is_attached() {
+                let _ = guard.poll_active_terminal();
+            }
             let mode = guard.display_mode();
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
-            drop(guard);
-            let retry_ready = shm_retry_after.is_none_or(|t| Instant::now() >= t);
-            if !shm_attached && !shm_pending && retry_ready && buddy_installed && mode == DisplayMode::Fun {
-                request_buddy_shm(
+            let pty_attached = guard.shell().terminal().is_attached();
+            let live_pty_id = guard.live_pty_session_id().map(ToOwned::to_owned);
+            let cols = guard.shell().terminal().screen().cols();
+            let rows = guard.shell().terminal().screen().rows();
+            let actions = guard.shell_mut().take_pty_actions();
+            (
+                mode,
+                shm_attached,
+                buddy_installed,
+                pty_attached,
+                live_pty_id,
+                cols,
+                rows,
+                actions,
+            )
+        };
+
+        // 1. Buddy SHM stream attach in Fun mode.
+        let retry_ready = shm_retry_after.is_none_or(|t| Instant::now() >= t);
+        if !shm_attached
+            && !shm_pending
+            && retry_ready
+            && buddy_installed
+            && mode == DisplayMode::Fun
+        {
+            request_buddy_shm(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                &mut shm_pending,
+            )?;
+        }
+
+        // 2. Live `owo-ptyd` initial zsh session attach when `ptyd` is registered.
+        let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
+        if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
+            pty_bootstrap_pending = true;
+            if let Some(ref sid) = live_pty_id {
+                let _ = request_pty_stream_open(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
-                    &mut shm_pending,
-                )?;
+                    sid,
+                );
+            } else {
+                let _ = request_pty_session_create(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "zsh",
+                    cols,
+                    rows,
+                );
             }
         }
 
-        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, Duration::from_millis(25)) {
+        // 3. Forward queued UI PTY actions (`session_create`, `session_resize`, `reconnect`).
+        for action in actions {
+            match action {
+                PtyShellAction::CreateSession {
+                    title, cols, rows, ..
+                } => {
+                    pty_bootstrap_pending = true;
+                    let _ = request_pty_session_create(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &title,
+                        cols,
+                        rows,
+                    );
+                }
+                PtyShellAction::ResizeSession { cols, rows, .. } => {
+                    if let Some(ref sid) = live_pty_id {
+                        let _ = request_pty_session_resize(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            sid,
+                            cols,
+                            rows,
+                        );
+                    }
+                }
+                PtyShellAction::ReconnectActive { .. } => {
+                    pty_bootstrap_pending = true;
+                    if let Some(ref sid) = live_pty_id {
+                        let _ = request_pty_stream_open(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            sid,
+                        );
+                    } else {
+                        let _ = request_pty_session_create(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "zsh",
+                            cols,
+                            rows,
+                        );
+                    }
+                }
+            }
+        }
+
+        match wait_ready(
+            stream.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_millis(25),
+        ) {
             Ok(ready) if ready.readable => {}
             Ok(ready) if ready.hangup => return Ok(MuxExitReason::HubDisconnected),
             Ok(_) => continue,
@@ -1186,43 +1750,101 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             Envelope::Notify { method, params, .. } => {
                 if method == "hub.draining" {
                     return Ok(MuxExitReason::HubDraining);
-                } else if method == "stream.close" {
+                } else if method == "log.record" {
                     if let Ok(mut guard) = runtime.lock() {
-                        guard.detach_shm();
+                        guard.ingest_log_record(&params);
                     }
-                    shm_pending = false;
+                } else if method == "stream.close" {
+                    let closed_id = params
+                        .get("stream_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    if closed_id.is_none() || closed_id == shm_stream_id {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.detach_shm();
+                        }
+                        shm_stream_id = None;
+                        shm_pending = false;
+                    }
                 } else if method == "state.delta" {
                     let svc_id = params.get("service_id").and_then(Value::as_str);
-                    let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
-                    let removed = params.get("removed").and_then(Value::as_bool).unwrap_or(false);
+                    let key = params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let removed = params
+                        .get("removed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let payload = params.get("payload").and_then(Value::as_object);
                     if svc_id == Some("buddy") && !removed {
                         buddy_seen = true;
                     }
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_state_delta(svc_id, key, removed, payload);
+                    if svc_id == Some("ptyd") && !removed {
+                        ptyd_seen = true;
                     }
-                } else if matches!(method.as_str(), "event.emit" | "events.emit" | "events.event") {
-                    let topic = params.get("topic").and_then(Value::as_str).unwrap_or_default();
+                    if let Ok(mut guard) = runtime.lock() {
+                        let ts = guard.clock.now_ms();
+                        guard.apply_state_delta(svc_id, key, removed, payload);
+                        guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                            ts,
+                            svc_id.unwrap_or("owod"),
+                            "owo-mux",
+                            "state.delta",
+                            24,
+                            128,
+                            json!({ "service_id": svc_id, "key": key, "removed": removed }),
+                        );
+                    }
+                } else if matches!(
+                    method.as_str(),
+                    "event.emit" | "events.emit" | "events.event"
+                ) {
+                    let topic = params
+                        .get("topic")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let payload = params.get("payload").and_then(Value::as_object);
                     let needs_cfg = if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
+                        let ts = guard.clock.now_ms();
+                        guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                            ts,
+                            "owod",
+                            "owo-mux",
+                            topic,
+                            18,
+                            96,
+                            Value::Object(p.clone()),
+                        );
                         guard.apply_event(topic, p)
                     } else {
                         topic == "config.changed"
                     };
                     if needs_cfg {
-                        send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes)?;
+                        send_config_get(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                        )?;
                     }
                 }
             }
             Envelope::Req { id, method, params } => {
                 if method == "service.call" {
-                    let action = params.get("action").and_then(Value::as_str).unwrap_or_default();
+                    let action = params
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let arguments = params.get("arguments").and_then(Value::as_object);
                     let res = handle_mux_service_call(&runtime, action, arguments);
                     match res {
                         Ok(result) => {
-                            write_frame(&mut stream, &Envelope::ResOk { id, result }, max_frame_bytes)?;
+                            write_frame(
+                                &mut stream,
+                                &Envelope::ResOk { id, result },
+                                max_frame_bytes,
+                            )?;
                         }
                         Err((code, msg)) => {
                             write_frame(
@@ -1257,6 +1879,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                 }
+                Some(PendingMuxReq::LogSubscribe | PendingMuxReq::PtySessionResize) => {}
                 Some(PendingMuxReq::StreamOpenBuddyShm) => {
                     shm_pending = false;
                     let transport = result.get("transport").and_then(Value::as_str);
@@ -1268,7 +1891,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     if transport == Some("shm") {
                         if let Some(sid) = stream_id {
                             let mut tag = [0u8; 4];
-                            if let Ok((n, fd)) = recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm) {
+                            if let Ok((n, fd)) =
+                                recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)
+                            {
                                 if n == 4 && u32::from_be_bytes(tag) == sid {
                                     if let Ok(mut guard) = runtime.lock() {
                                         attached = guard.attach_shm_fd(&fd).is_ok();
@@ -1277,20 +1902,81 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             }
                         }
                     }
+                    shm_stream_id = if attached { stream_id } else { None };
                     shm_retry_after = if attached {
                         None
                     } else {
                         Some(Instant::now() + Duration::from_millis(500))
                     };
                 }
+                Some(PendingMuxReq::PtySessionCreate) => {
+                    let created_id = result
+                        .get("session")
+                        .and_then(|s| s.get("session_id"))
+                        .or_else(|| result.get("session_id"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    if let Some(sid) = created_id {
+                        if request_pty_stream_open(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            &sid,
+                        )
+                        .is_err()
+                        {
+                            pty_bootstrap_pending = false;
+                            pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                    } else {
+                        pty_bootstrap_pending = false;
+                        pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                }
+                Some(PendingMuxReq::PtyStreamOpen { session_id }) => {
+                    pty_bootstrap_pending = false;
+                    let transport = result.get("transport").and_then(Value::as_str);
+                    let stream_id = result
+                        .get("stream_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let mut attached = false;
+                    if transport == Some("fd") {
+                        if let Some(sid) = stream_id {
+                            let mut tag = [0u8; 4];
+                            if let Ok((n, fd)) =
+                                recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Socket)
+                            {
+                                if n == 4 && u32::from_be_bytes(tag) == sid {
+                                    let unix_stream = UnixStream::from(fd);
+                                    if let Ok(mut guard) = runtime.lock() {
+                                        attached =
+                                            guard.attach_live_pty(session_id, unix_stream).is_ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pty_retry_after = if attached {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_secs(1))
+                    };
+                }
                 None => {}
             },
-            Envelope::ResErr { id, .. } => {
-                if matches!(pending.remove(&id), Some(PendingMuxReq::StreamOpenBuddyShm)) {
+            Envelope::ResErr { id, .. } => match pending.remove(&id) {
+                Some(PendingMuxReq::StreamOpenBuddyShm) => {
                     shm_pending = false;
                     shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
                 }
-            }
+                Some(PendingMuxReq::PtySessionCreate | PendingMuxReq::PtyStreamOpen { .. }) => {
+                    pty_bootstrap_pending = false;
+                    pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1304,34 +1990,50 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     arguments: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, (ErrorCode, String)> {
     let _metric = owo_ctl::metrics::span("mux", "mux.service_call").with_field("action", action);
-    let mut guard = runtime
-        .lock()
-        .map_err(|_| (ErrorCode::InternalError, "mux runtime lock poisoned".to_owned()))?;
+    let mut guard = runtime.lock().map_err(|_| {
+        (
+            ErrorCode::InternalError,
+            "mux runtime lock poisoned".to_owned(),
+        )
+    })?;
     match action {
         "status" => Ok(guard.status()),
         "capture" => {
-            let args_val = arguments.map_or_else(|| Value::Object(Map::new()), |m| Value::Object(m.clone()));
-            let req: CaptureRequest = serde_json::from_value(args_val)
-                .map_err(|e| (ErrorCode::InvalidParams, format!("invalid mux.capture params: {e}")))?;
+            let args_val =
+                arguments.map_or_else(|| Value::Object(Map::new()), |m| Value::Object(m.clone()));
+            let req: CaptureRequest = serde_json::from_value(args_val).map_err(|e| {
+                (
+                    ErrorCode::InvalidParams,
+                    format!("invalid mux.capture params: {e}"),
+                )
+            })?;
             let cap = guard.capture(&req).map_err(render_err_to_wire)?;
             match serde_json::to_value(&cap) {
                 Ok(Value::Object(m)) => Ok(m),
-                Ok(_) => Err((ErrorCode::InternalError, "capture result not object".to_owned())),
+                Ok(_) => Err((
+                    ErrorCode::InternalError,
+                    "capture result not object".to_owned(),
+                )),
                 Err(e) => Err((ErrorCode::InternalError, e.to_string())),
             }
         }
         "inject" => {
-            let args_val = arguments.map_or_else(|| Value::Object(Map::new()), |m| Value::Object(m.clone()));
-            let batch: InjectBatchParams = serde_json::from_value(args_val)
-                .map_err(|e| (ErrorCode::InvalidParams, format!("invalid mux.inject params: {e}")))?;
+            let args_val =
+                arguments.map_or_else(|| Value::Object(Map::new()), |m| Value::Object(m.clone()));
+            let batch: InjectBatchParams = serde_json::from_value(args_val).map_err(|e| {
+                (
+                    ErrorCode::InvalidParams,
+                    format!("invalid mux.inject params: {e}"),
+                )
+            })?;
             let outcome = guard.inject(&batch).map_err(render_err_to_wire)?;
             let mut out = Map::new();
-            out.insert("dispatched_count".into(), Value::from(outcome.dispatched.len()));
-            out.insert("end_clock_ms".into(), Value::from(outcome.end_clock_ms));
             out.insert(
-                "settings_open".into(),
-                Value::Bool(outcome.settings_open),
+                "dispatched_count".into(),
+                Value::from(outcome.dispatched.len()),
             );
+            out.insert("end_clock_ms".into(), Value::from(outcome.end_clock_ms));
+            out.insert("settings_open".into(), Value::Bool(outcome.settings_open));
             out.insert(
                 "command_palette_open".into(),
                 Value::Bool(outcome.command_palette_open),
@@ -1349,11 +2051,208 @@ fn render_err_to_wire(err: RenderError) -> (ErrorCode, String) {
     match err {
         RenderError::Ctl(ctl) => (ctl.error_code(), ctl.to_string()),
         RenderError::PathRejected(msg) => (ErrorCode::InvalidParams, msg),
-        RenderError::InvalidDimensions { width, height, scale } => (
+        RenderError::InvalidDimensions {
+            width,
+            height,
+            scale,
+        } => (
             ErrorCode::InvalidParams,
             format!("invalid dimensions {width}x{height}@{scale}"),
         ),
         other => (ErrorCode::InternalError, other.to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_metrics {
+    use std::ffi::CString;
+    use std::mem::{size_of, zeroed};
+
+    const KERN_SUCCESS: libc::c_int = 0;
+    const HOST_CPU_LOAD_INFO: libc::c_int = 3;
+    const HOST_VM_INFO64: libc::c_int = 4;
+
+    #[repr(C)]
+    struct HostCpuLoadInfo {
+        cpu_ticks: [u32; 4],
+    }
+
+    #[repr(C)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
+        fn host_statistics(
+            host_priv: u32,
+            flavor: libc::c_int,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> libc::c_int;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: libc::c_int,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> libc::c_int;
+    }
+
+    struct HostPort(u32);
+    impl HostPort {
+        fn acquire() -> Self {
+            // SAFETY: Returns Mach send right for host port.
+            Self(unsafe { mach_host_self() })
+        }
+    }
+    impl Drop for HostPort {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: Releases Mach send right acquired by `mach_host_self`.
+                unsafe {
+                    let _ = mach_port_deallocate(mach_task_self_, self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn sample_cpu_pct(prev: &mut Option<[u32; 4]>) -> Option<u8> {
+        let mut info = HostCpuLoadInfo { cpu_ticks: [0; 4] };
+        let mut count = (size_of::<HostCpuLoadInfo>() / size_of::<i32>()) as u32;
+        let host = HostPort::acquire();
+        // SAFETY: `info` is stack-allocated and matches `HOST_CPU_LOAD_INFO`.
+        let kr = unsafe {
+            host_statistics(
+                host.0,
+                HOST_CPU_LOAD_INFO,
+                (&raw mut info).cast::<i32>(),
+                &raw mut count,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        let cur = info.cpu_ticks;
+        let out = prev.and_then(|p| {
+            let du = u64::from(cur[0].wrapping_sub(p[0]));
+            let ds = u64::from(cur[1].wrapping_sub(p[1]));
+            let di = u64::from(cur[2].wrapping_sub(p[2]));
+            let dn = u64::from(cur[3].wrapping_sub(p[3]));
+            let total = du + ds + di + dn;
+            let busy = du + ds + dn;
+            (busy.saturating_mul(100))
+                .checked_div(total)
+                .map(|pct| pct.min(100) as u8)
+        });
+        *prev = Some(cur);
+        out
+    }
+
+    pub(super) struct RamSample {
+        pub(super) pct: u8,
+        pub(super) active_gb: f32,
+        pub(super) wired_gb: f32,
+        pub(super) cached_gb: f32,
+        pub(super) total_gb: f32,
+    }
+
+    pub(super) fn sample_ram() -> Option<RamSample> {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut total_bytes: u64 = 0;
+        let mut len = size_of::<u64>();
+        // SAFETY: Valid `sysctl(CTL_HW, HW_MEMSIZE)` stack query.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut total_bytes).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || total_bytes == 0 {
+            return None;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is infallible and takes no pointers.
+        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_raw <= 0 {
+            return None;
+        }
+        let page_size = page_raw as u64;
+        // SAFETY: `VmStatistics64` is plain-old-data.
+        let mut vm: VmStatistics64 = unsafe { zeroed() };
+        let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
+        let host = HostPort::acquire();
+        // SAFETY: `vm` is stack-allocated and matches `HOST_VM_INFO64`.
+        let kr = unsafe {
+            host_statistics64(
+                host.0,
+                HOST_VM_INFO64,
+                (&raw mut vm).cast::<i32>(),
+                &raw mut count,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        let active_bytes = u64::from(vm.active_count).saturating_mul(page_size);
+        let wired_bytes = u64::from(vm.wire_count).saturating_mul(page_size);
+        let cached_bytes = u64::from(vm.compressor_page_count)
+            .saturating_add(u64::from(vm.inactive_count))
+            .saturating_mul(page_size);
+        let used_bytes = active_bytes
+            .saturating_add(wired_bytes)
+            .saturating_add(u64::from(vm.compressor_page_count).saturating_mul(page_size))
+            .min(total_bytes);
+        let pct = ((used_bytes.saturating_mul(100)) / total_bytes).min(100) as u8;
+        let gib = (1024.0_f64 * 1024.0 * 1024.0) as f32;
+        Some(RamSample {
+            pct,
+            active_gb: (active_bytes as f32) / gib,
+            wired_gb: (wired_bytes as f32) / gib,
+            cached_gb: (cached_bytes as f32) / gib,
+            total_gb: ((total_bytes as f32) / gib).max(1.0),
+        })
+    }
+
+    pub(super) fn sample_root_ssd_pct() -> Option<u8> {
+        let root = CString::new("/").ok()?;
+        // SAFETY: `statvfs` is plain-old-data.
+        let mut st: libc::statvfs = unsafe { zeroed() };
+        // SAFETY: Valid NUL-terminated path and writable `statvfs` struct.
+        if unsafe { libc::statvfs(root.as_ptr(), &raw mut st) } != 0 || st.f_blocks == 0 {
+            return None;
+        }
+        let total = u64::from(st.f_blocks);
+        let avail = u64::from(st.f_bavail).min(total);
+        let used = total.saturating_sub(avail);
+        Some(((used.saturating_mul(100)) / total).min(100) as u8)
     }
 }
 
@@ -1366,32 +2265,53 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn wired_slot_bridge_returns_none_in_boring_and_respects_pack_rev_and_layout_invariance()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn wired_slot_bridge_returns_none_in_boring_and_respects_pack_rev_and_layout_invariance(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let target = MetalOffscreenTarget::new()?;
-        let mut rt = MuxRuntime::new(ManualClock::new(1_000), target, MockAudioBackend::new(), true)?;
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            target,
+            MockAudioBackend::new(),
+            true,
+        )?;
 
         assert_eq!(rt.display_mode(), DisplayMode::Boring);
         assert!(rt.is_audio_disposed());
 
-        let (boring_scene, boring_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let (boring_scene, boring_rects) =
+            rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert!(
-            !boring_scene.quads.iter().any(|q| q.kind == "shm_quad" || q.kind == "habitat_ambient"),
+            !boring_scene
+                .quads
+                .iter()
+                .any(|q| q.kind == "shm_quad" || q.kind == "habitat_ambient"),
             "Boring boot must render 0 Fun slot quads"
+        );
+        assert!(
+            boring_scene.sprites.is_empty(),
+            "Boring boot must emit 0 buddy sprites"
         );
 
         let _ = rt.apply_config_map(
-            json!({ "display.mode": "fun", "display.biome": "coral-reef", "display.audio": true })
+            json!({ "display.mode": "fun", "display.biome": "deep-ocean", "display.audio": true })
                 .as_object()
                 .ok_or("obj")?,
         )?;
         assert_eq!(rt.display_mode(), DisplayMode::Fun);
 
-        let (fun_scene, fun_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let (fun_scene, fun_rects) =
+            rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert_eq!(boring_rects, fun_rects, "§3.4 layout invariance must hold");
         assert!(
             fun_scene.quads.iter().any(|q| q.kind == "habitat_ambient"),
             "Fun mode must render SlotCanvas ambient descriptor inside HabitatStrip"
+        );
+        assert!(
+            fun_scene
+                .sprites
+                .iter()
+                .any(|s| s.tex_w == 64 && s.tex_h == 64),
+            "Fun mode must emit real 64x64 buddy sprites decoded from 512x256 PNG-32 sheets"
         );
 
         rt.notify_pack_rev(3);
