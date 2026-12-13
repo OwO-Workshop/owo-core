@@ -2082,102 +2082,110 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
 }
 
 #[test]
-fn ticket_87_click_bounce_ripples_clicked_tile_and_tiles_below_and_honors_reduce_motion(
-) -> TestResult {
+fn ticket_87_click_bounce_depresses_clicked_element_only_and_honors_reduce_motion() -> TestResult {
     let clock = ManualClock::new(40_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
 
     let (base_scene, base_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    let base_y_clicked = base_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "session_tile_mux-dev")
-        .map(|q| q.y)
-        .ok_or("missing session_tile_mux-dev")?;
-    let base_y_below = base_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "session_tile_mini-shell")
-        .map(|q| q.y)
-        .ok_or("missing session_tile_mini-shell")?;
+    let quad_y = |scene: &owo_mux::render_target::RenderScene, id: &str| -> Result<f64, String> {
+        scene
+            .quads
+            .iter()
+            .find(|q| q.id == id)
+            .map(|q| q.y)
+            .ok_or_else(|| format!("missing quad {id}"))
+    };
+    let base_y_clicked = quad_y(&base_scene, "session_tile_mux-dev")?;
+    let base_y_below = quad_y(&base_scene, "session_tile_mini-shell")?;
+    let base_y_rail = quad_y(&base_scene, "left_rail")?;
+    let base_y_tab_clicked = quad_y(&base_scene, "right_tab_tickets")?;
+    let base_y_tab_adjacent = quad_y(&base_scene, "right_tab_speak")?;
+    let base_y_right_panel = quad_y(&base_scene, "right_panel")?;
 
-    // Click session_tile_mux-dev -> at t+40ms BOTH clicked tile and tile directly below bounce!
+    // Click session_tile_mux-dev -> ONLY the clicked tile depresses downward; tile below stays still.
     let _ = shell.inject_batch(&batch(vec![click_target("session_tile_mux-dev")]), &clock)?;
-    clock.sleep(Duration::from_millis(40));
-    assert!(
-        shell.tick_animations(clock.now_ms()),
-        "active click-bounce must demand 60Hz fast motion"
-    );
-    let (bounce_scene, bounce_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    let bounce_y_clicked = bounce_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "session_tile_mux-dev")
-        .map(|q| q.y)
-        .ok_or("missing bounced session_tile_mux-dev")?;
-    let bounce_y_below = bounce_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "session_tile_mini-shell")
-        .map(|q| q.y)
-        .ok_or("missing bounced session_tile_mini-shell")?;
-    assert!(
-        (bounce_y_clicked - base_y_clicked).abs() > 0.5,
-        "clicked tile must bounce at t+40ms ({base_y_clicked} -> {bounce_y_clicked})"
-    );
-    assert!(
-        (bounce_y_below - base_y_below).abs() > 0.5,
-        "tile directly below clicked tile must ripple-bounce at t+40ms ({base_y_below} -> {bounce_y_below})"
-    );
-    assert_eq!(
-        base_rects, bounce_rects,
-        "click-bounce must not mutate canonical LayoutRects (§3.4 invariance)"
-    );
+    for dt_ms in [40_u64, 70_u64] {
+        clock.sleep(Duration::from_millis(dt_ms));
+        assert!(
+            shell.tick_animations(clock.now_ms()),
+            "active click-depress must demand 60Hz fast motion"
+        );
+        let (depress_scene, depress_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        let dy_clicked = quad_y(&depress_scene, "session_tile_mux-dev")? - base_y_clicked;
+        let dy_below = quad_y(&depress_scene, "session_tile_mini-shell")? - base_y_below;
+        let dy_rail = quad_y(&depress_scene, "left_rail")? - base_y_rail;
+        assert!(
+            dy_clicked > 0.0 && dy_clicked <= 2.5,
+            "clicked tile must depress downward in (0, 2.5]px, got dy={dy_clicked}"
+        );
+        assert_eq!(
+            dy_below, 0.0,
+            "tile directly below clicked tile must not move (dy={dy_below})"
+        );
+        assert_eq!(
+            dy_rail, 0.0,
+            "parent container left_rail must not move (dy={dy_rail})"
+        );
+        assert_eq!(
+            base_rects, depress_rects,
+            "click-depress must not mutate canonical LayoutRects (§3.4 invariance)"
+        );
+    }
 
-    // By t+250ms, both tiles decay cleanly back to exact baseline y.
-    clock.sleep(Duration::from_millis(210));
+    // Once duration expires (t+180ms total), clicked tile returns to exact baseline y.
+    clock.sleep(Duration::from_millis(70));
     let _ = shell.tick_animations(clock.now_ms());
+    assert!(
+        shell.active_click_bounces().is_empty(),
+        "click-depress must expire cleanly without a trailing cascade window"
+    );
     let (settled_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert_eq!(
-        settled_scene
-            .quads
-            .iter()
-            .find(|q| q.id == "session_tile_mux-dev")
-            .map(|q| q.y),
-        Some(base_y_clicked)
+        quad_y(&settled_scene, "session_tile_mux-dev")?,
+        base_y_clicked
     );
     assert_eq!(
-        settled_scene
-            .quads
-            .iter()
-            .find(|q| q.id == "session_tile_mini-shell")
-            .map(|q| q.y),
-        Some(base_y_below)
+        quad_y(&settled_scene, "session_tile_mini-shell")?,
+        base_y_below
     );
 
-    // With reduce_motion = true, clicking produces exact 0.0 bounce displacement.
+    // Clicking a same-row button depresses only that button; adjacent button and container stay at dy == 0.0.
+    let _ = shell.inject_batch(&batch(vec![click_target("right_tab_tickets")]), &clock)?;
+    clock.sleep(Duration::from_millis(40));
+    let _ = shell.tick_animations(clock.now_ms());
+    let (tab_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let dy_tab_clicked = quad_y(&tab_scene, "right_tab_tickets")? - base_y_tab_clicked;
+    let dy_tab_adjacent = quad_y(&tab_scene, "right_tab_speak")? - base_y_tab_adjacent;
+    let dy_right_panel = quad_y(&tab_scene, "right_panel")? - base_y_right_panel;
+    assert!(
+        dy_tab_clicked > 0.0 && dy_tab_clicked <= 2.5,
+        "clicked tab must depress downward in (0, 2.5]px, got dy={dy_tab_clicked}"
+    );
+    assert_eq!(
+        dy_tab_adjacent, 0.0,
+        "adjacent button in the same row must not move (dy={dy_tab_adjacent})"
+    );
+    assert_eq!(
+        dy_right_panel, 0.0,
+        "parent container right_panel must not move (dy={dy_right_panel})"
+    );
+    clock.sleep(Duration::from_millis(140));
+    let _ = shell.tick_animations(clock.now_ms());
+    let (tab_settled_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(
+        quad_y(&tab_settled_scene, "right_tab_tickets")?,
+        base_y_tab_clicked
+    );
+
+    // With reduce_motion = true, clicking produces exact 0.0 depress displacement.
     shell.set_reduce_motion(true, clock.now_ms());
     let _ = shell.inject_batch(&batch(vec![click_target("session_tile_mux-dev")]), &clock)?;
     clock.sleep(Duration::from_millis(40));
     let (rm_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert_eq!(
-        rm_scene
-            .quads
-            .iter()
-            .find(|q| q.id == "session_tile_mux-dev")
-            .map(|q| q.y),
-        Some(base_y_clicked)
-    );
-    assert_eq!(
-        rm_scene
-            .quads
-            .iter()
-            .find(|q| q.id == "session_tile_mini-shell")
-            .map(|q| q.y),
-        Some(base_y_below)
-    );
+    assert_eq!(quad_y(&rm_scene, "session_tile_mux-dev")?, base_y_clicked);
+    assert_eq!(quad_y(&rm_scene, "session_tile_mini-shell")?, base_y_below);
     Ok(())
 }
 
