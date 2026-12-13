@@ -3,12 +3,19 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/dev-swap.sh [--no-sign]
+Usage: scripts/dev-swap.sh [--no-sign] [--release | --dev-fast] [--debug-metrics]
 
 Builds the Cargo workspace with --locked, stages all workspace binaries under
 $HOME/.owo/global/releases/<rev>/ with 0700 permissions, signs them with
 ${OWO_DEV_CERT:-OwO Dev} (unless --no-sign is passed), and atomically swaps
 $HOME/.owo/global/releases/current.
+
+Options:
+  --no-sign        Skip macOS codesigning
+  --release        Build optimized release binaries (--release)
+  --dev-fast       Build incremental opt-level=2 binaries (--profile dev-fast)
+  --debug-metrics  Enable owo-ctl/debug-metrics timings & live FPS readout
+  -h, --help       Show this help message
 EOF
 }
 
@@ -20,10 +27,26 @@ die() {
 }
 
 no_sign=0
+build_profile="dev"
+debug_metrics=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-sign)
       no_sign=1
+      shift
+      ;;
+    --release)
+      [ "$build_profile" = "dev-fast" ] && die "--release and --dev-fast cannot be combined" "mutually exclusive Cargo build profiles." "pass either --release or --dev-fast."
+      build_profile="release"
+      shift
+      ;;
+    --dev-fast)
+      [ "$build_profile" = "release" ] && die "--release and --dev-fast cannot be combined" "mutually exclusive Cargo build profiles." "pass either --release or --dev-fast."
+      build_profile="dev-fast"
+      shift
+      ;;
+    --debug-metrics)
+      debug_metrics=1
       shift
       ;;
     -h|--help)
@@ -32,7 +55,7 @@ while [ $# -gt 0 ]; do
       ;;
     *)
       usage >&2
-      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign or --help."
+      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign, --release, --dev-fast, --debug-metrics, or --help."
       ;;
   esac
 done
@@ -70,7 +93,17 @@ if [ -e "$current_link" ] && [ ! -L "$current_link" ]; then
   die "'$current_link' exists and is not a symlink" "refusing to overwrite a non-symlink release pointer." "move or remove '$current_link' manually, then retry."
 fi
 
-build_output="$(cargo build --workspace --locked --bins --message-format=json-render-diagnostics)"
+cargo_args=(build --workspace --locked --bins --message-format=json-render-diagnostics)
+if [ "$build_profile" = "release" ]; then
+  cargo_args+=(--release)
+elif [ "$build_profile" = "dev-fast" ]; then
+  cargo_args+=(--profile dev-fast)
+fi
+if [ "$debug_metrics" -eq 1 ]; then
+  cargo_args+=(--features owo-ctl/debug-metrics)
+fi
+
+build_output="$(cargo "${cargo_args[@]}")"
 
 parsed_bins="$(
   printf '%s\n' "$build_output" | python3 -c '
@@ -152,7 +185,7 @@ mv -hf "$tmp_link_dir/current" "$current_link"
 rmdir "$tmp_link_dir"
 tmp_link_dir=""
 
-echo "Staged ${#bin_paths[@]} binaries into $rev_dir (0700)"
+echo "Staged ${#bin_paths[@]} binaries into $rev_dir (0700, profile=$build_profile, debug_metrics=$debug_metrics)"
 if [ "$no_sign" -eq 0 ]; then
   echo "Codesigned and verified with '$dev_cert'"
 else

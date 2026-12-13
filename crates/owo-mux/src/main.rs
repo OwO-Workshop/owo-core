@@ -176,7 +176,7 @@ mod macos_window {
     use owo_mux::frame_pacing::{FrameAction, WindowOcclusionState};
     use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
-        MuxRenderTarget, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+        RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
     };
     use owo_mux::runtime_bridge::MuxRuntime;
     use owo_mux::shell::{terminal_grid_for_viewport, WindowSurfaceSeam};
@@ -444,25 +444,31 @@ mod macos_window {
         nsstring_to_rust(ns)
     }
 
-    unsafe extern "C" fn release_rgba_buffer(
-        _info: Option<NonNull<c_void>>,
-        data: *const c_void,
-        size: usize,
+    unsafe extern "C" fn release_arc_rgba_buffer(
+        info: Option<NonNull<c_void>>,
+        _data: *const c_void,
+        _size: usize,
     ) {
-        if !data.is_null() && size > 0 {
-            // SAFETY: Allocated with `Vec::into_boxed_slice` + `Box::into_raw`.
-            let slice_ptr = std::ptr::slice_from_raw_parts_mut(data.cast_mut().cast::<u8>(), size);
-            let _ = unsafe { Box::from_raw(slice_ptr) };
+        if let Some(ptr) = info {
+            // SAFETY: `info` was produced by `Arc::into_raw` on an `Arc<Vec<u8>>`.
+            let _ = unsafe { Arc::from_raw(ptr.as_ptr().cast_const().cast::<Vec<u8>>()) };
         }
     }
 
     /// Live macOS AppKit `OwoMuxView` surface implementing [`WindowSurfaceSeam`] via
-    /// [`SceneRasterTarget`] for 100% pixel parity with `mux.capture`.
+    /// [`SceneRasterTarget`] for 100% pixel parity with `mux.capture`, using double-buffered
+    /// `Arc<Vec<u8>>` zero-copy presentation into `CGDataProviderCreateWithData`.
     struct AppKitWindowSurface {
         raster: SceneRasterTarget,
         view_ptr: usize,
         window_ptr: usize,
         latest_cg_image: usize,
+        color_space_ptr: usize,
+        frame_buffers: [Arc<Vec<u8>>; 2],
+        next_buf_idx: usize,
+        render_rollup: owo_ctl::metrics::MetricRollup,
+        ewma_render_us: f64,
+        last_title_update: Instant,
         logical_w: u32,
         logical_h: u32,
         scale: f64,
@@ -474,6 +480,11 @@ mod macos_window {
                 // SAFETY: Releases owned +1 `CGImageRef`.
                 unsafe { CGImageRelease(img) };
                 self.latest_cg_image = 0;
+            }
+            if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
+                // SAFETY: Releases owned +1 `CGColorSpaceRef`.
+                unsafe { CGColorSpaceRelease(space) };
+                self.color_space_ptr = 0;
             }
         }
     }
@@ -536,6 +547,62 @@ mod macos_window {
             // SAFETY: Retains valid `CGImageRef` while lock is held; caller must release.
             unsafe { CGImageRetain(img) }
         }
+        fn ensure_color_space(&mut self) -> Result<NonNull<c_void>, RenderError> {
+            if let Some(space) = NonNull::new(self.color_space_ptr as *mut c_void) {
+                return Ok(space);
+            }
+            // SAFETY: Standard device RGB color space; released in `Drop`.
+            let Some(space) = (unsafe { CGColorSpaceCreateDeviceRGB() }) else {
+                return Err(RenderError::CommandExecution(
+                    "CGColorSpaceCreateDeviceRGB failed".into(),
+                ));
+            };
+            self.color_space_ptr = space.as_ptr() as usize;
+            Ok(space)
+        }
+
+        fn select_reusable_buffer_slot(&mut self) -> usize {
+            let primary = self.next_buf_idx % 2;
+            let secondary = 1 - primary;
+            if Arc::strong_count(&self.frame_buffers[primary]) == 1 {
+                primary
+            } else if Arc::strong_count(&self.frame_buffers[secondary]) == 1 {
+                secondary
+            } else {
+                // Fallback if AppKit concurrently holds both prior CGImages.
+                self.frame_buffers[primary] = Arc::new(Vec::new());
+                primary
+            }
+        }
+
+        fn update_debug_perf_readout(&mut self, render_us: u64) {
+            self.render_rollup.record_us(render_us);
+            let sample_us = render_us.max(1) as f64;
+            if self.ewma_render_us <= 0.0 {
+                self.ewma_render_us = sample_us;
+            } else {
+                self.ewma_render_us = self.ewma_render_us * 0.8 + sample_us * 0.2;
+            }
+            if !owo_ctl::metrics::DEBUG_METRICS_ENABLED
+                || self.last_title_update.elapsed() < Duration::from_millis(400)
+            {
+                return;
+            }
+            self.last_title_update = Instant::now();
+            let avg_ms = self.ewma_render_us / 1000.0;
+            let fps = 1_000_000.0 / self.ewma_render_us.max(1.0);
+            owo_ctl::metrics::record_gauge("mux", "frame_render_ms", avg_ms, Map::new());
+            owo_ctl::metrics::record_gauge("mux", "frame_fps", fps, Map::new());
+            if let Some(win) = NonNull::new(self.window_ptr as *mut c_void) {
+                let title_str = format!("OwO Mux [{avg_ms:.1}ms · {fps:.0} FPS]");
+                if let (Ok(sel_title), Ok(ns_title)) =
+                    (get_sel(c"setTitle:"), rust_to_nsstring(&title_str))
+                {
+                    // SAFETY: Main-thread window title update on valid retained `NSWindow*`.
+                    unsafe { msg_send!(win, sel_title, (ns_title, NonNull<c_void>) => ()) };
+                }
+            }
+        }
     }
 
     impl WindowSurfaceSeam for AppKitWindowSurface {
@@ -548,34 +615,41 @@ mod macos_window {
         }
 
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
-            let frame = self.raster.render_frame(scene)?;
-            let phys_w = frame.width;
-            let phys_h = frame.height;
-            let len = frame.rgba_pixels.len();
-            let boxed: Box<[u8]> = frame.rgba_pixels.into_boxed_slice();
-            let raw_ptr = Box::into_raw(boxed)
-                .cast::<u8>()
-                .cast_const()
-                .cast::<c_void>();
+            let slot_idx = self.select_reusable_buffer_slot();
+            let timings = {
+                let Some(buf) = Arc::get_mut(&mut self.frame_buffers[slot_idx]) else {
+                    return Err(RenderError::CommandExecution(
+                        "selected framebuffer slot unexpectedly shared".into(),
+                    ));
+                };
+                self.raster.render_frame_into(scene, buf)?
+            };
+            let phys_w = timings.width;
+            let phys_h = timings.height;
+            let arc_clone = Arc::clone(&self.frame_buffers[slot_idx]);
+            let len = arc_clone.len();
+            let raw_data = arc_clone.as_ptr().cast::<c_void>();
+            let info_ptr = NonNull::new(Arc::into_raw(arc_clone).cast_mut().cast::<c_void>());
 
-            // SAFETY: `release_rgba_buffer` reclaims the boxed slice when CoreGraphics finishes.
-            let Some(provider) =
-                (unsafe { CGDataProviderCreateWithData(None, raw_ptr, len, release_rgba_buffer) })
-            else {
-                unsafe { release_rgba_buffer(None, raw_ptr, len) };
+            // SAFETY: `release_arc_rgba_buffer` reclaims the `Arc<Vec<u8>>` clone when CoreGraphics finishes.
+            let Some(provider) = (unsafe {
+                CGDataProviderCreateWithData(info_ptr, raw_data, len, release_arc_rgba_buffer)
+            }) else {
+                unsafe { release_arc_rgba_buffer(info_ptr, raw_data, len) };
                 return Err(RenderError::CommandExecution(
                     "CGDataProviderCreateWithData failed".into(),
                 ));
             };
-            // SAFETY: Standard device RGB color space.
-            let Some(space) = (unsafe { CGColorSpaceCreateDeviceRGB() }) else {
-                unsafe { CGDataProviderRelease(provider) };
-                return Err(RenderError::CommandExecution(
-                    "CGColorSpaceCreateDeviceRGB failed".into(),
-                ));
+            let space = match self.ensure_color_space() {
+                Ok(s) => s,
+                Err(err) => {
+                    // SAFETY: Releases `provider` (and its retained `Arc`) on color-space failure.
+                    unsafe { CGDataProviderRelease(provider) };
+                    return Err(err);
+                }
             };
             let bytes_per_row = (phys_w as usize) * 4;
-            // SAFETY: `provider` holds exact `phys_w * phys_h * 4` RGBA8 pixels.
+            // SAFETY: `provider` holds exact `phys_w * phys_h * 4` RGBA8 pixels alive via `Arc`.
             let cg_image = unsafe {
                 CGImageCreate(
                     phys_w as usize,
@@ -591,19 +665,19 @@ mod macos_window {
                     K_CG_RENDERING_INTENT_DEFAULT,
                 )
             };
-            unsafe {
-                CGColorSpaceRelease(space);
-                CGDataProviderRelease(provider);
-            }
+            // SAFETY: `CGImageCreate` retains `provider` internally.
+            unsafe { CGDataProviderRelease(provider) };
             let Some(cg_img) = cg_image else {
                 return Err(RenderError::CommandExecution("CGImageCreate failed".into()));
             };
 
             if let Some(prev) = NonNull::new(self.latest_cg_image as *mut c_void) {
-                // SAFETY: Releases previous owned `CGImageRef`.
+                // SAFETY: Releases previous owned `CGImageRef` (returning its buffer slot to strong_count == 1).
                 unsafe { CGImageRelease(prev) };
             }
             self.latest_cg_image = cg_img.as_ptr() as usize;
+            self.next_buf_idx = 1 - slot_idx;
+            self.update_debug_perf_readout(timings.render_us);
 
             if let Some(view) = NonNull::new(self.view_ptr as *mut c_void) {
                 if let Ok(sel_needs) = get_sel(c"setNeedsDisplay:") {
@@ -1721,6 +1795,12 @@ mod macos_window {
             view_ptr: mux_view.as_non_null().as_ptr() as usize,
             window_ptr: window.as_non_null().as_ptr() as usize,
             latest_cg_image: 0,
+            color_space_ptr: 0,
+            frame_buffers: [Arc::new(Vec::new()), Arc::new(Vec::new())],
+            next_buf_idx: 0,
+            render_rollup: owo_ctl::metrics::MetricRollup::new("mux", "frame_render", 60),
+            ewma_render_us: 0.0,
+            last_title_update: Instant::now(),
             logical_w: w,
             logical_h: h,
             scale,

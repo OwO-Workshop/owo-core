@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use owo_ctl::LayoutRect;
-use owo_mux::DisplayMode;
-use owo_mux::atlas_cache::{AtlasError, AtlasSpriteSheet, decode_png_rgba};
+use owo_mux::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
 use owo_mux::mux_skin::MuxSkin;
 use owo_mux::palette::{PaletteKind, PaletteRegistry};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, RenderScene,
-    SceneQuad, SceneSprite, SceneText, TextAlign,
+    ColorRgba, MuxRenderTarget, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
+    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::slot_canvas::{AmbientSlotDescriptor, SlotCanvas, SpriteDrawCall};
+use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -101,8 +101,14 @@ fn raster_coretext_renders_non_blank_clipped_0xproto_glyphs_and_alignment() -> T
             }
         }
     }
-    assert_eq!(left_edge, 0, "right-aligned short text must not touch left edge");
-    assert!(right_half > 5, "right-aligned text must draw on the right side");
+    assert_eq!(
+        left_edge, 0,
+        "right-aligned short text must not touch left edge"
+    );
+    assert!(
+        right_half > 5,
+        "right-aligned text must draw on the right side"
+    );
 
     // Outside clipped box (x >= 165) must remain pure background.
     for y in 0..80 {
@@ -129,8 +135,22 @@ fn raster_sprite_nearest_neighbor_and_flip_x() -> TestResult {
 
     // 2x2 asymmetric sprite: [red, green; blue, transparent]
     let tex = Arc::new(vec![
-        red.r, red.g, red.b, red.a, green.r, green.g, green.b, green.a, blue.r, blue.g, blue.b,
-        blue.a, transparent.r, transparent.g, transparent.b, transparent.a,
+        red.r,
+        red.g,
+        red.b,
+        red.a,
+        green.r,
+        green.g,
+        green.b,
+        green.a,
+        blue.r,
+        blue.g,
+        blue.b,
+        blue.a,
+        transparent.r,
+        transparent.g,
+        transparent.b,
+        transparent.a,
     ]);
 
     let mut scene = RenderScene::new(32, 16, 1.0, bg, "pixel-biome", DisplayMode::Fun);
@@ -354,16 +374,76 @@ fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
     let reg = PaletteRegistry::new();
 
     let fun_checks = [
-        ("ancient-temple", ColorRgba::rgb(0x84, 0xcc, 0x16), ColorRgba::rgb(0xff, 0x9f, 0x1c), ColorRgba::rgb(0x9c, 0x8f, 0x80), 2.0),
-        ("space", ColorRgba::rgb(0x22, 0xd3, 0xee), ColorRgba::rgb(0xfb, 0xbf, 0x24), ColorRgba::rgb(0x64, 0x74, 0x8b), 2.0),
-        ("christmas", ColorRgba::rgb(0x4a, 0xde, 0x80), ColorRgba::rgb(0xfb, 0xbf, 0x24), ColorRgba::rgb(0x94, 0xa3, 0xb8), 2.0),
-        ("cozy-studio", ColorRgba::rgb(0x86, 0xef, 0xac), ColorRgba::rgb(0xf5, 0x9e, 0x0b), ColorRgba::rgb(0xa8, 0xa2, 0x9e), 2.0),
-        ("deep-ocean", ColorRgba::rgb(0x2d, 0xd4, 0xbf), ColorRgba::rgb(0xfb, 0x71, 0x85), ColorRgba::rgb(0x64, 0x87, 0x94), 2.0),
-        ("sakura-shrine", ColorRgba::rgb(0xf9, 0xa8, 0xd4), ColorRgba::rgb(0xfb, 0xbf, 0x24), ColorRgba::rgb(0x9e, 0x76, 0x84), 2.0),
-        ("cyber-arcade", ColorRgba::rgb(0xa3, 0xe6, 0x35), ColorRgba::rgb(0xfd, 0xe0, 0x47), ColorRgba::rgb(0x7c, 0x6c, 0xa6), 3.0),
-        ("enchanted-forest", ColorRgba::rgb(0x4a, 0xde, 0x80), ColorRgba::rgb(0xfd, 0xe0, 0x47), ColorRgba::rgb(0x76, 0x8c, 0x72), 2.0),
-        ("fourth-of-july", ColorRgba::rgb(0x60, 0xa5, 0xfa), ColorRgba::rgb(0xfb, 0xbf, 0x24), ColorRgba::rgb(0x6b, 0x7f, 0xa8), 2.0),
-        ("halloween", ColorRgba::rgb(0xa3, 0xe6, 0x35), ColorRgba::rgb(0xfb, 0x92, 0x3c), ColorRgba::rgb(0x87, 0x6f, 0x9e), 2.0),
+        (
+            "ancient-temple",
+            ColorRgba::rgb(0x84, 0xcc, 0x16),
+            ColorRgba::rgb(0xff, 0x9f, 0x1c),
+            ColorRgba::rgb(0x9c, 0x8f, 0x80),
+            2.0,
+        ),
+        (
+            "space",
+            ColorRgba::rgb(0x22, 0xd3, 0xee),
+            ColorRgba::rgb(0xfb, 0xbf, 0x24),
+            ColorRgba::rgb(0x64, 0x74, 0x8b),
+            2.0,
+        ),
+        (
+            "christmas",
+            ColorRgba::rgb(0x4a, 0xde, 0x80),
+            ColorRgba::rgb(0xfb, 0xbf, 0x24),
+            ColorRgba::rgb(0x94, 0xa3, 0xb8),
+            2.0,
+        ),
+        (
+            "cozy-studio",
+            ColorRgba::rgb(0x86, 0xef, 0xac),
+            ColorRgba::rgb(0xf5, 0x9e, 0x0b),
+            ColorRgba::rgb(0xa8, 0xa2, 0x9e),
+            2.0,
+        ),
+        (
+            "deep-ocean",
+            ColorRgba::rgb(0x2d, 0xd4, 0xbf),
+            ColorRgba::rgb(0xfb, 0x71, 0x85),
+            ColorRgba::rgb(0x64, 0x87, 0x94),
+            2.0,
+        ),
+        (
+            "sakura-shrine",
+            ColorRgba::rgb(0xf9, 0xa8, 0xd4),
+            ColorRgba::rgb(0xfb, 0xbf, 0x24),
+            ColorRgba::rgb(0x9e, 0x76, 0x84),
+            2.0,
+        ),
+        (
+            "cyber-arcade",
+            ColorRgba::rgb(0xa3, 0xe6, 0x35),
+            ColorRgba::rgb(0xfd, 0xe0, 0x47),
+            ColorRgba::rgb(0x7c, 0x6c, 0xa6),
+            3.0,
+        ),
+        (
+            "enchanted-forest",
+            ColorRgba::rgb(0x4a, 0xde, 0x80),
+            ColorRgba::rgb(0xfd, 0xe0, 0x47),
+            ColorRgba::rgb(0x76, 0x8c, 0x72),
+            2.0,
+        ),
+        (
+            "fourth-of-july",
+            ColorRgba::rgb(0x60, 0xa5, 0xfa),
+            ColorRgba::rgb(0xfb, 0xbf, 0x24),
+            ColorRgba::rgb(0x6b, 0x7f, 0xa8),
+            2.0,
+        ),
+        (
+            "halloween",
+            ColorRgba::rgb(0xa3, 0xe6, 0x35),
+            ColorRgba::rgb(0xfb, 0x92, 0x3c),
+            ColorRgba::rgb(0x87, 0x6f, 0x9e),
+            2.0,
+        ),
     ];
 
     for (id, ok, warn, idle, border_px) in fun_checks {
@@ -431,8 +511,14 @@ fn png32_decoder_loads_real_buddy_sheets_and_extracts_8x4_frames() -> TestResult
     }
 
     // Fail-closed negative checks on invalid PNG payloads.
-    assert!(matches!(decode_png_rgba(b"not a png"), Err(AtlasError::InvalidPng(_))));
-    assert!(matches!(decode_png_rgba(&[]), Err(AtlasError::InvalidPng(_))));
+    assert!(matches!(
+        decode_png_rgba(b"not a png"),
+        Err(AtlasError::InvalidPng(_))
+    ));
+    assert!(matches!(
+        decode_png_rgba(&[]),
+        Err(AtlasError::InvalidPng(_))
+    ));
 
     // Verify color_type=2 (RGB) and all 5 PNG scanline filters (None, Sub, Up, Average, Paeth).
     // 4x5 image (height=5 so each row exercises one of filters 0..=4).
@@ -453,7 +539,12 @@ fn png32_decoder_loads_real_buddy_sheets_and_extracts_8x4_frames() -> TestResult
         let base = idx * 3;
         assert_eq!(
             chunk,
-            &[rgb_pixels[base], rgb_pixels[base + 1], rgb_pixels[base + 2], 255],
+            &[
+                rgb_pixels[base],
+                rgb_pixels[base + 1],
+                rgb_pixels[base + 2],
+                255
+            ],
             "RGB filter round-trip mismatch at pixel {idx}"
         );
     }
@@ -463,7 +554,10 @@ fn png32_decoder_loads_real_buddy_sheets_and_extracts_8x4_frames() -> TestResult
     if let Some(last) = bad_crc.last_mut() {
         *last ^= 0xFF;
     }
-    assert!(matches!(decode_png_rgba(&bad_crc), Err(AtlasError::InvalidPng(_))));
+    assert!(matches!(
+        decode_png_rgba(&bad_crc),
+        Err(AtlasError::InvalidPng(_))
+    ));
 
     Ok(())
 }
@@ -614,5 +708,226 @@ fn slot_canvas_emits_scene_sprite_when_atlas_exists_and_fallback_when_missing() 
     assert_eq!(desc.quads[0].id, "missing");
     assert_eq!(desc.quads[0].color, ColorRgba::rgba(255, 0, 0, 255));
 
+    Ok(())
+}
+
+fn build_fun_ancient_temple_2880x1800_scene(
+    now_ms: u64,
+) -> Result<RenderScene, Box<dyn std::error::Error>> {
+    let mut shell = owo_mux::shell::BoringShell::new();
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+    let cap_state = owo_mux::headless::HeadlessCaptureState {
+        biome: Some("ancient-temple".into()),
+        ..Default::default()
+    };
+    shell.apply_capture_state(&cap_state, now_ms);
+    let mut term_bytes = Vec::new();
+    for i in 0..24u32 {
+        let line = format!(
+            "\x1b[1;32mowo@mac\x1b[0m \x1b[38;2;245;158;11m~/owo-core-v2\x1b[0m $ cargo test -p owo-mux -- frame_row_{i:02} [ok 1.2ms]\r\n"
+        );
+        term_bytes.extend_from_slice(line.as_bytes());
+    }
+    shell.terminal_mut().screen_mut().feed_bytes(&term_bytes);
+    let (scene, _rects) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, now_ms)?;
+    Ok(scene)
+}
+
+#[test]
+fn raster_cached_warm_frames_are_pixel_identical_to_fresh_target() -> TestResult {
+    let scene = build_fun_ancient_temple_2880x1800_scene(1_000)?;
+    let mut cached_target = SceneRasterTarget::new()?;
+    let cold = cached_target.render_frame(&scene)?;
+    let warm = cached_target.render_frame(&scene)?;
+
+    let mut fresh_target = SceneRasterTarget::new()?;
+    let fresh = fresh_target.render_frame(&scene)?;
+
+    assert_eq!(cold.width, 2880);
+    assert_eq!(cold.height, 1800);
+    assert_eq!(
+        cold.rgba_pixels, warm.rgba_pixels,
+        "warm cached frame MUST be bit-for-bit pixel-identical to cold frame"
+    );
+    assert_eq!(
+        warm.rgba_pixels, fresh.rgba_pixels,
+        "warm cached frame MUST be bit-for-bit pixel-identical to fresh SceneRasterTarget"
+    );
+
+    // Zero-allocation `render_frame_into` path must match `render_frame` bit-for-bit.
+    let mut reused_buf = Vec::new();
+    let timings1 = cached_target.render_frame_into(&scene, &mut reused_buf)?;
+    let timings2 = cached_target.render_frame_into(&scene, &mut reused_buf)?;
+    assert_eq!((timings1.width, timings1.height), (2880, 1800));
+    assert_eq!((timings2.width, timings2.height), (2880, 1800));
+    assert_eq!(
+        reused_buf, fresh.rgba_pixels,
+        "reused-buffer render_frame_into MUST be bit-for-bit identical to render_frame"
+    );
+
+    let stats = cached_target.cache_stats();
+    assert!(
+        stats.backdrop_cached,
+        "Fun Ancient Temple static Z_BACKDROP must be cached"
+    );
+    assert!(
+        stats.text_entries > 0,
+        "CoreText run cache must populate on warm frames"
+    );
+    assert!(
+        stats.glow_entries > 0,
+        "Glow stamp cache must populate on warm frames"
+    );
+    Ok(())
+}
+
+#[test]
+fn raster_caches_enforce_hard_lru_entry_and_byte_bounds() -> TestResult {
+    let mut target = SceneRasterTarget::new()?;
+    let bg = ColorRgba::rgb(12, 14, 19);
+    let fg = ColorRgba::rgb(240, 230, 210);
+
+    // Push > 1024 distinct text strings to prove LRU eviction enforces hard caps.
+    let mut scene = RenderScene::new(320, 64, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    for i in 0..1_100u32 {
+        scene.texts.clear();
+        scene.push_text(SceneText {
+            id: format!("t_{i}"),
+            x: 4.0,
+            y: 4.0,
+            width: 200.0,
+            height: 20.0,
+            text: format!("lru_entry_{i:04}"),
+            font_size: 12.0,
+            bold: false,
+            color: fg,
+            align: TextAlign::Left,
+            z_layer: owo_mux::render_target::Z_PANEL,
+        });
+        let _ = target.render_frame_in_place(&scene)?;
+    }
+
+    // Push > 64 distinct glow radii/colors to prove glow LRU cap.
+    scene.texts.clear();
+    for i in 0..80u32 {
+        scene.glows.clear();
+        scene.push_glow(owo_mux::render_target::SceneGlow::new(
+            format!("g_{i}"),
+            64.0,
+            32.0,
+            8.0 + f64::from(i % 24),
+            [
+                ColorRgba::rgba(255, (i * 3) as u8, 40, 140),
+                ColorRgba::rgba(255, (i * 3) as u8, 20, 60),
+                ColorRgba::rgba(255, (i * 3) as u8, 0, 0),
+            ],
+            owo_mux::render_target::Z_CHROME_ORNAMENT,
+        ));
+        let _ = target.render_frame_in_place(&scene)?;
+    }
+
+    let stats = target.cache_stats();
+    assert!(
+        stats.text_entries <= 1024,
+        "text cache exceeded 1024 entries: {}",
+        stats.text_entries
+    );
+    assert!(
+        stats.text_bytes <= 16 * 1024 * 1024,
+        "text cache exceeded 16 MiB: {}",
+        stats.text_bytes
+    );
+    assert!(
+        stats.glow_entries <= 64,
+        "glow cache exceeded 64 entries: {}",
+        stats.glow_entries
+    );
+    assert!(
+        stats.glow_bytes <= 16 * 1024 * 1024,
+        "glow cache exceeded 16 MiB: {}",
+        stats.glow_bytes
+    );
+    Ok(())
+}
+
+#[test]
+fn raster_fun_ancient_temple_2880x1800_warm_frame_latency_budget() -> TestResult {
+    let mut target = SceneRasterTarget::new()?;
+    let scenes: Vec<RenderScene> = (0..22u64)
+        .map(|i| build_fun_ancient_temple_2880x1800_scene(1_000 + i * 166))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Warm up font/text/glow/backdrop caches across 2 frames.
+    let mut reused = Vec::new();
+    let _ = target.render_frame_into(&scenes[0], &mut reused)?;
+    let _ = target.render_frame_into(&scenes[1], &mut reused)?;
+
+    // Measure 20 consecutive warm frames on the live-window reused-buffer path (`render_frame_into`).
+    let mut reused_us = Vec::with_capacity(20);
+    for scene in &scenes[2..] {
+        let started = Instant::now();
+        let timings = target.render_frame_into(scene, &mut reused)?;
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        assert_eq!((timings.width, timings.height), (2880, 1800));
+        reused_us.push(elapsed_us);
+    }
+    reused_us.sort_unstable();
+    let r_min_ms = (reused_us[0] as f64) / 1000.0;
+    let r_med_us = reused_us[reused_us.len() / 2];
+    let r_med_ms = (r_med_us as f64) / 1000.0;
+    let r_p95_us = reused_us[(reused_us.len() * 95) / 100];
+    let r_p95_ms = (r_p95_us as f64) / 1000.0;
+    let r_fps = 1_000_000.0 / (r_med_us.max(1) as f64);
+
+    // Measure 20 consecutive warm frames on the allocating `MuxRenderTarget::render_frame` path.
+    let mut samples_us = Vec::with_capacity(20);
+    for scene in &scenes[2..] {
+        let started = Instant::now();
+        let frame = target.render_frame(scene)?;
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        assert_eq!((frame.width, frame.height), (2880, 1800));
+        samples_us.push(elapsed_us);
+    }
+    samples_us.sort_unstable();
+    let min_us = samples_us[0];
+    let median_us = samples_us[samples_us.len() / 2];
+    let p95_us = samples_us[(samples_us.len() * 95) / 100];
+    let median_ms = (median_us as f64) / 1000.0;
+    let p95_ms = (p95_us as f64) / 1000.0;
+    let min_ms = (min_us as f64) / 1000.0;
+    let eff_fps = 1_000_000.0 / (median_us.max(1) as f64);
+
+    eprintln!(
+        "[bench 2880x1800 Fun Ancient Temple 20-frame render_frame_into (reused)] min={r_min_ms:.2}ms median={r_med_ms:.2}ms p95={r_p95_ms:.2}ms (~{r_fps:.0} FPS)"
+    );
+    eprintln!(
+        "[bench 2880x1800 Fun Ancient Temple 20-frame render_frame (owned)]      min={min_ms:.2}ms median={median_ms:.2}ms p95={p95_ms:.2}ms (~{eff_fps:.0} FPS) texts={} quads={} glows={} sprites={}",
+        scenes[2].texts.len(),
+        scenes[2].quads.len(),
+        scenes[2].glows.len(),
+        scenes[2].sprites.len(),
+    );
+
+    if cfg!(not(debug_assertions)) {
+        assert!(
+            r_med_us < 5_000,
+            "release warm 2880x1800 reused-buffer median {r_med_ms:.2}ms exceeded 5.0ms budget (p95={r_p95_ms:.2}ms)"
+        );
+        assert!(
+            median_us < 6_000,
+            "release warm 2880x1800 Fun Ancient Temple median {median_ms:.2}ms exceeded 6.0ms budget (p95={p95_ms:.2}ms)"
+        );
+        assert!(
+            p95_us < 8_000,
+            "release warm 2880x1800 Fun Ancient Temple p95 {p95_ms:.2}ms exceeded 8.0ms budget"
+        );
+    } else {
+        assert!(
+            r_med_us < 120_000,
+            "debug warm 2880x1800 reused-buffer median {r_med_ms:.2}ms exceeded 120.0ms CI budget"
+        );
+    }
     Ok(())
 }
