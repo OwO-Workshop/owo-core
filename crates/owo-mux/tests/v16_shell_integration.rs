@@ -28,6 +28,7 @@ use owo_mux::headless::{
     LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y,
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
+use owo_mux::palette::PaletteRegistry;
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
@@ -1300,7 +1301,8 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
         );
     }
 
-    // 4. Space top bar renders inline 4-LED bank and elevates controls above corner PCB traces;
+    // 4. Space top bar keeps §3.4 strict layout invariance (no inline LED shift), elevates
+    //    controls above corner PCB traces, and retains non-layout-shifting frame LED ornaments;
     //    Sakura Shrine renders shoji texture across top bar/left/right/telemetry + gutter petals;
     //    Christmas garland and 4th of July bunting space out to <= 10 swags.
     let _ = rt.apply_config_map(
@@ -1309,16 +1311,30 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
             .ok_or("obj")?,
     )?;
     let (space_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
-    assert!(space_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "top_bar_space_leds"));
-    let pcb_z = space_scene
+    assert!(
+        !space_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "top_bar_space_leds"),
+        "Space top bar must not insert inline top_bar_space_leds (§3.4 Strict Layout Invariant)"
+    );
+    assert!(
+        space_scene.quads.iter().any(|q| q.id == "orn_led_main")
+            && space_scene.quads.iter().any(|q| q.id == "orn_led_right"),
+        "Space biome must retain non-layout-shifting frame LED ornaments (orn_led_main, orn_led_right)"
+    );
+    let pcb_l_z = space_scene
         .sprites
         .iter()
         .find(|s| s.id == "orn_pcb_top_l")
         .map(|s| s.z_layer)
         .ok_or("missing orn_pcb_top_l")?;
+    let pcb_r_z = space_scene
+        .sprites
+        .iter()
+        .find(|s| s.id == "orn_pcb_top_r")
+        .map(|s| s.z_layer)
+        .ok_or("missing orn_pcb_top_r")?;
     let brand_z = space_scene
         .quads
         .iter()
@@ -1326,8 +1342,8 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
         .map(|q| q.z_layer)
         .ok_or("missing top_bar_brand")?;
     assert!(
-        brand_z > pcb_z,
-        "Space top-bar controls ({brand_z}) must render above corner PCB traces ({pcb_z})"
+        brand_z > pcb_l_z && brand_z > pcb_r_z,
+        "Space top-bar controls ({brand_z}) must render above corner PCB traces ({pcb_l_z}, {pcb_r_z})"
     );
 
     let _ = rt.apply_config_map(
@@ -2817,5 +2833,140 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
         .sessions()
         .iter()
         .all(|s| s.folder_id().is_none()));
+    Ok(())
+}
+
+#[test]
+fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let fun_biomes = registry.fun_biomes();
+    assert_eq!(
+        fun_biomes.len(),
+        10,
+        "expected all 10 Fun biomes in PaletteRegistry"
+    );
+    assert!(
+        fun_biomes.iter().any(|b| b.id == "space"),
+        "expected space biome in PaletteRegistry::fun_biomes()"
+    );
+
+    let top_bar_ids = [
+        "top_bar_brand",
+        "top_bar_auth",
+        "top_bar_palette_prev",
+        "top_bar_palette_picker",
+        "top_bar_palette_next",
+    ];
+
+    // Check both desktop (1440x900) and narrow boundary (460x900) viewports.
+    for (viewport_w, viewport_h) in [(1_440_u32, 900_u32), (460_u32, 900_u32)] {
+        let mut shell = BoringShell::new();
+        shell.set_buddy_installed(true);
+        assert_eq!(
+            shell.set_display_mode(DisplayMode::Boring),
+            DisplayMode::Boring
+        );
+        let (_, boring_rects) = shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
+        let boring_auth =
+            find_rect(&boring_rects, "top_bar_auth").ok_or("missing Boring top_bar_auth")?;
+
+        // Capture Boring auth_popover geometry as well.
+        shell.top_bar_mut().toggle_auth_popover();
+        let (boring_pop_scene, boring_pop_rects) =
+            shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
+        let boring_pop_quad = boring_pop_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "auth_popover")
+            .ok_or("missing Boring auth_popover quad")?;
+        let boring_pop_geo = (
+            boring_pop_quad.x,
+            boring_pop_quad.y,
+            boring_pop_quad.width,
+            boring_pop_quad.height,
+        );
+        shell.top_bar_mut().toggle_auth_popover();
+
+        assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+        for biome in &fun_biomes {
+            assert!(
+                shell.select_fun_biome(&biome.id),
+                "failed to select Fun biome {}",
+                biome.id
+            );
+            let (fun_scene, fun_rects) = shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
+
+            let fun_auth =
+                find_rect(&fun_rects, "top_bar_auth").ok_or("missing Fun top_bar_auth")?;
+            assert_eq!(
+                (fun_auth.x, fun_auth.y, fun_auth.width, fun_auth.height),
+                (
+                    boring_auth.x,
+                    boring_auth.y,
+                    boring_auth.width,
+                    boring_auth.height
+                ),
+                "§3.4 Strict Layout Invariant: top_bar_auth drifted in biome '{}' at {}x{}",
+                biome.id,
+                viewport_w,
+                viewport_h
+            );
+
+            for id in top_bar_ids {
+                let expected = find_rect(&boring_rects, id).ok_or("missing Boring top bar rect")?;
+                let actual = find_rect(&fun_rects, id).ok_or("missing Fun top bar rect")?;
+                assert_eq!(
+                    actual, expected,
+                    "§3.4 Strict Layout Invariant: {id} drifted in biome '{}' at {}x{}",
+                    biome.id, viewport_w, viewport_h
+                );
+            }
+
+            assert_eq!(
+                fun_rects, boring_rects,
+                "§3.4 Strict Layout Invariant: canonical_rects drifted in biome '{}' at {}x{}",
+                biome.id, viewport_w, viewport_h
+            );
+
+            if biome.id == "space" {
+                assert!(
+                    !fun_scene.quads.iter().any(|q| q.id == "top_bar_space_leds"),
+                    "space biome must not emit inline top_bar_space_leds at {}x{}",
+                    viewport_w,
+                    viewport_h
+                );
+            }
+
+            // Open auth_popover and assert bit-for-bit anchor + hit rect parity.
+            shell.top_bar_mut().toggle_auth_popover();
+            let (fun_pop_scene, fun_pop_rects) =
+                shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
+            let fun_pop_quad = fun_pop_scene
+                .quads
+                .iter()
+                .find(|q| q.id == "auth_popover")
+                .ok_or("missing Fun auth_popover quad")?;
+            assert_eq!(
+                (
+                    fun_pop_quad.x,
+                    fun_pop_quad.y,
+                    fun_pop_quad.width,
+                    fun_pop_quad.height
+                ),
+                boring_pop_geo,
+                "§3.4 Strict Layout Invariant: auth_popover drifted in biome '{}' at {}x{}",
+                biome.id,
+                viewport_w,
+                viewport_h
+            );
+            assert_eq!(
+                fun_pop_rects, boring_pop_rects,
+                "§3.4 Strict Layout Invariant: auth_popover canonical_rects drifted in biome '{}' at {}x{}",
+                biome.id, viewport_w, viewport_h
+            );
+            shell.top_bar_mut().toggle_auth_popover();
+        }
+    }
+
     Ok(())
 }

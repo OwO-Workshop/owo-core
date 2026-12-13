@@ -10,9 +10,7 @@ use std::sync::LazyLock;
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
-use crate::biome_art::{
-    append_biome_frame_texture, append_space_led_bank, append_space_top_bar_pcb_corners,
-};
+use crate::biome_art::{append_biome_frame_texture, append_space_top_bar_pcb_corners};
 use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
@@ -997,24 +995,8 @@ impl TopBarState {
             item_h,
         );
 
-        // Space biome inline 4-LED telemetry bank between OwO MUX and ! Auth 5/6
-        let mut auth_x = brand_x + brand_w + 8.0;
-        if is_space_fun && width >= 460.0 {
-            let led_x = auth_x;
-            let led_y = item_y + ((item_h - 14.0) * 0.5).floor();
-            append_space_led_bank(
-                scene,
-                "top_bar_space_leds",
-                led_x,
-                led_y,
-                scene.frame_time_ms,
-                false,
-                ctrl_z,
-            );
-            auth_x = led_x + 49.0 + 8.0;
-        }
-
         // Item 2: Quiet Auth tile (`top_bar_auth`, 26px tall, 1px border over rgba(0,0,0,0.30) in Fun)
+        let auth_x = brand_x + brand_w + 8.0;
         let auth_w = AUTH_TILE_WIDTH.min((x + width - pad_x - auth_x).max(0.0));
         let auth_status = self.auth_summary_status();
         let lamp_color = auth_status.lamp_color(theme);
@@ -1491,12 +1473,7 @@ impl TopBarState {
             .min(viewport_h);
 
         let pad_x = 16.0_f64.min((viewport_w * 0.05).max(4.0));
-        let space_led_shift = if is_fun && theme.palette_id == "space" && viewport_w >= 460.0 {
-            49.0 + 8.0
-        } else {
-            0.0
-        };
-        let auth_anchor_x = x + pad_x + BRAND_TILE_WIDTH + 8.0 + space_led_shift;
+        let auth_anchor_x = x + pad_x + BRAND_TILE_WIDTH + 8.0;
         let min_x = x + 8.0_f64.min((viewport_w - pop_w).max(0.0));
         let max_x = (x + viewport_w - pop_w - 8.0).max(x);
         let pop_x = auth_anchor_x.clamp(min_x, max_x);
