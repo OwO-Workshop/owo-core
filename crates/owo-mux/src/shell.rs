@@ -35,8 +35,9 @@ use crate::headless::{
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionDropTarget, SessionItem,
-    SessionKind, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
+    DropTarget, FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionDropOutcome,
+    SessionItem, SessionKind, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP,
+    KEYCAP_HEIGHT,
 };
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
@@ -1750,7 +1751,7 @@ impl BoringShell {
         let mut items: Vec<SessionItem> = Vec::with_capacity(sessions.len());
         let mut cwds: HashMap<String, PathBuf> = HashMap::new();
         for (idx, meta) in sessions.iter().enumerate() {
-            if !folders.iter().any(|f| f.name == meta.folder) {
+            if !meta.folder.trim().is_empty() && !folders.iter().any(|f| f.name == meta.folder) {
                 folders.push(FolderGroup {
                     name: meta.folder.clone(),
                     collapsed: false,
@@ -2175,8 +2176,8 @@ impl BoringShell {
         let active_folder = self
             .left_rail
             .active_session()
-            .map(|s| s.folder.clone())
-            .unwrap_or_else(|| "OwO".to_owned());
+            .and_then(|s| s.folder_id().map(str::to_owned))
+            .or_else(|| self.left_rail.folders().first().map(|f| f.name.clone()));
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
         let theme = self.resolved_theme();
 
@@ -2209,14 +2210,16 @@ impl BoringShell {
                 shortcut: "INLINE",
                 icon: PxIcon::Terminal,
             },
-            CommandPaletteItem {
+        ];
+        if let Some(folder_name) = active_folder {
+            items.push(CommandPaletteItem {
                 id: "rename_folder".into(),
-                label: format!("Rename Active Folder ({active_folder})"),
+                label: format!("Rename Active Folder ({folder_name})"),
                 category: "FOLDERS",
                 shortcut: "INLINE",
                 icon: PxIcon::Folder,
-            },
-        ];
+            });
+        }
 
         if self.buddy_installed || is_fun {
             items.push(CommandPaletteItem {
@@ -5298,7 +5301,7 @@ impl BoringShell {
                     }
                 }
                 if self.left_rail.dragged_session_id().is_some() {
-                    let target = self.compute_session_drop_target(rects, *y, hit.as_deref());
+                    let target = self.compute_session_drop_target(rects, *x, *y, hit.as_deref());
                     self.left_rail.set_drop_target(target);
                 }
                 Ok(DispatchedInput {
@@ -5322,22 +5325,35 @@ impl BoringShell {
                     self.active_hold_delete = None;
                     self.anim_dirty = true;
                 }
-                if let Some(dragged_sid) = self.left_rail.dragged_session_id().map(str::to_owned) {
+                if self.left_rail.dragged_session_id().is_some() {
+                    let in_rail = rects.iter().find(|r| r.id == "left_rail").is_some_and(|r| {
+                        *x >= r.x && *x <= r.x + r.width && *y >= r.y && *y <= r.y + r.height
+                    });
                     let drop = self
-                        .compute_session_drop_target(rects, *y, hit.as_deref())
-                        .or_else(|| self.left_rail.drop_target().cloned());
+                        .compute_session_drop_target(rects, *x, *y, hit.as_deref())
+                        .or_else(|| {
+                            in_rail
+                                .then(|| self.left_rail.drop_target().cloned())
+                                .flatten()
+                        });
                     if let Some(target) = drop {
-                        let post_index = self.visual_slot_to_post_index(
-                            &dragged_sid,
-                            &target.folder,
-                            target.insert_index,
-                        );
-                        if self
-                            .left_rail
-                            .complete_session_reorder(&target.folder, post_index)
-                        {
-                            action =
-                                format!("drag_session->folder:{}:idx:{post_index}", target.folder);
+                        if let Some(outcome) = self.left_rail.complete_session_drop(target) {
+                            action = match outcome {
+                                SessionDropOutcome::Reordered { folder, index } => {
+                                    let label = folder.as_deref().unwrap_or("root");
+                                    format!("drag_session->folder:{label}:idx:{index}")
+                                }
+                                SessionDropOutcome::MovedToFolder(folder) => {
+                                    format!("drag_session->folder:{folder}")
+                                }
+                                SessionDropOutcome::CreatedFolder {
+                                    folder,
+                                    target_session_id,
+                                    dragged_session_id,
+                                } => format!(
+                                    "drag_session->group:{folder}:{target_session_id}+{dragged_session_id}"
+                                ),
+                            };
                         }
                     } else {
                         self.left_rail.cancel_session_drag();
@@ -5437,23 +5453,15 @@ impl BoringShell {
     fn compute_session_drop_target(
         &self,
         rects: &[LayoutRect],
+        pointer_x: f64,
         pointer_y: f64,
         hit: Option<&str>,
-    ) -> Option<SessionDropTarget> {
+    ) -> Option<DropTarget> {
         if let Some(folder) = hit.and_then(|h| {
             h.strip_prefix("folder_hdr_")
                 .or_else(|| h.strip_prefix("folder_empty_"))
         }) {
-            let count = self
-                .left_rail
-                .sessions()
-                .iter()
-                .filter(|s| s.folder == folder)
-                .count();
-            return Some(SessionDropTarget {
-                folder: folder.to_owned(),
-                insert_index: count,
-            });
+            return Some(DropTarget::IntoFolder(folder.to_owned()));
         }
 
         if let Some(sid) = hit.and_then(|h| {
@@ -5463,6 +5471,41 @@ impl BoringShell {
                 .or_else(|| h.strip_prefix("session_reconnect_"))
         }) {
             if let Some(target_sess) = self.left_rail.sessions().iter().find(|s| s.id == sid) {
+                let tile_id = format!("session_tile_{sid}");
+                let rel_y = rects
+                    .iter()
+                    .find(|r| r.id == tile_id && r.height > 0.0)
+                    .map_or(0.5, |r| ((pointer_y - r.y) / r.height).clamp(0.0, 1.0));
+
+                if target_sess.is_ungrouped() {
+                    let ungrouped_idx = self
+                        .left_rail
+                        .sessions()
+                        .iter()
+                        .filter(|s| s.is_ungrouped())
+                        .position(|s| s.id == sid)
+                        .unwrap_or(0);
+                    if rel_y < 0.25 {
+                        return Some(DropTarget::ReorderSlot {
+                            folder: None,
+                            insert_index: ungrouped_idx,
+                        });
+                    }
+                    if rel_y > 0.75 {
+                        return Some(DropTarget::ReorderSlot {
+                            folder: None,
+                            insert_index: ungrouped_idx + 1,
+                        });
+                    }
+                    if self.left_rail.dragged_session_id() != Some(sid) {
+                        return Some(DropTarget::GroupWithSession(sid.to_owned()));
+                    }
+                    return Some(DropTarget::ReorderSlot {
+                        folder: None,
+                        insert_index: ungrouped_idx,
+                    });
+                }
+
                 let folder = target_sess.folder.clone();
                 let folder_idx = self
                     .left_rail
@@ -5471,64 +5514,92 @@ impl BoringShell {
                     .filter(|s| s.folder == folder)
                     .position(|s| s.id == sid)
                     .unwrap_or(0);
-                let tile_id = format!("session_tile_{sid}");
-                let after = rects
-                    .iter()
-                    .find(|r| r.id == tile_id)
-                    .is_some_and(|r| pointer_y >= r.y + r.height * 0.5);
-                return Some(SessionDropTarget {
-                    folder,
-                    insert_index: if after { folder_idx + 1 } else { folder_idx },
+                return Some(DropTarget::ReorderSlot {
+                    folder: Some(folder),
+                    insert_index: if rel_y >= 0.5 {
+                        folder_idx + 1
+                    } else {
+                        folder_idx
+                    },
                 });
             }
         }
 
-        // Fallback: find the nearest session card / folder slot in the left rail by Y coordinate.
-        let mut best: Option<(f64, SessionDropTarget)> = None;
+        // Open areas inside the left rail list: distinguish gaps inside a folder from the
+        // top-level root area outside any folder (which ungroups the dragged session).
+        let rail = rects.iter().find(|r| r.id == "left_rail")?;
+        if pointer_x < rail.x
+            || pointer_x > rail.x + rail.width
+            || pointer_y < rail.y
+            || pointer_y > rail.y + rail.height
+        {
+            return None;
+        }
+        let list_top = rects
+            .iter()
+            .find(|r| r.id == "habitat_stage")
+            .map_or(rail.y, |r| r.y + r.height);
+        let list_bottom = rects
+            .iter()
+            .find(|r| r.id == "keybar" || r.id == "keycap_k")
+            .map_or(rail.y + rail.height, |r| r.y);
+        if pointer_y < list_top || pointer_y > list_bottom {
+            return None;
+        }
+
+        // Check gaps between tiles inside any expanded folder.
         for folder in self.left_rail.folders() {
-            let folder_sessions: Vec<&SessionItem> = self
+            if folder.collapsed {
+                continue;
+            }
+            let hdr_id = format!("folder_hdr_{}", folder.name);
+            let Some(hdr_rect) = rects.iter().find(|r| r.id == hdr_id) else {
+                continue;
+            };
+            let tile_rects: Vec<&LayoutRect> = self
                 .left_rail
                 .sessions()
                 .iter()
                 .filter(|s| s.folder == folder.name)
+                .filter_map(|s| {
+                    let tid = format!("session_tile_{}", s.id);
+                    rects.iter().find(|r| r.id == tid)
+                })
                 .collect();
-            for (idx, sess) in folder_sessions.iter().enumerate() {
-                let tile_id = format!("session_tile_{}", sess.id);
-                if let Some(r) = rects.iter().find(|r| r.id == tile_id) {
-                    let mid = r.y + r.height * 0.5;
-                    let dist = (pointer_y - mid).abs();
-                    if dist <= r.height + 10.0 {
-                        let slot = if pointer_y >= mid { idx + 1 } else { idx };
-                        let candidate = SessionDropTarget {
-                            folder: folder.name.clone(),
-                            insert_index: slot,
-                        };
-                        if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
-                            best = Some((dist, candidate));
-                        }
-                    }
-                }
+            let Some(last_r) = tile_rects.last() else {
+                continue;
+            };
+            if pointer_y >= hdr_rect.y && pointer_y <= last_r.y + last_r.height {
+                let slot = tile_rects
+                    .iter()
+                    .position(|r| pointer_y < r.y + r.height * 0.5)
+                    .unwrap_or(tile_rects.len());
+                return Some(DropTarget::ReorderSlot {
+                    folder: Some(folder.name.clone()),
+                    insert_index: slot,
+                });
             }
         }
-        best.map(|(_, t)| t)
-    }
 
-    fn visual_slot_to_post_index(
-        &self,
-        dragged_sid: &str,
-        target_folder: &str,
-        visual_slot: usize,
-    ) -> usize {
-        let same_folder_idx = self
+        // Otherwise, resolve a top-level ungrouped slot (root area outside any folder).
+        let ungrouped_rects: Vec<&LayoutRect> = self
             .left_rail
             .sessions()
             .iter()
-            .filter(|s| s.folder == target_folder)
-            .position(|s| s.id == dragged_sid);
-        match same_folder_idx {
-            Some(old_idx) if visual_slot > old_idx => visual_slot.saturating_sub(1),
-            _ => visual_slot,
-        }
+            .filter(|s| s.is_ungrouped())
+            .filter_map(|s| {
+                let tid = format!("session_tile_{}", s.id);
+                rects.iter().find(|r| r.id == tid)
+            })
+            .collect();
+        let ungrouped_slot = ungrouped_rects
+            .iter()
+            .position(|r| pointer_y < r.y + r.height * 0.5)
+            .unwrap_or(ungrouped_rects.len());
+        Some(DropTarget::ReorderSlot {
+            folder: None,
+            insert_index: ungrouped_slot,
+        })
     }
 
     fn close_all_overlays(&mut self) {
@@ -5760,7 +5831,12 @@ impl BoringShell {
                 format!("cmd_palette:rename_session:{sid}")
             }
             "rename_folder" => {
-                if let Some(folder) = self.left_rail.active_session().map(|s| s.folder.clone()) {
+                if let Some(folder) = self
+                    .left_rail
+                    .active_session()
+                    .and_then(|s| s.folder_id().map(str::to_owned))
+                    .or_else(|| self.left_rail.folders().first().map(|f| f.name.clone()))
+                {
                     let _ = self.left_rail.start_rename_folder(&folder);
                     return format!("cmd_palette:rename_folder:{folder}");
                 }
@@ -6368,7 +6444,7 @@ impl BoringShell {
         let folder = self
             .left_rail
             .active_session()
-            .map(|s| s.folder.clone())
+            .and_then(|s| s.folder_id().map(str::to_owned))
             .or_else(|| self.left_rail.folders().first().map(|f| f.name.clone()))?;
         if self.left_rail.toggle_folder_collapsed(&folder) {
             Some(folder)
@@ -6734,24 +6810,27 @@ impl BoringShell {
     }
 
     fn handle_menu_enter(&mut self, has_shift: bool, now_ms: u64) -> Option<String> {
-        if let Some(outcome) = self.left_rail.commit_inline_edit() {
-            let action = match outcome {
-                crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
-                crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
-            };
-            self.sync_terminal_session();
-            if !self.live_workspace {
-                self.monitor_wire.record_wire_frame(
-                    now_ms,
-                    "owo-mux",
-                    "owod",
-                    "service.call",
-                    34,
-                    72,
-                    json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
-                );
+        if self.left_rail.inline_edit().is_some() {
+            if let Some(outcome) = self.left_rail.commit_inline_edit() {
+                let action = match outcome {
+                    crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
+                    crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
+                };
+                self.sync_terminal_session();
+                if !self.live_workspace {
+                    self.monitor_wire.record_wire_frame(
+                        now_ms,
+                        "owo-mux",
+                        "owod",
+                        "service.call",
+                        34,
+                        72,
+                        json!({ "service_id": "ptyd", "action": action, "outcome": format!("{outcome:?}") }),
+                    );
+                }
+                return Some("key_tap:enter->commit_rename".to_owned());
             }
-            return Some("key_tap:enter->commit_rename".to_owned());
+            return Some("key_tap:enter->keep_rename".to_owned());
         }
         if self.command_palette_open {
             let items = self.filtered_command_palette_items();

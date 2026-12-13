@@ -253,6 +253,20 @@ pub struct SessionItem {
 }
 
 impl SessionItem {
+    /// Returns `Some(folder_name)` when this session belongs to a folder, or `None` when it is
+    /// a top-level ungrouped session tile.
+    #[must_use]
+    pub fn folder_id(&self) -> Option<&str> {
+        let trimmed = self.folder.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// Returns `true` when this session sits at the top level outside any folder.
+    #[must_use]
+    pub fn is_ungrouped(&self) -> bool {
+        self.folder.trim().is_empty()
+    }
+
     /// Canonical Variant `#16` `<host> · <workspace>` tile subtitle.
     #[must_use]
     pub fn address_label(&self) -> String {
@@ -449,11 +463,47 @@ pub const KEYBAR_SPECS: [KeycapSpec; KEYBAR_KEY_COUNT] = [
     },
 ];
 
-/// Target folder and visual insertion slot index during a live session drag-to-reorder.
+/// Target drop zone resolved during a live session drag in the left rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionDropTarget {
-    pub folder: String,
-    pub insert_index: usize,
+pub enum DropTarget {
+    /// Insert before or after a slot in the top-level ungrouped list (`folder: None`) or inside
+    /// an existing folder (`folder: Some(name)`). Renders a horizontal insertion bar.
+    ReorderSlot {
+        folder: Option<String>,
+        insert_index: usize,
+    },
+    /// Hover over the center ~50% of another ungrouped session tile to create a new Apple-style
+    /// folder containing `[target_session_id, dragged_session_id]`. Renders an accent group ring.
+    GroupWithSession(String),
+    /// Hover over an existing folder header or empty folder body to append into that folder.
+    IntoFolder(String),
+}
+
+impl DropTarget {
+    /// Returns the highlighted folder name when this drop target targets an existing folder.
+    #[must_use]
+    pub fn folder_name(&self) -> Option<&str> {
+        match self {
+            Self::ReorderSlot { folder, .. } => folder.as_deref(),
+            Self::IntoFolder(folder) => Some(folder.as_str()),
+            Self::GroupWithSession(_) => None,
+        }
+    }
+}
+
+/// Outcome of completing a drag-and-drop session operation in the left rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionDropOutcome {
+    Reordered {
+        folder: Option<String>,
+        index: usize,
+    },
+    MovedToFolder(String),
+    CreatedFolder {
+        folder: String,
+        target_session_id: String,
+        dragged_session_id: String,
+    },
 }
 
 /// Render configuration passed into [`LeftRailState::append_v16_left_rail_scene`].
@@ -565,7 +615,8 @@ pub struct LeftRailState {
     habitat: HabitatState,
     dragged_session_id: Option<String>,
     drop_target_folder: Option<String>,
-    drop_target: Option<SessionDropTarget>,
+    drop_target: Option<DropTarget>,
+    optional_folders: bool,
     pub cmd_held: bool,
     pub pressed_key: Option<KeybarKeyId>,
     next_session_seq: u64,
@@ -654,6 +705,7 @@ impl LeftRailState {
             dragged_session_id: None,
             drop_target_folder: None,
             drop_target: None,
+            optional_folders: false,
             cmd_held: false,
             pressed_key: None,
             next_session_seq: 1,
@@ -784,15 +836,16 @@ impl LeftRailState {
             dragged_session_id: None,
             drop_target_folder: None,
             drop_target: None,
+            optional_folders: false,
             cmd_held: false,
             pressed_key: None,
             next_session_seq: 1,
         }
     }
 
-    /// Seeds the live dogfooding workspace with 1 real `LOCAL` folder containing 1 real `zsh`
-    /// shell session named after the active working directory and real system hostname
-    /// (`OwO-Workshop/owo-core-v2#95`, zero fake demo cards or fake alert bubbles).
+    /// Seeds the live dogfooding workspace with zero default folders and 1 clean top-level
+    /// ungrouped `zsh` shell session named after the active working directory and real system
+    /// hostname (`OwO-Workshop/owo-core-v2#95`, `#114`).
     #[must_use]
     pub fn live_local(session_name: &str, host: &str, workspace: &str) -> Self {
         let safe_name = if session_name.trim().is_empty() {
@@ -812,14 +865,11 @@ impl LeftRailState {
         };
         let session_id = "local-1".to_owned();
         Self {
-            folders: vec![FolderGroup {
-                name: "LOCAL".into(),
-                collapsed: false,
-            }],
+            folders: Vec::new(),
             sessions: vec![SessionItem {
                 id: session_id.clone(),
                 name: safe_name.to_owned(),
-                folder: "LOCAL".into(),
+                folder: String::new(),
                 host: safe_host.to_owned(),
                 workspace: safe_ws.to_owned(),
                 agent_type: "shell".into(),
@@ -838,6 +888,7 @@ impl LeftRailState {
             dragged_session_id: None,
             drop_target_folder: None,
             drop_target: None,
+            optional_folders: true,
             cmd_held: false,
             pressed_key: None,
             next_session_seq: 2,
@@ -845,7 +896,7 @@ impl LeftRailState {
     }
 
     /// Creates a new real local `zsh` shell session in live mode using the real hostname and
-    /// directory basename (never hardcoded `"mbp"` or `"scratch"`).
+    /// directory basename. Joins as a top-level ungrouped tile unless `folder` is explicitly set.
     pub fn create_live_shell_session(
         &mut self,
         folder: Option<&str>,
@@ -855,11 +906,11 @@ impl LeftRailState {
     ) -> String {
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.saturating_add(1);
-        let raw_folder = folder
-            .map(str::to_owned)
-            .or_else(|| self.active_session().map(|s| s.folder.clone()))
-            .unwrap_or_else(|| "LOCAL".to_owned());
-        let target_folder = self.ensure_folder_exists(&raw_folder);
+        let target_folder = folder
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| self.ensure_folder_exists(f))
+            .unwrap_or_default();
         let id = format!("local-{seq}");
         let base_name = if name.trim().is_empty() {
             "shell"
@@ -1186,9 +1237,13 @@ impl LeftRailState {
         self.folders = folders;
         self.sessions = sessions;
         for s in &mut self.sessions {
-            s.folder = ensure_folder_in(&mut self.folders, &s.folder);
+            if !s.folder.trim().is_empty() || !self.optional_folders {
+                s.folder = ensure_folder_in(&mut self.folders, &s.folder);
+            } else {
+                s.folder.clear();
+            }
         }
-        if self.folders.is_empty() {
+        if self.folders.is_empty() && !self.optional_folders {
             self.folders.push(FolderGroup {
                 name: DEFAULT_FOLDER_NAME.to_owned(),
                 collapsed: false,
@@ -1257,10 +1312,15 @@ impl LeftRailState {
         let Some(pos) = self.sessions.iter().position(|s| s.id == id) else {
             return false;
         };
-        self.sessions.remove(pos);
+        let prev_folder = self.sessions.remove(pos).folder;
         if self.dragged_session_id.as_deref() == Some(id) {
             self.dragged_session_id = None;
             self.drop_target_folder = None;
+            self.drop_target = None;
+        } else if matches!(
+            self.drop_target,
+            Some(DropTarget::GroupWithSession(ref tid)) if tid == id
+        ) {
             self.drop_target = None;
         }
         if matches!(
@@ -1278,6 +1338,9 @@ impl LeftRailState {
                 .get(pos.min(self.sessions.len().saturating_sub(1)))
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
+        }
+        if self.optional_folders {
+            self.dissolve_folder_if_empty(&prev_folder);
         }
         true
     }
@@ -1334,7 +1397,14 @@ impl LeftRailState {
             .map(|s| s.id.clone())
             .collect();
 
-        let fallback_folder = if !moved_session_ids.is_empty() {
+        let fallback_folder = if self.optional_folders {
+            for sess in &mut self.sessions {
+                if sess.folder == folder_name {
+                    sess.folder.clear();
+                }
+            }
+            None
+        } else if !moved_session_ids.is_empty() {
             let chosen = if self.folders.iter().any(|f| f.name == DEFAULT_FOLDER_NAME) {
                 DEFAULT_FOLDER_NAME.to_owned()
             } else if let Some(first) = self.folders.first() {
@@ -1376,11 +1446,7 @@ impl LeftRailState {
         if self.drop_target_folder.as_deref() == Some(folder_name) {
             self.drop_target_folder = None;
         }
-        if self
-            .drop_target
-            .as_ref()
-            .is_some_and(|dt| dt.folder == folder_name)
-        {
+        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
             self.drop_target = None;
         }
         if matches!(
@@ -1403,28 +1469,139 @@ impl LeftRailState {
     }
 
     pub fn move_session_to_folder(&mut self, session_id: &str, folder_name: &str) -> bool {
-        if !self.sessions.iter().any(|s| s.id == session_id) {
+        let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) else {
             return false;
-        }
+        };
+        let prev_folder = self.sessions[pos].folder.clone();
         let canonical = self.ensure_folder_exists(folder_name);
         if let Some(folder) = self.folders.iter_mut().find(|f| f.name == canonical) {
             folder.collapsed = false;
         }
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            sess.folder = canonical;
-            return true;
+        self.sessions[pos].folder = canonical.clone();
+        if self.optional_folders && prev_folder != canonical {
+            self.dissolve_folder_if_empty(&prev_folder);
         }
-        false
+        true
     }
 
-    /// Reorders `session_id` within `target_folder` or moves it across folders to `target_index`
-    /// (zero-based index among that folder's remaining sessions after removing `session_id`).
+    /// Moves `session_id` to the top-level ungrouped list at `target_index` (zero-based index
+    /// among remaining ungrouped sessions) and auto-dissolves its previous folder if empty.
+    pub fn ungroup_session(&mut self, session_id: &str, target_index: usize) -> bool {
+        let Some(old_pos) = self.sessions.iter().position(|s| s.id == session_id) else {
+            return false;
+        };
+        let mut item = self.sessions.remove(old_pos);
+        let prev_folder = std::mem::take(&mut item.folder);
+
+        let ungrouped_positions: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| s.is_ungrouped().then_some(idx))
+            .collect();
+        let insert_pos = if ungrouped_positions.is_empty() {
+            0
+        } else if target_index >= ungrouped_positions.len() {
+            ungrouped_positions[ungrouped_positions.len() - 1] + 1
+        } else {
+            ungrouped_positions[target_index]
+        };
+        self.sessions.insert(insert_pos, item);
+        self.dissolve_folder_if_empty(&prev_folder);
+        true
+    }
+
+    /// Creates a new uniquely named `"Group N"` folder containing `[target_id, dragged_id]`,
+    /// activates inline rename on the new folder, and dissolves `dragged_id`'s old folder if empty.
+    pub fn group_sessions_into_folder(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+    ) -> Option<String> {
+        if dragged_id == target_id {
+            return None;
+        }
+        let target_is_ungrouped = self
+            .sessions
+            .iter()
+            .find(|s| s.id == target_id)
+            .is_some_and(SessionItem::is_ungrouped);
+        if !target_is_ungrouped {
+            return None;
+        }
+        let dragged_pos = self.sessions.iter().position(|s| s.id == dragged_id)?;
+
+        let mut n = 1u32;
+        let new_folder = loop {
+            let candidate = format!("Group {n}");
+            if !self
+                .folders
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n = n.saturating_add(1);
+        };
+
+        let mut dragged = self.sessions.remove(dragged_pos);
+        let prev_folder = std::mem::replace(&mut dragged.folder, new_folder.clone());
+        let target_pos = self.sessions.iter().position(|s| s.id == target_id)?;
+        self.sessions[target_pos].folder = new_folder.clone();
+        self.sessions.insert(target_pos + 1, dragged);
+
+        self.folders.push(FolderGroup {
+            name: new_folder.clone(),
+            collapsed: false,
+        });
+        self.inline_edit = Some(InlineEditState {
+            target: InlineEditTarget::Folder {
+                original_name: new_folder.clone(),
+            },
+            draft: new_folder.clone(),
+        });
+        self.dissolve_folder_if_empty(&prev_folder);
+        Some(new_folder)
+    }
+
+    fn dissolve_folder_if_empty(&mut self, folder_name: &str) {
+        if folder_name.trim().is_empty() {
+            return;
+        }
+        if self.sessions.iter().any(|s| s.folder == folder_name) {
+            return;
+        }
+        self.folders.retain(|f| f.name != folder_name);
+        if self.drop_target_folder.as_deref() == Some(folder_name) {
+            self.drop_target_folder = None;
+        }
+        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
+            self.drop_target = None;
+        }
+        if matches!(
+            self.inline_edit,
+            Some(InlineEditState {
+                target: InlineEditTarget::Folder {
+                    ref original_name
+                },
+                ..
+            }) if original_name == folder_name
+        ) {
+            self.inline_edit = None;
+        }
+    }
+
+    /// Reorders `session_id` within `target_folder` (or top-level ungrouped when `target_folder`
+    /// is empty) to `target_index` (zero-based index among that container's remaining sessions).
     pub fn reorder_session(
         &mut self,
         session_id: &str,
         target_folder: &str,
         target_index: usize,
     ) -> bool {
+        if target_folder.trim().is_empty() {
+            return self.ungroup_session(session_id, target_index);
+        }
         let Some(old_pos) = self.sessions.iter().position(|s| s.id == session_id) else {
             return false;
         };
@@ -1433,7 +1610,7 @@ impl LeftRailState {
             folder.collapsed = false;
         }
         let mut item = self.sessions.remove(old_pos);
-        item.folder = canonical.clone();
+        let prev_folder = std::mem::replace(&mut item.folder, canonical.clone());
 
         let folder_positions: Vec<usize> = self
             .sessions
@@ -1450,10 +1627,13 @@ impl LeftRailState {
             folder_positions[target_index]
         };
         self.sessions.insert(insert_pos, item);
+        if prev_folder != canonical {
+            self.dissolve_folder_if_empty(&prev_folder);
+        }
         true
     }
 
-    /// Starts dragging `session_id` for drag-and-drop move/reorder.
+    /// Starts dragging `session_id` for drag-and-drop move/reorder/group.
     pub fn begin_session_drag(&mut self, session_id: &str) -> bool {
         if self.sessions.iter().any(|s| s.id == session_id) {
             self.dragged_session_id = Some(session_id.to_owned());
@@ -1468,14 +1648,15 @@ impl LeftRailState {
     /// Highlights `folder_name` as the active drop target during a session drag.
     pub fn set_drop_target_folder(&mut self, folder_name: Option<&str>) {
         self.drop_target_folder = folder_name.map(str::to_owned);
-        if folder_name.is_none() {
-            self.drop_target = None;
-        }
+        self.drop_target = folder_name.map(|f| DropTarget::IntoFolder(f.to_owned()));
     }
 
-    /// Sets the exact `(folder, insert_index)` drop slot during live drag-to-reorder.
-    pub fn set_drop_target(&mut self, target: Option<SessionDropTarget>) {
-        self.drop_target_folder = target.as_ref().map(|t| t.folder.clone());
+    /// Sets the active [`DropTarget`] during a live drag operation.
+    pub fn set_drop_target(&mut self, target: Option<DropTarget>) {
+        self.drop_target_folder = target
+            .as_ref()
+            .and_then(DropTarget::folder_name)
+            .map(str::to_owned);
         self.drop_target = target;
     }
 
@@ -1490,7 +1671,7 @@ impl LeftRailState {
     }
 
     #[must_use]
-    pub const fn drop_target(&self) -> Option<&SessionDropTarget> {
+    pub const fn drop_target(&self) -> Option<&DropTarget> {
         self.drop_target.as_ref()
     }
 
@@ -1518,11 +1699,66 @@ impl LeftRailState {
         self.reorder_session(&sid, target_folder, target_index)
     }
 
+    /// Completes the active drag against a resolved [`DropTarget`] and clears drag state.
+    pub fn complete_session_drop(&mut self, target: DropTarget) -> Option<SessionDropOutcome> {
+        let sid = self.dragged_session_id.take()?;
+        self.drop_target_folder = None;
+        self.drop_target = None;
+        match target {
+            DropTarget::GroupWithSession(target_id) => {
+                let folder = self.group_sessions_into_folder(&sid, &target_id)?;
+                Some(SessionDropOutcome::CreatedFolder {
+                    folder,
+                    target_session_id: target_id,
+                    dragged_session_id: sid,
+                })
+            }
+            DropTarget::IntoFolder(folder) => {
+                if self.reorder_session(&sid, &folder, usize::MAX) {
+                    Some(SessionDropOutcome::MovedToFolder(folder))
+                } else {
+                    None
+                }
+            }
+            DropTarget::ReorderSlot {
+                folder,
+                insert_index,
+            } => {
+                let post_index =
+                    self.visual_slot_to_post_index(&sid, folder.as_deref(), insert_index);
+                let ok = match folder.as_deref() {
+                    Some(f) => self.reorder_session(&sid, f, post_index),
+                    None => self.ungroup_session(&sid, post_index),
+                };
+                ok.then_some(SessionDropOutcome::Reordered {
+                    folder,
+                    index: post_index,
+                })
+            }
+        }
+    }
+
+    fn visual_slot_to_post_index(
+        &self,
+        dragged_sid: &str,
+        target_folder: Option<&str>,
+        visual_slot: usize,
+    ) -> usize {
+        let same_container_idx = self
+            .sessions
+            .iter()
+            .filter(|s| s.folder_id() == target_folder)
+            .position(|s| s.id == dragged_sid);
+        match same_container_idx {
+            Some(old_idx) if visual_slot > old_idx => visual_slot.saturating_sub(1),
+            _ => visual_slot,
+        }
+    }
+
     /// Cancels any active session drag without mutating folder assignments.
     pub fn cancel_session_drag(&mut self) {
         self.dragged_session_id = None;
         self.drop_target_folder = None;
-        self.drop_target = None;
         self.drop_target = None;
     }
 
@@ -1799,11 +2035,102 @@ impl LeftRailState {
             ),
         ];
 
-        // Folders + 62px `<host> · <workspace>` session tiles
+        // Ungrouped top-level sessions + Folders + 62px `<host> · <workspace>` session tiles
         let list_top = top_y + STATUS_STRIP_HEIGHT + 8.0;
         let list_bottom = keybar_y - 6.0;
         let mut cursor_y = list_top;
         let folder_hdr_h = 22.0;
+
+        let push_boring_tile = |quads: &mut Vec<SceneQuad>, sess: &SessionItem, y: f64| {
+            let is_active = sess.id == self.active_session_id;
+            let tile_bg = if is_active { t.panel } else { t.panel_2 };
+            quads.push(
+                SceneQuad::new(
+                    format!("session_tile_{}", sess.id),
+                    "session_tile",
+                    pad_x,
+                    y,
+                    inner_w,
+                    SESSION_TILE_HEIGHT,
+                    tile_bg,
+                )
+                .with_border(if is_active { t.accent } else { t.border }, 1.0),
+            );
+            if is_active {
+                quads.push(SceneQuad::new(
+                    format!("session_active_bar_{}", sess.id),
+                    "decoration",
+                    pad_x,
+                    y,
+                    3.0,
+                    SESSION_TILE_HEIGHT,
+                    t.accent,
+                ));
+            }
+            quads.push(
+                SceneQuad::new(
+                    format!("session_mono_{}", sess.id),
+                    "decoration",
+                    pad_x + 8.0,
+                    y + 12.0,
+                    38.0,
+                    38.0,
+                    t.surface,
+                )
+                .with_border(t.border, 1.0),
+            );
+            quads.push(SceneQuad::new(
+                format!("session_pip_{}", sess.id),
+                "decoration",
+                pad_x + 54.0,
+                y + 16.0,
+                7.0,
+                7.0,
+                sess.status.pip_color(theme),
+            ));
+            let editing_sess = matches!(
+                self.inline_edit,
+                Some(InlineEditState {
+                    target: InlineEditTarget::Session { ref id },
+                    ..
+                }) if id == &sess.id
+            );
+            quads.push(SceneQuad::new(
+                format!("session_name_{}", sess.id),
+                "decoration",
+                pad_x + 66.0,
+                y + 16.0,
+                (inner_w - 94.0).max(24.0),
+                7.0,
+                if editing_sess { t.accent } else { t.text },
+            ));
+            quads.push(SceneQuad::new(
+                format!("session_addr_{}", sess.id),
+                "decoration",
+                pad_x + 54.0,
+                y + 34.0,
+                (inner_w - 82.0).max(24.0),
+                6.0,
+                t.muted,
+            ));
+            quads.push(SceneQuad::new(
+                format!("session_close_{}", sess.id),
+                "session_close",
+                pad_x + inner_w - 22.0,
+                y + 22.0,
+                16.0,
+                16.0,
+                t.border,
+            ));
+        };
+
+        for sess in self.sessions.iter().filter(|s| s.is_ungrouped()) {
+            if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
+                break;
+            }
+            push_boring_tile(&mut quads, sess, cursor_y);
+            cursor_y += SESSION_TILE_HEIGHT + 7.0;
+        }
 
         for folder in &self.folders {
             if cursor_y + folder_hdr_h > list_bottom {
@@ -1847,91 +2174,7 @@ impl LeftRailState {
                 if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
                     break;
                 }
-                let is_active = sess.id == self.active_session_id;
-                let tile_bg = if is_active { t.panel } else { t.panel_2 };
-                quads.push(
-                    SceneQuad::new(
-                        format!("session_tile_{}", sess.id),
-                        "session_tile",
-                        pad_x,
-                        cursor_y,
-                        inner_w,
-                        SESSION_TILE_HEIGHT,
-                        tile_bg,
-                    )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0),
-                );
-                if is_active {
-                    quads.push(SceneQuad::new(
-                        format!("session_active_bar_{}", sess.id),
-                        "decoration",
-                        pad_x,
-                        cursor_y,
-                        3.0,
-                        SESSION_TILE_HEIGHT,
-                        t.accent,
-                    ));
-                }
-                // 38x38 Boring monogram avatar frame (zero Fun sprite)
-                quads.push(
-                    SceneQuad::new(
-                        format!("session_mono_{}", sess.id),
-                        "decoration",
-                        pad_x + 8.0,
-                        cursor_y + 12.0,
-                        38.0,
-                        38.0,
-                        t.surface,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                // Status pip
-                quads.push(SceneQuad::new(
-                    format!("session_pip_{}", sess.id),
-                    "decoration",
-                    pad_x + 54.0,
-                    cursor_y + 16.0,
-                    7.0,
-                    7.0,
-                    sess.status.pip_color(theme),
-                ));
-                // Session name bar (or inline rename highlight)
-                let editing_sess = matches!(
-                    self.inline_edit,
-                    Some(InlineEditState {
-                        target: InlineEditTarget::Session { ref id },
-                        ..
-                    }) if id == &sess.id
-                );
-                quads.push(SceneQuad::new(
-                    format!("session_name_{}", sess.id),
-                    "decoration",
-                    pad_x + 66.0,
-                    cursor_y + 16.0,
-                    (inner_w - 94.0).max(24.0),
-                    7.0,
-                    if editing_sess { t.accent } else { t.text },
-                ));
-                // `<host> · <workspace>` subtitle bar
-                quads.push(SceneQuad::new(
-                    format!("session_addr_{}", sess.id),
-                    "decoration",
-                    pad_x + 54.0,
-                    cursor_y + 34.0,
-                    (inner_w - 82.0).max(24.0),
-                    6.0,
-                    t.muted,
-                ));
-                // Close / hold-to-delete button
-                quads.push(SceneQuad::new(
-                    format!("session_close_{}", sess.id),
-                    "session_close",
-                    pad_x + inner_w - 22.0,
-                    cursor_y + 22.0,
-                    16.0,
-                    16.0,
-                    t.border,
-                ));
+                push_boring_tile(&mut quads, sess, cursor_y);
                 cursor_y += SESSION_TILE_HEIGHT + 7.0;
             }
         }
@@ -3285,6 +3528,57 @@ impl LeftRailState {
         let list_bottom = list_rect.bottom();
         let folder_hdr_h = 24.0;
 
+        // Top-level ungrouped sessions (no folder header chrome).
+        let ungrouped: Vec<&SessionItem> =
+            self.sessions.iter().filter(|s| s.is_ungrouped()).collect();
+        for (sess_idx, sess) in ungrouped.iter().enumerate() {
+            if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
+                break;
+            }
+            if self.dragged_session_id.is_some()
+                && matches!(
+                    self.drop_target,
+                    Some(DropTarget::ReorderSlot {
+                        folder: None,
+                        insert_index,
+                    }) if insert_index == sess_idx
+                )
+            {
+                push_session_drop_line(
+                    scene,
+                    list_rect.x,
+                    (cursor_y - 4.0).max(list_rect.y),
+                    list_rect.width,
+                    t.accent,
+                );
+            }
+            self.append_v16_session_tile(
+                sess,
+                Rect::new(list_rect.x, cursor_y, list_rect.width, SESSION_TILE_HEIGHT),
+                theme,
+                opts,
+                scene,
+                hit_rects,
+            );
+            cursor_y += SESSION_TILE_HEIGHT + 7.0;
+        }
+        if self.dragged_session_id.is_some()
+            && matches!(
+                self.drop_target,
+                Some(DropTarget::ReorderSlot {
+                    folder: None,
+                    insert_index,
+                }) if insert_index >= ungrouped.len()
+            )
+        {
+            let line_y = if ungrouped.is_empty() {
+                list_rect.y
+            } else {
+                (cursor_y - 4.0).min(list_bottom - 4.0)
+            };
+            push_session_drop_line(scene, list_rect.x, line_y, list_rect.width, t.accent);
+        }
+
         for folder in &self.folders {
             if cursor_y + folder_hdr_h > list_bottom {
                 break;
@@ -3303,7 +3597,9 @@ impl LeftRailState {
                 .collect();
             let hdr_id = format!("folder_hdr_{}", folder.name);
             let del_id = format!("folder_delete_{}", folder.name);
-            let is_drop_target = self.drop_target_folder.as_deref() == Some(folder.name.as_str());
+            let is_drop_target = self.drop_target_folder.as_deref() == Some(folder.name.as_str())
+                || self.drop_target.as_ref().and_then(DropTarget::folder_name)
+                    == Some(folder.name.as_str());
             let hdr_hovered = opts.hovered_id == Some(hdr_id.as_str());
             let show_delete = folder_sessions.is_empty()
                 || hdr_hovered
@@ -3527,10 +3823,13 @@ impl LeftRailState {
                     break;
                 }
                 if self.dragged_session_id.is_some()
-                    && self
-                        .drop_target
-                        .as_ref()
-                        .is_some_and(|dt| dt.folder == folder.name && dt.insert_index == sess_idx)
+                    && matches!(
+                        self.drop_target,
+                        Some(DropTarget::ReorderSlot {
+                            folder: Some(ref f),
+                            insert_index,
+                        }) if f == &folder.name && insert_index == sess_idx
+                    )
                 {
                     push_session_drop_line(
                         scene,
@@ -3540,415 +3839,24 @@ impl LeftRailState {
                         t.accent,
                     );
                 }
-                let is_active = sess.id == self.active_session_id;
-                let is_dragged = self.dragged_session_id.as_deref() == Some(sess.id.as_str());
-                let tile_id = format!("session_tile_{}", sess.id);
-                let tile_hovered = opts.hovered_id == Some(tile_id.as_str());
-
-                let delete_fx = opts.hold_delete.and_then(|(hold_sid, elapsed_ms)| {
-                    if hold_sid == sess.id {
-                        let fx_seed = derive_anim_seed(
-                            scene.anim_seed,
-                            &format!("delete_fx_{}_{}", theme.palette_id, sess.id),
-                        );
-                        Some(build_delete_fx_overlay(
-                            &sess.id,
-                            &theme.palette_id,
-                            effective_mode,
-                            opts.reduce_motion,
-                            elapsed_ms,
-                            Rect::new(list_rect.x, cursor_y, list_rect.width, SESSION_TILE_HEIGHT),
-                            fx_seed,
-                        ))
-                    } else {
-                        None
-                    }
-                });
-                let (sh_dx, sh_dy) = delete_fx
-                    .as_ref()
-                    .map_or((0.0, 0.0), |fx| (fx.shake_dx, fx.shake_dy));
-                let card_x = list_rect.x + sh_dx;
-                let card_y = cursor_y + sh_dy;
-
-                let base_card_bg = if is_fun {
-                    if is_active {
-                        t.panel_2
-                    } else {
-                        ColorRgba::rgba(0, 0, 0, 71)
-                    }
-                } else if is_active {
-                    t.panel
-                } else {
-                    t.panel_2
-                };
-                let card_bg = if is_dragged {
-                    ColorRgba::rgba(
-                        base_card_bg.r,
-                        base_card_bg.g,
-                        base_card_bg.b,
-                        (u16::from(base_card_bg.a) / 2).max(48) as u8,
-                    )
-                } else if tile_hovered {
-                    let lift = if theme.palette_id == "paper-light" {
-                        ColorRgba::rgb(0, 0, 0)
-                    } else {
-                        ColorRgba::rgb(255, 255, 255)
-                    };
-                    blend_rgb(base_card_bg, lift, 0.06)
-                } else {
-                    base_card_bg
-                };
-                let card_border = if let Some(ref fx) = delete_fx {
-                    fx.border_override.unwrap_or(t.accent)
-                } else if is_dragged {
-                    drop_cyan
-                } else if is_active || tile_hovered {
-                    t.accent
-                } else {
-                    t.border
-                };
-
-                scene.push_quad(
-                    SceneQuad::new(
-                        &tile_id,
-                        "session_tile",
-                        card_x,
-                        card_y,
-                        list_rect.width,
-                        SESSION_TILE_HEIGHT,
-                        card_bg,
-                    )
-                    .with_border(card_border, 2.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                if is_active {
-                    scene.push_quad(
-                        SceneQuad::new(
-                            format!("session_active_bar_{}", sess.id),
-                            "decoration",
-                            card_x + 2.0,
-                            card_y + 2.0,
-                            3.0,
-                            SESSION_TILE_HEIGHT - 4.0,
-                            t.accent,
-                        )
-                        .with_z_layer(Z_PANEL),
-                    );
-                }
-
-                // 38x38 avatar box (`session_avatar_<id>`)
-                let av_x = card_x + 8.0;
-                let av_y = card_y + 12.0;
-                let avatar_id = format!("session_avatar_{}", sess.id);
-                let avatar_bg = if is_fun {
-                    ColorRgba::rgba(0, 0, 0, 107)
-                } else {
-                    t.surface
-                };
-                scene.push_quad(
-                    SceneQuad::new(&avatar_id, "decoration", av_x, av_y, 38.0, 38.0, avatar_bg)
-                        .with_border(t.border, 1.0)
-                        .with_z_layer(Z_PANEL),
-                );
-                if is_fun {
-                    let (pose, badge) = sess.buddy_pose_and_badge();
-                    let buddy_anim =
-                        OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 12);
-                    let buddy_seed =
-                        derive_anim_seed(scene.anim_seed, &format!("session_buddy_{}", sess.id));
-                    let col =
-                        buddy_anim.step(opts.now_ms, buddy_seed, 8, opts.reduce_motion) as u32;
-                    BuddyCatalog::global().push_buddy_composite(
-                        scene,
-                        &format!("session_sprite_{}", sess.id),
-                        &sess.buddy_id,
-                        (pose, col),
-                        Rect::new(av_x + 3.0, av_y + 3.0, 32.0, 32.0),
-                        BuddyStyle {
-                            flip_x: false,
-                            hat: sess.hat,
-                            accessory: sess.accessory,
-                            badge,
-                            biome_id: &theme.palette_id,
-                            z_layer: Z_PANEL,
-                        },
-                    );
-                } else {
-                    push_text(
-                        scene,
-                        format!("session_mono_{}", sess.id),
-                        av_x,
-                        av_y + 11.0,
-                        38.0,
-                        16.0,
-                        sess.monogram(),
-                        10.0,
-                        true,
-                        t.accent,
-                        TextAlign::Center,
-                    );
-                }
-
-                // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
-                // Warning / needs-attention / disconnected pips blink organically via
-                // `SeededAnimation` and freeze bright on `reduce_motion`.
-                let pip_biome = if is_fun {
-                    theme.palette_id.as_str()
-                } else {
-                    "boring"
-                };
-                let is_warn_pip =
-                    sess.status == SessionStatus::NeedsAttention || sess.is_disconnected();
-                let pip_anim = OrganicAnim::new(1_000, 10);
-                let pip_seed =
-                    derive_anim_seed(scene.anim_seed, &format!("session_pip_{}", sess.id));
-                let blink_on = !is_warn_pip
-                    || pip_anim.step(opts.now_ms, pip_seed, 2, opts.reduce_motion) == 0;
-                let base_pip_color = if is_warn_pip {
-                    theme.tokens.warn
-                } else {
-                    sess.status.pip_color(theme)
-                };
-                let pip_color = if blink_on {
-                    base_pip_color
-                } else {
-                    ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 76)
-                };
-                let pip_rect = Rect::new(card_x + 54.0, card_y + 15.0, 9.0, 9.0);
-                let pip_z = if is_warn_pip { Z_PANEL + 1 } else { Z_PANEL };
-                if is_warn_pip && blink_on && is_fun {
-                    scene.push_glow(SceneGlow::new(
-                        format!("session_pip_glow_{}", sess.id),
-                        pip_rect.x + pip_rect.width * 0.5,
-                        pip_rect.y + pip_rect.height * 0.5,
-                        8.0,
-                        [
-                            ColorRgba::rgba(
-                                base_pip_color.r,
-                                base_pip_color.g,
-                                base_pip_color.b,
-                                110,
-                            ),
-                            ColorRgba::rgba(
-                                base_pip_color.r,
-                                base_pip_color.g,
-                                base_pip_color.b,
-                                48,
-                            ),
-                            ColorRgba::rgba(
-                                base_pip_color.r,
-                                base_pip_color.g,
-                                base_pip_color.b,
-                                0,
-                            ),
-                        ],
-                        pip_z,
-                    ));
-                }
-                scene.push_sprite(status_pip_sprite(
-                    &format!("session_pip_{}", sess.id),
-                    pip_biome,
-                    if is_warn_pip {
-                        StatusPipKind::Warn
-                    } else {
-                        sess.status.pip_kind()
-                    },
-                    pip_rect,
-                    pip_color,
-                    pip_z,
-                ));
-
-                // Bold 11px session title or inline rename draft
-                let editing_sess = matches!(
-                    self.inline_edit,
-                    Some(InlineEditState {
-                        target: InlineEditTarget::Session { ref id },
-                        ..
-                    }) if id == &sess.id
-                );
-                let sess_title = match self.inline_edit {
-                    Some(InlineEditState {
-                        target: InlineEditTarget::Session { ref id },
-                        ref draft,
-                    }) if id == &sess.id => draft.as_str(),
-                    _ => sess.name.as_str(),
-                };
-                let link_label = if sess.is_disconnected() {
-                    Some("DISCONNECTED")
-                } else if sess.link_state == SessionLinkState::Reconnecting {
-                    Some("RECONNECTING")
-                } else {
-                    None
-                };
-                let link_badge_w = if link_label.is_some() { 70.0 } else { 0.0 };
-                if editing_sess {
-                    scene.push_quad(
-                        SceneQuad::new(
-                            format!("session_edit_box_{}", sess.id),
-                            "decoration",
-                            card_x + 66.0,
-                            card_y + 10.0,
-                            (list_rect.width - 102.0 - link_badge_w).max(24.0),
-                            18.0,
-                            t.surface,
-                        )
-                        .with_border(t.accent, 1.0)
-                        .with_z_layer(Z_PANEL),
-                    );
-                }
-                push_text(
+                self.append_v16_session_tile(
+                    sess,
+                    Rect::new(list_rect.x, cursor_y, list_rect.width, SESSION_TILE_HEIGHT),
+                    theme,
+                    opts,
                     scene,
-                    format!("session_title_{}", sess.id),
-                    card_x + 68.0,
-                    card_y + 11.0,
-                    (list_rect.width - 104.0 - link_badge_w).max(24.0),
-                    16.0,
-                    sess_title,
-                    11.0,
-                    true,
-                    if editing_sess { t.accent } else { t.text },
-                    TextAlign::Left,
-                );
-
-                // Optional amber DISCONNECTED / RECONNECTING pill (`session_reconnect_<id>`)
-                let mut reconn_rect: Option<(String, Rect)> = None;
-                if let Some(badge_lbl) = link_label {
-                    let lbx = card_x + list_rect.width - 34.0 - link_badge_w;
-                    let r = Rect::new(lbx, card_y + 12.0, link_badge_w - 2.0, 14.0);
-                    let reconn_id = format!("session_reconnect_{}", sess.id);
-                    scene.push_quad(
-                        SceneQuad::new(
-                            &reconn_id,
-                            "button",
-                            r.x,
-                            r.y,
-                            r.width,
-                            r.height,
-                            ColorRgba::rgba(0, 0, 0, 90),
-                        )
-                        .with_border(t.warn, 1.0)
-                        .with_z_layer(Z_PANEL),
-                    );
-                    push_text(
-                        scene,
-                        format!("session_link_text_{}", sess.id),
-                        r.x,
-                        r.y + 1.0,
-                        r.width,
-                        12.0,
-                        badge_lbl,
-                        7.5,
-                        true,
-                        t.warn,
-                        TextAlign::Center,
-                    );
-                    reconn_rect = Some((reconn_id, r));
-                }
-
-                // Muted `<host> · <workspace>` subtitle
-                push_text(
-                    scene,
-                    format!("session_addr_{}", sess.id),
-                    card_x + 54.0,
-                    card_y + 34.0,
-                    (list_rect.width - 86.0).max(24.0),
-                    15.0,
-                    sess.address_label(),
-                    10.0,
-                    false,
-                    t.muted,
-                    TextAlign::Left,
-                );
-
-                // Crisp right 22x22 pixel `×` close button (`PxIcon::Close`)
-                let close_id = format!("session_close_{}", sess.id);
-                let close_x = card_x + list_rect.width - 28.0;
-                let close_y = card_y + 20.0;
-                let close_hovered = opts.hovered_id == Some(close_id.as_str());
-                let (close_bg, close_border, close_fg) = if close_hovered {
-                    (
-                        ColorRgba::rgba(239, 68, 68, 46),
-                        ColorRgba::rgb(239, 68, 68),
-                        ColorRgba::rgb(254, 202, 202),
-                    )
-                } else {
-                    (t.chrome, t.border, t.muted)
-                };
-                scene.push_quad(
-                    SceneQuad::new(
-                        &close_id,
-                        "session_close",
-                        close_x,
-                        close_y,
-                        22.0,
-                        22.0,
-                        close_bg,
-                    )
-                    .with_border(close_border, 1.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                push_px_icon(
-                    scene,
-                    &format!("{close_id}_x"),
-                    PxIcon::Close,
-                    Rect::new(close_x + 6.5, close_y + 6.5, 9.0, 9.0),
-                    Some(close_fg),
-                    Z_PANEL,
-                );
-
-                if let Some(fx) = delete_fx {
-                    scene.push_sprite(fx.sprite);
-                }
-
-                // Push base tile hit first, then child buttons so reverse hit-testing resolves
-                // `session_close_*`, `session_reconnect_*`, and `session_avatar_*` above `session_tile_*`.
-                push_hit(
                     hit_rects,
-                    tile_id,
-                    "session_tile",
-                    list_rect.x,
-                    cursor_y,
-                    list_rect.width,
-                    SESSION_TILE_HEIGHT,
                 );
-                if is_fun {
-                    push_hit(
-                        hit_rects,
-                        avatar_id,
-                        "session_avatar",
-                        list_rect.x + 8.0,
-                        cursor_y + 12.0,
-                        38.0,
-                        38.0,
-                    );
-                }
-                if let Some((reconn_id, r)) = reconn_rect {
-                    push_hit(
-                        hit_rects,
-                        reconn_id,
-                        "button",
-                        r.x - sh_dx,
-                        r.y - sh_dy,
-                        r.width,
-                        r.height,
-                    );
-                }
-                push_hit(
-                    hit_rects,
-                    close_id,
-                    "session_close",
-                    list_rect.right() - 28.0,
-                    cursor_y + 20.0,
-                    22.0,
-                    22.0,
-                );
-
                 cursor_y += SESSION_TILE_HEIGHT + 7.0;
             }
             if self.dragged_session_id.is_some()
-                && self.drop_target.as_ref().is_some_and(|dt| {
-                    dt.folder == folder.name && dt.insert_index >= folder_sessions.len()
-                })
+                && matches!(
+                    self.drop_target,
+                    Some(DropTarget::ReorderSlot {
+                        folder: Some(ref f),
+                        insert_index,
+                    }) if f == &folder.name && insert_index >= folder_sessions.len()
+                )
             {
                 push_session_drop_line(
                     scene,
@@ -3959,6 +3867,437 @@ impl LeftRailState {
                 );
             }
         }
+    }
+
+    fn append_v16_session_tile(
+        &self,
+        sess: &SessionItem,
+        tile_rect: Rect,
+        theme: &ResolvedTheme,
+        opts: LeftRailRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let t = &theme.tokens;
+        let effective_mode = resolve_display_mode(opts.display_mode, opts.buddy_installed);
+        let is_fun = effective_mode == DisplayMode::Fun;
+        let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
+
+        let is_active = sess.id == self.active_session_id;
+        let is_dragged = self.dragged_session_id.as_deref() == Some(sess.id.as_str());
+        let is_group_target = self.dragged_session_id.is_some()
+            && matches!(
+                self.drop_target,
+                Some(DropTarget::GroupWithSession(ref tid)) if tid == &sess.id
+            );
+        let tile_id = format!("session_tile_{}", sess.id);
+        let tile_hovered = opts.hovered_id == Some(tile_id.as_str());
+
+        let delete_fx = opts.hold_delete.and_then(|(hold_sid, elapsed_ms)| {
+            if hold_sid == sess.id {
+                let fx_seed = derive_anim_seed(
+                    scene.anim_seed,
+                    &format!("delete_fx_{}_{}", theme.palette_id, sess.id),
+                );
+                Some(build_delete_fx_overlay(
+                    &sess.id,
+                    &theme.palette_id,
+                    effective_mode,
+                    opts.reduce_motion,
+                    elapsed_ms,
+                    tile_rect,
+                    fx_seed,
+                ))
+            } else {
+                None
+            }
+        });
+        let (sh_dx, sh_dy) = delete_fx
+            .as_ref()
+            .map_or((0.0, 0.0), |fx| (fx.shake_dx, fx.shake_dy));
+        let card_x = tile_rect.x + sh_dx;
+        let card_y = tile_rect.y + sh_dy;
+
+        let base_card_bg = if is_fun {
+            if is_active {
+                t.panel_2
+            } else {
+                ColorRgba::rgba(0, 0, 0, 71)
+            }
+        } else if is_active {
+            t.panel
+        } else {
+            t.panel_2
+        };
+        let card_bg = if is_dragged {
+            ColorRgba::rgba(
+                base_card_bg.r,
+                base_card_bg.g,
+                base_card_bg.b,
+                (u16::from(base_card_bg.a) / 2).max(48) as u8,
+            )
+        } else if is_group_target {
+            blend_rgb(base_card_bg, t.accent, 0.14)
+        } else if tile_hovered {
+            let lift = if theme.palette_id == "paper-light" {
+                ColorRgba::rgb(0, 0, 0)
+            } else {
+                ColorRgba::rgb(255, 255, 255)
+            };
+            blend_rgb(base_card_bg, lift, 0.06)
+        } else {
+            base_card_bg
+        };
+        let card_border = if let Some(ref fx) = delete_fx {
+            fx.border_override.unwrap_or(t.accent)
+        } else if is_group_target {
+            t.accent
+        } else if is_dragged {
+            drop_cyan
+        } else if is_active || tile_hovered {
+            t.accent
+        } else {
+            t.border
+        };
+
+        scene.push_quad(
+            SceneQuad::new(
+                &tile_id,
+                "session_tile",
+                card_x,
+                card_y,
+                tile_rect.width,
+                SESSION_TILE_HEIGHT,
+                card_bg,
+            )
+            .with_border(card_border, 2.0)
+            .with_z_layer(Z_PANEL),
+        );
+        if is_active {
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("session_active_bar_{}", sess.id),
+                    "decoration",
+                    card_x + 2.0,
+                    card_y + 2.0,
+                    3.0,
+                    SESSION_TILE_HEIGHT - 4.0,
+                    t.accent,
+                )
+                .with_z_layer(Z_PANEL),
+            );
+        }
+
+        // 38x38 avatar box (`session_avatar_<id>`)
+        let av_x = card_x + 8.0;
+        let av_y = card_y + 12.0;
+        let avatar_id = format!("session_avatar_{}", sess.id);
+        let avatar_bg = if is_fun {
+            ColorRgba::rgba(0, 0, 0, 107)
+        } else {
+            t.surface
+        };
+        scene.push_quad(
+            SceneQuad::new(&avatar_id, "decoration", av_x, av_y, 38.0, 38.0, avatar_bg)
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_PANEL),
+        );
+        if is_fun {
+            let (pose, badge) = sess.buddy_pose_and_badge();
+            let buddy_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 12);
+            let buddy_seed =
+                derive_anim_seed(scene.anim_seed, &format!("session_buddy_{}", sess.id));
+            let col = buddy_anim.step(opts.now_ms, buddy_seed, 8, opts.reduce_motion) as u32;
+            BuddyCatalog::global().push_buddy_composite(
+                scene,
+                &format!("session_sprite_{}", sess.id),
+                &sess.buddy_id,
+                (pose, col),
+                Rect::new(av_x + 3.0, av_y + 3.0, 32.0, 32.0),
+                BuddyStyle {
+                    flip_x: false,
+                    hat: sess.hat,
+                    accessory: sess.accessory,
+                    badge,
+                    biome_id: &theme.palette_id,
+                    z_layer: Z_PANEL,
+                },
+            );
+        } else {
+            push_text(
+                scene,
+                format!("session_mono_{}", sess.id),
+                av_x,
+                av_y + 11.0,
+                38.0,
+                16.0,
+                sess.monogram(),
+                10.0,
+                true,
+                t.accent,
+                TextAlign::Center,
+            );
+        }
+
+        // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
+        let pip_biome = if is_fun {
+            theme.palette_id.as_str()
+        } else {
+            "boring"
+        };
+        let is_warn_pip = sess.status == SessionStatus::NeedsAttention || sess.is_disconnected();
+        let pip_anim = OrganicAnim::new(1_000, 10);
+        let pip_seed = derive_anim_seed(scene.anim_seed, &format!("session_pip_{}", sess.id));
+        let blink_on =
+            !is_warn_pip || pip_anim.step(opts.now_ms, pip_seed, 2, opts.reduce_motion) == 0;
+        let base_pip_color = if is_warn_pip {
+            theme.tokens.warn
+        } else {
+            sess.status.pip_color(theme)
+        };
+        let pip_color = if blink_on {
+            base_pip_color
+        } else {
+            ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 76)
+        };
+        let pip_rect = Rect::new(card_x + 54.0, card_y + 15.0, 9.0, 9.0);
+        let pip_z = if is_warn_pip { Z_PANEL + 1 } else { Z_PANEL };
+        if is_warn_pip && blink_on && is_fun {
+            scene.push_glow(SceneGlow::new(
+                format!("session_pip_glow_{}", sess.id),
+                pip_rect.x + pip_rect.width * 0.5,
+                pip_rect.y + pip_rect.height * 0.5,
+                8.0,
+                [
+                    ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 110),
+                    ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 48),
+                    ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 0),
+                ],
+                pip_z,
+            ));
+        }
+        scene.push_sprite(status_pip_sprite(
+            &format!("session_pip_{}", sess.id),
+            pip_biome,
+            if is_warn_pip {
+                StatusPipKind::Warn
+            } else {
+                sess.status.pip_kind()
+            },
+            pip_rect,
+            pip_color,
+            pip_z,
+        ));
+
+        // Bold 11px session title or inline rename draft
+        let editing_sess = matches!(
+            self.inline_edit,
+            Some(InlineEditState {
+                target: InlineEditTarget::Session { ref id },
+                ..
+            }) if id == &sess.id
+        );
+        let sess_title = match self.inline_edit {
+            Some(InlineEditState {
+                target: InlineEditTarget::Session { ref id },
+                ref draft,
+            }) if id == &sess.id => draft.as_str(),
+            _ => sess.name.as_str(),
+        };
+        let link_label = if sess.is_disconnected() {
+            Some("DISCONNECTED")
+        } else if sess.link_state == SessionLinkState::Reconnecting {
+            Some("RECONNECTING")
+        } else {
+            None
+        };
+        let link_badge_w = if link_label.is_some() { 70.0 } else { 0.0 };
+        if editing_sess {
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("session_edit_box_{}", sess.id),
+                    "decoration",
+                    card_x + 66.0,
+                    card_y + 10.0,
+                    (tile_rect.width - 102.0 - link_badge_w).max(24.0),
+                    18.0,
+                    t.surface,
+                )
+                .with_border(t.accent, 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+        }
+        push_text(
+            scene,
+            format!("session_title_{}", sess.id),
+            card_x + 68.0,
+            card_y + 11.0,
+            (tile_rect.width - 104.0 - link_badge_w).max(24.0),
+            16.0,
+            sess_title,
+            11.0,
+            true,
+            if editing_sess { t.accent } else { t.text },
+            TextAlign::Left,
+        );
+
+        // Optional amber DISCONNECTED / RECONNECTING pill (`session_reconnect_<id>`)
+        let mut reconn_rect: Option<(String, Rect)> = None;
+        if let Some(badge_lbl) = link_label {
+            let lbx = card_x + tile_rect.width - 34.0 - link_badge_w;
+            let r = Rect::new(lbx, card_y + 12.0, link_badge_w - 2.0, 14.0);
+            let reconn_id = format!("session_reconnect_{}", sess.id);
+            scene.push_quad(
+                SceneQuad::new(
+                    &reconn_id,
+                    "button",
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    ColorRgba::rgba(0, 0, 0, 90),
+                )
+                .with_border(t.warn, 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+            push_text(
+                scene,
+                format!("session_link_text_{}", sess.id),
+                r.x,
+                r.y + 1.0,
+                r.width,
+                12.0,
+                badge_lbl,
+                7.5,
+                true,
+                t.warn,
+                TextAlign::Center,
+            );
+            reconn_rect = Some((reconn_id, r));
+        }
+
+        // Muted `<host> · <workspace>` subtitle
+        push_text(
+            scene,
+            format!("session_addr_{}", sess.id),
+            card_x + 54.0,
+            card_y + 34.0,
+            (tile_rect.width - 86.0).max(24.0),
+            15.0,
+            sess.address_label(),
+            10.0,
+            false,
+            t.muted,
+            TextAlign::Left,
+        );
+
+        // Crisp right 22x22 pixel `×` close button (`PxIcon::Close`)
+        let close_id = format!("session_close_{}", sess.id);
+        let close_x = card_x + tile_rect.width - 28.0;
+        let close_y = card_y + 20.0;
+        let close_hovered = opts.hovered_id == Some(close_id.as_str());
+        let (close_bg, close_border, close_fg) = if close_hovered {
+            (
+                ColorRgba::rgba(239, 68, 68, 46),
+                ColorRgba::rgb(239, 68, 68),
+                ColorRgba::rgb(254, 202, 202),
+            )
+        } else {
+            (t.chrome, t.border, t.muted)
+        };
+        scene.push_quad(
+            SceneQuad::new(
+                &close_id,
+                "session_close",
+                close_x,
+                close_y,
+                22.0,
+                22.0,
+                close_bg,
+            )
+            .with_border(close_border, 1.0)
+            .with_z_layer(Z_PANEL),
+        );
+        push_px_icon(
+            scene,
+            &format!("{close_id}_x"),
+            PxIcon::Close,
+            Rect::new(close_x + 6.5, close_y + 6.5, 9.0, 9.0),
+            Some(close_fg),
+            Z_PANEL,
+        );
+
+        if is_group_target {
+            // Crisp Apple-style accent ring framing the target tile to preview folder creation.
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("session_group_ring_{}", sess.id),
+                    "decoration",
+                    card_x - 2.0,
+                    card_y - 2.0,
+                    tile_rect.width + 4.0,
+                    SESSION_TILE_HEIGHT + 4.0,
+                    ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 36),
+                )
+                .with_border(t.accent, 2.0)
+                .with_z_layer(Z_PANEL + 2),
+            );
+            push_px_icon(
+                scene,
+                &format!("session_group_icon_{}", sess.id),
+                PxIcon::Folder,
+                Rect::new(card_x + tile_rect.width - 20.0, card_y + 4.0, 10.0, 10.0),
+                Some(t.accent),
+                Z_PANEL + 3,
+            );
+        }
+
+        if let Some(fx) = delete_fx {
+            scene.push_sprite(fx.sprite);
+        }
+
+        // Push base tile hit first, then child buttons so reverse hit-testing resolves
+        // `session_close_*`, `session_reconnect_*`, and `session_avatar_*` above `session_tile_*`.
+        push_hit(
+            hit_rects,
+            tile_id,
+            "session_tile",
+            tile_rect.x,
+            tile_rect.y,
+            tile_rect.width,
+            SESSION_TILE_HEIGHT,
+        );
+        if is_fun {
+            push_hit(
+                hit_rects,
+                avatar_id,
+                "session_avatar",
+                tile_rect.x + 8.0,
+                tile_rect.y + 12.0,
+                38.0,
+                38.0,
+            );
+        }
+        if let Some((reconn_id, r)) = reconn_rect {
+            push_hit(
+                hit_rects,
+                reconn_id,
+                "button",
+                r.x - sh_dx,
+                r.y - sh_dy,
+                r.width,
+                r.height,
+            );
+        }
+        push_hit(
+            hit_rects,
+            close_id,
+            "session_close",
+            tile_rect.right() - 28.0,
+            tile_rect.y + 20.0,
+            22.0,
+            22.0,
+        );
     }
 
     fn append_v16_keybar(

@@ -2514,3 +2514,308 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
     assert_eq!(shell.left_rail().habitat().helper_buddy_id(), "moth");
     Ok(())
 }
+
+#[test]
+fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResult {
+    use owo_mux::left_rail::{DropTarget, InlineRenameTarget};
+
+    let tmp = TempDir::new("ticket-114")?;
+    let clock = ManualClock::new(114_000);
+    let mut shell = BoringShell::with_v16_live_workspace(
+        Some(tmp.path().to_path_buf()),
+        Some("macbook".into()),
+    );
+
+    // 1. Live mode boots with zero folders and 1 ungrouped top-level session tile.
+    assert!(shell.left_rail().folders().is_empty());
+    assert_eq!(shell.left_rail().sessions().len(), 1);
+    assert_eq!(shell.left_rail().sessions()[0].folder_id(), None);
+
+    // Spawn a second live session via Cmd+N (deferred 260ms) -> joins ungrouped at top level.
+    let id_a = shell.left_rail().sessions()[0].id.clone();
+    let id_b = shell
+        .left_rail_mut()
+        .create_live_shell_session(None, "shell-b", "macbook", "shell-b");
+    assert!(shell.left_rail().folders().is_empty());
+    assert_eq!(shell.left_rail().sessions().len(), 2);
+
+    // 2. Dragging session A onto the bottom ~25% edge of ungrouped session B reorders without creating a folder.
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rect_a = find_rect(&rects, &format!("session_tile_{id_a}")).ok_or("missing tile A")?;
+    let rect_b = find_rect(&rects, &format!("session_tile_{id_b}")).ok_or("missing tile B")?;
+    let edge_y = rect_b.y + rect_b.height * 0.88;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: rect_a.x + 60.0,
+                y: rect_a.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: rect_b.x + 60.0,
+                y: edge_y,
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(matches!(
+        shell.left_rail().drop_target(),
+        Some(DropTarget::ReorderSlot { folder: None, .. })
+    ));
+    let (edge_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        edge_scene.quads.iter().any(|q| q.id == "session_drop_line"),
+        "hovering bottom 25% edge must show horizontal reorder insertion line"
+    );
+    assert!(
+        !edge_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("session_group_ring_")),
+        "hovering edge must NOT show folder-group ring"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerUp {
+            x: rect_b.x + 60.0,
+            y: edge_y,
+            button: Some("left".into()),
+        }]),
+        &clock,
+    )?;
+    assert!(
+        shell.left_rail().folders().is_empty(),
+        "edge drop must reorder without creating a folder"
+    );
+    let order_after_edge: Vec<&str> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(order_after_edge, vec![id_b.as_str(), id_a.as_str()]);
+
+    // 3. Dragging session A onto the top ~25% edge of session B reorders back to [A, B] without a folder.
+    let (_, rects2) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rect_a2 = find_rect(&rects2, &format!("session_tile_{id_a}")).ok_or("missing tile A2")?;
+    let rect_b2 = find_rect(&rects2, &format!("session_tile_{id_b}")).ok_or("missing tile B2")?;
+    let top_edge_y = rect_b2.y + rect_b2.height * 0.12;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: rect_a2.x + 60.0,
+                y: rect_a2.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: rect_b2.x + 60.0,
+                y: top_edge_y,
+            },
+            InjectEvent::PointerUp {
+                x: rect_b2.x + 60.0,
+                y: top_edge_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(shell.left_rail().folders().is_empty());
+    let order_after_top: Vec<&str> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(order_after_top, vec![id_a.as_str(), id_b.as_str()]);
+
+    // 4. Dragging session A onto the CENTER (~50%) of ungrouped session B shows group ring
+    //    and on release creates "Group 1" containing [B, A] with inline folder rename active.
+    let (_, rects3) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rect_a3 = find_rect(&rects3, &format!("session_tile_{id_a}")).ok_or("missing tile A3")?;
+    let rect_b3 = find_rect(&rects3, &format!("session_tile_{id_b}")).ok_or("missing tile B3")?;
+    let center_y = rect_b3.y + rect_b3.height * 0.50;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: rect_a3.x + 60.0,
+                y: rect_a3.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: rect_b3.x + 60.0,
+                y: center_y,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().drop_target(),
+        Some(&DropTarget::GroupWithSession(id_b.clone()))
+    );
+    let (group_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        group_scene
+            .quads
+            .iter()
+            .any(|q| q.id == format!("session_group_ring_{id_b}")),
+        "center hover on ungrouped tile must render crisp folder-group ring quad"
+    );
+    assert!(
+        !group_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "session_drop_line"),
+        "center group hover must not render horizontal reorder line"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerUp {
+            x: rect_b3.x + 60.0,
+            y: center_y,
+            button: Some("left".into()),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().folders().len(), 1);
+    assert_eq!(shell.left_rail().folders()[0].name, "Group 1");
+    assert_eq!(
+        shell.left_rail().inline_rename_target(),
+        Some(InlineRenameTarget::Folder("Group 1".into()))
+    );
+    let grouped_ids: Vec<&str> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .filter(|s| s.folder_id() == Some("Group 1"))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(grouped_ids, vec![id_b.as_str(), id_a.as_str()]);
+
+    // Pressing Enter keeps "Group 1" and exits inline rename cleanly.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(shell.left_rail().inline_rename_target().is_none());
+    assert_eq!(shell.left_rail().folders()[0].name, "Group 1");
+
+    // 4b. Spawning a 3rd ungrouped session and dragging it onto the top half of member B inside "Group 1"
+    //     moves it into "Group 1" directly before B (never creates a nested folder).
+    let id_c = shell
+        .left_rail_mut()
+        .create_live_shell_session(None, "shell-c", "macbook", "shell-c");
+    assert!(shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .any(|s| s.id == id_c && s.folder_id().is_none()));
+    let (_, rects3b) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rect_c = find_rect(&rects3b, &format!("session_tile_{id_c}")).ok_or("missing tile C")?;
+    let rect_b_in =
+        find_rect(&rects3b, &format!("session_tile_{id_b}")).ok_or("missing tile B in folder")?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: rect_c.x + 60.0,
+                y: rect_c.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: rect_b_in.x + 60.0,
+                y: rect_b_in.y + rect_b_in.height * 0.20,
+            },
+            InjectEvent::PointerUp {
+                x: rect_b_in.x + 60.0,
+                y: rect_b_in.y + rect_b_in.height * 0.20,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().folders().len(), 1);
+    let grouped_three: Vec<&str> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .filter(|s| s.folder_id() == Some("Group 1"))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        grouped_three,
+        vec![id_c.as_str(), id_b.as_str(), id_a.as_str()]
+    );
+
+    // 5. Dragging every session out of "Group 1" onto the open root area below the folder
+    //    ungroups them and automatically dissolves the empty folder when the last one leaves!
+    for sid in [&id_c, &id_a] {
+        let (_, rects_loop) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        let rail_r = find_rect(&rects_loop, "left_rail").ok_or("missing left_rail")?;
+        let tile_r =
+            find_rect(&rects_loop, &format!("session_tile_{sid}")).ok_or("missing member tile")?;
+        let last_r = find_rect(&rects_loop, &format!("session_tile_{id_a}"))
+            .or_else(|| find_rect(&rects_loop, &format!("session_tile_{id_b}")))
+            .ok_or("missing last member tile")?;
+        let root_y = last_r.y + last_r.height + 60.0;
+        let _ = shell.inject_batch(
+            &batch(vec![
+                InjectEvent::PointerDown {
+                    x: tile_r.x + 60.0,
+                    y: tile_r.y + 30.0,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerMove {
+                    x: rail_r.x + 80.0,
+                    y: root_y,
+                },
+                InjectEvent::PointerUp {
+                    x: rail_r.x + 80.0,
+                    y: root_y,
+                    button: Some("left".into()),
+                },
+            ]),
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().folders().len(), 1);
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == *sid && s.folder_id().is_none()));
+    }
+
+    // Drag the final remaining session (B) out of "Group 1" -> dissolves "Group 1" cleanly!
+    let (_, rects5) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rail_rect = find_rect(&rects5, "left_rail").ok_or("missing left_rail")?;
+    let rect_b5 = find_rect(&rects5, &format!("session_tile_{id_b}")).ok_or("missing tile B5")?;
+    let root_drop_y2 = rect_b5.y + rect_b5.height + 60.0;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: rect_b5.x + 60.0,
+                y: rect_b5.y + 30.0,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove {
+                x: rail_rect.x + 80.0,
+                y: root_drop_y2,
+            },
+            InjectEvent::PointerUp {
+                x: rail_rect.x + 80.0,
+                y: root_drop_y2,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(
+        shell.left_rail().folders().is_empty(),
+        "dragging the last session out of a folder must auto-dissolve the empty folder"
+    );
+    assert!(shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .all(|s| s.folder_id().is_none()));
+    Ok(())
+}
