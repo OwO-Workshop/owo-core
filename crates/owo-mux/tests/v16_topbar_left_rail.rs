@@ -6,18 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use owo_ctl::LayoutRect;
-use owo_mux::DisplayMode;
-use owo_mux::atlas_cache::{AtlasSpriteSheet, decode_png_rgba};
+use owo_mux::atlas_cache::{decode_png_rgba, AtlasSpriteSheet};
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::{
-    KEYBAR_KEY_COUNT, KEYBAR_SPECS, LeftRailState, SessionLinkState, SessionStatus,
+    LeftRailState, SessionLinkState, SessionStatus, KEYBAR_KEY_COUNT, KEYBAR_SPECS,
 };
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{
-    ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite,
-};
+use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite};
 use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary, TopBarState};
+use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -110,7 +108,15 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         DisplayMode::Fun,
     );
     let mut fun_hits = Vec::new();
-    top_bar.append_top_bar_scene(0.0, 0.0, 1024.0, 46.0, &fun_theme, &mut fun_scene, &mut fun_hits);
+    top_bar.append_top_bar_scene(
+        0.0,
+        0.0,
+        1024.0,
+        46.0,
+        &fun_theme,
+        &mut fun_scene,
+        &mut fun_hits,
+    );
 
     let bar_quad = fun_scene
         .quads
@@ -131,23 +137,27 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         "top_bar_palette_next",
     ] {
         let r = find_hit(&fun_hits, hit_id).ok_or_else(|| format!("missing hit rect {hit_id}"))?;
-        assert!((r.height - 26.0).abs() < f64::EPSILON, "{hit_id} must be 26px tall");
+        assert!(
+            (r.height - 26.0).abs() < f64::EPSILON,
+            "{hit_id} must be 26px tall"
+        );
     }
     let prev_rect = find_hit(&fun_hits, "top_bar_palette_prev").ok_or("missing prev")?;
     let next_rect = find_hit(&fun_hits, "top_bar_palette_next").ok_or("missing next")?;
     assert!((prev_rect.width - 24.0).abs() < f64::EPSILON);
     assert!((next_rect.width - 24.0).abs() < f64::EPSILON);
 
-    assert!(fun_scene.texts.iter().any(|t| t.text == "OwO MUX" && t.bold));
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "OwO MUX" && t.bold));
     assert!(fun_scene.texts.iter().any(|t| t.text == "Auth"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "5/5"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "✓"));
-    assert!(
-        fun_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("Ancient Temple") && t.text.contains("(1/10)"))
-    );
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Ancient Temple") && t.text.contains("(1/10)")));
 
     let fun_frame = target.render_frame(&fun_scene)?;
     let _ = save_and_roundtrip_png("topbar_fun", &fun_frame)?;
@@ -163,14 +173,18 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         2.0,
         |c| c != fun_theme.tokens.panel_2 && c != fun_theme.tokens.accent,
     );
-    assert!(brand_glyph_px > 20, "expected rendered 0xProto OwO MUX pixels, got {brand_glyph_px}");
+    assert!(
+        brand_glyph_px > 20,
+        "expected rendered 0xProto OwO MUX pixels, got {brand_glyph_px}"
+    );
 
     let shadow_px = count_matching_pixels(&fun_frame, 10.0, 47.0, 100.0, 3.0, 2.0, |c| {
-        c.r < fun_theme.tokens.bg.r
-            || c.g < fun_theme.tokens.bg.g
-            || c.b < fun_theme.tokens.bg.b
+        c.r < fun_theme.tokens.bg.r || c.g < fun_theme.tokens.bg.g || c.b < fun_theme.tokens.bg.b
     });
-    assert!(shadow_px > 50, "expected Fun top bar 4px drop shadow, got {shadow_px}");
+    assert!(
+        shadow_px > 50,
+        "expected Fun top bar 4px drop shadow, got {shadow_px}"
+    );
 
     // Test Expiring & NeedsLogin shapes/readouts and Boring mode (1px border).
     if let Some(p) = top_bar.auth_providers.first_mut() {
@@ -203,12 +217,10 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!((boring_bar.border_width - 1.0).abs() < f64::EPSILON);
     assert!(boring_scene.texts.iter().any(|t| t.text == "×"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "4/5"));
-    assert!(
-        boring_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("Slate Dark") && !t.text.contains("/10)"))
-    );
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Slate Dark") && !t.text.contains("/10)")));
 
     let boring_frame = target.render_frame(&boring_scene)?;
     let _ = save_and_roundtrip_png("topbar_boring", &boring_frame)?;
@@ -219,17 +231,50 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         assert_eq!(fh.id, bh.id);
         assert!((fh.x - bh.x).abs() < f64::EPSILON, "{} x mismatch", fh.id);
         assert!((fh.y - bh.y).abs() < f64::EPSILON, "{} y mismatch", fh.id);
-        assert!((fh.width - bh.width).abs() < f64::EPSILON, "{} width mismatch", fh.id);
-        assert!((fh.height - bh.height).abs() < f64::EPSILON, "{} height mismatch", fh.id);
+        assert!(
+            (fh.width - bh.width).abs() < f64::EPSILON,
+            "{} width mismatch",
+            fh.id
+        );
+        assert!(
+            (fh.height - bh.height).abs() < f64::EPSILON,
+            "{} height mismatch",
+            fh.id
+        );
     }
 
     // Narrow/short top bar stays strictly within bounds.
-    let mut narrow_scene = RenderScene::new(360, 40, 1.0, fun_theme.tokens.bg, "pixel-biome", DisplayMode::Fun);
+    let mut narrow_scene = RenderScene::new(
+        360,
+        40,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
     let mut narrow_hits = Vec::new();
-    top_bar.append_top_bar_scene(20.0, 10.0, 320.0, 22.0, &fun_theme, &mut narrow_scene, &mut narrow_hits);
+    top_bar.append_top_bar_scene(
+        20.0,
+        10.0,
+        320.0,
+        22.0,
+        &fun_theme,
+        &mut narrow_scene,
+        &mut narrow_hits,
+    );
     for hr in &narrow_hits {
-        assert!(hr.x >= 20.0 && hr.x + hr.width <= 340.0 + f64::EPSILON, "{} x overflow: {:?}", hr.id, hr);
-        assert!(hr.y >= 10.0 && hr.y + hr.height <= 32.0 + f64::EPSILON, "{} y overflow: {:?}", hr.id, hr);
+        assert!(
+            hr.x >= 20.0 && hr.x + hr.width <= 340.0 + f64::EPSILON,
+            "{} x overflow: {:?}",
+            hr.id,
+            hr
+        );
+        assert!(
+            hr.y >= 10.0 && hr.y + hr.height <= 32.0 + f64::EPSILON,
+            "{} y overflow: {:?}",
+            hr.id,
+            hr
+        );
     }
 
     // Backward-compatible build_quads preserves border & shadow enrichment.
@@ -279,7 +324,15 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         DisplayMode::Fun,
     );
     let mut auth_hits = Vec::new();
-    top_bar.append_popover_scene(0.0, 46.0, 900.0, 600.0, &fun_theme, &mut auth_scene, &mut auth_hits);
+    top_bar.append_popover_scene(
+        0.0,
+        46.0,
+        900.0,
+        600.0,
+        &fun_theme,
+        &mut auth_scene,
+        &mut auth_hits,
+    );
 
     let pop_quad = auth_scene
         .quads
@@ -295,37 +348,33 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .iter()
         .filter(|r| r.id.starts_with("auth_tab_"))
         .collect();
-    assert_eq!(tab_hits.len(), 7, "all 7 configured providers must render, not capped at 5");
+    assert_eq!(
+        tab_hits.len(),
+        7,
+        "all 7 configured providers must render, not capped at 5"
+    );
     assert!(find_hit(&auth_hits, "auth_tab_tailscale").is_some());
     assert!(find_hit(&auth_hits, "auth_tab_openai").is_some());
 
-    assert!(
-        auth_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("FLEET AUTH · 6/7 FRESH"))
-    );
-    assert!(auth_scene.texts.iter().any(|t| t.text.contains("TIER 2 HANDOFF")));
+    assert!(auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("FLEET AUTH · 6/7 FRESH")));
+    assert!(auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("TIER 2 HANDOFF")));
     assert!(auth_scene.texts.iter().any(|t| t.text == "ACTIVE"));
     assert!(auth_scene.texts.iter().any(|t| t.text == "PREP HANDOFF"));
-    assert!(
-        auth_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("session: mux-dev"))
-    );
-    assert!(
-        auth_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("tier: 2"))
-    );
-    assert!(
-        auth_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("x-owo-secret-ref://claude/team-pro"))
-    );
+    assert!(auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("session: mux-dev")));
+    assert!(auth_scene.texts.iter().any(|t| t.text.contains("tier: 2")));
+    assert!(auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("x-owo-secret-ref://claude/team-pro")));
     assert!(find_hit(&auth_hits, "auth_handoff_cancel").is_some());
     assert!(find_hit(&auth_hits, "auth_handoff_confirm").is_some());
     assert!(find_hit(&auth_hits, "auth_action_relogin").is_some());
@@ -343,7 +392,10 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         2.0,
         |c| c == fun_theme.tokens.text || c == fun_theme.tokens.accent,
     );
-    assert!(pop_text_px > 100, "auth popover must render crisp 0xProto text");
+    assert!(
+        pop_text_px > 100,
+        "auth popover must render crisp 0xProto text"
+    );
 
     // Now test Biome popover (280px wide, 2-col grid, BIOMES (10)).
     top_bar.toggle_palette_popover();
@@ -417,9 +469,24 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
 
     // Offset & tight viewport clamping for popovers (non-zero x/y, short 180px height).
     top_bar.toggle_auth_popover();
-    let mut tight_pop_scene = RenderScene::new(320, 260, 1.0, fun_theme.tokens.bg, "pixel-biome", DisplayMode::Fun);
+    let mut tight_pop_scene = RenderScene::new(
+        320,
+        260,
+        1.0,
+        fun_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
     let mut tight_pop_hits = Vec::new();
-    top_bar.append_popover_scene(40.0, 50.0, 240.0, 180.0, &fun_theme, &mut tight_pop_scene, &mut tight_pop_hits);
+    top_bar.append_popover_scene(
+        40.0,
+        50.0,
+        240.0,
+        180.0,
+        &fun_theme,
+        &mut tight_pop_scene,
+        &mut tight_pop_hits,
+    );
     let tight_pop = tight_pop_scene
         .quads
         .iter()
@@ -433,7 +500,11 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     let foot_btn = find_hit(&tight_pop_hits, "auth_action_relogin").ok_or("missing footer btn")?;
     for hr in &tight_pop_hits {
         if !hr.id.starts_with("auth_action_") {
-            assert!(hr.y + hr.height <= foot_btn.y, "popover item {} overlaps footer", hr.id);
+            assert!(
+                hr.y + hr.height <= foot_btn.y,
+                "popover item {} overlaps footer",
+                hr.id
+            );
         }
     }
 
@@ -537,7 +608,10 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         .ok_or("missing active bar")?;
     assert!((active_bar.width - 3.0).abs() < f64::EPSILON);
 
-    assert!(fun_scene.texts.iter().any(|t| t.text == "mbp · owo-core-v2"));
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "mbp · owo-core-v2"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "mini · owo-spec"));
 
     // 4x2 Keybar: 8 keycaps, 24px tall, 1.5px border, cmd_held accent border, twin 3x2 pips on K/N/M.
@@ -577,9 +651,14 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         40.0,
         40.0,
         2.0,
-        |c| c != fun_theme.tokens.bg && c != fun_theme.tokens.panel && c != fun_theme.tokens.panel_2,
+        |c| {
+            c != fun_theme.tokens.bg && c != fun_theme.tokens.panel && c != fun_theme.tokens.panel_2
+        },
     );
-    assert!(sprite_px > 100, "expected real PNG-32 buddy pixels in habitat, got {sprite_px}");
+    assert!(
+        sprite_px > 100,
+        "expected real PNG-32 buddy pixels in habitat, got {sprite_px}"
+    );
 
     // 2. Boring mode (slate-dark, buddy_installed = false): zero sprites, WORKSPACE STATUS, monograms.
     let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
@@ -612,17 +691,24 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         boring_scene.sprites.is_empty(),
         "Boring / uninstalled buddy gate must emit zero SceneSprites"
     );
-    assert!(boring_scene.texts.iter().any(|t| t.text == "WORKSPACE STATUS"));
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "WORKSPACE STATUS"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "Host: local"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "Mode: slate-dark"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "owod: 0.0% idle"));
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Mode: slate-dark"));
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "owod: 0.0% idle"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "buddyd: 0 MB"));
-    assert!(
-        boring_scene
-            .texts
-            .iter()
-            .any(|t| t.text == "owo-buddy: uninstalled")
-    );
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "owo-buddy: uninstalled"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "rev #42"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "CLA"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "AGY"));
@@ -710,7 +796,14 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
     assert!(invalid_hits.is_empty());
 
     // Narrow/short left rail produces strictly positive widths and keeps keybar inside height.
-    let mut tight_rail_scene = RenderScene::new(140, 200, 1.0, boring_theme.tokens.bg, "clean-studio", DisplayMode::Boring);
+    let mut tight_rail_scene = RenderScene::new(
+        140,
+        200,
+        1.0,
+        boring_theme.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
     let mut tight_rail_hits = Vec::new();
     rail.append_left_rail_scene(
         0.0,

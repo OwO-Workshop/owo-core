@@ -10,10 +10,10 @@ use std::sync::LazyLock;
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
-use crate::DisplayMode;
 use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::DisplayMode;
 
 static BUILTIN_REGISTRY: LazyLock<PaletteRegistry> = LazyLock::new(PaletteRegistry::new);
 
@@ -341,9 +341,17 @@ impl TopBarState {
         };
 
         vec![
-            SceneQuad::new("top_bar", "chrome", 0.0, 0.0, width, TOP_BAR_HEIGHT, t.panel)
-                .with_border(t.border, border_w)
-                .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
+            SceneQuad::new(
+                "top_bar",
+                "chrome",
+                0.0,
+                0.0,
+                width,
+                TOP_BAR_HEIGHT,
+                t.panel,
+            )
+            .with_border(t.border, border_w)
+            .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
             SceneQuad::new(
                 "top_bar_border",
                 "decoration",
@@ -504,9 +512,17 @@ impl TopBarState {
             let pop_x = 124.0_f64.min((width - pop_w - 12.0).max(12.0));
             let pop_y = TOP_BAR_HEIGHT + 6.0;
             quads.push(
-                SceneQuad::new("auth_popover", "popover", pop_x, pop_y, pop_w, pop_h, t.panel)
-                    .with_border(t.border_hi, 2.0)
-                    .with_shadow(6.0, 6.0, shadow_alpha),
+                SceneQuad::new(
+                    "auth_popover",
+                    "popover",
+                    pop_x,
+                    pop_y,
+                    pop_w,
+                    pop_h,
+                    t.panel,
+                )
+                .with_border(t.border_hi, 2.0)
+                .with_shadow(6.0, 6.0, shadow_alpha),
             );
             quads.push(SceneQuad::new(
                 "auth_popover_hdr",
@@ -1020,7 +1036,8 @@ impl TopBarState {
         let tab_rows = providers.len().div_ceil(tabs_per_row).max(1);
         let tabs_h = (tab_rows as f64) * 24.0 + ((tab_rows.saturating_sub(1)) as f64) * 4.0;
         let profiles_count = active_prov.map_or(0, |p| p.profiles.len());
-        let profiles_h = (profiles_count as f64) * 26.0 + ((profiles_count.saturating_sub(1)) as f64) * 4.0;
+        let profiles_h =
+            (profiles_count as f64) * 26.0 + ((profiles_count.saturating_sub(1)) as f64) * 4.0;
         let pending = active_prov.and_then(|p| {
             self.pending_handoff
                 .as_ref()
@@ -1037,7 +1054,11 @@ impl TopBarState {
             + 16.0
             + 8.0
             + profiles_h
-            + if pending.is_some() { 8.0 + handoff_h } else { 0.0 }
+            + if pending.is_some() {
+                8.0 + handoff_h
+            } else {
+                0.0
+            }
             + 10.0
             + 30.0
             + 10.0)
@@ -1054,9 +1075,17 @@ impl TopBarState {
         let body_limit_y = foot_y - 6.0;
 
         scene.push_quad(
-            SceneQuad::new("auth_popover", "popover", pop_x, pop_y, pop_w, pop_h, t.panel)
-                .with_border(t.border_hi, 2.0)
-                .with_shadow(6.0, 6.0, shadow_alpha),
+            SceneQuad::new(
+                "auth_popover",
+                "popover",
+                pop_x,
+                pop_y,
+                pop_w,
+                pop_h,
+                t.panel,
+            )
+            .with_border(t.border_hi, 2.0)
+            .with_shadow(6.0, 6.0, shadow_alpha),
         );
 
         let mut cy = pop_y + 10.0;
@@ -1078,8 +1107,16 @@ impl TopBarState {
             TextAlign::Left,
         );
         scene.push_quad(
-            SceneQuad::new("auth_popover_shortcut", "decoration", lx + inner_w - 34.0, cy, 34.0, 18.0, t.panel_2)
-                .with_border(t.border, 1.0),
+            SceneQuad::new(
+                "auth_popover_shortcut",
+                "decoration",
+                lx + inner_w - 34.0,
+                cy,
+                34.0,
+                18.0,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0),
         );
         push_text(
             scene,

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign};
-use crate::{DisplayMode, resolve_display_mode};
+use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
 pub const KEYBAR_COLS: usize = 4;
@@ -688,9 +688,17 @@ impl LeftRailState {
         let keybar_y = (top_y + content_h - keybar_h - 8.0).max(top_y + STATUS_STRIP_HEIGHT + 8.0);
 
         let mut quads = vec![
-            SceneQuad::new("left_rail", "chrome", 0.0, top_y, left_w, content_h, t.panel)
-                .with_border(t.border, frame_border)
-                .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
+            SceneQuad::new(
+                "left_rail",
+                "chrome",
+                0.0,
+                top_y,
+                left_w,
+                content_h,
+                t.panel,
+            )
+            .with_border(t.border, frame_border)
+            .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
             SceneQuad::new(
                 "left_rail_border",
                 "decoration",
@@ -935,13 +943,7 @@ impl LeftRailState {
         // Consolidated 4x2 Keybar
         quads.push(
             SceneQuad::new(
-                "keybar",
-                "keybar",
-                pad_x,
-                keybar_y,
-                inner_w,
-                keybar_h,
-                t.chrome,
+                "keybar", "keybar", pad_x, keybar_y, inner_w, keybar_h, t.chrome,
             )
             .with_border(t.border, 1.0),
         );
@@ -1109,14 +1111,7 @@ impl LeftRailState {
         );
 
         self.append_keybar(
-            stage_x,
-            keybar_y,
-            inner_w,
-            keybar_h,
-            theme,
-            cmd_held,
-            scene,
-            hit_rects,
+            stage_x, keybar_y, inner_w, keybar_h, theme, cmd_held, scene, hit_rects,
         );
     }
 
@@ -1190,8 +1185,16 @@ impl LeftRailState {
         // Left & right 32x40 prop accent markers
         let prop_y = sy + sh - 16.0 - 40.0;
         scene.push_quad(
-            SceneQuad::new("habitat_prop_left", "decoration", sx + 8.0, prop_y, 32.0, 40.0, t.panel)
-                .with_border(t.border, 1.0),
+            SceneQuad::new(
+                "habitat_prop_left",
+                "decoration",
+                sx + 8.0,
+                prop_y,
+                32.0,
+                40.0,
+                t.panel,
+            )
+            .with_border(t.border, 1.0),
         );
         scene.push_quad(SceneQuad::new(
             "habitat_prop_left_accent",
@@ -1439,13 +1442,29 @@ impl LeftRailState {
             } else {
                 inner_w
             };
-            push_hit(hit_rects, hdr_id, "folder_header", lx, cursor_y, hdr_hit_w, folder_hdr_h);
+            push_hit(
+                hit_rects,
+                hdr_id,
+                "folder_header",
+                lx,
+                cursor_y,
+                hdr_hit_w,
+                folder_hdr_h,
+            );
             if can_delete_folder {
                 let del_id = format!("folder_delete_{}", folder.name);
                 let del_x = lx + inner_w - 20.0;
                 scene.push_quad(
-                    SceneQuad::new(&del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0, t.panel_2)
-                        .with_border(t.border, 1.0),
+                    SceneQuad::new(
+                        &del_id,
+                        "folder_delete",
+                        del_x,
+                        cursor_y + 4.0,
+                        16.0,
+                        16.0,
+                        t.panel_2,
+                    )
+                    .with_border(t.border, 1.0),
                 );
                 push_text(
                     scene,
@@ -1460,7 +1479,15 @@ impl LeftRailState {
                     t.muted,
                     TextAlign::Center,
                 );
-                push_hit(hit_rects, del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0);
+                push_hit(
+                    hit_rects,
+                    del_id,
+                    "folder_delete",
+                    del_x,
+                    cursor_y + 4.0,
+                    16.0,
+                    16.0,
+                );
             }
 
             cursor_y += folder_hdr_h + 6.0;
@@ -1644,8 +1671,16 @@ impl LeftRailState {
                 let close_x = lx + inner_w - 28.0;
                 let close_y = cursor_y + 20.0;
                 scene.push_quad(
-                    SceneQuad::new(&close_id, "session_close", close_x, close_y, 22.0, 22.0, t.panel)
-                        .with_border(t.border, 1.0),
+                    SceneQuad::new(
+                        &close_id,
+                        "session_close",
+                        close_x,
+                        close_y,
+                        22.0,
+                        22.0,
+                        t.panel,
+                    )
+                    .with_border(t.border, 1.0),
                 );
                 push_text(
                     scene,
@@ -1669,7 +1704,15 @@ impl LeftRailState {
                     inner_w - 30.0,
                     SESSION_TILE_HEIGHT,
                 );
-                push_hit(hit_rects, close_id, "session_close", close_x, close_y, 22.0, 22.0);
+                push_hit(
+                    hit_rects,
+                    close_id,
+                    "session_close",
+                    close_x,
+                    close_y,
+                    22.0,
+                    22.0,
+                );
 
                 cursor_y += SESSION_TILE_HEIGHT + 7.0;
             }
@@ -1693,8 +1736,10 @@ impl LeftRailState {
     ) {
         let t = &theme.tokens;
         scene.push_quad(
-            SceneQuad::new("keybar", "keybar", kx_base, ky_base, inner_w, keybar_h, t.chrome)
-                .with_border(t.border, 1.0),
+            SceneQuad::new(
+                "keybar", "keybar", kx_base, ky_base, inner_w, keybar_h, t.chrome,
+            )
+            .with_border(t.border, 1.0),
         );
 
         let cell_w = ((inner_w - 12.0 - KEYCAP_GAP * (KEYBAR_COLS as f64 - 1.0))
@@ -1764,7 +1809,15 @@ impl LeftRailState {
                     pip_color,
                 ));
             }
-            push_hit(hit_rects, spec.rect_id, "keycap", kx, ky, cell_w, KEYCAP_HEIGHT);
+            push_hit(
+                hit_rects,
+                spec.rect_id,
+                "keycap",
+                kx,
+                ky,
+                cell_w,
+                KEYCAP_HEIGHT,
+            );
         }
     }
 }
