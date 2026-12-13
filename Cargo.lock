@@ -95,6 +95,7 @@ name = "owo-cli"
 version = "2.0.0"
 dependencies = [
  "owo-ctl",
+ "owo-ssh-bridge",
  "serde_json",
 ]
 
@@ -150,6 +151,16 @@ dependencies = [
  "owo-ctl",
  "owod",
  "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "owo-ssh-bridge"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "owo-ctl",
  "serde",
  "serde_json",
 ]
