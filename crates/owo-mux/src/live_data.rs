@@ -1509,26 +1509,28 @@ pub fn map_auth_list_to_providers(
     out
 }
 
-/// Maps an `owo-speak` `speak.dictation_list` JSON result into [`DictationEntry`] records.
+/// Minimum timestamp (2001-09-09 UTC) treated as Unix epoch milliseconds rather than
+/// monotonic uptime (`CLOCK_UPTIME_RAW` ms emitted by `owo-speak`).
+const MIN_UNIX_EPOCH_MS: u64 = 1_000_000_000_000;
+
+/// Maps an `owo-speak` `speak.dictation_list` JSON result into [`DictationEntry`] records,
+/// ordered newest-first when numeric timestamps are present.
 #[must_use]
 pub fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Vec<DictationEntry> {
-    let Some(items) = result
-        .get("dictations")
-        .or_else(|| result.get("items"))
-        .or_else(|| result.get("entries"))
-        .and_then(Value::as_array)
+    let Some(items) = ["dictations", "records", "items", "entries"]
+        .into_iter()
+        .find_map(|key| result.get(key).and_then(Value::as_array))
     else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(items.len());
+    let mut out: Vec<(Option<u64>, DictationEntry)> = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let text = obj
-            .get("text")
-            .or_else(|| obj.get("transcript"))
-            .and_then(Value::as_str)
+        let text = ["text", "transcript"]
+            .into_iter()
+            .find_map(|key| obj.get(key).and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let Some(text) = text else {
@@ -1538,18 +1540,24 @@ pub fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Ve
             .get("id")
             .and_then(Value::as_str)
             .map_or_else(|| format!("dict-{}", idx + 1), ToOwned::to_owned);
+        let created_ts_ms = ["created_at_unix_ms", "created_at_ms", "ts_ms"]
+            .into_iter()
+            .find_map(|key| obj.get(key).and_then(Value::as_u64));
         let time_label = obj
             .get("time_label")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| {
-                obj.get("created_at_unix_ms")
-                    .or_else(|| obj.get("ts_ms"))
-                    .and_then(Value::as_u64)
-                    .map(|ts| {
+                created_ts_ms.map(|ts| {
+                    if (now_unix_ms >= MIN_UNIX_EPOCH_MS) != (ts >= MIN_UNIX_EPOCH_MS) {
+                        "recent".to_owned()
+                    } else {
                         let age_secs = now_unix_ms.saturating_sub(ts) / 1_000;
                         format_relative_age(age_secs)
-                    })
+                    }
+                })
             })
             .unwrap_or_else(|| "just now".to_owned());
         let duration_label = obj
@@ -1568,14 +1576,20 @@ pub fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Ve
                     .map(|s| format!("{s:.1}s"))
             })
             .unwrap_or_else(|| "—".to_owned());
-        out.push(DictationEntry {
-            id,
-            time_label,
-            duration_label,
-            text: text.to_owned(),
-        });
+        out.push((
+            created_ts_ms,
+            DictationEntry {
+                id,
+                time_label,
+                duration_label,
+                text: text.to_owned(),
+            },
+        ));
     }
-    out
+    // `OwoeVault.listRecords` sorts ascending by `created_at_ms`; order newest-first stably so
+    // the most recent dictations lead under `N RECENT` while untimestamped items keep input order.
+    out.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    out.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// Parses an `owo-ptyd` `session_list` JSON result into live [`LivePtySessionMeta`] entries for
