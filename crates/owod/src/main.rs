@@ -1,11 +1,11 @@
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 
 use owo_ctl::{
-    CtlUnixListener, DEBUG_METRICS_ENABLED, HubDrainingReason, LogLevel, LoggerConfig,
-    MetricSample, OwoLogger, PeerAuthPolicy, resolve_socket_path,
+    resolve_socket_path, set_fd_cloexec, CtlUnixListener, HubDrainingReason, LogLevel,
+    LoggerConfig, MetricSample, OwoLogger, PeerAuthPolicy, DEBUG_METRICS_ENABLED,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,16 @@ use serde::{Deserialize, Serialize};
 pub const KERNEL_PRIMITIVES: [&str; 5] = owod::hub::KERNEL_PRIMITIVES;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = *b"S";
+        // SAFETY: `write(2)` on a non-blocking self-pipe is POSIX async-signal-safe.
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1) };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,10 +41,7 @@ pub fn health_report() -> HealthReport {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         protocol_version: owo_ctl::PROTOCOL_VERSION.to_string(),
         status: "ok".to_owned(),
-        primitives: KERNEL_PRIMITIVES
-            .iter()
-            .map(|p| (*p).to_owned())
-            .collect(),
+        primitives: KERNEL_PRIMITIVES.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
 
@@ -111,9 +115,54 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     }
 }
 
-fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only performs a single lock-free `AtomicBool::store`,
-    // which is async-signal-safe.
+fn create_wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `fds` is a writable 2-element array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "create signal wakeup pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: Both descriptors are freshly opened by `pipe(2)`.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: Distinct second descriptor opened by `pipe(2)`.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        set_fd_cloexec(fd).map_err(|err| format!("set FD_CLOEXEC on wakeup pipe: {err}"))?;
+        // SAFETY: `F_GETFL` / `F_SETFL` sets `O_NONBLOCK` on the newly opened pipe FD.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(format!(
+                "set O_NONBLOCK on wakeup pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok((read_fd, Arc::new(write_fd)))
+}
+
+fn wake_pipe_notify(write_fd: RawFd, tag: u8) {
+    let byte = [tag];
+    // SAFETY: `write_fd` is a valid non-blocking pipe write descriptor.
+    let _ = unsafe { libc::write(write_fd, byte.as_ptr().cast::<libc::c_void>(), 1) };
+}
+
+fn drain_wake_pipe(read_fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `buf` is a 64-byte stack buffer; `read_fd` is non-blocking.
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn install_signal_handlers(wake_write_fd: RawFd) {
+    SIGNAL_WAKE_FD.store(wake_write_fd, Ordering::Release);
+    // SAFETY: `handle_termination_signal` performs only an `AtomicBool::store`, `AtomicI32::load`,
+    // and a single non-blocking `write(2)`, all of which are async-signal-safe.
     unsafe {
         let _ = libc::signal(
             libc::SIGTERM,
@@ -123,6 +172,15 @@ fn install_signal_handlers() {
             libc::SIGINT,
             handle_termination_signal as *const () as libc::sighandler_t,
         );
+    }
+}
+
+fn clear_signal_wake_fd() {
+    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    // SAFETY: Restoring default signal handlers before closing the self-pipe is safe.
+    unsafe {
+        let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
     }
 }
 
@@ -180,13 +238,18 @@ fn run_serve(
     let mut server = HubServer::start_with_listener(listener, hub)
         .map_err(|err| format!("start owod server: {err}"))?;
 
+    let (wake_read, wake_write) = create_wake_pipe()?;
+
     // On debug builds (or `--features owo-ctl/debug-metrics`), mirror debug timings into
     // `owo-log.db` via a bounded non-blocking channel so `log.query` and `log.subscribe` can
-    // inspect timings live without ever re-entering `hub.lock()`.
+    // inspect timings live without ever re-entering `hub.lock()` or polling while idle.
     let metrics_rx = if DEBUG_METRICS_ENABLED {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MetricSample>(256);
+        let metrics_wake = Arc::clone(&wake_write);
         owo_ctl::metrics::install_sink_fn(move |sample| {
-            let _ = tx.try_send(sample.clone());
+            if tx.try_send(sample.clone()).is_ok() {
+                wake_pipe_notify(metrics_wake.as_raw_fd(), b'M');
+            }
         });
         Some(rx)
     } else {
@@ -194,7 +257,7 @@ fn run_serve(
     };
 
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_signal_handlers();
+    install_signal_handlers(wake_write.as_raw_fd());
 
     let hub_handle = server.hub_handle();
     while !STOP_REQUESTED.load(Ordering::Acquire) {
@@ -207,19 +270,41 @@ fn run_serve(
                 }
             }
             if !batch.is_empty() {
+                let mut has_log_subs = false;
                 if let Ok(mut guard) = hub_handle.lock() {
                     for sample in &batch {
                         let _ = guard.record_metric_to_log_store(sample);
                     }
+                    has_log_subs = guard.has_log_subscribers();
                 }
+                // Avoid recursive wakeups from the flush span itself while still waking live
+                // `log.subscribe` clients promptly for real metrics.
+                if has_log_subs && batch.iter().any(|s| s.name != "hub.flush_subscriptions") {
+                    server.wake();
+                }
+                continue;
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+
+        // Sleep indefinitely (`timeout = -1`) until SIGTERM/SIGINT or debug metrics arrive.
+        let mut pfd = libc::pollfd {
+            fd: wake_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 valid `pollfd` struct; blocks with zero idle CPU.
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc > 0 {
+            drain_wake_pipe(wake_read.as_raw_fd());
+        }
     }
 
     if metrics_rx.is_some() {
         owo_ctl::metrics::clear_sink();
     }
+    clear_signal_wake_fd();
+    drop(wake_write);
+    drop(wake_read);
 
     let _ = server.drain_and_stop(
         env!("CARGO_PKG_VERSION").to_owned(),
@@ -287,14 +372,12 @@ mod tests {
             Ok(CliCommand::Health)
         );
         assert!(parse_args(["owod".into(), "--bogus".into()]).is_err());
-        assert!(
-            parse_args([
-                "owod".into(),
-                "serve".into(),
-                "--launchd-fd".into(),
-                "1".into()
-            ])
-            .is_err()
-        );
+        assert!(parse_args([
+            "owod".into(),
+            "serve".into(),
+            "--launchd-fd".into(),
+            "1".into()
+        ])
+        .is_err());
     }
 }
