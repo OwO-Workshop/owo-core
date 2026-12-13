@@ -1,0 +1,24 @@
+[package]
+name = "owo-ssh-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Signed Zone B2 stdio peer-OwO bridge with Team-ID/audit_token_t auth, inband credit flow control, and hop_count<=1 loop prevention"
+publish = false
+
+[lib]
+name = "owo_ssh_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "owo-ssh-bridge"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+owo-ctl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

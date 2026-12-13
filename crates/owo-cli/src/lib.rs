@@ -9,7 +9,9 @@
 //! - [`lifecycle`]: atomic `owo update --from-dir` (`<= 5s` health check + auto-rollback) and
 //!   offline `owo rollback` via direct SQLite header `[60..64]` inspection.
 //! - [`doctor_backup`]: `owo doctor [--fix]` and manifest-driven `owo backup` / `owo restore`.
+//! - [`bridge_cmd`]: signed Zone B2 `owo bridge-stdio` entrypoint for `ssh <host> owo bridge-stdio`.
 
+pub mod bridge_cmd;
 pub mod capture;
 pub mod daemon_cmd;
 pub mod doctor_backup;
@@ -26,16 +28,23 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::{CtlError, is_valid_service_id};
-use serde_json::{Map, Value, json};
+use owo_ctl::{is_valid_service_id, CtlError};
+use serde_json::{json, Map, Value};
 
 use crate::capture::{execute_capture, parse_capture_options};
-use crate::mcp::{McpServer, is_third_party_plugin};
-use crate::rpc_client::{RpcClient, RpcError, parse_cli_arguments, validate_plugin_id};
+use crate::mcp::{is_third_party_plugin, McpServer};
+use crate::rpc_client::{parse_cli_arguments, validate_plugin_id, RpcClient, RpcError};
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
 pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
-    "daemon", "doctor", "update", "rollback", "backup", "restore", "mcp",
+    "daemon",
+    "doctor",
+    "update",
+    "rollback",
+    "backup",
+    "restore",
+    "mcp",
+    "bridge-stdio",
 ];
 
 /// Platform `O_NOFOLLOW` flag for symlink-safe opens without a direct `libc` dependency.
@@ -43,7 +52,10 @@ pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
 pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 pub(crate) const O_NOFOLLOW: i32 = 0x10000;
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
 pub(crate) const O_NOFOLLOW: i32 = 0x20000;
 
 /// Platform `ELOOP` errno indicating `O_NOFOLLOW` encountered a symbolic link.
@@ -210,7 +222,8 @@ Usage:
                                         Offline release + SQLite header [60..64] rollback
   owo doctor [--fix]                    Validate and repair ~/.owo/ layout, perms, sockets & manifests
   owo backup [--out <dir>]              Back up component SQLite DBs declared in storage.sqlite_dbs[]
-  owo restore --from <dir>              Restore component SQLite DBs safely with 0600 perms";
+  owo restore --from <dir>              Restore component SQLite DBs safely with 0600 perms
+  owo bridge-stdio [options]            Run signed stdio peer-OwO bridge (`ssh <host> owo bridge-stdio`)";
 
 fn run_capture_cmd<W: Write>(
     target: &str,
@@ -328,6 +341,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
         "doctor" => doctor_backup::run_doctor_cli(args, stdout),
         "backup" => doctor_backup::run_backup_cli(args, stdout),
         "restore" => doctor_backup::run_restore_cli(args, stdout),
+        "bridge-stdio" => bridge_cmd::run_bridge_stdio_with_io(args, stdout),
         other => Err(RpcError::InvalidArgument(format!(
             "unsupported local bootstrap command '{other}'"
         ))),
@@ -382,7 +396,9 @@ pub(crate) fn now_unix_ms() -> u64 {
 pub(crate) fn reject_traversal(path: &Path, label: &str) -> Result<(), RpcError> {
     let raw = path.as_os_str().as_bytes();
     if raw.is_empty() {
-        return Err(RpcError::InvalidArgument(format!("{label} must not be empty")));
+        return Err(RpcError::InvalidArgument(format!(
+            "{label} must not be empty"
+        )));
     }
     if raw.iter().any(|&b| b == 0 || b < 0x20) {
         return Err(RpcError::InvalidArgument(format!(
@@ -472,7 +488,10 @@ pub(crate) fn check_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, Rpc
 }
 
 /// Ensures no existing intermediate component from `root` down to `target` is a symlink.
-pub(crate) fn check_no_symlink_components_under(root: &Path, target: &Path) -> Result<(), RpcError> {
+pub(crate) fn check_no_symlink_components_under(
+    root: &Path,
+    target: &Path,
+) -> Result<(), RpcError> {
     let rel = target.strip_prefix(root).map_err(|_| {
         RpcError::InvalidArgument(format!(
             "path '{}' escapes root '{}'",
@@ -544,7 +563,10 @@ pub(crate) fn read_json_object_bounded(
         )));
     }
     let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
-        RpcError::InvalidArgument(format!("invalid JSON in {label} '{}': {err}", path.display()))
+        RpcError::InvalidArgument(format!(
+            "invalid JSON in {label} '{}': {err}",
+            path.display()
+        ))
     })?;
     match parsed {
         Value::Object(map) => Ok(map),
@@ -657,7 +679,8 @@ pub(crate) fn harden_regular_file_0600(path: &Path) -> Result<(), RpcError> {
 
 /// Returns `true` when `socket_path` exists (non-symlink) and accepts a Unix stream connection.
 pub(crate) fn is_socket_actively_listening(socket_path: &Path) -> bool {
-    matches!(check_not_symlink(socket_path), Ok(Some(_))) && UnixStream::connect(socket_path).is_ok()
+    matches!(check_not_symlink(socket_path), Ok(Some(_)))
+        && UnixStream::connect(socket_path).is_ok()
 }
 
 pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -824,8 +847,12 @@ pub(crate) fn copy_atomic_0600(
         tag,
         enforce_parent_0700,
         |writer| {
-            io::copy(&mut reader, writer)
-                .map_err(|err| io_err(format!("copy '{}' -> '{}'", src.display(), dest.display()), err))
+            io::copy(&mut reader, writer).map_err(|err| {
+                io_err(
+                    format!("copy '{}' -> '{}'", src.display(), dest.display()),
+                    err,
+                )
+            })
         },
         |_| Ok(()),
     )
