@@ -5,6 +5,7 @@ pub mod atlas_cache;
 pub mod audio_queue;
 pub mod biome_art;
 pub mod clock;
+pub mod fps_overlay;
 pub mod frame_pacing;
 pub mod headless;
 pub mod left_rail;

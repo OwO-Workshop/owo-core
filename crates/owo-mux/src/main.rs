@@ -173,6 +173,7 @@ mod macos_window {
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
     use owo_mux::audio_queue::CoreAudioBackend;
+    use owo_mux::fps_overlay::{append_fps_overlay, FpsHistory};
     use owo_mux::frame_pacing::{FrameAction, WindowOcclusionState};
     use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
@@ -469,6 +470,8 @@ mod macos_window {
         render_rollup: owo_ctl::metrics::MetricRollup,
         ewma_render_us: f64,
         last_title_update: Instant,
+        fps_history: FpsHistory,
+        last_frame_at: Option<Instant>,
         logical_w: u32,
         logical_h: u32,
         scale: f64,
@@ -615,6 +618,7 @@ mod macos_window {
         }
 
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
+            let present_started = owo_ctl::metrics::DEBUG_METRICS_ENABLED.then(Instant::now);
             let slot_idx = self.select_reusable_buffer_slot();
             let timings = {
                 let Some(buf) = Arc::get_mut(&mut self.frame_buffers[slot_idx]) else {
@@ -622,7 +626,18 @@ mod macos_window {
                         "selected framebuffer slot unexpectedly shared".into(),
                     ));
                 };
-                self.raster.render_frame_into(scene, buf)?
+                if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
+                    let mut debug_scene = scene.clone();
+                    append_fps_overlay(
+                        &mut debug_scene,
+                        f64::from(scene.logical_width),
+                        f64::from(scene.logical_height),
+                        &self.fps_history,
+                    );
+                    self.raster.render_frame_into(&debug_scene, buf)?
+                } else {
+                    self.raster.render_frame_into(scene, buf)?
+                }
             };
             let phys_w = timings.width;
             let phys_h = timings.height;
@@ -677,6 +692,15 @@ mod macos_window {
             }
             self.latest_cg_image = cg_img.as_ptr() as usize;
             self.next_buf_idx = 1 - slot_idx;
+            if let Some(started) = present_started {
+                let now = Instant::now();
+                let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
+                    now.saturating_duration_since(prev).as_secs_f32() * 1000.0
+                });
+                self.last_frame_at = Some(now);
+                self.fps_history
+                    .record(started.elapsed().as_secs_f32() * 1000.0, frame_dt_ms);
+            }
             self.update_debug_perf_readout(timings.render_us);
 
             if let Some(view) = NonNull::new(self.view_ptr as *mut c_void) {
@@ -1795,6 +1819,8 @@ mod macos_window {
             render_rollup: owo_ctl::metrics::MetricRollup::new("mux", "frame_render", 60),
             ewma_render_us: 0.0,
             last_title_update: Instant::now(),
+            fps_history: FpsHistory::new(),
+            last_frame_at: None,
             logical_w: w,
             logical_h: h,
             scale,
