@@ -64,7 +64,7 @@ use crate::text_editor::{format_dropped_payload, DroppedPayload, TextEditor};
 use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
-/// Double-tap arrow window for intra-menu sub-navigation (e.g., Right Panel tabs).
+/// Double-tap arrow window (`300ms`) for panel switching (`Cmd+ArrowLeft/Right x2`) and modal sub-navigation.
 pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
 
 /// Tactile keycap depress flash duration (`220ms`).
@@ -401,6 +401,12 @@ pub enum PanelFocus {
     RightPanel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArrowSingleTapUndo {
+    RightTab(RightPanelTab),
+    LeftFolder(String),
+}
+
 /// Target entity being customized inside the `456px` Buddy Customizer modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddyPickerTarget {
@@ -648,7 +654,7 @@ pub struct BoringShell {
     session_cwds: HashMap<String, PathBuf>,
     last_tap: Option<(String, Vec<String>, u64)>,
     last_arrow_tap: Option<(String, bool, u64)>,
-    prev_panel_before_arrow: Option<(PanelFocus, u64)>,
+    pending_arrow_undo: Option<(String, ArrowSingleTapUndo, u64)>,
     keycap_flash_until_ms: Option<u64>,
     keycap_tap_until_ms: Option<u64>,
     last_click_tap: Option<(String, u64)>,
@@ -777,7 +783,7 @@ impl BoringShell {
             session_cwds,
             last_tap: None,
             last_arrow_tap: None,
-            prev_panel_before_arrow: None,
+            pending_arrow_undo: None,
             keycap_flash_until_ms: None,
             keycap_tap_until_ms: None,
             last_click_tap: None,
@@ -881,7 +887,7 @@ impl BoringShell {
             session_cwds: HashMap::new(),
             last_tap: None,
             last_arrow_tap: None,
-            prev_panel_before_arrow: None,
+            pending_arrow_undo: None,
             keycap_flash_until_ms: None,
             keycap_tap_until_ms: None,
             last_click_tap: None,
@@ -1402,6 +1408,17 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
+        } else if !self.any_overlay_open()
+            && matches!(
+                self.focused_panel,
+                Some(PanelFocus::LeftRail | PanelFocus::RightPanel)
+            )
+        {
+            self.set_focused_panel(None);
+            self.terminal.set_composer_focused(true);
+            self.focused_id = Some("terminal_composer".to_owned());
+            self.terminal.push_composer_text(text);
+            Ok(format!("{prefix}:composer"))
         } else if self.terminal.is_attached() && !self.terminal.composer_focused() {
             self.terminal.clear_selection();
             self.terminal.scroll_to_bottom();
@@ -1413,7 +1430,11 @@ impl BoringShell {
             res.map_err(|err| RenderError::CommandExecution(err.to_string()))?;
             Ok(format!("{prefix}:pty_stream"))
         } else {
+            if self.focused_panel.is_some() {
+                self.set_focused_panel(None);
+            }
             self.terminal.set_composer_focused(true);
+            self.focused_id = Some("terminal_composer".to_owned());
             self.terminal.push_composer_text(text);
             Ok(format!("{prefix}:composer"))
         }
@@ -1652,6 +1673,7 @@ impl BoringShell {
         }
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
+        self.pending_arrow_undo = None;
         if self.clear_hover() {
             changed = true;
         }
@@ -1705,6 +1727,7 @@ impl BoringShell {
         }
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
+        self.pending_arrow_undo = None;
     }
 
     fn expire_keycap_flash(&mut self, now_ms: u64) -> bool {
@@ -1865,6 +1888,7 @@ impl BoringShell {
 
     fn set_focused_panel(&mut self, focus: Option<PanelFocus>) {
         self.focused_panel = focus;
+        self.pending_arrow_undo = None;
         self.right_panel.is_focused = focus == Some(PanelFocus::RightPanel);
         if focus == Some(PanelFocus::RightPanel) {
             if self.right_panel.focused_item_idx.is_none()
@@ -6905,25 +6929,24 @@ impl BoringShell {
                     return format!("chord:cmd+{dir}");
                 }
                 "enter" | "return" => {
-                    if let Some(action) = self.handle_menu_enter(has_shift, now_ms) {
+                    if let Some(action) = self.handle_menu_enter(true, has_shift, now_ms) {
                         return action;
                     }
+                    self.terminal.set_composer_focused(true);
+                    self.focused_id = Some("terminal_composer".to_owned());
+                    self.terminal.composer_newline();
+                    return "chord:cmd+enter->composer_newline".to_owned();
                 }
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     let idx = usize::from(d.as_bytes()[0] - b'0');
-                    if self.settings.is_open {
+                    if idx >= 1 {
+                        if !self.settings.is_open {
+                            self.close_all_overlays();
+                            self.settings.is_open = true;
+                        }
+                        self.flash_keycap(KeybarKeyId::CmdSlash, now_ms);
                         self.settings.select_category_shortcut(idx);
                         return format!("chord:cmd+{d}->settings_cat");
-                    }
-                    if idx >= 1 {
-                        if let Some(sid) =
-                            self.left_rail.sessions().get(idx - 1).map(|s| s.id.clone())
-                        {
-                            if self.left_rail.select_session(&sid) {
-                                self.sync_terminal_session();
-                                return format!("chord:cmd+{d}->session:{sid}");
-                            }
-                        }
                     }
                 }
                 _ => {}
@@ -6975,7 +6998,7 @@ impl BoringShell {
                     return "key_tap:escape->close_overlays".to_owned();
                 }
                 "enter" | "return" => {
-                    if let Some(action) = self.handle_menu_enter(has_shift, now_ms) {
+                    if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
                         return action;
                     }
                     // Shift+Enter inserts a newline in multi-line composer!
@@ -6983,6 +7006,7 @@ impl BoringShell {
                         && (self.terminal.composer_focused() || !self.terminal.is_attached())
                     {
                         self.terminal.set_composer_focused(true);
+                        self.focused_id = Some("terminal_composer".to_owned());
                         self.terminal.composer_newline();
                         return "key_tap:shift+enter->composer_newline".to_owned();
                     }
@@ -7086,20 +7110,39 @@ impl BoringShell {
                 }
                 "tab" => {
                     if self.buddy_picker_target.is_some() {
-                        self.buddy_picker_tab = match self.buddy_picker_tab {
-                            BuddyPickerTab::Buddy => BuddyPickerTab::Hat,
-                            BuddyPickerTab::Hat => BuddyPickerTab::Accessory,
-                            BuddyPickerTab::Accessory => BuddyPickerTab::Buddy,
-                        };
-                        self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                        self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
                     }
-                    if self.terminal.is_attached() && !self.terminal.composer_focused() {
+                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                        if let Some(next_panel) = match self.focused_panel {
+                            Some(PanelFocus::LeftRail) => Some(PanelFocus::RightPanel),
+                            Some(PanelFocus::RightPanel) => Some(PanelFocus::LeftRail),
+                            Some(PanelFocus::Center)
+                                if !self.terminal_pty_input_active()
+                                    && !self.terminal.composer_focused() =>
+                            {
+                                Some(if has_shift {
+                                    PanelFocus::LeftRail
+                                } else {
+                                    PanelFocus::RightPanel
+                                })
+                            }
+                            _ => None,
+                        } {
+                            if next_panel == PanelFocus::RightPanel && !self.right_panel.is_open {
+                                self.right_panel.is_open = true;
+                            }
+                            self.set_focused_panel(Some(next_panel));
+                            let label = if has_shift { "shift+tab" } else { "tab" };
+                            return format!("key_tap:{label}->panel:{:?}", self.focused_panel);
+                        }
+                    }
+                    if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
                         self.write_pty_or_mark_offline(b"\t");
                         return "key_tap:tab->pty".to_owned();
                     }
-                    if self.terminal.composer_focused() {
+                    if self.composer_shortcut_active() {
                         self.terminal.composer_insert_tab();
                         return "key_tap:tab->composer".to_owned();
                     }
@@ -7502,54 +7545,74 @@ impl BoringShell {
             return None;
         }
 
-        // 10. Primary workspace panels (`LeftRail` <-> `Center` <-> `RightPanel`)
+        // 10. Primary workspace panels:
+        //     - First Cmd+Arrow from `None` enters `LeftRail`.
+        //     - Single `Cmd+ArrowLeft`/`Cmd+ArrowRight` navigates intra-panel items/tabs.
+        //     - Double-tap `Cmd+ArrowLeft x2`/`Cmd+ArrowRight x2` (<=300ms) switches side panels
+        //       (`LeftRail` <-> `RightPanel`) and reverts any speculative tap-1 intra-panel change.
         if has_cmd {
             match dir {
-                "left" => {
+                "left" | "right" => {
                     if is_double {
-                        if let Some((PanelFocus::RightPanel, ts)) = self.prev_panel_before_arrow {
-                            if is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS) {
-                                self.prev_panel_before_arrow = None;
-                                self.set_focused_panel(Some(PanelFocus::RightPanel));
-                                let tab = self.right_panel.cycle_tab(-1);
-                                return Some(format!("chord:cmd+leftx2->right_tab:{tab:?}"));
+                        if let Some((undo_dir, undo, ts)) = self.pending_arrow_undo.take() {
+                            if undo_dir == dir
+                                && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
+                            {
+                                match undo {
+                                    ArrowSingleTapUndo::RightTab(prev_tab) => {
+                                        self.right_panel.set_tab(prev_tab);
+                                    }
+                                    ArrowSingleTapUndo::LeftFolder(folder) => {
+                                        let _ = self.left_rail.toggle_folder_collapsed(&folder);
+                                    }
+                                }
                             }
                         }
-                        if self.focused_panel == Some(PanelFocus::LeftRail) {
-                            let toggled = self.toggle_active_left_folder();
-                            return Some(format!("chord:cmd+leftx2->folder_toggle:{toggled:?}"));
-                        }
-                    }
-                    self.prev_panel_before_arrow = self.focused_panel.map(|p| (p, now_ms));
-                    let next = match self.focused_panel {
-                        Some(PanelFocus::RightPanel) => PanelFocus::Center,
-                        Some(PanelFocus::Center) | Some(PanelFocus::LeftRail) | None => {
-                            PanelFocus::LeftRail
-                        }
-                    };
-                    self.set_focused_panel(Some(next));
-                    return Some(format!("chord:cmd+left->focus:{:?}", self.focused_panel));
-                }
-                "right" => {
-                    if is_double && self.focused_panel == Some(PanelFocus::RightPanel) {
-                        let tab = self.right_panel.cycle_tab(1);
-                        return Some(format!("chord:cmd+rightx2->right_tab:{tab:?}"));
-                    }
-                    self.prev_panel_before_arrow = self.focused_panel.map(|p| (p, now_ms));
-                    let next = match self.focused_panel {
-                        Some(PanelFocus::LeftRail) => PanelFocus::Center,
-                        Some(PanelFocus::Center) | None => {
+                        let next = if dir == "right" {
                             if !self.right_panel.is_open {
                                 self.right_panel.is_open = true;
                             }
                             PanelFocus::RightPanel
+                        } else {
+                            PanelFocus::LeftRail
+                        };
+                        self.set_focused_panel(Some(next));
+                        return Some(format!("chord:cmd+{dir}x2->focus:{:?}", self.focused_panel));
+                    }
+                    self.pending_arrow_undo = None;
+                    match self.focused_panel {
+                        None | Some(PanelFocus::Center) => {
+                            self.set_focused_panel(Some(PanelFocus::LeftRail));
+                            return Some(format!(
+                                "chord:cmd+{dir}->focus:{:?}",
+                                self.focused_panel
+                            ));
                         }
-                        Some(PanelFocus::RightPanel) => PanelFocus::RightPanel,
-                    };
-                    self.set_focused_panel(Some(next));
-                    return Some(format!("chord:cmd+right->focus:{:?}", self.focused_panel));
+                        Some(PanelFocus::LeftRail) => {
+                            let toggled = self.toggle_active_left_folder();
+                            if let Some(ref folder) = toggled {
+                                self.pending_arrow_undo = Some((
+                                    dir.to_owned(),
+                                    ArrowSingleTapUndo::LeftFolder(folder.clone()),
+                                    now_ms,
+                                ));
+                            }
+                            return Some(format!("chord:cmd+{dir}->folder_toggle:{toggled:?}"));
+                        }
+                        Some(PanelFocus::RightPanel) => {
+                            let prev_tab = self.right_panel.active_tab;
+                            let tab = self.right_panel.cycle_tab(delta);
+                            self.pending_arrow_undo = Some((
+                                dir.to_owned(),
+                                ArrowSingleTapUndo::RightTab(prev_tab),
+                                now_ms,
+                            ));
+                            return Some(format!("chord:cmd+{dir}->right_tab:{tab:?}"));
+                        }
+                    }
                 }
                 "up" | "down" => {
+                    self.pending_arrow_undo = None;
                     if self.focused_panel == Some(PanelFocus::RightPanel) {
                         let idx = self.right_panel.step_focused_item(delta);
                         let (w, h) = self.last_viewport;
@@ -7631,7 +7694,7 @@ impl BoringShell {
         }
     }
 
-    fn handle_menu_enter(&mut self, has_shift: bool, now_ms: u64) -> Option<String> {
+    fn handle_menu_enter(&mut self, has_cmd: bool, has_shift: bool, now_ms: u64) -> Option<String> {
         if self.left_rail.inline_edit().is_some() {
             if let Some(outcome) = self.left_rail.commit_inline_edit() {
                 let action = match outcome {
@@ -7724,9 +7787,13 @@ impl BoringShell {
             return Some("key_tap:enter->palette_close".to_owned());
         }
         if self.helper_modal_open {
-            if has_shift {
+            if has_cmd || has_shift {
                 self.helper_draft.push('\n');
-                return Some("key_tap:shift+enter->helper_newline".to_owned());
+                return Some(if has_cmd {
+                    "chord:cmd+enter->helper_newline".to_owned()
+                } else {
+                    "key_tap:shift+enter->helper_newline".to_owned()
+                });
             }
             if !self.helper_draft.is_empty() {
                 let cmd = std::mem::take(&mut self.helper_draft);
