@@ -785,6 +785,7 @@ impl HwBroker {
         action: &str,
         arguments: &Map<String, Value>,
     ) -> Result<ActionDispatchOutcome, HwError> {
+        let _metric = owo_ctl::metrics::span("hw", "hw.action").with_field("action", action);
         match action {
             "status" => {
                 let res = to_json_map(&self.status())?;

@@ -887,6 +887,7 @@ impl MicrokernelHub {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, CtlError> {
+        let _metric = owo_ctl::metrics::span("owod", "rpc.dispatch").with_field("method", method);
         if self.draining.is_some() && !matches!(method, "service.health" | "health.get") {
             return Err(CtlError::stream(
                 ErrorCode::Unavailable,
@@ -1464,6 +1465,16 @@ impl MicrokernelHub {
         self.log_store.subscribe(filter).map_err(log_err_to_ctl)
     }
 
+    /// Emits a structured debug [`owo_ctl::MetricSample`] directly into `owo-log.db` using the
+    /// canonical `log.emit` schema (`level: "debug"`, `kind: "event"`, `message: "metric.<name>"`).
+    pub fn record_metric_to_log_store(
+        &mut self,
+        sample: &owo_ctl::MetricSample,
+    ) -> Result<u64, CtlError> {
+        let input: LogEmitInput = parse_params(sample.to_log_emit_params(), "log.emit")?;
+        self.log_store.emit(input).map_err(log_err_to_ctl)
+    }
+
     /// Non-blocking drain of pending records/lag notices for a `dispatch_request("log.subscribe")`
     /// subscriber.
     pub fn drain_log_subscriber(&self, subscriber_id: u64) -> Vec<LogSubscriptionItem> {
@@ -1678,6 +1689,13 @@ pub struct HubServer {
 }
 
 impl HubServer {
+    /// Returns a cloned handle to the underlying [`MicrokernelHub`] mutex (used by `owod`
+    /// daemon housekeeping such as draining debug metrics into `owo-log.db`).
+    #[must_use]
+    pub fn hub_handle(&self) -> Arc<Mutex<MicrokernelHub>> {
+        Arc::clone(&self.hub)
+    }
+
     /// Binds a new `0600` `AF_UNIX` listener at `socket_path` and starts serving `hub`.
     pub fn bind(socket_path: &Path, hub: MicrokernelHub) -> Result<Self, CtlError> {
         let listener = CtlUnixListener::bind_with_policy(socket_path, PeerAuthPolicy::default())?;
@@ -2176,6 +2194,7 @@ fn flush_hub_subscriptions(
     hub: &Arc<Mutex<MicrokernelHub>>,
     peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
 ) {
+    let _metric = owo_ctl::metrics::span("owod", "hub.flush_subscriptions");
     let peer_snapshot: Vec<Arc<PeerConnection>> = peers
         .lock()
         .map(|m| m.values().cloned().collect())
@@ -2778,6 +2797,56 @@ mod tests {
         drop(producer);
         drop(sub_stream);
         server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn debug_metric_sample_persists_into_owo_log_db_and_queries_via_fts5()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = test_tmp_dir("debug-metric-log")?;
+        let mut hub = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
+        let mut cli_ctx = SessionContext {
+            session_id: "sess-metric".into(),
+            client_id: "cli-metric".into(),
+            subscriber_id: 1,
+            role: PeerRole::Client,
+            service_id: None,
+            owner: OwnerIdentity::new(std::process::id() as i32, 1),
+            direct_local_socket: true,
+            negotiated_features: Vec::new(),
+            peer_code_signing: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: None,
+        };
+        let sample = owo_ctl::MetricSample {
+            service: "owod".into(),
+            name: "rpc.dispatch".into(),
+            value: owo_ctl::MetricValue::TimingUs { duration_us: 137 },
+            ts_mono_ns: 99_000,
+            fields: owo_ctl::metrics::field("method", "service.list"),
+        };
+        let _seq = hub.record_metric_to_log_store(&sample)?;
+
+        let mut query = Map::new();
+        query.insert("fts_query".into(), Value::String("rpc".into()));
+        let res = hub.dispatch_request(&mut cli_ctx, "log.query", query)?;
+        let records = res
+            .get("records")
+            .and_then(Value::as_array)
+            .ok_or("missing log.query records")?;
+        assert!(
+            records.iter().any(|r| {
+                r.get("message").and_then(Value::as_str) == Some("metric.rpc.dispatch")
+                    && r.get("payload")
+                        .and_then(|p| p.get("duration_us"))
+                        .and_then(Value::as_u64)
+                        == Some(137)
+            }),
+            "expected metric.rpc.dispatch with duration_us=137 in owo-log.db, got: {records:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
