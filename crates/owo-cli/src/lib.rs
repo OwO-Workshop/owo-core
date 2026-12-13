@@ -241,7 +241,7 @@ Usage:
   owo doctor [--fix] [--strict]         Validate and repair ~/.owo/ layout, perms, sockets & manifests
   owo backup [--out <dir>]              Back up component SQLite DBs declared in storage.sqlite_dbs[]
   owo restore --from <dir>              Restore component SQLite DBs safely with 0600 perms
-  owo replay [--input <jsonl|->] [--until-seq <seq>] [--limit <n>]
+  owo replay [--input <jsonl|->] [--from-seq <seq>] [--until-seq <seq>] [--limit <n>]
                                         Deterministically reduce recorded wire/log events
   owo bridge-stdio [options]            Run signed stdio peer-OwO bridge (`ssh <host> owo bridge-stdio`)";
 
@@ -300,7 +300,7 @@ fn parse_limit_flag(flag: &str, val: &str) -> Result<usize, RpcError> {
     Ok(parsed)
 }
 
-fn expand_eq_flags(args: &[String]) -> Vec<String> {
+pub(crate) fn expand_eq_flags(args: &[String]) -> Vec<String> {
     let mut expanded = Vec::with_capacity(args.len());
     for arg in args {
         if arg.starts_with("--") {

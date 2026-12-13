@@ -7,8 +7,9 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use owo_ctl::{
-    is_valid_config_key, is_valid_host_id, is_valid_job_id, ConfigSetEntry, ErrorCode, REDACTED,
-    RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
+    is_valid_config_key, is_valid_host_id, is_valid_job_id, parse_legacy_owo_toml, ConfigSetEntry,
+    ErrorCode, RejectedSecretKey, LEGACY_TOML_IMPORT_TAG, REDACTED, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -583,6 +584,14 @@ pub struct ConfigHistoryRow {
     pub tag: Option<String>,
     pub ts_ms: u64,
     pub undone_by_rev: Option<u64>,
+}
+
+/// Outcome of importing a legacy v1 `owo.toml` document via [`ConfigStore::import_legacy_owo_toml`].
+#[derive(Debug, Clone)]
+pub struct LegacyTomlImportReport {
+    pub outcome: Option<ConfigWriteOutcome>,
+    pub imported_keys: Vec<String>,
+    pub rejected_secrets: Vec<RejectedSecretKey>,
 }
 
 /// Parsed logical workspace URI (`<host>:<workspace>[/<rel>]`) rejecting `..` traversal.
@@ -1224,6 +1233,51 @@ impl ConfigStore {
             batch_id,
             tag,
             dry_run: false,
+        })
+    }
+
+    /// Imports non-secret keys from a legacy v1 `owo.toml` document atomically under
+    /// `tag: "legacy-owo-toml"`, separating secret-typed keys and raw credentials into
+    /// `rejected_secrets` so plaintext secrets never enter `owo.db`.
+    pub fn import_legacy_owo_toml(
+        &mut self,
+        toml_content: &str,
+        actor_id: impl Into<String>,
+        origin_client_id: Option<String>,
+    ) -> Result<LegacyTomlImportReport, ConfigStoreError> {
+        let parsed =
+            parse_legacy_owo_toml(toml_content).map_err(ConfigStoreError::InvalidParams)?;
+        let mut accepted = Vec::with_capacity(parsed.entries.len());
+        let mut rejected_secrets = parsed.rejected_secrets;
+
+        for entry in parsed.entries {
+            match self.schema.validate_entry(&entry.key, &entry.value) {
+                Ok(()) => accepted.push(entry),
+                Err(ConfigStoreError::SecretRejected { key, reason }) => {
+                    rejected_secrets.push(RejectedSecretKey { key, reason });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let imported_keys: Vec<String> = accepted.iter().map(|e| e.key.clone()).collect();
+        let outcome = if accepted.is_empty() {
+            None
+        } else {
+            Some(self.import_batch(
+                accepted,
+                actor_id,
+                origin_client_id,
+                None,
+                None,
+                Some(LEGACY_TOML_IMPORT_TAG.to_owned()),
+            )?)
+        };
+
+        Ok(LegacyTomlImportReport {
+            outcome,
+            imported_keys,
+            rejected_secrets,
         })
     }
 

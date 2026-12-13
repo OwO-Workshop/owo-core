@@ -76,26 +76,29 @@ impl ReplaySummary {
 pub struct ReplayOptions {
     /// `Some(None)` = read stdin (`--input -`), `Some(Some(p))` = read file, `None` = query `owod`.
     pub input: Option<Option<PathBuf>>,
+    pub from_seq: Option<u64>,
     pub until_seq: Option<u64>,
     pub limit: Option<usize>,
 }
 
-/// Parses arguments for `owo replay [--input <path|->] [--until-seq <seq>] [--limit <n>]`.
+/// Parses arguments for `owo replay [--input <path|->] [--from-seq <seq>] [--until-seq <seq>] [--limit <n>]`.
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
+    let expanded = crate::expand_eq_flags(args);
     let mut input: Option<Option<PathBuf>> = None;
+    let mut from_seq: Option<u64> = None;
     let mut until_seq: Option<u64> = None;
     let mut limit: Option<usize> = None;
     let mut idx = 0usize;
 
-    while idx < args.len() {
-        match args[idx].as_str() {
+    while idx < expanded.len() {
+        match expanded[idx].as_str() {
             "--input" => {
                 if input.is_some() {
                     return Err(RpcError::InvalidArgument(
                         "duplicate --input flag for 'owo replay'".to_owned(),
                     ));
                 }
-                let raw = args.get(idx + 1).ok_or_else(|| {
+                let raw = expanded.get(idx + 1).ok_or_else(|| {
                     RpcError::InvalidArgument("--input requires a file path or '-'".to_owned())
                 })?;
                 if raw == "-" {
@@ -107,13 +110,30 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
                 }
                 idx += 2;
             }
+            "--from-seq" => {
+                if from_seq.is_some() {
+                    return Err(RpcError::InvalidArgument(
+                        "duplicate --from-seq flag for 'owo replay'".to_owned(),
+                    ));
+                }
+                let raw = expanded.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(
+                        "--from-seq requires a non-negative integer".to_owned(),
+                    )
+                })?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    RpcError::InvalidArgument(format!("invalid --from-seq value '{raw}'"))
+                })?;
+                from_seq = Some(parsed);
+                idx += 2;
+            }
             "--until-seq" => {
                 if until_seq.is_some() {
                     return Err(RpcError::InvalidArgument(
                         "duplicate --until-seq flag for 'owo replay'".to_owned(),
                     ));
                 }
-                let raw = args.get(idx + 1).ok_or_else(|| {
+                let raw = expanded.get(idx + 1).ok_or_else(|| {
                     RpcError::InvalidArgument(
                         "--until-seq requires a non-negative integer".to_owned(),
                     )
@@ -130,7 +150,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
                         "duplicate --limit flag for 'owo replay'".to_owned(),
                     ));
                 }
-                let raw = args.get(idx + 1).ok_or_else(|| {
+                let raw = expanded.get(idx + 1).ok_or_else(|| {
                     RpcError::InvalidArgument("--limit requires a positive integer".to_owned())
                 })?;
                 let parsed = raw
@@ -147,7 +167,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
             }
             other => {
                 return Err(RpcError::InvalidArgument(format!(
-                    "unknown argument '{other}' (usage: owo replay [--input <path|->] [--until-seq <seq>] [--limit <n>])"
+                    "unknown argument '{other}' (usage: owo replay [--input <path|->] [--from-seq <seq>] [--until-seq <seq>] [--limit <n>])"
                 )));
             }
         }
@@ -155,9 +175,51 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
 
     Ok(ReplayOptions {
         input,
+        from_seq,
         until_seq,
         limit,
     })
+}
+
+fn extract_display_mode_from_params(params: &Map<String, Value>) -> Option<&str> {
+    if let Some(mode) = params
+        .get("display_mode")
+        .or_else(|| params.get("mode"))
+        .and_then(Value::as_str)
+    {
+        return Some(mode);
+    }
+    if let Some(entries) = params.get("entries").and_then(Value::as_array) {
+        let mut found: Option<&str> = None;
+        for entry in entries {
+            if let Some(obj) = entry.as_object() {
+                if matches!(
+                    obj.get("key").and_then(Value::as_str),
+                    Some("display.mode" | "display_mode" | "mode")
+                ) {
+                    if let Some(val) = obj.get("value").and_then(Value::as_str) {
+                        found = Some(val);
+                    }
+                }
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    for container in ["patch", "config"] {
+        if let Some(sub) = params.get(container).and_then(Value::as_object) {
+            if let Some(mode) = sub
+                .get("display.mode")
+                .or_else(|| sub.get("display_mode"))
+                .or_else(|| sub.get("mode"))
+                .and_then(Value::as_str)
+            {
+                return Some(mode);
+            }
+        }
+    }
+    None
 }
 
 /// Pure deterministic reducer `step(state, frame)` matching `owo_mux::monitor_wire::replay_step`.
@@ -167,15 +229,19 @@ pub fn replay_step(mut state: ReplaySummary, frame: &ReplayFrame) -> ReplaySumma
     state.last_method.clone_from(&frame.method);
     state.frame_count = state.frame_count.saturating_add(1);
     if let Some(obj) = frame.payload.as_object() {
-        if frame.method == "hello"
-            || frame.method == "hello.peer"
-            || frame.method == "config.get"
-            || frame.method == "config.set"
-        {
-            if let Some(mode) = obj
-                .get("display_mode")
-                .or_else(|| obj.get("mode"))
-                .and_then(Value::as_str)
+        let nested_params = obj.get("params_redacted").and_then(Value::as_object);
+        if matches!(
+            frame.method.as_str(),
+            "hello"
+                | "hello.peer"
+                | "config.get"
+                | "config.set"
+                | "config.import_batch"
+                | "config.rollback"
+                | "config.undo"
+        ) {
+            if let Some(mode) = extract_display_mode_from_params(obj)
+                .or_else(|| nested_params.and_then(extract_display_mode_from_params))
             {
                 state.mode = mode.to_owned();
             }
@@ -183,10 +249,18 @@ pub fn replay_step(mut state: ReplaySummary, frame: &ReplayFrame) -> ReplaySumma
         if let Some(rev) = obj.get("config_rev").and_then(Value::as_u64) {
             state.config_rev = rev;
         }
-        if let Some(sess) = obj.get("session").and_then(Value::as_str) {
+        if let Some(sess) = obj
+            .get("session")
+            .or_else(|| nested_params.and_then(|p| p.get("session")))
+            .and_then(Value::as_str)
+        {
             state.active_session = sess.to_owned();
         }
-        if let Some(link) = obj.get("link_state").and_then(Value::as_str) {
+        if let Some(link) = obj
+            .get("link_state")
+            .or_else(|| nested_params.and_then(|p| p.get("link_state")))
+            .and_then(Value::as_str)
+        {
             state.link_state = link.to_owned();
         }
     }
@@ -196,15 +270,38 @@ pub fn replay_step(mut state: ReplaySummary, frame: &ReplayFrame) -> ReplaySumma
 /// Reduces an ordered frame slice deterministically up to optional `until_seq`.
 #[must_use]
 pub fn reduce_frames(frames: &[ReplayFrame], until_seq: Option<u64>) -> ReplaySummary {
+    reduce_frames_range(frames, None, until_seq)
+}
+
+/// Reduces an ordered frame slice deterministically within `[from_seq, until_seq]`.
+#[must_use]
+pub fn reduce_frames_range(
+    frames: &[ReplayFrame],
+    from_seq: Option<u64>,
+    until_seq: Option<u64>,
+) -> ReplaySummary {
     frames
         .iter()
-        .filter(|f| until_seq.is_none_or(|cutoff| f.seq <= cutoff))
+        .filter(|f| {
+            from_seq.is_none_or(|start| f.seq >= start)
+                && until_seq.is_none_or(|cutoff| f.seq <= cutoff)
+        })
         .fold(ReplaySummary::default(), replay_step)
 }
 
 /// Parses and reduces a bounded JSONL stream fail-closed, rejecting malformed lines.
 pub fn replay_jsonl_reader<R: BufRead>(
     reader: R,
+    until_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<ReplaySummary, RpcError> {
+    replay_jsonl_reader_range(reader, None, until_seq, limit)
+}
+
+/// Parses and reduces a bounded JSONL stream within `[from_seq, until_seq]` fail-closed.
+pub fn replay_jsonl_reader_range<R: BufRead>(
+    reader: R,
+    from_seq: Option<u64>,
     until_seq: Option<u64>,
     limit: Option<usize>,
 ) -> Result<ReplaySummary, RpcError> {
@@ -252,7 +349,7 @@ pub fn replay_jsonl_reader<R: BufRead>(
         frames.push(parse_frame_object(obj, fallback_seq, line_no)?);
     }
 
-    Ok(reduce_frames(&frames, until_seq))
+    Ok(reduce_frames_range(&frames, from_seq, until_seq))
 }
 
 /// Parses and reduces a regular `O_NOFOLLOW` JSONL file fail-closed.
@@ -261,9 +358,19 @@ pub fn replay_jsonl_file(
     until_seq: Option<u64>,
     limit: Option<usize>,
 ) -> Result<ReplaySummary, RpcError> {
+    replay_jsonl_file_range(path, None, until_seq, limit)
+}
+
+/// Parses and reduces a regular `O_NOFOLLOW` JSONL file within `[from_seq, until_seq]` fail-closed.
+pub fn replay_jsonl_file_range(
+    path: &Path,
+    from_seq: Option<u64>,
+    until_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<ReplaySummary, RpcError> {
     reject_traversal(path, "--input")?;
     let file = open_regular_nofollow(path)?;
-    replay_jsonl_reader(BufReader::new(file), until_seq, limit)
+    replay_jsonl_reader_range(BufReader::new(file), from_seq, until_seq, limit)
 }
 
 /// CLI entrypoint for `owo replay`.
@@ -274,19 +381,28 @@ pub fn run_replay_cli<R: BufRead, W: Write>(
 ) -> Result<(), RpcError> {
     let opts = parse_replay_args(args)?;
     let summary = match opts.input {
-        Some(Some(ref path)) => replay_jsonl_file(path, opts.until_seq, opts.limit)?,
-        Some(None) => replay_jsonl_reader(stdin, opts.until_seq, opts.limit)?,
-        None => replay_from_owod(opts.until_seq, opts.limit)?,
+        Some(Some(ref path)) => {
+            replay_jsonl_file_range(path, opts.from_seq, opts.until_seq, opts.limit)?
+        }
+        Some(None) => replay_jsonl_reader_range(stdin, opts.from_seq, opts.until_seq, opts.limit)?,
+        None => replay_from_owod(opts.from_seq, opts.until_seq, opts.limit)?,
     };
     write_pretty_json(stdout, &summary.to_json_value())
 }
 
 fn replay_from_owod(
+    from_seq: Option<u64>,
     until_seq: Option<u64>,
     limit: Option<usize>,
 ) -> Result<ReplaySummary, RpcError> {
     let mut rpc = RpcClient::connect_default()?;
     let mut params = Map::new();
+    params.insert("kind".to_owned(), Value::String("rpc".to_owned()));
+    if let Some(start) = from_seq {
+        if start > 0 {
+            params.insert("since_seq".to_owned(), Value::from(start - 1));
+        }
+    }
     if let Some(lim) = limit {
         params.insert("limit".to_owned(), Value::from(lim as u64));
     }
@@ -304,7 +420,7 @@ fn replay_from_owod(
         })?;
         frames.push(parse_frame_object(obj, (idx + 1) as u64, idx + 1)?);
     }
-    Ok(reduce_frames(&frames, until_seq))
+    Ok(reduce_frames_range(&frames, from_seq, until_seq))
 }
 
 fn parse_frame_object(

@@ -6,7 +6,8 @@
 //! - Lock-free [`AtomicU8`] runtime level filter with hot-reload [`OwoLogger::set_level`]
 //! - `OWO_LOG` environment override (`OWO_LOG=debug` or `OWO_LOG=mux=trace,owod=debug`)
 //! - Hardened `0700` directory + `0600` `O_NOFOLLOW` JSONL files at
-//!   `~/Library/Logs/OwO/<service>.jsonl` with size-based rotation
+//!   `$OWO_HOME/global/logs/<service>.jsonl` (fallback `~/.owo/global/logs/<service>.jsonl`)
+//!   with size-based rotation
 //! - Built-in ANSI/VT escape stripping and `ADR-0002` key/value redaction
 
 use std::borrow::Cow;
@@ -46,7 +47,9 @@ pub const MIN_MAX_ROTATED_FILES: usize = 1;
 pub const MAX_MAX_ROTATED_FILES: usize = 32;
 
 /// Canonical OwO structured logging levels (`policies/logging.md` §1).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum LogLevel {
@@ -119,7 +122,7 @@ pub struct LoggerConfig {
     pub service: String,
     /// Initial configured level (from `owo.toml` `[logging]`; defaults to `Info`).
     pub level: LogLevel,
-    /// Optional explicit log directory override (defaults to `~/Library/Logs/OwO`).
+    /// Optional explicit log directory override (defaults to `$OWO_HOME/global/logs` or `~/.owo/global/logs`).
     pub log_dir: Option<PathBuf>,
     /// Maximum size in bytes before rotating `<service>.jsonl`.
     pub max_file_bytes: u64,
@@ -184,7 +187,7 @@ struct LogRecord<'a> {
     fields: Map<String, Value>,
 }
 
-/// Thread-safe, lock-free-filtered JSONL logger backed by `~/Library/Logs/OwO/<service>.jsonl`.
+/// Thread-safe, lock-free-filtered JSONL logger backed by `$OWO_HOME/global/logs/<service>.jsonl`.
 pub struct OwoLogger {
     service: String,
     level: AtomicU8,
@@ -211,7 +214,7 @@ impl OwoLogger {
             None => default_log_dir().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "unable to resolve HOME for ~/Library/Logs/OwO",
+                    "unable to resolve OWO_HOME or HOME for ~/.owo/global/logs",
                 )
             })?,
         };
@@ -234,9 +237,9 @@ impl OwoLogger {
     pub fn init_global(config: LoggerConfig) -> io::Result<&'static Self> {
         let logger = Self::new(config)?;
         let _ = GLOBAL_LOGGER.set(logger);
-        GLOBAL_LOGGER.get().ok_or_else(|| {
-            io::Error::other("global OwO logger initialization failed unexpectedly")
-        })
+        GLOBAL_LOGGER
+            .get()
+            .ok_or_else(|| io::Error::other("global OwO logger initialization failed unexpectedly"))
     }
 
     /// Access the process-wide singleton logger if initialized.
@@ -338,10 +341,24 @@ impl OwoLogger {
     }
 }
 
-/// Resolve the default canonical OwO log directory (`~/Library/Logs/OwO`).
+/// Resolve the canonical OwO log directory from explicit `OWO_HOME` / `HOME` values
+/// (`$OWO_HOME/global/logs`, falling back to `$HOME/.owo/global/logs`).
+#[must_use]
+pub fn default_log_dir_with(owo_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let base = match owo_home.filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => path.to_path_buf(),
+        None => home.filter(|p| !p.as_os_str().is_empty())?.join(".owo"),
+    };
+    Some(base.join("global").join("logs"))
+}
+
+/// Resolve the default canonical OwO log directory (`$OWO_HOME/global/logs`, fallback
+/// `$HOME/.owo/global/logs`).
 #[must_use]
 pub fn default_log_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Logs").join("OwO"))
+    let owo_home = std::env::var_os("OWO_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    default_log_dir_with(owo_home.as_deref(), home.as_deref())
 }
 
 /// Parse an `OWO_LOG` environment directive for `service`.
@@ -613,7 +630,7 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|needle| lower.contains(needle))
 }
 
-fn is_sensitive_value(val: &str) -> bool {
+pub(crate) fn is_sensitive_value(val: &str) -> bool {
     const SENSITIVE_PREFIXES: &[&str] = &[
         "-----BEGIN ",
         "ghp_",
@@ -683,22 +700,26 @@ fn contains_jwt(val: &str) -> bool {
             .checked_sub(1)
             .and_then(|i| bytes.get(i))
             .is_some_and(u8::is_ascii_alphanumeric);
-        if !prev_is_alnum
-            && let Some(tail) = bytes.get(start..)
-        {
+        if !prev_is_alnum && let Some(tail) = bytes.get(start..) {
             let h_len = tail.iter().take_while(|&&b| is_base64url_byte(b)).count();
             let h_pad = tail
                 .get(h_len..)
                 .map_or(0, |r| r.iter().take_while(|&&b| b == b'=').count());
             if h_len >= MIN_JWT_HEADER_LEN && tail.get(h_len + h_pad) == Some(&b'.') {
                 let after_h = tail.get(h_len + h_pad + 1..).unwrap_or_default();
-                let p_len = after_h.iter().take_while(|&&b| is_base64url_byte(b)).count();
+                let p_len = after_h
+                    .iter()
+                    .take_while(|&&b| is_base64url_byte(b))
+                    .count();
                 let p_pad = after_h
                     .get(p_len..)
                     .map_or(0, |r| r.iter().take_while(|&&b| b == b'=').count());
                 if p_len >= MIN_JWT_PAYLOAD_LEN && after_h.get(p_len + p_pad) == Some(&b'.') {
                     let after_p = after_h.get(p_len + p_pad + 1..).unwrap_or_default();
-                    let s_len = after_p.iter().take_while(|&&b| is_base64url_byte(b)).count();
+                    let s_len = after_p
+                        .iter()
+                        .take_while(|&&b| is_base64url_byte(b))
+                        .count();
                     let payload_is_json_b64 =
                         after_h.starts_with(b"eyJ") || after_h.starts_with(b"eyI");
                     if s_len >= 1 || payload_is_json_b64 {
@@ -728,10 +749,7 @@ fn has_url_credentials(val: &str) -> bool {
     let bytes = val.as_bytes();
     let sep_len = URL_SCHEME_SEPARATOR.len();
     let mut offset = 0;
-    while let Some(rel) = val
-        .get(offset..)
-        .and_then(|s| s.find(URL_SCHEME_SEPARATOR))
-    {
+    while let Some(rel) = val.get(offset..).and_then(|s| s.find(URL_SCHEME_SEPARATOR)) {
         let sep = offset + rel;
         let has_scheme = sep
             .checked_sub(1)
@@ -852,7 +870,10 @@ fn ensure_log_dir(dir: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             Ok(())
         }
@@ -943,7 +964,10 @@ mod tests {
                 .as_nanos()
         );
         let dir = root.join(uniq);
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
         Ok(dir)
     }
 
@@ -1057,7 +1081,10 @@ mod tests {
         assert_eq!(file_mode, 0o600);
 
         let rotated_1 = rotated_path(&logger.log_path(), 1);
-        assert!(rotated_1.exists(), "expected size-based rotation to create .1");
+        assert!(
+            rotated_1.exists(),
+            "expected size-based rotation to create .1"
+        );
         let rotated_3 = rotated_path(&logger.log_path(), 3);
         assert!(!rotated_3.exists(), "must not exceed max_rotated_files");
 
@@ -1094,12 +1121,20 @@ mod tests {
             max_rotated_files: 2,
             env_override: None,
         })?;
-        assert!(logger.log(LogLevel::Info, "mux", "test.symlink", Map::new()).is_err());
+        assert!(
+            logger
+                .log(LogLevel::Info, "mux", "test.symlink", Map::new())
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(&victim)?, "untouched");
 
         fs::remove_file(log_dir.join("mux.jsonl"))?;
         fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o770))?;
-        assert!(logger.log(LogLevel::Info, "mux", "test.perms", Map::new()).is_err());
+        assert!(
+            logger
+                .log(LogLevel::Info, "mux", "test.perms", Map::new())
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -1110,10 +1145,7 @@ mod tests {
         assert_eq!(strip_ansi("plain text 🐱"), "plain text 🐱");
         assert_eq!(strip_ansi("\x1b[31;1merror\x1b[0m: done"), "error: done");
         assert_eq!(strip_ansi("\x1b[38;2;255;0;0mrgb\x1b[0m"), "rgb");
-        assert_eq!(
-            strip_ansi("\x1b]0;Window Title 🐱\x07ok"),
-            "ok"
-        );
+        assert_eq!(strip_ansi("\x1b]0;Window Title 🐱\x07ok"), "ok");
         assert_eq!(
             strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
             "link"
@@ -1158,7 +1190,10 @@ mod tests {
         )?;
         let line = fs::read_to_string(logger.log_path())?;
         assert!(!line.contains('\x1b'), "raw ESC leaked into JSONL: {line}");
-        assert!(!line.contains('\u{009b}'), "raw C1 CSI leaked into JSONL: {line}");
+        assert!(
+            !line.contains('\u{009b}'),
+            "raw C1 CSI leaked into JSONL: {line}"
+        );
         let parsed: Value = serde_json::from_str(line.trim())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         assert_eq!(parsed["target"], "mux::tty");
@@ -1207,7 +1242,8 @@ mod tests {
             "redirect https://safe.example.com -> {}",
             ["postgres://", "admin", ":", "p@ss", "@db.internal:5432/app"].concat()
         );
-        let ansi_wrapped_secret = format!("\x1b[31m{}\x1b[0m", ["github", "_pat_ansi9999"].concat());
+        let ansi_wrapped_secret =
+            format!("\x1b[31m{}\x1b[0m", ["github", "_pat_ansi9999"].concat());
         let ansi_split_secret = ["github", "\x1b[0m_pat_split1234"].concat();
         let c1_split_secret = ["github", "\u{009d}0;\u{009c}_pat_c1split"].concat();
         let ansi_sensitive_key = "\x1b[31mapi_key\x1b[0m";
@@ -1246,15 +1282,12 @@ mod tests {
         );
         fields.insert("eyj_word".into(), Value::String("hello eyJ world".into()));
         fields.insert("eyj_one_dot".into(), Value::String("eyJfoo.bar".into()));
+        fields.insert("eyj_short_hdr".into(), Value::String("eyJab.abcd.s".into()));
+        fields.insert("eyj_short_pay".into(), Value::String("eyJabc.abc.s".into()));
         fields.insert(
-            "eyj_short_hdr".into(),
-            Value::String("eyJab.abcd.s".into()),
+            "mailto".into(),
+            Value::String("mailto:alice@example.com".into()),
         );
-        fields.insert(
-            "eyj_short_pay".into(),
-            Value::String("eyJabc.abc.s".into()),
-        );
-        fields.insert("mailto".into(), Value::String("mailto:alice@example.com".into()));
         fields.insert(
             "plain_url".into(),
             Value::String("https://example.com:8443/path?email=alice@example.com".into()),
@@ -1410,5 +1443,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn default_log_dir_resolves_inside_owo_home_and_never_library_logs() {
+        let with_owo_home = default_log_dir_with(
+            Some(Path::new("/tmp/custom-owo")),
+            Some(Path::new("/tmp/fake-home")),
+        );
+        assert_eq!(
+            with_owo_home,
+            Some(PathBuf::from("/tmp/custom-owo/global/logs"))
+        );
+
+        let fallback_home = default_log_dir_with(None, Some(Path::new("/tmp/fake-home")));
+        assert_eq!(
+            fallback_home,
+            Some(PathBuf::from("/tmp/fake-home/.owo/global/logs"))
+        );
+
+        let empty_owo_home =
+            default_log_dir_with(Some(Path::new("")), Some(Path::new("/tmp/fake-home")));
+        assert_eq!(
+            empty_owo_home,
+            Some(PathBuf::from("/tmp/fake-home/.owo/global/logs"))
+        );
+
+        assert_eq!(default_log_dir_with(None, None), None);
+
+        if let Some(resolved) = default_log_dir() {
+            let text = resolved.display().to_string();
+            assert!(
+                text.ends_with("/global/logs"),
+                "default_log_dir must end with /global/logs, got {text}"
+            );
+            assert!(
+                !text.contains("Library/Logs/OwO"),
+                "default_log_dir must never resolve to Library/Logs/OwO, got {text}"
+            );
+        }
     }
 }
