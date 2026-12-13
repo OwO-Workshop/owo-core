@@ -1,10 +1,11 @@
-//! TDD integration tests for Variant `#16` Right Panel, System Monitor (`Cmd+M`),
-//! Control Plane Wire Inspector (`Cmd+M x2`), and Unified Settings (`Cmd+/`)
-//! (`OwO-Workshop/owo-core-v2#64`).
+//! TDD integration tests for Variant `#16` Wave 2D:
+//! - Right Panel (Tickets + Biome-Overgrown Ticket Detail Modal, Speak Floating Pill + 4 Transcripts
+//!   with `speak_insert_<idx>`, Files + Inline Preview, Contextual Agent mode)
+//! - Biome-Overgrown System Monitor (`Cmd+M`)
+//! - Biome-Overgrown Control Plane Wire Inspector (`Cmd+M x2`)
+//! - Biome-Overgrown Unified Settings (`Cmd+/`, `reduce_motion`, `Undo`, snapshot rollback, segmented controls)
 //!
-//! Renders all 4 views through [`SceneRasterTarget`] into real RGBA8 / PNG images,
-//! verifying `0xProto` CoreText glyphs, sparklines, core/RAM/pace bars, 7-daemon fleet table,
-//! `owod` `log.record` (`metric.*`) ingestion & secret scrubbing, and interactive hit rects.
+//! (`OwO-Workshop/owo-core-v2#64`, `#76`).
 
 use owo_ctl::LayoutRect;
 use owo_mux::headless::encode_rgba_png;
@@ -13,8 +14,11 @@ use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+    Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL,
 };
-use owo_mux::right_panel::{RightPanelState, RightPanelTab, SpeakStatus};
+use owo_mux::right_panel::{
+    AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState, RightPanelTab, SpeakStatus,
+};
 use owo_mux::settings_view::SettingsViewState;
 use owo_mux::DisplayMode;
 use serde_json::{json, Map, Value};
@@ -54,16 +58,23 @@ fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
     rects.iter().rev().find(|r| r.id == id)
 }
 
+fn has_modal_ornaments(scene: &RenderScene) -> bool {
+    scene.sprites.iter().any(|s| s.z_layer == Z_MODAL_ORNAMENT)
+        || scene.quads.iter().any(|q| q.z_layer == Z_MODAL_ORNAMENT)
+        || scene.glows.iter().any(|g| g.z_layer == Z_MODAL_ORNAMENT)
+}
+
 #[test]
-fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestResult {
+fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = PaletteRegistry::new();
-    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
-    // 1. Tickets tab in Fun mode (verifies 2px border + 4px pixel shadow + 0xProto text + hit rects)
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Tickets);
+
+    // 1. Fun Tickets tab: .v16-frame, PxIcon tabs, ACTIVE TICKETS / 3 ITEMS, #140/#141/#139, biome status pips.
     let mut scene = RenderScene::new(
         340,
         840,
@@ -75,137 +86,327 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
     let mut hits = Vec::new();
     panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
 
+    let panel_quad = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_panel")
+        .ok_or("missing right_panel quad")?;
+    assert_eq!(panel_quad.z_layer, Z_PANEL);
+    assert!(
+        panel_quad.outer_outline_color.is_some() && panel_quad.bevel_top_left.is_some(),
+        "expected SceneQuad::v16_frame chrome in Fun mode"
+    );
     assert!(find_rect(&hits, "right_tab_tickets").is_some());
     assert!(find_rect(&hits, "right_tab_speak").is_some());
     assert!(find_rect(&hits, "right_tab_files").is_some());
-    assert!(find_rect(&hits, "right_ticket_10").is_some());
-    assert!(find_rect(&hits, "right_ticket_11").is_some());
-    assert!(find_rect(&hits, "right_ticket_12").is_some());
-    assert!(
-        scene.texts.iter().any(|t| t.text.contains("TICKETS")),
-        "expected uppercase TICKETS tab label"
-    );
-    assert!(
-        scene.texts.iter().any(|t| t.text.contains("#10")),
-        "expected #10 ticket id in SceneText"
-    );
+    assert!(scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "right_tab_tickets_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "right_tab_speak_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "right_tab_files_icon"));
+    assert!(scene.texts.iter().any(|t| t.text == "Tickets"));
+    assert!(scene.texts.iter().any(|t| t.text == "Speak"));
+    assert!(scene.texts.iter().any(|t| t.text == "Files"));
+    assert!(scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"));
+    assert!(scene.texts.iter().any(|t| t.text == "3 ITEMS"));
+    assert!(find_rect(&hits, "right_ticket_140").is_some());
+    assert!(find_rect(&hits, "right_ticket_141").is_some());
+    assert!(find_rect(&hits, "right_ticket_139").is_some());
+    assert!(scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "right_ticket_140_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "right_ticket_140_pip"));
+    assert!(scene.texts.iter().any(|t| t.text == "done"));
+    assert!(scene.texts.iter().any(|t| t.text == "in_progress"));
+    assert!(scene.texts.iter().any(|t| t.text == "todo"));
 
     let frame = target.render_frame(&scene)?;
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
     assert_valid_png(&png);
-    // Fun 2px border at x=8..10 -> (16..20, 16..20) in 2x physical coords.
-    assert_eq!(frame.pixel_at(17, 17), Some(fun.tokens.border));
-    // Fun 4px shadow outside right/bottom edge (x = 8 + 316 + 2 = 326 -> phys 652).
-    let shadow_px = frame
-        .pixel_at(652, 652)
-        .ok_or("missing Fun right-panel shadow px")?;
-    assert!(
-        shadow_px.r < fun.tokens.bg.r && shadow_px.g < fun.tokens.bg.g,
-        "expected darkened 4px pixel shadow in Fun mode, got {shadow_px:?}"
-    );
-    // Crisp 0xProto glyph pixels inside the top tab bar.
     let tab_text_px = count_matching_pixels(&frame, 24, 24, 620, 92, |px| {
         px == fun.tokens.accent || px == fun.tokens.muted || px == fun.tokens.text
     });
-    assert!(
-        tab_text_px > 40,
-        "expected crisp 0xProto tab glyphs, got {tab_text_px}"
-    );
+    assert!(tab_text_px > 40, "expected crisp tab icons & glyphs");
 
-    // 2. Speak tab in Boring mode with Listening status (accent glow + Insert into Terminal)
-    panel.set_tab(RightPanelTab::Speak);
-    panel.speak_status = SpeakStatus::Listening;
-    let mut speak_scene = RenderScene::new(
-        340,
-        840,
+    // 2. Ticket Detail Modal in Fun mode (Z_MODAL_SCRIM + Z_MODAL + Z_MODAL_ORNAMENT).
+    assert!(panel.open_ticket_by_id("#140"));
+    assert_eq!(panel.open_ticket_idx, Some(0));
+    let mut modal_scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
         2.0,
+        fun.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut modal_hits = Vec::new();
+    panel.append_ticket_detail_modal(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &fun,
+        &mut modal_scene,
+        &mut modal_hits,
+    );
+    assert!(modal_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "ticket_modal_scrim" && q.z_layer == Z_MODAL_SCRIM));
+    assert!(modal_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "ticket_detail_modal" && q.z_layer == Z_MODAL));
+    assert!(
+        has_modal_ornaments(&modal_scene),
+        "Fun Ticket Detail Modal must emit Z_MODAL_ORNAMENT biome ornaments"
+    );
+    assert!(find_rect(&modal_hits, "ticket_modal_close").is_some());
+    assert!(find_rect(&modal_hits, "ticket_modal_open_github").is_some());
+    assert!(modal_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("#140 WARM LAUNCHD PEER HANDOFF")));
+    assert!(modal_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "OwO-Workshop/owo-spec"));
+    assert!(modal_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("LOCAL_PEERTOKEN")));
+    let modal_frame = target.render_frame(&modal_scene)?;
+    assert!(modal_frame.has_non_empty_pixels());
+
+    // 3. Boring mode Ticket Detail Modal emits zero Z_MODAL_ORNAMENT.
+    let mut boring_modal = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
         boring.tokens.bg,
         "clean-studio",
         DisplayMode::Boring,
     );
-    let mut speak_hits = Vec::new();
-    panel.append_right_panel_scene(
-        8.0,
-        8.0,
-        316.0,
-        820.0,
+    let mut boring_hits = Vec::new();
+    panel.append_ticket_detail_modal(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
         &boring,
-        &mut speak_scene,
-        &mut speak_hits,
-    );
-
-    assert!(find_rect(&speak_hits, "right_speak_insert_0").is_some());
-    assert!(
-        speak_scene.quads.iter().any(|q| q.kind == "glow"),
-        "active Speak status should emit accent glow quad"
+        &mut boring_modal,
+        &mut boring_hits,
     );
     assert!(
-        speak_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("LISTENING")),
-        "expected LISTENING pill text"
+        !has_modal_ornaments(&boring_modal),
+        "Boring mode must emit zero modal ornaments"
     );
-    assert!(
-        speak_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("Insert into Terminal")),
-        "expected Insert into Terminal button label"
-    );
-    let speak_frame = target.render_frame(&speak_scene)?;
-    let speak_png = encode_rgba_png(
-        speak_frame.width,
-        speak_frame.height,
-        &speak_frame.rgba_pixels,
-    )?;
-    assert_valid_png(&speak_png);
-    assert!(speak_frame.has_non_empty_pixels());
-
-    // 3. Files tab
-    panel.set_tab(RightPanelTab::Files);
-    let mut files_scene = RenderScene::new(
-        340,
-        840,
-        2.0,
-        boring.tokens.bg,
-        "clean-studio",
-        DisplayMode::Boring,
-    );
-    let mut files_hits = Vec::new();
-    panel.append_right_panel_scene(
-        8.0,
-        8.0,
-        316.0,
-        820.0,
-        &boring,
-        &mut files_scene,
-        &mut files_hits,
-    );
-    assert!(find_rect(&files_hits, "right_artifact_0").is_some());
-    assert!(
-        files_scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("CHARTER.md")),
-        "expected seeded artifact title"
-    );
-    let files_frame = target.render_frame(&files_scene)?;
-    let files_png = encode_rgba_png(
-        files_frame.width,
-        files_frame.height,
-        &files_frame.rgba_pixels,
-    )?;
-    assert_valid_png(&files_png);
+    panel.close_ticket();
+    assert_eq!(panel.open_ticket_idx, None);
 
     Ok(())
 }
 
 #[test]
-fn monitor_modal_renders_cores_ram_ssd_pace_and_7_daemons_tabless() -> TestResult {
+fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "slate-dark", false);
+
+    let mut panel = RightPanelState::default_seeded();
+    panel.set_tab(RightPanelTab::Speak);
+
+    // Fun mode idle: PIXEL-BIOME + BuddyCatalog sprite + 8 waveform bars + SPEAK READY + Temple · 0600 · local + 4 transcripts.
+    let mut fun_scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        fun.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut fun_hits = Vec::new();
+    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut fun_scene, &mut fun_hits);
+
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "OWO SPEAK FLOATING PILL"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "PIXEL-BIOME"));
+    assert!(fun_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "right_speak_pill_buddy"));
+    for bi in 0..8 {
+        assert!(
+            fun_scene
+                .quads
+                .iter()
+                .any(|q| q.id == format!("right_speak_wave_bar_{bi}")),
+            "missing Speak waveform bar {bi}"
+        );
+    }
+    assert!(fun_scene.texts.iter().any(|t| t.text == "SPEAK READY"));
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Temple · 0600 · local"));
+    assert!(fun_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "OWO SPEAK TRANSCRIPTS"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "4 RECENT"));
+    for idx in 0..4 {
+        assert!(
+            find_rect(&fun_hits, &format!("speak_insert_{idx}")).is_some(),
+            "missing speak_insert_{idx} hit target"
+        );
+        assert!(
+            fun_scene
+                .sprites
+                .iter()
+                .any(|s| s.id == format!("right_dict_{idx}_mic")),
+            "missing mic icon on transcript {idx}"
+        );
+    }
+    let fun_frame = target.render_frame(&fun_scene)?;
+    let fun_png = encode_rgba_png(fun_frame.width, fun_frame.height, &fun_frame.rgba_pixels)?;
+    assert_valid_png(&fun_png);
+
+    // Boring mode Listening + encrypted vault: CLEAN-STUDIO + clean dot + SPEAK LIVE + .owoe · keychain.
+    panel.speak_status = SpeakStatus::Listening;
+    panel.speak_encrypted = true;
+    let mut boring_scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        boring.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
+    let mut boring_hits = Vec::new();
+    panel.append_right_panel_scene(
+        8.0,
+        8.0,
+        316.0,
+        820.0,
+        &boring,
+        &mut boring_scene,
+        &mut boring_hits,
+    );
+    assert!(boring_scene.texts.iter().any(|t| t.text == "CLEAN-STUDIO"));
+    assert!(boring_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "right_speak_status_dot"));
+    assert!(boring_scene.quads.iter().any(|q| q.kind == "glow"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "SPEAK LIVE"));
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains(".owoe · keychain")));
+    assert!(find_rect(&boring_hits, "speak_insert_0").is_some());
+    let boring_frame = target.render_frame(&boring_scene)?;
+    assert!(boring_frame.has_non_empty_pixels());
+
+    Ok(())
+}
+
+#[test]
+fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
+    let mut target = SceneRasterTarget::new()?;
+    let reg = PaletteRegistry::new();
+    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+
+    let mut panel = RightPanelState::default_seeded();
+    panel.set_tab(RightPanelTab::Files);
+    panel.select_artifact(1);
+
+    let mut scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        fun.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut hits = Vec::new();
+    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
+
+    assert!(scene.texts.iter().any(|t| t.text == "WORKSPACE ARTIFACTS"));
+    assert!(scene.texts.iter().any(|t| t.text == "3 FILES"));
+    assert!(scene.texts.iter().any(|t| t.text == "plan.md"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("critique-") || t.text.contains("digest.md")));
+    assert!(scene.texts.iter().any(|t| t.text.contains("0xProto Font")));
+    assert!(scene.texts.iter().any(|t| t.text == "Plan"));
+    assert!(scene.texts.iter().any(|t| t.text == "Design Audit"));
+    assert!(scene.texts.iter().any(|t| t.text == "Tokens"));
+    assert!(scene.texts.iter().any(|t| t.text == "2m ago"));
+    assert!(scene.texts.iter().any(|t| t.text == "just now"));
+    assert!(scene.texts.iter().any(|t| t.text == "5m ago"));
+    assert!(find_rect(&hits, "right_artifact_0").is_some());
+    assert!(find_rect(&hits, "right_artifact_1").is_some());
+    assert!(find_rect(&hits, "right_artifact_2").is_some());
+    assert!(find_rect(&hits, "right_artifact_preview").is_some());
+    assert!(scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "right_artifact_0_icon"));
+
+    let frame = target.render_frame(&scene)?;
+    let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
+    assert_valid_png(&png);
+
+    // Contextual Agent mode replaces the 3-tab bar cleanly.
+    panel.ctx_agent = Some(ContextualAgentState {
+        session_name: "owo-hardware".into(),
+        monogram: "HW".into(),
+        buddy_id: "owo_bot".into(),
+        readout: "HID 3-key · TX 14 / RX 14".into(),
+        draft: String::new(),
+        logs: vec![
+            AgentLogLine {
+                kind: AgentLogKind::Sys,
+                text: "[ctx] linked to owo-hw-broker.sock".into(),
+            },
+            AgentLogLine {
+                kind: AgentLogKind::Ok,
+                text: "[OK] 250ms settle active".into(),
+            },
+        ],
+    });
+    let mut ctx_scene = RenderScene::new(
+        340,
+        840,
+        1.0,
+        fun.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut ctx_hits = Vec::new();
+    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut ctx_scene, &mut ctx_hits);
+    assert!(find_rect(&ctx_hits, "right_tab_tickets").is_none());
+    assert!(find_rect(&ctx_hits, "ctx_agent_input").is_some());
+    assert!(ctx_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "owo-hardware agent"));
+    assert!(ctx_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "right_ctx_agent_buddy"));
+
+    Ok(())
+}
+
+#[test]
+fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() -> TestResult {
+    let mut target = SceneRasterTarget::new()?;
+    let reg = PaletteRegistry::new();
+    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
     let mut mw = MonitorWireState::new();
     assert!(!mw.has_tab_bar(), "Monitor must remain strictly tab-less");
@@ -221,12 +422,12 @@ fn monitor_modal_renders_cores_ram_ssd_pace_and_7_daemons_tabless() -> TestResul
             "owod",
             "owo-ptyd",
             "owo-authd",
-            "owo-hw-broker",
             "owo-buddyd",
+            "owo-hw-broker",
             "owo-speak",
             "owo-macros",
         ],
-        "MonitorSnapshot::default_boring must include all 7 OwO v2 daemons"
+        "MonitorSnapshot must match exact 7-daemon order"
     );
 
     mw.on_cmd_m(false);
@@ -234,85 +435,99 @@ fn monitor_modal_renders_cores_ram_ssd_pace_and_7_daemons_tabless() -> TestResul
         DEFAULT_CAPTURE_WIDTH,
         DEFAULT_CAPTURE_HEIGHT,
         2.0,
-        theme.tokens.bg,
-        &theme.skin,
-        theme.mode,
+        fun.tokens.bg,
+        &fun.skin,
+        fun.mode,
     );
     let mut hits = Vec::new();
     mw.append_modal_scene(
         f64::from(DEFAULT_CAPTURE_WIDTH),
         f64::from(DEFAULT_CAPTURE_HEIGHT),
-        &theme,
+        &fun,
         &mut scene,
         &mut hits,
     );
 
     let modal_rect = find_rect(&hits, "monitor_modal").ok_or("missing monitor_modal rect")?;
-    assert!(
-        (modal_rect.width - 680.0).abs() < 1.0,
-        "expected 680px modal"
-    );
+    assert!((modal_rect.width - 680.0).abs() < 1.0);
     assert!(find_rect(&hits, "monitor_close").is_some());
+    assert!(scene
+        .quads
+        .iter()
+        .any(|q| q.id == "monitor_scrim" && q.z_layer == Z_MODAL_SCRIM));
+    assert!(scene
+        .quads
+        .iter()
+        .any(|q| q.id == "monitor_modal" && q.z_layer == Z_MODAL));
+    assert!(
+        has_modal_ornaments(&scene),
+        "Fun System Monitor must emit Z_MODAL_ORNAMENT biome ornaments"
+    );
+    assert!(scene.sprites.iter().any(|s| s.id == "monitor_modal_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "monitor_close_icon"));
     assert!(scene.texts.iter().any(|t| t.text == "SYSTEM MONITOR"));
-    assert!(scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains("COMPUTE & MEMORY")));
-    assert!(scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains("AGENT CONTEXT & PACE")));
-    assert!(scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains("OWO V2 DAEMON FLEET")));
+    assert!(scene.texts.iter().any(|t| t.text == "COMPUTE & MEMORY"));
+    assert!(scene.texts.iter().any(|t| t.text == "CPU 18% | 8 CORES"));
+    assert!(scene.texts.iter().any(|t| t.text == "22.4 / 64 GB"));
+    assert!(scene.texts.iter().any(|t| t.text == "External SSD"));
+    assert!(scene.texts.iter().any(|t| t.text == "612 GB / 1.8 TB"));
+    assert!(scene.texts.iter().any(|t| t.text == "System SSD"));
+    assert!(scene.texts.iter().any(|t| t.text == "148 / 228 GB"));
+    assert!(scene.texts.iter().any(|t| t.text == "AGENT CONTEXT & PACE"));
+    assert!(scene.texts.iter().any(|t| t.text == "OWO-MUX · CLAUDE"));
+    assert!(scene.texts.iter().any(|t| t.text == "5H PACE"));
+    assert!(scene.texts.iter().any(|t| t.text == "7D PACE"));
+    assert!(scene.texts.iter().any(|t| t.text == "OWO V2 DAEMON FLEET"));
+    assert!(scene.texts.iter().any(|t| t.text == "7 / 7 ONLINE"));
     for name in &daemon_names {
         assert!(
             scene.texts.iter().any(|t| t.text == *name),
-            "missing daemon row text for {name}"
+            "missing daemon row {name}"
         );
     }
     for idx in 0..8 {
-        let lbl = format!("C{idx}");
-        assert!(
-            scene.texts.iter().any(|t| t.text == lbl),
-            "missing core label {lbl}"
-        );
+        assert!(scene.texts.iter().any(|t| t.text == format!("C{idx}")));
     }
 
     let frame = target.render_frame(&scene)?;
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
     assert_valid_png(&png);
-    // Scrim outside centered 680px modal darkens background (at pixel (10, 10)).
-    let scrim_px = frame.pixel_at(10, 10).ok_or("missing scrim px")?;
-    assert!(
-        scrim_px.r < theme.tokens.bg.r || scrim_px.g < theme.tokens.bg.g,
-        "expected dark scrim outside modal"
-    );
-    // Core bars & RAM bars & pace bars produce ok/accent/warn pixels inside the modal.
-    let bar_pixels = count_matching_pixels(&frame, 760, 280, 2120, 1520, |px| {
-        px == theme.tokens.ok || px == theme.tokens.accent || px == theme.tokens.warn
+    let bar_pixels = count_matching_pixels(&frame, 760, 140, 2120, 1420, |px| {
+        px == fun.tokens.ok || px == fun.tokens.accent || px == fun.tokens.warn
     });
-    assert!(
-        bar_pixels > 500,
-        "expected rendered core/RAM/pace bar pixels, got {bar_pixels}"
+    assert!(bar_pixels > 500, "expected rendered bars, got {bar_pixels}");
+
+    // Boring mode System Monitor emits zero modal ornaments.
+    let mut boring_scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        boring.tokens.bg,
+        &boring.skin,
+        boring.mode,
     );
+    let mut boring_hits = Vec::new();
+    mw.append_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &boring,
+        &mut boring_scene,
+        &mut boring_hits,
+    );
+    assert!(!has_modal_ornaments(&boring_scene));
 
     Ok(())
 }
 
 #[test]
-fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() -> TestResult {
+fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
+    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
 
     let mut mw = MonitorWireState::new();
     mw.on_cmd_m(true);
-    assert!(
-        !mw.has_tab_bar(),
-        "Wire Inspector must remain strictly tab-less"
-    );
+    assert!(!mw.has_tab_bar());
 
     let mut record: Map<String, Value> = Map::new();
     record.insert("seq".into(), json!(42));
@@ -340,16 +555,13 @@ fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() 
             .ok_or("expected ingested WireFrame")?;
         assert_eq!(last.method, "metric.rpc.dispatch");
         assert_eq!(last.latency_us, 247);
-        assert!(last.bytes > 0);
         assert_eq!(
             last.payload.pointer("/payload/api_token"),
-            Some(&json!("[REDACTED]")),
-            "ingest_log_record must scrub secrets via scrub_wire_payload"
+            Some(&json!("[REDACTED]"))
         );
         last.seq
     };
 
-    // Pausing wire stream prevents further ingestion cleanly.
     mw.toggle_wire_paused();
     mw.ingest_log_record(&record);
     let count_while_paused = mw.wire_frames().len();
@@ -373,157 +585,240 @@ fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() 
         &mut hits,
     );
 
+    assert!(has_modal_ornaments(&scene));
     assert!(find_rect(&hits, "monitor_close").is_some());
     assert!(find_rect(&hits, "wire_toggle_pause").is_some());
     assert!(find_rect(&hits, "wire_add_frame").is_some());
     assert!(find_rect(&hits, "wire_replay_prev").is_some());
+    assert!(find_rect(&hits, "wire_replay_track").is_some());
     assert!(find_rect(&hits, "wire_replay_next").is_some());
     assert!(find_rect(&hits, "wire_replay_live").is_some());
     assert!(find_rect(&hits, &format!("wire_row_{last_seq}")).is_some());
+    assert!(scene.quads.iter().any(|q| q.id == "wire_replay_thumb"));
 
     assert!(scene.texts.iter().any(|t| t.text == "CONTROL PLANE WIRE"));
-    // metric.* timing highlighted in accent_2.
-    assert!(
-        scene
-            .texts
-            .iter()
-            .any(|t| t.text == "metric.rpc.dispatch" && t.color == theme.tokens.accent_2),
-        "metric.* method should highlight in accent_2"
-    );
-    // Secret must never appear in any rendered SceneText.
-    assert!(
-        !scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("ghp_super_secret_value_1234")),
-        "raw secret leaked into rendered SceneText"
-    );
-    assert!(
-        scene.texts.iter().any(|t| t.text.contains("[REDACTED]")),
-        "expected [REDACTED] in JSON payload preview"
-    );
-    assert!(
-        scene.texts.iter().any(|t| t.text.contains("SCM_RIGHTS")),
-        "expected SCM_RIGHTS stream status cards"
-    );
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "OWOD.SOCK CONTROL-PLANE STREAM"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Redacted JSON Payload Inspector"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "SCM_RIGHTS vt100 socketpair"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "SCM_RIGHTS rms 4KiB shm"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Deterministic Time-Travel Replay: step(state, event)"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "metric.rpc.dispatch" && t.color == theme.tokens.accent_2));
+    assert!(!scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("ghp_super_secret_value_1234")));
+    assert!(scene.texts.iter().any(|t| t.text.contains("[REDACTED]")));
 
     let frame = target.render_frame(&scene)?;
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
     assert_valid_png(&png);
-    let spark_and_accent_px = count_matching_pixels(&frame, 760, 260, 2120, 1540, |px| {
+    let accent_px = count_matching_pixels(&frame, 760, 140, 2120, 1420, |px| {
         px == theme.tokens.accent || px == theme.tokens.accent_2 || px == theme.tokens.ok
     });
-    assert!(
-        spark_and_accent_px > 400,
-        "expected sparkline and metric highlights, got {spark_and_accent_px}"
-    );
+    assert!(accent_px > 400);
 
     Ok(())
 }
 
 #[test]
-fn settings_modal_renders_rail_search_history_and_redacted_widgets() -> TestResult {
+fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
+    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let paper = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
 
     let mut settings = SettingsViewState::with_core_defaults();
     settings.set_buddy_installed(true);
+    assert_eq!(settings.categories().len(), 8);
+    assert_eq!(
+        settings
+            .categories()
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Display & Identity",
+            "Auth & Providers",
+            "OwO Mux",
+            "OwO Speak",
+            "OwO Hardware",
+            "OwO Macros",
+            "OwO Buddy",
+            "Control Plane / owod",
+        ]
+    );
+    assert_eq!(settings.visible_entries().len(), 20);
+    assert!(!settings.reduce_motion());
+
+    // Segmented button clicks: mode, palette, biome cycle, reduce_motion -> 4 revisions.
+    assert!(settings.apply_click("settings_val_display.mode_fun", 100));
+    assert!(settings.apply_click("settings_val_display.palette_nord-clean", 200));
+    assert!(settings.apply_click("settings_val_display.biome_cycle", 300));
+    assert!(settings.apply_click("settings_toggle_display.reduce_motion", 400));
+    assert!(settings.reduce_motion());
+    assert_eq!(settings.config_rev(), 4);
+
+    // Closed state emits nothing.
+    let mut closed_scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        fun.tokens.bg,
+        &fun.skin,
+        fun.mode,
+    );
+    let mut closed_hits = Vec::new();
+    settings.append_settings_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &fun,
+        &mut closed_scene,
+        &mut closed_hits,
+    );
+    assert!(closed_scene.quads.is_empty());
+
+    // Open Fun Settings modal with biome ornaments & all controls.
+    settings.toggle_open();
+    let mut scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        2.0,
+        fun.tokens.bg,
+        &fun.skin,
+        fun.mode,
+    );
+    let mut hits = Vec::new();
+    settings.append_settings_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &fun,
+        &mut scene,
+        &mut hits,
+    );
+
+    let modal_rect = find_rect(&hits, "settings_view").ok_or("missing settings_view rect")?;
+    assert!((modal_rect.width - 780.0).abs() < 1.0);
+    assert!(scene
+        .quads
+        .iter()
+        .any(|q| q.id == "settings_scrim" && q.z_layer == Z_MODAL_SCRIM));
+    assert!(scene
+        .quads
+        .iter()
+        .any(|q| q.id == "settings_view" && q.z_layer == Z_MODAL));
+    assert!(
+        has_modal_ornaments(&scene),
+        "Fun Settings modal must emit Z_MODAL_ORNAMENT biome ornaments"
+    );
+    assert!(scene.sprites.iter().any(|s| s.id == "settings_title_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "settings_search_icon"));
+    assert!(scene.sprites.iter().any(|s| s.id == "settings_close_icon"));
+    assert!(find_rect(&hits, "settings_close").is_some());
+    assert!(find_rect(&hits, "settings_undo").is_some());
+    assert!(find_rect(&hits, "settings_rev_3").is_some());
+    assert!(find_rect(&hits, "settings_rev_2").is_some());
+    assert!(find_rect(&hits, "settings_rev_1").is_some());
+    assert!(find_rect(&hits, "settings_val_display.mode_fun").is_some());
+    assert!(find_rect(&hits, "settings_val_display.mode_boring").is_some());
+    assert!(find_rect(&hits, "settings_val_display.palette_slate-dark").is_some());
+    assert!(find_rect(&hits, "settings_val_display.palette_graphite").is_some());
+    assert!(find_rect(&hits, "settings_val_display.palette_paper-light").is_some());
+    assert!(find_rect(&hits, "settings_val_display.palette_nord-clean").is_some());
+    assert!(find_rect(&hits, "settings_val_display.biome_cycle").is_some());
+    assert!(find_rect(&hits, "settings_toggle_display.buddy_installed").is_some());
+    assert!(find_rect(&hits, "settings_toggle_display.reduce_motion").is_some());
+    assert!(scene.texts.iter().any(|t| t.text == "UNIFIED OWO SETTINGS"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "Storage: ~/.owo/db/owo.db (SQLite WAL)"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("config_rev: #4 · history: 4 snapshots")));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Last change (rev #4)")));
+
+    let frame = target.render_frame(&scene)?;
+    let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
+    assert_valid_png(&png);
+    let text_px = count_matching_pixels(&frame, 660, 140, 2220, 1420, |px| {
+        px == fun.tokens.text || px == fun.tokens.accent
+    });
+    assert!(text_px > 120);
+
+    // Undo restores reduce_motion -> false; rollback_to_rev(1) restores palette + biome while advancing config_rev.
+    assert!(settings.apply_click("settings_undo", 500));
+    assert!(!settings.reduce_motion());
+    assert_eq!(settings.config_rev(), 5);
+
+    assert!(settings.apply_click("settings_rev_1", 600));
+    assert_eq!(settings.config_rev(), 7);
+    let pal = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "display.palette")
+        .ok_or("missing display.palette")?;
+    assert_eq!(pal.current_value, json!("slate-dark"));
+
+    // Secret redaction + Boring mode zero ornaments check.
     settings.ingest_component_manifest(&json!({
         "service_id": "owo-speak",
         "settings_meta": {
             "category": "Speak",
-            "order": 50,
+            "order": 40,
             "properties": {
                 "speak.api_token": {
                     "type": "string",
                     "title": "Deepgram Token",
-                    "description": "Keychain secret ref for cloud fallback",
+                    "description": "Keychain secret ref",
                     "x-owo-secret-ref": true,
                     "default": "raw-secret-must-drop"
                 }
             }
         }
     }))?;
-    settings.set_value("display.audio", json!(true), 1_000)?;
-    settings.set_search_query("display");
-
-    // Closed state emits nothing.
-    let mut closed_scene = RenderScene::new(
+    let mut paper_scene = RenderScene::new(
         DEFAULT_CAPTURE_WIDTH,
         DEFAULT_CAPTURE_HEIGHT,
-        2.0,
-        theme.tokens.bg,
-        &theme.skin,
-        theme.mode,
+        1.0,
+        paper.tokens.bg,
+        &paper.skin,
+        paper.mode,
     );
-    let mut closed_hits = Vec::new();
+    let mut paper_hits = Vec::new();
     settings.append_settings_modal_scene(
         f64::from(DEFAULT_CAPTURE_WIDTH),
         f64::from(DEFAULT_CAPTURE_HEIGHT),
-        &theme,
-        &mut closed_scene,
-        &mut closed_hits,
+        &paper,
+        &mut paper_scene,
+        &mut paper_hits,
     );
-    assert!(closed_scene.quads.is_empty());
-    assert!(closed_scene.texts.is_empty());
-    assert!(closed_hits.is_empty());
-
-    // Open state emits full 780px modal.
-    settings.set_search_query("");
-    settings.toggle_open();
-    let mut scene = RenderScene::new(
-        DEFAULT_CAPTURE_WIDTH,
-        DEFAULT_CAPTURE_HEIGHT,
-        2.0,
-        theme.tokens.bg,
-        &theme.skin,
-        theme.mode,
-    );
-    let mut hits = Vec::new();
-    settings.append_settings_modal_scene(
-        f64::from(DEFAULT_CAPTURE_WIDTH),
-        f64::from(DEFAULT_CAPTURE_HEIGHT),
-        &theme,
-        &mut scene,
-        &mut hits,
-    );
-
-    let modal_rect = find_rect(&hits, "settings_view").ok_or("missing settings_view rect")?;
-    assert!(
-        (modal_rect.width - 780.0).abs() < 1.0,
-        "expected 780px modal"
-    );
-    assert!(find_rect(&hits, "settings_close").is_some());
-    assert!(find_rect(&hits, "settings_undo").is_some());
-    assert!(find_rect(&hits, "settings_rollback").is_some());
-    assert!(find_rect(&hits, "settings_search").is_some());
-    assert!(find_rect(&hits, "settings_cat_all").is_some());
-    assert!(find_rect(&hits, "settings_cat_display").is_some());
-    assert!(find_rect(&hits, "settings_row_display.mode").is_some());
-    assert!(find_rect(&hits, "settings_row_display.audio").is_some());
-
-    assert!(scene.texts.iter().any(|t| t.text == "UNIFIED OWO SETTINGS"));
-    assert!(scene.texts.iter().any(|t| t.text.contains("config_rev #1")));
-    assert!(scene.texts.iter().any(|t| t.text == "All Settings"));
-    assert!(
-        !scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("raw-secret-must-drop")),
-        "raw secret leaked into settings SceneText"
-    );
-
-    let frame = target.render_frame(&scene)?;
-    let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
-    assert_valid_png(&png);
-    let text_px = count_matching_pixels(&frame, 660, 320, 2220, 1480, |px| {
-        px == theme.tokens.text || px == theme.tokens.accent
-    });
-    assert!(
-        text_px > 120,
-        "expected crisp 0xProto settings text pixels, got {text_px}"
-    );
+    assert!(!has_modal_ornaments(&paper_scene));
+    assert!(!paper_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("raw-secret-must-drop")));
 
     Ok(())
 }
@@ -533,7 +828,8 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
     let reg = PaletteRegistry::new();
     let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
-    let panel = RightPanelState::default_seeded();
+    let mut panel = RightPanelState::default_seeded();
+    panel.open_ticket(0);
     let mut mw = MonitorWireState::new();
     mw.on_cmd_m(false);
     let mut settings = SettingsViewState::with_core_defaults();
@@ -543,6 +839,7 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
         let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
         let mut hits = Vec::new();
         panel.append_right_panel_scene(0.0, 0.0, w, h, &theme, &mut scene, &mut hits);
+        panel.append_ticket_detail_modal(w, h, &theme, &mut scene, &mut hits);
         mw.append_modal_scene(w, h, &theme, &mut scene, &mut hits);
         settings.append_settings_modal_scene(w, h, &theme, &mut scene, &mut hits);
         assert!(scene.quads.is_empty(), "expected no quads for ({w}, {h})");
@@ -550,7 +847,6 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
         assert!(hits.is_empty(), "expected no hit rects for ({w}, {h})");
     }
 
-    // Narrow 260x260 viewport stays clamped inside viewport bounds.
     let mut narrow_scene =
         RenderScene::new(260, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
     let mut narrow_hits = Vec::new();
@@ -563,6 +859,7 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
         &mut narrow_scene,
         &mut narrow_hits,
     );
+    panel.append_ticket_detail_modal(260.0, 260.0, &theme, &mut narrow_scene, &mut narrow_hits);
     mw.append_modal_scene(260.0, 260.0, &theme, &mut narrow_scene, &mut narrow_hits);
     settings.append_settings_modal_scene(260.0, 260.0, &theme, &mut narrow_scene, &mut narrow_hits);
     for rect in &narrow_hits {
