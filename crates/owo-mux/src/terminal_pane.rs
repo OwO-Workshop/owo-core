@@ -169,6 +169,90 @@ pub struct ResizeRequest {
     pub rows: u16,
 }
 
+const BRACKETED_PASTE_START: &str = "\x1b[200~";
+const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+fn strip_bracketed_paste_markers(text: &str) -> String {
+    let mut out = text.to_owned();
+    loop {
+        let next = out
+            .replace(BRACKETED_PASTE_START, "")
+            .replace(BRACKETED_PASTE_END, "");
+        if next.len() == out.len() {
+            return next;
+        }
+        out = next;
+    }
+}
+
+/// Formats clipboard or prompt text for delivery to a PTY.
+///
+/// When `bracketed` (`CSI ? 2004 h`) is enabled, strips embedded `\x1b[200~` and `\x1b[201~`
+/// markers (including nested/smuggled forms) and frames the payload in `\x1b[200~...\x1b[201~`.
+#[must_use]
+pub fn format_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let sanitized = strip_bracketed_paste_markers(text);
+    let mut framed = Vec::with_capacity(
+        BRACKETED_PASTE_START.len() + sanitized.len() + BRACKETED_PASTE_END.len(),
+    );
+    framed.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
+    framed.extend_from_slice(sanitized.as_bytes());
+    framed.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
+    framed
+}
+
+/// Inclusive cell-coordinate selection inside the VT100 terminal buffer.
+///
+/// Row indices are absolute (`0..scrollback_len + rows`) on the primary screen,
+/// or `0..rows` while the alternate screen buffer is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: (usize, u16),
+    pub focus: (usize, u16),
+}
+
+impl TerminalSelection {
+    /// Returns `(start, end)` ordered lexicographically by `(row, col)`.
+    #[must_use]
+    pub const fn normalized(self) -> ((usize, u16), (usize, u16)) {
+        if self.anchor.0 < self.focus.0
+            || (self.anchor.0 == self.focus.0 && self.anchor.1 <= self.focus.1)
+        {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AlternateBufferSnapshot {
+    cells: Vec<Vec<TerminalCell>>,
+    cursor_row: u16,
+    cursor_col: u16,
+    saved_cursor: (u16, u16),
+    active_fg: Option<TerminalColor>,
+    active_bg: Option<TerminalColor>,
+    active_bold: bool,
+    active_inverse: bool,
+    scroll_offset: usize,
+}
+
+fn resize_cell_grid(cells: &[Vec<TerminalCell>], cols: u16, rows: u16) -> Vec<Vec<TerminalCell>> {
+    let new_cols = usize::from(cols);
+    let new_rows = usize::from(rows);
+    let mut next = vec![vec![TerminalCell::default(); new_cols]; new_rows];
+    for (r, old_row) in cells.iter().take(new_rows).enumerate() {
+        for (c, cell) in old_row.iter().take(new_cols).enumerate() {
+            next[r][c] = *cell;
+        }
+    }
+    next
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParserState {
     Ground,
@@ -201,6 +285,10 @@ pub struct Vt100Screen {
     active_bg: Option<TerminalColor>,
     active_bold: bool,
     active_inverse: bool,
+    alt_saved: Option<AlternateBufferSnapshot>,
+    cursor_visible: bool,
+    bracketed_paste: bool,
+    selection: Option<TerminalSelection>,
     title: Option<String>,
     bell_count: u64,
     parser: ParserState,
@@ -226,6 +314,10 @@ impl Vt100Screen {
             active_bg: None,
             active_bold: false,
             active_inverse: false,
+            alt_saved: None,
+            cursor_visible: true,
+            bracketed_paste: false,
+            selection: None,
             title: None,
             bell_count: 0,
             parser: ParserState::Ground,
@@ -253,6 +345,10 @@ impl Vt100Screen {
             active_bg: None,
             active_bold: false,
             active_inverse: false,
+            alt_saved: None,
+            cursor_visible: true,
+            bracketed_paste: false,
+            selection: None,
             title: None,
             bell_count: 0,
             parser: ParserState::Ground,
@@ -285,6 +381,130 @@ impl Vt100Screen {
         self.bell_count
     }
 
+    /// Returns `true` while the VT100 alternate screen buffer (`?1049h`/`?1047h`/`?47h`) is active.
+    #[must_use]
+    pub const fn in_alternate_screen(&self) -> bool {
+        self.alt_saved.is_some()
+    }
+
+    /// Returns `true` when DEC private cursor visibility (`?25h`) is enabled.
+    #[must_use]
+    pub const fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled.
+    #[must_use]
+    pub const fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// Returns the active viewport cell selection, if any.
+    #[must_use]
+    pub const fn selection(&self) -> Option<TerminalSelection> {
+        self.selection
+    }
+
+    /// Sets the active viewport cell selection, clamping endpoints to valid coordinates.
+    pub fn set_selection(&mut self, selection: TerminalSelection) {
+        let max_row = self.total_row_count().saturating_sub(1);
+        let max_col = self.cols.saturating_sub(1);
+        self.selection = Some(TerminalSelection {
+            anchor: (
+                selection.anchor.0.min(max_row),
+                selection.anchor.1.min(max_col),
+            ),
+            focus: (
+                selection.focus.0.min(max_row),
+                selection.focus.1.min(max_col),
+            ),
+        });
+    }
+
+    /// Clears the active viewport cell selection.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn total_row_count(&self) -> usize {
+        if self.in_alternate_screen() {
+            self.cells.len()
+        } else {
+            self.scrollback_cells.len().saturating_add(self.cells.len())
+        }
+    }
+
+    /// Maps a visible viewport row (`0..self.rows`) to its absolute buffer row index.
+    #[must_use]
+    pub fn visible_row_to_abs(&self, row_idx: usize) -> Option<usize> {
+        if row_idx >= usize::from(self.rows) {
+            return None;
+        }
+        if self.in_alternate_screen() {
+            Some(row_idx)
+        } else {
+            let total_sb = self.scrollback_cells.len();
+            let offset = self.scroll_offset.min(total_sb);
+            Some((total_sb - offset) + row_idx)
+        }
+    }
+
+    fn row_cells_at_abs(&self, abs_row: usize) -> Option<&[TerminalCell]> {
+        if self.in_alternate_screen() {
+            self.cells.get(abs_row).map(Vec::as_slice)
+        } else {
+            let total_sb = self.scrollback_cells.len();
+            if abs_row < total_sb {
+                self.scrollback_cells.get(abs_row).map(Vec::as_slice)
+            } else {
+                self.cells.get(abs_row - total_sb).map(Vec::as_slice)
+            }
+        }
+    }
+
+    /// Extracts trimmed lines for the active viewport selection, joined by `\n`.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let ((start_row, start_col), (end_row, end_col)) = sel.normalized();
+        let max_row = self.total_row_count().saturating_sub(1);
+        let first_row = start_row.min(max_row);
+        let last_row = end_row.min(max_row);
+        let cols = usize::from(self.cols);
+        let mut lines = Vec::with_capacity(last_row.saturating_sub(first_row) + 1);
+
+        for abs_row in first_row..=last_row {
+            let c0 = if abs_row == first_row {
+                usize::from(start_col)
+            } else {
+                0
+            };
+            let c1 = if abs_row == last_row {
+                usize::from(end_col)
+            } else {
+                cols.saturating_sub(1)
+            };
+            let line = self
+                .row_cells_at_abs(abs_row)
+                .map_or_else(String::new, |row| {
+                    if c0 >= row.len() || c0 > c1 {
+                        String::new()
+                    } else {
+                        let end_excl = (c1 + 1).min(row.len());
+                        let raw: String = row[c0..end_excl].iter().map(|c| c.ch).collect();
+                        raw.trim_end().to_owned()
+                    }
+                });
+            lines.push(line);
+        }
+
+        if lines.iter().all(String::is_empty) {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
     #[must_use]
     pub fn scrollback(&self) -> &VecDeque<String> {
         &self.scrollback
@@ -304,6 +524,10 @@ impl Vt100Screen {
 
     /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
+        if self.in_alternate_screen() {
+            self.scroll_offset = 0;
+            return;
+        }
         let max_offset = self.scrollback_cells.len();
         if delta >= 0 {
             self.scroll_offset = self
@@ -323,17 +547,8 @@ impl Vt100Screen {
     /// Zero-allocation slice lookup for visible row `row_idx` (`0..self.rows`) at the current `scroll_offset`.
     #[must_use]
     pub fn viewport_row(&self, row_idx: usize) -> Option<&[TerminalCell]> {
-        if row_idx >= usize::from(self.rows) {
-            return None;
-        }
-        let total_sb = self.scrollback_cells.len();
-        let offset = self.scroll_offset.min(total_sb);
-        let abs_idx = (total_sb - offset) + row_idx;
-        if abs_idx < total_sb {
-            self.scrollback_cells.get(abs_idx).map(Vec::as_slice)
-        } else {
-            self.cells.get(abs_idx - total_sb).map(Vec::as_slice)
-        }
+        let abs_idx = self.visible_row_to_abs(row_idx)?;
+        self.row_cells_at_abs(abs_idx)
     }
 
     /// Returns the `rows` visible grid rows accounting for `scroll_offset`, normalized to `cols`.
@@ -391,24 +606,23 @@ impl Vt100Screen {
         if cols == 0 || rows == 0 {
             return Err(TerminalError::InvalidDimensions { cols, rows });
         }
-        let new_cols = usize::from(cols);
-        let new_rows = usize::from(rows);
-        let mut next = vec![vec![TerminalCell::default(); new_cols]; new_rows];
-        for (r, old_row) in self.cells.iter().take(new_rows).enumerate() {
-            for (c, cell) in old_row.iter().take(new_cols).enumerate() {
-                next[r][c] = *cell;
-            }
-        }
+        self.cells = resize_cell_grid(&self.cells, cols, rows);
         self.cols = cols;
         self.rows = rows;
-        self.cells = next;
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.saved_cursor = (
             self.saved_cursor.0.min(rows.saturating_sub(1)),
             self.saved_cursor.1.min(cols.saturating_sub(1)),
         );
-        self.scroll_offset = self.scroll_offset.min(self.scrollback_cells.len());
+        self.scroll_offset = if self.in_alternate_screen() {
+            0
+        } else {
+            self.scroll_offset.min(self.scrollback_cells.len())
+        };
+        if let Some(sel) = self.selection {
+            self.set_selection(sel);
+        }
         Ok(())
     }
 
@@ -558,9 +772,96 @@ impl Vt100Screen {
         self.cursor_col = self.cursor_col.saturating_add(1);
     }
 
+    fn shift_selection_on_top_evict(&mut self) {
+        if let Some(sel) = self.selection {
+            if sel.anchor.0 == 0 || sel.focus.0 == 0 {
+                self.selection = None;
+            } else {
+                self.selection = Some(TerminalSelection {
+                    anchor: (sel.anchor.0 - 1, sel.anchor.1),
+                    focus: (sel.focus.0 - 1, sel.focus.1),
+                });
+            }
+        }
+    }
+
+    fn enter_alternate_screen(&mut self) {
+        if self.alt_saved.is_some() {
+            return;
+        }
+        self.selection = None;
+        let blank =
+            vec![vec![TerminalCell::default(); usize::from(self.cols)]; usize::from(self.rows)];
+        let primary_cells = std::mem::replace(&mut self.cells, blank);
+        self.alt_saved = Some(AlternateBufferSnapshot {
+            cells: primary_cells,
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            saved_cursor: self.saved_cursor,
+            active_fg: self.active_fg,
+            active_bg: self.active_bg,
+            active_bold: self.active_bold,
+            active_inverse: self.active_inverse,
+            scroll_offset: self.scroll_offset,
+        });
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.saved_cursor = (0, 0);
+        self.scroll_offset = 0;
+        self.active_fg = None;
+        self.active_bg = None;
+        self.active_bold = false;
+        self.active_inverse = false;
+    }
+
+    fn leave_alternate_screen(&mut self) {
+        let Some(snapshot) = self.alt_saved.take() else {
+            return;
+        };
+        self.selection = None;
+        self.cells = resize_cell_grid(&snapshot.cells, self.cols, self.rows);
+        self.cursor_row = snapshot.cursor_row.min(self.rows.saturating_sub(1));
+        self.cursor_col = snapshot.cursor_col.min(self.cols.saturating_sub(1));
+        self.saved_cursor = (
+            snapshot.saved_cursor.0.min(self.rows.saturating_sub(1)),
+            snapshot.saved_cursor.1.min(self.cols.saturating_sub(1)),
+        );
+        self.active_fg = snapshot.active_fg;
+        self.active_bg = snapshot.active_bg;
+        self.active_bold = snapshot.active_bold;
+        self.active_inverse = snapshot.active_inverse;
+        self.scroll_offset = snapshot.scroll_offset.min(self.scrollback_cells.len());
+    }
+
+    fn execute_dec_private_mode(&mut self, dec_params: &str, enable: bool) {
+        for part in dec_params.split(';') {
+            let Ok(mode) = part.parse::<u16>() else {
+                continue;
+            };
+            match mode {
+                25 => self.cursor_visible = enable,
+                47 | 1047 | 1049 => {
+                    if enable {
+                        self.enter_alternate_screen();
+                    } else {
+                        self.leave_alternate_screen();
+                    }
+                }
+                2004 => self.bracketed_paste = enable,
+                _ => {}
+            }
+        }
+    }
+
     fn line_feed(&mut self) {
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
+        } else if self.in_alternate_screen() {
+            // Alternate screen suppresses primary scrollback eviction.
+            let _ = self.cells.remove(0);
+            self.shift_selection_on_top_evict();
+            self.cells
+                .push(vec![TerminalCell::default(); usize::from(self.cols)]);
         } else {
             let mut evicted = self.cells.remove(0);
             let raw_text: String = evicted.iter().map(|c| c.ch).collect();
@@ -588,6 +889,7 @@ impl Vt100Screen {
                         v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
                     });
                 self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
+                self.shift_selection_on_top_evict();
             }
             if self.scroll_offset > 0 {
                 self.scroll_offset = self
@@ -610,8 +912,14 @@ impl Vt100Screen {
     }
 
     fn execute_csi(&mut self, raw_params: &str, cmd: char) {
-        // Ignore DEC private-mode / secondary DA sequences (`?`, `>`, `<`, `=`) in standard CSI.
-        if raw_params.starts_with(['?', '>', '<', '=']) {
+        if let Some(dec_params) = raw_params.strip_prefix('?') {
+            if matches!(cmd, 'h' | 'l') {
+                self.execute_dec_private_mode(dec_params, cmd == 'h');
+            }
+            return;
+        }
+        // Ignore secondary DA / non-DEC private prefixes (`>`, `<`, `=`) in standard CSI.
+        if raw_params.starts_with(['>', '<', '=']) {
             return;
         }
         let nums: Vec<Option<u16>> = raw_params
@@ -651,6 +959,7 @@ impl Vt100Screen {
             }
             'J' => match p0 {
                 2 => {
+                    self.selection = None;
                     for row in &mut self.cells {
                         for cell in row {
                             *cell = TerminalCell::default();
@@ -944,6 +1253,7 @@ impl PtyStreamTerminal {
     pub fn detach_stream(&mut self) {
         self.stream = None;
         self.link_state = SessionLinkState::Disconnected;
+        self.screen.clear_selection();
     }
 
     #[must_use]
@@ -1234,6 +1544,86 @@ impl PtyStreamTerminal {
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
         self.screen.visible_viewport_rows()
+    }
+
+    /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled on this PTY.
+    #[must_use]
+    pub const fn bracketed_paste(&self) -> bool {
+        self.screen.bracketed_paste()
+    }
+
+    /// Writes clipboard/pasted text to the attached PTY, framing with `\x1b[200~...\x1b[201~`
+    /// (with embedded markers stripped) when bracketed paste mode (`?2004h`) is enabled.
+    pub fn send_paste(&mut self, text: &str) -> Result<usize, TerminalError> {
+        if text.is_empty() {
+            return Ok(0);
+        }
+        let payload = format_pty_paste(text, self.screen.bracketed_paste());
+        self.send_input(&payload)
+    }
+
+    #[must_use]
+    pub const fn selection(&self) -> Option<TerminalSelection> {
+        self.screen.selection()
+    }
+
+    pub fn set_selection(&mut self, selection: TerminalSelection) {
+        self.screen.set_selection(selection);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.screen.clear_selection();
+    }
+
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        self.screen.selected_text()
+    }
+
+    /// Maps a logical viewport point inside `pane` to `(abs_row, col)` using the exact
+    /// grid geometry of [`append_vt100_grid`].
+    #[must_use]
+    pub fn viewport_point_to_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
+        if !pt.0.is_finite() || !pt.1.is_finite() {
+            return None;
+        }
+        let pane = sanitize_pane(pane);
+        let (comp_geom, _) = composer_geometry_for_pane(pane, &self.composer);
+        let vp = terminal_viewport_layout(
+            pane,
+            comp_geom.composer_rect,
+            self.is_offline_banner_visible(),
+        );
+        let content = vp.grid_content_rect;
+        let grid_x = content.x + TERM_PAD_X;
+        let grid_y = content.y + TERM_PAD_Y;
+        let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
+        let grid_bottom = content.y + content.height - TERM_PAD_Y;
+        let grid_h = (grid_bottom - grid_y).max(0.0);
+        if grid_w < TERM_CELL_WIDTH || grid_h < TERM_LINE_HEIGHT {
+            return None;
+        }
+
+        let vis_cols =
+            ((grid_w / TERM_CELL_WIDTH).floor() as usize).min(usize::from(self.screen.cols()));
+        let vis_rows =
+            ((grid_h / TERM_LINE_HEIGHT).floor() as usize).min(usize::from(self.screen.rows()));
+        if vis_cols == 0 || vis_rows == 0 {
+            return None;
+        }
+
+        let vis_row = if pt.1 <= grid_y {
+            0
+        } else {
+            (((pt.1 - grid_y) / TERM_LINE_HEIGHT).floor() as usize).min(vis_rows - 1)
+        };
+        let col = if pt.0 <= grid_x {
+            0
+        } else {
+            (((pt.0 - grid_x) / TERM_CELL_WIDTH).floor() as usize).min(vis_cols - 1) as u16
+        };
+        let abs_row = self.screen.visible_row_to_abs(vis_row)?;
+        Some((abs_row, col))
     }
 
     /// Writes interactive user keystrokes directly to the attached non-blocking `stream.open` `socketpair`.
@@ -1936,8 +2326,10 @@ fn append_vt100_grid(
     let cur_row = raw_row.min(screen.rows().saturating_sub(1));
     let cur_col = raw_col.min(screen.cols().saturating_sub(1));
     let live_cursor = screen.scroll_offset() == 0;
+    let show_cursor = live_cursor && screen.cursor_visible();
 
     let is_empty_buffer = live_cursor
+        && !screen.in_alternate_screen()
         && screen.scrollback().is_empty()
         && (0..row_count).all(|idx| {
             screen.viewport_row(idx).is_none_or(|row| {
@@ -1961,18 +2353,23 @@ fn append_vt100_grid(
             align: TextAlign::Left,
             z_layer: Z_PANEL,
         });
-        // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
-        push_cursor_quad(
-            scene,
-            grid_x,
-            grid_y + TERM_LINE_HEIGHT,
-            grid_right,
-            grid_bottom,
-            t.accent,
-            viewport_focused,
-        );
+        if show_cursor {
+            // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
+            push_cursor_quad(
+                scene,
+                grid_x,
+                grid_y + TERM_LINE_HEIGHT,
+                grid_right,
+                grid_bottom,
+                t.accent,
+                viewport_focused,
+            );
+        }
         return;
     }
+
+    let normalized_sel = screen.selection().map(TerminalSelection::normalized);
+    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
 
     for row_idx in 0..row_count {
         let row_y = grid_y + (row_idx as f64) * TERM_LINE_HEIGHT;
@@ -1983,7 +2380,7 @@ fn append_vt100_grid(
             continue;
         };
 
-        let is_cursor_row = live_cursor && row_idx == usize::from(cur_row);
+        let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
         let cursor_col_idx = usize::from(cur_col);
         let last_non_trivial = row_cells
             .iter()
@@ -2050,6 +2447,42 @@ fn append_vt100_grid(
                     align: TextAlign::Left,
                     z_layer: Z_PANEL,
                 });
+            }
+        }
+
+        if let Some(((s_row, s_col), (e_row, e_col))) = normalized_sel {
+            if let Some(abs_row) = screen.visible_row_to_abs(row_idx) {
+                if abs_row >= s_row && abs_row <= e_row {
+                    let c0 = if abs_row == s_row {
+                        usize::from(s_col)
+                    } else {
+                        0
+                    };
+                    let c1 = if abs_row == e_row {
+                        usize::from(e_col)
+                    } else {
+                        usize::from(screen.cols()).saturating_sub(1)
+                    };
+                    if c0 <= c1 {
+                        let sel_x = grid_x + (c0 as f64) * TERM_CELL_WIDTH;
+                        let sel_w = (((c1 - c0 + 1) as f64) * TERM_CELL_WIDTH)
+                            .min((grid_right - sel_x).max(0.0));
+                        if sel_x < grid_right && sel_w > 0.0 {
+                            scene.push_quad(
+                                SceneQuad::new(
+                                    format!("terminal_sel_{row_idx}"),
+                                    "decoration",
+                                    sel_x,
+                                    row_y,
+                                    sel_w,
+                                    TERM_LINE_HEIGHT,
+                                    sel_color,
+                                )
+                                .with_z_layer(Z_PANEL),
+                            );
+                        }
+                    }
+                }
             }
         }
 

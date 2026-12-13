@@ -55,8 +55,9 @@ use crate::render_target::{
 use crate::right_panel::{push_px_icon_themed, RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
-    composer_geometry_for_pane, composer_max_cols_for_width, main_frame_rect,
+    composer_geometry_for_pane, composer_max_cols_for_width, format_pty_paste, main_frame_rect,
     terminal_grid_for_pane, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
+    TerminalSelection,
 };
 use crate::text_editor::{format_dropped_payload, DroppedPayload, TextEditor};
 use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
@@ -548,6 +549,7 @@ pub struct BoringShell {
     hovered_id: Option<String>,
     shift_held: bool,
     composer_selecting: bool,
+    terminal_select_anchor: Option<(usize, u16)>,
     file_drag_hover: bool,
     file_drag_over_composer: bool,
     last_viewport: (u32, u32),
@@ -674,6 +676,7 @@ impl BoringShell {
             hovered_id: None,
             shift_held: false,
             composer_selecting: false,
+            terminal_select_anchor: None,
             file_drag_hover: false,
             file_drag_over_composer: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
@@ -775,6 +778,7 @@ impl BoringShell {
             hovered_id: None,
             shift_held: false,
             composer_selecting: false,
+            terminal_select_anchor: None,
             file_drag_hover: false,
             file_drag_over_composer: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
@@ -1242,6 +1246,83 @@ impl BoringShell {
         }
     }
 
+    /// Returns the active terminal viewport text selection for clipboard copy (`Cmd+C`), if any.
+    #[must_use]
+    pub fn terminal_copy_selection(&self) -> Option<String> {
+        if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+            self.terminal.selected_text()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the active text selection for clipboard copy (`Cmd+C`): composer selection when
+    /// the composer owns focus, otherwise terminal viewport selection.
+    #[must_use]
+    pub fn copy_selection(&self) -> Option<String> {
+        if self.composer_shortcut_active() {
+            self.terminal.composer_copy_selection()
+        } else {
+            self.terminal_copy_selection()
+        }
+    }
+
+    /// Pastes clipboard text into the active modal, inline edit, composer, or attached PTY.
+    ///
+    /// When targeting an attached PTY viewport with bracketed paste (`?2004h`) enabled,
+    /// frames the sanitized payload in `\x1b[200~...\x1b[201~`.
+    pub fn paste_clipboard(&mut self, text: &str) -> Result<String, RenderError> {
+        if text.is_empty() {
+            return Ok("paste:empty".to_owned());
+        }
+        let (w, h) = self.last_viewport;
+        let grid_before = self.terminal_grid_for_current_state(w, h);
+        let action = self.route_text_input(text, true)?;
+        if self.terminal_grid_for_current_state(w, h) != grid_before {
+            let _ = self.sync_terminal_grid_for_current_viewport();
+        }
+        Ok(action)
+    }
+
+    fn route_text_input(&mut self, text: &str, is_paste: bool) -> Result<String, RenderError> {
+        let prefix = if is_paste { "paste" } else { "text" };
+        if self.left_rail.inline_edit().is_some() {
+            self.left_rail.append_edit_text(text);
+            Ok(format!("{prefix}:inline_edit"))
+        } else if self.command_palette_open {
+            self.command_palette_query.push_str(text);
+            self.command_palette_selected_idx = 0;
+            self.command_palette_scroll = 0;
+            Ok(format!("{prefix}:command_palette"))
+        } else if self.helper_modal_open {
+            self.helper_focused_chip = None;
+            self.helper_draft.push_str(text);
+            Ok(format!("{prefix}:helper_input"))
+        } else if self.settings.is_open {
+            self.settings.append_search_text(text);
+            Ok(format!("{prefix}:settings_search"))
+        } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
+            let mut next = self.monitor_wire.wire_filter().to_owned();
+            next.push_str(text);
+            self.monitor_wire.set_wire_filter(next);
+            Ok(format!("{prefix}:wire_filter"))
+        } else if self.terminal.is_attached() && !self.terminal.composer_focused() {
+            self.terminal.clear_selection();
+            self.terminal.scroll_to_bottom();
+            let res = if is_paste {
+                self.terminal.send_paste(text)
+            } else {
+                self.terminal.send_input(text.as_bytes())
+            };
+            res.map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+            Ok(format!("{prefix}:pty_stream"))
+        } else {
+            self.terminal.set_composer_focused(true);
+            self.terminal.push_composer_text(text);
+            Ok(format!("{prefix}:composer"))
+        }
+    }
+
     /// Cuts and returns the active composer text selection for clipboard cut (`Cmd+X`), if any.
     pub fn composer_cut_selection(&mut self) -> Option<String> {
         if self.composer_shortcut_active() {
@@ -1381,8 +1462,10 @@ impl BoringShell {
             (hit, format!("{prefix}:composer:{}", formatted.item_count))
         } else {
             self.focused_id = Some("terminal_viewport".to_owned());
+            self.terminal.clear_selection();
             self.terminal.scroll_to_bottom();
-            self.write_pty_or_mark_offline(formatted.text.as_bytes());
+            let payload = format_pty_paste(&formatted.text, self.terminal.bracketed_paste());
+            self.write_pty_or_mark_offline(&payload);
             (hit, format!("{prefix}:pty:{}", formatted.item_count))
         }
     }
@@ -1460,6 +1543,7 @@ impl BoringShell {
         }
         self.shift_held = false;
         self.composer_selecting = false;
+        self.terminal_select_anchor = None;
         if self.file_drag_hover || self.file_drag_over_composer {
             self.file_drag_hover = false;
             self.file_drag_over_composer = false;
@@ -5263,37 +5347,7 @@ impl BoringShell {
                 })
             }
             InjectEvent::Text { text } => {
-                let action = if self.left_rail.inline_edit().is_some() {
-                    self.left_rail.append_edit_text(text);
-                    "text:inline_edit".to_owned()
-                } else if self.command_palette_open {
-                    self.command_palette_query.push_str(text);
-                    self.command_palette_selected_idx = 0;
-                    self.command_palette_scroll = 0;
-                    "text:command_palette".to_owned()
-                } else if self.helper_modal_open {
-                    self.helper_focused_chip = None;
-                    self.helper_draft.push_str(text);
-                    "text:helper_input".to_owned()
-                } else if self.settings.is_open {
-                    self.settings.append_search_text(text);
-                    "text:settings_search".to_owned()
-                } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
-                    let mut next = self.monitor_wire.wire_filter().to_owned();
-                    next.push_str(text);
-                    self.monitor_wire.set_wire_filter(next);
-                    "text:wire_filter".to_owned()
-                } else if self.terminal.is_attached() && !self.terminal.composer_focused() {
-                    self.terminal.scroll_to_bottom();
-                    self.terminal
-                        .send_input(text.as_bytes())
-                        .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
-                    "text:pty_stream".to_owned()
-                } else {
-                    self.terminal.set_composer_focused(true);
-                    self.terminal.push_composer_text(text);
-                    "text:composer".to_owned()
-                };
+                let action = self.route_text_input(text, false)?;
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action,
@@ -5451,6 +5505,8 @@ impl BoringShell {
                 self.set_focused_panel(None);
                 self.focused_id.clone_from(&hit);
                 if is_primary {
+                    self.terminal_select_anchor = None;
+                    self.terminal.clear_selection();
                     if let Some(ref tid) = hit {
                         if let Some(sid) = tid.strip_prefix("session_close_") {
                             if !self.any_overlay_open() && self.left_rail.sessions().len() > 1 {
@@ -5487,6 +5543,9 @@ impl BoringShell {
                             let _ = self.left_rail.cancel_inline_edit();
                             self.terminal.set_composer_focused(false);
                             self.composer_selecting = false;
+                            let pane = self.terminal_pane_rect((logical_width, logical_height));
+                            self.terminal_select_anchor =
+                                self.terminal.viewport_point_to_cell(pane, pt);
                             self.focused_id = Some("terminal_viewport".to_owned());
                         }
                     }
@@ -5512,6 +5571,15 @@ impl BoringShell {
                     let (vrow, vcol, max_cols) =
                         self.terminal.composer_point_to_visual(pane, (*x, *y));
                     self.terminal.composer_mut().drag_to(vrow, vcol, max_cols);
+                }
+                if let Some(anchor) = self.terminal_select_anchor {
+                    let pane = self.terminal_pane_rect((logical_width, logical_height));
+                    if let Some(focus) = self.terminal.viewport_point_to_cell(pane, (*x, *y)) {
+                        if focus != anchor || self.terminal.selection().is_some() {
+                            self.terminal
+                                .set_selection(TerminalSelection { anchor, focus });
+                        }
+                    }
                 }
                 if self.command_palette_open {
                     if let Some(action_id) = hit
@@ -5548,6 +5616,7 @@ impl BoringShell {
                 let mut action = "pointer_up".to_owned();
                 self.wire_scrub_dragging = false;
                 self.composer_selecting = false;
+                self.terminal_select_anchor = None;
                 self.drag_origin = None;
                 if self
                     .active_hold_delete
@@ -5875,6 +5944,7 @@ impl BoringShell {
         let rows = self.terminal.screen().rows();
         let host_tele = *self.terminal.telemetry();
         let prev_id = self.terminal.session_id().to_owned();
+        self.terminal_select_anchor = None;
 
         let next_term = if let Some(mut cached) = self.session_terminals.remove(&active) {
             let _ = cached.resize(cols, rows);
@@ -6494,8 +6564,11 @@ impl BoringShell {
                     {
                         if let Some(submitted) = self.terminal.composer_submit() {
                             if self.terminal.is_attached() {
+                                self.terminal.clear_selection();
                                 self.terminal.scroll_to_bottom();
-                                self.write_pty_or_mark_offline(submitted.as_bytes());
+                                let payload =
+                                    format_pty_paste(&submitted, self.terminal.bracketed_paste());
+                                self.write_pty_or_mark_offline(&payload);
                                 self.write_pty_or_mark_offline(b"\r");
                                 return "key_tap:enter->composer_to_pty".to_owned();
                             }
@@ -7541,6 +7614,8 @@ impl BoringShell {
             "terminal_composer" => {
                 self.set_focused_panel(None);
                 let _ = self.left_rail.cancel_inline_edit();
+                self.terminal_select_anchor = None;
+                self.terminal.clear_selection();
                 self.terminal.set_composer_focused(true);
                 self.focused_id = Some("terminal_composer".to_owned());
                 let pane = self.terminal_pane_rect(viewport);
@@ -7575,6 +7650,7 @@ impl BoringShell {
                 let _ = self.left_rail.cancel_inline_edit();
                 self.terminal.set_composer_focused(false);
                 self.composer_selecting = false;
+                self.terminal.clear_selection();
                 self.focused_id = Some("terminal_viewport".to_owned());
                 format!("click:{target_id}")
             }
