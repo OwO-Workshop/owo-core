@@ -4083,3 +4083,245 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
     assert_eq!(shell.left_rail().sessions().len(), count_before_close);
     Ok(())
 }
+
+#[test]
+fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
+    use owo_mux::left_rail::LeftRailState;
+    use owo_mux::render_target::Rect;
+    use owo_mux::right_panel::{ArtifactEntry, TicketEntry};
+
+    let clock = ManualClock::new(100_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    assert!(
+        shell.is_window_active(),
+        "headless/test BoringShell must default to window_active = true"
+    );
+
+    // Seed overflowing Left Rail (15+ sessions), overflowing Right Panel (25 tickets & 25 artifacts),
+    // and deep terminal scrollback (60 lines).
+    for i in 0..12 {
+        let _ = shell.left_rail_mut().create_live_shell_session(
+            Some("REMOTE"),
+            &format!("scroll-sess-{i:02}"),
+            "mbp",
+            "owo-core-v2",
+        );
+    }
+    shell.right_panel_mut().tickets = (0..25)
+        .map(|i| TicketEntry {
+            id: format!("#{}", 300 + i),
+            title: format!("Scrollable ticket {i:02}"),
+            status: "todo".into(),
+            repo: "OwO-Workshop/owo-core-v2".into(),
+            body: format!("Detail {i}"),
+            labels: Vec::new(),
+            url: None,
+        })
+        .collect();
+    shell.right_panel_mut().artifacts = (0..25)
+        .map(|i| ArtifactEntry {
+            title: format!("doc-{i:02}.md"),
+            kind: "Plan".into(),
+            updated_label: "1m ago".into(),
+            preview: format!("Bounded preview for doc-{i:02}"),
+            path: None,
+        })
+        .collect();
+    let mut bulk = String::new();
+    for i in 0..60 {
+        bulk.push_str(&format!("\r\nscrollback-line-{i:02}"));
+    }
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(bulk.as_bytes());
+    shell.scroll_terminal(-100);
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    let layout = compute_v16_layout(1_440, 900, true);
+    let left_pt = (
+        layout.left_rail[0] + layout.left_rail[2] * 0.5,
+        layout.left_rail[1] + layout.left_rail[3] * 0.5,
+    );
+    let term_pt = (
+        layout.terminal[0] + layout.terminal[2] * 0.5,
+        layout.terminal[1] + layout.terminal[3] * 0.5,
+    );
+    let rp = layout.right_panel.ok_or("expected open right panel")?;
+    let right_pt = (rp[0] + rp[2] * 0.5, rp[1] + rp[3] * 0.5);
+    let top_pt = (
+        layout.top_bar[0] + layout.top_bar[2] * 0.5,
+        layout.top_bar[1] + layout.top_bar[3] * 0.5,
+    );
+
+    // 1. Inactive window (`window_active == false`) ignores scroll events completely on every pane.
+    assert!(shell.on_window_blur());
+    assert!(!shell.is_window_active());
+    let inactive_out = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Scroll {
+                x: left_pt.0,
+                y: left_pt.1,
+                dx: 0.0,
+                dy: -6.0,
+            },
+            InjectEvent::Scroll {
+                x: right_pt.0,
+                y: right_pt.1,
+                dx: 0.0,
+                dy: -6.0,
+            },
+            InjectEvent::Scroll {
+                x: term_pt.0,
+                y: term_pt.1,
+                dx: 0.0,
+                dy: 6.0,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().scroll_offset_px(), 0.0);
+    assert_eq!(shell.right_panel().scroll_offset_px(), 0.0);
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert!(inactive_out
+        .dispatched
+        .iter()
+        .all(|d| d.action == "scroll:ignored_inactive_window"));
+
+    // Explicit setter also gates cleanly and `on_window_focus()` re-enables scroll.
+    assert!(shell.on_window_focus());
+    assert!(shell.is_window_active());
+    assert!(shell.set_window_active(false));
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: term_pt.0,
+            y: term_pt.1,
+            dx: 0.0,
+            dy: 6.0,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert!(shell.set_window_active(true));
+
+    // 2. Scroll over Left Rail scrolls ONLY Left Rail (never Right Panel or Terminal).
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: left_pt.0,
+            y: left_pt.1,
+            dx: 0.0,
+            dy: -8.0,
+        }]),
+        &clock,
+    )?;
+    let left_after = shell.left_rail().scroll_offset_px();
+    assert!(left_after > 0.0, "Left Rail should scroll when hovered");
+    assert_eq!(shell.right_panel().scroll_offset_px(), 0.0);
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    // 3. Scroll over Right Panel scrolls ONLY Right Panel (never Left Rail or Terminal).
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: right_pt.0,
+            y: right_pt.1,
+            dx: 0.0,
+            dy: -8.0,
+        }]),
+        &clock,
+    )?;
+    let right_after = shell.right_panel().scroll_offset_px();
+    assert!(right_after > 0.0, "Right Panel should scroll when hovered");
+    assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    // 4. Scroll over Terminal scrolls ONLY Terminal (never Left Rail or Right Panel).
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: term_pt.0,
+            y: term_pt.1,
+            dx: 0.0,
+            dy: 6.0,
+        }]),
+        &clock,
+    )?;
+    let term_after = shell.terminal().scroll_offset();
+    assert!(term_after > 0, "Terminal should scroll when hovered");
+    assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
+    assert_eq!(shell.right_panel().scroll_offset_px(), right_after);
+
+    // 5. Scroll over Top Bar / non-scrollable chrome leaks into ZERO panes.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: top_pt.0,
+            y: top_pt.1,
+            dx: 0.0,
+            dy: -6.0,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
+    assert_eq!(shell.right_panel().scroll_offset_px(), right_after);
+    assert_eq!(shell.terminal().scroll_offset(), term_after);
+
+    // 6. Verify clipped Left Rail + bounded Artifact preview + §3.4 Boring vs Fun layout parity.
+    shell.right_panel_mut().set_tab(RightPanelTab::Files);
+    shell.right_panel_mut().select_artifact(0);
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: right_pt.0,
+            y: right_pt.1,
+            dx: 0.0,
+            dy: -10.0,
+        }]),
+        &clock,
+    )?;
+
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let (boring_scene, boring_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let (fun_scene, fun_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+
+    let rail_bounds = Rect::new(
+        layout.left_rail[0],
+        layout.left_rail[1],
+        layout.left_rail[2],
+        layout.left_rail[3],
+    );
+    let list_rect = LeftRailState::v16_list_rect(rail_bounds);
+    let keybar_border = boring_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keybar_top_border")
+        .ok_or("missing keybar_top_border")?;
+    for q in boring_scene
+        .quads
+        .iter()
+        .filter(|q| q.kind == "session_item")
+    {
+        assert!(
+            q.y >= list_rect.y - 1e-6 && q.y + q.height <= keybar_border.y,
+            "session '{}' must stay clipped above 4x2 keybar",
+            q.id
+        );
+    }
+
+    let preview = boring_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "right_artifact_preview")
+        .ok_or("artifact preview must stay visible with 25 scrolled artifacts")?;
+    assert!(preview.y + preview.height <= rp[1] + rp[3]);
+    assert!(fun_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "right_artifact_preview"));
+
+    // §3.4 Strict Layout Invariant holds across Boring and Fun while scrolled.
+    assert_eq!(
+        boring_rects, fun_rects,
+        "§3.4 Strict Layout Invariant must hold identically across Boring & Fun when scrolled"
+    );
+
+    Ok(())
+}

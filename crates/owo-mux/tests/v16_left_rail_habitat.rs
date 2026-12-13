@@ -1173,3 +1173,173 @@ fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invarianc
 
     Ok(())
 }
+
+#[test]
+fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let bounds = Rect::new(14.0, 68.0, 288.0, 620.0);
+    let list_rect = LeftRailState::v16_list_rect(bounds);
+
+    // 1. Non-overflowing default rail emits no scrollbar and has max_scroll == 0.
+    let small_rail = LeftRailState::default_seeded();
+    assert_eq!(small_rail.scroll_offset_px(), 0.0);
+    assert_eq!(small_rail.max_scroll_px(list_rect.height), 0.0);
+    let mut small_scene = RenderScene::new(
+        320,
+        720,
+        1.0,
+        boring_theme.tokens.bg,
+        "slate-dark",
+        DisplayMode::Boring,
+    );
+    small_rail.append_v16_left_rail_scene(
+        bounds,
+        &boring_theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        &mut small_scene,
+        &mut Vec::new(),
+    );
+    assert!(
+        !small_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "left_rail_scrollbar_track" || q.id == "left_rail_scrollbar_thumb"),
+        "non-overflowing left rail must not emit scrollbar quads"
+    );
+
+    // 2. Overflowing rail with 14 sessions scrolls cleanly and stays strictly clipped above keybar.
+    let mut rail = LeftRailState::default_seeded();
+    for i in 0..12 {
+        let _ = rail.create_live_shell_session(
+            Some("Lab"),
+            &format!("extra-sess-{i:02}"),
+            "mbp",
+            "owo-core-v2",
+        );
+    }
+    let last_id = rail
+        .sessions()
+        .last()
+        .map(|s| s.id.clone())
+        .ok_or("missing last session")?;
+    let first_id = rail
+        .sessions()
+        .first()
+        .map(|s| s.id.clone())
+        .ok_or("missing first session")?;
+
+    let max_scroll = rail.max_scroll_px(list_rect.height);
+    assert!(
+        max_scroll > 100.0,
+        "15 sessions must overflow list_rect height ({})",
+        list_rect.height
+    );
+
+    // At scroll 0: first session visible, last session culled, 6px scrollbar present.
+    let mut top_scene = RenderScene::new(
+        320,
+        720,
+        1.0,
+        boring_theme.tokens.bg,
+        "slate-dark",
+        DisplayMode::Boring,
+    );
+    let mut top_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        bounds,
+        &boring_theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        &mut top_scene,
+        &mut top_hits,
+    );
+    let keybar_border = top_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keybar_top_border")
+        .ok_or("missing keybar_top_border")?;
+    assert!(top_scene
+        .quads
+        .iter()
+        .any(|q| q.id == format!("session_tile_{first_id}")));
+    assert!(!top_scene
+        .quads
+        .iter()
+        .any(|q| q.id == format!("session_tile_{last_id}")));
+    let track = top_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail_scrollbar_track")
+        .ok_or("missing left_rail_scrollbar_track")?;
+    let thumb = top_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail_scrollbar_thumb")
+        .ok_or("missing left_rail_scrollbar_thumb")?;
+    assert!((track.width - 6.0).abs() < f64::EPSILON);
+    assert!((thumb.width - 6.0).abs() < f64::EPSILON);
+    assert!(thumb.y >= track.y && thumb.y + thumb.height <= track.y + track.height + 1e-6);
+
+    // Scroll to bottom: clamps to max_scroll, last session visible strictly above keybar, first culled.
+    let clamped = rail.scroll_by_px(10_000.0, list_rect.height);
+    assert!((clamped - max_scroll).abs() < 1e-6);
+    assert!((rail.scroll_offset_px() - max_scroll).abs() < 1e-6);
+
+    let mut bot_scene = RenderScene::new(
+        320,
+        720,
+        1.0,
+        boring_theme.tokens.bg,
+        "slate-dark",
+        DisplayMode::Boring,
+    );
+    let mut bot_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        bounds,
+        &boring_theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        &mut bot_scene,
+        &mut bot_hits,
+    );
+    assert!(!bot_scene
+        .quads
+        .iter()
+        .any(|q| q.id == format!("session_tile_{first_id}")));
+    let last_tile = bot_scene
+        .quads
+        .iter()
+        .find(|q| q.id == format!("session_tile_{last_id}"))
+        .ok_or("last session must be visible at max_scroll")?;
+    assert!(
+        last_tile.y >= list_rect.y - 1e-6 && last_tile.y + last_tile.height <= keybar_border.y,
+        "last session tile ({}..{}) must stay clipped inside list_rect ({}..{}) above keybar ({})",
+        last_tile.y,
+        last_tile.y + last_tile.height,
+        list_rect.y,
+        list_rect.bottom(),
+        keybar_border.y
+    );
+
+    // Every emitted session tile and folder header stays strictly clipped inside [list_rect.y, keybar_border.y].
+    for quad in bot_scene
+        .quads
+        .iter()
+        .filter(|q| q.kind == "session_item" || q.kind == "folder_header")
+    {
+        assert!(
+            quad.y >= list_rect.y - 1e-6 && quad.y + quad.height <= keybar_border.y,
+            "quad '{}' ({}..{}) leaked outside list bounds ({}..{})",
+            quad.id,
+            quad.y,
+            quad.y + quad.height,
+            list_rect.y,
+            keybar_border.y
+        );
+    }
+
+    // Scroll back up past 0: clamps cleanly to 0.0.
+    let top = rail.scroll_by_px(-10_000.0, list_rect.height);
+    assert_eq!(top, 0.0);
+    assert_eq!(rail.scroll_offset_px(), 0.0);
+    Ok(())
+}

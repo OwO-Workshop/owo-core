@@ -1718,6 +1718,17 @@ mod macos_window {
         let Some(ev) = event else {
             return;
         };
+        let (Ok(sel_win), Ok(sel_key)) = (get_sel(c"window"), get_sel(c"isKeyWindow")) else {
+            return;
+        };
+        // SAFETY: Active-window gate on main thread — ignore scroll whenever OwO Mux is not key.
+        let Some(win) = (unsafe { msg_send!(this, sel_win => Option<NonNull<c_void>>) }) else {
+            return;
+        };
+        let is_key: i8 = unsafe { msg_send!(win, sel_key => i8) };
+        if is_key == 0 {
+            return;
+        }
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
@@ -1992,6 +2003,25 @@ mod macos_window {
         request_window_shutdown();
     }
 
+    unsafe extern "C" fn on_window_become_key(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if rt.shell_mut().on_window_focus() {
+                            ui.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     unsafe extern "C" fn on_window_resign_key(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -2166,6 +2196,12 @@ mod macos_window {
                 cls,
                 c"windowDidResize:",
                 on_window_resize as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidBecomeKey:",
+                on_window_become_key as *const c_void,
                 c"v@:@",
             )?;
             add_objc_method(

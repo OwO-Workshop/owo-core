@@ -582,6 +582,13 @@ const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 3] = [
     },
 ];
 
+const PANEL_SCROLL_PX_PER_LINE: f64 = 24.0;
+
+#[inline]
+fn point_in_v16_rect(r: [f64; 4], x: f64, y: f64) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
 /// Variant `#16` GPUI Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -620,6 +627,7 @@ pub struct BoringShell {
     focused_id: Option<String>,
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
+    window_active: bool,
     shift_held: bool,
     composer_selecting: bool,
     terminal_select_anchor: Option<(usize, u16)>,
@@ -748,6 +756,7 @@ impl BoringShell {
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
+            window_active: true,
             shift_held: false,
             composer_selecting: false,
             terminal_select_anchor: None,
@@ -851,6 +860,7 @@ impl BoringShell {
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
+            window_active: true,
             shift_held: false,
             composer_selecting: false,
             terminal_select_anchor: None,
@@ -1607,9 +1617,29 @@ impl BoringShell {
         std::mem::replace(&mut self.anim_dirty, false)
     }
 
+    /// Returns whether the host window is currently active/key (`true` by default for headless/tests).
+    #[must_use]
+    pub const fn is_window_active(&self) -> bool {
+        self.window_active
+    }
+
+    /// Sets whether the host window is active/key; returns `true` if the active state changed.
+    pub fn set_window_active(&mut self, active: bool) -> bool {
+        if self.window_active == active {
+            return false;
+        }
+        self.window_active = active;
+        true
+    }
+
+    /// Marks the host window active/key (`windowDidBecomeKey:`).
+    pub fn on_window_focus(&mut self) -> bool {
+        self.set_window_active(true)
+    }
+
     /// Resets transient modifier, hover, hold-delete, and drag state on window resign-key/blur.
     pub fn on_window_blur(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.set_window_active(false);
         if self.left_rail.cmd_held {
             self.left_rail.cmd_held = false;
             changed = true;
@@ -6016,7 +6046,16 @@ impl BoringShell {
                 })
             }
             InjectEvent::Scroll { x, y, dy, .. } => {
+                if !self.window_active {
+                    return Ok(DispatchedInput {
+                        timestamp_ms: clock.now_ms(),
+                        action: "scroll:ignored_inactive_window".to_owned(),
+                        hit_target_id: None,
+                        point: Some((*x, *y)),
+                    });
+                }
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
+                let mut action = "scroll:ignored".to_owned();
                 if dy.is_finite() && *dy != 0.0 {
                     let lines = if dy.abs() >= 1.0 {
                         dy.round().clamp(-24.0, 24.0) as isize
@@ -6037,15 +6076,47 @@ impl BoringShell {
                             self.command_palette_scroll =
                                 (self.command_palette_scroll + 1).min(max_scroll);
                         }
+                        action = format!("scroll:command_palette={}", self.command_palette_scroll);
                     } else if self.settings.is_open {
                         self.settings.scroll_by(-lines.signum());
+                        action = format!("scroll:settings={}", self.settings.scroll_offset());
+                    } else if self.helper_modal_open
+                        || self.session_picker_open
+                        || self.buddy_picker_target.is_some()
+                        || self.right_panel.open_ticket_idx.is_some()
+                        || self.monitor_wire.mode() != MonitorOverlay::Closed
+                    {
+                        action = "scroll:blocked_by_modal".to_owned();
                     } else {
-                        self.scroll_terminal(lines);
+                        let layout = compute_v16_layout(
+                            logical_width,
+                            logical_height,
+                            self.right_panel.is_open,
+                        );
+                        let delta_px = (-*dy * PANEL_SCROLL_PX_PER_LINE).clamp(-600.0, 600.0);
+                        if point_in_v16_rect(layout.left_rail, *x, *y) {
+                            let lr = layout.left_rail;
+                            let list_rect =
+                                LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
+                            let offset = self.left_rail.scroll_by_px(delta_px, list_rect.height);
+                            action = format!("scroll:left_rail={offset:.1}");
+                        } else if let Some(rp) = layout
+                            .right_panel
+                            .filter(|rp| point_in_v16_rect(*rp, *x, *y))
+                        {
+                            let offset = self
+                                .right_panel
+                                .scroll_by_px(delta_px, Rect::new(rp[0], rp[1], rp[2], rp[3]));
+                            action = format!("scroll:right_panel={offset:.1}");
+                        } else if point_in_v16_rect(layout.terminal, *x, *y) {
+                            self.scroll_terminal(lines);
+                            action = format!("scroll:terminal={}", self.terminal.scroll_offset());
+                        }
                     }
                 }
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("scroll:offset={}", self.terminal.scroll_offset()),
+                    action,
                     hit_target_id: hit,
                     point: Some((*x, *y)),
                 })
@@ -7481,10 +7552,23 @@ impl BoringShell {
                 "up" | "down" => {
                     if self.focused_panel == Some(PanelFocus::RightPanel) {
                         let idx = self.right_panel.step_focused_item(delta);
+                        let (w, h) = self.last_viewport;
+                        if let Some(rp) =
+                            compute_v16_layout(w, h, self.right_panel.is_open).right_panel
+                        {
+                            self.right_panel
+                                .ensure_focused_item_visible(Rect::new(rp[0], rp[1], rp[2], rp[3]));
+                        }
                         return Some(format!("chord:cmd+{dir}->right_item:{idx:?}"));
                     }
                     self.set_focused_panel(Some(PanelFocus::LeftRail));
                     if self.left_rail.cycle_session(delta).is_some() {
+                        let (w, h) = self.last_viewport;
+                        let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
+                        let list_rect =
+                            LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
+                        self.left_rail
+                            .ensure_active_session_visible(list_rect.height);
                         self.sync_terminal_session();
                     }
                     return Some(if delta < 0 {
@@ -7502,6 +7586,12 @@ impl BoringShell {
             Some(PanelFocus::RightPanel) => match dir {
                 "up" | "down" => {
                     let idx = self.right_panel.step_focused_item(delta);
+                    let (w, h) = self.last_viewport;
+                    if let Some(rp) = compute_v16_layout(w, h, self.right_panel.is_open).right_panel
+                    {
+                        self.right_panel
+                            .ensure_focused_item_visible(Rect::new(rp[0], rp[1], rp[2], rp[3]));
+                    }
                     Some(format!("nav:{dir}->right_item:{idx:?}"))
                 }
                 "left" | "right" => {
@@ -7517,6 +7607,12 @@ impl BoringShell {
             Some(PanelFocus::LeftRail) => match dir {
                 "up" | "down" => {
                     if self.left_rail.cycle_session(delta).is_some() {
+                        let (w, h) = self.last_viewport;
+                        let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
+                        let list_rect =
+                            LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
+                        self.left_rail
+                            .ensure_active_session_visible(list_rect.height);
                         self.sync_terminal_session();
                     }
                     Some(format!("nav:{dir}->left_session"))
