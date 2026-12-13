@@ -13,33 +13,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use owo_ctl::{
-    AbilityManifest, AudioCmd, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, Envelope,
-    ErrorCode, EventEmitParams, EventSpec, EventSubscribeParams, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, HelloParams, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
-    MIN_PROTOCOL_VERSION, MacroLayerSpec, MacroLayerTrigger, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, PollInterest, RegisterParams, RiskTier,
-    ServiceCallParams, ShmRegion, StatePublishParams, StateWatchParams, StreamFdKind, SummaryState,
-    UptimeClock, recv_stream_fd, wait_ready, write_frame,
+    recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd, ClientIdentity, Clock,
+    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, EventEmitParams, EventSpec,
+    EventSubscribeParams, HelloParams, MacroLayerSpec, MacroLayerTrigger, PeerAuthPolicy, PeerRole,
+    PollInterest, RegisterParams, RiskTier, ServiceCallParams, ShmRegion, StatePublishParams,
+    StateWatchParams, StreamFdKind, SummaryState, UptimeClock, FEATURE_RPC_CANCEL,
+    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::audio::{AudioController, AudioStatus};
-use crate::brain::{BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction};
-use crate::care::{
-    CareAction, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS, TamagotchiStats,
-};
-use crate::db::{BUDDY_DB_FILENAME, BuddyDb, BuddyProfileRow, NewLedgerEntry};
+use crate::brain::{BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction, BUDDY_SERVICE_ID};
+use crate::care::{CareAction, TamagotchiStats, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS};
+use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
 use crate::hash::rgb8_to_rgb565;
 use crate::hw_push::{
-    AMBIENT_BG_RGB, DecodedPng, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE, HwDisplayPusher,
-    HwPushStatus, OutboundHwCall, decode_png_rgba8, extract_pose_frame_rgb565,
+    decode_png_rgba8, extract_pose_frame_rgb565, resolve_oled_biome_palette, DecodedPng,
+    HwDisplayPusher, HwPushStatus, OutboundHwCall, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
 };
 use crate::minigame::{
-    CRABBY_JUMP_ID, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, create_minigame,
+    create_minigame, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, CRABBY_JUMP_ID,
 };
-use crate::props::{PropFsm, PropStateSnapshot, PropTransition, parse_prop_trigger_event};
+use crate::props::{parse_prop_trigger_event, PropFsm, PropStateSnapshot, PropTransition};
 use crate::watcher::{FsEventSource, ManualFsEventSource, PackIndexSnapshot, PackWatcher};
 
 /// Retained `StateTable` key carrying the bounded `< 4 KiB` ambient buddy snapshot.
@@ -65,6 +63,15 @@ pub const MAX_SHM_STREAMS: usize = 16;
 
 /// Fixed 30 Hz mini-game simulation step interval (`33 ms`).
 const MINIGAME_STEP_MS: u64 = 33;
+
+/// Live ambient animation cadence on the 600x450 AMOLED (`~3 Hz`).
+const AMBIENT_ANIM_STEP_MS: u64 = 330;
+
+/// Duration before transient care/animate reactions auto-revert to `cozy` / `typing`.
+const TRANSIENT_POSE_DURATION_MS: u64 = 2_500;
+
+/// Hold window for the `CrabbyJump` `GAME OVER` banner before releasing Tier 2 -> Tier 1.
+const MINIGAME_GAME_OVER_HOLD_MS: u64 = 3_000;
 
 /// Pure display-only gate: `owo-buddyd` self-exits cleanly to `0 MB` RAM in Boring mode.
 #[must_use]
@@ -337,6 +344,13 @@ struct CachedBuddySheet {
     decoded: DecodedPng,
 }
 
+struct ExtractedSpriteFrame {
+    width: u16,
+    height: u16,
+    pixels: Vec<u16>,
+    bob: (i16, i16),
+}
+
 /// Authoritative in-process state machine for `owo-buddyd` (`service_id = "buddy"`).
 pub struct BuddyService {
     clock: Arc<dyn Clock + Send + Sync>,
@@ -358,12 +372,17 @@ pub struct BuddyService {
     animation: String,
     marker: Option<String>,
     quip: Option<String>,
+    ambient_frame_idx: u16,
+    last_ambient_draw_ms: u64,
+    transient_pose_until_ms: Option<u64>,
     stats: TamagotchiStats,
     sleeping: bool,
     last_care_tick_ms: u64,
     props: BTreeMap<String, PropFsm>,
     active_minigame: Option<Box<dyn MiniGame>>,
     last_minigame_tick_ms: u64,
+    minigame_game_over_until_ms: Option<u64>,
+    minigame_score_recorded: bool,
     minigame_high_score: u64,
     shm_streams: BTreeMap<u32, ShmRegion>,
     last_shm_seq: u64,
@@ -411,15 +430,20 @@ impl BuddyService {
             active_buddy_label: "OwO Bot".to_owned(),
             equipped_gear: BTreeMap::new(),
             pose: "cozy".to_owned(),
-            animation: "idle".to_owned(),
+            animation: "typing".to_owned(),
             marker: None,
             quip: None,
+            ambient_frame_idx: 0,
+            last_ambient_draw_ms: now_ms,
+            transient_pose_until_ms: None,
             stats: TamagotchiStats::default(),
             sleeping: false,
             last_care_tick_ms: now_ms,
             props: BTreeMap::new(),
             active_minigame: None,
             last_minigame_tick_ms: now_ms,
+            minigame_game_over_until_ms: None,
+            minigame_score_recorded: false,
             minigame_high_score: 0,
             shm_streams: BTreeMap::new(),
             last_shm_seq: 0,
@@ -494,7 +518,11 @@ impl BuddyService {
     /// Registers a validated `stream.open` `shm` [`ShmRegion`] to receive 30–60 Hz interactive
     /// mini-game frames. Fails cleanly without mutating state if the stream cap is reached or the
     /// mapping is undersized.
-    pub fn attach_shm_stream(&mut self, stream_id: u32, region: ShmRegion) -> Result<(), BuddyError> {
+    pub fn attach_shm_stream(
+        &mut self,
+        stream_id: u32,
+        region: ShmRegion,
+    ) -> Result<(), BuddyError> {
         if !self.shm_streams.contains_key(&stream_id) && self.shm_streams.len() >= MAX_SHM_STREAMS {
             return Err(BuddyError::Conflict(format!(
                 "max concurrent shm streams ({MAX_SHM_STREAMS}) reached"
@@ -515,7 +543,11 @@ impl BuddyService {
     }
 
     /// Updates observed `hw.display_active` state from `owod`.
-    pub fn set_hw_display_active(&mut self, active: bool, overlay_audio_muted: bool) -> BuddyEffects {
+    pub fn set_hw_display_active(
+        &mut self,
+        active: bool,
+        overlay_audio_muted: bool,
+    ) -> BuddyEffects {
         let mut effects = BuddyEffects::default();
         self.hw.set_display_active(active);
         self.audio.set_hw_overlay_muted(overlay_audio_muted);
@@ -571,9 +603,33 @@ impl BuddyService {
         Ok(effects)
     }
 
-    /// Clears cached HW lease state (e.g. after `ResErr` on `hw.draw` or `hw.lease_acquire`).
+    /// Plans an immediate `hw.draw` right after `hw.lease_acquire` `ResOk` confirms a lease:
+    /// Tier 2 draws the active mini-game frame; Tier 1 immediately lights up the ambient AMOLED.
+    pub fn plan_post_lease_acquire_hw_draw(
+        &mut self,
+        resolved_tier: u8,
+    ) -> Result<BuddyEffects, BuddyError> {
+        if resolved_tier == HW_TIER_INTERACTIVE && self.active_minigame.is_some() {
+            return self.plan_active_minigame_hw_draw();
+        }
+        if resolved_tier == HW_TIER_AMBIENT {
+            let mut eff = BuddyEffects::default();
+            self.last_ambient_draw_ms = self.clock.now_ms();
+            self.maybe_plan_ambient_hw_push(&mut eff)?;
+            return Ok(eff);
+        }
+        Ok(BuddyEffects::default())
+    }
+
+    /// Clears cached HW lease state (e.g. after `ResErr` on `hw.draw`).
     pub fn clear_hw_lease(&mut self) {
         self.hw.clear_lease();
+    }
+
+    /// Clears cached HW lease state after `hw.lease_acquire` `ResErr` with a retry backoff.
+    pub fn record_hw_lease_error(&mut self) {
+        let now_ms = self.clock.now_ms();
+        self.hw.record_lease_error(now_ms);
     }
 
     /// Rolls back a failed `hw.asset_upload` hash from the dedup cache so it will be retried.
@@ -593,6 +649,9 @@ impl BuddyService {
             effects.hw_calls.push(rel);
         }
         self.active_minigame = None;
+        self.minigame_game_over_until_ms = None;
+        self.minigame_score_recorded = false;
+        self.transient_pose_until_ms = None;
         self.shm_streams.clear();
         let checkpointed = if let Some(db) = self.db.take() {
             db.checkpoint_and_close()?
@@ -612,12 +671,14 @@ impl BuddyService {
         }
 
         let now_ms = self.clock.now_ms();
+        let mut ambient_visual_dirty = false;
 
         // 1. Sole FSEvents watcher debounced scan.
         if self.watcher.poll()?.is_some() {
             self.sync_from_pack_snapshot(now_ms)?;
             effects.pack_updated = true;
             effects.state_dirty = true;
+            ambient_visual_dirty = true;
         }
 
         // 2. Declarative prop FSM `auto_next` timers.
@@ -626,11 +687,29 @@ impl BuddyService {
             if let Some(fsm) = self.props.get_mut(&id) {
                 if let Some(tr) = fsm.tick(now_ms) {
                     effects.state_dirty = true;
+                    ambient_visual_dirty = true;
                     if let Some(ref cue) = tr.audio_cue {
-                        if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id)) {
+                        if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id))
+                        {
                             effects.audio_cmds.push(cmd);
                         }
                     }
+                }
+            }
+        }
+
+        // 2b. Auto-revert transient care/animate reactions cleanly to `cozy` / `typing`.
+        if let Some(until_ms) = self.transient_pose_until_ms {
+            if now_ms >= until_ms {
+                self.transient_pose_until_ms = None;
+                if !self.sleeping {
+                    self.pose = "cozy".to_owned();
+                    self.animation = self.resolve_animation_slug("typing");
+                    self.quip = None;
+                    self.marker = None;
+                    self.ambient_frame_idx = 0;
+                    effects.state_dirty = true;
+                    ambient_visual_dirty = true;
                 }
             }
         }
@@ -655,30 +734,75 @@ impl BuddyService {
                 if delta.delta_happiness != 0 || delta.delta_energy != 0 {
                     self.persist_profile()?;
                     effects.state_dirty = true;
+                    ambient_visual_dirty = true;
                 }
             }
         }
 
-        // 4. Renew active HW lease before 30 s TTL expiry (only when `hw.display_active == true`).
-        if self.hw.needs_lease_renewal(now_ms) && self.buddy_enabled {
-            let tier = self.hw.active_tier().unwrap_or(HW_TIER_AMBIENT);
-            if let Some(call) =
-                self.hw
-                    .plan_lease_acquire(tier, self.owner_pid, self.owner_pidversion, now_ms)
-            {
-                effects.hw_calls.push(call);
+        // 4. Acquire or renew HW lease (guarded against in-flight bursts) when display is active.
+        if self.hw.hw_display_active() && self.buddy_enabled && !self.boring_exit_requested {
+            let desired_tier = if self.active_minigame.is_some() {
+                HW_TIER_INTERACTIVE
+            } else {
+                HW_TIER_AMBIENT
+            };
+            let needs_acquire = !self.hw.has_active_lease()
+                || self.hw.active_tier() != Some(desired_tier)
+                || self.hw.needs_lease_renewal(now_ms);
+            if needs_acquire {
+                if let Some(call) = self.hw.plan_lease_acquire(
+                    desired_tier,
+                    self.owner_pid,
+                    self.owner_pidversion,
+                    now_ms,
+                ) {
+                    effects.hw_calls.push(call);
+                }
             }
         }
 
-        // 5. Active mini-game fixed 30 Hz step -> `shm` seqlock write + HW Tier 2 draw.
-        let dt_mg = now_ms.saturating_sub(self.last_minigame_tick_ms);
-        if dt_mg >= MINIGAME_STEP_MS {
-            if let Some(ref mut game) = self.active_minigame {
-                if game.is_running() {
-                    let step = game.tick(dt_mg, now_ms);
-                    self.last_minigame_tick_ms = now_ms;
-                    self.apply_minigame_step(&step, &mut effects)?;
+        // 5. Active mini-game fixed 30 Hz step + GAME OVER hold expiration -> Tier 1 resume.
+        if let Some(until_ms) = self.minigame_game_over_until_ms {
+            if now_ms >= until_ms {
+                self.minigame_game_over_until_ms = None;
+                self.active_minigame = None;
+                self.minigame_score_recorded = false;
+                effects.state_dirty = true;
+                self.release_tier2_and_reacquire_tier1(&mut effects);
+            }
+        } else {
+            let dt_mg = now_ms.saturating_sub(self.last_minigame_tick_ms);
+            if dt_mg >= MINIGAME_STEP_MS {
+                if let Some(ref mut game) = self.active_minigame {
+                    if game.is_running() {
+                        let step = game.tick(dt_mg, now_ms);
+                        let steps = (dt_mg / MINIGAME_STEP_MS).clamp(1, 8);
+                        self.last_minigame_tick_ms = if dt_mg > MINIGAME_STEP_MS * 8 {
+                            now_ms
+                        } else {
+                            self.last_minigame_tick_ms
+                                .saturating_add(steps.saturating_mul(MINIGAME_STEP_MS))
+                        };
+                        self.apply_minigame_step(&step, &mut effects)?;
+                    }
                 }
+            }
+        }
+
+        // 6. Live ~3 Hz ambient AMOLED animation loop while Tier 1 is active.
+        if self.hw.hw_display_active()
+            && self.buddy_enabled
+            && !self.boring_exit_requested
+            && self.active_minigame.is_none()
+            && self.hw.active_tier() == Some(HW_TIER_AMBIENT)
+        {
+            let anim_due = now_ms.saturating_sub(self.last_ambient_draw_ms) >= AMBIENT_ANIM_STEP_MS;
+            if anim_due {
+                self.ambient_frame_idx = self.ambient_frame_idx.wrapping_add(1);
+            }
+            if anim_due || ambient_visual_dirty {
+                self.last_ambient_draw_ms = now_ms;
+                self.maybe_plan_ambient_hw_push(&mut effects)?;
             }
         }
 
@@ -706,6 +830,7 @@ impl BuddyService {
         if react.quip.is_some() {
             self.quip.clone_from(&react.quip);
         }
+        self.transient_pose_until_ms = None;
 
         if react.xp_delta > 0 || react.happiness_delta != 0 {
             let delta = self.stats.apply(react.happiness_delta, 0, react.xp_delta);
@@ -741,7 +866,8 @@ impl BuddyService {
             for fsm in self.props.values_mut() {
                 if let Some(tr) = fsm.handle_event(pev, now_ms) {
                     if let Some(ref cue) = tr.audio_cue {
-                        if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id)) {
+                        if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id))
+                        {
                             effects.audio_cmds.push(cmd);
                         }
                     }
@@ -762,12 +888,8 @@ impl BuddyService {
     #[must_use]
     pub fn ambient_state(&self) -> AmbientBuddyState {
         let snap = self.watcher.snapshot();
-        let props: Vec<PropStateSnapshot> = self
-            .props
-            .values()
-            .take(8)
-            .map(PropFsm::snapshot)
-            .collect();
+        let props: Vec<PropStateSnapshot> =
+            self.props.values().take(8).map(PropFsm::snapshot).collect();
         AmbientBuddyState {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
@@ -785,7 +907,10 @@ impl BuddyService {
             sleeping: self.sleeping,
             audio_muted: self.audio.is_effectively_muted(),
             hw_display_active: self.hw.hw_display_active(),
-            minigame_active: self.active_minigame.as_ref().is_some_and(|g| g.is_running()),
+            minigame_active: self
+                .active_minigame
+                .as_ref()
+                .is_some_and(|g| g.is_running()),
             prop_states: props,
         }
     }
@@ -941,22 +1066,42 @@ impl BuddyService {
                 "animation slug length must be 1..=32".into(),
             ));
         }
+        let now_ms = self.clock.now_ms();
         let resolved = self.resolve_animation_slug(requested);
         self.animation.clone_from(&resolved);
-        self.pose = "reacting".to_owned();
+        self.pose = match resolved.as_str() {
+            "snoozing" => "snoozing",
+            "alarmed" => "alarmed",
+            "typing" | "idle" => "working",
+            _ => "reacting",
+        }
+        .to_owned();
+        self.quip = None;
+        self.marker = None;
+        self.ambient_frame_idx = 0;
+        self.last_ambient_draw_ms = now_ms;
+        self.transient_pose_until_ms =
+            if matches!(resolved.as_str(), "snoozing" | "typing" | "idle") {
+                None
+            } else {
+                Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS))
+            };
 
         let mut effects = BuddyEffects {
             state_dirty: true,
             ..BuddyEffects::default()
         };
         if self.active_minigame.is_none() {
-            self.maybe_plan_ambient_hw_push(&mut effects)?;
+            self.ensure_ambient_lease_and_push(&mut effects)?;
         }
 
         let mut result = Map::new();
         result.insert("requested".into(), Value::String(requested.to_owned()));
         result.insert("resolved".into(), Value::String(resolved));
-        result.insert("buddy_id".into(), Value::String(self.active_buddy_id.clone()));
+        result.insert(
+            "buddy_id".into(),
+            Value::String(self.active_buddy_id.clone()),
+        );
         Ok(BuddyActionOutcome { result, effects })
     }
 
@@ -989,8 +1134,8 @@ impl BuddyService {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'action'".into()))?;
-        let care_action: CareAction =
-            serde_json::from_value(Value::String(action_str.to_owned())).map_err(|_| {
+        let care_action: CareAction = serde_json::from_value(Value::String(action_str.to_owned()))
+            .map_err(|_| {
                 BuddyError::InvalidParams(format!(
                     "invalid care action '{action_str}' (expected pet | feed | play | nap | wake)"
                 ))
@@ -1005,6 +1150,9 @@ impl BuddyService {
                 self.sleeping = true;
                 self.pose = "snoozing".to_owned();
                 self.animation = self.resolve_animation_slug("snoozing");
+                self.quip = Some("zzz...".to_owned());
+                self.marker = Some("zzz".to_owned());
+                self.transient_pose_until_ms = None;
             }
             CareAction::Wake => {
                 if self.sleeping {
@@ -1013,16 +1161,50 @@ impl BuddyService {
                 self.sleeping = false;
                 self.pose = "cozy".to_owned();
                 self.animation = self.resolve_animation_slug("waving");
+                self.quip = Some("wide awake!".to_owned());
+                self.marker = None;
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
-            _ => {
+            CareAction::Pet => {
+                if self.sleeping {
+                    self.last_care_tick_ms = now_ms;
+                }
+                self.sleeping = false;
+                self.pose = "happy".to_owned();
+                self.animation = self.resolve_animation_slug("waving");
+                self.quip = Some("*purr* thanks!".to_owned());
+                self.marker = Some("heart".to_owned());
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+            }
+            CareAction::Feed => {
                 if self.sleeping {
                     self.last_care_tick_ms = now_ms;
                 }
                 self.sleeping = false;
                 self.pose = "reacting".to_owned();
                 self.animation = self.resolve_animation_slug("waving");
+                self.quip = Some("fed +15 energy!".to_owned());
+                self.marker = Some("snack".to_owned());
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+            }
+            CareAction::Play => {
+                if self.sleeping {
+                    self.last_care_tick_ms = now_ms;
+                }
+                self.sleeping = false;
+                self.pose = "excited".to_owned();
+                self.animation = self.resolve_animation_slug("waving");
+                self.quip = Some("playtime +5 xp!".to_owned());
+                self.marker = Some("sparkle".to_owned());
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
         }
+        self.ambient_frame_idx = 0;
+        self.last_ambient_draw_ms = now_ms;
 
         let delta = self.stats.apply_action(care_action);
         self.persist_profile()?;
@@ -1049,7 +1231,7 @@ impl BuddyService {
             effects.audio_cmds.push(cmd);
         }
         if self.active_minigame.is_none() {
-            self.maybe_plan_ambient_hw_push(&mut effects)?;
+            self.ensure_ambient_lease_and_push(&mut effects)?;
         }
 
         Ok(BuddyActionOutcome {
@@ -1144,6 +1326,8 @@ impl BuddyService {
         }
         self.publish_minigame_frame(&frame, &mut effects)?;
         self.last_minigame_tick_ms = now_ms;
+        self.minigame_game_over_until_ms = None;
+        self.minigame_score_recorded = false;
         self.active_minigame = Some(game);
 
         Ok(BuddyActionOutcome {
@@ -1158,10 +1342,81 @@ impl BuddyService {
     ) -> Result<BuddyActionOutcome, BuddyError> {
         let raw_input = args
             .get("input")
+            .or_else(|| args.get("key"))
             .and_then(Value::as_str)
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'input'".into()))?;
         let input = MiniGameInput::parse(raw_input)?;
         let now_ms = self.clock.now_ms();
+
+        // While holding the GAME OVER banner, K1/K2 retries in place on Tier 2 and K3/quit exits.
+        if self.minigame_game_over_until_ms.is_some() {
+            let mut effects = BuddyEffects {
+                state_dirty: true,
+                ..BuddyEffects::default()
+            };
+            match input {
+                MiniGameInput::Jump | MiniGameInput::Action => {
+                    let frame = {
+                        let game = self.active_minigame.as_mut().ok_or_else(|| {
+                            BuddyError::Conflict("no active mini-game running".into())
+                        })?;
+                        game.reset(now_ms.max(1));
+                        game.render_frame()
+                    };
+                    self.minigame_game_over_until_ms = None;
+                    self.minigame_score_recorded = false;
+                    self.last_minigame_tick_ms = now_ms;
+                    self.publish_minigame_frame(&frame, &mut effects)?;
+                    let step = MiniGameStepOutcome {
+                        frame,
+                        audio_cue: None,
+                        ended: false,
+                        xp_awarded: 0,
+                    };
+                    return Ok(BuddyActionOutcome {
+                        result: to_json_map(&step)?,
+                        effects,
+                    });
+                }
+                MiniGameInput::Quit => {
+                    let frame = self
+                        .active_minigame
+                        .take()
+                        .ok_or_else(|| BuddyError::Conflict("no active mini-game running".into()))?
+                        .render_frame();
+                    self.minigame_game_over_until_ms = None;
+                    self.minigame_score_recorded = false;
+                    self.release_tier2_and_reacquire_tier1(&mut effects);
+                    let step = MiniGameStepOutcome {
+                        frame,
+                        audio_cue: None,
+                        ended: true,
+                        xp_awarded: 0,
+                    };
+                    return Ok(BuddyActionOutcome {
+                        result: to_json_map(&step)?,
+                        effects,
+                    });
+                }
+                MiniGameInput::Left | MiniGameInput::Right | MiniGameInput::Pause => {
+                    let frame = self
+                        .active_minigame
+                        .as_ref()
+                        .ok_or_else(|| BuddyError::Conflict("no active mini-game running".into()))?
+                        .render_frame();
+                    let step = MiniGameStepOutcome {
+                        frame,
+                        audio_cue: None,
+                        ended: false,
+                        xp_awarded: 0,
+                    };
+                    return Ok(BuddyActionOutcome {
+                        result: to_json_map(&step)?,
+                        effects: BuddyEffects::default(),
+                    });
+                }
+            }
+        }
 
         let step = {
             let game = self
@@ -1190,16 +1445,18 @@ impl BuddyService {
         };
         let stopped_score = if let Some(game) = self.active_minigame.take() {
             let score = game.score();
-            let game_id = game.id().to_owned();
-            let xp = (score / 5).max(1);
-            self.record_minigame_finish(&game_id, score, xp)?;
+            if !self.minigame_score_recorded {
+                let game_id = game.id().to_owned();
+                let xp = (score / 5).max(1);
+                self.record_minigame_finish(&game_id, score, xp)?;
+            }
             Some(score)
         } else {
             None
         };
-        if let Some(rel) = self.hw.plan_lease_release() {
-            effects.hw_calls.push(rel);
-        }
+        self.minigame_game_over_until_ms = None;
+        self.minigame_score_recorded = false;
+        self.release_tier2_and_reacquire_tier1(&mut effects);
         let mut result = Map::new();
         result.insert("stopped".into(), Value::Bool(stopped_score.is_some()));
         if let Some(score) = stopped_score {
@@ -1248,6 +1505,14 @@ impl BuddyService {
             "display_audio".into(),
             Value::Bool(self.audio.status().display_audio_enabled),
         );
+        result.insert(
+            "display_biome".into(),
+            Value::String(self.display_biome.clone()),
+        );
+        result.insert(
+            "active_buddy_id".into(),
+            Value::String(self.active_buddy_id.clone()),
+        );
         Ok(BuddyActionOutcome { result, effects })
     }
 
@@ -1255,8 +1520,10 @@ impl BuddyService {
         &mut self,
         args: &Map<String, Value>,
     ) -> Result<BuddyActionOutcome, BuddyError> {
-        let event: BrainEvent = serde_json::from_value(Value::Object(args.clone()))
-            .map_err(|err| BuddyError::InvalidParams(format!("invalid observe_log params: {err}")))?;
+        let event: BrainEvent =
+            serde_json::from_value(Value::Object(args.clone())).map_err(|err| {
+                BuddyError::InvalidParams(format!("invalid observe_log params: {err}"))
+            })?;
         let (reaction, effects) = self.observe_log_event(&event)?;
         let mut result = Map::new();
         result.insert("reacted".into(), Value::Bool(reaction.is_some()));
@@ -1269,14 +1536,17 @@ impl BuddyService {
     }
 
     /// Applies generic `config_kv` keys (`display.mode`, `display.biome`, `buddy.enabled`,
-    /// `buddy.brain`, `display.audio`, `buddy.active`).
+    /// `buddy.brain`, `display.audio`, `buddy.active` / `buddy.species`).
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
     ) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
         let mut mode_changed = false;
+        let mut biome_changed = false;
+        let mut enabled_changed = false;
         let mut brain_changed = false;
+        let mut buddy_changed = false;
 
         if let Some(mode) = cfg.get("display.mode").and_then(Value::as_str) {
             if !matches!(mode, "fun" | "boring") {
@@ -1309,12 +1579,14 @@ impl BuddyService {
             }
             if self.display_biome != biome {
                 self.display_biome = biome.to_owned();
+                biome_changed = true;
                 effects.state_dirty = true;
             }
         }
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
             if self.buddy_enabled != enabled {
                 self.buddy_enabled = enabled;
+                enabled_changed = true;
                 effects.state_dirty = true;
             }
             if !enabled {
@@ -1338,13 +1610,28 @@ impl BuddyService {
             }
             effects.state_dirty = true;
         }
-        if let Some(active) = cfg.get("buddy.active").and_then(Value::as_str) {
-            if self.active_buddy_id != active && self.watcher.snapshot().buddies.contains_key(active)
-            {
+        if let Some(active) = cfg
+            .get("buddy.active")
+            .or_else(|| cfg.get("buddy.species"))
+            .and_then(Value::as_str)
+        {
+            let valid_slug = !active.is_empty()
+                && active.len() <= 64
+                && active
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if valid_slug && self.active_buddy_id != active {
                 self.active_buddy_id = active.to_owned();
-                let now_ms = self.clock.now_ms();
-                self.sync_from_pack_snapshot(now_ms)?;
+                self.cached_sheet = None;
+                self.ambient_frame_idx = 0;
+                if self.watcher.snapshot().buddies.contains_key(active) {
+                    let now_ms = self.clock.now_ms();
+                    self.sync_from_pack_snapshot(now_ms)?;
+                } else {
+                    self.active_buddy_label = format_buddy_label(active);
+                }
                 self.load_or_init_profile()?;
+                buddy_changed = true;
                 effects.state_dirty = true;
             }
         }
@@ -1353,15 +1640,81 @@ impl BuddyService {
             if mode_changed {
                 db.kv_set("display.mode", &Value::String(self.display_mode.clone()))?;
             }
+            if biome_changed {
+                db.kv_set("display.biome", &Value::String(self.display_biome.clone()))?;
+            }
             if brain_changed {
                 db.kv_set(
                     "buddy.brain",
                     &Value::String(self.brain.kind().as_str().to_owned()),
                 )?;
             }
+            if buddy_changed {
+                db.kv_set("buddy.active", &Value::String(self.active_buddy_id.clone()))?;
+            }
+        }
+
+        if !self.boring_exit_requested && self.buddy_enabled && self.hw.hw_display_active() {
+            if !self.hw.has_active_lease() {
+                let tier = if self.active_minigame.is_some() {
+                    HW_TIER_INTERACTIVE
+                } else {
+                    HW_TIER_AMBIENT
+                };
+                let now_ms = self.clock.now_ms();
+                if let Some(call) =
+                    self.hw
+                        .plan_lease_acquire(tier, self.owner_pid, self.owner_pidversion, now_ms)
+                {
+                    effects.hw_calls.push(call);
+                }
+            } else if self.active_minigame.is_none()
+                && (mode_changed || biome_changed || enabled_changed || buddy_changed)
+            {
+                self.last_ambient_draw_ms = self.clock.now_ms();
+                self.maybe_plan_ambient_hw_push(&mut effects)?;
+            }
         }
 
         Ok(effects)
+    }
+
+    fn release_tier2_and_reacquire_tier1(&mut self, effects: &mut BuddyEffects) {
+        if let Some(rel) = self.hw.plan_lease_release() {
+            effects.hw_calls.push(rel);
+        }
+        if self.hw.hw_display_active() && self.buddy_enabled && !self.boring_exit_requested {
+            let now_ms = self.clock.now_ms();
+            if let Some(call) = self.hw.plan_lease_acquire(
+                HW_TIER_AMBIENT,
+                self.owner_pid,
+                self.owner_pidversion,
+                now_ms,
+            ) {
+                effects.hw_calls.push(call);
+            }
+        }
+    }
+
+    fn ensure_ambient_lease_and_push(
+        &mut self,
+        effects: &mut BuddyEffects,
+    ) -> Result<(), BuddyError> {
+        if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
+            return Ok(());
+        }
+        if !self.hw.has_active_lease() {
+            let now_ms = self.clock.now_ms();
+            if let Some(call) = self.hw.plan_lease_acquire(
+                HW_TIER_AMBIENT,
+                self.owner_pid,
+                self.owner_pidversion,
+                now_ms,
+            ) {
+                effects.hw_calls.push(call);
+            }
+        }
+        self.maybe_plan_ambient_hw_push(effects)
     }
 
     fn apply_minigame_step(
@@ -1370,21 +1723,32 @@ impl BuddyService {
         effects: &mut BuddyEffects,
     ) -> Result<(), BuddyError> {
         if let Some(ref cue) = step.audio_cue {
-            if let Some(cmd) = self
-                .audio
-                .play_cue(cue.clone(), None, Some(step.frame.game_id.clone()))
+            if let Some(cmd) =
+                self.audio
+                    .play_cue(cue.clone(), None, Some(step.frame.game_id.clone()))
             {
                 effects.audio_cmds.push(cmd);
             }
         }
         self.publish_minigame_frame(&step.frame, effects)?;
         if step.ended {
-            let score = step.frame.score;
-            let game_id = step.frame.game_id.clone();
-            self.record_minigame_finish(&game_id, score, step.xp_awarded)?;
-            self.active_minigame = None;
-            if let Some(rel) = self.hw.plan_lease_release() {
-                effects.hw_calls.push(rel);
+            if !self.minigame_score_recorded {
+                let score = step.frame.score;
+                let game_id = step.frame.game_id.clone();
+                self.record_minigame_finish(&game_id, score, step.xp_awarded)?;
+                self.minigame_score_recorded = true;
+            }
+            if step.frame.game_over {
+                let now_ms = self.clock.now_ms();
+                self.minigame_game_over_until_ms =
+                    Some(now_ms.saturating_add(MINIGAME_GAME_OVER_HOLD_MS));
+                effects.state_dirty = true;
+            } else {
+                self.active_minigame = None;
+                self.minigame_game_over_until_ms = None;
+                self.minigame_score_recorded = false;
+                effects.state_dirty = true;
+                self.release_tier2_and_reacquire_tier1(effects);
             }
         }
         Ok(())
@@ -1432,10 +1796,15 @@ impl BuddyService {
         } else {
             ("working", "typing")
         };
-        let Some((w, h, pixels)) = self.extract_active_buddy_frame(pose, anim, (16, 22, 34)) else {
+        let frame_col = (frame.tick / 3) as u16;
+        let Some(sprite) = self.extract_active_buddy_frame(pose, anim, frame_col, (16, 22, 34))
+        else {
             return Ok(None);
         };
-        let Some((digest, upload_opt)) = self.hw.plan_asset_upload(w, h, &pixels)? else {
+        let Some((digest, upload_opt)) =
+            self.hw
+                .plan_asset_upload(sprite.width, sprite.height, &sprite.pixels)?
+        else {
             return Ok(None);
         };
         if let Some(upload_call) = upload_opt {
@@ -1448,9 +1817,19 @@ impl BuddyService {
         &mut self,
         pose: &str,
         animation: &str,
+        frame_col: u16,
         bg_rgb: (u8, u8, u8),
-    ) -> Option<(u16, u16, Vec<u16>)> {
-        let (sheet_rel, sheet_path, asset_blake3, row_override, frame_w, frame_h) = {
+    ) -> Option<ExtractedSpriteFrame> {
+        let (
+            sheet_rel,
+            sheet_path,
+            asset_blake3,
+            row_override,
+            resolved_col,
+            bob,
+            frame_w,
+            frame_h,
+        ) = {
             let snap = self.watcher.snapshot();
             let buddy = snap.buddies.get(&self.active_buddy_id)?;
             let dir_rel = snap
@@ -1468,18 +1847,33 @@ impl BuddyService {
                 .get(&rel_asset)
                 .map(|e| e.blake3.clone())
                 .unwrap_or_default();
-            let row = buddy
-                .sprite
-                .animations
-                .get(animation)
-                .and_then(|a| u16::try_from(a.row).ok());
+            let anim_spec = buddy.sprite.animations.get(animation);
+            let row = anim_spec.and_then(|a| u16::try_from(a.row).ok());
+            let anim_frames = anim_spec
+                .and_then(|a| u16::try_from(a.frames).ok())
+                .unwrap_or(1)
+                .max(1);
+            let col = frame_col % anim_frames;
+            let bob_offset = anim_spec
+                .and_then(|a| a.bob.as_ref())
+                .filter(|b| !b.is_empty())
+                .and_then(|b| b.get(usize::from(col) % b.len()))
+                .map_or((0i16, 0i16), |offset| {
+                    let dx = i16::try_from(offset.dx.clamp(-8, 8)).unwrap_or(0);
+                    let dy = i16::try_from(offset.dy.clamp(-8, 8)).unwrap_or(0);
+                    (dx, dy)
+                });
             let fw = u16::try_from(buddy.sprite.frame_w).unwrap_or(64).max(1);
             let fh = u16::try_from(buddy.sprite.frame_h).unwrap_or(64).max(1);
             (
                 rel_asset,
-                self.buddy_root.join(&dir_rel).join(&buddy.sprite.sheet_path),
+                self.buddy_root
+                    .join(&dir_rel)
+                    .join(&buddy.sprite.sheet_path),
                 digest,
                 row,
+                col,
+                bob_offset,
                 fw,
                 fh,
             )
@@ -1504,24 +1898,52 @@ impl BuddyService {
             });
         }
         let cached = self.cached_sheet.as_ref()?;
-        extract_pose_frame_rgb565(&cached.decoded, pose, animation, row_override, frame_w, frame_h, bg_rgb)
-            .ok()
+        let (width, height, pixels) = extract_pose_frame_rgb565(
+            &cached.decoded,
+            pose,
+            animation,
+            row_override,
+            resolved_col,
+            (frame_w, frame_h),
+            bg_rgb,
+        )
+        .ok()?;
+        Some(ExtractedSpriteFrame {
+            width,
+            height,
+            pixels,
+            bob,
+        })
     }
 
     fn maybe_plan_ambient_hw_push(&mut self, effects: &mut BuddyEffects) -> Result<(), BuddyError> {
         if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
             return Ok(());
         }
+        let palette = resolve_oled_biome_palette(&self.display_biome);
         let pose = self.pose.clone();
         let anim = self.animation.clone();
-        let (w, h, pixels) = self
-            .extract_active_buddy_frame(&pose, &anim, AMBIENT_BG_RGB)
+        let frame_col = self.ambient_frame_idx;
+        let sprite = self
+            .extract_active_buddy_frame(&pose, &anim, frame_col, palette.bg_rgb)
             .unwrap_or_else(|| {
-                let accent = rgb8_to_rgb565(255, 106, 92);
-                (16, 16, vec![accent; 16 * 16])
+                let accent = rgb8_to_rgb565(
+                    palette.accent_rgb.0,
+                    palette.accent_rgb.1,
+                    palette.accent_rgb.2,
+                );
+                ExtractedSpriteFrame {
+                    width: 16,
+                    height: 16,
+                    pixels: vec![accent; 16 * 16],
+                    bob: (0, 0),
+                }
             });
         let mut badge_hash = None;
-        if let Some((digest, upload_opt)) = self.hw.plan_asset_upload(w, h, &pixels)? {
+        if let Some((digest, upload_opt)) =
+            self.hw
+                .plan_asset_upload(sprite.width, sprite.height, &sprite.pixels)?
+        {
             badge_hash = Some(digest);
             if let Some(upload_call) = upload_opt {
                 effects.hw_calls.push(upload_call);
@@ -1530,9 +1952,10 @@ impl BuddyService {
         if let Some(draw_call) = self.hw.plan_ambient_draw(
             &self.active_buddy_label,
             &self.pose,
+            &self.display_biome,
             self.quip.as_deref(),
             self.stats,
-            badge_hash.as_deref(),
+            badge_hash.as_deref().map(|h| (h, sprite.bob)),
         )? {
             effects.hw_calls.push(draw_call);
         }
@@ -1601,6 +2024,9 @@ impl BuddyService {
         if buddy.sprite.animations.contains_key(requested) {
             return requested.to_owned();
         }
+        if buddy.sprite.animations.contains_key("typing") {
+            return "typing".to_owned();
+        }
         if buddy.sprite.animations.contains_key("idle") {
             return "idle".to_owned();
         }
@@ -1642,7 +2068,11 @@ impl BuddyService {
 
     /// Processes an incoming `owod` notification envelope (`config.changed`, `events.event`,
     /// `event.emit`, `events.emit`, `state.delta`, `log.record`, `stream.close`, `hub.draining`).
-    pub fn handle_notify(&mut self, method: &str, params: &Map<String, Value>) -> Result<BuddyEffects, BuddyError> {
+    pub fn handle_notify(
+        &mut self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<BuddyEffects, BuddyError> {
         match method {
             "hub.draining" => Ok(BuddyEffects {
                 hub_draining: true,
@@ -1671,7 +2101,10 @@ impl BuddyService {
             }
             "state.delta" => {
                 let svc_id = params.get("service_id").and_then(Value::as_str);
-                let key = params.get("key").and_then(Value::as_str).unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let payload = params.get("payload").and_then(Value::as_object);
                 Ok(self.apply_watched_state_entry(svc_id, key, payload))
             }
@@ -1694,9 +2127,8 @@ impl BuddyService {
                     });
                 }
                 if topic.starts_with("speak.") {
-                    let listening = extract_speak_listening(
-                        params.get("payload").and_then(Value::as_object),
-                    );
+                    let listening =
+                        extract_speak_listening(params.get("payload").and_then(Value::as_object));
                     return Ok(self.set_speak_listening(listening));
                 }
                 Ok(BuddyEffects::default())
@@ -1749,7 +2181,11 @@ impl BuddyService {
             let active = payload
                 .and_then(|p| p.get("active"))
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || payload
+                    .and_then(|p| p.get("terminal_connected"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let muted = payload
                 .and_then(|p| p.get("audio_muted"))
                 .and_then(Value::as_bool)
@@ -1953,7 +2389,9 @@ pub fn run_owod_service_loop(
 
         let poll_timeout = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            if guard.active_minigame.is_some() || guard.watcher.debounce_pending() {
+            if guard.active_minigame.is_some() {
+                Duration::from_millis(16)
+            } else if guard.watcher.debounce_pending() {
                 Duration::from_millis(20)
             } else {
                 Duration::from_millis(100)
@@ -2132,74 +2570,78 @@ pub fn run_owod_service_loop(
                     )?;
                 }
             }
-            Envelope::ResOk { id, result } => {
-                match pending_reqs.remove(&id) {
-                    Some(PendingOutboundReq::ConfigGet) => {
-                        if let Some(Value::Object(cfg_map)) = result.get("config") {
-                            let effects = {
+            Envelope::ResOk { id, result } => match pending_reqs.remove(&id) {
+                Some(PendingOutboundReq::ConfigGet) => {
+                    if let Some(Value::Object(cfg_map)) = result.get("config") {
+                        let effects = {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            guard.apply_config_map(cfg_map)?
+                        };
+                        if effects.boring_exit {
+                            let (_, shut_effects) = {
                                 let mut guard =
                                     service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                                guard.apply_config_map(cfg_map)?
-                            };
-                            if effects.boring_exit {
-                                let (_, shut_effects) = {
-                                    let mut guard =
-                                        service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                                    guard.shutdown_for_boring_mode()?
-                                };
-                                flush_effects(
-                                    &mut stream,
-                                    &service,
-                                    &shut_effects,
-                                    &mut next_req_id,
-                                    &mut pending_reqs,
-                                    max_frame_bytes,
-                                )?;
-                                return Ok(DaemonExitReason::BoringMode);
-                            }
-                            flush_effects(
-                                &mut stream,
-                                &service,
-                                &effects,
-                                &mut next_req_id,
-                                &mut pending_reqs,
-                                max_frame_bytes,
-                            )?;
-                        }
-                    }
-                    Some(PendingOutboundReq::HwLeaseAcquire { tier }) => {
-                        if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
-                            let resolved_tier = result
-                                .get("tier")
-                                .and_then(Value::as_u64)
-                                .and_then(|v| u8::try_from(v).ok())
-                                .unwrap_or(tier);
-                            let effects = {
-                                let mut guard =
-                                    service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                                guard.record_hw_lease_acquired(resolved_tier, lease_id.to_owned());
-                                guard.plan_active_minigame_hw_draw()?
+                                guard.shutdown_for_boring_mode()?
                             };
                             flush_effects(
                                 &mut stream,
                                 &service,
-                                &effects,
+                                &shut_effects,
                                 &mut next_req_id,
                                 &mut pending_reqs,
                                 max_frame_bytes,
                             )?;
+                            return Ok(DaemonExitReason::BoringMode);
                         }
+                        flush_effects(
+                            &mut stream,
+                            &service,
+                            &effects,
+                            &mut next_req_id,
+                            &mut pending_reqs,
+                            max_frame_bytes,
+                        )?;
                     }
-                    Some(PendingOutboundReq::HwAssetUpload { .. } | PendingOutboundReq::HwDraw | PendingOutboundReq::HwOther)
-                    | None => {}
                 }
-            }
+                Some(PendingOutboundReq::HwLeaseAcquire { tier }) => {
+                    if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
+                        let resolved_tier = result
+                            .get("tier")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u8::try_from(v).ok())
+                            .unwrap_or(tier);
+                        let effects = {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            guard.record_hw_lease_acquired(resolved_tier, lease_id.to_owned());
+                            guard.plan_post_lease_acquire_hw_draw(resolved_tier)?
+                        };
+                        flush_effects(
+                            &mut stream,
+                            &service,
+                            &effects,
+                            &mut next_req_id,
+                            &mut pending_reqs,
+                            max_frame_bytes,
+                        )?;
+                    }
+                }
+                Some(
+                    PendingOutboundReq::HwAssetUpload { .. }
+                    | PendingOutboundReq::HwDraw
+                    | PendingOutboundReq::HwOther,
+                )
+                | None => {}
+            },
             Envelope::ResErr { id, .. } => match pending_reqs.remove(&id) {
                 Some(PendingOutboundReq::HwAssetUpload { digest }) => {
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                     guard.rollback_hw_asset_upload(&digest);
                 }
-                Some(PendingOutboundReq::HwLeaseAcquire { .. } | PendingOutboundReq::HwDraw) => {
+                Some(PendingOutboundReq::HwLeaseAcquire { .. }) => {
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    guard.record_hw_lease_error();
+                }
+                Some(PendingOutboundReq::HwDraw) => {
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                     guard.clear_hw_lease();
                 }
@@ -2458,6 +2900,25 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> 
         .read_to_end(&mut buf)
         .ok()?;
     (n <= max_bytes).then_some(buf)
+}
+
+fn format_buddy_label(slug: &str) -> String {
+    let mut out = String::new();
+    for part in slug.split(['-', '_']).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        "OwO Bot".to_owned()
+    } else {
+        out
+    }
 }
 
 fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError> {

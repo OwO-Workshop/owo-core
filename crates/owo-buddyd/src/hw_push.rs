@@ -18,8 +18,162 @@ use crate::minigame::MiniGameFrame;
 
 const MAX_PNG_RAW_BYTES: usize = 20 * 1024 * 1024;
 
-/// Dark AMOLED background `(18, 22, 32)` used for ambient sprite alpha-compositing.
+/// Dark AMOLED background `(18, 22, 32)` used for default ambient sprite alpha-compositing.
 pub const AMBIENT_BG_RGB: (u8, u8, u8) = (18, 22, 32);
+
+/// Biome-tinted RGB8 color tokens for the 600x450 AMOLED HUD, matching Variant `#16` biomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OledBiomePalette {
+    pub label: &'static str,
+    pub bg_rgb: (u8, u8, u8),
+    pub panel_rgb: (u8, u8, u8),
+    pub track_rgb: (u8, u8, u8),
+    pub border_rgb: (u8, u8, u8),
+    pub accent_rgb: (u8, u8, u8),
+    pub accent2_rgb: (u8, u8, u8),
+    pub amber_rgb: (u8, u8, u8),
+    pub text_rgb: (u8, u8, u8),
+    pub dim_rgb: (u8, u8, u8),
+}
+
+/// Resolves the 600x450 AMOLED palette for any of the 10 Variant `#16` biomes (or default studio).
+#[must_use]
+pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
+    match biome_id {
+        "ancient-temple" => OledBiomePalette {
+            label: "ANCIENT TEMPLE",
+            bg_rgb: (0x14, 0x10, 0x0d),
+            panel_rgb: (0x1f, 0x19, 0x15),
+            track_rgb: (0x2a, 0x21, 0x1b),
+            border_rgb: (0x63, 0x4d, 0x39),
+            accent_rgb: (0xff, 0x9f, 0x1c),
+            accent2_rgb: (0x84, 0xcc, 0x16),
+            amber_rgb: (0xff, 0x9f, 0x1c),
+            text_rgb: (0xf6, 0xee, 0xdc),
+            dim_rgb: (0xb8, 0xa3, 0x8b),
+        },
+        "space" => OledBiomePalette {
+            label: "SPACE",
+            bg_rgb: (0x07, 0x0b, 0x14),
+            panel_rgb: (0x0e, 0x17, 0x26),
+            track_rgb: (0x16, 0x22, 0x38),
+            border_rgb: (0x2a, 0x43, 0x65),
+            accent_rgb: (0x38, 0xbd, 0xf8),
+            accent2_rgb: (0x22, 0xd3, 0xee),
+            amber_rgb: (0xf5, 0x9e, 0x0b),
+            text_rgb: (0xe2, 0xf1, 0xff),
+            dim_rgb: (0x84, 0xa5, 0xc7),
+        },
+        "christmas" => OledBiomePalette {
+            label: "CHRISTMAS",
+            bg_rgb: (0x12, 0x17, 0x14),
+            panel_rgb: (0x24, 0x19, 0x14),
+            track_rgb: (0x31, 0x21, 0x19),
+            border_rgb: (0x6b, 0x44, 0x2e),
+            accent_rgb: (0xf8, 0x71, 0x71),
+            accent2_rgb: (0x4a, 0xde, 0x80),
+            amber_rgb: (0xfb, 0xbf, 0x24),
+            text_rgb: (0xfd, 0xf6, 0xec),
+            dim_rgb: (0xc8, 0xad, 0x98),
+        },
+        "cozy-studio" => OledBiomePalette {
+            label: "COZY STUDIO",
+            bg_rgb: (0x17, 0x14, 0x12),
+            panel_rgb: (0x23, 0x1f, 0x1c),
+            track_rgb: (0x2d, 0x28, 0x24),
+            border_rgb: (0x57, 0x4e, 0x46),
+            accent_rgb: (0xf5, 0x9e, 0x0b),
+            accent2_rgb: (0xfb, 0xbf, 0x24),
+            amber_rgb: (0xd9, 0xa0, 0x5b),
+            text_rgb: (0xf7, 0xf0, 0xe6),
+            dim_rgb: (0xb5, 0xa7, 0x98),
+        },
+        "deep-ocean" => OledBiomePalette {
+            label: "DEEP OCEAN",
+            bg_rgb: (0x04, 0x13, 0x1a),
+            panel_rgb: (0x08, 0x20, 0x2c),
+            track_rgb: (0x0d, 0x2c, 0x3b),
+            border_rgb: (0x15, 0x5e, 0x75),
+            accent_rgb: (0x2d, 0xd4, 0xbf),
+            accent2_rgb: (0x38, 0xbd, 0xf8),
+            amber_rgb: (0xfb, 0x71, 0x85),
+            text_rgb: (0xe6, 0xff, 0xfd),
+            dim_rgb: (0x7d, 0xd3, 0xcf),
+        },
+        "sakura-shrine" => OledBiomePalette {
+            label: "SAKURA SHRINE",
+            bg_rgb: (0x17, 0x0d, 0x12),
+            panel_rgb: (0x24, 0x14, 0x1b),
+            track_rgb: (0x31, 0x1a, 0x24),
+            border_rgb: (0x7f, 0x29, 0x43),
+            accent_rgb: (0xf4, 0x72, 0xb6),
+            accent2_rgb: (0xfb, 0x71, 0x85),
+            amber_rgb: (0xfb, 0xbf, 0x24),
+            text_rgb: (0xff, 0xf1, 0xf5),
+            dim_rgb: (0xd6, 0xa4, 0xb4),
+        },
+        "cyber-arcade" => OledBiomePalette {
+            label: "CYBER ARCADE",
+            bg_rgb: (0x0b, 0x06, 0x14),
+            panel_rgb: (0x15, 0x0c, 0x26),
+            track_rgb: (0x20, 0x12, 0x38),
+            border_rgb: (0x6d, 0x28, 0xd9),
+            accent_rgb: (0xe8, 0x79, 0xf9),
+            accent2_rgb: (0x22, 0xd3, 0xee),
+            amber_rgb: (0xfd, 0xe0, 0x47),
+            text_rgb: (0xf5, 0xf3, 0xff),
+            dim_rgb: (0xb7, 0x9c, 0xed),
+        },
+        "enchanted-forest" => OledBiomePalette {
+            label: "ENCHANTED FOREST",
+            bg_rgb: (0x0b, 0x13, 0x0e),
+            panel_rgb: (0x15, 0x21, 0x18),
+            track_rgb: (0x1d, 0x2e, 0x22),
+            border_rgb: (0x4d, 0x6b, 0x3c),
+            accent_rgb: (0xa3, 0xe6, 0x35),
+            accent2_rgb: (0x4a, 0xde, 0x80),
+            amber_rgb: (0xfd, 0xe0, 0x47),
+            text_rgb: (0xef, 0xfa, 0xe9),
+            dim_rgb: (0x9e, 0xb8, 0x96),
+        },
+        "fourth-of-july" => OledBiomePalette {
+            label: "4TH OF JULY",
+            bg_rgb: (0x0b, 0x11, 0x24),
+            panel_rgb: (0x13, 0x1c, 0x38),
+            track_rgb: (0x1b, 0x27, 0x4d),
+            border_rgb: (0x33, 0x4e, 0x8c),
+            accent_rgb: (0xf4, 0x3f, 0x5e),
+            accent2_rgb: (0x60, 0xa5, 0xfa),
+            amber_rgb: (0xfb, 0xbf, 0x24),
+            text_rgb: (0xf1, 0xf5, 0xff),
+            dim_rgb: (0x9d, 0xb4, 0xe0),
+        },
+        "halloween" => OledBiomePalette {
+            label: "HALLOWEEN",
+            bg_rgb: (0x12, 0x0c, 0x1a),
+            panel_rgb: (0x1d, 0x13, 0x2b),
+            track_rgb: (0x28, 0x1a, 0x3b),
+            border_rgb: (0x5b, 0x2d, 0x7a),
+            accent_rgb: (0xfb, 0x92, 0x3c),
+            accent2_rgb: (0xa3, 0xe6, 0x35),
+            amber_rgb: (0xfb, 0x92, 0x3c),
+            text_rgb: (0xfb, 0xf4, 0xff),
+            dim_rgb: (0xbb, 0xa0, 0xcf),
+        },
+        _ => OledBiomePalette {
+            label: "",
+            bg_rgb: AMBIENT_BG_RGB,
+            panel_rgb: (26, 32, 48),
+            track_rgb: (36, 44, 64),
+            border_rgb: (64, 78, 108),
+            accent_rgb: (255, 106, 92),
+            accent2_rgb: (94, 234, 212),
+            amber_rgb: (251, 191, 36),
+            text_rgb: (241, 245, 249),
+            dim_rgb: (148, 163, 184),
+        },
+    }
+}
 
 #[link(name = "z")]
 unsafe extern "C" {
@@ -182,17 +336,18 @@ pub fn pose_to_sheet_row(pose: &str, animation: &str) -> u16 {
     }
 }
 
-/// Extracts a `(frame_w x frame_h)` sprite frame from `png`, alpha-composites onto `bg_rgb`,
-/// and converts into RGB565 (`frame_w * frame_h` `u16`s).
+/// Extracts a `(frame_w x frame_h)` sprite frame at `(row, frame_col % max_cols)` from `png`,
+/// alpha-composites onto `bg_rgb`, and converts into RGB565 (`frame_w * frame_h` `u16`s).
 pub fn extract_pose_frame_rgb565(
     png: &DecodedPng,
     pose: &str,
     animation: &str,
     row_override: Option<u16>,
-    frame_w: u16,
-    frame_h: u16,
+    frame_col: u16,
+    frame_size: (u16, u16),
     bg_rgb: (u8, u8, u8),
 ) -> Result<(u16, u16, Vec<u16>), BuddyError> {
+    let (frame_w, frame_h) = frame_size;
     if frame_w == 0 || frame_h == 0 {
         return Err(BuddyError::InvalidParams(
             "sprite frame dimensions must be >= 1".into(),
@@ -215,8 +370,12 @@ pub fn extract_pose_frame_rgb565(
         )));
     }
     let max_rows = (png.height / fh).max(1);
-    let requested_row = u32::from(row_override.unwrap_or_else(|| pose_to_sheet_row(pose, animation)));
+    let requested_row =
+        u32::from(row_override.unwrap_or_else(|| pose_to_sheet_row(pose, animation)));
     let row = requested_row.min(max_rows - 1);
+    let max_cols = (png.width / fw).max(1);
+    let col = u32::from(frame_col) % max_cols;
+    let x0 = col * fw;
     let y0 = row * fh;
 
     let mut out = Vec::with_capacity((fw as usize) * (fh as usize));
@@ -224,7 +383,7 @@ pub fn extract_pose_frame_rgb565(
         let sy = (y0 + dy) as usize;
         let row_offset = sy * (png.width as usize) * 4;
         for dx in 0..fw {
-            let idx = row_offset + (dx as usize) * 4;
+            let idx = row_offset + ((x0 + dx) as usize) * 4;
             let r = png.rgba[idx];
             let g = png.rgba[idx + 1];
             let b = png.rgba[idx + 2];
@@ -259,6 +418,12 @@ pub const DEFAULT_HW_LEASE_TTL_MS: u64 = 30_000;
 
 /// Renewal margin before lease TTL expires (`20 s`).
 pub const HW_LEASE_RENEW_AFTER_MS: u64 = 20_000;
+
+/// In-flight guard window preventing duplicate `hw.lease_acquire` bursts while awaiting `ResOk`.
+const HW_LEASE_INFLIGHT_TIMEOUT_MS: u64 = 2_000;
+
+/// Retry backoff after a failed `hw.lease_acquire` `ResErr` to avoid tight-loop broker spam.
+const HW_LEASE_ERR_BACKOFF_MS: u64 = 500;
 
 /// Outbound `service.call("hw", ...)` operation emitted by `owo-buddyd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +468,8 @@ pub struct HwDisplayPusher {
     active_tier: Option<u8>,
     active_lease_id: Option<String>,
     lease_acquired_mono_ms: Option<u64>,
+    lease_acquire_inflight: Option<(u8, u64)>,
+    lease_retry_after_ms: u64,
     uploaded_asset_hashes: BTreeSet<String>,
     upload_calls: u64,
     draw_calls: u64,
@@ -320,6 +487,11 @@ impl HwDisplayPusher {
         self.active_tier
     }
 
+    #[must_use]
+    pub fn has_active_lease(&self) -> bool {
+        self.active_lease_id.is_some()
+    }
+
     /// Updates observed `hw.display_active` state from `owod` `StateTable`.
     ///
     /// When `active` transitions to `false`, clears cached active lease tracking without doing
@@ -330,6 +502,8 @@ impl HwDisplayPusher {
             self.active_tier = None;
             self.active_lease_id = None;
             self.lease_acquired_mono_ms = None;
+            self.lease_acquire_inflight = None;
+            self.lease_retry_after_ms = 0;
         }
     }
 
@@ -338,13 +512,26 @@ impl HwDisplayPusher {
         self.active_tier = Some(tier);
         self.active_lease_id = Some(lease_id);
         self.lease_acquired_mono_ms = Some(now_mono_ms);
+        self.lease_acquire_inflight = None;
+        self.lease_retry_after_ms = 0;
     }
 
-    /// Clears the cached lease (called when `hw.draw` or `hw.lease_acquire` fails with `ResErr`).
+    /// Clears the cached lease immediately so the next tick can re-acquire cleanly.
     pub fn clear_lease(&mut self) {
         self.active_tier = None;
         self.active_lease_id = None;
         self.lease_acquired_mono_ms = None;
+        self.lease_acquire_inflight = None;
+        self.lease_retry_after_ms = 0;
+    }
+
+    /// Clears the cached lease after a `ResErr` and arms a short retry backoff.
+    pub fn record_lease_error(&mut self, now_mono_ms: u64) {
+        self.active_tier = None;
+        self.active_lease_id = None;
+        self.lease_acquired_mono_ms = None;
+        self.lease_acquire_inflight = None;
+        self.lease_retry_after_ms = now_mono_ms.saturating_add(HW_LEASE_ERR_BACKOFF_MS);
     }
 
     /// Removes a failed `hw.asset_upload` digest from the dedup cache so it can be retried.
@@ -397,6 +584,17 @@ impl HwDisplayPusher {
         {
             return None;
         }
+        if now_mono_ms < self.lease_retry_after_ms {
+            return None;
+        }
+        if let Some((inflight_tier, sent_ms)) = self.lease_acquire_inflight {
+            if inflight_tier == tier
+                && now_mono_ms.saturating_sub(sent_ms) < HW_LEASE_INFLIGHT_TIMEOUT_MS
+            {
+                return None;
+            }
+        }
+        self.lease_acquire_inflight = Some((tier, now_mono_ms));
         let mut args = Map::new();
         args.insert("tier".into(), Value::from(tier));
         args.insert("owner_id".into(), Value::String("buddy".into()));
@@ -417,6 +615,8 @@ impl HwDisplayPusher {
         let lease_id = self.active_lease_id.take()?;
         self.active_tier = None;
         self.lease_acquired_mono_ms = None;
+        self.lease_acquire_inflight = None;
+        self.lease_retry_after_ms = 0;
         let mut args = Map::new();
         args.insert("lease_id".into(), Value::String(lease_id));
         args.insert("owner_id".into(), Value::String("buddy".into()));
@@ -487,9 +687,10 @@ impl HwDisplayPusher {
         &mut self,
         buddy_label: &str,
         pose: &str,
+        biome_id: &str,
         quip: Option<&str>,
         stats: TamagotchiStats,
-        badge_asset_blake3: Option<&str>,
+        badge: Option<(&str, (i16, i16))>,
     ) -> Result<Option<OutboundHwCall>, BuddyError> {
         if !self.hw_display_active {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
@@ -502,15 +703,40 @@ impl HwDisplayPusher {
             return Ok(None);
         };
 
-        let bg = rgb8_to_rgb565(AMBIENT_BG_RGB.0, AMBIENT_BG_RGB.1, AMBIENT_BG_RGB.2);
-        let panel = rgb8_to_rgb565(26, 32, 48);
-        let track = rgb8_to_rgb565(36, 44, 64);
-        let border_dim = rgb8_to_rgb565(64, 78, 108);
-        let accent = rgb8_to_rgb565(255, 106, 92);
-        let teal = rgb8_to_rgb565(94, 234, 212);
-        let amber = rgb8_to_rgb565(251, 191, 36);
-        let text = rgb8_to_rgb565(241, 245, 249);
-        let dim = rgb8_to_rgb565(148, 163, 184);
+        let palette = resolve_oled_biome_palette(biome_id);
+        let bg = rgb8_to_rgb565(palette.bg_rgb.0, palette.bg_rgb.1, palette.bg_rgb.2);
+        let panel = rgb8_to_rgb565(
+            palette.panel_rgb.0,
+            palette.panel_rgb.1,
+            palette.panel_rgb.2,
+        );
+        let track = rgb8_to_rgb565(
+            palette.track_rgb.0,
+            palette.track_rgb.1,
+            palette.track_rgb.2,
+        );
+        let border_dim = rgb8_to_rgb565(
+            palette.border_rgb.0,
+            palette.border_rgb.1,
+            palette.border_rgb.2,
+        );
+        let accent = rgb8_to_rgb565(
+            palette.accent_rgb.0,
+            palette.accent_rgb.1,
+            palette.accent_rgb.2,
+        );
+        let teal = rgb8_to_rgb565(
+            palette.accent2_rgb.0,
+            palette.accent2_rgb.1,
+            palette.accent2_rgb.2,
+        );
+        let amber = rgb8_to_rgb565(
+            palette.amber_rgb.0,
+            palette.amber_rgb.1,
+            palette.amber_rgb.2,
+        );
+        let text = rgb8_to_rgb565(palette.text_rgb.0, palette.text_rgb.1, palette.text_rgb.2);
+        let dim = rgb8_to_rgb565(palette.dim_rgb.0, palette.dim_rgb.1, palette.dim_rgb.2);
 
         let clean_label = sanitize_oled_text(buddy_label, 18);
         let clean_pose = sanitize_oled_text(pose, 14);
@@ -524,11 +750,21 @@ impl HwDisplayPusher {
         } else {
             clean_pose
         };
+        let biome_label = if !palette.label.is_empty() {
+            palette.label.to_owned()
+        } else {
+            let clean = sanitize_oled_text(biome_id, 20).to_ascii_uppercase();
+            if clean.is_empty() {
+                "STUDIO".to_owned()
+            } else {
+                clean
+            }
+        };
 
-        let mut commands = Vec::with_capacity(24);
+        let mut commands = Vec::with_capacity(26);
         commands.push(DrawCmd::Clear { color_rgb565: bg });
 
-        // Header bar with buddy title & mode badge.
+        // Header bar with buddy title, active biome label & mode badge.
         commands.push(DrawCmd::FillRect {
             x: 16,
             y: 16,
@@ -546,10 +782,17 @@ impl HwDisplayPusher {
         });
         commands.push(DrawCmd::DrawText {
             x: 32,
-            y: 36,
+            y: 24,
             text: title_label.clone(),
             color_rgb565: text,
             scale: Some(2),
+        });
+        commands.push(DrawCmd::DrawText {
+            x: 32,
+            y: 50,
+            text: format!("BIOME: {biome_label}"),
+            color_rgb565: dim,
+            scale: Some(1),
         });
         commands.push(DrawCmd::FillRect {
             x: 382,
@@ -605,11 +848,13 @@ impl HwDisplayPusher {
             color_rgb565: teal,
             stroke_px: 2,
         });
-        if let Some(hash) = badge_asset_blake3 {
+        if let Some((hash, (bob_dx, bob_dy))) = badge {
+            let blit_x = 60i16.saturating_add(bob_dx).clamp(34, 86);
+            let blit_y = 128i16.saturating_add(bob_dy).clamp(102, 154);
             commands.push(DrawCmd::BlitAsset {
                 asset_blake3: hash.to_owned(),
-                x: 60,
-                y: 128,
+                x: blit_x,
+                y: blit_y,
                 src_x: None,
                 src_y: None,
                 width: None,
@@ -878,7 +1123,8 @@ mod tests {
     }
 
     #[test]
-    fn png_decoder_handles_all_five_filters_for_rgba8_and_rgb8() -> Result<(), Box<dyn std::error::Error>> {
+    fn png_decoder_handles_all_five_filters_for_rgba8_and_rgb8(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let w = 6u32;
         let h = 5u32;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -909,10 +1155,10 @@ mod tests {
     }
 
     #[test]
-    fn png_decoder_extracts_real_pincer_sheet_pose_frames_and_rejects_corrupt_png()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let sheet_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/buddies/pincer/sheet.png");
+    fn png_decoder_extracts_real_pincer_sheet_pose_frames_and_rejects_corrupt_png(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sheet_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/buddies/pincer/sheet.png");
         let bytes = std::fs::read(&sheet_path)?;
         let decoded = decode_png_rgba8(&bytes)?;
         assert_eq!(decoded.width, 512);
@@ -925,23 +1171,26 @@ mod tests {
             ("sleeping", "snoozing"),
             ("alarmed", "alarmed"),
         ] {
-            let (fw, fh, pixels) = extract_pose_frame_rgb565(
-                &decoded,
-                pose,
-                anim,
-                None,
-                64,
-                64,
-                AMBIENT_BG_RGB,
-            )?;
+            let (fw, fh, pixels) =
+                extract_pose_frame_rgb565(&decoded, pose, anim, None, 0, (64, 64), AMBIENT_BG_RGB)?;
             assert_eq!((fw, fh), (64, 64));
             assert_eq!(pixels.len(), 64 * 64);
             let bg565 = rgb8_to_rgb565(AMBIENT_BG_RGB.0, AMBIENT_BG_RGB.1, AMBIENT_BG_RGB.2);
-            assert_eq!(pixels[0], bg565, "transparent corner must composite onto dark AMOLED bg");
-            assert!(pixels.iter().any(|&p| p != bg565), "sprite frame must contain non-bg pixels");
+            assert_eq!(
+                pixels[0], bg565,
+                "transparent corner must composite onto dark AMOLED bg"
+            );
+            assert!(
+                pixels.iter().any(|&p| p != bg565),
+                "sprite frame must contain non-bg pixels"
+            );
             digests.insert(compute_hw_asset_blake3(fw, fh, &pixels));
         }
-        assert_eq!(digests.len(), 4, "each buddy pose row should yield a distinct frame");
+        assert_eq!(
+            digests.len(),
+            4,
+            "each buddy pose row should yield a distinct frame"
+        );
 
         // Reject corrupt signature, truncated zlib stream, or mismatched RGBA buffer fail-closed.
         assert!(decode_png_rgba8(b"not-a-png").is_err());
@@ -953,15 +1202,22 @@ mod tests {
             height: 64,
             rgba: vec![0u8; 16],
         };
-        assert!(
-            extract_pose_frame_rgb565(&short_rgba, "idle", "typing", None, 64, 64, AMBIENT_BG_RGB)
-                .is_err()
-        );
+        assert!(extract_pose_frame_rgb565(
+            &short_rgba,
+            "idle",
+            "typing",
+            None,
+            0,
+            (64, 64),
+            AMBIENT_BG_RGB
+        )
+        .is_err());
         Ok(())
     }
 
     #[test]
-    fn plan_ambient_draw_renders_amoled_hud_cards_and_bars() -> Result<(), Box<dyn std::error::Error>> {
+    fn plan_ambient_draw_renders_amoled_hud_cards_and_bars(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut pusher = HwDisplayPusher::default();
         pusher.set_display_active(true);
         pusher.record_lease_acquired(1, "lease_t1_hud".to_owned(), 100);
@@ -970,21 +1226,36 @@ mod tests {
             .plan_ambient_draw(
                 "Pincer",
                 "reacting",
+                "cozy-studio",
                 Some("all checks green!"),
                 TamagotchiStats {
                     happiness: 85,
                     energy: 70,
                     focus_xp: 42,
                 },
-                Some(&digest),
+                Some((&digest, (0, 0))),
             )?
             .ok_or("expected outbound hw.draw")?;
         let cmds: Vec<DrawCmd> = serde_json::from_value(call.arguments["commands"].clone())?;
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &digest)));
-        let rect_count = cmds.iter().filter(|c| matches!(c, DrawCmd::DrawRect { .. })).count();
-        let fill_count = cmds.iter().filter(|c| matches!(c, DrawCmd::FillRect { .. })).count();
-        assert!(rect_count >= 4, "expected bordered header, sprite card, and stats card");
-        assert!(fill_count >= 6, "expected panel fills and stat progress bars");
+        assert!(cmds.iter().any(
+            |c| matches!(c, DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &digest)
+        ));
+        let rect_count = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::DrawRect { .. }))
+            .count();
+        let fill_count = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillRect { .. }))
+            .count();
+        assert!(
+            rect_count >= 4,
+            "expected bordered header, sprite card, and stats card"
+        );
+        assert!(
+            fill_count >= 6,
+            "expected panel fills and stat progress bars"
+        );
         assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
         Ok(())
     }

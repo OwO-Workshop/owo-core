@@ -116,7 +116,11 @@ impl MiniGameFrame {
         cmds.push(DrawCmd::DrawText {
             x: 30,
             y: 26,
-            text: format!("{}  SCORE {:05}", self.game_id.to_ascii_uppercase(), self.score),
+            text: format!(
+                "{}  SCORE {:05}",
+                self.game_id.to_ascii_uppercase(),
+                self.score
+            ),
             color_rgb565: text,
             scale: Some(2),
         });
@@ -157,14 +161,15 @@ impl MiniGameFrame {
             color_rgb565: ground_trim,
         });
 
-        // Player crab: real BlitAsset 64x64 sprite when provided, else pixel-detailed silhouette.
+        // Player crab: real BlitAsset 64x64 sprite clamped cleanly above y = 358 horizon line,
+        // else pixel-detailed silhouette.
         let px = self.player_x.clamp(0, 560);
         let py = self.player_y.clamp(60, 328);
         if let Some(hash) = sprite_blake3 {
             cmds.push(DrawCmd::BlitAsset {
                 asset_blake3: hash.to_owned(),
-                x: px.saturating_sub(16),
-                y: py.saturating_sub(32).max(60),
+                x: px.saturating_sub(16).clamp(0, 536),
+                y: py.saturating_sub(34).clamp(60, 294),
                 src_x: None,
                 src_y: None,
                 width: None,
@@ -255,6 +260,30 @@ impl MiniGameFrame {
                     color_rgb565: coral_dark,
                 });
             }
+        }
+        if self.game_over {
+            cmds.push(DrawCmd::FillRect {
+                x: 40,
+                y: 148,
+                width: 520,
+                height: 80,
+                color_rgb565: panel,
+            });
+            cmds.push(DrawCmd::DrawRect {
+                x: 40,
+                y: 148,
+                width: 520,
+                height: 80,
+                color_rgb565: crab,
+                stroke_px: 2,
+            });
+            cmds.push(DrawCmd::DrawText {
+                x: 56,
+                y: 182,
+                text: format!("GAME OVER  SCORE {}  [K1/K2 RETRY  K3 EXIT]", self.score),
+                color_rgb565: text,
+                scale: Some(1),
+            });
         }
         cmds.push(DrawCmd::Present);
         cmds
@@ -551,8 +580,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crabby_jump_draw_cmds_include_hud_horizon_and_detailed_silhouettes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn crabby_jump_draw_cmds_include_hud_horizon_and_detailed_silhouettes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut game = CrabbyJump::default();
         game.reset(42);
         let _ = game.tick(1_000, 1_000);
@@ -570,7 +599,10 @@ mod tests {
             .iter()
             .filter(|c| matches!(c, DrawCmd::DrawRect { .. }))
             .count();
-        assert!(fill_count >= 6, "expected sky/horizon/ground + multi-part crab silhouette");
+        assert!(
+            fill_count >= 6,
+            "expected sky/horizon/ground + multi-part crab silhouette"
+        );
         assert!(rect_count >= 1, "expected HUD card border");
         assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
 
