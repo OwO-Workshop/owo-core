@@ -2514,3 +2514,742 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
     drop(peer_1);
     Ok(())
 }
+
+#[test]
+fn ticket_118_map_ptyd_sessions_keeps_ungrouped_folder_id_none() -> TestResult {
+    let pty_list = json!({
+        "sessions": [
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "s-omitted",
+                    "title": "zsh",
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            },
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "s-null",
+                    "title": "zsh",
+                    "folder_id": null,
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            },
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "s-blank",
+                    "title": "zsh",
+                    "folder_id": "   ",
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            },
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "s-grouped",
+                    "title": "api",
+                    "folder_id": "Work",
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            }
+        ]
+    });
+
+    let mapped = map_ptyd_sessions(pty_list.as_object().ok_or("obj")?, "my-mac");
+    assert_eq!(mapped.len(), 4);
+    assert_eq!(mapped[0].folder_id, None);
+    assert_eq!(mapped[1].folder_id, None);
+    assert_eq!(mapped[2].folder_id, None);
+    assert_eq!(mapped[3].folder_id.as_deref(), Some("Work"));
+
+    let mut shell = BoringShell::with_v16_live_workspace(None, Some("my-mac".into()));
+    shell.hydrate_live_pty_sessions(&mapped);
+
+    let folders: Vec<&str> = shell
+        .left_rail()
+        .folders()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        folders,
+        vec!["Work"],
+        "ungrouped live sessions must never resurrect a LOCAL folder"
+    );
+    for ungrouped_id in ["s-omitted", "s-null", "s-blank"] {
+        let item = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == ungrouped_id)
+            .ok_or("missing ungrouped session")?;
+        assert_eq!(item.folder_id(), None);
+        assert!(item.is_ungrouped());
+    }
+    let grouped = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-grouped")
+        .ok_or("missing grouped session")?;
+    assert_eq!(grouped.folder_id(), Some("Work"));
+    Ok(())
+}
+
+#[test]
+fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestResult {
+    let clock = ManualClock::new(1_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, Some("devbox".into()));
+    let s1 = shell.left_rail().active_session_id().to_owned();
+
+    // Create s2 via Cmd+N.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "n".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::AdvanceMs { ms: 300 },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let s2 = shell.left_rail().active_session_id().to_owned();
+    assert_ne!(s1, s2);
+    let _ = shell.take_pty_actions();
+
+    // Path 1: PointerDown + AdvanceMs (1650ms) hold-to-delete on session_close_<s2>.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    target_id: Some(format!("session_close_{s2}")),
+                },
+                InjectEvent::AdvanceMs { ms: 1_650 },
+                InjectEvent::PointerUp {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let actions_1 = shell.take_pty_actions();
+    assert!(
+        actions_1.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CloseSession { session_id } if session_id == &s2
+        )),
+        "hold-to-delete must emit PtyShellAction::CloseSession for {s2}; got {actions_1:?}"
+    );
+    assert_eq!(shell.left_rail().sessions().len(), 1);
+
+    // Create s3 via Cmd+N and delete via PointerHold.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "n".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::AdvanceMs { ms: 300 },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let s3 = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.take_pty_actions();
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerHold {
+                x: 0.0,
+                y: 0.0,
+                duration_ms: 1_650,
+                button: Some("left".into()),
+                target_id: Some(format!("session_close_{s3}")),
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let actions_2 = shell.take_pty_actions();
+    assert!(
+        actions_2.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CloseSession { session_id } if session_id == &s3
+        )),
+        "PointerHold delete must emit PtyShellAction::CloseSession for {s3}; got {actions_2:?}"
+    );
+    assert_eq!(shell.left_rail().sessions().len(), 1);
+
+    // Last session cannot be closed and emits no CloseSession.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerHold {
+                x: 0.0,
+                y: 0.0,
+                duration_ms: 1_650,
+                button: Some("left".into()),
+                target_id: Some(format!("session_close_{s1}")),
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let actions_3 = shell.take_pty_actions();
+    assert!(
+        !actions_3
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::CloseSession { .. })),
+        "closing final remaining session must be rejected without CloseSession"
+    );
+    assert_eq!(shell.left_rail().sessions().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions() -> TestResult {
+    use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+    use owo_mux::DisplayMode;
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(2_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        None,
+    )?;
+
+    // Configure display + workspace state.
+    let _ = rt.apply_config_map(
+        json!({
+            "display.mode": "fun",
+            "display.palette": "nord-clean",
+            "display.biome": "sakura-shrine",
+            "display.audio": true,
+            "display.reduce_motion": true,
+            "mux.workspace": {
+                "version": 1,
+                "active_session_id": "pty-keep",
+                "right_panel_open": false,
+                "right_panel_tab": "speak",
+                "folders": [
+                    { "name": "Backend", "collapsed": false },
+                    { "name": "Notes", "collapsed": true }
+                ],
+                "sessions": [
+                    {
+                        "session_id": "pty-keep",
+                        "name": "api-server",
+                        "folder": "Backend",
+                        "buddy_id": "pincer",
+                        "hat": "crown",
+                        "accessory": "scarf"
+                    },
+                    {
+                        "session_id": "pty-closed-gone",
+                        "name": "closed-shell",
+                        "folder": "Backend",
+                        "buddy_id": "pixel"
+                    }
+                ],
+                "habitat_buddy_id": "pincer",
+                "habitat_hat": "crown",
+                "habitat_accessory": "scarf"
+            }
+        })
+        .as_object()
+        .ok_or("cfg obj")?,
+    )?;
+
+    // Unified Settings (including Cmd+, shortcut) stays synced with restored config!
+    assert_eq!(rt.display_mode(), DisplayMode::Fun);
+    assert_eq!(rt.shell().fun_biome_id(), "sakura-shrine");
+    assert_eq!(rt.shell().boring_palette_id(), "nord-clean");
+    assert!(rt.shell().reduce_motion());
+    assert!(rt.display_audio_enabled());
+
+    let setting_val = |key: &str| -> Option<Value> {
+        rt.shell()
+            .settings()
+            .entries()
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.current_value.clone())
+    };
+    assert_eq!(setting_val("display.mode"), Some(json!("fun")));
+    assert_eq!(setting_val("display.palette"), Some(json!("nord-clean")));
+    assert_eq!(setting_val("display.biome"), Some(json!("sakura-shrine")));
+    assert_eq!(setting_val("display.reduce_motion"), Some(json!(true)));
+
+    // Cmd+, opens Unified Settings modal.
+    let res = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: ",".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Map::new(),
+    })?;
+    assert!(res.settings_open, "Cmd+, must open Unified Settings");
+
+    // Merge with live ptyd.session_list containing ONLY pty-keep + one ungrouped session (pty-closed-gone is absent).
+    let live_ptys = json!({
+        "sessions": [
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "pty-keep",
+                    "title": "zsh",
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            },
+            {
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "pty-fresh-ungrouped",
+                    "title": "shell",
+                    "host_id": "local",
+                    "cwd": "/tmp"
+                }
+            }
+        ]
+    });
+    assert!(rt.apply_live_ptyd_sessions(live_ptys.as_object().ok_or("pty obj")?));
+
+    // Closed session never reopens; surviving session keeps custom name, folder, buddy/hat/accessory.
+    let ids: Vec<&str> = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["pty-keep", "pty-fresh-ungrouped"]);
+    assert_eq!(rt.shell().left_rail().active_session_id(), "pty-keep");
+
+    let kept = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "pty-keep")
+        .ok_or("missing pty-keep")?;
+    assert_eq!(kept.name, "api-server");
+    assert_eq!(kept.folder_id(), Some("Backend"));
+    assert_eq!(kept.buddy_id, "pincer");
+    assert_eq!(kept.hat, BuddyHat::Crown);
+    assert_eq!(kept.accessory, BuddyAccessory::Scarf);
+
+    let ungrouped = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "pty-fresh-ungrouped")
+        .ok_or("missing pty-fresh-ungrouped")?;
+    assert_eq!(ungrouped.folder_id(), None);
+
+    // User folders (including empty collapsed folder "Notes") are preserved; zero "LOCAL" folder!
+    let folder_summary: Vec<(&str, bool)> = rt
+        .shell()
+        .left_rail()
+        .folders()
+        .iter()
+        .map(|f| (f.name.as_str(), f.collapsed))
+        .collect();
+    assert_eq!(folder_summary, vec![("Backend", false), ("Notes", true)]);
+
+    // Right panel + habitat restored.
+    assert!(!rt.shell().right_panel().is_open);
+    assert_eq!(rt.shell().right_panel().active_tab, RightPanelTab::Speak);
+    assert_eq!(rt.shell().left_rail().habitat().helper_buddy_id(), "pincer");
+    assert_eq!(rt.shell().left_rail().habitat().hat, BuddyHat::Crown);
+    assert_eq!(
+        rt.shell().left_rail().habitat().accessory,
+        BuddyAccessory::Scarf
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Instant;
+
+    use owo_ctl::{
+        ClientIdentity, ConfigSetEntry, CtlClient, HelloParams, PeerAuthPolicy, PeerRole,
+        UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+    use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
+    use owo_mux::DisplayMode;
+    use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    let tmp = make_temp_dir("owo-118-e2e")?;
+    let sock_path = tmp.join("owod.sock");
+
+    // 1. Start real `owod` HubServer backed by SQLite `owo.db` and real `owo-ptyd` daemon.
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
+    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
+    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        ptyd_daemon.is_connected(),
+        "owo-ptyd must connect to HubServer"
+    );
+
+    // Helper: connect a real PeerRole::Client reader to inspect owod config & ptyd.session_list.
+    let open_client =
+        |instance: &str| -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+            let mut c = CtlClient::connect_with_policy(
+                &sock_path,
+                Duration::from_secs(3),
+                &PeerAuthPolicy::default(),
+            )?;
+            let _ = c.handshake(&HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: MIN_PROTOCOL_VERSION,
+                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Client,
+                client: ClientIdentity {
+                    service_id: None,
+                    version: "2.0.0".into(),
+                    pid: std::process::id().max(1),
+                    instance_id: instance.to_owned(),
+                },
+                capabilities: vec!["config.get".into(), "config.set".into()],
+                features: vec![FEATURE_SCM_RIGHTS.into()],
+                required_features: Vec::new(),
+            })?;
+            Ok(c)
+        };
+
+    // Sanity check direct PeerRole::Client config.set helper works against real HubServer.
+    let _ = write_owod_global_config(
+        &sock_path,
+        "owo-118-probe",
+        vec![ConfigSetEntry {
+            key: "display.palette".into(),
+            value: json!("graphite"),
+            extra: Map::new(),
+        }],
+    )?;
+
+    // 2. Boot MuxRuntime #1 + run_owod_mux_loop #1 against live HubServer + PtydDaemon.
+    let target1 = MetalOffscreenTarget::new()?;
+    let rt1 = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            target1,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let loop1 = {
+        let sock = sock_path.clone();
+        let rt = Arc::clone(&rt1);
+        let stop = Arc::clone(&stop1);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
+    };
+
+    // Wait for initial live PTY session #1 to attach.
+    let attach_deadline = Instant::now() + Duration::from_secs(6);
+    let mut s1 = String::new();
+    while Instant::now() < attach_deadline {
+        if let Ok(guard) = rt1.lock() {
+            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+                s1 = guard.shell().left_rail().active_session_id().to_owned();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!s1.is_empty(), "Mux #1 must attach initial live PTY");
+
+    // 3. Create 2nd live session via Cmd+N and wait for ptyd to register 2 live sessions.
+    let s2 = {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "n".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::AdvanceMs { ms: 300 },
+            ],
+            extra: Map::new(),
+        })?;
+        guard.shell().left_rail().active_session_id().to_owned()
+    };
+    assert_ne!(s1, s2);
+
+    let mut inspector = open_client("owo-118-inspector")?;
+    let two_pty_deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_two_ptys = false;
+    while Instant::now() < two_pty_deadline {
+        let mut call_params = Map::new();
+        call_params.insert("service_id".into(), json!("ptyd"));
+        call_params.insert("action".into(), json!("session_list"));
+        call_params.insert("arguments".into(), json!({}));
+        if let Ok(res) = inspector.call("service.call", call_params) {
+            let live_count = map_ptyd_sessions(&res, "mac").len();
+            if live_count >= 2 {
+                saw_two_ptys = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(saw_two_ptys, "ptyd must report 2 live sessions after Cmd+N");
+
+    // 4. Customize display + workspace in Mux #1.
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        guard
+            .shell_mut()
+            .set_display_mode_recorded(DisplayMode::Fun, 100);
+        assert!(guard.shell_mut().select_fun_biome("deep-ocean"));
+        assert!(guard.shell_mut().select_boring_palette("nord-clean"));
+        let _ =
+            guard
+                .shell_mut()
+                .settings_mut()
+                .set_value("display.biome", json!("deep-ocean"), 101);
+        let _ =
+            guard
+                .shell_mut()
+                .settings_mut()
+                .set_value("display.palette", json!("nord-clean"), 102);
+        guard.shell_mut().set_reduce_motion(true, 103);
+        guard.set_display_audio_enabled(true);
+
+        // Put s1 into user folder "Backend", rename it, customize buddy/hat/accessory.
+        let _ = guard
+            .shell_mut()
+            .left_rail_mut()
+            .create_folder(Some("Backend"));
+        assert!(guard
+            .shell_mut()
+            .left_rail_mut()
+            .move_session_to_folder(&s1, "Backend"));
+        assert!(guard.shell_mut().left_rail_mut().start_rename_session(&s1));
+        guard
+            .shell_mut()
+            .left_rail_mut()
+            .set_inline_rename_draft("api-dev");
+        let _ = guard.shell_mut().left_rail_mut().commit_inline_rename();
+        assert!(guard.shell_mut().left_rail_mut().set_session_buddy(
+            &s1,
+            "pincer",
+            BuddyHat::Crown,
+            BuddyAccessory::Scarf
+        ));
+        guard.shell_mut().right_panel_mut().is_open = false;
+        guard
+            .shell_mut()
+            .right_panel_mut()
+            .set_tab(RightPanelTab::Speak);
+    }
+
+    // Wait for coalesced PeerRole::Client config.set to persist biome & workspace in owod!
+    let persist_deadline = Instant::now() + Duration::from_secs(4);
+    let mut persisted_ok = false;
+    while Instant::now() < persist_deadline {
+        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
+            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
+                if cfg.get("display.biome").and_then(Value::as_str) == Some("deep-ocean")
+                    && cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
+                    && cfg.get("display.palette").and_then(Value::as_str) == Some("nord-clean")
+                    && cfg.get("display.reduce_motion").and_then(Value::as_bool) == Some(true)
+                    && cfg.get("display.audio").and_then(Value::as_bool) == Some(true)
+                    && cfg
+                        .get("mux.workspace")
+                        .and_then(Value::as_object)
+                        .is_some()
+                {
+                    persisted_ok = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        persisted_ok,
+        "run_owod_mux_loop must persist display.* and mux.workspace into owod global settings via PeerRole::Client"
+    );
+
+    // 5. Close session #2 via hold-to-delete and verify backing PTY is closed in owo-ptyd!
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerHold {
+                x: 0.0,
+                y: 0.0,
+                duration_ms: 1_650,
+                button: Some("left".into()),
+                target_id: Some(format!("session_close_{s2}")),
+            }],
+            extra: Map::new(),
+        })?;
+    }
+
+    let close_deadline = Instant::now() + Duration::from_secs(4);
+    let mut s2_closed_in_ptyd = false;
+    while Instant::now() < close_deadline {
+        let mut call_params = Map::new();
+        call_params.insert("service_id".into(), json!("ptyd"));
+        call_params.insert("action".into(), json!("session_list"));
+        call_params.insert("arguments".into(), json!({}));
+        if let Ok(res) = inspector.call("service.call", call_params) {
+            let live = map_ptyd_sessions(&res, "mac");
+            if live.len() == 1 && live.iter().all(|m| m.session_id != s2) {
+                s2_closed_in_ptyd = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        s2_closed_in_ptyd,
+        "closing {s2} in owo-mux must terminate backing PTY via ptyd.session_close"
+    );
+
+    // Shut down Mux #1 cleanly (flushing final workspace state).
+    stop1.store(true, Ordering::Release);
+    let loop1_res = loop1.join().map_err(|_| "loop1 panicked")?;
+    assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
+
+    // 6. Restart a brand new MuxRuntime #2 + run_owod_mux_loop #2 against the SAME HubServer + PtydDaemon.
+    let target2 = MetalOffscreenTarget::new()?;
+    let rt2 = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            target2,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let loop2 = {
+        let sock = sock_path.clone();
+        let rt = Arc::clone(&rt2);
+        let stop = Arc::clone(&stop2);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
+    };
+
+    let restore_deadline = Instant::now() + Duration::from_secs(6);
+    let mut restored_live = false;
+    while Instant::now() < restore_deadline {
+        if let Ok(guard) = rt2.lock() {
+            if guard.shell().terminal().is_attached()
+                && guard.shell().fun_biome_id() == "deep-ocean"
+                && guard
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == s1 && s.name == "api-dev")
+            {
+                restored_live = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        restored_live,
+        "Mux #2 restart must restore persisted biome, workspace metadata, and live PTY"
+    );
+
+    {
+        let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
+        assert_eq!(guard.display_mode(), DisplayMode::Fun);
+        assert_eq!(guard.shell().fun_biome_id(), "deep-ocean");
+        assert_eq!(guard.shell().boring_palette_id(), "nord-clean");
+        assert!(guard.shell().reduce_motion());
+        assert!(guard.display_audio_enabled());
+
+        // Closed session s2 must NEVER return!
+        assert_eq!(guard.shell().left_rail().sessions().len(), 1);
+        let restored_s1 = &guard.shell().left_rail().sessions()[0];
+        assert_eq!(restored_s1.id, s1);
+        assert_eq!(restored_s1.name, "api-dev");
+        assert_eq!(restored_s1.folder_id(), Some("Backend"));
+        assert_eq!(restored_s1.buddy_id, "pincer");
+        assert_eq!(restored_s1.hat, BuddyHat::Crown);
+        assert_eq!(restored_s1.accessory, BuddyAccessory::Scarf);
+        assert!(
+            !guard
+                .shell()
+                .left_rail()
+                .folders()
+                .iter()
+                .any(|f| f.name == "LOCAL"),
+            "restart must never resurrect a default LOCAL folder"
+        );
+        assert!(!guard.shell().right_panel().is_open);
+        assert_eq!(guard.shell().right_panel().active_tab, RightPanelTab::Speak);
+    }
+
+    stop2.store(true, Ordering::Release);
+    let loop2_res = loop2.join().map_err(|_| "loop2 panicked")?;
+    assert!(loop2_res.is_ok(), "Mux #2 loop failed: {loop2_res:?}");
+    ptyd_daemon.stop();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

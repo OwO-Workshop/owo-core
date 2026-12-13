@@ -19,6 +19,7 @@ use std::time::Duration;
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -275,6 +276,78 @@ pub enum PtyShellAction {
     ReconnectActive {
         session_id: String,
     },
+    CloseSession {
+        session_id: String,
+    },
+}
+
+const fn persisted_workspace_version() -> u32 {
+    1
+}
+
+/// Persisted optional folder state stored inside `owod` `"mux.workspace"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedFolder {
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+/// Persisted per-session UI metadata stored inside `owod` `"mux.workspace"` and merged with live
+/// `ptyd.session_list` on boot/hot-reload so closed sessions never reopen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSessionMeta {
+    pub session_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SessionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessory: Option<String>,
+}
+
+/// Complete `owo-mux` workspace layout snapshot persisted under `owod` global key `"mux.workspace"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMuxWorkspace {
+    #[serde(default = "persisted_workspace_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default = "default_right_panel_open")]
+    pub right_panel_open: bool,
+    #[serde(default = "default_right_panel_tab")]
+    pub right_panel_tab: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<PersistedFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<PersistedSessionMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub habitat_buddy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub habitat_hat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub habitat_accessory: Option<String>,
+}
+
+const fn default_right_panel_open() -> bool {
+    true
+}
+
+fn default_right_panel_tab() -> String {
+    RightPanelTab::Tickets.as_str().to_owned()
 }
 
 /// User-initiated refresh intent queued by [`BoringShell`] (`Cmd+R`, `Cmd+Shift+R`, or `⌘R` click).
@@ -575,6 +648,7 @@ pub struct BoringShell {
     live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
     pending_refresh: Option<RefreshRequest>,
+    pending_workspace_restore: Option<PersistedMuxWorkspace>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
 
@@ -702,6 +776,7 @@ impl BoringShell {
             live_pty_enabled: true,
             pending_pty_actions: Vec::new(),
             pending_refresh: None,
+            pending_workspace_restore: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -804,6 +879,7 @@ impl BoringShell {
             live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
             pending_refresh: None,
+            pending_workspace_restore: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -890,6 +966,16 @@ impl BoringShell {
             DisplayMode::Boring => &self.boring_palette_id,
             DisplayMode::Fun => &self.fun_biome_id,
         }
+    }
+
+    #[must_use]
+    pub fn boring_palette_id(&self) -> &str {
+        &self.boring_palette_id
+    }
+
+    #[must_use]
+    pub fn fun_biome_id(&self) -> &str {
+        &self.fun_biome_id
     }
 
     /// Always returns `0` in Boring mode (base `owo-mux` never loads Fun sprites/biomes/audio).
@@ -1640,9 +1726,13 @@ impl BoringShell {
             self.hold_delete_triggered = true;
             self.anim_dirty = true;
             self.session_terminals.remove(sid);
+            self.session_cwds.remove(sid);
             if was_active {
                 self.terminal.detach_stream();
             }
+            self.pending_pty_actions.push(PtyShellAction::CloseSession {
+                session_id: sid.to_owned(),
+            });
             self.sync_terminal_session();
             true
         } else {
@@ -1980,6 +2070,109 @@ impl BoringShell {
             .unwrap_or(self.workspace_root_cwd.as_path())
     }
 
+    /// Captures the current workspace layout (sessions, optional user folders, active session,
+    /// right-panel state, and habitat customization) for persistence in `owod` `"mux.workspace"`.
+    #[must_use]
+    pub fn persisted_workspace_state(&self) -> PersistedMuxWorkspace {
+        let active_id = self.left_rail.active_session_id().trim();
+        let active_session_id = (!active_id.is_empty()).then(|| active_id.to_owned());
+        let folders = self
+            .left_rail
+            .folders()
+            .iter()
+            .filter(|f| !f.name.trim().is_empty())
+            .map(|f| PersistedFolder {
+                name: f.name.clone(),
+                collapsed: f.collapsed,
+            })
+            .collect();
+        let sessions = self
+            .left_rail
+            .sessions()
+            .iter()
+            .map(|s| PersistedSessionMeta {
+                session_id: s.id.clone(),
+                name: s.name.clone(),
+                folder: s.folder_id().map(ToOwned::to_owned),
+                cwd: self
+                    .session_cwds
+                    .get(&s.id)
+                    .map(|p| p.to_string_lossy().into_owned()),
+                host: (!s.host.trim().is_empty()).then(|| s.host.clone()),
+                workspace: (!s.workspace.trim().is_empty()).then(|| s.workspace.clone()),
+                agent_type: (!s.agent_type.trim().is_empty()).then(|| s.agent_type.clone()),
+                kind: Some(s.kind),
+                buddy_id: (!s.buddy_id.trim().is_empty()).then(|| s.buddy_id.clone()),
+                hat: (s.hat != BuddyHat::None).then(|| s.hat.id().to_owned()),
+                accessory: (s.accessory != BuddyAccessory::None)
+                    .then(|| s.accessory.id().to_owned()),
+            })
+            .collect();
+        let habitat = self.left_rail.habitat();
+        PersistedMuxWorkspace {
+            version: persisted_workspace_version(),
+            active_session_id,
+            right_panel_open: self.right_panel.is_open,
+            right_panel_tab: self.right_panel.active_tab.as_str().to_owned(),
+            folders,
+            sessions,
+            habitat_buddy_id: Some(habitat.helper_buddy_id().to_owned()),
+            habitat_hat: (habitat.hat != BuddyHat::None).then(|| habitat.hat.id().to_owned()),
+            habitat_accessory: (habitat.accessory != BuddyAccessory::None)
+                .then(|| habitat.accessory.id().to_owned()),
+        }
+    }
+
+    /// Applies a persisted `"mux.workspace"` snapshot restored from `owod` global settings:
+    /// immediately restores right-panel & habitat state and queues session/folder metadata to
+    /// merge with live `ptyd.session_list` without resurrecting closed sessions.
+    pub fn apply_persisted_workspace(&mut self, ws: PersistedMuxWorkspace) {
+        let prev_right_open = self.right_panel.is_open;
+        self.right_panel.is_open = ws.right_panel_open;
+        if let Some(tab) = RightPanelTab::from_slug(&ws.right_panel_tab) {
+            self.right_panel.set_tab(tab);
+        }
+        if prev_right_open != self.right_panel.is_open {
+            let _ = self.sync_terminal_grid_for_current_viewport();
+        }
+
+        if let Some(ref bid) = ws.habitat_buddy_id {
+            if let Some(spec) = ALL_BUDDIES.iter().find(|b| b.id == bid) {
+                self.left_rail.habitat_mut().helper_buddy_idx = spec.index;
+            }
+        }
+        if let Some(ref hat_id) = ws.habitat_hat {
+            self.left_rail.habitat_mut().hat = BuddyHat::from_id(hat_id);
+        }
+        if let Some(ref acc_id) = ws.habitat_accessory {
+            self.left_rail.habitat_mut().accessory = BuddyAccessory::from_id(acc_id);
+        }
+
+        if self.left_rail.folders().is_empty() && !ws.folders.is_empty() {
+            let folders: Vec<FolderGroup> = ws
+                .folders
+                .iter()
+                .filter(|f| !f.name.trim().is_empty())
+                .map(|f| FolderGroup {
+                    name: f.name.clone(),
+                    collapsed: f.collapsed,
+                })
+                .collect();
+            let sessions = self.left_rail.sessions().to_vec();
+            let active = self.left_rail.active_session_id().to_owned();
+            self.left_rail
+                .replace_sessions(folders, sessions, Some(&active));
+        }
+
+        self.pending_workspace_restore = Some(ws);
+    }
+
+    /// Clears any unconsumed boot workspace restore snapshot (e.g. when `ptyd.session_list`
+    /// returned zero live sessions so subsequent `Cmd+R` refreshes use current live state).
+    pub fn clear_pending_workspace_restore(&mut self) {
+        self.pending_workspace_restore = None;
+    }
+
     /// Hydrates the left rail from live `owo-ptyd` `session_list` entries during `owo-mux`
     /// hot-reload or `Cmd+R` refresh so existing user terminals, active selection, and local
     /// customizations are preserved instead of spawning orphan shells.
@@ -1987,6 +2180,7 @@ impl BoringShell {
         if sessions.is_empty() {
             return;
         }
+        let restored = self.pending_workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
         let existing_sessions: HashMap<String, SessionItem> = self
             .left_rail
@@ -1994,24 +2188,78 @@ impl BoringShell {
             .iter()
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
-        let existing_collapsed: HashMap<String, bool> = self
-            .left_rail
-            .folders()
+        let existing_folders: Vec<FolderGroup> = self.left_rail.folders().to_vec();
+        let mut existing_collapsed: HashMap<String, bool> = existing_folders
             .iter()
             .map(|f| (f.name.clone(), f.collapsed))
             .collect();
 
         let mut folders: Vec<FolderGroup> = Vec::new();
-        let mut items: Vec<SessionItem> = Vec::with_capacity(sessions.len());
+        if let Some(ref ws) = restored {
+            for f in &ws.folders {
+                let name = f.name.trim();
+                if !name.is_empty() && !folders.iter().any(|existing| existing.name == name) {
+                    existing_collapsed.insert(name.to_owned(), f.collapsed);
+                    folders.push(FolderGroup {
+                        name: name.to_owned(),
+                        collapsed: f.collapsed,
+                    });
+                }
+            }
+        } else {
+            for f in &existing_folders {
+                let name = f.name.trim();
+                if !name.is_empty() && !folders.iter().any(|existing| existing.name == name) {
+                    folders.push(FolderGroup {
+                        name: name.to_owned(),
+                        collapsed: f.collapsed,
+                    });
+                }
+            }
+        }
+
+        let restored_by_id: HashMap<&str, (usize, &PersistedSessionMeta)> = restored
+            .as_ref()
+            .map(|ws| {
+                ws.sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.session_id.as_str(), (i, s)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut indexed_items: Vec<(usize, usize, SessionItem)> =
+            Vec::with_capacity(sessions.len());
         let mut cwds: HashMap<String, PathBuf> = HashMap::new();
         for (idx, meta) in sessions.iter().enumerate() {
             let prev = existing_sessions.get(&meta.session_id);
-            let folder_name = if !meta.folder.trim().is_empty() {
-                meta.folder.clone()
-            } else {
-                prev.map(|p| p.folder.clone()).unwrap_or_default()
-            };
-            if !folder_name.trim().is_empty() && !folders.iter().any(|f| f.name == folder_name) {
+            let persisted = restored_by_id.get(meta.session_id.as_str()).copied();
+            let persisted_meta = persisted.map(|(_, m)| m);
+
+            let folder_name = meta
+                .folder_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    persisted_meta
+                        .and_then(|p| p.folder.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    if restored.is_none() {
+                        prev.and_then(|p| p.folder_id().map(ToOwned::to_owned))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+
+            if !folder_name.is_empty() && !folders.iter().any(|f| f.name == folder_name) {
                 folders.push(FolderGroup {
                     collapsed: existing_collapsed
                         .get(&folder_name)
@@ -2020,42 +2268,136 @@ impl BoringShell {
                     name: folder_name.clone(),
                 });
             }
-            let buddy_id = prev.map_or_else(
-                || ALL_BUDDIES[idx % ALL_BUDDIES.len()].id.to_owned(),
-                |p| p.buddy_id.clone(),
-            );
+
+            let name = persisted_meta
+                .map(|p| p.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if restored.is_none() {
+                        prev.map(|p| p.name.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| meta.title.clone());
+
+            let buddy_id = persisted_meta
+                .and_then(|p| p.buddy_id.as_deref())
+                .filter(|bid| BuddyCatalog::index_of(bid).is_some())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if restored.is_none() {
+                        prev.map(|p| p.buddy_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| ALL_BUDDIES[idx % ALL_BUDDIES.len()].id.to_owned());
+
+            let hat = persisted_meta
+                .and_then(|p| p.hat.as_deref())
+                .map(BuddyHat::from_id)
+                .unwrap_or_else(|| {
+                    if restored.is_none() {
+                        prev.map_or(BuddyHat::None, |p| p.hat)
+                    } else {
+                        BuddyHat::None
+                    }
+                });
+
+            let accessory = persisted_meta
+                .and_then(|p| p.accessory.as_deref())
+                .map(BuddyAccessory::from_id)
+                .unwrap_or_else(|| {
+                    if restored.is_none() {
+                        prev.map_or(BuddyAccessory::None, |p| p.accessory)
+                    } else {
+                        BuddyAccessory::None
+                    }
+                });
+
+            let agent_type = persisted_meta
+                .and_then(|p| p.agent_type.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if restored.is_none() {
+                        prev.map(|p| p.agent_type.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "shell".into());
+
+            let kind = persisted_meta.and_then(|p| p.kind).unwrap_or_else(|| {
+                if restored.is_none() {
+                    prev.map_or(SessionKind::Shell, |p| p.kind)
+                } else {
+                    SessionKind::Shell
+                }
+            });
+
             let link_state = if meta.disconnected {
                 SessionLinkState::Disconnected
             } else {
                 SessionLinkState::Connected
             };
-            items.push(SessionItem {
-                id: meta.session_id.clone(),
-                name: meta.title.clone(),
-                folder: folder_name,
-                host: meta.host.clone(),
-                workspace: meta.workspace.clone(),
-                agent_type: prev.map_or_else(|| "shell".into(), |p| p.agent_type.clone()),
-                kind: prev.map_or(SessionKind::Shell, |p| p.kind),
-                status: SessionStatus::Running,
-                link_state,
-                disconnected: meta.disconnected,
-                ctx_pct: prev.and_then(|p| p.ctx_pct),
-                buddy_id,
-                hat: prev.map_or(BuddyHat::None, |p| p.hat),
-                accessory: prev.map_or(BuddyAccessory::None, |p| p.accessory),
-            });
+
+            let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
+            indexed_items.push((
+                sort_order,
+                idx,
+                SessionItem {
+                    id: meta.session_id.clone(),
+                    name,
+                    folder: folder_name,
+                    host: meta.host.clone(),
+                    workspace: meta.workspace.clone(),
+                    agent_type,
+                    kind,
+                    status: SessionStatus::Running,
+                    link_state,
+                    disconnected: meta.disconnected,
+                    ctx_pct: prev.and_then(|p| p.ctx_pct),
+                    buddy_id,
+                    hat,
+                    accessory,
+                },
+            ));
+
             let dir = meta
                 .cwd
                 .clone()
+                .or_else(|| {
+                    persisted_meta
+                        .and_then(|p| p.cwd.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
                 .unwrap_or_else(|| self.workspace_root_cwd.clone());
             cwds.insert(meta.session_id.clone(), dir);
         }
-        let active_id = if items.iter().any(|s| s.id == prev_active_id) {
-            Some(prev_active_id)
-        } else {
-            items.first().map(|s| s.id.clone())
-        };
+
+        indexed_items.sort_by_key(|(order, idx, _)| (*order, *idx));
+        let items: Vec<SessionItem> = indexed_items.into_iter().map(|(_, _, item)| item).collect();
+
+        let restored_active = restored
+            .as_ref()
+            .and_then(|ws| ws.active_session_id.as_deref())
+            .filter(|id| items.iter().any(|s| s.id == *id))
+            .map(ToOwned::to_owned);
+        let active_id = restored_active
+            .or_else(|| {
+                items
+                    .iter()
+                    .any(|s| s.id == prev_active_id)
+                    .then_some(prev_active_id)
+            })
+            .or_else(|| items.first().map(|s| s.id.clone()));
+
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
@@ -5470,15 +5812,7 @@ impl BoringShell {
                             .strip_prefix("session_close_")
                             .or_else(|| tid.strip_prefix("session_tile_"))
                         {
-                            let was_active = self.left_rail.active_session_id() == sid;
-                            if self.left_rail.delete_session(sid) {
-                                self.hold_delete_triggered = true;
-                                self.session_terminals.remove(sid);
-                                if was_active {
-                                    self.terminal.detach_stream();
-                                }
-                                self.sync_terminal_session();
-                            }
+                            let _ = self.delete_session_and_sync(sid);
                         }
                     }
                 }
@@ -6359,7 +6693,7 @@ impl BoringShell {
                     }
                     return format!("chord:cmd+u->auth:{}", self.top_bar.auth_popover_open);
                 }
-                "/" => {
+                "/" | "," => {
                     let was = self.settings.is_open;
                     self.close_all_overlays();
                     self.settings.is_open = !was;
