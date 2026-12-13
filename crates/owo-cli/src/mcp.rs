@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 
 use owo_ctl::{
-    MAX_FRAME_BYTES, ProductAbilitiesRecord, ServiceCallParams, is_reserved_owo_service_id,
-    is_valid_command_name, is_valid_service_id, strip_ansi,
+    is_reserved_owo_service_id, is_valid_command_name, is_valid_service_id, strip_ansi,
+    ProductAbilitiesRecord, ServiceCallParams, MAX_FRAME_BYTES,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::rpc_client::{RpcClient, RpcError};
 
@@ -35,8 +35,8 @@ pub const MAX_MCP_SCHEMA_DEPTH: usize = 32;
 
 /// Known first-party OwO Line v2 core service IDs (in addition to `owo`, `owod`, `owo-*`).
 pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
-    "auth", "authd", "buddy", "config", "control", "harness", "hw", "log", "macros", "mux",
-    "ptyd", "session", "speak", "state", "stats",
+    "auth", "authd", "buddy", "config", "control", "harness", "hw", "log", "macros", "mux", "ptyd",
+    "session", "speak", "state", "stats",
 ];
 
 /// Returns `true` when `record` must be treated as an untrusted third-party plugin.
@@ -52,11 +52,7 @@ pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
         return true;
     }
     if matches!(
-        record
-            .abilities
-            .extra
-            .get("trust")
-            .and_then(Value::as_str),
+        record.abilities.extra.get("trust").and_then(Value::as_str),
         Some("third_party" | "untrusted")
     ) {
         return true;
@@ -244,7 +240,11 @@ impl McpCatalog {
     /// Serializes the exposed tool catalog to JSON for `owo mcp --list-tools`.
     #[must_use]
     pub fn to_list_json(&self) -> Value {
-        let tools: Vec<Value> = self.tools.iter().map(McpToolEntry::to_mcp_tool_json).collect();
+        let tools: Vec<Value> = self
+            .tools
+            .iter()
+            .map(McpToolEntry::to_mcp_tool_json)
+            .collect();
         let blocked: Vec<Value> = self
             .blocked_plugins
             .keys()
@@ -300,18 +300,20 @@ pub fn build_mcp_catalog(
             let Some((tool_name, action)) = mcp_tool_name(&product.service_id, &cmd.name) else {
                 continue;
             };
-            by_name.entry(tool_name.clone()).or_insert_with(|| McpToolEntry {
-                name: tool_name,
-                service_id: product.service_id.clone(),
-                action,
-                description: format_mcp_description(
-                    &product.service_id,
-                    &cmd.description,
-                    third_party,
-                ),
-                input_schema: sanitize_mcp_schema(&cmd.input_schema),
-                is_third_party: third_party,
-            });
+            by_name
+                .entry(tool_name.clone())
+                .or_insert_with(|| McpToolEntry {
+                    name: tool_name,
+                    service_id: product.service_id.clone(),
+                    action,
+                    description: format_mcp_description(
+                        &product.service_id,
+                        &cmd.description,
+                        third_party,
+                    ),
+                    input_schema: sanitize_mcp_schema(&cmd.input_schema),
+                    is_third_party: third_party,
+                });
         }
     }
 
@@ -319,6 +321,92 @@ pub fn build_mcp_catalog(
         tools: by_name.into_values().collect(),
         blocked_plugins,
     }
+}
+
+/// Returns built-in first-party MCP tools backed directly by frozen `owod` kernel primitives
+/// (`log.query` and `log.emit`) so `owo mcp` exposes them without requiring a fake service in
+/// `service.discover`.
+#[must_use]
+pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
+    let query_schema = match json!({
+        "type": "object",
+        "properties": {
+            "fts_query": { "type": "string", "description": "SQLite FTS5 match expression over log fields." },
+            "service": { "type": "string", "description": "Filter by emitting service_id (e.g. ptyd, owod)." },
+            "session_id": { "type": "string", "description": "Filter by PTY or RPC session_id." },
+            "op_id": { "type": "string", "description": "Filter by operation identifier." },
+            "kind": {
+                "type": "string",
+                "enum": ["pty_in", "pty_out", "state", "rpc", "event", "error"],
+                "description": "Structured owo-log event kind."
+            },
+            "min_level": {
+                "type": "string",
+                "enum": ["trace", "debug", "info", "warn", "error"],
+                "description": "Minimum log severity level."
+            },
+            "since_ts_ms": { "type": "integer", "description": "Inclusive lower Unix timestamp bound in milliseconds." },
+            "until_ts_ms": { "type": "integer", "description": "Inclusive upper Unix timestamp bound in milliseconds." },
+            "since_seq": { "type": "integer", "description": "Return records with seq strictly greater than since_seq." },
+            "limit": { "type": "integer", "description": "Maximum records to return (1..=1000)." },
+            "descending": { "type": "boolean", "description": "Return newest records first when true." }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
+    let emit_schema = match json!({
+        "type": "object",
+        "required": ["service", "kind"],
+        "properties": {
+            "service": { "type": "string", "description": "Emitting service identifier." },
+            "kind": {
+                "type": "string",
+                "enum": ["pty_in", "pty_out", "state", "rpc", "event", "error"],
+                "description": "Structured owo-log event kind."
+            },
+            "message": { "type": "string", "description": "Log message text (ANSI-stripped and secret-redacted)." },
+            "session_id": { "type": "string", "description": "Optional associated session_id." },
+            "op_id": { "type": "string", "description": "Optional operation identifier." },
+            "level": {
+                "type": "string",
+                "enum": ["trace", "debug", "info", "warn", "error"],
+                "description": "Severity level (defaults to info)."
+            },
+            "payload": { "type": "object", "description": "Optional structured JSON payload." }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
+    vec![
+        McpToolEntry {
+            name: "owo_log_emit".to_owned(),
+            service_id: "log".to_owned(),
+            action: "emit".to_owned(),
+            description: format_mcp_description(
+                "log",
+                "Emit a structured log record to owo-log.db via owod log.emit (ANSI-stripped and secret-redacted).",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&emit_schema),
+            is_third_party: false,
+        },
+        McpToolEntry {
+            name: "owo_log_query".to_owned(),
+            service_id: "log".to_owned(),
+            action: "query".to_owned(),
+            description: format_mcp_description(
+                "log",
+                "Query structured ANSI-stripped and secret-redacted records from owo-log.db via owod log.query.",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&query_schema),
+            is_third_party: false,
+        },
+    ]
 }
 
 /// Sanitized stdio MCP JSON-RPC 2.0 server backed by [`RpcClient`].
@@ -334,12 +422,23 @@ impl<S: Read + Write> McpServer<S> {
     }
 
     /// Queries `service.discover` and `config.get` (`plugins.enabled`) and builds the sanitized
-    /// MCP tool catalog. Fails closed on config lookup errors (zero third-party plugins exposed
+    /// MCP tool catalog, including built-in first-party `owod` kernel log tools (`owo_log_query`
+    /// and `owo_log_emit`). Fails closed on config lookup errors (zero third-party plugins exposed
     /// when opt-in state cannot be read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
         let discovered = self.rpc.service_discover(None, false)?;
         let enabled = self.rpc.get_enabled_plugins().unwrap_or_default();
-        Ok(build_mcp_catalog(&discovered.products, &enabled))
+        let mut catalog = build_mcp_catalog(&discovered.products, &enabled);
+
+        let mut merged: BTreeMap<String, McpToolEntry> = BTreeMap::new();
+        for tool in builtin_kernel_mcp_tools() {
+            merged.insert(tool.name.clone(), tool);
+        }
+        for tool in catalog.tools {
+            merged.entry(tool.name.clone()).or_insert(tool);
+        }
+        catalog.tools = merged.into_values().collect();
+        Ok(catalog)
     }
 
     /// Processes a single JSON-RPC 2.0 request/notification value and returns an optional response.
@@ -421,6 +520,13 @@ impl<S: Read + Write> McpServer<S> {
             }
         };
 
+        if tool_name == "owo_log_query" {
+            return format_mcp_call_outcome(req_id, self.rpc.log_query(arguments));
+        }
+        if tool_name == "owo_log_emit" {
+            return format_mcp_call_outcome(req_id, self.rpc.log_emit(arguments));
+        }
+
         let catalog = match self.list_tools() {
             Ok(c) => c,
             Err(err) => return json_rpc_error(req_id, -32000, &err.format_three_part()),
@@ -456,26 +562,7 @@ impl<S: Read + Write> McpServer<S> {
             approval_token: None,
         };
 
-        match self.rpc.service_call(&call) {
-            Ok(result_map) => {
-                let text = serde_json::to_string(&Value::Object(result_map))
-                    .unwrap_or_else(|_| "{}".to_owned());
-                json_rpc_ok(
-                    req_id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false,
-                    }),
-                )
-            }
-            Err(err) => json_rpc_ok(
-                req_id,
-                json!({
-                    "content": [{ "type": "text", "text": err.format_three_part() }],
-                    "isError": true,
-                }),
-            ),
-        }
+        format_mcp_call_outcome(req_id, self.rpc.service_call(&call))
     }
 
     /// Runs the line-delimited JSON-RPC 2.0 stdio loop until EOF, emitting
@@ -557,6 +644,29 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcErr
                 source,
             })
         })
+}
+
+fn format_mcp_call_outcome(req_id: Value, outcome: Result<Map<String, Value>, RpcError>) -> Value {
+    match outcome {
+        Ok(result_map) => {
+            let text = serde_json::to_string(&Value::Object(result_map))
+                .unwrap_or_else(|_| "{}".to_owned());
+            json_rpc_ok(
+                req_id,
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false,
+                }),
+            )
+        }
+        Err(err) => json_rpc_ok(
+            req_id,
+            json!({
+                "content": [{ "type": "text", "text": err.format_three_part() }],
+                "isError": true,
+            }),
+        ),
+    }
 }
 
 fn json_rpc_ok(id: Value, result: Value) -> Value {
