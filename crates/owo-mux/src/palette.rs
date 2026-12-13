@@ -60,6 +60,7 @@ pub struct PaletteTokens {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteDescriptor {
     pub id: String,
+    pub short_label: String,
     pub label: String,
     pub tag: String,
     pub kind: PaletteKind,
@@ -72,6 +73,7 @@ pub struct ResolvedTheme {
     pub mode: DisplayMode,
     pub skin: String,
     pub palette_id: String,
+    pub short_label: String,
     pub label: String,
     pub tokens: PaletteTokens,
     /// Number of Fun sprite/biome/audio assets loaded by base `owo-mux` (always `0` in Boring).
@@ -155,6 +157,7 @@ impl PaletteRegistry {
                 // ---- 4 Corporate Boring Palettes (clean-studio) ----
                 PaletteDescriptor {
                     id: "slate-dark".into(),
+                    short_label: "Slate Dark".into(),
                     label: "Slate Dark".into(),
                     tag: "DEFAULT DARK".into(),
                     kind: PaletteKind::Boring,
@@ -162,8 +165,9 @@ impl PaletteRegistry {
                 },
                 PaletteDescriptor {
                     id: "graphite".into(),
+                    short_label: "Graphite".into(),
                     label: "Graphite".into(),
-                    tag: "MONOCHROME".into(),
+                    tag: "NEUTRAL MONO".into(),
                     kind: PaletteKind::Boring,
                     tokens: PaletteTokens {
                         bg: rgb(0x14, 0x14, 0x16),
@@ -192,8 +196,9 @@ impl PaletteRegistry {
                 },
                 PaletteDescriptor {
                     id: "paper-light".into(),
+                    short_label: "Paper Light".into(),
                     label: "Paper Light".into(),
-                    tag: "HIGH-CONTRAST LIGHT".into(),
+                    tag: "HIGH-CONTRAST".into(),
                     kind: PaletteKind::Boring,
                     tokens: PaletteTokens {
                         bg: rgb(0xf3, 0xf4, 0xf6),
@@ -222,6 +227,7 @@ impl PaletteRegistry {
                 },
                 PaletteDescriptor {
                     id: "nord-clean".into(),
+                    short_label: "Nord Clean".into(),
                     label: "Nord Clean".into(),
                     tag: "ARCTIC SLATE".into(),
                     kind: PaletteKind::Boring,
@@ -253,8 +259,9 @@ impl PaletteRegistry {
                 // ---- 10 Fun Biome Token Maps (zero sprite/audio assets loaded by base mux) ----
                 fun_biome(FunBiomeSpec {
                     id: "ancient-temple",
+                    short_label: "Temple",
                     label: "Ancient Temple",
-                    tag: "TORCHLIT STONE",
+                    tag: "TORCH + MOSS",
                     bg: rgb(0x14, 0x10, 0x0d),
                     panel: rgb(0x1f, 0x19, 0x15),
                     panel_2: rgb(0x2a, 0x21, 0x1b),
@@ -273,8 +280,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "space",
+                    short_label: "Space",
                     label: "Space",
-                    tag: "ORBITAL DECK",
+                    tag: "PCB + LEDS",
                     bg: rgb(0x07, 0x0b, 0x14),
                     panel: rgb(0x0e, 0x17, 0x26),
                     panel_2: rgb(0x16, 0x22, 0x38),
@@ -293,8 +301,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "christmas",
+                    short_label: "Xmas",
                     label: "Christmas",
-                    tag: "WINTER CABIN",
+                    tag: "SNOW + PINE",
                     bg: rgb(0x12, 0x17, 0x14),
                     panel: rgb(0x24, 0x19, 0x14),
                     panel_2: rgb(0x31, 0x21, 0x19),
@@ -313,8 +322,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "cozy-studio",
+                    short_label: "Studio",
                     label: "Cozy Studio",
-                    tag: "WARM DESK",
+                    tag: "PEGBOARD",
                     bg: rgb(0x17, 0x14, 0x12),
                     panel: rgb(0x23, 0x1f, 0x1c),
                     panel_2: rgb(0x2d, 0x28, 0x24),
@@ -333,8 +343,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "deep-ocean",
+                    short_label: "Ocean",
                     label: "Deep Ocean",
-                    tag: "ABYSSAL SONAR",
+                    tag: "KELP + SONAR",
                     bg: rgb(0x04, 0x13, 0x1a),
                     panel: rgb(0x08, 0x20, 0x2c),
                     panel_2: rgb(0x0d, 0x2c, 0x3b),
@@ -353,8 +364,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "sakura-shrine",
+                    short_label: "Sakura",
                     label: "Sakura Shrine",
-                    tag: "SPRING LANTERN",
+                    tag: "SHOJI + LANTERN",
                     bg: rgb(0x17, 0x0d, 0x12),
                     panel: rgb(0x24, 0x14, 0x1b),
                     panel_2: rgb(0x31, 0x1a, 0x24),
@@ -373,8 +385,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "cyber-arcade",
+                    short_label: "Arcade",
                     label: "Cyber Arcade",
-                    tag: "NEON CRT",
+                    tag: "CRT + NEON",
                     bg: rgb(0x0b, 0x06, 0x14),
                     panel: rgb(0x15, 0x0c, 0x26),
                     panel_2: rgb(0x20, 0x12, 0x38),
@@ -393,8 +406,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "enchanted-forest",
+                    short_label: "Forest",
                     label: "Enchanted Forest",
-                    tag: "MOSSY GROVE",
+                    tag: "SHROOMS + SPORE",
                     bg: rgb(0x0b, 0x13, 0x0e),
                     panel: rgb(0x15, 0x21, 0x18),
                     panel_2: rgb(0x1d, 0x2e, 0x22),
@@ -413,8 +427,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "fourth-of-july",
+                    short_label: "July 4th",
                     label: "4th of July",
-                    tag: "STARLIGHT",
+                    tag: "FIREWORKS + BUNTING",
                     bg: rgb(0x0b, 0x11, 0x24),
                     panel: rgb(0x13, 0x1c, 0x38),
                     panel_2: rgb(0x1b, 0x27, 0x4d),
@@ -433,8 +448,9 @@ impl PaletteRegistry {
                 }),
                 fun_biome(FunBiomeSpec {
                     id: "halloween",
+                    short_label: "Spooky",
                     label: "Halloween",
-                    tag: "AUTUMN LANTERN",
+                    tag: "PUMPKINS + BATS",
                     bg: rgb(0x12, 0x0c, 0x1a),
                     panel: rgb(0x1d, 0x13, 0x2b),
                     panel_2: rgb(0x28, 0x1a, 0x3b),
@@ -510,10 +526,16 @@ impl PaletteRegistry {
             .get(kind, requested_id)
             .or_else(|| self.get(kind, fallback_id))
             .or_else(|| self.entries.first());
-        let (palette_id, label, tokens) = match desc {
-            Some(d) => (d.id.clone(), d.label.clone(), d.tokens),
+        let (palette_id, short_label, label, tokens) = match desc {
+            Some(d) => (
+                d.id.clone(),
+                d.short_label.clone(),
+                d.label.clone(),
+                d.tokens,
+            ),
             None => (
                 DEFAULT_BORING_PALETTE.to_owned(),
+                "Slate Dark".to_owned(),
                 "Slate Dark".to_owned(),
                 default_slate_tokens(),
             ),
@@ -522,6 +544,7 @@ impl PaletteRegistry {
             mode: effective,
             skin: skin.to_owned(),
             palette_id,
+            short_label,
             label,
             tokens,
             fun_assets_loaded: self.loaded_fun_asset_count(effective),
@@ -625,6 +648,7 @@ impl PaletteRegistry {
 
         let descriptor = PaletteDescriptor {
             id: id.clone(),
+            short_label: label.clone(),
             label,
             tag,
             kind: PaletteKind::Boring,
@@ -666,6 +690,7 @@ fn step_in_slice(
 
 struct FunBiomeSpec<'a> {
     id: &'a str,
+    short_label: &'a str,
     label: &'a str,
     tag: &'a str,
     bg: ColorRgba,
@@ -688,6 +713,7 @@ struct FunBiomeSpec<'a> {
 fn fun_biome(spec: FunBiomeSpec<'_>) -> PaletteDescriptor {
     PaletteDescriptor {
         id: spec.id.to_owned(),
+        short_label: spec.short_label.to_owned(),
         label: spec.label.to_owned(),
         tag: spec.tag.to_owned(),
         kind: PaletteKind::Fun,

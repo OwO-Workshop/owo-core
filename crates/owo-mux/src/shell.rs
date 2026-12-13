@@ -681,6 +681,7 @@ impl BoringShell {
             tex_h,
             flip_x: false,
             rgba_pixels: Arc::new(rgba),
+            z_layer: crate::render_target::Z_PANEL,
         })
     }
 
@@ -901,6 +902,7 @@ impl BoringShell {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         let close = SceneQuad::new(
             "cmd_palette_close",
@@ -925,6 +927,7 @@ impl BoringShell {
             bold: true,
             color: t.text,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let search_y = my + 44.0;
@@ -960,6 +963,7 @@ impl BoringShell {
                 t.text
             },
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let q = self.command_palette_query.trim().to_ascii_lowercase();
@@ -999,6 +1003,7 @@ impl BoringShell {
                 bold: idx == 0,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             scene.push_text(SceneText {
                 id: format!("{row_id}_key"),
@@ -1011,6 +1016,7 @@ impl BoringShell {
                 bold: true,
                 color: t.accent,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += 30.0;
         }
@@ -1068,6 +1074,7 @@ impl BoringShell {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         let close = SceneQuad::new(
             "helper_modal_close",
@@ -1092,6 +1099,7 @@ impl BoringShell {
             bold: true,
             color: t.text,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let shortcuts = [
@@ -1136,6 +1144,7 @@ impl BoringShell {
                 bold: true,
                 color: t.accent,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             scene.push_text(SceneText {
                 id: format!("helper_desc_{idx}"),
@@ -1148,6 +1157,7 @@ impl BoringShell {
                 bold: false,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += 25.0;
         }
@@ -1213,6 +1223,7 @@ impl BoringShell {
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let new_btn = SceneQuad::new(
@@ -1238,6 +1249,7 @@ impl BoringShell {
             bold: true,
             color: t.bg,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let close = SceneQuad::new(
@@ -1263,6 +1275,7 @@ impl BoringShell {
             bold: true,
             color: t.text,
             align: TextAlign::Center,
+            z_layer: crate::render_target::Z_PANEL,
         });
 
         let mut row_y = my + 46.0;
@@ -1306,6 +1319,7 @@ impl BoringShell {
                 bold: true,
                 color: if is_active { t.accent } else { t.text },
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             scene.push_text(SceneText {
                 id: format!("{row_id}_addr"),
@@ -1318,6 +1332,7 @@ impl BoringShell {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             scene.push_text(SceneText {
                 id: format!("{row_id}_folder"),
@@ -1330,6 +1345,7 @@ impl BoringShell {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Right,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += 38.0;
         }
@@ -1355,6 +1371,7 @@ impl BoringShell {
             skin: theme.skin.clone(),
             display_mode: theme.mode,
             frame_time_ms: now_ms,
+            glows: Vec::new(),
             quads: Vec::with_capacity(256),
             texts: Vec::with_capacity(256),
             sprites: Vec::with_capacity(16),

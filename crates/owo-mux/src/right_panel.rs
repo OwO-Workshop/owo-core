@@ -224,6 +224,7 @@ impl RightPanelState {
                 bold: true,
                 color: if is_active { t.accent } else { t.muted },
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
         }
 
@@ -248,6 +249,7 @@ impl RightPanelState {
             bold: true,
             color: t.muted,
             align: TextAlign::Left,
+            z_layer: crate::render_target::Z_PANEL,
         });
         scene.push_text(SceneText {
             id: "right_section_count".into(),
@@ -260,6 +262,7 @@ impl RightPanelState {
             bold: false,
             color: t.muted,
             align: TextAlign::Right,
+            z_layer: crate::render_target::Z_PANEL,
         });
         scene.push_quad(SceneQuad::new(
             "right_section_divider",
@@ -338,6 +341,7 @@ impl RightPanelState {
                 bold: true,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             // Status pill + colored status pip
@@ -386,6 +390,7 @@ impl RightPanelState {
                     bold: true,
                     color: t.text,
                     align: TextAlign::Left,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             }
 
@@ -462,6 +467,7 @@ impl RightPanelState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             let badge_txt = self.speak_status.label();
             let max_badge_w = (inner_w - 24.0).max(24.0);
@@ -492,6 +498,7 @@ impl RightPanelState {
                 bold: true,
                 color: status_color,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
             row_y += pill_h + 8.0;
         }
@@ -527,6 +534,7 @@ impl RightPanelState {
                 bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
             let max_dur_w = (inner_w - 24.0).max(20.0);
             let dur_w = (dict.duration_label.len() as f64 * 6.0 + 12.0)
@@ -561,6 +569,7 @@ impl RightPanelState {
                     bold: false,
                     color: t.text,
                     align: TextAlign::Left,
+                    z_layer: crate::render_target::Z_PANEL,
                 });
             }
 
@@ -590,6 +599,7 @@ impl RightPanelState {
                 bold: true,
                 color: t.accent,
                 align: TextAlign::Center,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             row_y += card_h + 7.0;
@@ -635,6 +645,7 @@ impl RightPanelState {
                 bold: true,
                 color: t.text,
                 align: TextAlign::Left,
+                z_layer: crate::render_target::Z_PANEL,
             });
 
             let avail_badges = (inner_w - 24.0).max(24.0);
@@ -835,6 +846,7 @@ fn push_pill(
         bold: true,
         color: fg,
         align: TextAlign::Center,
+        z_layer: crate::render_target::Z_PANEL,
     });
 }
 

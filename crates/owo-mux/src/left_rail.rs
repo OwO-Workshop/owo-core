@@ -1251,6 +1251,7 @@ impl LeftRailState {
                 tex_h: sprite.tex_h,
                 flip_x: sprite.flip_x,
                 rgba_pixels: sprite.rgba_pixels.clone(),
+                z_layer: crate::render_target::Z_PANEL,
             });
         } else {
             scene.push_quad(
@@ -1552,6 +1553,7 @@ impl LeftRailState {
                             tex_h: sprite.tex_h,
                             flip_x: sprite.flip_x,
                             rgba_pixels: sprite.rgba_pixels.clone(),
+                            z_layer: crate::render_target::Z_PANEL,
                         });
                     }
                     _ => {
@@ -2025,6 +2027,7 @@ fn push_text(
         bold,
         color,
         align,
+        z_layer: crate::render_target::Z_PANEL,
     });
 }
 

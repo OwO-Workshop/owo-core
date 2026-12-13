@@ -1,9 +1,10 @@
-//! Shared RGBA8 CPU + CoreText (`0xProto`) rasterizer implementing [`MuxRenderTarget`].
+//! Shared RGBA8 CPU + CoreGraphics/CoreText (`0xProto`) rasterizer implementing [`MuxRenderTarget`].
 //!
-//! Renders Variant `#16` scenes in strict order:
-//! 1. `scene.clear_color`
-//! 2. `scene.quads`: hard pixel shadows (`shadow_dx`, `shadow_dy`, `shadow_alpha`), alpha-blended
-//!    fills (with optional `corner_radius`), and crisp `border_width` borders (`border_color`)
+//! Renders Variant `#16` scenes in strict ascending `z_layer` order (`0..=255`), and within each
+//! `z_layer`:
+//! 1. `scene.glows`: radial glow halos via CoreGraphics `CGContextDrawRadialGradient`
+//! 2. `scene.quads`: soft drop shadows, hard pixel shadows, outer outlines, alpha-blended fills
+//!    (with optional `corner_radius`), crisp borders (square or rounded), and TL/BR inset bevels
 //! 3. `scene.sprites`: nearest-neighbor RGBA8 alpha-blended blits (supporting `flip_x`)
 //! 4. `scene.texts`: clipped, aligned `0xProto-Regular` / `0xProto-Bold` glyphs via CoreText
 
@@ -11,7 +12,7 @@ use std::time::Instant;
 
 use crate::render_target::{
     ActivationPolicy, ColorRgba, MuxRenderTarget, RenderBackendInfo, RenderError, RenderScene,
-    RenderedFrame, SceneQuad, SceneSprite, SceneText, TextAlign,
+    RenderedFrame, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
 };
 
 #[cfg(target_os = "macos")]
@@ -63,18 +64,48 @@ impl MuxRenderTarget for SceneRasterTarget {
         let mut rgba = vec![0u8; total_bytes];
         fill_clear_color(&mut rgba, scene.clear_color);
 
-        let scale = scene.scale;
-        for quad in &scene.quads {
-            draw_quad(&mut rgba, phys_w, phys_h, scale, quad);
+        let mut active_layers = [false; 256];
+        for g in &scene.glows {
+            active_layers[usize::from(g.z_layer)] = true;
         }
-        for sprite in &scene.sprites {
-            draw_sprite(&mut rgba, phys_w, phys_h, scale, sprite);
+        for q in &scene.quads {
+            active_layers[usize::from(q.z_layer)] = true;
+        }
+        for s in &scene.sprites {
+            active_layers[usize::from(s.z_layer)] = true;
+        }
+        for t in &scene.texts {
+            active_layers[usize::from(t.z_layer)] = true;
         }
 
-        #[cfg(target_os = "macos")]
-        if !scene.texts.is_empty() {
-            self.text_cache
-                .draw_texts(&mut rgba, phys_w, phys_h, scale, &scene.texts)?;
+        let scale = scene.scale;
+        for (layer_idx, &is_active) in active_layers.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            let z = layer_idx as u8;
+
+            #[cfg(target_os = "macos")]
+            if scene.glows.iter().any(|g| g.z_layer == z) {
+                macos_text::draw_glows_for_layer(&mut rgba, phys_w, phys_h, scale, &scene.glows, z)?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            for glow in scene.glows.iter().filter(|g| g.z_layer == z) {
+                draw_glow_software(&mut rgba, phys_w, phys_h, scale, glow);
+            }
+
+            for quad in scene.quads.iter().filter(|q| q.z_layer == z) {
+                draw_quad(&mut rgba, phys_w, phys_h, scale, quad);
+            }
+            for sprite in scene.sprites.iter().filter(|s| s.z_layer == z) {
+                draw_sprite(&mut rgba, phys_w, phys_h, scale, sprite);
+            }
+
+            #[cfg(target_os = "macos")]
+            if scene.texts.iter().any(|t| t.z_layer == z) {
+                self.text_cache
+                    .draw_texts_for_layer(&mut rgba, phys_w, phys_h, scale, &scene.texts, z)?;
+            }
         }
 
         let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -155,6 +186,16 @@ fn draw_quad(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, quad: &SceneQ
     let quad_px =
         scale_rect_to_pixels(quad.x, quad.y, quad.width, quad.height, scale, phys_w, phys_h);
 
+    // 1. Soft diffused drop shadow (feathered rings behind the panel).
+    if quad.soft_shadow_blur > 0.0 && quad.soft_shadow_blur.is_finite() {
+        if let Some(sc) = quad.soft_shadow_color {
+            if sc.a > 0 {
+                draw_soft_shadow(buf, phys_w, phys_h, scale, quad, sc, quad_px);
+            }
+        }
+    }
+
+    // 2. Hard pixel offset shadow (`3px 3px 0 rgba(0,0,0,0.55)`).
     if quad.shadow_alpha > 0 && (quad.shadow_dx != 0.0 || quad.shadow_dy != 0.0) {
         if let Some(srect) = scale_rect_to_pixels(
             quad.x + quad.shadow_dx,
@@ -166,7 +207,8 @@ fn draw_quad(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, quad: &SceneQ
             phys_h,
         ) {
             let shadow_color = ColorRgba::rgba(0, 0, 0, quad.shadow_alpha);
-            if quad.color.a == 255 && (quad.corner_radius <= 0.0 || !quad.corner_radius.is_finite())
+            if quad.color.a == 255
+                && (quad.corner_radius <= 0.0 || !quad.corner_radius.is_finite())
             {
                 if let Some(qrect) = quad_px {
                     draw_shadow_outside_opaque_quad(buf, phys_w, srect, qrect, shadow_color);
@@ -179,25 +221,275 @@ fn draw_quad(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, quad: &SceneQ
         }
     }
 
+    // 3. Outer outline (`0 0 0 2px #120d0a` around `.v16-frame`).
+    if quad.outer_outline_width > 0.0 && quad.outer_outline_width.is_finite() {
+        if let Some(oc) = quad.outer_outline_color {
+            if oc.a > 0 {
+                let ow = quad.outer_outline_width;
+                if let Some(outer_rect) = scale_rect_to_pixels(
+                    quad.x - ow,
+                    quad.y - ow,
+                    quad.width + ow * 2.0,
+                    quad.height + ow * 2.0,
+                    scale,
+                    phys_w,
+                    phys_h,
+                ) {
+                    if let Some(qrect) = quad_px {
+                        draw_shadow_outside_opaque_quad(buf, phys_w, outer_rect, qrect, oc);
+                    } else {
+                        fill_rect_solid(buf, phys_w, outer_rect, oc);
+                    }
+                }
+            }
+        }
+    }
+
     let Some((x0, y0, x1, y1)) = quad_px else {
         return;
     };
 
+    let r_px = if quad.corner_radius > 0.0 && quad.corner_radius.is_finite() {
+        (quad.corner_radius * scale).round().max(0.0) as i32
+    } else {
+        0
+    };
+
+    // 4. Fill.
     if quad.color.a > 0 {
-        if quad.corner_radius > 0.0 && quad.corner_radius.is_finite() {
-            let r_px = (quad.corner_radius * scale).round().max(0.0) as i32;
+        if r_px > 0 {
             fill_rounded_rect(buf, phys_w, (x0, y0, x1, y1), r_px, quad.color);
         } else {
             fill_rect_solid(buf, phys_w, (x0, y0, x1, y1), quad.color);
         }
     }
 
+    // 5. Border.
+    let mut bw = 0i32;
+    let max_bw = (x1 - x0).max(y1 - y0).max(0);
     if quad.border_width > 0.0 && quad.border_width.is_finite() {
         if let Some(bc) = quad.border_color {
             if bc.a > 0 {
-                let bw = ((quad.border_width * scale).round() as i32).max(1);
-                stroke_rect_border(buf, phys_w, (x0, y0, x1, y1), bw, bc);
+                bw = ((quad.border_width * scale).round() as i32).clamp(1, max_bw.max(1));
+                if r_px > 0 {
+                    stroke_rounded_rect_border(buf, phys_w, (x0, y0, x1, y1), r_px, bw, bc);
+                } else {
+                    stroke_rect_border(buf, phys_w, (x0, y0, x1, y1), bw, bc);
+                }
             }
+        }
+    }
+
+    // 6. Inset top-left highlight & bottom-right shadow bevels (inside the border).
+    let ix0 = x0.saturating_add(bw);
+    let iy0 = y0.saturating_add(bw);
+    let ix1 = x1.saturating_sub(bw);
+    let iy1 = y1.saturating_sub(bw);
+    if ix1 > ix0 && iy1 > iy0 {
+        let bevel_px = ((2.0 * scale).round() as i32).max(1);
+        let bx = bevel_px.min((ix1 - ix0) / 2);
+        let by = bevel_px.min((iy1 - iy0) / 2);
+        if let Some(tl) = quad.bevel_top_left {
+            if tl.a > 0 && bx > 0 && by > 0 {
+                fill_rect_solid(buf, phys_w, (ix0, iy0, ix1, iy0 + by), tl);
+                if iy1 > iy0 + by {
+                    fill_rect_solid(buf, phys_w, (ix0, iy0 + by, ix0 + bx, iy1), tl);
+                }
+            }
+        }
+        if let Some(br) = quad.bevel_bottom_right {
+            if br.a > 0 && bx > 0 && by > 0 {
+                fill_rect_solid(buf, phys_w, (ix0, iy1 - by, ix1, iy1), br);
+                if iy1 - by > iy0 {
+                    fill_rect_solid(buf, phys_w, (ix1 - bx, iy0, ix1, iy1 - by), br);
+                }
+            }
+        }
+    }
+}
+
+fn draw_soft_shadow(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    scale: f64,
+    quad: &SceneQuad,
+    color: ColorRgba,
+    quad_px: Option<(i32, i32, i32, i32)>,
+) {
+    let blur = quad.soft_shadow_blur.min(32.0);
+    let y_off = (blur * 0.3).min(6.0);
+    let rings: [(f64, u16); 4] = [(1.0, 22), (0.72, 34), (0.45, 48), (0.22, 60)];
+    let base_a = u16::from(color.a);
+    let opaque_square =
+        quad.color.a == 255 && (quad.corner_radius <= 0.0 || !quad.corner_radius.is_finite());
+
+    for (frac, weight) in rings {
+        let pad = blur * frac * 0.55;
+        let ring_alpha = ((base_a * weight) / 255).min(255) as u8;
+        if ring_alpha == 0 {
+            continue;
+        }
+        if let Some(srect) = scale_rect_to_pixels(
+            quad.x - pad,
+            quad.y + y_off - pad,
+            quad.width + pad * 2.0,
+            quad.height + pad * 2.0,
+            scale,
+            phys_w,
+            phys_h,
+        ) {
+            let rc = ColorRgba::rgba(color.r, color.g, color.b, ring_alpha);
+            if opaque_square {
+                if let Some(qrect) = quad_px {
+                    draw_shadow_outside_opaque_quad(buf, phys_w, srect, qrect, rc);
+                } else {
+                    fill_rect_solid(buf, phys_w, srect, rc);
+                }
+            } else {
+                fill_rect_solid(buf, phys_w, srect, rc);
+            }
+        }
+    }
+}
+
+fn stroke_rounded_rect_border(
+    buf: &mut [u8],
+    phys_w: u32,
+    rect: (i32, i32, i32, i32),
+    radius: i32,
+    bw: i32,
+    color: ColorRgba,
+) {
+    let (x0, y0, x1, y1) = rect;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let r = radius.min(w / 2).min(h / 2);
+    if r <= 0 {
+        stroke_rect_border(buf, phys_w, rect, bw, color);
+        return;
+    }
+    let stride = (phys_w as usize) * 4;
+    let r2 = i64::from(r) * i64::from(r);
+    let inner_r = (r - bw).max(0);
+    let inner_r2 = i64::from(inner_r) * i64::from(inner_r);
+    for y in y0..y1 {
+        let dy = y - y0;
+        let cy = if dy < r {
+            Some(r - dy)
+        } else if dy >= h - r {
+            Some(dy - (h - r - 1))
+        } else {
+            None
+        };
+        let row_start = (y as usize) * stride;
+        for x in x0..x1 {
+            let dx = x - x0;
+            let in_outer = if let Some(oy) = cy {
+                let cx = if dx < r {
+                    Some(r - dx)
+                } else if dx >= w - r {
+                    Some(dx - (w - r - 1))
+                } else {
+                    None
+                };
+                if let Some(ox) = cx {
+                    i64::from(ox) * i64::from(ox) + i64::from(oy) * i64::from(oy) <= r2
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            if !in_outer {
+                continue;
+            }
+            let in_inner = if dx < bw || dx >= w - bw || dy < bw || dy >= h - bw {
+                false
+            } else if inner_r > 0 {
+                let idx_x = dx - bw;
+                let idx_y = dy - bw;
+                let iw = w - 2 * bw;
+                let ih = h - 2 * bw;
+                let icy = if idx_y < inner_r {
+                    Some(inner_r - idx_y)
+                } else if idx_y >= ih - inner_r {
+                    Some(idx_y - (ih - inner_r - 1))
+                } else {
+                    None
+                };
+                if let Some(oy) = icy {
+                    let icx = if idx_x < inner_r {
+                        Some(inner_r - idx_x)
+                    } else if idx_x >= iw - inner_r {
+                        Some(idx_x - (iw - inner_r - 1))
+                    } else {
+                        None
+                    };
+                    if let Some(ox) = icx {
+                        i64::from(ox) * i64::from(ox) + i64::from(oy) * i64::from(oy) <= inner_r2
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            if !in_inner {
+                let idx = row_start + (x as usize) * 4;
+                blend_pixel(&mut buf[idx..idx + 4], [color.r, color.g, color.b, color.a]);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn draw_glow_software(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, glow: &SceneGlow) {
+    if !glow.x.is_finite()
+        || !glow.y.is_finite()
+        || !glow.radius.is_finite()
+        || glow.radius <= 0.0
+    {
+        return;
+    }
+    let cx = glow.x * scale;
+    let cy = glow.y * scale;
+    let rad = glow.radius * scale;
+    if !cx.is_finite() || !cy.is_finite() || !rad.is_finite() || rad <= 0.0 {
+        return;
+    }
+    let x0 = ((cx - rad).floor() as i64).clamp(0, i64::from(phys_w)) as i32;
+    let y0 = ((cy - rad).floor() as i64).clamp(0, i64::from(phys_h)) as i32;
+    let x1 = ((cx + rad).ceil() as i64).clamp(0, i64::from(phys_w)) as i32;
+    let y1 = ((cy + rad).ceil() as i64).clamp(0, i64::from(phys_h)) as i32;
+    let stride = (phys_w as usize) * 4;
+    let lerp = |a: ColorRgba, b: ColorRgba, t: f64| -> [u8; 4] {
+        [
+            (f64::from(a.r) + (f64::from(b.r) - f64::from(a.r)) * t).round() as u8,
+            (f64::from(a.g) + (f64::from(b.g) - f64::from(a.g)) * t).round() as u8,
+            (f64::from(a.b) + (f64::from(b.b) - f64::from(a.b)) * t).round() as u8,
+            (f64::from(a.a) + (f64::from(b.a) - f64::from(a.a)) * t).round() as u8,
+        ]
+    };
+    for y in y0..y1 {
+        let dy = f64::from(y) + 0.5 - cy;
+        let row = (y as usize) * stride;
+        for x in x0..x1 {
+            let dx = f64::from(x) + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= rad {
+                continue;
+            }
+            let t = dist / rad;
+            let col = if t < 0.5 {
+                lerp(glow.inner_color, glow.mid_color, t * 2.0)
+            } else {
+                lerp(glow.mid_color, glow.outer_color, (t - 0.5) * 2.0)
+            };
+            let idx = row + (x as usize) * 4;
+            blend_pixel(&mut buf[idx..idx + 4], col);
         }
     }
 }
@@ -470,7 +762,9 @@ mod macos_text {
     use std::ptr::{NonNull, null, null_mut};
     use std::sync::OnceLock;
 
-    use super::{FONT_BOLD_BYTES, FONT_REGULAR_BYTES, RenderError, SceneText, TextAlign};
+    use super::{
+        FONT_BOLD_BYTES, FONT_REGULAR_BYTES, RenderError, SceneGlow, SceneText, TextAlign,
+    };
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
@@ -573,6 +867,21 @@ mod macos_text {
         fn CGContextClipToRect(c: *mut c_void, rect: CGRect);
         fn CGContextSetTextMatrix(c: *mut c_void, t: CGAffineTransform);
         fn CGContextSetTextPosition(c: *mut c_void, x: f64, y: f64);
+        fn CGGradientCreateWithColorComponents(
+            space: *const c_void,
+            components: *const f64,
+            locations: *const f64,
+            count: usize,
+        ) -> *const c_void;
+        fn CGContextDrawRadialGradient(
+            c: *mut c_void,
+            gradient: *const c_void,
+            start_center: CGPoint,
+            start_radius: f64,
+            end_center: CGPoint,
+            end_radius: f64,
+            options: u32,
+        );
     }
 
     #[link(name = "CoreText", kind = "framework")]
@@ -669,6 +978,88 @@ mod macos_text {
             .map_err(|msg| RenderError::CommandExecution(msg.clone()))
     }
 
+    /// Draws all radial glow halos belonging to `z_layer` via CoreGraphics radial gradients.
+    pub(super) fn draw_glows_for_layer(
+        rgba: &mut [u8],
+        phys_w: u32,
+        phys_h: u32,
+        scale: f64,
+        glows: &[SceneGlow],
+        z_layer: u8,
+    ) -> Result<(), RenderError> {
+        let assets = global_font_assets()?;
+        let stride = (phys_w as usize).saturating_mul(4);
+        let required = stride.saturating_mul(phys_h as usize);
+        if rgba.len() < required {
+            return Err(RenderError::CommandExecution(
+                "glow RGBA buffer smaller than physical dimensions".into(),
+            ));
+        }
+        // SAFETY: `rgba` is a valid mutable slice of `phys_w * phys_h * 4` bytes alive for
+        // the lifetime of `ctx`, and `rgb_space` is a valid DeviceRGB color space.
+        let ctx_ptr = unsafe {
+            CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast::<c_void>(),
+                phys_w as usize,
+                phys_h as usize,
+                8,
+                stride,
+                assets.rgb_space.as_ptr(),
+                RGBA_PREMUL_BITMAP_INFO,
+            )
+        };
+        let ctx = CfRef::from_raw(ctx_ptr.cast_const(), "CGBitmapContextCreate(glow)")?;
+        let phys_h_f = f64::from(phys_h);
+        let locations: [f64; 3] = [0.0, 0.5, 1.0];
+
+        for glow in glows.iter().filter(|g| g.z_layer == z_layer) {
+            if !glow.x.is_finite()
+                || !glow.y.is_finite()
+                || !glow.radius.is_finite()
+                || glow.radius <= 0.0
+            {
+                continue;
+            }
+            let cx = glow.x * scale;
+            let cy = phys_h_f - (glow.y * scale);
+            let rad = glow.radius * scale;
+            if !cx.is_finite() || !cy.is_finite() || !rad.is_finite() || rad <= 0.0 {
+                continue;
+            }
+            let components: [f64; 12] = [
+                f64::from(glow.inner_color.r) / 255.0,
+                f64::from(glow.inner_color.g) / 255.0,
+                f64::from(glow.inner_color.b) / 255.0,
+                f64::from(glow.inner_color.a) / 255.0,
+                f64::from(glow.mid_color.r) / 255.0,
+                f64::from(glow.mid_color.g) / 255.0,
+                f64::from(glow.mid_color.b) / 255.0,
+                f64::from(glow.mid_color.a) / 255.0,
+                f64::from(glow.outer_color.r) / 255.0,
+                f64::from(glow.outer_color.g) / 255.0,
+                f64::from(glow.outer_color.b) / 255.0,
+                f64::from(glow.outer_color.a) / 255.0,
+            ];
+            // SAFETY: `assets.rgb_space` is valid; `components` has 3*4 entries matching `locations`.
+            let grad_ptr = unsafe {
+                CGGradientCreateWithColorComponents(
+                    assets.rgb_space.as_ptr(),
+                    components.as_ptr(),
+                    locations.as_ptr(),
+                    3,
+                )
+            };
+            let grad = CfRef::from_raw(grad_ptr, "CGGradientCreateWithColorComponents")?;
+            let center = CGPoint { x: cx, y: cy };
+            // SAFETY: `ctx` and `grad` are valid CoreGraphics references.
+            unsafe {
+                CGContextDrawRadialGradient(ctx.as_mut_ptr(), grad.as_ptr(), center, 0.0, center, rad, 0);
+            }
+        }
+
+        Ok(())
+    }
+
     #[derive(Debug)]
     pub(super) struct CoreTextCache {
         fonts: HashMap<(bool, u64), CfRef>,
@@ -701,13 +1092,14 @@ mod macos_text {
             Ok(raw)
         }
 
-        pub(super) fn draw_texts(
+        pub(super) fn draw_texts_for_layer(
             &mut self,
             rgba: &mut [u8],
             phys_w: u32,
             phys_h: u32,
             scale: f64,
             texts: &[SceneText],
+            z_layer: u8,
         ) -> Result<(), RenderError> {
             let assets = global_font_assets()?;
             let stride = (phys_w as usize) * 4;
@@ -729,7 +1121,7 @@ mod macos_text {
             unsafe { CGContextSetTextMatrix(ctx.as_mut_ptr(), CGAffineTransform::IDENTITY) };
 
             let phys_h_f = f64::from(phys_h);
-            for item in texts {
+            for item in texts.iter().filter(|t| t.z_layer == z_layer) {
                 if item.text.is_empty()
                     || !item.x.is_finite()
                     || !item.y.is_finite()

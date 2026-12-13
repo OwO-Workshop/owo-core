@@ -32,6 +32,88 @@ pub const MAX_TEXTURE_DIM: u32 = 16_384;
 /// Hard upper bound on a single readback framebuffer (`256 MiB`) to prevent OOM.
 pub const MAX_FRAMEBUFFER_BYTES: usize = 256 * 1024 * 1024;
 
+/// Layered compositor z-order constants (`prototype-16.html` stacking context).
+pub const Z_BACKDROP: u8 = 0;
+pub const Z_PANEL: u8 = 10;
+pub const Z_CHROME_ORNAMENT: u8 = 20;
+pub const Z_POPOVER: u8 = 30;
+pub const Z_MODAL_SCRIM: u8 = 40;
+pub const Z_MODAL: u8 = 50;
+pub const Z_MODAL_ORNAMENT: u8 = 60;
+
+/// Lightweight logical-point rectangle used by chrome/biome scene builders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    #[must_use]
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[must_use]
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    #[must_use]
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+}
+
+impl From<&LayoutRect> for Rect {
+    fn from(r: &LayoutRect) -> Self {
+        Self::new(r.x, r.y, r.width, r.height)
+    }
+}
+
+/// Soft radial glow halo (torchlight, lamp cone, neon glow) in logical points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneGlow {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub inner_color: ColorRgba,
+    pub mid_color: ColorRgba,
+    pub outer_color: ColorRgba,
+    pub z_layer: u8,
+}
+
+impl SceneGlow {
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        x: f64,
+        y: f64,
+        radius: f64,
+        colors: [ColorRgba; 3],
+        z_layer: u8,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            x,
+            y,
+            radius,
+            inner_color: colors[0],
+            mid_color: colors[1],
+            outer_color: colors[2],
+            z_layer,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorRgba {
     pub r: u8,
@@ -78,6 +160,13 @@ pub struct SceneQuad {
     pub shadow_dy: f64,
     pub shadow_alpha: u8,
     pub corner_radius: f64,
+    pub z_layer: u8,
+    pub outer_outline_color: Option<ColorRgba>,
+    pub outer_outline_width: f64,
+    pub bevel_top_left: Option<ColorRgba>,
+    pub bevel_bottom_right: Option<ColorRgba>,
+    pub soft_shadow_blur: f64,
+    pub soft_shadow_color: Option<ColorRgba>,
 }
 
 impl SceneQuad {
@@ -105,6 +194,41 @@ impl SceneQuad {
             shadow_dy: 0.0,
             shadow_alpha: 0,
             corner_radius: 0.0,
+            z_layer: Z_PANEL,
+            outer_outline_color: None,
+            outer_outline_width: 0.0,
+            bevel_top_left: None,
+            bevel_bottom_right: None,
+            soft_shadow_blur: 0.0,
+            soft_shadow_color: None,
+        }
+    }
+
+    /// Builds a Variant `#16` `.v16-frame` panel/modal quad with double-border chrome in Fun mode
+    /// (`2px` border + `2px` outer `#120d0a` outline + `2px` TL/BR inset bevels + soft drop shadow
+    /// + `3px,3px` hard pixel offset shadow) and clean `1px` border + subtle shadow in Boring mode.
+    #[must_use]
+    pub fn v16_frame(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        is_fun: bool,
+    ) -> Self {
+        let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
+        if is_fun {
+            base.with_border(border, 2.0)
+                .with_outer_outline(ColorRgba::rgb(0x12, 0x0d, 0x0a), 2.0)
+                .with_bevel(
+                    Some(ColorRgba::rgba(255, 224, 178, 26)),
+                    Some(ColorRgba::rgba(0, 0, 0, 115)),
+                )
+                .with_soft_shadow(16.0, ColorRgba::rgba(0, 0, 0, 122))
+                .with_shadow(3.0, 3.0, 140)
+        } else {
+            base.with_border(border, 1.0)
+                .with_soft_shadow(4.0, ColorRgba::rgba(0, 0, 0, 48))
+                .with_shadow(0.0, 2.0, 60)
         }
     }
 
@@ -126,6 +250,37 @@ impl SceneQuad {
     #[must_use]
     pub fn with_radius(mut self, radius: f64) -> Self {
         self.corner_radius = radius;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_z_layer(mut self, z_layer: u8) -> Self {
+        self.z_layer = z_layer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_outer_outline(mut self, color: ColorRgba, width: f64) -> Self {
+        self.outer_outline_color = Some(color);
+        self.outer_outline_width = width;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_bevel(
+        mut self,
+        top_left: Option<ColorRgba>,
+        bottom_right: Option<ColorRgba>,
+    ) -> Self {
+        self.bevel_top_left = top_left;
+        self.bevel_bottom_right = bottom_right;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_soft_shadow(mut self, blur: f64, color: ColorRgba) -> Self {
+        self.soft_shadow_blur = blur;
+        self.soft_shadow_color = Some(color);
         self
     }
 
@@ -165,6 +320,58 @@ pub struct SceneText {
     pub bold: bool,
     pub color: ColorRgba,
     pub align: TextAlign,
+    pub z_layer: u8,
+}
+
+impl Default for SceneText {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            text: String::new(),
+            font_size: 12.0,
+            bold: false,
+            color: ColorRgba::rgb(255, 255, 255),
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        }
+    }
+}
+
+impl SceneText {
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        rect: Rect,
+        text: impl Into<String>,
+        font_size: f64,
+        bold: bool,
+        color: ColorRgba,
+        align: TextAlign,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            text: text.into(),
+            font_size,
+            bold,
+            color,
+            align,
+            z_layer: Z_PANEL,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_z_layer(mut self, z_layer: u8) -> Self {
+        self.z_layer = z_layer;
+        self
+    }
 }
 
 /// Nearest-neighbor RGBA8 pixel-art sprite blit inside a [`RenderScene`].
@@ -179,6 +386,43 @@ pub struct SceneSprite {
     pub tex_h: u32,
     pub flip_x: bool,
     pub rgba_pixels: Arc<Vec<u8>>,
+    pub z_layer: u8,
+}
+
+impl SceneSprite {
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        rect: Rect,
+        tex_w: u32,
+        tex_h: u32,
+        rgba_pixels: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            tex_w,
+            tex_h,
+            flip_x: false,
+            rgba_pixels,
+            z_layer: Z_PANEL,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_z_layer(mut self, z_layer: u8) -> Self {
+        self.z_layer = z_layer;
+        self
+    }
 }
 
 /// Pure, device-independent scene description fed to any [`MuxRenderTarget`].
@@ -191,6 +435,7 @@ pub struct RenderScene {
     pub skin: String,
     pub display_mode: DisplayMode,
     pub frame_time_ms: u64,
+    pub glows: Vec<SceneGlow>,
     pub quads: Vec<SceneQuad>,
     pub texts: Vec<SceneText>,
     pub sprites: Vec<SceneSprite>,
@@ -215,10 +460,15 @@ impl RenderScene {
             skin: skin.into(),
             display_mode,
             frame_time_ms: 0,
+            glows: Vec::new(),
             quads: Vec::new(),
             texts: Vec::new(),
             sprites: Vec::new(),
         }
+    }
+
+    pub fn push_glow(&mut self, glow: SceneGlow) {
+        self.glows.push(glow);
     }
 
     pub fn push_quad(&mut self, quad: SceneQuad) {
@@ -486,8 +736,12 @@ fn build_ndc_vertices(scene: &RenderScene) -> Vec<MetalVertex> {
         return Vec::new();
     }
 
+    let mut order: Vec<usize> = (0..scene.quads.len()).collect();
+    order.sort_by_key(|&idx| scene.quads[idx].z_layer);
+
     let mut verts = Vec::with_capacity(scene.quads.len().saturating_mul(6));
-    for quad in &scene.quads {
+    for idx in order {
+        let quad = &scene.quads[idx];
         if !quad.x.is_finite()
             || !quad.y.is_finite()
             || !quad.width.is_finite()
@@ -1363,6 +1617,7 @@ mod tests {
             skin: "clean-studio".into(),
             display_mode: DisplayMode::Boring,
             frame_time_ms: 0,
+            glows: Vec::new(),
             quads: vec![SceneQuad::new(
                 "top_left",
                 "chrome",

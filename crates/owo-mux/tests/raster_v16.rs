@@ -39,6 +39,7 @@ fn raster_coretext_renders_non_blank_clipped_0xproto_glyphs_and_alignment() -> T
         bold: true,
         color: fg,
         align: TextAlign::Left,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
     scene.push_text(SceneText {
         id: "right_title".into(),
@@ -51,6 +52,7 @@ fn raster_coretext_renders_non_blank_clipped_0xproto_glyphs_and_alignment() -> T
         bold: false,
         color: fg,
         align: TextAlign::Right,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
     // Long text clipped inside a narrow 24px box must never spill right of x = 164.
     scene.push_text(SceneText {
@@ -64,6 +66,7 @@ fn raster_coretext_renders_non_blank_clipped_0xproto_glyphs_and_alignment() -> T
         bold: false,
         color: ColorRgba::rgb(255, 159, 28),
         align: TextAlign::Left,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
 
     let frame = target.render_frame(&scene)?;
@@ -141,6 +144,7 @@ fn raster_sprite_nearest_neighbor_and_flip_x() -> TestResult {
         tex_h: 2,
         flip_x: false,
         rgba_pixels: Arc::clone(&tex),
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
     scene.push_sprite(SceneSprite {
         id: "flipped".into(),
@@ -152,6 +156,7 @@ fn raster_sprite_nearest_neighbor_and_flip_x() -> TestResult {
         tex_h: 2,
         flip_x: true,
         rgba_pixels: tex,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
 
     let frame = target.render_frame(&scene)?;
@@ -233,6 +238,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
         tex_h: 1,
         flip_x: false,
         rgba_pixels: Arc::new(vec![255, 0, 0, 255]),
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
     extreme_scene.push_text(SceneText {
         id: "extreme_text".into(),
@@ -245,6 +251,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
         bold: false,
         color: fill,
         align: TextAlign::Left,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
     let _ = target.render_frame(&extreme_scene)?;
 
@@ -308,6 +315,7 @@ fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
             bold: i == 0,
             color: t.text,
             align: TextAlign::Left,
+            z_layer: owo_mux::render_target::Z_PANEL,
         });
     }
 
@@ -322,6 +330,7 @@ fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
         tex_h: 64,
         flip_x: false,
         rgba_pixels: sprite_px,
+        z_layer: owo_mux::render_target::Z_PANEL,
     });
 
     // Warm up once (font registration), then measure steady-state frame time.
