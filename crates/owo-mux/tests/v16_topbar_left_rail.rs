@@ -13,7 +13,9 @@ use owo_mux::left_rail::{
 };
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite};
+use owo_mux::render_target::{
+    ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, SceneSprite, Z_PANEL, Z_POPOVER,
+};
 use owo_mux::top_bar::{AuthProviderStatus, AuthProviderSummary, TopBarState};
 use owo_mux::DisplayMode;
 
@@ -125,9 +127,17 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         .find(|q| q.id == "top_bar")
         .ok_or("missing top_bar quad")?;
     assert!((bar_quad.height - 46.0).abs() < f64::EPSILON);
+    assert_eq!(bar_quad.z_layer, Z_PANEL);
+    assert_eq!(bar_quad.border_color, Some(fun_theme.tokens.border));
     assert!((bar_quad.border_width - 2.0).abs() < f64::EPSILON);
-    assert!((bar_quad.shadow_dx - 4.0).abs() < f64::EPSILON);
-    assert!((bar_quad.shadow_dy - 4.0).abs() < f64::EPSILON);
+    assert_eq!(
+        bar_quad.outer_outline_color,
+        Some(ColorRgba::rgb(0x12, 0x0d, 0x0a))
+    );
+    assert!(bar_quad.bevel_top_left.is_some());
+    assert!(bar_quad.bevel_bottom_right.is_some());
+    assert!((bar_quad.shadow_dx - 3.0).abs() < f64::EPSILON);
+    assert!((bar_quad.shadow_dy - 3.0).abs() < f64::EPSILON);
     assert!(bar_quad.shadow_alpha > 0);
 
     for hit_id in [
@@ -148,17 +158,47 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!((prev_rect.width - 24.0).abs() < f64::EPSILON);
     assert!((next_rect.width - 24.0).abs() < f64::EPSILON);
 
+    let auth_quad = fun_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "top_bar_auth")
+        .ok_or("missing top_bar_auth quad")?;
+    assert!((auth_quad.border_width - 1.0).abs() < f64::EPSILON);
+    assert_eq!(auth_quad.border_color, Some(fun_theme.tokens.border));
+    assert_eq!(auth_quad.color, ColorRgba::rgba(0, 0, 0, 77));
+
+    // Pixel-art sprites in Fun top bar: Brand, ChevronLeft, Biome icon, ChevronDown, ChevronRight.
+    for sprite_id in [
+        "top_bar_brand_icon",
+        "top_bar_palette_prev_icon",
+        "top_bar_palette_icon",
+        "top_bar_palette_caret_icon",
+        "top_bar_palette_next_icon",
+    ] {
+        assert!(
+            fun_scene
+                .sprites
+                .iter()
+                .any(|s| s.id == sprite_id && s.z_layer == Z_PANEL),
+            "missing Fun top bar sprite {sprite_id}"
+        );
+    }
+    assert!(
+        !fun_scene
+            .texts
+            .iter()
+            .any(|t| matches!(t.text.as_str(), "<" | ">" | "▾")),
+        "stepper arrows and caret must use PxIcon sprites, not text glyphs"
+    );
+
     assert!(fun_scene
         .texts
         .iter()
         .any(|t| t.text == "OwO MUX" && t.bold));
     assert!(fun_scene.texts.iter().any(|t| t.text == "Auth"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "5/5"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "✓"));
-    assert!(fun_scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains("Ancient Temple") && t.text.contains("(1/10)")));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "5/6"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "!"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (1/10)"));
 
     let fun_frame = target.render_frame(&fun_scene)?;
     let _ = save_and_roundtrip_png("topbar_fun", &fun_frame)?;
@@ -184,13 +224,20 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     });
     assert!(
         shadow_px > 50,
-        "expected Fun top bar 4px drop shadow, got {shadow_px}"
+        "expected Fun top bar drop shadow, got {shadow_px}"
     );
 
-    // Test Expiring & NeedsLogin shapes/readouts and Boring mode (1px border).
-    if let Some(p) = top_bar.auth_providers.first_mut() {
-        p.status = AuthProviderStatus::NeedsLogin;
-    }
+    // Test all-Fresh readout (`✓ Auth 6/6`) via Re-Login, then NeedsLogin (`× Auth 5/6`) in Boring mode.
+    assert!(top_bar.relogin_provider("aws"));
+    assert_eq!(top_bar.fresh_auth_counts(), (6, 6));
+    assert_eq!(top_bar.auth_summary_status(), AuthProviderStatus::Fresh);
+    assert!(top_bar.simulate_expired_provider("gh"));
+    assert_eq!(top_bar.fresh_auth_counts(), (5, 6));
+    assert_eq!(
+        top_bar.auth_summary_status(),
+        AuthProviderStatus::NeedsLogin
+    );
+
     let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
     let mut boring_scene = RenderScene::new(
         1024,
@@ -216,12 +263,14 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         .find(|q| q.id == "top_bar")
         .ok_or("missing boring top_bar")?;
     assert!((boring_bar.border_width - 1.0).abs() < f64::EPSILON);
+    assert!(boring_bar.outer_outline_color.is_none());
     assert!(boring_scene.texts.iter().any(|t| t.text == "×"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "4/5"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "5/6"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark"));
     assert!(boring_scene
-        .texts
+        .quads
         .iter()
-        .any(|t| t.text.contains("Slate Dark") && !t.text.contains("/10)")));
+        .any(|q| q.id == "top_bar_palette_swatch"));
 
     let boring_frame = target.render_frame(&boring_scene)?;
     let _ = save_and_roundtrip_png("topbar_boring", &boring_frame)?;
@@ -297,10 +346,106 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
 
     let mut top_bar = TopBarState::default_boring();
-    // Enable ALL 6 providers + add a 7th to prove >5 configured providers are NOT capped at 5!
-    for p in &mut top_bar.auth_providers {
-        p.enabled = true;
+    // Default seeded fleet: 6 enabled providers (GH, AWS expiring 14m, TS, AGY, Claude, Codex).
+    assert_eq!(top_bar.enabled_auth_providers().len(), 6);
+    assert_eq!(top_bar.fresh_auth_counts(), (5, 6));
+    top_bar.toggle_auth_popover();
+    assert_eq!(
+        top_bar.active_auth_provider_id, "aws",
+        "opening auth popover must auto-focus expiring AWS provider"
+    );
+
+    // Render default 6-provider Fleet Auth popover matching 15-popover-auth.png on Z_POPOVER.
+    let temple_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let mut default_auth_scene = RenderScene::new(
+        900,
+        600,
+        2.0,
+        temple_theme.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
+    let mut default_auth_hits = Vec::new();
+    top_bar.append_popover_scene(
+        0.0,
+        46.0,
+        900.0,
+        600.0,
+        &temple_theme,
+        &mut default_auth_scene,
+        &mut default_auth_hits,
+    );
+    assert!(default_auth_scene
+        .quads
+        .iter()
+        .all(|q| q.z_layer == Z_POPOVER));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .all(|t| t.z_layer == Z_POPOVER));
+    assert!(default_auth_scene
+        .sprites
+        .iter()
+        .all(|s| s.z_layer == Z_POPOVER));
+    let default_tabs: Vec<&LayoutRect> = default_auth_hits
+        .iter()
+        .filter(|r| r.id.starts_with("auth_tab_"))
+        .collect();
+    assert_eq!(default_tabs.len(), 6);
+    // All 6 default provider pills pack onto a single row.
+    for tab in &default_tabs[1..] {
+        assert!(
+            (tab.y - default_tabs[0].y).abs() < f64::EPSILON,
+            "expected single-row 6-provider tab strip, {} wrapped to y={}",
+            tab.id,
+            tab.y
+        );
     }
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "FLEET AUTH · 5/6 FRESH"));
+    assert!(default_auth_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "auth_popover_shortcut_cmd" && s.z_layer == Z_POPOVER));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "TIER 1 INSTANT"));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("AWS SSO / STS session")));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "! expiring"));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "TTL: 14m"));
+    assert!(default_auth_scene.texts.iter().any(|t| t.text == "ACTIVE"));
+    assert!(default_auth_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "ZERO-RESTART"));
+    assert!(find_hit(&default_auth_hits, "auth_profile_aws_prod").is_some());
+    assert!(find_hit(&default_auth_hits, "auth_profile_aws_staging").is_some());
+    assert!(find_hit(&default_auth_hits, "auth_profile_aws_sandbox").is_some());
+    let default_auth_frame = target.render_frame(&default_auth_scene)?;
+    let _ = save_and_roundtrip_png("auth_popover_temple_default", &default_auth_frame)?;
+
+    // Switch AWS profile to staging -> immediate Tier 1 switch marks AWS Fresh (6/6).
+    let _ = top_bar.request_profile_switch("aws", "staging", "mux-dev", true)?;
+    assert_eq!(top_bar.fresh_auth_counts(), (6, 6));
+    // Simulate Expired -> drops count back to 5/6, then Re-Login restores 6/6.
+    assert!(top_bar.simulate_expired_active_provider());
+    assert_eq!(top_bar.fresh_auth_counts(), (5, 6));
+    assert!(top_bar.relogin_active_provider());
+    assert_eq!(top_bar.fresh_auth_counts(), (6, 6));
+
+    // Add a 7th provider to prove >6 configured providers are NOT capped and wrap cleanly!
     top_bar.auth_providers.push(AuthProviderSummary {
         id: "openai".into(),
         label: "OpenAI".into(),
@@ -341,7 +486,9 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .find(|q| q.id == "auth_popover")
         .ok_or("missing auth_popover")?;
     assert!((pop_quad.width - 400.0).abs() < f64::EPSILON);
+    assert_eq!(pop_quad.z_layer, Z_POPOVER);
     assert!((pop_quad.border_width - 2.0).abs() < f64::EPSILON);
+    assert!(pop_quad.outer_outline_color.is_some());
     assert!((pop_quad.shadow_dx - 6.0).abs() < f64::EPSILON);
     assert!((pop_quad.shadow_dy - 6.0).abs() < f64::EPSILON);
 
@@ -398,7 +545,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         "auth popover must render crisp 0xProto text"
     );
 
-    // Now test Biome popover (280px wide, 2-col grid, BIOMES (10)).
+    // Now test Biome popover (374px wide, 2-col x 5-row grid, LIVING PIXEL BIOMES / 10 SKINS, PxIcon::Biome*).
     top_bar.toggle_palette_popover();
     let mut biome_scene = RenderScene::new(
         900,
@@ -423,23 +570,62 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .iter()
         .find(|q| q.id == "palette_popover")
         .ok_or("missing palette_popover")?;
-    assert!((pal_quad.width - 280.0).abs() < f64::EPSILON);
+    assert!((pal_quad.width - 374.0).abs() < f64::EPSILON);
+    assert_eq!(pal_quad.z_layer, Z_POPOVER);
     assert!((pal_quad.border_width - 2.0).abs() < f64::EPSILON);
+    assert!(pal_quad.outer_outline_color.is_some());
     assert!((pal_quad.shadow_dx - 6.0).abs() < f64::EPSILON);
-    assert!(biome_scene.texts.iter().any(|t| t.text == "BIOMES (10)"));
+    assert!(biome_scene.quads.iter().all(|q| q.z_layer == Z_POPOVER));
+    assert!(biome_scene.texts.iter().all(|t| t.z_layer == Z_POPOVER));
+    assert!(biome_scene.sprites.iter().all(|s| s.z_layer == Z_POPOVER));
+    assert!(biome_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "LIVING PIXEL BIOMES"));
+    assert!(biome_scene.texts.iter().any(|t| t.text == "10 SKINS"));
     let biome_opts: Vec<&LayoutRect> = biome_hits
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
     assert_eq!(biome_opts.len(), 10);
-    // 2 columns: card 0 and card 1 share y, card 2 is on next row.
+    // 2 columns x 5 rows: card 0 and card 1 share y, card 2 is on next row.
     assert!((biome_opts[0].y - biome_opts[1].y).abs() < f64::EPSILON);
     assert!(biome_opts[2].y > biome_opts[0].y);
+    // Every biome card emits its real 12x12 PxIcon::Biome* sprite + full label + exact tag.
+    for (id, full, tag) in [
+        ("ancient-temple", "Ancient Temple", "TORCH + MOSS"),
+        ("space", "Space", "PCB + LEDS"),
+        ("christmas", "Christmas", "SNOW + PINE"),
+        ("cozy-studio", "Cozy Studio", "PEGBOARD"),
+        ("deep-ocean", "Deep Ocean", "KELP + SONAR"),
+        ("sakura-shrine", "Sakura Shrine", "SHOJI + LANTERN"),
+        ("cyber-arcade", "Cyber Arcade", "CRT + NEON"),
+        ("enchanted-forest", "Enchanted Forest", "SHROOMS + SPORE"),
+        ("fourth-of-july", "4th of July", "FIREWORKS + BUNTING"),
+        ("halloween", "Halloween", "PUMPKINS + BATS"),
+    ] {
+        assert!(
+            biome_scene
+                .sprites
+                .iter()
+                .any(|s| s.id == format!("palette_opt_{id}_icon")
+                    && (s.width - 12.0).abs() < f64::EPSILON),
+            "missing 12px biome sprite for {id}"
+        );
+        assert!(
+            biome_scene.texts.iter().any(|t| t.text == full),
+            "missing full biome name {full}"
+        );
+        assert!(
+            biome_scene.texts.iter().any(|t| t.text == tag),
+            "missing uppercase biome tag {tag}"
+        );
+    }
 
     let biome_frame = target.render_frame(&biome_scene)?;
     let _ = save_and_roundtrip_png("biome_popover", &biome_frame)?;
 
-    // Boring palette popover ("PALETTES", 4 cards).
+    // Boring palette popover ("CORPORATE PALETTES" / "CLEAN-STUDIO", 2x2 grid of 4 palettes with swatches).
     let boring_theme = reg.resolve(DisplayMode::Boring, "nord-clean", "cyber-arcade", true);
     let mut boring_pop_scene = RenderScene::new(
         900,
@@ -459,11 +645,31 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         &mut boring_pop_scene,
         &mut boring_pop_hits,
     );
-    assert!(boring_pop_scene.texts.iter().any(|t| t.text == "PALETTES"));
+    assert!(boring_pop_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "CORPORATE PALETTES"));
+    assert!(boring_pop_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "CLEAN-STUDIO"));
+    assert!(boring_pop_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "NEUTRAL MONO"));
+    assert!(boring_pop_scene.sprites.is_empty());
+    let boring_opts: Vec<&LayoutRect> = boring_pop_hits
+        .iter()
+        .filter(|r| r.id.starts_with("palette_opt_"))
+        .collect();
+    assert_eq!(boring_opts.len(), 4);
+    assert!((boring_opts[0].y - boring_opts[1].y).abs() < f64::EPSILON);
+    assert!(boring_opts[2].y > boring_opts[0].y);
     assert_eq!(
-        boring_pop_hits
+        boring_pop_scene
+            .quads
             .iter()
-            .filter(|r| r.id.starts_with("palette_opt_"))
+            .filter(|q| q.id.ends_with("_swatch"))
             .count(),
         4
     );

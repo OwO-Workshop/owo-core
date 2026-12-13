@@ -1,9 +1,9 @@
-//! Variant `#16` strictly 3-item Top Bar (`OwO-Workshop/owo-core-v2#10`).
+//! Variant `#16` strictly 3-item Top Bar (`OwO-Workshop/owo-core-v2#10`, `#73`).
 //!
 //! Contains strictly 3 top-level items (`TOP_BAR_ITEM_COUNT == 3`):
-//! 1. Clickable `OwO MUX` badge (`mux_badge`, `26px` height)
-//! 2. `26px` `Auth` tile (`auth_pill`, `Cmd+U`, status lamp + accessible shape)
-//! 3. Palette / biome picker (`palette_picker`, `26px` height, `<` / `>` step + popover)
+//! 1. Clickable `OwO MUX` badge (`top_bar_brand`, `26px` height)
+//! 2. Quiet `26px` `Auth` tile (`top_bar_auth`, `Cmd+U`, status lamp + accessible shape + counts)
+//! 3. Palette / biome stepper & picker (`< | picker | >`, `26px` height + `Z_POPOVER` popovers)
 
 use std::sync::LazyLock;
 
@@ -12,13 +12,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
-use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::px_icon::{push_px_icon, PxIcon};
+use crate::render_target::{
+    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
+};
 use crate::DisplayMode;
 
 static BUILTIN_REGISTRY: LazyLock<PaletteRegistry> = LazyLock::new(PaletteRegistry::new);
 
 /// Variant `#16` enforces strictly 3 items in the top bar.
 pub const TOP_BAR_ITEM_COUNT: usize = 3;
+
+const BRAND_TILE_WIDTH: f64 = 86.0;
+const AUTH_TILE_WIDTH: f64 = 96.0;
+const PICKER_TRIGGER_WIDTH: f64 = 154.0;
+const STEP_BUTTON_WIDTH: f64 = 24.0;
 
 /// Canonical 3 items in the Variant `#16` top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,21 +119,22 @@ impl Default for TopBarState {
 }
 
 impl TopBarState {
-    /// Creates the default Variant `#16` top bar seeded with metadata-only fleet auth providers.
+    /// Creates the default Variant `#16` top bar seeded with all 6 enabled fleet auth providers
+    /// matching `prototype-16.html` (`GH`, `AWS` expiring `14m`, `TS`, `AGY`, `Claude`, `Codex`).
     #[must_use]
     pub fn default_boring() -> Self {
         Self {
             auth_popover_open: false,
             palette_popover_open: false,
-            active_auth_provider_id: "claude".into(),
+            active_auth_provider_id: "aws".into(),
             auth_providers: vec![
                 AuthProviderSummary {
                     id: "gh".into(),
                     label: "GH".into(),
-                    description: "GitHub CLI".into(),
+                    description: "GitHub CLI & SSH signing".into(),
                     tier: 1,
                     profile: "personal".into(),
-                    profiles: vec!["personal".into(), "work".into()],
+                    profiles: vec!["personal".into(), "work".into(), "oss".into()],
                     status: AuthProviderStatus::Fresh,
                     ttl_label: "28d".into(),
                     enabled: true,
@@ -133,10 +142,32 @@ impl TopBarState {
                 AuthProviderSummary {
                     id: "aws".into(),
                     label: "AWS".into(),
-                    description: "AWS SSO".into(),
+                    description: "AWS SSO / STS session".into(),
                     tier: 1,
-                    profile: "dev".into(),
-                    profiles: vec!["dev".into(), "staging".into()],
+                    profile: "prod".into(),
+                    profiles: vec!["prod".into(), "staging".into(), "sandbox".into()],
+                    status: AuthProviderStatus::Expiring,
+                    ttl_label: "14m".into(),
+                    enabled: true,
+                },
+                AuthProviderSummary {
+                    id: "tailscale".into(),
+                    label: "TS".into(),
+                    description: "Tailscale mesh identity".into(),
+                    tier: 1,
+                    profile: "personal".into(),
+                    profiles: vec!["personal".into(), "corp-tailnet".into()],
+                    status: AuthProviderStatus::Fresh,
+                    ttl_label: "180d".into(),
+                    enabled: true,
+                },
+                AuthProviderSummary {
+                    id: "agy".into(),
+                    label: "AGY".into(),
+                    description: "Antigravity agent OAuth".into(),
+                    tier: 2,
+                    profile: "work".into(),
+                    profiles: vec!["work".into(), "personal".into()],
                     status: AuthProviderStatus::Fresh,
                     ttl_label: "6h".into(),
                     enabled: true,
@@ -144,46 +175,24 @@ impl TopBarState {
                 AuthProviderSummary {
                     id: "claude".into(),
                     label: "Claude".into(),
-                    description: "Claude Code".into(),
+                    description: "Claude Code CLI session".into(),
                     tier: 2,
                     profile: "personal".into(),
                     profiles: vec!["personal".into(), "team-pro".into()],
                     status: AuthProviderStatus::Fresh,
-                    ttl_label: "14d".into(),
+                    ttl_label: "4h".into(),
                     enabled: true,
                 },
                 AuthProviderSummary {
                     id: "codex".into(),
                     label: "Codex".into(),
-                    description: "Codex CLI".into(),
-                    tier: 3,
-                    profile: "default".into(),
-                    profiles: vec!["default".into(), "work".into()],
-                    status: AuthProviderStatus::Fresh,
-                    ttl_label: "10d".into(),
-                    enabled: true,
-                },
-                AuthProviderSummary {
-                    id: "agy".into(),
-                    label: "AGY".into(),
-                    description: "Antigravity".into(),
+                    description: "OpenAI Codex CLI token".into(),
                     tier: 2,
-                    profile: "work".into(),
-                    profiles: vec!["work".into(), "personal".into()],
+                    profile: "ok".into(),
+                    profiles: vec!["ok".into(), "work-api".into()],
                     status: AuthProviderStatus::Fresh,
-                    ttl_label: "12h".into(),
+                    ttl_label: "5h".into(),
                     enabled: true,
-                },
-                AuthProviderSummary {
-                    id: "tailscale".into(),
-                    label: "TS".into(),
-                    description: "Tailscale".into(),
-                    tier: 1,
-                    profile: "tailnet".into(),
-                    profiles: vec!["tailnet".into()],
-                    status: AuthProviderStatus::Fresh,
-                    ttl_label: "90d".into(),
-                    enabled: false,
                 },
             ],
             pending_handoff: None,
@@ -241,6 +250,28 @@ impl TopBarState {
         self.auth_popover_open = !self.auth_popover_open;
         if self.auth_popover_open {
             self.palette_popover_open = false;
+            // Focus the first enabled provider needing attention (e.g. expiring AWS), else keep active.
+            if let Some(attention_id) = self
+                .auth_providers
+                .iter()
+                .find(|p| p.enabled && p.status != AuthProviderStatus::Fresh)
+                .map(|p| p.id.clone())
+            {
+                self.active_auth_provider_id = attention_id;
+            } else if !self
+                .auth_providers
+                .iter()
+                .any(|p| p.enabled && p.id == self.active_auth_provider_id)
+            {
+                if let Some(first_id) = self
+                    .auth_providers
+                    .iter()
+                    .find(|p| p.enabled)
+                    .map(|p| p.id.clone())
+                {
+                    self.active_auth_provider_id = first_id;
+                }
+            }
         }
     }
 
@@ -265,6 +296,49 @@ impl TopBarState {
         }
     }
 
+    /// Marks `provider_id` fresh with refreshed TTL and clears any matching pending handoff.
+    pub fn relogin_provider(&mut self, provider_id: &str) -> bool {
+        let Some(prov) = self.auth_providers.iter_mut().find(|p| p.id == provider_id) else {
+            return false;
+        };
+        prov.status = AuthProviderStatus::Fresh;
+        prov.ttl_label = if prov.tier == 1 {
+            "28d".to_owned()
+        } else {
+            "6h".to_owned()
+        };
+        if self
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|h| h.provider_id == provider_id)
+        {
+            self.pending_handoff = None;
+        }
+        true
+    }
+
+    /// Marks the currently selected auth provider fresh (`Re-Login` popover action).
+    pub fn relogin_active_provider(&mut self) -> bool {
+        let id = self.active_auth_provider_id.clone();
+        self.relogin_provider(&id)
+    }
+
+    /// Marks `provider_id` expired (`NeedsLogin`, `TTL: expired`) to test degraded fleet status.
+    pub fn simulate_expired_provider(&mut self, provider_id: &str) -> bool {
+        let Some(prov) = self.auth_providers.iter_mut().find(|p| p.id == provider_id) else {
+            return false;
+        };
+        prov.status = AuthProviderStatus::NeedsLogin;
+        prov.ttl_label = "expired".to_owned();
+        true
+    }
+
+    /// Marks the currently selected auth provider expired (`Simulate Expired` popover action).
+    pub fn simulate_expired_active_provider(&mut self) -> bool {
+        let id = self.active_auth_provider_id.clone();
+        self.simulate_expired_provider(&id)
+    }
+
     /// Requests a profile switch: Tier 1 switches instantaneously; Tier 2/3 stages an
     /// Agent Handoff preview using `x-owo-secret-ref://` when `require_confirm == true`.
     pub fn request_profile_switch(
@@ -287,6 +361,13 @@ impl TopBarState {
         if prov.tier == 1 || !require_confirm {
             prov.profile = target_profile.to_owned();
             prov.status = AuthProviderStatus::Fresh;
+            prov.ttl_label = if provider_id == "aws" {
+                "4h".to_owned()
+            } else if prov.tier == 1 {
+                "30d".to_owned()
+            } else {
+                "6h".to_owned()
+            };
             self.pending_handoff = None;
             return Ok(AuthSwitchOutcome::SwitchedImmediate {
                 provider_id: provider_id.to_owned(),
@@ -313,6 +394,7 @@ impl TopBarState {
             .find(|p| p.id == handoff.provider_id)?;
         prov.profile = handoff.target_profile.clone();
         prov.status = AuthProviderStatus::Fresh;
+        prov.ttl_label = "6h".to_owned();
         Some(handoff.target_profile)
     }
 
@@ -331,7 +413,7 @@ impl TopBarState {
         let border_w = if is_fun { t.border_px.max(2.0) } else { 1.0 };
         let pill_radius = if is_fun { 0.0 } else { 5.0 };
         let item_y = ((TOP_BAR_HEIGHT - AUTH_PILL_HEIGHT) * 0.5).floor();
-        let picker_w = 156.0_f64.min((width - 268.0).max(48.0));
+        let picker_w = PICKER_TRIGGER_WIDTH.min((width - 268.0).max(48.0));
         let picker_x = (width - picker_w - 12.0).max(256.0);
         let auth_status = self.auth_summary_status();
         let auth_border = if self.auth_popover_open {
@@ -340,18 +422,18 @@ impl TopBarState {
             t.border
         };
 
+        let mut bar_frame = SceneQuad::v16_frame(
+            "top_bar",
+            Rect::new(0.0, 0.0, width, TOP_BAR_HEIGHT),
+            t.panel,
+            t.border,
+            is_fun,
+        )
+        .with_z_layer(Z_PANEL);
+        bar_frame.kind = "chrome".to_owned();
+
         vec![
-            SceneQuad::new(
-                "top_bar",
-                "chrome",
-                0.0,
-                0.0,
-                width,
-                TOP_BAR_HEIGHT,
-                t.panel,
-            )
-            .with_border(t.border, border_w)
-            .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
+            bar_frame,
             SceneQuad::new(
                 "top_bar_border",
                 "decoration",
@@ -367,7 +449,7 @@ impl TopBarState {
                 "top_bar_item",
                 12.0,
                 item_y,
-                104.0,
+                BRAND_TILE_WIDTH,
                 AUTH_PILL_HEIGHT,
                 t.panel_2,
             )
@@ -387,7 +469,7 @@ impl TopBarState {
                 "decoration",
                 36.0,
                 item_y + 10.0,
-                68.0,
+                60.0,
                 6.0,
                 t.text,
             ),
@@ -395,27 +477,31 @@ impl TopBarState {
             SceneQuad::new(
                 "auth_pill",
                 "top_bar_item",
-                124.0,
+                114.0,
                 item_y,
-                120.0,
+                AUTH_TILE_WIDTH,
                 AUTH_PILL_HEIGHT,
-                t.panel_2,
+                if is_fun && !self.auth_popover_open {
+                    ColorRgba::rgba(0, 0, 0, 77)
+                } else {
+                    t.panel_2
+                },
             )
             .with_border(auth_border, 1.0)
             .with_radius(pill_radius),
             SceneQuad::new(
                 "auth_pill_border",
                 "decoration",
-                124.0,
+                114.0,
                 item_y + AUTH_PILL_HEIGHT - 1.0,
-                120.0,
+                AUTH_TILE_WIDTH,
                 1.0,
                 auth_border,
             ),
             SceneQuad::new(
                 "auth_lamp",
                 "decoration",
-                134.0,
+                124.0,
                 item_y + 9.0,
                 7.0,
                 7.0,
@@ -424,16 +510,16 @@ impl TopBarState {
             SceneQuad::new(
                 "auth_pill_label",
                 "decoration",
-                148.0,
+                138.0,
                 item_y + 10.0,
-                54.0,
+                44.0,
                 6.0,
                 t.text,
             ),
             SceneQuad::new(
                 "auth_pill_count",
                 "decoration",
-                208.0,
+                186.0,
                 item_y + 10.0,
                 26.0,
                 6.0,
@@ -449,8 +535,7 @@ impl TopBarState {
                 AUTH_PILL_HEIGHT,
                 t.panel_2,
             )
-            .with_border(t.accent, border_w)
-            .with_radius(pill_radius),
+            .with_border(t.accent, 2.0),
             SceneQuad::new(
                 "palette_picker_border",
                 "decoration",
@@ -493,15 +578,11 @@ impl TopBarState {
             return Vec::new();
         }
         let t = &theme.tokens;
-        let shadow_alpha = if theme.mode == DisplayMode::Fun {
-            184
-        } else {
-            92
-        };
+        let is_fun = theme.mode == DisplayMode::Fun;
         let mut quads = Vec::new();
         if self.auth_popover_open {
             let enabled = self.enabled_auth_providers();
-            let pop_w = 340.0_f64.min((width - 24.0).max(120.0));
+            let pop_w = 400.0_f64.min((width - 24.0).max(120.0));
             let rows_h = (enabled.len() as f64) * 24.0;
             let extra_h = if self.pending_handoff.is_some() {
                 64.0
@@ -509,30 +590,26 @@ impl TopBarState {
                 12.0
             };
             let pop_h = (40.0 + rows_h + extra_h).max(164.0);
-            let pop_x = 124.0_f64.min((width - pop_w - 12.0).max(12.0));
+            let pop_x = 118.0_f64.min((width - pop_w - 12.0).max(12.0));
             let pop_y = TOP_BAR_HEIGHT + 6.0;
+            quads.push(popover_frame_quad(
+                "auth_popover",
+                Rect::new(pop_x, pop_y, pop_w, pop_h),
+                theme,
+                is_fun,
+            ));
             quads.push(
                 SceneQuad::new(
-                    "auth_popover",
-                    "popover",
-                    pop_x,
-                    pop_y,
-                    pop_w,
-                    pop_h,
-                    t.panel,
+                    "auth_popover_hdr",
+                    "decoration",
+                    pop_x + 2.0,
+                    pop_y + 2.0,
+                    pop_w - 4.0,
+                    26.0,
+                    t.panel_2,
                 )
-                .with_border(t.border_hi, 2.0)
-                .with_shadow(6.0, 6.0, shadow_alpha),
+                .with_z_layer(Z_POPOVER),
             );
-            quads.push(SceneQuad::new(
-                "auth_popover_hdr",
-                "decoration",
-                pop_x + 2.0,
-                pop_y + 2.0,
-                pop_w - 4.0,
-                26.0,
-                t.panel_2,
-            ));
             for (idx, prov) in enabled.iter().enumerate() {
                 let row_y = pop_y + 34.0 + (idx as f64) * 24.0;
                 let is_active = prov.id == self.active_auth_provider_id;
@@ -547,17 +624,21 @@ impl TopBarState {
                         20.0,
                         bg,
                     )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0),
+                    .with_border(if is_active { t.accent } else { t.border }, 1.0)
+                    .with_z_layer(Z_POPOVER),
                 );
-                quads.push(SceneQuad::new(
-                    format!("auth_provider_lamp_{}", prov.id),
-                    "decoration",
-                    pop_x + 14.0,
-                    row_y + 6.0,
-                    7.0,
-                    7.0,
-                    prov.status.lamp_color(theme),
-                ));
+                quads.push(
+                    SceneQuad::new(
+                        format!("auth_provider_lamp_{}", prov.id),
+                        "decoration",
+                        pop_x + 14.0,
+                        row_y + 6.0,
+                        7.0,
+                        7.0,
+                        prov.status.lamp_color(theme),
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
             }
         }
         if self.palette_popover_open {
@@ -566,29 +647,22 @@ impl TopBarState {
                 DisplayMode::Fun => registry.fun_biomes(),
             };
             let rows = options.len().div_ceil(2).max(1);
-            let pop_w = 340.0_f64.min((width - 24.0).max(120.0));
-            let pop_h = 38.0 + (rows as f64) * 34.0 + 10.0;
+            let pop_w = 374.0_f64.min((width - 24.0).max(120.0));
+            let pop_h = 38.0 + (rows as f64) * 44.0 + ((rows - 1) as f64) * 6.0 + 10.0;
             let pop_x = (width - pop_w - 12.0).max(12.0);
             let pop_y = TOP_BAR_HEIGHT + 6.0;
-            quads.push(
-                SceneQuad::new(
-                    "palette_popover",
-                    "popover",
-                    pop_x,
-                    pop_y,
-                    pop_w,
-                    pop_h,
-                    t.panel,
-                )
-                .with_border(t.border_hi, 2.0)
-                .with_shadow(6.0, 6.0, shadow_alpha),
-            );
-            let col_w = ((pop_w - 24.0) * 0.5).max(40.0);
+            quads.push(popover_frame_quad(
+                "palette_popover",
+                Rect::new(pop_x, pop_y, pop_w, pop_h),
+                theme,
+                is_fun,
+            ));
+            let col_w = ((pop_w - 26.0) * 0.5).max(40.0);
             for (idx, opt) in options.iter().enumerate() {
                 let col = idx % 2;
                 let row = idx / 2;
-                let ox = pop_x + 8.0 + (col as f64) * (col_w + 8.0);
-                let oy = pop_y + 36.0 + (row as f64) * 34.0;
+                let ox = pop_x + 10.0 + (col as f64) * (col_w + 6.0);
+                let oy = pop_y + 38.0 + (row as f64) * 50.0;
                 let is_active = opt.id == theme.palette_id;
                 quads.push(
                     SceneQuad::new(
@@ -597,26 +671,31 @@ impl TopBarState {
                         ox,
                         oy,
                         col_w,
-                        28.0,
+                        44.0,
                         if is_active { t.panel_2 } else { t.surface },
                     )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0),
+                    .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                    .with_z_layer(Z_POPOVER),
                 );
-                quads.push(SceneQuad::new(
-                    format!("palette_opt_swatch_{}", opt.id),
-                    "decoration",
-                    ox + 8.0,
-                    oy + 10.0,
-                    8.0,
-                    8.0,
-                    opt.tokens.swatch,
-                ));
+                quads.push(
+                    SceneQuad::new(
+                        format!("palette_opt_swatch_{}", opt.id),
+                        "decoration",
+                        ox + 8.0,
+                        oy + 9.0,
+                        8.0,
+                        8.0,
+                        opt.tokens.swatch,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
             }
         }
         quads
     }
 
-    /// Appends Variant `#16` `46px` Top Bar quads, `0xProto` text runs, and interactive hit rects.
+    /// Appends Variant `#16` `46px` `.v16-topbar.v16-frame` quads, `PxIcon` sprites, `0xProto`
+    /// text runs, and layout-invariant interactive hit rects at `Z_PANEL`.
     #[expect(
         clippy::too_many_arguments,
         reason = "Public Variant #16 top bar scene-builder signature fixed by ticket #62"
@@ -642,27 +721,28 @@ impl TopBarState {
         }
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let bar_border = if is_fun { 2.0 } else { 1.0 };
-        let (sdx, sdy, sa) = if is_fun {
-            (4.0, 4.0, t.shadow_alpha.max(140))
-        } else {
-            (0.0, 2.0, t.shadow_alpha)
-        };
         let pill_radius = if is_fun { 0.0 } else { 5.0 };
 
-        scene.push_quad(
-            SceneQuad::new("top_bar", "chrome", x, y, width, height, t.panel)
-                .with_border(if is_fun { t.border_hi } else { t.border }, bar_border)
-                .with_shadow(sdx, sdy, sa),
-        );
+        // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
+        // outer outline, TL/BR inset bevels & shadows in Fun; clean 1px border in Boring.
+        let mut bar_quad = SceneQuad::v16_frame(
+            "top_bar",
+            Rect::new(x, y, width, height),
+            t.panel,
+            t.border,
+            is_fun,
+        )
+        .with_z_layer(Z_PANEL);
+        bar_quad.kind = "chrome".to_owned();
+        scene.push_quad(bar_quad);
 
         let item_h = AUTH_PILL_HEIGHT.min(height);
         let item_y = y + ((height - item_h) * 0.5).floor().max(0.0);
         let pad_x = 16.0_f64.min((width * 0.05).max(4.0));
 
-        // Item 1: OwO MUX badge (26px tall, accent dot + bold 12px "OwO MUX")
+        // Item 1: Brand tile (`top_bar_brand`, 26px tall, PxIcon::Brand + bold 12px "OwO MUX")
         let brand_x = x + pad_x;
-        let brand_w = 104.0_f64.min((width - pad_x * 2.0).max(24.0));
+        let brand_w = BRAND_TILE_WIDTH.min((width - pad_x * 2.0).max(24.0));
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_brand",
@@ -673,41 +753,62 @@ impl TopBarState {
                 item_h,
                 t.panel_2,
             )
-            .with_border(t.border_hi, bar_border)
-            .with_radius(pill_radius),
+            .with_border(t.border_hi, if is_fun { 2.0 } else { 1.0 })
+            .with_radius(pill_radius)
+            .with_z_layer(Z_PANEL),
         );
-        if is_fun && t.glow.a > 0 {
-            scene.push_quad(SceneQuad::new(
-                "top_bar_brand_dot_glow",
-                "decoration",
-                brand_x + 7.0,
-                item_y + 7.0,
-                12.0,
-                12.0,
-                t.glow,
-            ));
+        if is_fun {
+            if t.glow.a > 0 {
+                scene.push_quad(
+                    SceneQuad::new(
+                        "top_bar_brand_dot_glow",
+                        "decoration",
+                        brand_x + 6.0,
+                        item_y + (item_h - 14.0) * 0.5,
+                        14.0,
+                        14.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+            push_px_icon(
+                scene,
+                "top_bar_brand_icon",
+                PxIcon::Brand,
+                Rect::new(brand_x + 7.0, item_y + (item_h - 12.0) * 0.5, 12.0, 12.0),
+                Some(t.accent),
+                Z_PANEL,
+            );
+        } else {
+            scene.push_quad(
+                SceneQuad::new(
+                    "top_bar_brand_dot",
+                    "decoration",
+                    brand_x + 9.0,
+                    item_y + (item_h - 8.0) * 0.5,
+                    8.0,
+                    8.0,
+                    t.accent,
+                )
+                .with_z_layer(Z_PANEL),
+            );
         }
-        scene.push_quad(SceneQuad::new(
-            "top_bar_brand_dot",
-            "decoration",
-            brand_x + 9.0,
-            item_y + 9.0,
-            8.0,
-            8.0,
-            t.accent,
-        ));
         push_text(
             scene,
             "top_bar_brand_text",
-            brand_x + 23.0,
-            item_y + 5.0,
-            brand_w - 29.0,
-            16.0,
+            Rect::new(
+                brand_x + 22.0,
+                item_y + (item_h - 16.0) * 0.5,
+                (brand_w - 28.0).max(8.0),
+                16.0,
+            ),
             "OwO MUX",
             12.0,
             true,
             t.text,
             TextAlign::Left,
+            Z_PANEL,
         );
         push_hit(
             hit_rects,
@@ -719,12 +820,22 @@ impl TopBarState {
             item_h,
         );
 
-        // Item 2: Auth tile (26px tall, status lamp LED + shape + "Auth" + "{fresh}/{total}")
+        // Item 2: Quiet Auth tile (`top_bar_auth`, 26px tall, 1px border over rgba(0,0,0,0.30) in Fun)
         let auth_x = brand_x + brand_w + 8.0;
-        let auth_w = 114.0_f64.min((x + width - pad_x - auth_x).max(0.0));
+        let auth_w = AUTH_TILE_WIDTH.min((x + width - pad_x - auth_x).max(0.0));
         let auth_status = self.auth_summary_status();
         let lamp_color = auth_status.lamp_color(theme);
         let (fresh, total) = self.fresh_auth_counts();
+        let auth_bg = if self.auth_popover_open || !is_fun {
+            t.panel_2
+        } else {
+            ColorRgba::rgba(0, 0, 0, 77)
+        };
+        let auth_border = if self.auth_popover_open {
+            t.accent
+        } else {
+            t.border
+        };
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_auth",
@@ -733,70 +844,90 @@ impl TopBarState {
                 item_y,
                 auth_w,
                 item_h,
-                t.panel_2,
+                auth_bg,
             )
-            .with_border(
+            .with_border(auth_border, 1.0)
+            .with_radius(pill_radius)
+            .with_z_layer(Z_PANEL),
+        );
+        if auth_w >= 20.0 {
+            let lamp_y = item_y + (item_h - 7.0) * 0.5;
+            if is_fun {
+                scene.push_quad(
+                    SceneQuad::new(
+                        "top_bar_auth_lamp_glow",
+                        "decoration",
+                        auth_x + 6.0,
+                        lamp_y - 2.0,
+                        11.0,
+                        11.0,
+                        with_alpha(lamp_color, 64),
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+            scene.push_quad(
+                SceneQuad::new(
+                    "top_bar_auth_lamp",
+                    "decoration",
+                    auth_x + 8.0,
+                    lamp_y,
+                    7.0,
+                    7.0,
+                    lamp_color,
+                )
+                .with_radius(if is_fun { 0.0 } else { 3.5 })
+                .with_z_layer(Z_PANEL),
+            );
+        }
+        if auth_w >= 34.0 {
+            push_text(
+                scene,
+                "top_bar_auth_shape",
+                Rect::new(auth_x + 17.0, item_y + (item_h - 15.0) * 0.5, 11.0, 15.0),
+                auth_status.accessible_shape(),
+                10.0,
+                true,
+                lamp_color,
+                TextAlign::Center,
+                Z_PANEL,
+            );
+        }
+        if auth_w >= 64.0 {
+            push_text(
+                scene,
+                "top_bar_auth_label",
+                Rect::new(auth_x + 29.0, item_y + (item_h - 15.0) * 0.5, 32.0, 15.0),
+                "Auth",
+                10.5,
+                true,
                 if self.auth_popover_open {
                     t.accent
                 } else {
-                    t.border
+                    t.text
                 },
-                bar_border,
-            )
-            .with_radius(pill_radius),
-        );
-        scene.push_quad(SceneQuad::new(
-            "top_bar_auth_lamp",
-            "decoration",
-            auth_x + 9.0,
-            item_y + 9.5,
-            7.0,
-            7.0,
-            lamp_color,
-        ));
-        push_text(
-            scene,
-            "top_bar_auth_shape",
-            auth_x + 20.0,
-            item_y + 5.0,
-            13.0,
-            16.0,
-            auth_status.accessible_shape(),
-            11.0,
-            true,
-            lamp_color,
-            TextAlign::Center,
-        );
-        push_text(
-            scene,
-            "top_bar_auth_label",
-            auth_x + 35.0,
-            item_y + 5.0,
-            36.0,
-            16.0,
-            "Auth",
-            11.0,
-            true,
-            if self.auth_popover_open {
-                t.accent
-            } else {
-                t.text
-            },
-            TextAlign::Left,
-        );
-        push_text(
-            scene,
-            "top_bar_auth_count",
-            auth_x + 71.0,
-            item_y + 6.0,
-            35.0,
-            14.0,
-            format!("{fresh}/{total}"),
-            10.0,
-            false,
-            t.muted,
-            TextAlign::Right,
-        );
+                TextAlign::Left,
+                Z_PANEL,
+            );
+        }
+        if auth_w >= 82.0 {
+            push_text(
+                scene,
+                "top_bar_auth_count",
+                Rect::new(
+                    auth_x + 58.0,
+                    item_y + (item_h - 14.0) * 0.5,
+                    (auth_w - 66.0).max(14.0),
+                    14.0,
+                ),
+                format!("{fresh}/{total}"),
+                9.5,
+                false,
+                t.muted,
+                TextAlign::Right,
+                Z_PANEL,
+            );
+        }
         push_hit(
             hit_rects,
             "top_bar_auth",
@@ -807,18 +938,17 @@ impl TopBarState {
             item_h,
         );
 
-        // Item 3: Right Biome/Palette control (< | swatch + label + (N/10) + ▾ | >)
-        // Layout-invariant across Fun and Boring (CHARTER.md §9).
-        let step_w = 24.0;
+        // Item 3: Right Biome/Palette stepper (`< | icon + short label + chev-down | >`)
+        // Strictly layout-invariant across Fun and Boring (`CHARTER.md` §9).
         let step_gap = 2.0;
         let min_left = auth_x + auth_w + 10.0;
         let right_edge = x + width - pad_x;
         let avail_ctrl = (right_edge - min_left).max(0.0);
-        let max_picker_w = (avail_ctrl - step_w * 2.0 - step_gap * 2.0).max(24.0);
-        let picker_w = 216.0_f64.min(max_picker_w);
-        let next_x = (right_edge - step_w).max(x + pad_x);
+        let max_picker_w = (avail_ctrl - STEP_BUTTON_WIDTH * 2.0 - step_gap * 2.0).max(24.0);
+        let picker_w = PICKER_TRIGGER_WIDTH.min(max_picker_w);
+        let next_x = (right_edge - STEP_BUTTON_WIDTH).max(x + pad_x);
         let picker_x = (next_x - step_gap - picker_w).max(x + pad_x);
-        let prev_x = (picker_x - step_gap - step_w).max(x + pad_x);
+        let prev_x = (picker_x - step_gap - STEP_BUTTON_WIDTH).max(x + pad_x);
 
         let picker_label = if is_fun {
             let biomes = BUILTIN_REGISTRY.fun_biomes();
@@ -826,48 +956,68 @@ impl TopBarState {
                 .iter()
                 .position(|b| b.id == theme.palette_id)
                 .map_or(1, |i| i + 1);
-            format!("{} ({idx}/{})", theme.label, biomes.len().max(1))
+            format!("{} ({idx}/{})", theme.short_label, biomes.len().max(1))
         } else {
             theme.label.clone()
         };
+        let step_bg = if is_fun {
+            ColorRgba::rgba(0, 0, 0, 89)
+        } else {
+            t.panel_2
+        };
 
-        // `<` step button
+        // `<` step button (`24x26`, `PxIcon::ChevronLeft` in Fun, crisp glyph in Boring)
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_palette_prev",
                 "top_bar_item",
                 prev_x,
                 item_y,
-                step_w,
+                STEP_BUTTON_WIDTH,
                 item_h,
-                t.panel_2,
+                step_bg,
             )
-            .with_border(t.border, bar_border),
+            .with_border(t.border, 2.0)
+            .with_z_layer(Z_PANEL),
         );
-        push_text(
-            scene,
-            "top_bar_palette_prev_text",
-            prev_x,
-            item_y + 5.0,
-            step_w,
-            16.0,
-            "<",
-            11.0,
-            true,
-            t.muted,
-            TextAlign::Center,
-        );
+        if is_fun {
+            push_px_icon(
+                scene,
+                "top_bar_palette_prev_icon",
+                PxIcon::ChevronLeft,
+                Rect::new(prev_x + 7.5, item_y + (item_h - 9.0) * 0.5, 9.0, 9.0),
+                Some(t.muted),
+                Z_PANEL,
+            );
+        } else {
+            push_text(
+                scene,
+                "top_bar_palette_prev_text",
+                Rect::new(
+                    prev_x,
+                    item_y + (item_h - 16.0) * 0.5,
+                    STEP_BUTTON_WIDTH,
+                    16.0,
+                ),
+                "<",
+                11.0,
+                true,
+                t.muted,
+                TextAlign::Center,
+                Z_PANEL,
+            );
+        }
         push_hit(
             hit_rects,
             "top_bar_palette_prev",
             "top_bar_item",
             prev_x,
             item_y,
-            step_w,
+            STEP_BUTTON_WIDTH,
             item_h,
         );
 
-        // Center trigger
+        // Main picker button (`26px` tall, `2px` accent border, square corners in both modes)
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_palette_picker",
@@ -878,47 +1028,83 @@ impl TopBarState {
                 item_h,
                 t.panel_2,
             )
-            .with_border(t.accent, bar_border)
-            .with_radius(pill_radius),
+            .with_border(t.accent, 2.0)
+            .with_z_layer(Z_PANEL),
         );
-        scene.push_quad(
-            SceneQuad::new(
-                "top_bar_palette_swatch",
-                "decoration",
-                picker_x + 9.0,
-                item_y + 9.0,
-                8.0,
-                8.0,
-                t.swatch,
-            )
-            .with_border(t.border_hi, 1.0),
-        );
+        let label_offset_x = if is_fun {
+            push_px_icon(
+                scene,
+                "top_bar_palette_icon",
+                PxIcon::for_biome(&theme.palette_id),
+                Rect::new(picker_x + 8.0, item_y + (item_h - 12.0) * 0.5, 12.0, 12.0),
+                None,
+                Z_PANEL,
+            );
+            25.0
+        } else {
+            scene.push_quad(
+                SceneQuad::new(
+                    "top_bar_palette_swatch",
+                    "decoration",
+                    picker_x + 9.0,
+                    item_y + (item_h - 8.0) * 0.5,
+                    8.0,
+                    8.0,
+                    t.swatch,
+                )
+                .with_border(ColorRgba::rgba(255, 255, 255, 102), 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+            23.0
+        };
         push_text(
             scene,
             "top_bar_palette_label",
-            picker_x + 23.0,
-            item_y + 5.0,
-            (picker_w - 43.0).max(24.0),
-            16.0,
+            Rect::new(
+                picker_x + label_offset_x,
+                item_y + (item_h - 16.0) * 0.5,
+                (picker_w - label_offset_x - 19.0).max(16.0),
+                16.0,
+            ),
             picker_label,
             11.0,
             true,
             t.text,
             TextAlign::Left,
+            Z_PANEL,
         );
-        push_text(
-            scene,
-            "top_bar_palette_caret",
-            picker_x + picker_w - 18.0,
-            item_y + 5.0,
-            12.0,
-            16.0,
-            "▾",
-            10.0,
-            true,
-            t.muted,
-            TextAlign::Center,
-        );
+        if is_fun {
+            push_px_icon(
+                scene,
+                "top_bar_palette_caret_icon",
+                PxIcon::ChevronDown,
+                Rect::new(
+                    picker_x + picker_w - 16.0,
+                    item_y + (item_h - 8.0) * 0.5,
+                    8.0,
+                    8.0,
+                ),
+                Some(t.muted),
+                Z_PANEL,
+            );
+        } else {
+            push_text(
+                scene,
+                "top_bar_palette_caret",
+                Rect::new(
+                    picker_x + picker_w - 18.0,
+                    item_y + (item_h - 16.0) * 0.5,
+                    12.0,
+                    16.0,
+                ),
+                "▾",
+                10.0,
+                true,
+                t.muted,
+                TextAlign::Center,
+                Z_PANEL,
+            );
+        }
         push_hit(
             hit_rects,
             "top_bar_palette_picker",
@@ -929,44 +1115,59 @@ impl TopBarState {
             item_h,
         );
 
-        // `>` step button
+        // `>` step button (`24x26`, `PxIcon::ChevronRight` in Fun, crisp glyph in Boring)
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_palette_next",
                 "top_bar_item",
                 next_x,
                 item_y,
-                step_w,
+                STEP_BUTTON_WIDTH,
                 item_h,
-                t.panel_2,
+                step_bg,
             )
-            .with_border(t.border, bar_border),
+            .with_border(t.border, 2.0)
+            .with_z_layer(Z_PANEL),
         );
-        push_text(
-            scene,
-            "top_bar_palette_next_text",
-            next_x,
-            item_y + 5.0,
-            step_w,
-            16.0,
-            ">",
-            11.0,
-            true,
-            t.muted,
-            TextAlign::Center,
-        );
+        if is_fun {
+            push_px_icon(
+                scene,
+                "top_bar_palette_next_icon",
+                PxIcon::ChevronRight,
+                Rect::new(next_x + 7.5, item_y + (item_h - 9.0) * 0.5, 9.0, 9.0),
+                Some(t.muted),
+                Z_PANEL,
+            );
+        } else {
+            push_text(
+                scene,
+                "top_bar_palette_next_text",
+                Rect::new(
+                    next_x,
+                    item_y + (item_h - 16.0) * 0.5,
+                    STEP_BUTTON_WIDTH,
+                    16.0,
+                ),
+                ">",
+                11.0,
+                true,
+                t.muted,
+                TextAlign::Center,
+                Z_PANEL,
+            );
+        }
         push_hit(
             hit_rects,
             "top_bar_palette_next",
             "top_bar_item",
             next_x,
             item_y,
-            step_w,
+            STEP_BUTTON_WIDTH,
             item_h,
         );
     }
 
-    /// Appends active Auth (`Cmd+U`) or Palette/Biome popover scene primitives and hit rects.
+    /// Appends active Auth (`Cmd+U`) or Palette/Biome popover scene primitives at `Z_POPOVER`.
     #[expect(
         clippy::too_many_arguments,
         reason = "Public Variant #16 popover scene-builder signature fixed by ticket #62"
@@ -1015,7 +1216,28 @@ impl TopBarState {
         let (x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let shadow_alpha = if is_fun { 184 } else { 96 };
+        let light = is_light_theme(theme);
+        let primary_fg = if light {
+            ColorRgba::rgb(255, 255, 255)
+        } else {
+            t.bg
+        };
+        let chip_inactive_bg = if light {
+            t.panel_2
+        } else {
+            ColorRgba::rgba(0, 0, 0, 72)
+        };
+        let row_inactive_bg = if light {
+            t.panel_2
+        } else {
+            ColorRgba::rgba(0, 0, 0, 61)
+        };
+        let pill_bg = if light {
+            t.panel_2
+        } else {
+            ColorRgba::rgba(0, 0, 0, 97)
+        };
+
         let pop_w = 400.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
         let inner_w = (pop_w - 20.0).max(40.0);
 
@@ -1031,13 +1253,19 @@ impl TopBarState {
             .find(|p| p.id == self.active_auth_provider_id)
             .or_else(|| providers.first().copied());
 
-        // Compute layout height dynamically so all tabs, profiles, and handoff preview fit cleanly.
-        let tabs_per_row = 5usize;
-        let tab_rows = providers.len().div_ceil(tabs_per_row).max(1);
-        let tabs_h = (tab_rows as f64) * 24.0 + ((tab_rows.saturating_sub(1)) as f64) * 4.0;
+        // Pack provider tabs as content-hugging flex-wrap chips so all 6 default providers
+        // fit cleanly on a single row (`15-popover-auth.png`) while >6 wrap neatly without capping.
+        let tab_gap = 5.0;
+        let tab_h = 24.0;
+        let tab_rows = layout_auth_tab_rows(&providers, inner_w, tab_gap);
+        let tabs_h =
+            (tab_rows.len() as f64) * tab_h + ((tab_rows.len().saturating_sub(1)) as f64) * 4.0;
+
         let profiles_count = active_prov.map_or(0, |p| p.profiles.len());
+        let row_h = 28.0;
+        let row_gap = 5.0;
         let profiles_h =
-            (profiles_count as f64) * 26.0 + ((profiles_count.saturating_sub(1)) as f64) * 4.0;
+            (profiles_count as f64) * row_h + ((profiles_count.saturating_sub(1)) as f64) * row_gap;
         let pending = active_prov.and_then(|p| {
             self.pending_handoff
                 .as_ref()
@@ -1048,112 +1276,126 @@ impl TopBarState {
             + 22.0
             + 8.0
             + tabs_h
+            + 7.0
             + 8.0
-            + 18.0
-            + 6.0
-            + 16.0
-            + 8.0
+            + 22.0
+            + 20.0
             + profiles_h
             + if pending.is_some() {
                 8.0 + handoff_h
             } else {
                 0.0
             }
-            + 10.0
-            + 30.0
+            + 12.0
+            + 26.0
             + 10.0)
             .min((viewport_h - 16.0).max(120.0))
             .min(viewport_h);
 
+        let pad_x = 16.0_f64.min((viewport_w * 0.05).max(4.0));
+        let auth_anchor_x = x + pad_x + BRAND_TILE_WIDTH + 8.0;
         let min_x = x + 8.0_f64.min((viewport_w - pop_w).max(0.0));
         let max_x = (x + viewport_w - pop_w - 8.0).max(x);
-        let pop_x = (x + 128.0).clamp(min_x, max_x);
+        let pop_x = auth_anchor_x.clamp(min_x, max_x);
         let min_y = y + 6.0_f64.min((viewport_h - pop_h).max(0.0));
         let max_y = (y + viewport_h - pop_h - 8.0).max(y);
         let pop_y = (y + 6.0).clamp(min_y, max_y);
-        let foot_y = pop_y + pop_h - 34.0;
-        let body_limit_y = foot_y - 6.0;
+        let foot_y = pop_y + pop_h - 36.0;
+        let body_limit_y = foot_y - 8.0;
 
-        scene.push_quad(
-            SceneQuad::new(
-                "auth_popover",
-                "popover",
-                pop_x,
-                pop_y,
-                pop_w,
-                pop_h,
-                t.panel,
-            )
-            .with_border(t.border_hi, 2.0)
-            .with_shadow(6.0, 6.0, shadow_alpha),
-        );
+        scene.push_quad(popover_frame_quad(
+            "auth_popover",
+            Rect::new(pop_x, pop_y, pop_w, pop_h),
+            theme,
+            is_fun,
+        ));
 
         let mut cy = pop_y + 10.0;
         let lx = pop_x + 10.0;
         let (fresh, total) = self.fresh_auth_counts();
 
-        // Header: "FLEET AUTH · X/Y FRESH" + "⌘U" badge
+        // Header: "FLEET AUTH · 5/6 FRESH" + right `⌘U` keycap badge with PxIcon::Cmd
         push_text(
             scene,
             "auth_popover_title",
-            lx,
-            cy + 2.0,
-            inner_w - 44.0,
-            16.0,
+            Rect::new(lx, cy + 2.0, (inner_w - 40.0).max(20.0), 16.0),
             format!("FLEET AUTH · {fresh}/{total} FRESH"),
             10.0,
             true,
             t.muted,
             TextAlign::Left,
+            Z_POPOVER,
         );
+        let kbd_w = 30.0;
+        let kbd_x = lx + inner_w - kbd_w;
         scene.push_quad(
             SceneQuad::new(
                 "auth_popover_shortcut",
                 "decoration",
-                lx + inner_w - 34.0,
+                kbd_x,
                 cy,
-                34.0,
+                kbd_w,
                 18.0,
-                t.panel_2,
+                pill_bg,
             )
-            .with_border(t.border, 1.0),
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_POPOVER),
         );
-        push_text(
-            scene,
-            "auth_popover_shortcut_text",
-            lx + inner_w - 34.0,
-            cy + 2.0,
-            34.0,
-            14.0,
-            "⌘U",
-            9.0,
-            true,
-            t.text,
-            TextAlign::Center,
+        if is_fun {
+            push_px_icon(
+                scene,
+                "auth_popover_shortcut_cmd",
+                PxIcon::Cmd,
+                Rect::new(kbd_x + 5.0, cy + 4.5, 9.0, 9.0),
+                Some(t.muted),
+                Z_POPOVER,
+            );
+            push_text(
+                scene,
+                "auth_popover_shortcut_text",
+                Rect::new(kbd_x + 15.0, cy + 2.5, 11.0, 13.0),
+                "U",
+                9.5,
+                true,
+                t.muted,
+                TextAlign::Center,
+                Z_POPOVER,
+            );
+        } else {
+            push_text(
+                scene,
+                "auth_popover_shortcut_text",
+                Rect::new(kbd_x, cy + 2.5, kbd_w, 13.0),
+                "⌘U",
+                9.0,
+                true,
+                t.muted,
+                TextAlign::Center,
+                Z_POPOVER,
+            );
+        }
+        cy += 22.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "auth_popover_hdr_div",
+                "decoration",
+                lx,
+                cy,
+                inner_w,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_POPOVER),
         );
-        cy += 21.0;
-        scene.push_quad(SceneQuad::new(
-            "auth_popover_hdr_div",
-            "decoration",
-            lx,
-            cy,
-            inner_w,
-            1.0,
-            t.border,
-        ));
-        cy += 8.0;
+        cy += 7.0;
 
-        // Provider tabs (ALL configured providers, wrapped neatly in rows of 5, never capped!)
-        let tab_gap = 4.0;
-        let mut idx = 0usize;
-        for row_chunk in providers.chunks(tabs_per_row) {
-            if cy + 24.0 > body_limit_y {
+        // Content-hugging provider pill tabs (`✓ GH`, `! AWS`, `✓ TS`, `✓ AGY`, `✓ Claude`, `✓ Codex`)
+        for (row_idx, row) in tab_rows.iter().enumerate() {
+            if cy + tab_h > body_limit_y {
                 break;
             }
-            let cols = row_chunk.len().max(1);
-            let tab_w = ((inner_w - tab_gap * ((cols - 1) as f64)) / (cols as f64)).max(16.0);
-            for (col, prov) in row_chunk.iter().enumerate() {
-                let tx = lx + (col as f64) * (tab_w + tab_gap);
+            let mut tx = lx;
+            for &(prov, tab_w) in row {
                 let is_active = active_prov.is_some_and(|a| a.id == prov.id);
                 let tab_id = format!("auth_tab_{}", prov.id);
                 scene.push_quad(
@@ -1163,133 +1405,181 @@ impl TopBarState {
                         tx,
                         cy,
                         tab_w,
-                        24.0,
-                        if is_active { t.panel_2 } else { t.surface },
+                        tab_h,
+                        if is_active {
+                            t.panel_2
+                        } else {
+                            chip_inactive_bg
+                        },
                     )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0),
+                    .with_border(if is_active { t.accent } else { t.border }, 1.0)
+                    .with_z_layer(Z_POPOVER),
                 );
                 let lamp = prov.status.lamp_color(theme);
                 push_text(
                     scene,
                     format!("{tab_id}_shape"),
-                    tx + 5.0,
-                    cy + 5.0,
-                    12.0,
-                    14.0,
+                    Rect::new(tx + 5.0, cy + 5.0, 10.0, 14.0),
                     prov.status.accessible_shape(),
-                    10.0,
+                    9.5,
                     true,
                     lamp,
-                    TextAlign::Left,
+                    TextAlign::Center,
+                    Z_POPOVER,
                 );
                 push_text(
                     scene,
                     format!("{tab_id}_label"),
-                    tx + 17.0,
-                    cy + 5.0,
-                    (tab_w - 21.0).max(16.0),
-                    14.0,
+                    Rect::new(tx + 17.0, cy + 5.0, (tab_w - 22.0).max(12.0), 14.0),
                     &prov.label,
-                    10.0,
+                    9.5,
                     true,
-                    if is_active { t.accent } else { t.text },
+                    if is_active { t.text } else { t.muted },
                     TextAlign::Left,
+                    Z_POPOVER,
                 );
-                push_hit(hit_rects, tab_id, "popover_item", tx, cy, tab_w, 24.0);
-                idx += 1;
+                push_hit(hit_rects, tab_id, "popover_item", tx, cy, tab_w, tab_h);
+                tx += tab_w + tab_gap;
             }
-            cy += 24.0;
-            if idx < providers.len() {
+            cy += tab_h;
+            if row_idx + 1 < tab_rows.len() {
                 cy += 4.0;
             }
         }
 
-        if let Some(prov) = active_prov {
-            cy += 8.0;
-            // Selected provider description + TIER pill
-            let tier_text = if prov.tier == 1 {
-                "TIER 1 INSTANT".to_owned()
-            } else {
-                format!("TIER {} HANDOFF", prov.tier)
-            };
-            let tier_w = 112.0;
-            push_text(
-                scene,
-                "auth_prov_desc",
-                lx,
-                cy + 1.0,
-                (inner_w - tier_w - 8.0).max(60.0),
-                16.0,
-                format!("{} · {}", prov.label, prov.description),
-                10.0,
-                true,
-                t.text,
-                TextAlign::Left,
-            );
+        if cy + 7.0 <= body_limit_y {
+            cy += 6.0;
             scene.push_quad(
                 SceneQuad::new(
-                    "auth_prov_tier_pill",
+                    "auth_popover_tabs_div",
                     "decoration",
-                    lx + inner_w - tier_w,
+                    lx,
                     cy,
-                    tier_w,
-                    18.0,
-                    t.panel_2,
+                    inner_w,
+                    1.0,
+                    t.border,
                 )
-                .with_border(t.border, 1.0),
+                .with_z_layer(Z_POPOVER),
             );
-            push_text(
-                scene,
-                "auth_prov_tier_text",
-                lx + inner_w - tier_w,
-                cy + 2.0,
-                tier_w,
-                14.0,
-                tier_text,
-                9.0,
-                true,
-                t.muted,
-                TextAlign::Center,
-            );
-            cy += 22.0;
+            cy += 8.0;
+        }
 
-            // Status & TTL line
-            let status_color = prov.status.lamp_color(theme);
-            push_text(
-                scene,
-                "auth_prov_status",
-                lx,
-                cy,
-                inner_w - 84.0,
-                14.0,
-                format!(
-                    "Status: {} {}",
-                    prov.status.accessible_shape(),
-                    auth_status_slug(prov.status)
-                ),
-                10.0,
-                true,
-                status_color,
-                TextAlign::Left,
-            );
-            push_text(
-                scene,
-                "auth_prov_ttl",
-                lx + inner_w - 80.0,
-                cy,
-                80.0,
-                14.0,
-                format!("TTL: {}", prov.ttl_label),
-                10.0,
-                false,
-                t.muted,
-                TextAlign::Right,
-            );
-            cy += 20.0;
+        if let Some(prov) = active_prov {
+            // Selected provider detail strip (`AWS · AWS SSO / STS session` + `TIER 1 INSTANT` badge)
+            if cy + 20.0 <= body_limit_y {
+                let tier_text = if prov.tier == 1 {
+                    "TIER 1 INSTANT".to_owned()
+                } else {
+                    format!("TIER {} HANDOFF", prov.tier)
+                };
+                let tier_w =
+                    ((tier_text.len() as f64) * 5.9 + 14.0).clamp(82.0, (inner_w * 0.42).max(82.0));
+                let desc_budget = (inner_w - tier_w - 8.0).max(40.0);
+                let label_w = ((prov.label.chars().count() as f64) * 6.1 + 3.0)
+                    .min((desc_budget * 0.45).max(20.0));
+                push_text(
+                    scene,
+                    "auth_prov_label",
+                    Rect::new(lx, cy + 1.0, label_w, 16.0),
+                    &prov.label,
+                    10.0,
+                    true,
+                    t.text,
+                    TextAlign::Left,
+                    Z_POPOVER,
+                );
+                let desc_w = (desc_budget - label_w - 2.0).max(16.0);
+                push_text(
+                    scene,
+                    "auth_prov_desc",
+                    Rect::new(lx + label_w + 2.0, cy + 1.0, desc_w, 16.0),
+                    format!("· {}", prov.description),
+                    10.0,
+                    false,
+                    t.muted,
+                    TextAlign::Left,
+                    Z_POPOVER,
+                );
+                scene.push_quad(
+                    SceneQuad::new(
+                        "auth_prov_tier_pill",
+                        "decoration",
+                        lx + inner_w - tier_w,
+                        cy,
+                        tier_w,
+                        18.0,
+                        pill_bg,
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_POPOVER),
+                );
+                push_text(
+                    scene,
+                    "auth_prov_tier_text",
+                    Rect::new(lx + inner_w - tier_w, cy + 2.5, tier_w, 13.0),
+                    tier_text,
+                    8.5,
+                    true,
+                    t.muted,
+                    TextAlign::Center,
+                    Z_POPOVER,
+                );
+                cy += 22.0;
+            }
 
-            // Clickable profile buttons
+            // Status & TTL line (`Status: ! expiring` | `TTL: 14m`)
+            if cy + 16.0 <= body_limit_y {
+                let status_color = prov.status.lamp_color(theme);
+                let ttl_w = 82.0_f64.min((inner_w * 0.35).max(36.0));
+                let prefix_w = 43.0_f64.min((inner_w - ttl_w - 24.0).max(16.0));
+                push_text(
+                    scene,
+                    "auth_prov_status_label",
+                    Rect::new(lx, cy, prefix_w, 14.0),
+                    "Status:",
+                    10.0,
+                    false,
+                    t.muted,
+                    TextAlign::Left,
+                    Z_POPOVER,
+                );
+                push_text(
+                    scene,
+                    "auth_prov_status",
+                    Rect::new(
+                        lx + prefix_w + 2.0,
+                        cy,
+                        (inner_w - prefix_w - ttl_w - 6.0).max(20.0),
+                        14.0,
+                    ),
+                    format!(
+                        "{} {}",
+                        prov.status.accessible_shape(),
+                        auth_status_slug(prov.status)
+                    ),
+                    10.0,
+                    true,
+                    status_color,
+                    TextAlign::Left,
+                    Z_POPOVER,
+                );
+                push_text(
+                    scene,
+                    "auth_prov_ttl",
+                    Rect::new(lx + inner_w - ttl_w, cy, ttl_w, 14.0),
+                    format!("TTL: {}", prov.ttl_label),
+                    10.0,
+                    false,
+                    t.muted,
+                    TextAlign::Right,
+                    Z_POPOVER,
+                );
+                cy += 20.0;
+            }
+
+            // Clickable profile rows (`ACTIVE` / `ZERO-RESTART` / `PREP HANDOFF`)
             for prof in &prov.profiles {
-                if cy + 26.0 > body_limit_y {
+                if cy + row_h > body_limit_y {
                     break;
                 }
                 let is_cur = prof == &prov.profile;
@@ -1308,45 +1598,43 @@ impl TopBarState {
                         lx,
                         cy,
                         inner_w,
-                        26.0,
-                        if is_cur { t.panel_2 } else { t.surface },
+                        row_h,
+                        if is_cur { t.panel_2 } else { row_inactive_bg },
                     )
-                    .with_border(if is_cur { t.accent } else { t.border }, 1.0),
+                    .with_border(if is_cur { t.accent } else { t.border }, 1.0)
+                    .with_z_layer(Z_POPOVER),
                 );
+                let tag_w = 98.0_f64.min((inner_w * 0.45).max(32.0));
                 push_text(
                     scene,
                     format!("{prof_id}_name"),
-                    lx + 8.0,
-                    cy + 6.0,
-                    inner_w - 118.0,
-                    14.0,
+                    Rect::new(lx + 9.0, cy + 7.0, (inner_w - tag_w - 20.0).max(16.0), 14.0),
                     prof,
                     11.0,
                     true,
                     t.text,
                     TextAlign::Left,
+                    Z_POPOVER,
                 );
                 push_text(
                     scene,
                     format!("{prof_id}_tag"),
-                    lx + inner_w - 106.0,
-                    cy + 7.0,
-                    98.0,
-                    12.0,
+                    Rect::new(lx + inner_w - tag_w - 9.0, cy + 8.0, tag_w, 12.0),
                     action_tag,
                     9.0,
                     true,
-                    if is_cur { t.accent } else { t.muted },
+                    t.muted,
                     TextAlign::Right,
+                    Z_POPOVER,
                 );
-                push_hit(hit_rects, prof_id, "popover_item", lx, cy, inner_w, 26.0);
-                cy += 30.0;
+                push_hit(hit_rects, prof_id, "popover_item", lx, cy, inner_w, row_h);
+                cy += row_h + row_gap;
             }
 
             // Tier 2/3 pending handoff markdown preview box
             if let Some(handoff) = pending {
                 if cy + 148.0 <= body_limit_y {
-                    cy += 4.0;
+                    cy += 3.0;
                     scene.push_quad(
                         SceneQuad::new(
                             "auth_handoff_box",
@@ -1357,7 +1645,8 @@ impl TopBarState {
                             144.0,
                             t.surface,
                         )
-                        .with_border(t.warn, 1.0),
+                        .with_border(t.warn, 1.0)
+                        .with_z_layer(Z_POPOVER),
                     );
                     let hdr_w = 180.0_f64.min((inner_w * 0.55).max(40.0));
                     let path_x = lx + hdr_w + 10.0;
@@ -1365,28 +1654,24 @@ impl TopBarState {
                     push_text(
                         scene,
                         "auth_handoff_hdr",
-                        lx + 8.0,
-                        cy + 6.0,
-                        hdr_w,
-                        14.0,
+                        Rect::new(lx + 8.0, cy + 6.0, hdr_w, 14.0),
                         "Agent Handoff Markdown",
                         10.0,
                         true,
                         t.warn,
                         TextAlign::Left,
+                        Z_POPOVER,
                     );
                     push_text(
                         scene,
                         "auth_handoff_path",
-                        path_x,
-                        cy + 6.0,
-                        path_w,
-                        14.0,
+                        Rect::new(path_x, cy + 6.0, path_w, 14.0),
                         &handoff.handoff_path,
                         9.0,
                         false,
                         t.muted,
                         TextAlign::Right,
+                        Z_POPOVER,
                     );
 
                     let pre_y = cy + 24.0;
@@ -1400,7 +1685,8 @@ impl TopBarState {
                             84.0,
                             t.term_bg,
                         )
-                        .with_border(t.border, 1.0),
+                        .with_border(t.border, 1.0)
+                        .with_z_layer(Z_POPOVER),
                     );
                     let lines = [
                         "# Agent Auth Handoff".to_owned(),
@@ -1416,15 +1702,18 @@ impl TopBarState {
                         push_text(
                             scene,
                             format!("auth_handoff_line_{l_idx}"),
-                            lx + 14.0,
-                            pre_y + 5.0 + (l_idx as f64) * 15.0,
-                            (inner_w - 28.0).max(16.0),
-                            14.0,
+                            Rect::new(
+                                lx + 14.0,
+                                pre_y + 5.0 + (l_idx as f64) * 15.0,
+                                (inner_w - 28.0).max(16.0),
+                                14.0,
+                            ),
                             line,
                             9.0,
                             false,
                             t.muted,
                             TextAlign::Left,
+                            Z_POPOVER,
                         );
                     }
 
@@ -1444,20 +1733,19 @@ impl TopBarState {
                             22.0,
                             t.panel_2,
                         )
-                        .with_border(t.border, 1.0),
+                        .with_border(t.border, 1.0)
+                        .with_z_layer(Z_POPOVER),
                     );
                     push_text(
                         scene,
                         "auth_handoff_cancel_text",
-                        cancel_x,
-                        btn_y + 4.0,
-                        cancel_w,
-                        14.0,
+                        Rect::new(cancel_x, btn_y + 4.0, cancel_w, 14.0),
                         "Cancel",
                         10.0,
                         true,
                         t.text,
                         TextAlign::Center,
+                        Z_POPOVER,
                     );
                     push_hit(
                         hit_rects,
@@ -1479,20 +1767,19 @@ impl TopBarState {
                             22.0,
                             t.accent,
                         )
-                        .with_border(t.accent, 1.0),
+                        .with_border(t.accent, 1.0)
+                        .with_z_layer(Z_POPOVER),
                     );
                     push_text(
                         scene,
                         "auth_handoff_confirm_text",
-                        confirm_x,
-                        btn_y + 4.0,
-                        confirm_w,
-                        14.0,
+                        Rect::new(confirm_x, btn_y + 4.0, confirm_w, 14.0),
                         "Confirm Switch & Handoff",
                         10.0,
                         true,
-                        t.bg,
+                        primary_fg,
                         TextAlign::Center,
+                        Z_POPOVER,
                     );
                     push_hit(
                         hit_rects,
@@ -1507,51 +1794,53 @@ impl TopBarState {
             }
         }
 
-        // Footer buttons ("Re-Login", "Simulate Expired", "Configure...")
-        scene.push_quad(SceneQuad::new(
-            "auth_popover_ftr_div",
-            "decoration",
-            lx,
-            foot_y - 6.0,
-            inner_w,
-            1.0,
-            t.border,
-        ));
-        let btn_gap = 6.0;
-        let btn_w = ((inner_w - btn_gap * 2.0) / 3.0).max(16.0);
+        // Bottom 3 action buttons (`Re-Login` amber filled, `Simulate Expired`, `Configure...`)
+        scene.push_quad(
+            SceneQuad::new(
+                "auth_popover_ftr_div",
+                "decoration",
+                lx,
+                foot_y - 7.0,
+                inner_w,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        let btn_h = 26.0;
+        let btn_rects = layout_auth_footer_buttons(lx, inner_w);
         let footer_btns = [
             ("auth_action_relogin", "Re-Login", true),
             ("auth_action_expire", "Simulate Expired", false),
             ("auth_action_configure", "Configure...", false),
         ];
         for (idx, (id, label, primary)) in footer_btns.iter().enumerate() {
-            let bx = lx + (idx as f64) * (btn_w + btn_gap);
+            let (bx, bw) = btn_rects[idx];
             scene.push_quad(
                 SceneQuad::new(
                     *id,
                     "popover_item",
                     bx,
                     foot_y,
-                    btn_w,
-                    24.0,
-                    if *primary { t.accent } else { t.panel_2 },
+                    bw,
+                    btn_h,
+                    if *primary { t.accent } else { chip_inactive_bg },
                 )
-                .with_border(if *primary { t.accent } else { t.border }, 1.0),
+                .with_border(if *primary { t.accent } else { t.border }, 2.0)
+                .with_z_layer(Z_POPOVER),
             );
             push_text(
                 scene,
                 format!("{id}_text"),
-                bx,
-                foot_y + 5.0,
-                btn_w,
-                14.0,
+                Rect::new(bx, foot_y + 6.0, bw, 14.0),
                 *label,
                 10.0,
                 true,
-                if *primary { t.bg } else { t.text },
+                if *primary { primary_fg } else { t.text },
                 TextAlign::Center,
+                Z_POPOVER,
             );
-            push_hit(hit_rects, *id, "popover_item", bx, foot_y, btn_w, 24.0);
+            push_hit(hit_rects, *id, "popover_item", bx, foot_y, bw, btn_h);
         }
     }
 
@@ -1565,91 +1854,90 @@ impl TopBarState {
         let (x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let shadow_alpha = if is_fun { 184 } else { 96 };
+        let light = is_light_theme(theme);
         let options = match theme.mode {
             DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
             DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
         };
 
-        let pop_w = 280.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
+        // Exact 374px `.v16-popover` width (`10px pad + 174px col + 6px gap + 174px col + 10px pad`)
+        let pop_w = 374.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
+        let pad = 10.0;
+        let inner_w = (pop_w - pad * 2.0).max(40.0);
         let rows = options.len().div_ceil(2).max(1);
-        let card_h = 36.0;
+        let card_h = 44.0;
         let card_gap = 6.0;
-        let pop_h = (36.0 + (rows as f64) * card_h + ((rows - 1) as f64) * card_gap + 10.0)
+        let pop_h = (38.0 + (rows as f64) * card_h + ((rows - 1) as f64) * card_gap + 10.0)
             .min((viewport_h - 16.0).max(76.0))
             .min(viewport_h);
         let pop_x = (x + viewport_w - pop_w - 16.0).max(x);
         let max_y = (y + viewport_h - pop_h - 8.0).max(y);
         let pop_y = (y + 6.0).min(max_y);
 
-        scene.push_quad(
-            SceneQuad::new(
-                "palette_popover",
-                "popover",
-                pop_x,
-                pop_y,
-                pop_w,
-                pop_h,
-                t.panel,
-            )
-            .with_border(t.border_hi, 2.0)
-            .with_shadow(6.0, 6.0, shadow_alpha),
-        );
+        scene.push_quad(popover_frame_quad(
+            "palette_popover",
+            Rect::new(pop_x, pop_y, pop_w, pop_h),
+            theme,
+            is_fun,
+        ));
 
-        let lx = pop_x + 8.0;
-        let inner_w = pop_w - 16.0;
+        let lx = pop_x + pad;
         let header_title = if is_fun {
-            format!("BIOMES ({})", options.len())
+            "LIVING PIXEL BIOMES"
         } else {
-            "PALETTES".to_owned()
+            "CORPORATE PALETTES"
         };
         let header_sub = if is_fun {
-            "pixel-biome"
+            format!("{} SKINS", options.len())
         } else {
-            "clean-studio"
+            "CLEAN-STUDIO".to_owned()
         };
         push_text(
             scene,
             "palette_popover_hdr",
-            lx,
-            pop_y + 8.0,
-            inner_w * 0.55,
-            14.0,
+            Rect::new(lx, pop_y + 9.0, inner_w * 0.65, 14.0),
             header_title,
             10.0,
             true,
             t.muted,
             TextAlign::Left,
+            Z_POPOVER,
         );
         push_text(
             scene,
             "palette_popover_sub",
-            lx + inner_w * 0.5,
-            pop_y + 8.0,
-            inner_w * 0.5,
-            14.0,
+            Rect::new(lx + inner_w * 0.5, pop_y + 9.0, inner_w * 0.5, 14.0),
             header_sub,
-            9.0,
-            false,
+            10.0,
+            true,
             t.muted,
             TextAlign::Right,
+            Z_POPOVER,
         );
-        scene.push_quad(SceneQuad::new(
-            "palette_popover_div",
-            "decoration",
-            lx,
-            pop_y + 25.0,
-            inner_w,
-            1.0,
-            t.border,
-        ));
+        scene.push_quad(
+            SceneQuad::new(
+                "palette_popover_div",
+                "decoration",
+                lx,
+                pop_y + 27.0,
+                inner_w,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
 
         let col_w = ((inner_w - card_gap) * 0.5).max(20.0);
+        let inactive_card_bg = if light {
+            t.panel_2
+        } else {
+            ColorRgba::rgba(0, 0, 0, 87)
+        };
         for (idx, opt) in options.iter().enumerate() {
             let col = idx % 2;
             let row = idx / 2;
             let ox = lx + (col as f64) * (col_w + card_gap);
-            let oy = pop_y + 32.0 + (row as f64) * (card_h + card_gap);
+            let oy = pop_y + 34.0 + (row as f64) * (card_h + card_gap);
             if oy + card_h > pop_y + pop_h - 6.0 {
                 break;
             }
@@ -1663,50 +1951,67 @@ impl TopBarState {
                     oy,
                     col_w,
                     card_h,
-                    if is_active { t.panel_2 } else { t.surface },
+                    if is_active {
+                        t.panel_2
+                    } else {
+                        inactive_card_bg
+                    },
                 )
-                .with_border(
-                    if is_active { t.accent } else { t.border },
-                    if is_active || is_fun { 2.0 } else { 1.0 },
-                ),
+                .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                .with_z_layer(Z_POPOVER),
             );
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{opt_id}_swatch"),
-                    "decoration",
-                    ox + 7.0,
-                    oy + 7.0,
-                    8.0,
-                    8.0,
-                    opt.tokens.swatch,
-                )
-                .with_border(t.border_hi, 1.0),
-            );
+            let title_x = if is_fun {
+                push_px_icon(
+                    scene,
+                    &format!("{opt_id}_icon"),
+                    PxIcon::for_biome(&opt.id),
+                    Rect::new(ox + 8.0, oy + 7.0, 12.0, 12.0),
+                    None,
+                    Z_POPOVER,
+                );
+                ox + 26.0
+            } else {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{opt_id}_swatch"),
+                        "decoration",
+                        ox + 8.0,
+                        oy + 9.0,
+                        8.0,
+                        8.0,
+                        opt.tokens.swatch,
+                    )
+                    .with_border(ColorRgba::rgba(255, 255, 255, 102), 1.0)
+                    .with_z_layer(Z_POPOVER),
+                );
+                ox + 22.0
+            };
             push_text(
                 scene,
                 format!("{opt_id}_label"),
-                ox + 20.0,
-                oy + 5.0,
-                (col_w - 26.0).max(20.0),
-                14.0,
+                Rect::new(
+                    title_x,
+                    oy + 6.0,
+                    (ox + col_w - title_x - 6.0).max(16.0),
+                    15.0,
+                ),
                 &opt.label,
-                9.5,
+                11.0,
                 true,
                 t.text,
                 TextAlign::Left,
+                Z_POPOVER,
             );
             push_text(
                 scene,
                 format!("{opt_id}_tag"),
-                ox + 7.0,
-                oy + 20.0,
-                (col_w - 14.0).max(20.0),
-                12.0,
+                Rect::new(ox + 8.0, oy + 24.0, (col_w - 16.0).max(16.0), 13.0),
                 &opt.tag,
-                8.0,
+                9.0,
                 false,
                 t.muted,
                 TextAlign::Left,
+                Z_POPOVER,
             );
             push_hit(hit_rects, opt_id, "popover_item", ox, oy, col_w, card_h);
         }
@@ -1719,6 +2024,83 @@ struct ViewportRect {
     y: f64,
     w: f64,
     h: f64,
+}
+
+fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_fun: bool) -> SceneQuad {
+    let t = &theme.tokens;
+    let mut frame =
+        SceneQuad::v16_frame(id, rect, t.panel, t.border_hi, is_fun).with_z_layer(Z_POPOVER);
+    frame.kind = "popover".to_owned();
+    if is_fun {
+        frame.with_shadow(6.0, 6.0, 184)
+    } else {
+        frame
+            .with_border(t.border_hi, 2.0)
+            .with_soft_shadow(32.0, ColorRgba::rgba(0, 0, 0, 92))
+            .with_shadow(0.0, 4.0, 72)
+    }
+}
+
+fn layout_auth_tab_rows<'a>(
+    providers: &[&'a AuthProviderSummary],
+    inner_w: f64,
+    gap: f64,
+) -> Vec<Vec<(&'a AuthProviderSummary, f64)>> {
+    let mut rows: Vec<Vec<(&'a AuthProviderSummary, f64)>> = Vec::new();
+    let mut cur_row: Vec<(&'a AuthProviderSummary, f64)> = Vec::new();
+    let mut cur_w = 0.0_f64;
+
+    for &prov in providers {
+        let chip_w = (24.0 + (prov.label.chars().count() as f64) * 6.4)
+            .round()
+            .clamp(36.0, inner_w.max(36.0));
+        let next_w = if cur_row.is_empty() {
+            chip_w
+        } else {
+            cur_w + gap + chip_w
+        };
+        if !cur_row.is_empty() && next_w > inner_w + 0.5 {
+            rows.push(cur_row);
+            cur_row = vec![(prov, chip_w)];
+            cur_w = chip_w;
+        } else {
+            cur_row.push((prov, chip_w));
+            cur_w = next_w;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+    rows
+}
+
+fn layout_auth_footer_buttons(lx: f64, inner_w: f64) -> [(f64, f64); 3] {
+    let preferred = [76.0_f64, 124.0_f64, 96.0_f64];
+    let min_gap = 6.0;
+    let total_pref = preferred[0] + preferred[1] + preferred[2] + min_gap * 2.0;
+    if inner_w >= total_pref {
+        let free = inner_w - (preferred[0] + preferred[1] + preferred[2]);
+        let left_gap = (free * 0.5).floor();
+        let x0 = lx;
+        let x1 = x0 + preferred[0] + left_gap;
+        let x2 = lx + inner_w - preferred[2];
+        [(x0, preferred[0]), (x1, preferred[1]), (x2, preferred[2])]
+    } else {
+        let bw = ((inner_w - min_gap * 2.0) / 3.0).max(16.0);
+        [
+            (lx, bw),
+            (lx + bw + min_gap, bw),
+            (lx + (bw + min_gap) * 2.0, bw),
+        ]
+    }
+}
+
+const fn is_light_theme(theme: &ResolvedTheme) -> bool {
+    theme.tokens.bg.r > 180 && theme.tokens.bg.g > 180 && theme.tokens.bg.b > 180
+}
+
+const fn with_alpha(c: ColorRgba, alpha: u8) -> ColorRgba {
+    ColorRgba::rgba(c.r, c.g, c.b, alpha)
 }
 
 const fn auth_status_slug(status: AuthProviderStatus) -> &'static str {
@@ -1752,32 +2134,20 @@ fn push_hit(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Text primitive helper packs explicit SceneText geometry and style fields"
+    reason = "Text primitive helper packs explicit SceneText geometry, style, and z-layer"
 )]
 fn push_text(
     scene: &mut RenderScene,
     id: impl Into<String>,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    rect: Rect,
     text: impl Into<String>,
     font_size: f64,
     bold: bool,
     color: ColorRgba,
     align: TextAlign,
+    z_layer: u8,
 ) {
-    scene.push_text(SceneText {
-        id: id.into(),
-        x,
-        y,
-        width,
-        height,
-        text: text.into(),
-        font_size,
-        bold,
-        color,
-        align,
-        z_layer: crate::render_target::Z_PANEL,
-    });
+    scene.push_text(
+        SceneText::new(id, rect, text, font_size, bold, color, align).with_z_layer(z_layer),
+    );
 }
