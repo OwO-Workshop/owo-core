@@ -213,6 +213,25 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     let boring_frame = target.render_frame(&boring_scene)?;
     let _ = save_and_roundtrip_png("topbar_boring", &boring_frame)?;
 
+    // Layout invariance: hit-target geometry must be identical across Fun and Boring modes!
+    assert_eq!(fun_hits.len(), boring_hits.len());
+    for (fh, bh) in fun_hits.iter().zip(boring_hits.iter()) {
+        assert_eq!(fh.id, bh.id);
+        assert!((fh.x - bh.x).abs() < f64::EPSILON, "{} x mismatch", fh.id);
+        assert!((fh.y - bh.y).abs() < f64::EPSILON, "{} y mismatch", fh.id);
+        assert!((fh.width - bh.width).abs() < f64::EPSILON, "{} width mismatch", fh.id);
+        assert!((fh.height - bh.height).abs() < f64::EPSILON, "{} height mismatch", fh.id);
+    }
+
+    // Narrow/short top bar stays strictly within bounds.
+    let mut narrow_scene = RenderScene::new(360, 40, 1.0, fun_theme.tokens.bg, "pixel-biome", DisplayMode::Fun);
+    let mut narrow_hits = Vec::new();
+    top_bar.append_top_bar_scene(20.0, 10.0, 320.0, 22.0, &fun_theme, &mut narrow_scene, &mut narrow_hits);
+    for hr in &narrow_hits {
+        assert!(hr.x >= 20.0 && hr.x + hr.width <= 340.0 + f64::EPSILON, "{} x overflow: {:?}", hr.id, hr);
+        assert!(hr.y >= 10.0 && hr.y + hr.height <= 32.0 + f64::EPSILON, "{} y overflow: {:?}", hr.id, hr);
+    }
+
     // Backward-compatible build_quads preserves border & shadow enrichment.
     let legacy_quads = top_bar.build_quads(1024.0, &fun_theme);
     let legacy_bar = legacy_quads
@@ -289,6 +308,18 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     assert!(auth_scene.texts.iter().any(|t| t.text.contains("TIER 2 HANDOFF")));
     assert!(auth_scene.texts.iter().any(|t| t.text == "ACTIVE"));
     assert!(auth_scene.texts.iter().any(|t| t.text == "PREP HANDOFF"));
+    assert!(
+        auth_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("session: mux-dev"))
+    );
+    assert!(
+        auth_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("tier: 2"))
+    );
     assert!(
         auth_scene
             .texts
@@ -383,6 +414,28 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
             .count(),
         4
     );
+
+    // Offset & tight viewport clamping for popovers (non-zero x/y, short 180px height).
+    top_bar.toggle_auth_popover();
+    let mut tight_pop_scene = RenderScene::new(320, 260, 1.0, fun_theme.tokens.bg, "pixel-biome", DisplayMode::Fun);
+    let mut tight_pop_hits = Vec::new();
+    top_bar.append_popover_scene(40.0, 50.0, 240.0, 180.0, &fun_theme, &mut tight_pop_scene, &mut tight_pop_hits);
+    let tight_pop = tight_pop_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "auth_popover")
+        .ok_or("missing tight auth_popover")?;
+    assert!(tight_pop.x >= 40.0 && tight_pop.x + tight_pop.width <= 280.0 + f64::EPSILON);
+    assert!(tight_pop.y >= 50.0 && tight_pop.y + tight_pop.height <= 230.0 + f64::EPSILON);
+    for txt in &tight_pop_scene.texts {
+        assert!(txt.width > 0.0, "non-positive text width on {}", txt.id);
+    }
+    let foot_btn = find_hit(&tight_pop_hits, "auth_action_relogin").ok_or("missing footer btn")?;
+    for hr in &tight_pop_hits {
+        if !hr.id.starts_with("auth_action_") {
+            assert!(hr.y + hr.height <= foot_btn.y, "popover item {} overlaps footer", hr.id);
+        }
+    }
 
     Ok(())
 }
@@ -655,6 +708,33 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         &mut invalid_hits,
     );
     assert!(invalid_hits.is_empty());
+
+    // Narrow/short left rail produces strictly positive widths and keeps keybar inside height.
+    let mut tight_rail_scene = RenderScene::new(140, 200, 1.0, boring_theme.tokens.bg, "clean-studio", DisplayMode::Boring);
+    let mut tight_rail_hits = Vec::new();
+    rail.append_left_rail_scene(
+        0.0,
+        0.0,
+        100.0,
+        160.0,
+        &boring_theme,
+        DisplayMode::Boring,
+        false,
+        1,
+        None,
+        false,
+        &mut tight_rail_scene,
+        &mut tight_rail_hits,
+    );
+    for txt in &tight_rail_scene.texts {
+        assert!(txt.width > 0.0, "non-positive text width on {}", txt.id);
+    }
+    let tight_keybar = tight_rail_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "keybar")
+        .ok_or("missing tight keybar")?;
+    assert!(tight_keybar.y + tight_keybar.height <= 160.0 + f64::EPSILON);
 
     Ok(())
 }

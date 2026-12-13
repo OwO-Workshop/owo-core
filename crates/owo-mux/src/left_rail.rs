@@ -671,6 +671,14 @@ impl LeftRailState {
         auth_open: bool,
         settings_open: bool,
     ) -> Vec<SceneQuad> {
+        if !left_w.is_finite()
+            || !top_y.is_finite()
+            || !content_h.is_finite()
+            || left_w <= 0.0
+            || content_h <= 0.0
+        {
+            return Vec::new();
+        }
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let frame_border = if is_fun { t.border_px.max(2.0) } else { 1.0 };
@@ -1082,8 +1090,9 @@ impl LeftRailState {
             );
         }
 
-        let keybar_h = 7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 5.0;
-        let keybar_y = (y + height - pad - keybar_h).max(stage_y + STATUS_STRIP_HEIGHT + gap * 2.0);
+        let keybar_h = (7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 5.0)
+            .min((height - pad * 2.0).max(24.0));
+        let keybar_y = (y + height - pad - keybar_h).max(y + pad);
         let list_top = stage_y + STATUS_STRIP_HEIGHT + gap;
         let list_bottom = keybar_y - gap;
 
@@ -1424,27 +1433,35 @@ impl LeftRailState {
                 TextAlign::Center,
             );
 
-            let del_id = format!("folder_delete_{}", folder.name);
-            let del_x = lx + inner_w - 20.0;
-            scene.push_quad(
-                SceneQuad::new(&del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0, t.panel_2)
-                    .with_border(t.border, 1.0),
-            );
-            push_text(
-                scene,
-                format!("{del_id}_x"),
-                del_x,
-                cursor_y + 4.0,
-                16.0,
-                15.0,
-                "×",
-                10.0,
-                true,
-                t.muted,
-                TextAlign::Center,
-            );
-            push_hit(hit_rects, hdr_id, "folder_header", lx, cursor_y, inner_w - 24.0, folder_hdr_h);
-            push_hit(hit_rects, del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0);
+            let can_delete_folder = self.folders.len() > 1 || !folder_sessions.is_empty();
+            let hdr_hit_w = if can_delete_folder {
+                (inner_w - 24.0).max(16.0)
+            } else {
+                inner_w
+            };
+            push_hit(hit_rects, hdr_id, "folder_header", lx, cursor_y, hdr_hit_w, folder_hdr_h);
+            if can_delete_folder {
+                let del_id = format!("folder_delete_{}", folder.name);
+                let del_x = lx + inner_w - 20.0;
+                scene.push_quad(
+                    SceneQuad::new(&del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0, t.panel_2)
+                        .with_border(t.border, 1.0),
+                );
+                push_text(
+                    scene,
+                    format!("{del_id}_x"),
+                    del_x,
+                    cursor_y + 4.0,
+                    16.0,
+                    15.0,
+                    "×",
+                    10.0,
+                    true,
+                    t.muted,
+                    TextAlign::Center,
+                );
+                push_hit(hit_rects, del_id, "folder_delete", del_x, cursor_y + 4.0, 16.0, 16.0);
+            }
 
             cursor_y += folder_hdr_h + 6.0;
             if folder.collapsed {
@@ -1496,8 +1513,8 @@ impl LeftRailState {
                     )
                     .with_border(t.border, 1.0),
                 );
-                if is_fun {
-                    if let Some(sprite) = buddy_sprite {
+                match (is_fun, buddy_sprite) {
+                    (true, Some(sprite)) => {
                         scene.push_sprite(SceneSprite {
                             id: format!("session_sprite_{}", sess.id),
                             x: av_x + 3.0,
@@ -1509,7 +1526,8 @@ impl LeftRailState {
                             flip_x: sprite.flip_x,
                             rgba_pixels: sprite.rgba_pixels.clone(),
                         });
-                    } else {
+                    }
+                    _ => {
                         push_text(
                             scene,
                             format!("session_mono_{}", sess.id),
@@ -1524,20 +1542,6 @@ impl LeftRailState {
                             TextAlign::Center,
                         );
                     }
-                } else {
-                    push_text(
-                        scene,
-                        format!("session_mono_{}", sess.id),
-                        av_x,
-                        av_y + 11.0,
-                        38.0,
-                        16.0,
-                        sess.monogram(),
-                        10.0,
-                        true,
-                        t.accent,
-                        TextAlign::Center,
-                    );
                 }
 
                 // 9x9 status LED pip
@@ -1695,7 +1699,7 @@ impl LeftRailState {
 
         let cell_w = ((inner_w - 12.0 - KEYCAP_GAP * (KEYBAR_COLS as f64 - 1.0))
             / (KEYBAR_COLS as f64))
-            .max(16.0);
+            .max(8.0);
         let cmd_active = cmd_held || self.cmd_held;
 
         for spec in KEYBAR_SPECS {
@@ -1787,12 +1791,13 @@ fn append_workspace_status_strip(
     );
     let lx = sx + 10.0;
     let iw = (sw - 20.0).max(32.0);
+    let pill_w = 80.0_f64.min((iw * 0.45).max(20.0));
     push_text(
         scene,
         "status_strip_title",
         lx,
         sy + 7.0,
-        iw - 82.0,
+        (iw - pill_w - 4.0).max(12.0),
         14.0,
         "WORKSPACE STATUS",
         10.0,
@@ -1800,7 +1805,6 @@ fn append_workspace_status_strip(
         t.accent,
         TextAlign::Left,
     );
-    let pill_w = 80.0;
     scene.push_quad(
         SceneQuad::new(
             "status_strip_palette_pill",

@@ -5,6 +5,8 @@
 //! 2. `26px` `Auth` tile (`auth_pill`, `Cmd+U`, status lamp + accessible shape)
 //! 3. Palette / biome picker (`palette_picker`, `26px` height, `<` / `>` step + popover)
 
+use std::sync::LazyLock;
+
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,8 @@ use crate::DisplayMode;
 use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+
+static BUILTIN_REGISTRY: LazyLock<PaletteRegistry> = LazyLock::new(PaletteRegistry::new);
 
 /// Variant `#16` enforces strictly 3 items in the top bar.
 pub const TOP_BAR_ITEM_COUNT: usize = 3;
@@ -319,6 +323,9 @@ impl TopBarState {
     /// Builds canonical top-bar quads (strictly 3 `top_bar_item` hit targets + internal lamps/swatches).
     #[must_use]
     pub fn build_quads(&self, width: f64, theme: &ResolvedTheme) -> Vec<SceneQuad> {
+        if !width.is_finite() || width <= 0.0 {
+            return Vec::new();
+        }
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let border_w = if is_fun { t.border_px.max(2.0) } else { 1.0 };
@@ -474,6 +481,9 @@ impl TopBarState {
         theme: &ResolvedTheme,
         registry: &PaletteRegistry,
     ) -> Vec<SceneQuad> {
+        if !width.is_finite() || width <= 0.0 {
+            return Vec::new();
+        }
         let t = &theme.tokens;
         let shadow_alpha = if theme.mode == DisplayMode::Fun {
             184
@@ -630,13 +640,13 @@ impl TopBarState {
                 .with_shadow(sdx, sdy, sa),
         );
 
-        let item_h = AUTH_PILL_HEIGHT;
-        let item_y = y + ((height - item_h) * 0.5).floor();
-        let pad_x = 16.0;
+        let item_h = AUTH_PILL_HEIGHT.min(height);
+        let item_y = y + ((height - item_h) * 0.5).floor().max(0.0);
+        let pad_x = 16.0_f64.min((width * 0.05).max(4.0));
 
         // Item 1: OwO MUX badge (26px tall, accent dot + bold 12px "OwO MUX")
         let brand_x = x + pad_x;
-        let brand_w = 104.0;
+        let brand_w = 104.0_f64.min((width - pad_x * 2.0).max(24.0));
         scene.push_quad(
             SceneQuad::new(
                 "top_bar_brand",
@@ -695,7 +705,7 @@ impl TopBarState {
 
         // Item 2: Auth tile (26px tall, status lamp LED + shape + "Auth" + "{fresh}/{total}")
         let auth_x = brand_x + brand_w + 8.0;
-        let auth_w = 114.0;
+        let auth_w = 114.0_f64.min((x + width - pad_x - auth_x).max(0.0));
         let auth_status = self.auth_summary_status();
         let lamp_color = auth_status.lamp_color(theme);
         let (fresh, total) = self.fresh_auth_counts();
@@ -715,7 +725,7 @@ impl TopBarState {
                 } else {
                     t.border
                 },
-                1.0,
+                bar_border,
             )
             .with_radius(pill_radius),
         );
@@ -782,20 +792,20 @@ impl TopBarState {
         );
 
         // Item 3: Right Biome/Palette control (< | swatch + label + (N/10) + ▾ | >)
+        // Layout-invariant across Fun and Boring (CHARTER.md §9).
         let step_w = 24.0;
         let step_gap = 2.0;
         let min_left = auth_x + auth_w + 10.0;
         let right_edge = x + width - pad_x;
-        let max_picker_w = (right_edge - min_left - step_w * 2.0 - step_gap * 2.0).max(72.0);
-        let desired_picker_w: f64 = if is_fun { 216.0 } else { 156.0 };
-        let picker_w = desired_picker_w.min(max_picker_w);
-        let next_x = (right_edge - step_w).max(min_left + step_w + picker_w + step_gap * 2.0);
-        let picker_x = next_x - step_gap - picker_w;
-        let prev_x = picker_x - step_gap - step_w;
+        let avail_ctrl = (right_edge - min_left).max(0.0);
+        let max_picker_w = (avail_ctrl - step_w * 2.0 - step_gap * 2.0).max(24.0);
+        let picker_w = 216.0_f64.min(max_picker_w);
+        let next_x = (right_edge - step_w).max(x + pad_x);
+        let picker_x = (next_x - step_gap - picker_w).max(x + pad_x);
+        let prev_x = (picker_x - step_gap - step_w).max(x + pad_x);
 
         let picker_label = if is_fun {
-            let registry = PaletteRegistry::new();
-            let biomes = registry.fun_biomes();
+            let biomes = BUILTIN_REGISTRY.fun_biomes();
             let idx = biomes
                 .iter()
                 .position(|b| b.id == theme.palette_id)
@@ -990,8 +1000,8 @@ impl TopBarState {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let shadow_alpha = if is_fun { 184 } else { 96 };
-        let pop_w = 400.0_f64.min((viewport_w - 24.0).max(200.0));
-        let inner_w = pop_w - 20.0;
+        let pop_w = 400.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
+        let inner_w = (pop_w - 20.0).max(40.0);
 
         let enabled = self.enabled_auth_providers();
         let providers: Vec<&AuthProviderSummary> = if enabled.is_empty() {
@@ -1016,7 +1026,7 @@ impl TopBarState {
                 .as_ref()
                 .filter(|h| h.provider_id == p.id)
         });
-        let handoff_h = if pending.is_some() { 118.0 } else { 0.0 };
+        let handoff_h = if pending.is_some() { 148.0 } else { 0.0 };
         let pop_h = (10.0
             + 22.0
             + 8.0
@@ -1031,10 +1041,17 @@ impl TopBarState {
             + 10.0
             + 30.0
             + 10.0)
-            .min((viewport_h - 16.0).max(180.0));
+            .min((viewport_h - 16.0).max(120.0))
+            .min(viewport_h);
 
-        let pop_x = (x + 128.0).min((viewport_w - pop_w - 12.0).max(12.0));
-        let pop_y = (y + 6.0).min((viewport_h - pop_h - 12.0).max(8.0));
+        let min_x = x + 8.0_f64.min((viewport_w - pop_w).max(0.0));
+        let max_x = (x + viewport_w - pop_w - 8.0).max(x);
+        let pop_x = (x + 128.0).clamp(min_x, max_x);
+        let min_y = y + 6.0_f64.min((viewport_h - pop_h).max(0.0));
+        let max_y = (y + viewport_h - pop_h - 8.0).max(y);
+        let pop_y = (y + 6.0).clamp(min_y, max_y);
+        let foot_y = pop_y + pop_h - 34.0;
+        let body_limit_y = foot_y - 6.0;
 
         scene.push_quad(
             SceneQuad::new("auth_popover", "popover", pop_x, pop_y, pop_w, pop_h, t.panel)
@@ -1093,8 +1110,11 @@ impl TopBarState {
         let tab_gap = 4.0;
         let mut idx = 0usize;
         for row_chunk in providers.chunks(tabs_per_row) {
+            if cy + 24.0 > body_limit_y {
+                break;
+            }
             let cols = row_chunk.len().max(1);
-            let tab_w = ((inner_w - tab_gap * ((cols - 1) as f64)) / (cols as f64)).max(44.0);
+            let tab_w = ((inner_w - tab_gap * ((cols - 1) as f64)) / (cols as f64)).max(16.0);
             for (col, prov) in row_chunk.iter().enumerate() {
                 let tx = lx + (col as f64) * (tab_w + tab_gap);
                 let is_active = active_prov.is_some_and(|a| a.id == prov.id);
@@ -1232,6 +1252,9 @@ impl TopBarState {
 
             // Clickable profile buttons
             for prof in &prov.profiles {
+                if cy + 26.0 > body_limit_y {
+                    break;
+                }
                 let is_cur = prof == &prov.profile;
                 let prof_id = format!("auth_profile_{}_{}", prov.id, prof);
                 let action_tag = if is_cur {
@@ -1285,138 +1308,169 @@ impl TopBarState {
 
             // Tier 2/3 pending handoff markdown preview box
             if let Some(handoff) = pending {
-                cy += 4.0;
-                scene.push_quad(
-                    SceneQuad::new("auth_handoff_box", "decoration", lx, cy, inner_w, 114.0, t.surface)
+                if cy + 148.0 <= body_limit_y {
+                    cy += 4.0;
+                    scene.push_quad(
+                        SceneQuad::new(
+                            "auth_handoff_box",
+                            "decoration",
+                            lx,
+                            cy,
+                            inner_w,
+                            144.0,
+                            t.surface,
+                        )
                         .with_border(t.warn, 1.0),
-                );
-                push_text(
-                    scene,
-                    "auth_handoff_hdr",
-                    lx + 8.0,
-                    cy + 6.0,
-                    180.0,
-                    14.0,
-                    "Agent Handoff Markdown",
-                    10.0,
-                    true,
-                    t.warn,
-                    TextAlign::Left,
-                );
-                push_text(
-                    scene,
-                    "auth_handoff_path",
-                    lx + 190.0,
-                    cy + 6.0,
-                    inner_w - 198.0,
-                    14.0,
-                    &handoff.handoff_path,
-                    9.0,
-                    false,
-                    t.muted,
-                    TextAlign::Right,
-                );
-
-                let pre_y = cy + 24.0;
-                scene.push_quad(
-                    SceneQuad::new(
-                        "auth_handoff_pre",
-                        "decoration",
-                        lx + 8.0,
-                        pre_y,
-                        inner_w - 16.0,
-                        54.0,
-                        t.term_bg,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                let lines = [
-                    "# Agent Auth Handoff".to_owned(),
-                    format!(
-                        "provider: {} ({} -> {})",
-                        handoff.provider_id, handoff.from_profile, handoff.target_profile
-                    ),
-                    format!("secret_ref: {}", handoff.secret_ref),
-                ];
-                for (l_idx, line) in lines.iter().enumerate() {
+                    );
+                    let hdr_w = 180.0_f64.min((inner_w * 0.55).max(40.0));
+                    let path_x = lx + hdr_w + 10.0;
+                    let path_w = (lx + inner_w - 8.0 - path_x).max(16.0);
                     push_text(
                         scene,
-                        format!("auth_handoff_line_{l_idx}"),
-                        lx + 14.0,
-                        pre_y + 5.0 + (l_idx as f64) * 15.0,
-                        inner_w - 28.0,
+                        "auth_handoff_hdr",
+                        lx + 8.0,
+                        cy + 6.0,
+                        hdr_w,
                         14.0,
-                        line,
+                        "Agent Handoff Markdown",
+                        10.0,
+                        true,
+                        t.warn,
+                        TextAlign::Left,
+                    );
+                    push_text(
+                        scene,
+                        "auth_handoff_path",
+                        path_x,
+                        cy + 6.0,
+                        path_w,
+                        14.0,
+                        &handoff.handoff_path,
                         9.0,
                         false,
                         t.muted,
-                        TextAlign::Left,
+                        TextAlign::Right,
+                    );
+
+                    let pre_y = cy + 24.0;
+                    scene.push_quad(
+                        SceneQuad::new(
+                            "auth_handoff_pre",
+                            "decoration",
+                            lx + 8.0,
+                            pre_y,
+                            (inner_w - 16.0).max(20.0),
+                            84.0,
+                            t.term_bg,
+                        )
+                        .with_border(t.border, 1.0),
+                    );
+                    let lines = [
+                        "# Agent Auth Handoff".to_owned(),
+                        format!("session: {}", handoff.session_id),
+                        format!(
+                            "provider: {} ({} -> {})",
+                            handoff.provider_id, handoff.from_profile, handoff.target_profile
+                        ),
+                        format!("tier: {} (clean context handoff)", prov.tier),
+                        format!("secret_ref: {}", handoff.secret_ref),
+                    ];
+                    for (l_idx, line) in lines.iter().enumerate() {
+                        push_text(
+                            scene,
+                            format!("auth_handoff_line_{l_idx}"),
+                            lx + 14.0,
+                            pre_y + 5.0 + (l_idx as f64) * 15.0,
+                            (inner_w - 28.0).max(16.0),
+                            14.0,
+                            line,
+                            9.0,
+                            false,
+                            t.muted,
+                            TextAlign::Left,
+                        );
+                    }
+
+                    let btn_y = cy + 114.0;
+                    let avail_btns = (inner_w - 16.0).max(40.0);
+                    let confirm_w = 186.0_f64.min((avail_btns * 0.68).max(24.0));
+                    let cancel_w = 72.0_f64.min((avail_btns - confirm_w - 6.0).max(16.0));
+                    let confirm_x = lx + inner_w - 8.0 - confirm_w;
+                    let cancel_x = (confirm_x - 6.0 - cancel_w).max(lx + 8.0);
+                    scene.push_quad(
+                        SceneQuad::new(
+                            "auth_handoff_cancel",
+                            "popover_item",
+                            cancel_x,
+                            btn_y,
+                            cancel_w,
+                            22.0,
+                            t.panel_2,
+                        )
+                        .with_border(t.border, 1.0),
+                    );
+                    push_text(
+                        scene,
+                        "auth_handoff_cancel_text",
+                        cancel_x,
+                        btn_y + 4.0,
+                        cancel_w,
+                        14.0,
+                        "Cancel",
+                        10.0,
+                        true,
+                        t.text,
+                        TextAlign::Center,
+                    );
+                    push_hit(
+                        hit_rects,
+                        "auth_handoff_cancel",
+                        "popover_item",
+                        cancel_x,
+                        btn_y,
+                        cancel_w,
+                        22.0,
+                    );
+
+                    scene.push_quad(
+                        SceneQuad::new(
+                            "auth_handoff_confirm",
+                            "popover_item",
+                            confirm_x,
+                            btn_y,
+                            confirm_w,
+                            22.0,
+                            t.accent,
+                        )
+                        .with_border(t.accent, 1.0),
+                    );
+                    push_text(
+                        scene,
+                        "auth_handoff_confirm_text",
+                        confirm_x,
+                        btn_y + 4.0,
+                        confirm_w,
+                        14.0,
+                        "Confirm Switch & Handoff",
+                        10.0,
+                        true,
+                        t.bg,
+                        TextAlign::Center,
+                    );
+                    push_hit(
+                        hit_rects,
+                        "auth_handoff_confirm",
+                        "popover_item",
+                        confirm_x,
+                        btn_y,
+                        confirm_w,
+                        22.0,
                     );
                 }
-
-                let btn_y = cy + 84.0;
-                let confirm_w = 186.0;
-                let cancel_w = 72.0;
-                let confirm_x = lx + inner_w - 8.0 - confirm_w;
-                let cancel_x = confirm_x - 6.0 - cancel_w;
-                scene.push_quad(
-                    SceneQuad::new("auth_handoff_cancel", "popover_item", cancel_x, btn_y, cancel_w, 22.0, t.panel_2)
-                        .with_border(t.border, 1.0),
-                );
-                push_text(
-                    scene,
-                    "auth_handoff_cancel_text",
-                    cancel_x,
-                    btn_y + 4.0,
-                    cancel_w,
-                    14.0,
-                    "Cancel",
-                    10.0,
-                    true,
-                    t.text,
-                    TextAlign::Center,
-                );
-                push_hit(
-                    hit_rects,
-                    "auth_handoff_cancel",
-                    "popover_item",
-                    cancel_x,
-                    btn_y,
-                    cancel_w,
-                    22.0,
-                );
-
-                scene.push_quad(
-                    SceneQuad::new("auth_handoff_confirm", "popover_item", confirm_x, btn_y, confirm_w, 22.0, t.accent)
-                        .with_border(t.accent, 1.0),
-                );
-                push_text(
-                    scene,
-                    "auth_handoff_confirm_text",
-                    confirm_x,
-                    btn_y + 4.0,
-                    confirm_w,
-                    14.0,
-                    "Confirm Switch & Handoff",
-                    10.0,
-                    true,
-                    t.bg,
-                    TextAlign::Center,
-                );
-                push_hit(
-                    hit_rects,
-                    "auth_handoff_confirm",
-                    "popover_item",
-                    confirm_x,
-                    btn_y,
-                    confirm_w,
-                    22.0,
-                );
             }
         }
 
         // Footer buttons ("Re-Login", "Simulate Expired", "Configure...")
-        let foot_y = pop_y + pop_h - 34.0;
         scene.push_quad(SceneQuad::new(
             "auth_popover_ftr_div",
             "decoration",
@@ -1427,7 +1481,7 @@ impl TopBarState {
             t.border,
         ));
         let btn_gap = 6.0;
-        let btn_w = ((inner_w - btn_gap * 2.0) / 3.0).max(60.0);
+        let btn_w = ((inner_w - btn_gap * 2.0) / 3.0).max(16.0);
         let footer_btns = [
             ("auth_action_relogin", "Re-Login", true),
             ("auth_action_expire", "Simulate Expired", false),
@@ -1471,24 +1525,25 @@ impl TopBarState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let (_x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
+        let (x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let shadow_alpha = if is_fun { 184 } else { 96 };
-        let registry = PaletteRegistry::new();
         let options = match theme.mode {
-            DisplayMode::Boring => registry.boring_palettes(),
-            DisplayMode::Fun => registry.fun_biomes(),
+            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
+            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
         };
 
-        let pop_w = 280.0_f64.min((viewport_w - 24.0).max(160.0));
+        let pop_w = 280.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
         let rows = options.len().div_ceil(2).max(1);
         let card_h = 36.0;
         let card_gap = 6.0;
         let pop_h = (36.0 + (rows as f64) * card_h + ((rows - 1) as f64) * card_gap + 10.0)
-            .min((viewport_h - 16.0).max(100.0));
-        let pop_x = (viewport_w - pop_w - 16.0).max(12.0);
-        let pop_y = (y + 6.0).min((viewport_h - pop_h - 12.0).max(8.0));
+            .min((viewport_h - 16.0).max(76.0))
+            .min(viewport_h);
+        let pop_x = (x + viewport_w - pop_w - 16.0).max(x);
+        let max_y = (y + viewport_h - pop_h - 8.0).max(y);
+        let pop_y = (y + 6.0).min(max_y);
 
         scene.push_quad(
             SceneQuad::new(
@@ -1552,12 +1607,15 @@ impl TopBarState {
             t.border,
         ));
 
-        let col_w = ((inner_w - card_gap) * 0.5).max(52.0);
+        let col_w = ((inner_w - card_gap) * 0.5).max(20.0);
         for (idx, opt) in options.iter().enumerate() {
             let col = idx % 2;
             let row = idx / 2;
             let ox = lx + (col as f64) * (col_w + card_gap);
             let oy = pop_y + 32.0 + (row as f64) * (card_h + card_gap);
+            if oy + card_h > pop_y + pop_h - 6.0 {
+                break;
+            }
             let is_active = opt.id == theme.palette_id;
             let opt_id = format!("palette_opt_{}", opt.id);
             scene.push_quad(
