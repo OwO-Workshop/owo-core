@@ -274,10 +274,14 @@ fn fill_rect_solid(buf: &mut [u8], phys_w: u32, rect: (i32, i32, i32, i32), colo
         let start = (y as usize) * stride + x0_u * 4;
         let row = &mut buf[start..start + row_bytes];
         for px in row.as_chunks_mut::<4>().0 {
-            px[0] = ((sr + u16::from(px[0]) * inv_a + 127) / 255) as u8;
-            px[1] = ((sg + u16::from(px[1]) * inv_a + 127) / 255) as u8;
-            px[2] = ((sb + u16::from(px[2]) * inv_a + 127) / 255) as u8;
-            px[3] = (sa + (u16::from(px[3]) * inv_a + 127) / 255).min(255) as u8;
+            if px[3] == 0 {
+                px.copy_from_slice(&[color.r, color.g, color.b, color.a]);
+            } else {
+                px[0] = ((sr + u16::from(px[0]) * inv_a + 127) / 255) as u8;
+                px[1] = ((sg + u16::from(px[1]) * inv_a + 127) / 255) as u8;
+                px[2] = ((sb + u16::from(px[2]) * inv_a + 127) / 255) as u8;
+                px[3] = (sa + (u16::from(px[3]) * inv_a + 127) / 255).min(255) as u8;
+            }
         }
     }
 }
@@ -385,26 +389,26 @@ fn draw_sprite(buf: &mut [u8], phys_w: u32, phys_h: u32, scale: f64, sprite: &Sc
         return;
     }
 
-    let raw_x0 = (sprite.x * scale).round() as i64;
-    let raw_y0 = (sprite.y * scale).round() as i64;
-    let raw_x1 = ((sprite.x + sprite.width) * scale).round() as i64;
-    let raw_y1 = ((sprite.y + sprite.height) * scale).round() as i64;
+    let raw_x0 = i128::from((sprite.x * scale).round() as i64);
+    let raw_y0 = i128::from((sprite.y * scale).round() as i64);
+    let raw_x1 = i128::from(((sprite.x + sprite.width) * scale).round() as i64);
+    let raw_y1 = i128::from(((sprite.y + sprite.height) * scale).round() as i64);
     let dst_w = raw_x1 - raw_x0;
     let dst_h = raw_y1 - raw_y0;
     if dst_w <= 0 || dst_h <= 0 {
         return;
     }
 
-    let x0 = raw_x0.clamp(0, i64::from(phys_w));
-    let y0 = raw_y0.clamp(0, i64::from(phys_h));
-    let x1 = raw_x1.clamp(0, i64::from(phys_w));
-    let y1 = raw_y1.clamp(0, i64::from(phys_h));
+    let x0 = raw_x0.clamp(0, i128::from(phys_w));
+    let y0 = raw_y0.clamp(0, i128::from(phys_h));
+    let x1 = raw_x1.clamp(0, i128::from(phys_w));
+    let y1 = raw_y1.clamp(0, i128::from(phys_h));
     if x1 <= x0 || y1 <= y0 {
         return;
     }
 
-    let tex_w = i64::from(sprite.tex_w);
-    let tex_h = i64::from(sprite.tex_h);
+    let tex_w = i128::from(sprite.tex_w);
+    let tex_h = i128::from(sprite.tex_h);
     let stride = (phys_w as usize) * 4;
     let tex_stride = (sprite.tex_w as usize) * 4;
 
@@ -448,7 +452,7 @@ fn blend_pixel(dst: &mut [u8], src: [u8; 4]) {
     if sa == 0 {
         return;
     }
-    if sa == 255 {
+    if sa == 255 || dst[3] == 0 {
         dst.copy_from_slice(&src);
         return;
     }
@@ -740,7 +744,19 @@ mod macos_text {
                     continue;
                 }
 
+                let rx = item.x * scale;
+                let ry = item.y * scale;
+                let rw = item.width * scale;
+                let rh = item.height * scale;
                 let phys_font_size = (item.font_size * scale).max(1.0);
+                if !rx.is_finite()
+                    || !ry.is_finite()
+                    || !rw.is_finite()
+                    || !rh.is_finite()
+                    || !phys_font_size.is_finite()
+                {
+                    continue;
+                }
                 let ct_font = self.ct_font(item.bold, phys_font_size)?;
 
                 let components = [
@@ -802,11 +818,6 @@ mod macos_text {
                         CTLineGetTypographicBounds(line.as_ptr(), null_mut(), null_mut(), null_mut()),
                     )
                 };
-
-                let rx = item.x * scale;
-                let ry = item.y * scale;
-                let rw = item.width * scale;
-                let rh = item.height * scale;
 
                 let line_h = ascent + descent;
                 let y_top_baseline = if rh > line_h {

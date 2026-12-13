@@ -10,6 +10,7 @@ use std::time::Instant;
 use owo_ctl::LayoutRect;
 use owo_mux::DisplayMode;
 use owo_mux::atlas_cache::{AtlasError, AtlasSpriteSheet, decode_png_rgba};
+use owo_mux::mux_skin::MuxSkin;
 use owo_mux::palette::{PaletteKind, PaletteRegistry};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
@@ -201,21 +202,67 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     // Outside shadow (35, 35) remains bg.
     assert_eq!(frame.pixel_at(35, 35), Some(bg));
 
-    // Semi-transparent glow overlay blends cleanly over fill.
     let mut glow_scene = RenderScene::new(32, 32, 1.0, bg, "pixel-biome", DisplayMode::Fun);
-    glow_scene.push_quad(SceneQuad::new(
-        "glow",
-        "glow",
-        4.0,
-        4.0,
-        16.0,
-        16.0,
-        ColorRgba::rgba(255, 160, 0, 128),
-    ));
+    glow_scene.push_quad(
+        SceneQuad::new(
+            "glow",
+            "glow",
+            4.0,
+            4.0,
+            16.0,
+            16.0,
+            ColorRgba::rgba(255, 160, 0, 128),
+        )
+        .with_radius(4.0),
+    );
     let glow_frame = target.render_frame(&glow_scene)?;
+    assert_eq!(glow_frame.pixel_at(4, 4), Some(bg));
     let blended = glow_frame.pixel_at(8, 8).ok_or("missing blended px")?;
     assert!(blended.r > bg.r && blended.r < 255);
     assert!(blended.g > bg.g && blended.g < 160);
+
+    // Extreme finite coordinates fail closed without integer or float overflow.
+    let mut extreme_scene = RenderScene::new(32, 32, 2.0, bg, "pixel-biome", DisplayMode::Fun);
+    extreme_scene.push_sprite(SceneSprite {
+        id: "extreme_sprite".into(),
+        x: -1e19,
+        y: -1e19,
+        width: 1e19 + 10.0,
+        height: 1e19 + 10.0,
+        tex_w: 1,
+        tex_h: 1,
+        flip_x: false,
+        rgba_pixels: Arc::new(vec![255, 0, 0, 255]),
+    });
+    extreme_scene.push_text(SceneText {
+        id: "extreme_text".into(),
+        x: f64::MAX,
+        y: 0.0,
+        width: f64::MAX,
+        height: 16.0,
+        text: "overflow".into(),
+        font_size: f64::MAX,
+        bold: false,
+        color: fill,
+        align: TextAlign::Left,
+    });
+    let _ = target.render_frame(&extreme_scene)?;
+
+    // MuxSkin recolors semantic "glow" quads.
+    let reg = PaletteRegistry::new();
+    let skin = MuxSkin::from_registry(&reg, DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
+    let mut skin_scene = RenderScene::new(32, 32, 1.0, bg, "clean-studio", DisplayMode::Boring);
+    skin_scene.push_quad(SceneQuad::new(
+        "glow_strip",
+        "glow",
+        0.0,
+        0.0,
+        10.0,
+        10.0,
+        ColorRgba::rgb(0, 0, 0),
+    ));
+    skin.apply_to_scene(&mut skin_scene);
+    assert_eq!(skin_scene.quads[0].color, skin.tokens().glow);
 
     Ok(())
 }
@@ -355,6 +402,7 @@ fn png32_decoder_loads_real_buddy_sheets_and_extracts_8x4_frames() -> TestResult
         assert_eq!(rgba.len(), 512 * 256 * 4);
 
         let sheet = AtlasSpriteSheet::new_grid(buddy, 1, w, h, 8, 4, rgba)?;
+        assert_eq!((sheet.cols(), sheet.rows()), (8, 4));
         assert_eq!(sheet.frame_count(), 32);
         assert_eq!(sheet.frame_rect(0), (0, 0, 64, 64));
         assert_eq!(sheet.frame_rect(7), (448, 0, 64, 64));

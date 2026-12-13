@@ -62,7 +62,7 @@ unsafe extern "C" {
 }
 
 /// Computes standard IEEE 802.3 CRC-32 (used by PNG chunks).
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
         crc ^= u32::from(byte);

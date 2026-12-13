@@ -689,7 +689,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AtlasError> 
             .ok_or_else(|| AtlasError::InvalidPng("truncated PNG chunk CRC".into()))?;
         let expected_crc =
             u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
-        let actual_crc = png_chunk_crc(&chunk_type, data);
+        let actual_crc = crate::headless::crc32(&bytes[pos + 4..data_end]);
         if actual_crc != expected_crc {
             return Err(AtlasError::InvalidPng(format!(
                 "CRC mismatch in chunk {:?}",
@@ -890,18 +890,6 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     } else {
         c as u8
     }
-}
-
-fn png_chunk_crc(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 #[cfg(test)]

@@ -569,6 +569,7 @@ const fn color_for_semantic_kind(tokens: &PaletteTokens, kind: &str) -> Option<C
         b"err" => Some(tokens.err),
         b"idle" => Some(tokens.idle),
         b"swatch" => Some(tokens.swatch),
+        b"glow" => Some(tokens.glow),
         _ => None,
     }
 }
