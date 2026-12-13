@@ -54,8 +54,10 @@ use crate::render_target::{
 use crate::right_panel::{push_px_icon_themed, RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
-    main_frame_rect, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
+    composer_geometry_for_pane, composer_max_cols_for_width, main_frame_rect, PtyStreamTerminal,
+    ResizeRequest, TelemetryStripData, TerminalError,
 };
+use crate::text_editor::format_dropped_file_paths;
 use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
@@ -534,6 +536,11 @@ pub struct BoringShell {
     focused_id: Option<String>,
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
+    shift_held: bool,
+    composer_selecting: bool,
+    file_drag_hover: bool,
+    file_drag_over_composer: bool,
+    last_viewport: (u32, u32),
     hold_delete_triggered: bool,
     active_hold_delete: Option<ActiveHoldDelete>,
     click_bounces: Vec<ClickBounce>,
@@ -653,6 +660,11 @@ impl BoringShell {
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
+            shift_held: false,
+            composer_selecting: false,
+            file_drag_hover: false,
+            file_drag_over_composer: false,
+            last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
             hold_delete_triggered: false,
             active_hold_delete: None,
             click_bounces: Vec::new(),
@@ -747,6 +759,11 @@ impl BoringShell {
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
+            shift_held: false,
+            composer_selecting: false,
+            file_drag_hover: false,
+            file_drag_over_composer: false,
+            last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
             hold_delete_triggered: false,
             active_hold_delete: None,
             click_bounces: Vec::new(),
@@ -1151,6 +1168,143 @@ impl BoringShell {
         self.left_rail.cmd_held = held;
     }
 
+    /// Live `Shift` modifier hold state for `Shift+Click` selection extension in the composer.
+    #[must_use]
+    pub const fn shift_held(&self) -> bool {
+        self.shift_held
+    }
+
+    pub fn set_shift_held(&mut self, held: bool) {
+        self.shift_held = held;
+    }
+
+    /// Whether a native file drag-and-drop operation is currently hovering over the window.
+    #[must_use]
+    pub const fn file_drag_hover(&self) -> bool {
+        self.file_drag_hover
+    }
+
+    /// Whether the active file drag is hovering directly over the terminal composer.
+    #[must_use]
+    pub const fn file_drag_over_composer(&self) -> bool {
+        self.file_drag_over_composer
+    }
+
+    /// Updates native file drag-over highlight state; returns `true` when visual state changed.
+    pub fn set_file_drag_hover(
+        &mut self,
+        hovering: bool,
+        point: Option<(f64, f64)>,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> bool {
+        self.last_viewport = (logical_width, logical_height);
+        let over_composer = if hovering {
+            if let Some((px, py)) = point {
+                let rects = self.build_hit_rects(logical_width, logical_height);
+                hit_test_interactive(&rects, px, py).is_some_and(|r| r.id == "terminal_composer")
+            } else {
+                self.terminal.composer_focused()
+            }
+        } else {
+            false
+        };
+        let changed =
+            self.file_drag_hover != hovering || self.file_drag_over_composer != over_composer;
+        self.file_drag_hover = hovering;
+        self.file_drag_over_composer = over_composer;
+        changed
+    }
+
+    /// Returns the active composer text selection for clipboard copy (`Cmd+C`), if any.
+    #[must_use]
+    pub fn composer_copy_selection(&self) -> Option<String> {
+        if self.composer_shortcut_active() {
+            self.terminal.composer_copy_selection()
+        } else {
+            None
+        }
+    }
+
+    /// Cuts and returns the active composer text selection for clipboard cut (`Cmd+X`), if any.
+    pub fn composer_cut_selection(&mut self) -> Option<String> {
+        if self.composer_shortcut_active() {
+            self.terminal.composer_cut_selection()
+        } else {
+            None
+        }
+    }
+
+    /// Handles a native file drop at logical viewport point `pt`, formatting paths safely and
+    /// routing into the composer (when focused, dropped over composer, or detached) or active PTY.
+    pub fn handle_dropped_files(
+        &mut self,
+        paths: &[String],
+        pt: (f64, f64),
+        logical_width: u32,
+        logical_height: u32,
+    ) -> String {
+        self.last_viewport = (logical_width, logical_height);
+        let rects = self.build_hit_rects(logical_width, logical_height);
+        self.handle_dropped_files_with_rects(paths, pt, &rects).1
+    }
+
+    fn composer_shortcut_active(&self) -> bool {
+        self.terminal.composer_focused()
+            && !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+    }
+
+    fn terminal_pane_rect(&self, viewport: (u32, u32)) -> Rect {
+        let [cx, cy, cw, ch] =
+            compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open).terminal;
+        Rect::new(cx, cy, cw, ch)
+    }
+
+    fn composer_max_cols(&self, viewport: (u32, u32)) -> usize {
+        let [_, _, cw, _] =
+            compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open).terminal;
+        composer_max_cols_for_width(cw)
+    }
+
+    fn handle_dropped_files_with_rects(
+        &mut self,
+        paths: &[String],
+        pt: (f64, f64),
+        rects: &[LayoutRect],
+    ) -> (Option<String>, String) {
+        self.file_drag_hover = false;
+        self.file_drag_over_composer = false;
+        let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
+        let formatted = format_dropped_file_paths(paths);
+        if formatted.is_empty() {
+            return (hit, "drop_files:0".to_owned());
+        }
+        let over_composer = hit.as_deref() == Some("terminal_composer");
+        if over_composer || self.terminal.composer_focused() || !self.terminal.is_attached() {
+            let needs_leading_space = !self.terminal.composer().has_selection() && {
+                let cursor = self.terminal.composer_cursor();
+                self.terminal
+                    .composer_draft()
+                    .get(..cursor)
+                    .and_then(|prefix| prefix.chars().next_back())
+                    .is_some_and(|ch| !ch.is_whitespace())
+            };
+            if needs_leading_space {
+                self.terminal.push_composer_text(&format!(" {formatted}"));
+            } else {
+                self.terminal.push_composer_text(&formatted);
+            }
+            self.terminal.set_composer_focused(true);
+            self.focused_id = Some("terminal_composer".to_owned());
+            (hit, format!("drop_files:composer:{}", paths.len()))
+        } else {
+            self.terminal.scroll_to_bottom();
+            self.write_pty_or_mark_offline(formatted.as_bytes());
+            (hit, format!("drop_files:pty:{}", paths.len()))
+        }
+    }
+
     /// Sets the boot animation seed (random OS entropy in windowed app; deterministic in tests).
     pub fn set_anim_boot_seed(&mut self, seed: u64) {
         self.anim_boot_seed = seed;
@@ -1216,6 +1370,13 @@ impl BoringShell {
         }
         if self.drag_origin.take().is_some() || self.left_rail.dragged_session_id().is_some() {
             self.left_rail.cancel_session_drag();
+            changed = true;
+        }
+        self.shift_held = false;
+        self.composer_selecting = false;
+        if self.file_drag_hover || self.file_drag_over_composer {
+            self.file_drag_hover = false;
+            self.file_drag_over_composer = false;
             changed = true;
         }
         self.wire_scrub_dragging = false;
@@ -2264,6 +2425,34 @@ impl BoringShell {
         self.terminal
             .append_terminal_scene(cx, cy, cw, ch, theme, scene, hit_rects);
 
+        if self.file_drag_hover {
+            let pane_rect = Rect::new(cx, cy, cw, ch);
+            let highlight_rect = if self.file_drag_over_composer || self.terminal.composer_focused()
+            {
+                composer_geometry_for_pane(pane_rect, self.terminal.composer())
+                    .0
+                    .textarea_rect
+            } else {
+                main_frame_rect(pane_rect)
+            };
+            if highlight_rect.width > 0.0 && highlight_rect.height > 0.0 {
+                let acc = theme.tokens.accent;
+                scene.push_quad(
+                    SceneQuad::new(
+                        "file_drop_highlight",
+                        "decoration",
+                        highlight_rect.x,
+                        highlight_rect.y,
+                        highlight_rect.width,
+                        highlight_rect.height,
+                        ColorRgba::rgba(acc.r, acc.g, acc.b, 28),
+                    )
+                    .with_border(acc, 2.0)
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+        }
+
         // 4. Right Panel (316px when open)
         if let Some([rx, ry, rw, rh]) = layout.right_panel {
             self.right_panel
@@ -2513,16 +2702,18 @@ impl BoringShell {
             Some(t.muted),
             Z_MODAL,
         );
+        let query_w = (modal_w - 50.0).max(40.0);
+        let query_max_cols = ((query_w / (12.0 * 0.62)).floor() as usize).max(1);
         let query_txt = if self.command_palette_query.is_empty() {
             "Jump to session, settings, wire, biome, identity, tickets...".to_owned()
         } else {
-            self.command_palette_query.clone()
+            tail_fit_single_line(&self.command_palette_query, query_max_cols)
         };
         scene.push_text(SceneText {
             id: "cmd_palette_query".into(),
             x: mx + 35.0,
             y: search_y + 9.0,
-            width: (modal_w - 50.0).max(40.0),
+            width: query_w,
             height: 20.0,
             text: query_txt,
             font_size: 12.0,
@@ -3308,16 +3499,18 @@ impl BoringShell {
         .with_z_layer(Z_MODAL);
         hit_rects.push(input_box.to_layout_rect());
         scene.push_quad(input_box);
+        let helper_text_w = (modal_w - 36.0).max(40.0);
+        let helper_max_cols = ((helper_text_w / (11.0 * 0.62)).floor() as usize).max(1);
         let input_txt = if self.helper_draft.is_empty() {
             "Ask Master OwO Helper or run /status, /tickets, /biome space...".to_owned()
         } else {
-            self.helper_draft.clone()
+            tail_fit_single_line(&self.helper_draft, helper_max_cols)
         };
         scene.push_text(SceneText {
             id: "helper_input_txt".into(),
             x: mx + 18.0,
             y: input_wrap_y + 18.0,
-            width: (modal_w - 36.0).max(40.0),
+            width: helper_text_w,
             height: 22.0,
             text: input_txt,
             font_size: 11.0,
@@ -4681,6 +4874,7 @@ impl BoringShell {
             }
         }
         self.hold_delete_triggered = false;
+        self.last_viewport = (logical_width, logical_height);
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
@@ -4736,6 +4930,9 @@ impl BoringShell {
                 if norm.iter().any(|m| m == "cmd") || key.eq_ignore_ascii_case("cmd") {
                     self.left_rail.cmd_held = true;
                 }
+                if norm.iter().any(|m| m == "shift") || key.eq_ignore_ascii_case("shift") {
+                    self.shift_held = true;
+                }
                 let key_lower = key.to_ascii_lowercase();
                 if norm.is_empty()
                     && matches!(key_lower.as_str(), "escape" | "esc")
@@ -4765,6 +4962,9 @@ impl BoringShell {
                 let key_lower = key.to_ascii_lowercase();
                 if norm.iter().any(|m| m == "cmd") || key_lower == "cmd" {
                     self.left_rail.cmd_held = false;
+                }
+                if norm.iter().any(|m| m == "shift") || key_lower == "shift" {
+                    self.shift_held = false;
                 }
                 if matches!(key_lower.as_str(), "escape" | "esc")
                     && self
@@ -5041,6 +5241,18 @@ impl BoringShell {
                         {
                             self.wire_scrub_dragging = true;
                             self.scrub_wire_track_at(rects, pt.0);
+                        } else if tid == "terminal_composer" && !self.any_overlay_open() {
+                            self.terminal.set_composer_focused(true);
+                            let pane = self.terminal_pane_rect((logical_width, logical_height));
+                            let (vrow, vcol, max_cols) =
+                                self.terminal.composer_point_to_visual(pane, pt);
+                            self.terminal.composer_mut().click_at(
+                                vrow,
+                                vcol,
+                                max_cols,
+                                self.shift_held,
+                            );
+                            self.composer_selecting = true;
                         }
                     }
                 }
@@ -5059,6 +5271,12 @@ impl BoringShell {
                     && self.monitor_wire.mode() == MonitorOverlay::WireInspector
                 {
                     self.scrub_wire_track_at(rects, *x);
+                }
+                if self.composer_selecting {
+                    let pane = self.terminal_pane_rect((logical_width, logical_height));
+                    let (vrow, vcol, max_cols) =
+                        self.terminal.composer_point_to_visual(pane, (*x, *y));
+                    self.terminal.composer_mut().drag_to(vrow, vcol, max_cols);
                 }
                 if self.command_palette_open {
                     if let Some(action_id) = hit
@@ -5094,6 +5312,7 @@ impl BoringShell {
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 let mut action = "pointer_up".to_owned();
                 self.wire_scrub_dragging = false;
+                self.composer_selecting = false;
                 self.drag_origin = None;
                 if self
                     .active_hold_delete
@@ -5175,16 +5394,10 @@ impl BoringShell {
                 let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
                 let pt =
                     InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
-                let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
-                for p in paths {
-                    if !self.terminal.composer_draft().is_empty() {
-                        self.terminal.push_composer_text(" ");
-                    }
-                    self.terminal.push_composer_text(p);
-                }
+                let (hit, action) = self.handle_dropped_files_with_rects(paths, pt, rects);
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
-                    action: format!("drop_files:{}", paths.len()),
+                    action,
                     hit_target_id: hit,
                     point: Some(pt),
                 })
@@ -5604,6 +5817,9 @@ impl BoringShell {
         let has_cmd = mods.iter().any(|m| m == "cmd");
         let has_shift = mods.iter().any(|m| m == "shift");
         let has_ctrl = mods.iter().any(|m| m == "ctrl" || m == "control");
+        let has_alt = mods.iter().any(|m| m == "alt");
+        let composer_active = self.composer_shortcut_active();
+        let composer_max_cols = self.composer_max_cols(self.last_viewport);
         if !(has_cmd && key == "n" && !has_shift) {
             if let Some(deadline) = self.pending_cmd_n_deadline.take() {
                 if now_ms >= deadline {
@@ -5765,9 +5981,72 @@ impl BoringShell {
                     }
                     return "chord:cmd+r->refresh".to_owned();
                 }
+                "a" if composer_active => {
+                    self.terminal.composer_mut().select_all();
+                    return "chord:cmd+a->composer_select_all".to_owned();
+                }
+                "c" if composer_active => {
+                    return "chord:cmd+c->composer_copy".to_owned();
+                }
+                "x" if composer_active => {
+                    let _ = self.terminal.composer_cut_selection();
+                    return "chord:cmd+x->composer_cut".to_owned();
+                }
+                "backspace" if composer_active => {
+                    self.terminal
+                        .composer_delete_to_line_start(composer_max_cols);
+                    return "chord:cmd+backspace->composer_delete_line_start".to_owned();
+                }
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
                 | "down" => {
                     let dir = canonical_arrow_dir(key);
+                    if composer_active && self.focused_panel.is_none() {
+                        let prev_cursor = self.terminal.composer_cursor();
+                        let had_sel = self.terminal.composer().has_selection();
+                        match dir {
+                            "left" => {
+                                self.terminal
+                                    .composer_mut()
+                                    .move_line_start(composer_max_cols, has_shift);
+                                if has_shift
+                                    || had_sel
+                                    || self.terminal.composer_cursor() != prev_cursor
+                                {
+                                    return "chord:cmd+left->composer_line_start".to_owned();
+                                }
+                            }
+                            "right" => {
+                                self.terminal
+                                    .composer_mut()
+                                    .move_line_end(composer_max_cols, has_shift);
+                                if has_shift
+                                    || had_sel
+                                    || self.terminal.composer_cursor() != prev_cursor
+                                {
+                                    return "chord:cmd+right->composer_line_end".to_owned();
+                                }
+                            }
+                            "up" => {
+                                self.terminal.composer_mut().move_doc_start(has_shift);
+                                if has_shift
+                                    || had_sel
+                                    || self.terminal.composer_cursor() != prev_cursor
+                                {
+                                    return "chord:cmd+up->composer_doc_start".to_owned();
+                                }
+                            }
+                            "down" => {
+                                self.terminal.composer_mut().move_doc_end(has_shift);
+                                if has_shift
+                                    || had_sel
+                                    || self.terminal.composer_cursor() != prev_cursor
+                                {
+                                    return "chord:cmd+down->composer_doc_end".to_owned();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.flash_keycap(KeybarKeyId::CmdNav, now_ms);
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
                     if let Some(action) = self.handle_menu_arrow(dir, true, is_dbl, now_ms) {
@@ -5833,6 +6112,11 @@ impl BoringShell {
                     if self.focused_panel.is_some() {
                         self.set_focused_panel(None);
                         return "key_tap:escape->clear_focus".to_owned();
+                    }
+                    if self.terminal.composer_focused()
+                        && self.terminal.composer_mut().clear_selection()
+                    {
+                        return "key_tap:escape->clear_selection".to_owned();
                     }
                     if self.terminal.is_attached() {
                         self.write_pty_or_mark_offline(&[0x1b]);
@@ -5902,8 +6186,34 @@ impl BoringShell {
                         self.write_pty_or_mark_offline(&[0x7f]);
                         return "key_tap:backspace->pty".to_owned();
                     }
+                    if has_alt {
+                        self.terminal.composer_delete_word_backward();
+                        return "key_tap:alt+backspace->composer_delete_word".to_owned();
+                    }
                     self.terminal.composer_backspace();
                     return "key_tap:backspace->composer".to_owned();
+                }
+                "delete" | "forwarddelete" => {
+                    if composer_active {
+                        self.terminal.composer_delete_forward();
+                        return "key_tap:delete->composer".to_owned();
+                    }
+                }
+                "home" => {
+                    if composer_active {
+                        self.terminal
+                            .composer_mut()
+                            .move_line_start(composer_max_cols, has_shift);
+                        return "key_tap:home->composer".to_owned();
+                    }
+                }
+                "end" => {
+                    if composer_active {
+                        self.terminal
+                            .composer_mut()
+                            .move_line_end(composer_max_cols, has_shift);
+                        return "key_tap:end->composer".to_owned();
+                    }
                 }
                 "tab" => {
                     if self.buddy_picker_target.is_some() {
@@ -5935,8 +6245,18 @@ impl BoringShell {
                     match dir {
                         "up" => {
                             if self.terminal.composer_focused() {
-                                let _ = self.terminal.composer_history_prev();
-                                return "key_tap:up->composer_history".to_owned();
+                                if self
+                                    .terminal
+                                    .composer_mut()
+                                    .move_up(composer_max_cols, has_shift)
+                                {
+                                    return "key_tap:up->composer".to_owned();
+                                }
+                                if !has_shift {
+                                    let _ = self.terminal.composer_history_prev();
+                                    return "key_tap:up->composer_history".to_owned();
+                                }
+                                return "key_tap:up->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
                                 self.write_pty_or_mark_offline(b"\x1b[A");
@@ -5945,8 +6265,18 @@ impl BoringShell {
                         }
                         "down" => {
                             if self.terminal.composer_focused() {
-                                let _ = self.terminal.composer_history_next();
-                                return "key_tap:down->composer_history".to_owned();
+                                if self
+                                    .terminal
+                                    .composer_mut()
+                                    .move_down(composer_max_cols, has_shift)
+                                {
+                                    return "key_tap:down->composer".to_owned();
+                                }
+                                if !has_shift {
+                                    let _ = self.terminal.composer_history_next();
+                                    return "key_tap:down->composer_history".to_owned();
+                                }
+                                return "key_tap:down->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
                                 self.write_pty_or_mark_offline(b"\x1b[B");
@@ -5955,7 +6285,11 @@ impl BoringShell {
                         }
                         "right" => {
                             if self.terminal.composer_focused() {
-                                self.terminal.composer_move_right();
+                                if has_alt {
+                                    self.terminal.composer_mut().move_word_right(has_shift);
+                                    return "key_tap:alt+right->composer".to_owned();
+                                }
+                                self.terminal.composer_mut().move_right(has_shift);
                                 return "key_tap:right->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
@@ -5965,7 +6299,11 @@ impl BoringShell {
                         }
                         "left" => {
                             if self.terminal.composer_focused() {
-                                self.terminal.composer_move_left();
+                                if has_alt {
+                                    self.terminal.composer_mut().move_word_left(has_shift);
+                                    return "key_tap:alt+left->composer".to_owned();
+                                }
+                                self.terminal.composer_mut().move_left(has_shift);
                                 return "key_tap:left->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
@@ -6818,10 +7156,36 @@ impl BoringShell {
             }
             "terminal_composer" => {
                 self.terminal.set_composer_focused(true);
+                let pane = self.terminal_pane_rect(viewport);
+                let (vrow, vcol, max_cols) = self.terminal.composer_point_to_visual(pane, pt);
+                if count >= 3 {
+                    let byte_off = self
+                        .terminal
+                        .composer()
+                        .layout(max_cols)
+                        .visual_to_byte(vrow, vcol);
+                    self.terminal
+                        .composer_mut()
+                        .select_line_at(byte_off, max_cols);
+                    self.composer_selecting = false;
+                } else if count == 2 {
+                    let byte_off = self
+                        .terminal
+                        .composer()
+                        .layout(max_cols)
+                        .visual_to_byte(vrow, vcol);
+                    self.terminal.composer_mut().select_word_at(byte_off);
+                    self.composer_selecting = false;
+                } else {
+                    self.terminal
+                        .composer_mut()
+                        .click_at(vrow, vcol, max_cols, self.shift_held);
+                }
                 "click:terminal_composer".to_owned()
             }
             "terminal_viewport" | "terminal_pane" => {
                 self.terminal.set_composer_focused(false);
+                self.composer_selecting = false;
                 format!("click:{target_id}")
             }
             "right_tab_tickets" => {
@@ -7496,10 +7860,23 @@ fn normalize_mods(modifiers: &[String]) -> Vec<String> {
         .iter()
         .map(|m| match m.to_ascii_lowercase().as_str() {
             "super" | "meta" | "cmd" => "cmd".to_owned(),
+            "option" | "opt" | "alt" => "alt".to_owned(),
             other => other.to_owned(),
         })
         .collect();
     norm.sort();
     norm.dedup();
     norm
+}
+
+/// Flattens a single-line modal input string and retains the rightmost `max_cols` characters
+/// so long typed text never overflows off the right edge of its input box.
+fn tail_fit_single_line(text: &str, max_cols: usize) -> String {
+    let flat = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let limit = max_cols.max(1);
+    let char_count = flat.chars().count();
+    if char_count <= limit {
+        return flat;
+    }
+    flat.chars().skip(char_count - limit).collect()
 }

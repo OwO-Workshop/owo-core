@@ -204,6 +204,9 @@ mod macos_window {
     const NS_TRACKING_ACTIVE_ALWAYS: usize = 0x80;
     const NS_TRACKING_IN_VISIBLE_RECT: usize = 0x200;
 
+    const NS_DRAG_OPERATION_NONE: usize = 0;
+    const NS_DRAG_OPERATION_COPY: usize = 1;
+
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const K_CG_IMAGE_BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const RGBA_BITMAP_INFO: u32 =
@@ -443,6 +446,33 @@ mod macos_window {
             msg_send!(pb, sel_str, (pb_type, NonNull<c_void>) => Option<NonNull<c_void>>)
         }?;
         nsstring_to_rust(ns)
+    }
+
+    fn write_clipboard_string(text: &str) -> bool {
+        let (Ok(pb_cls), Ok(sel_gen), Ok(sel_clear), Ok(sel_set), Ok(pb_type), Ok(ns_str)) = (
+            get_class(c"NSPasteboard"),
+            get_sel(c"generalPasteboard"),
+            get_sel(c"clearContents"),
+            get_sel(c"setString:forType:"),
+            rust_to_nsstring("public.utf8-plain-text"),
+            rust_to_nsstring(text),
+        ) else {
+            return false;
+        };
+        // SAFETY: Standard AppKit general pasteboard write on main thread.
+        let Some(pb) = (unsafe { msg_send!(pb_cls, sel_gen => Option<NonNull<c_void>>) }) else {
+            return false;
+        };
+        let _change_count: isize = unsafe { msg_send!(pb, sel_clear => isize) };
+        let ok: i8 = unsafe {
+            msg_send!(
+                pb,
+                sel_set,
+                (ns_str, NonNull<c_void>),
+                (pb_type, NonNull<c_void>) => i8
+            )
+        };
+        ok != 0
     }
 
     unsafe extern "C" fn release_arc_rgba_buffer(
@@ -929,11 +959,13 @@ mod macos_window {
         // SAFETY: Valid `NSEvent*` on main thread.
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
+        let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
 
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.shell_mut().set_shift_held(shift_down);
                         if rt.shell().cmd_held() != cmd_down {
                             rt.shell_mut().set_cmd_held(cmd_down);
                             if let Err(err) = rt.render_window_frame(&mut ui.surface) {
@@ -959,7 +991,10 @@ mod macos_window {
         if chars_no_mod.eq_ignore_ascii_case("h") {
             return false;
         }
-        if matches!(key_code, 36 | 76 | 123 | 124 | 125 | 126) {
+        if matches!(
+            key_code,
+            36 | 51 | 76 | 115 | 117 | 119 | 123 | 124 | 125 | 126
+        ) {
             return true;
         }
         let lower = chars_no_mod.to_ascii_lowercase();
@@ -976,6 +1011,8 @@ mod macos_window {
                 | "?"
                 | "p"
                 | "f"
+                | "a"
+                | "x"
                 | "v"
                 | "c"
                 | "1"
@@ -1020,6 +1057,41 @@ mod macos_window {
             return;
         }
 
+        // Cmd+C copies active composer selection to macOS general pasteboard.
+        if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("c")
+        {
+            let copied = ACTIVE_MUX_UI.get().and_then(|slot| {
+                let guard = slot.lock().ok()?;
+                let ui = guard.as_ref()?;
+                let rt = ui.runtime.lock().ok()?;
+                rt.shell().composer_copy_selection()
+            });
+            if let Some(selected) = copied {
+                let _ = write_clipboard_string(&selected);
+                return;
+            }
+        }
+
+        // Cmd+X cuts active composer selection to macOS general pasteboard.
+        if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("x")
+        {
+            let cut = ACTIVE_MUX_UI.get().and_then(|slot| {
+                let mut guard = slot.lock().ok()?;
+                let ui = guard.as_mut()?;
+                let mut rt = ui.runtime.lock().ok()?;
+                let text = rt.shell_mut().composer_cut_selection()?;
+                if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                    eprintln!("owo-mux cmd+x render warning: {err}");
+                }
+                ui.dirty = false;
+                Some(text)
+            });
+            if let Some(selected) = cut {
+                let _ = write_clipboard_string(&selected);
+                return;
+            }
+        }
+
         // Cmd+V pastes clipboard text into active PTY / composer / modal input.
         if has_cmd && chars_no_mod.eq_ignore_ascii_case("v") {
             if let Some(clip) = read_clipboard_string() {
@@ -1049,7 +1121,10 @@ mod macos_window {
             48 => Some("Tab"),
             51 => Some("Backspace"),
             53 => Some("Escape"),
+            115 => Some("Home"),
             116 => Some("PageUp"),
+            117 => Some("Delete"),
+            119 => Some("End"),
             121 => Some("PageDown"),
             123 => Some("ArrowLeft"),
             124 => Some("ArrowRight"),
@@ -1219,6 +1294,20 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        if let Ok(sel_flags) = get_sel(c"modifierFlags") {
+            // SAFETY: Valid `NSEvent*` on main thread.
+            let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+            let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
+            if let Some(slot) = ACTIVE_MUX_UI.get() {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(ref mut ui) = *guard {
+                        if let Ok(mut rt) = ui.runtime.lock() {
+                            rt.shell_mut().set_shift_held(shift_down);
+                        }
+                    }
+                }
+            }
+        }
         let count = get_sel(c"clickCount")
             .ok()
             .map(|sel| {
@@ -1384,6 +1473,202 @@ mod macos_window {
             }],
             true,
         );
+    }
+
+    fn convert_dragging_point(view: NonNull<c_void>, sender: NonNull<c_void>) -> Option<NSPoint> {
+        let sel_loc = get_sel(c"draggingLocation").ok()?;
+        let sel_conv = get_sel(c"convertPoint:fromView:").ok()?;
+        let sel_bounds = get_sel(c"bounds").ok()?;
+        // SAFETY: Main-thread NSDraggingInfo point conversion into top-left view coordinates.
+        let win_pt: NSPoint = unsafe { msg_send!(sender, sel_loc => NSPoint) };
+        let view_pt: NSPoint = unsafe {
+            msg_send!(
+                view,
+                sel_conv,
+                (win_pt, NSPoint),
+                (None, Option<NonNull<c_void>>) => NSPoint
+            )
+        };
+        let bounds = unsafe { query_view_bounds(view, sel_bounds) };
+        Some(NSPoint {
+            x: view_pt.x,
+            y: bounds.size.height - view_pt.y,
+        })
+    }
+
+    fn extract_dragged_file_paths(sender: NonNull<c_void>) -> Vec<String> {
+        let (
+            Ok(sel_pb),
+            Ok(arr_cls),
+            Ok(sel_arr_obj),
+            Ok(url_cls),
+            Ok(sel_read),
+            Ok(sel_count),
+            Ok(sel_obj_at),
+            Ok(sel_is_file),
+            Ok(sel_path),
+        ) = (
+            get_sel(c"draggingPasteboard"),
+            get_class(c"NSArray"),
+            get_sel(c"arrayWithObject:"),
+            get_class(c"NSURL"),
+            get_sel(c"readObjectsForClasses:options:"),
+            get_sel(c"count"),
+            get_sel(c"objectAtIndex:"),
+            get_sel(c"isFileURL"),
+            get_sel(c"path"),
+        )
+        else {
+            return Vec::new();
+        };
+        // SAFETY: Main-thread AppKit dragging pasteboard read for `NSURL` file URLs.
+        let Some(pb) = (unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }) else {
+            return Vec::new();
+        };
+        let Some(classes) = (unsafe {
+            msg_send!(arr_cls, sel_arr_obj, (url_cls, NonNull<c_void>) => Option<NonNull<c_void>>)
+        }) else {
+            return Vec::new();
+        };
+        let Some(objs) = (unsafe {
+            msg_send!(
+                pb,
+                sel_read,
+                (classes, NonNull<c_void>),
+                (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
+            )
+        }) else {
+            return Vec::new();
+        };
+        let count: usize = unsafe { msg_send!(objs, sel_count => usize) };
+        let mut paths = Vec::with_capacity(count);
+        for idx in 0..count {
+            let Some(url) =
+                (unsafe { msg_send!(objs, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>) })
+            else {
+                continue;
+            };
+            let is_file: i8 = unsafe { msg_send!(url, sel_is_file => i8) };
+            if is_file == 0 {
+                continue;
+            }
+            if let Some(ns_path) = unsafe { msg_send!(url, sel_path => Option<NonNull<c_void>>) } {
+                if let Some(path) = nsstring_to_rust(ns_path) {
+                    if !path.is_empty() {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    fn update_file_drag_hover(this: NonNull<c_void>, sender: NonNull<c_void>) -> usize {
+        if extract_dragged_file_paths(sender).is_empty() {
+            return NS_DRAG_OPERATION_NONE;
+        }
+        let pt = convert_dragging_point(this, sender).map(|p| (p.x, p.y));
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if rt.shell_mut().set_file_drag_hover(true, pt, w, h) {
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux file drag hover render warning: {err}");
+                            }
+                            ui.dirty = false;
+                        }
+                    }
+                }
+            }
+        }
+        NS_DRAG_OPERATION_COPY
+    }
+
+    unsafe extern "C" fn view_dragging_entered(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        sender: Option<NonNull<c_void>>,
+    ) -> usize {
+        let _pool = AutoreleasePool::push();
+        let Some(sender) = sender else {
+            return NS_DRAG_OPERATION_NONE;
+        };
+        update_file_drag_hover(this, sender)
+    }
+
+    unsafe extern "C" fn view_dragging_updated(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        sender: Option<NonNull<c_void>>,
+    ) -> usize {
+        let _pool = AutoreleasePool::push();
+        let Some(sender) = sender else {
+            return NS_DRAG_OPERATION_NONE;
+        };
+        update_file_drag_hover(this, sender)
+    }
+
+    unsafe extern "C" fn view_dragging_exited(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _sender: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
+                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                                eprintln!("owo-mux file drag exit render warning: {err}");
+                            }
+                            ui.dirty = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn view_perform_drag_operation(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        sender: Option<NonNull<c_void>>,
+    ) -> i8 {
+        let _pool = AutoreleasePool::push();
+        let Some(sender) = sender else {
+            return 0;
+        };
+        let paths = extract_dragged_file_paths(sender);
+        let pt = convert_dragging_point(this, sender).unwrap_or(NSPoint { x: 0.0, y: 0.0 });
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        if paths.is_empty() {
+                            if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
+                                let _ = rt.render_window_frame(&mut ui.surface);
+                                ui.dirty = false;
+                            }
+                            return 0;
+                        }
+                        let _ = rt
+                            .shell_mut()
+                            .handle_dropped_files(&paths, (pt.x, pt.y), w, h);
+                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            eprintln!("owo-mux file drop render warning: {err}");
+                        }
+                        ui.dirty = false;
+                        return 1;
+                    }
+                }
+            }
+        }
+        0
     }
 
     unsafe extern "C" fn on_window_close(
@@ -1626,6 +1911,30 @@ mod macos_window {
                 view_scroll_wheel as *const c_void,
                 c"v@:@",
             )?;
+            add_objc_method(
+                cls,
+                c"draggingEntered:",
+                view_dragging_entered as *const c_void,
+                c"Q@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"draggingUpdated:",
+                view_dragging_updated as *const c_void,
+                c"Q@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"draggingExited:",
+                view_dragging_exited as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"performDragOperation:",
+                view_perform_drag_operation as *const c_void,
+                c"c@:@",
+            )?;
             // SAFETY: Class pair allocated above with all methods registered cleanly.
             unsafe { objc_registerClassPair(cls) };
             Ok(cls.as_ptr() as usize)
@@ -1825,6 +2134,27 @@ mod macos_window {
                             (area.as_non_null(), NonNull<c_void>) => ()
                         );
                     }
+                }
+            }
+        }
+        if let (Ok(arr_cls), Ok(sel_arr_obj), Ok(sel_reg_drag), Ok(file_url_type)) = (
+            get_class(c"NSArray"),
+            get_sel(c"arrayWithObject:"),
+            get_sel(c"registerForDraggedTypes:"),
+            rust_to_nsstring("public.file-url"),
+        ) {
+            // SAFETY: Registers `OwoMuxView` as a native macOS Finder file-URL drop target.
+            unsafe {
+                if let Some(types_arr) = msg_send!(
+                    arr_cls,
+                    sel_arr_obj,
+                    (file_url_type, NonNull<c_void>) => Option<NonNull<c_void>>
+                ) {
+                    msg_send!(
+                        mux_view.as_non_null(),
+                        sel_reg_drag,
+                        (types_arr, NonNull<c_void>) => ()
+                    );
                 }
             }
         }
@@ -2210,13 +2540,17 @@ mod tests {
             );
         }
         for key in [
-            "m", "k", "n", "u", "b", "r", "/", "p", "f", "v", "c", "1", "9", "q",
+            "m", "k", "n", "u", "b", "r", "/", "p", "f", "a", "x", "v", "c", "1", "9", "q",
         ] {
             assert!(
                 macos_window::should_intercept_cmd_key_equivalent(0, key, true),
                 "Cmd+{key} must be intercepted by OwoMuxView"
             );
         }
+        assert!(
+            macos_window::should_intercept_cmd_key_equivalent(51, "", true),
+            "Cmd+Backspace must be intercepted by OwoMuxView"
+        );
         assert!(
             !macos_window::should_intercept_cmd_key_equivalent(4, "h", true),
             "Cmd+H must pass through to macOS app hide"

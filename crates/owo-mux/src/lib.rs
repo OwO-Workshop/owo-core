@@ -22,6 +22,7 @@ pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;
 pub mod terminal_pane;
+pub mod text_editor;
 pub mod top_bar;
 
 use serde::{Deserialize, Serialize};

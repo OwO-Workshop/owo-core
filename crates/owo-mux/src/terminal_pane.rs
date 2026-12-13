@@ -18,6 +18,7 @@ use crate::palette::ResolvedTheme;
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
 };
+use crate::text_editor::{TextEditor, WrappedLayout};
 use crate::DisplayMode;
 
 /// Exact height of the standalone `.v16-telemetry.v16-frame` strip in logical points.
@@ -47,14 +48,6 @@ fn sanitize_pane(pane: Rect) -> Rect {
         finite_or_zero(pane.width).max(0.0),
         finite_or_zero(pane.height).max(0.0),
     )
-}
-
-fn clamp_utf8_cursor(s: &str, idx: usize) -> usize {
-    let mut clamped = idx.min(s.len());
-    while clamped > 0 && !s.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
-    clamped
 }
 
 /// Computes the flush `.v16-main.v16-frame` rectangle inside the center terminal column.
@@ -800,8 +793,7 @@ pub struct PtyStreamTerminal {
     screen: Vt100Screen,
     stream: Option<UnixStream>,
     link_state: SessionLinkState,
-    composer_draft: String,
-    composer_cursor: usize,
+    composer: TextEditor,
     composer_focused: bool,
     composer_history: Vec<String>,
     composer_history_idx: Option<usize>,
@@ -829,8 +821,7 @@ impl PtyStreamTerminal {
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer_draft: String::new(),
-            composer_cursor: 0,
+            composer: TextEditor::new(),
             composer_focused: false,
             composer_history: Vec::new(),
             composer_history_idx: None,
@@ -856,8 +847,7 @@ impl PtyStreamTerminal {
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer_draft: String::new(),
-            composer_cursor: 0,
+            composer: TextEditor::new(),
             composer_focused: false,
             composer_history: Vec::new(),
             composer_history_idx: None,
@@ -879,8 +869,7 @@ impl PtyStreamTerminal {
             screen: Vt100Screen::default_80x24(),
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer_draft: String::new(),
-            composer_cursor: 0,
+            composer: TextEditor::new(),
             composer_focused: false,
             composer_history: Vec::new(),
             composer_history_idx: None,
@@ -904,8 +893,7 @@ impl PtyStreamTerminal {
             screen: Vt100Screen::new(cols, rows)?,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer_draft: String::new(),
-            composer_cursor: 0,
+            composer: TextEditor::new(),
             composer_focused: false,
             composer_history: Vec::new(),
             composer_history_idx: None,
@@ -988,31 +976,40 @@ impl PtyStreamTerminal {
     }
 
     #[must_use]
+    pub const fn composer(&self) -> &TextEditor {
+        &self.composer
+    }
+
+    pub fn composer_mut(&mut self) -> &mut TextEditor {
+        &mut self.composer
+    }
+
+    #[must_use]
     pub fn composer_draft(&self) -> &str {
-        &self.composer_draft
+        self.composer.text()
+    }
+
+    /// Replaces the composer draft buffer, placing the cursor at the end and clearing history nav.
+    pub fn set_composer_draft(&mut self, draft: impl Into<String>) {
+        self.composer.set_text(draft);
+        self.composer_clear_history_nav();
     }
 
     #[must_use]
     pub const fn composer_cursor(&self) -> usize {
-        self.composer_cursor
+        self.composer.cursor()
     }
 
     pub fn set_composer_cursor(&mut self, byte_offset: usize) {
-        self.composer_cursor = self.clamp_composer_cursor(byte_offset);
+        self.composer.set_cursor(byte_offset);
     }
 
     pub fn composer_move_left(&mut self) {
-        let cur = self.clamp_composer_cursor(self.composer_cursor);
-        if let Some((prev, _)) = self.composer_draft[..cur].char_indices().next_back() {
-            self.composer_cursor = prev;
-        }
+        self.composer.move_left(false);
     }
 
     pub fn composer_move_right(&mut self) {
-        let cur = self.clamp_composer_cursor(self.composer_cursor);
-        if let Some(ch) = self.composer_draft[cur..].chars().next() {
-            self.composer_cursor = cur + ch.len_utf8();
-        }
+        self.composer.move_right(false);
     }
 
     #[must_use]
@@ -1029,13 +1026,10 @@ impl PtyStreamTerminal {
         &self.composer_history
     }
 
-    /// Inserts a single character at the composer cursor (`composer_cursor`).
+    /// Inserts a single character at the composer cursor, replacing any active selection.
     pub fn composer_insert_char(&mut self, ch: char) {
-        let pos = self.clamp_composer_cursor(self.composer_cursor);
-        self.composer_draft.insert(pos, ch);
-        self.composer_cursor = pos + ch.len_utf8();
-        self.composer_history_idx = None;
-        self.composer_stashed_draft = None;
+        self.composer.insert_char(ch);
+        self.composer_clear_history_nav();
     }
 
     /// Inserts a newline (`\n`) at the composer cursor (`Shift+Enter`).
@@ -1048,27 +1042,73 @@ impl PtyStreamTerminal {
         self.push_composer_text("  ");
     }
 
-    /// Deletes the UTF-8 character immediately before the composer cursor (`Backspace`).
+    /// Deletes the active selection or the UTF-8 character immediately before the cursor (`Backspace`).
     pub fn composer_backspace(&mut self) {
-        let pos = self.clamp_composer_cursor(self.composer_cursor);
-        if let Some((prev, _)) = self.composer_draft[..pos].char_indices().next_back() {
-            self.composer_draft.drain(prev..pos);
-            self.composer_cursor = prev;
-            self.composer_history_idx = None;
-            self.composer_stashed_draft = None;
+        if self.composer.backspace() {
+            self.composer_clear_history_nav();
         }
+    }
+
+    /// Deletes the active selection or the UTF-8 character immediately after the cursor (`Delete`).
+    pub fn composer_delete_forward(&mut self) {
+        if self.composer.delete_forward() {
+            self.composer_clear_history_nav();
+        }
+    }
+
+    /// Deletes the active selection or the previous word (`Option+Backspace`).
+    pub fn composer_delete_word_backward(&mut self) {
+        if self.composer.delete_word_backward() {
+            self.composer_clear_history_nav();
+        }
+    }
+
+    /// Deletes the active selection or back to visual line start (`Cmd+Backspace`).
+    pub fn composer_delete_to_line_start(&mut self, max_cols: usize) {
+        if self.composer.delete_to_line_start(max_cols) {
+            self.composer_clear_history_nav();
+        }
+    }
+
+    /// Returns the currently selected composer text, if any (`Cmd+C`).
+    #[must_use]
+    pub fn composer_copy_selection(&self) -> Option<String> {
+        self.composer.selected_text().map(str::to_owned)
+    }
+
+    /// Cuts and returns the currently selected composer text, if any (`Cmd+X`).
+    pub fn composer_cut_selection(&mut self) -> Option<String> {
+        let cut = self.composer.cut_selection()?;
+        self.composer_clear_history_nav();
+        Some(cut)
+    }
+
+    /// Maps a logical viewport point inside the terminal pane to `(visual_row, visual_col, max_cols)`.
+    #[must_use]
+    pub fn composer_point_to_visual(&self, pane: Rect, pt: (f64, f64)) -> (usize, usize, usize) {
+        let (geom, layout) = composer_geometry_for_pane(pane, &self.composer);
+        let rel_row = if pt.1 <= geom.text_y {
+            0
+        } else {
+            ((pt.1 - geom.text_y) / COMPOSER_LINE_HEIGHT).floor() as usize
+        };
+        let vis_row = (geom.start_row + rel_row).min(layout.line_count().saturating_sub(1));
+        let vis_col = if pt.0 <= geom.text_x {
+            0
+        } else {
+            ((pt.0 - geom.text_x) / COMPOSER_CELL_WIDTH).round() as usize
+        };
+        (vis_row, vis_col, geom.max_cols)
     }
 
     /// Submits the current non-blank composer draft (`Enter`), pushing it into `composer_history`.
     /// Returns `None` without modifying history when the draft is empty or whitespace-only.
     pub fn composer_submit(&mut self) -> Option<String> {
-        if self.composer_draft.trim().is_empty() {
+        if self.composer.text().trim().is_empty() {
             return None;
         }
-        let submitted = std::mem::take(&mut self.composer_draft);
-        self.composer_cursor = 0;
-        self.composer_history_idx = None;
-        self.composer_stashed_draft = None;
+        let submitted = self.composer.take_text();
+        self.composer_clear_history_nav();
         if self.composer_history.len() >= MAX_COMPOSER_HISTORY {
             self.composer_history.remove(0);
         }
@@ -1083,16 +1123,15 @@ impl PtyStreamTerminal {
         }
         let next_idx = match self.composer_history_idx {
             None => {
-                self.composer_stashed_draft = Some(self.composer_draft.clone());
+                self.composer_stashed_draft = Some(self.composer.text().to_owned());
                 self.composer_history.len() - 1
             }
             Some(0) => return false,
             Some(idx) => idx - 1,
         };
-        if let Some(entry) = self.composer_history.get(next_idx) {
+        if let Some(entry) = self.composer_history.get(next_idx).cloned() {
             self.composer_history_idx = Some(next_idx);
-            self.composer_draft.clone_from(entry);
-            self.composer_cursor = self.composer_draft.len();
+            self.composer.set_text(entry);
             return true;
         }
         false
@@ -1104,14 +1143,13 @@ impl PtyStreamTerminal {
             return false;
         };
         let next_idx = idx + 1;
-        if let Some(entry) = self.composer_history.get(next_idx) {
+        if let Some(entry) = self.composer_history.get(next_idx).cloned() {
             self.composer_history_idx = Some(next_idx);
-            self.composer_draft.clone_from(entry);
-            self.composer_cursor = self.composer_draft.len();
+            self.composer.set_text(entry);
         } else {
             self.composer_history_idx = None;
-            self.composer_draft = self.composer_stashed_draft.take().unwrap_or_default();
-            self.composer_cursor = self.composer_draft.len();
+            let restored = self.composer_stashed_draft.take().unwrap_or_default();
+            self.composer.set_text(restored);
         }
         true
     }
@@ -1119,7 +1157,7 @@ impl PtyStreamTerminal {
     /// Returns matching built-in `/slash` command hints when the composer starts with `/`.
     #[must_use]
     pub fn composer_slash_hints(&self) -> Vec<&'static str> {
-        let trimmed = self.composer_draft.trim_start();
+        let trimmed = self.composer.text().trim_start();
         if !trimmed.starts_with('/') || trimmed.contains(['\n', '\r', ' ']) {
             return Vec::new();
         }
@@ -1132,14 +1170,11 @@ impl PtyStreamTerminal {
     }
 
     pub fn push_composer_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() && !self.composer.has_selection() {
             return;
         }
-        let pos = self.clamp_composer_cursor(self.composer_cursor);
-        self.composer_draft.insert_str(pos, text);
-        self.composer_cursor = pos + text.len();
-        self.composer_history_idx = None;
-        self.composer_stashed_draft = None;
+        self.composer.insert_str(text);
+        self.composer_clear_history_nav();
     }
 
     pub fn pop_composer_char(&mut self) {
@@ -1147,14 +1182,13 @@ impl PtyStreamTerminal {
     }
 
     pub fn take_composer_draft(&mut self) -> String {
-        self.composer_cursor = 0;
-        self.composer_history_idx = None;
-        self.composer_stashed_draft = None;
-        std::mem::take(&mut self.composer_draft)
+        self.composer_clear_history_nav();
+        self.composer.take_text()
     }
 
-    fn clamp_composer_cursor(&self, idx: usize) -> usize {
-        clamp_utf8_cursor(&self.composer_draft, idx)
+    fn composer_clear_history_nav(&mut self) {
+        self.composer_history_idx = None;
+        self.composer_stashed_draft = None;
     }
 
     #[must_use]
@@ -1383,19 +1417,13 @@ impl PtyStreamTerminal {
             .with_z_layer(Z_PANEL);
             scene.push_quad(main_frame);
 
-            let composer_h = composer_height_for_draft(&self.composer_draft, main_rect.height);
-            let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
+            let (comp_geom, comp_layout) = composer_geometry_for_pane(pane, &self.composer);
+            let composer_rect = comp_geom.composer_rect;
             let viewport_rect = Rect::new(
                 main_rect.x,
                 main_rect.y,
                 main_rect.width,
-                (composer_top - main_rect.y).max(0.0),
-            );
-            let composer_rect = Rect::new(
-                main_rect.x,
-                composer_top,
-                main_rect.width,
-                (main_rect.bottom() - composer_top).max(0.0),
+                (composer_rect.y - main_rect.y).max(0.0),
             );
 
             hit_rects.push(LayoutRect {
@@ -1446,9 +1474,9 @@ impl PtyStreamTerminal {
 
             append_composer(
                 self,
-                composer_rect,
+                &comp_geom,
+                &comp_layout,
                 main_rect,
-                is_fun,
                 theme,
                 scene,
                 hit_rects,
@@ -1475,9 +1503,9 @@ const TERM_PAD_X: f64 = 16.0;
 const TERM_PAD_Y: f64 = 14.0;
 
 const COMPOSER_FONT_SIZE: f64 = 12.0;
-const COMPOSER_LINE_HEIGHT: f64 = 18.0;
-// Exact `0xProto` monospace advance (`620 / 1000` em * `12.0px`) for live caret placement.
-const COMPOSER_CELL_WIDTH: f64 = 7.44;
+pub const COMPOSER_LINE_HEIGHT: f64 = 18.0;
+// Exact `0xProto` monospace advance (`620 / 1000` em * `12.0px`) for live caret & hit-test placement.
+pub const COMPOSER_CELL_WIDTH: f64 = 7.44;
 const COMPOSER_MIN_LINES: usize = 2;
 const COMPOSER_MAX_LINES: usize = 4;
 const COMPOSER_DIVIDER_H: f64 = 2.0;
@@ -1487,32 +1515,33 @@ const TEXTAREA_BORDER: f64 = 2.0;
 const TEXTAREA_PAD_X: f64 = 10.0;
 const TEXTAREA_PAD_Y: f64 = 8.0;
 
-fn count_draft_lines(draft: &str) -> usize {
-    let mut lines = 1usize;
-    let mut prev_cr = false;
-    for b in draft.bytes() {
-        match b {
-            b'\r' => {
-                lines += 1;
-                prev_cr = true;
-            }
-            b'\n' => {
-                if !prev_cr {
-                    lines += 1;
-                }
-                prev_cr = false;
-            }
-            _ => prev_cr = false,
-        }
-    }
-    lines
+/// Single source of truth for composer textarea coordinates, column budget, and visible scroll slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerTextGeometry {
+    pub composer_rect: Rect,
+    pub textarea_rect: Rect,
+    pub text_x: f64,
+    pub text_y: f64,
+    pub text_w: f64,
+    pub text_bottom: f64,
+    pub max_cols: usize,
+    pub start_row: usize,
+    pub end_row: usize,
 }
 
-fn composer_height_for_draft(draft: &str, main_height: f64) -> f64 {
-    let line_count = if draft.is_empty() {
+/// Computes the exact monospace column budget of the composer textarea for a given `main_width`.
+#[must_use]
+pub fn composer_max_cols_for_width(main_width: f64) -> usize {
+    let ta_w = (main_width - 4.0 - COMPOSER_PAD_X * 2.0).max(0.0);
+    let text_w = (ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0).max(0.0);
+    ((text_w / COMPOSER_CELL_WIDTH).floor() as usize).max(1)
+}
+
+fn composer_height_for_lines(is_empty: bool, wrapped_lines: usize, main_height: f64) -> f64 {
+    let line_count = if is_empty {
         COMPOSER_MIN_LINES
     } else {
-        count_draft_lines(draft).clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
+        wrapped_lines.clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
     };
     let desired = COMPOSER_DIVIDER_H
         + COMPOSER_PAD_Y * 2.0
@@ -1523,6 +1552,59 @@ fn composer_height_for_draft(draft: &str, main_height: f64) -> f64 {
     let available = (main_height - 4.0).max(0.0);
     let max_h = (available * 0.45).max(36.0).min(available);
     desired.min(max_h)
+}
+
+/// Computes shared composer geometry and wrapped layout for both rendering and pointer hit-testing.
+#[must_use]
+pub fn composer_geometry_for_pane(
+    pane: Rect,
+    composer: &TextEditor,
+) -> (ComposerTextGeometry, WrappedLayout) {
+    let main_rect = main_frame_rect(pane);
+    let max_cols = composer_max_cols_for_width(main_rect.width);
+    let layout = composer.layout(max_cols);
+    let composer_h =
+        composer_height_for_lines(composer.is_empty(), layout.line_count(), main_rect.height);
+    let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
+    let composer_rect = Rect::new(
+        main_rect.x,
+        composer_top,
+        main_rect.width,
+        (main_rect.bottom() - composer_top).max(0.0),
+    );
+    let comp_fill_y = composer_rect.y + COMPOSER_DIVIDER_H;
+    let ta_x = main_rect.x + 2.0 + COMPOSER_PAD_X;
+    let ta_y = comp_fill_y + COMPOSER_PAD_Y;
+    let ta_w = (main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0).max(0.0);
+    let ta_h = (main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y).max(0.0);
+    let text_x = ta_x + TEXTAREA_BORDER + TEXTAREA_PAD_X;
+    let text_y = ta_y + TEXTAREA_BORDER + TEXTAREA_PAD_Y;
+    let text_w = (ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0).max(0.0);
+    let text_bottom = ta_y + ta_h - TEXTAREA_BORDER;
+
+    let total_lines = layout.line_count();
+    let (caret_row, _) = layout.byte_to_visual(composer.cursor());
+    let end_row = if total_lines <= COMPOSER_MAX_LINES {
+        total_lines
+    } else {
+        (caret_row + 1).max(COMPOSER_MAX_LINES).min(total_lines)
+    };
+    let start_row = end_row.saturating_sub(COMPOSER_MAX_LINES);
+
+    (
+        ComposerTextGeometry {
+            composer_rect,
+            textarea_rect: Rect::new(ta_x, ta_y, ta_w, ta_h),
+            text_x,
+            text_y,
+            text_w,
+            text_bottom,
+            max_cols,
+            start_row,
+            end_row,
+        },
+        layout,
+    )
 }
 
 fn append_offline_banner(
@@ -1845,49 +1927,18 @@ fn append_vt100_grid(
     }
 }
 
-fn composer_caret_line_col(draft: &str, cursor_byte: usize) -> (usize, usize) {
-    let clamped = clamp_utf8_cursor(draft, cursor_byte);
-    let prefix = &draft[..clamped];
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let mut prev_cr = false;
-    for ch in prefix.chars() {
-        match ch {
-            '\r' => {
-                row += 1;
-                col = 0;
-                prev_cr = true;
-            }
-            '\n' => {
-                if !prev_cr {
-                    row += 1;
-                    col = 0;
-                }
-                prev_cr = false;
-            }
-            '\t' => {
-                col += 2;
-                prev_cr = false;
-            }
-            _ => {
-                col += 1;
-                prev_cr = false;
-            }
-        }
-    }
-    (row, col)
-}
-
 fn append_composer(
     term: &PtyStreamTerminal,
-    composer_rect: Rect,
+    geom: &ComposerTextGeometry,
+    layout: &WrappedLayout,
     main_rect: Rect,
-    is_fun: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
     let t = &theme.tokens;
+    let is_fun = theme.mode == DisplayMode::Fun;
+    let composer_rect = geom.composer_rect;
     let frame_inset = if is_fun { 2.0 } else { 1.0 };
     let inner_x = main_rect.x + frame_inset;
     let inner_w = (main_rect.width - frame_inset * 2.0).max(0.0);
@@ -1943,10 +1994,12 @@ fn append_composer(
     );
 
     // Inner recessed textarea frame (`8px 10px` padding, `2px solid` border, `theme.tokens.bg` fill).
-    let ta_x = main_rect.x + 2.0 + COMPOSER_PAD_X;
-    let ta_y = comp_fill_y + COMPOSER_PAD_Y;
-    let ta_w = main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0;
-    let ta_h = main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y;
+    let Rect {
+        x: ta_x,
+        y: ta_y,
+        width: ta_w,
+        height: ta_h,
+    } = geom.textarea_rect;
     if ta_w < 16.0 || ta_h < 16.0 {
         return;
     }
@@ -1969,16 +2022,16 @@ fn append_composer(
         .with_z_layer(Z_PANEL),
     );
 
-    let text_x = ta_x + TEXTAREA_BORDER + TEXTAREA_PAD_X;
-    let text_y = ta_y + TEXTAREA_BORDER + TEXTAREA_PAD_Y;
-    let text_w = ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0;
-    let text_bottom = ta_y + ta_h - TEXTAREA_BORDER;
+    let text_x = geom.text_x;
+    let text_y = geom.text_y;
+    let text_w = geom.text_w;
+    let text_bottom = geom.text_bottom;
     if text_w < 8.0 || text_y + 10.0 > text_bottom {
         return;
     }
     let text_right = text_x + text_w;
 
-    if term.composer_draft.is_empty() {
+    if term.composer.is_empty() {
         scene.push_text(SceneText {
             id: "terminal_composer_text".into(),
             x: text_x,
@@ -2012,26 +2065,46 @@ fn append_composer(
         return;
     }
 
-    let normalized = term
-        .composer_draft
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\t', "  ");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let (caret_row, caret_col) =
-        composer_caret_line_col(&term.composer_draft, term.composer_cursor);
+    let start_row = geom.start_row;
+    let end_row = geom.end_row;
 
-    let end_row = if lines.len() <= COMPOSER_MAX_LINES {
-        lines.len()
-    } else {
-        (caret_row + 1).max(COMPOSER_MAX_LINES).min(lines.len())
-    };
-    let start_row = end_row.saturating_sub(COMPOSER_MAX_LINES);
-    let visible = &lines[start_row..end_row];
+    // Crisp selection highlight quads behind selected visual spans.
+    if let Some(sel_range) = term.composer.selection_range() {
+        let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 90);
+        for (vrow, start_col, end_col) in layout.selection_spans(sel_range) {
+            if vrow < start_row || vrow >= end_row || end_col <= start_col {
+                continue;
+            }
+            let vis_idx = vrow - start_row;
+            let sel_y = text_y + (vis_idx as f64) * COMPOSER_LINE_HEIGHT + 1.0;
+            if sel_y + 10.0 > text_bottom {
+                break;
+            }
+            let sel_x = text_x + (start_col as f64) * COMPOSER_CELL_WIDTH;
+            let sel_w = (((end_col - start_col) as f64) * COMPOSER_CELL_WIDTH)
+                .min((text_right - sel_x).max(0.0));
+            let sel_h = (COMPOSER_LINE_HEIGHT - 2.0).min((text_bottom - sel_y).max(0.0));
+            if sel_w > 0.0 && sel_h > 0.0 {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("terminal_composer_sel_{vis_idx}"),
+                        "decoration",
+                        sel_x,
+                        sel_y,
+                        sel_w,
+                        sel_h,
+                        sel_color,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+        }
+    }
 
+    let visible = layout.lines().get(start_row..end_row).unwrap_or_default();
     for (idx, line) in visible.iter().enumerate() {
         let line_y = text_y + (idx as f64) * COMPOSER_LINE_HEIGHT;
-        if line_y + 10.0 > ta_y + ta_h - TEXTAREA_BORDER {
+        if line_y + 10.0 > text_bottom {
             break;
         }
         scene.push_text(SceneText {
@@ -2044,7 +2117,7 @@ fn append_composer(
             y: line_y,
             width: text_w,
             height: COMPOSER_LINE_HEIGHT,
-            text: (*line).to_owned(),
+            text: line.display.clone(),
             font_size: COMPOSER_FONT_SIZE,
             bold: false,
             color: t.text,
@@ -2053,14 +2126,15 @@ fn append_composer(
         });
     }
 
-    // Live caret inside composer whenever typing or focused.
+    // Live caret placed at exact wrapped `(visual_row, visual_col)`.
+    let (caret_row, caret_col) = layout.byte_to_visual(term.composer.cursor());
     let visible_caret_row = caret_row
         .saturating_sub(start_row)
         .min(COMPOSER_MAX_LINES - 1);
     let caret_x =
         (text_x + (caret_col as f64) * COMPOSER_CELL_WIDTH).min((text_right - 2.0).max(text_x));
     let caret_y = text_y + (visible_caret_row as f64) * COMPOSER_LINE_HEIGHT + 1.5;
-    if caret_y + 12.0 <= ta_y + ta_h - TEXTAREA_BORDER {
+    if caret_y + 12.0 <= text_bottom {
         scene.push_quad(
             SceneQuad::new(
                 "terminal_composer_caret",
