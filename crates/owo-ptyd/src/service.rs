@@ -6,37 +6,42 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient,
-    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, FEATURE_SCM_RIGHTS,
-    HelloParams, HubDrainingParams, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerRole, PollInterest, RESERVED_HOST_LOCAL, ReconnectMachine,
-    ReconnectState, RegisterParams, Reversibility, RiskTier, StreamFdKind, SummaryState,
-    UptimeClock, read_frame, recv_stream_fd, wait_ready, write_frame,
+    is_valid_host_id, read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest,
+    ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
+    DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams, HubDrainingParams,
+    PeerRole, PollInterest, ReconnectMachine, ReconnectState, RegisterParams, Reversibility,
+    RiskTier, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+    MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
+use crate::agent_profile::{detect_agent_profile, split_command_line, AgentCapabilities};
 use crate::db::{
-    DbError, FolderDeleteReport, FolderRecord, NewSessionRecord, PtydStore, SessionRecord,
-    default_ptyd_data_dir, ensure_hardened_dir,
+    default_ptyd_data_dir, ensure_hardened_dir, DbError, FolderDeleteReport, FolderRecord,
+    NewSessionRecord, PtydStore, SessionRecord,
 };
 use crate::multibox::{
-    ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook, AuthSwitchTier,
-    BoxLinkSnapshot, BoxLinkTracker, CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook,
-    SystemCommandRunner, TransportKind, build_handoff_resume_prompt, build_handoff_write_prompt,
-    build_ssh_control_check_args, build_ssh_session_args, build_ssm_session_args,
-    prepare_handoff_markdown_path, validate_auth_label,
+    build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
+    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path,
+    validate_auth_label, ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook,
+    AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker, CommandRunner, LinkState, MultiBoxError,
+    NoopAuthRotationHook, SystemCommandRunner, TransportKind,
 };
-use crate::pty::{LivePtySession, PtyError, PtySpawnConfig};
+use crate::pty::{
+    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+};
 use crate::ring::{
-    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, count_logical_lines, tail_lines_slice,
+    count_logical_lines, tail_lines_slice, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
 
 /// Canonical `owod` `service_id` for `owo-ptyd` (no `_`, matches `owo-component.json`).
@@ -142,6 +147,230 @@ impl std::error::Error for PtydError {
     }
 }
 
+/// Parsed logical workspace URI (`<host>:<workspace>[/<rel>]`) rejecting `..` traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUri {
+    pub host_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+}
+
+impl WorkspaceUri {
+    /// Canonical logical URI string (`<host>:<workspace>` or `<host>:<workspace>/<rel>`).
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match &self.rel_path {
+            Some(rel) => format!("{}:{}/{rel}", self.host_id, self.workspace_id),
+            None => format!("{}:{}", self.host_id, self.workspace_id),
+        }
+    }
+}
+
+/// Pure parser for logical workspace URIs (`<host>:<workspace>[/<rel>]`), rejecting `..`
+/// traversal, empty segments, invalid `host_id`, and malformed syntax.
+pub fn parse_workspace_uri(raw: &str) -> Result<WorkspaceUri, PtydError> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\')
+        || raw.trim() != raw
+    {
+        return Err(PtydError::InvalidParams(format!(
+            "invalid workspace URI '{raw}'"
+        )));
+    }
+    let Some((host_id, rest)) = raw.split_once(':') else {
+        return Err(PtydError::InvalidParams(format!(
+            "workspace URI '{raw}' must have '<host>:<workspace>[/<rel>]' form"
+        )));
+    };
+    if !is_valid_host_id(host_id) || host_id == RESERVED_HOST_ALL {
+        return Err(PtydError::InvalidParams(format!(
+            "invalid host_id '{host_id}' in workspace URI '{raw}'"
+        )));
+    }
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(':') {
+        return Err(PtydError::InvalidParams(format!(
+            "invalid workspace segment in URI '{raw}'"
+        )));
+    }
+
+    let (workspace_id, rel_path) = match rest.split_once('/') {
+        Some((ws, rel)) => {
+            if rel.is_empty() || rel.ends_with('/') || rel.contains("//") {
+                return Err(PtydError::InvalidParams(format!(
+                    "invalid relative path in workspace URI '{raw}'"
+                )));
+            }
+            for seg in rel.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err(PtydError::InvalidParams(format!(
+                        "disallowed path segment '{seg}' in workspace URI '{raw}'"
+                    )));
+                }
+            }
+            (ws, Some(rel.to_owned()))
+        }
+        None => (rest, None),
+    };
+
+    if workspace_id.is_empty()
+        || workspace_id.len() > 128
+        || workspace_id == "."
+        || workspace_id == ".."
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(PtydError::InvalidParams(format!(
+            "invalid workspace_id '{workspace_id}' in workspace URI '{raw}'"
+        )));
+    }
+
+    Ok(WorkspaceUri {
+        host_id: host_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        rel_path,
+    })
+}
+
+/// Late resolver seam mapping `<host>:<workspace>[/<rel>]` URIs to local OS paths right before
+/// PTY spawn so raw OS roots never leak into `owo-log` or `ptyd.db`.
+pub trait WorkspaceResolver: Send + Sync {
+    fn resolve_workspace_uri(&self, uri: &WorkspaceUri) -> Result<PathBuf, PtydError>;
+}
+
+/// Default resolver used when no `owod` socket or workspace map is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredWorkspaceResolver;
+
+impl WorkspaceResolver for UnconfiguredWorkspaceResolver {
+    fn resolve_workspace_uri(&self, uri: &WorkspaceUri) -> Result<PathBuf, PtydError> {
+        Err(PtydError::NotFound(format!(
+            "workspace '{}' is not registered (no workspace resolver configured)",
+            uri.canonical()
+        )))
+    }
+}
+
+/// In-memory map-backed [`WorkspaceResolver`] ideal for unit/integration tests and static roots.
+#[derive(Debug, Default, Clone)]
+pub struct MapWorkspaceResolver {
+    roots: HashMap<(String, String), PathBuf>,
+}
+
+impl MapWorkspaceResolver {
+    /// Creates an empty map resolver.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a `local_root_path` for `(host_id, workspace_id)`.
+    pub fn insert(
+        &mut self,
+        host_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        local_root_path: impl Into<PathBuf>,
+    ) {
+        self.roots.insert(
+            (host_id.into(), workspace_id.into()),
+            local_root_path.into(),
+        );
+    }
+}
+
+impl WorkspaceResolver for MapWorkspaceResolver {
+    fn resolve_workspace_uri(&self, uri: &WorkspaceUri) -> Result<PathBuf, PtydError> {
+        let Some(root) = self
+            .roots
+            .get(&(uri.host_id.clone(), uri.workspace_id.clone()))
+        else {
+            return Err(PtydError::NotFound(format!(
+                "workspace '{}:{}' not found",
+                uri.host_id, uri.workspace_id
+            )));
+        };
+        join_validated_workspace_root(root, uri.rel_path.as_deref())
+    }
+}
+
+/// Live `owod.sock`-backed [`WorkspaceResolver`] delegating to `config.workspace_resolve`.
+#[derive(Debug, Clone)]
+pub struct OwodWorkspaceResolver {
+    socket_path: PathBuf,
+}
+
+impl OwodWorkspaceResolver {
+    /// Creates a resolver targeting `socket_path` (`owod.sock`).
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+}
+
+impl WorkspaceResolver for OwodWorkspaceResolver {
+    fn resolve_workspace_uri(&self, uri: &WorkspaceUri) -> Result<PathBuf, PtydError> {
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                instance_id: format!("owo-ptyd-ws-{}", std::process::id()),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                service_id: None,
+            },
+            capabilities: vec!["config.get".to_owned()],
+            features: Vec::new(),
+            required_features: Vec::new(),
+        };
+        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2))?;
+        let _ = client.handshake(&hello)?;
+        let mut params = Map::new();
+        params.insert("uri".into(), Value::String(uri.canonical()));
+        let res = client.call("config.workspace_resolve", params)?;
+        let resolved = res
+            .get("resolved_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                PtydError::NotFound(format!(
+                    "owod config.workspace_resolve returned no resolved_path for '{}'",
+                    uri.canonical()
+                ))
+            })?;
+        join_validated_workspace_root(Path::new(resolved), None)
+    }
+}
+
+fn join_validated_workspace_root(root: &Path, rel: Option<&str>) -> Result<PathBuf, PtydError> {
+    if !root.is_absolute() {
+        return Err(PtydError::InvalidParams(
+            "workspace local_root_path must be absolute".into(),
+        ));
+    }
+    if root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(PtydError::InvalidParams(
+            "workspace local_root_path must not contain '..'".into(),
+        ));
+    }
+    let mut out = root.to_path_buf();
+    if let Some(rel_str) = rel {
+        for seg in rel_str.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(PtydError::InvalidParams(format!(
+                    "disallowed relative path segment '{seg}'"
+                )));
+            }
+            out.push(seg);
+        }
+    }
+    Ok(out)
+}
+
 /// Runtime configuration for [`PtydService`].
 #[derive(Clone)]
 pub struct PtydConfig {
@@ -152,9 +381,11 @@ pub struct PtydConfig {
     pub max_ring_bytes: usize,
     pub max_ring_lines: usize,
     pub handoff_grace_ms: u64,
+    pub log_queue_capacity: usize,
     pub clock: Arc<dyn Clock + Send + Sync>,
     pub command_runner: Arc<dyn CommandRunner>,
     pub auth_hook: Arc<dyn AuthRotationHook>,
+    pub workspace_resolver: Arc<dyn WorkspaceResolver>,
 }
 
 impl PtydConfig {
@@ -169,9 +400,11 @@ impl PtydConfig {
             max_ring_bytes: DEFAULT_MAX_RING_BYTES,
             max_ring_lines: DEFAULT_MAX_RING_LINES,
             handoff_grace_ms: DEFAULT_HANDOFF_GRACE_MS,
+            log_queue_capacity: DEFAULT_PTY_LOG_QUEUE_CAPACITY,
             clock: Arc::new(UptimeClock::new()),
             command_runner: Arc::new(SystemCommandRunner),
             auth_hook: Arc::new(NoopAuthRotationHook),
+            workspace_resolver: Arc::new(UnconfiguredWorkspaceResolver),
         }
     }
 
@@ -182,7 +415,8 @@ impl PtydConfig {
     }
 }
 
-/// Enriched session view combining `ptyd.db` persistence, live PTY metrics, and per-box `link_state`.
+/// Enriched session view combining `ptyd.db` persistence, live PTY metrics, detected
+/// `AgentProfile` / `AgentCapabilities`, and per-box `link_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
     pub session: SessionRecord,
@@ -193,6 +427,8 @@ pub struct SessionView {
     pub ring_bytes: usize,
     pub ring_lines: usize,
     pub attached_viewers: usize,
+    pub agent_profile: String,
+    pub agent_capabilities: AgentCapabilities,
 }
 
 /// Request payload for `session_create`.
@@ -437,7 +673,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
-                schema(&["session_id", "title"], &[("session_id", "string"), ("title", "string")]),
+                schema(
+                    &["session_id", "title"],
+                    &[("session_id", "string"), ("title", "string")],
+                ),
             ),
             cmd(
                 "session_move",
@@ -445,7 +684,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
-                schema(&["session_id"], &[("session_id", "string"), ("folder_id", "string")]),
+                schema(
+                    &["session_id"],
+                    &[("session_id", "string"), ("folder_id", "string")],
+                ),
             ),
             cmd(
                 "session_send",
@@ -453,7 +695,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
-                schema(&["session_id", "input"], &[("session_id", "string"), ("input", "string")]),
+                schema(
+                    &["session_id", "input"],
+                    &[("session_id", "string"), ("input", "string")],
+                ),
             ),
             cmd(
                 "session_resize",
@@ -463,7 +708,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 true,
                 schema(
                     &["session_id", "cols", "rows"],
-                    &[("session_id", "string"), ("cols", "integer"), ("rows", "integer")],
+                    &[
+                        ("session_id", "string"),
+                        ("cols", "integer"),
+                        ("rows", "integer"),
+                    ],
                 ),
             ),
             cmd(
@@ -472,7 +721,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
-                schema(&["session_id"], &[("session_id", "string"), ("tail_lines", "integer")]),
+                schema(
+                    &["session_id"],
+                    &[("session_id", "string"), ("tail_lines", "integer")],
+                ),
             ),
             cmd(
                 "session_close",
@@ -490,7 +742,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 false,
                 schema(
                     &["folder_id", "name"],
-                    &[("folder_id", "string"), ("name", "string"), ("sort_order", "integer")],
+                    &[
+                        ("folder_id", "string"),
+                        ("name", "string"),
+                        ("sort_order", "integer"),
+                    ],
                 ),
             ),
             cmd(
@@ -507,7 +763,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
-                schema(&["folder_id", "name"], &[("folder_id", "string"), ("name", "string")]),
+                schema(
+                    &["folder_id", "name"],
+                    &[("folder_id", "string"), ("name", "string")],
+                ),
             ),
             cmd(
                 "folder_delete",
@@ -525,7 +784,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 true,
                 schema(
                     &["host_id", "transport"],
-                    &[("host_id", "string"), ("transport", "string"), ("ssh_target", "string")],
+                    &[
+                        ("host_id", "string"),
+                        ("transport", "string"),
+                        ("ssh_target", "string"),
+                    ],
                 ),
             ),
             cmd(
@@ -552,7 +815,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 false,
                 schema(
                     &["host_id", "ok"],
-                    &[("host_id", "string"), ("ok", "boolean"), ("error", "string")],
+                    &[
+                        ("host_id", "string"),
+                        ("ok", "boolean"),
+                        ("error", "string"),
+                    ],
                 ),
             ),
             cmd(
@@ -569,7 +836,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
-                schema(&["artifact"], &[("artifact", "object"), ("ssh_target", "string")]),
+                schema(
+                    &["artifact"],
+                    &[("artifact", "object"), ("ssh_target", "string")],
+                ),
             ),
             cmd(
                 "auth_handoff",
@@ -579,7 +849,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 false,
                 schema(
                     &["provider", "target_profile"],
-                    &[("provider", "string"), ("target_profile", "string"), ("tier", "string")],
+                    &[
+                        ("provider", "string"),
+                        ("target_profile", "string"),
+                        ("tier", "string"),
+                    ],
                 ),
             ),
         ],
@@ -610,7 +884,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
 }
 
 /// Core stateful `owo-ptyd` service owning `ptyd.db`, live PTY child processes, multi-box
-/// `link_state` tracker, `ArtifactPuller`, and Tier 2/3 auth handoff coordinator.
+/// `link_state` tracker, `ArtifactPuller`, bounded PTY log channel, and Tier 2/3 auth handoff.
 pub struct PtydService {
     config: PtydConfig,
     store: PtydStore,
@@ -618,6 +892,9 @@ pub struct PtydService {
     spawn_configs: HashMap<String, PtySpawnConfig>,
     boxes: BoxLinkTracker,
     puller: ArtifactPuller,
+    log_tx: SyncSender<PtyLogChunk>,
+    log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
+    has_custom_workspace_resolver: bool,
 }
 
 impl PtydService {
@@ -644,6 +921,8 @@ impl PtydService {
             config.ssh_control_dir.clone(),
             Arc::clone(&config.command_runner),
         );
+        let cap = config.log_queue_capacity.max(1);
+        let (log_tx, log_rx) = mpsc::sync_channel(cap);
         Ok(Self {
             config,
             store,
@@ -651,7 +930,38 @@ impl PtydService {
             spawn_configs: HashMap::new(),
             boxes,
             puller,
+            log_tx,
+            log_rx: Arc::new(Mutex::new(log_rx)),
+            has_custom_workspace_resolver: false,
         })
+    }
+
+    /// Replaces the late [`WorkspaceResolver`] used when `session_create` receives a
+    /// `<host>:<workspace>[/<rel>]` logical `cwd`.
+    pub fn set_workspace_resolver(&mut self, resolver: Arc<dyn WorkspaceResolver>) {
+        self.config.workspace_resolver = resolver;
+        self.has_custom_workspace_resolver = true;
+    }
+
+    /// Shared receiver for non-blocking edge-scrubbed PTY `pty_in`/`pty_out` log chunks.
+    #[must_use]
+    pub fn log_receiver(&self) -> Arc<Mutex<Receiver<PtyLogChunk>>> {
+        Arc::clone(&self.log_rx)
+    }
+
+    /// Drains up to `max_items` pending edge-scrubbed PTY log chunks without blocking.
+    #[must_use]
+    pub fn drain_pty_logs(&self, max_items: usize) -> Vec<PtyLogChunk> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.log_rx.lock() {
+            for _ in 0..max_items {
+                match rx.try_recv() {
+                    Ok(chunk) => out.push(chunk),
+                    Err(_) => break,
+                }
+            }
+        }
+        out
     }
 
     /// Immutable access to the underlying [`PtydStore`].
@@ -667,7 +977,10 @@ impl PtydService {
 
     /// Creates a session in `ptyd.db` and optionally spawns a live POSIX PTY process
     /// (building hardened `ssh` or `aws ssm start-session` argv automatically for remote transports).
-    pub fn create_session(&mut self, params: CreateSessionParams) -> Result<SessionView, PtydError> {
+    pub fn create_session(
+        &mut self,
+        params: CreateSessionParams,
+    ) -> Result<SessionView, PtydError> {
         let raw_session_id = match params.session_id {
             Some(id) if !id.trim().is_empty() => id,
             _ => {
@@ -694,10 +1007,7 @@ impl PtydService {
             && params.program == "/bin/sh"
             && params.args.is_empty()
         {
-            let target = params
-                .ssh_target
-                .clone()
-                .unwrap_or_else(|| host_id.clone());
+            let target = params.ssh_target.clone().unwrap_or_else(|| host_id.clone());
             let control_dir = ensure_hardened_dir(&self.config.ssh_control_dir)?;
             let ssh_args = build_ssh_session_args(&target, &control_dir.join("%C"), None)?;
             ("ssh".to_owned(), ssh_args)
@@ -705,10 +1015,7 @@ impl PtydService {
             && params.program == "/bin/sh"
             && params.args.is_empty()
         {
-            let target = params
-                .ssh_target
-                .clone()
-                .unwrap_or_else(|| host_id.clone());
+            let target = params.ssh_target.clone().unwrap_or_else(|| host_id.clone());
             let ssm_args = build_ssm_session_args(&target)?;
             ("aws".to_owned(), ssm_args)
         } else {
@@ -721,6 +1028,25 @@ impl PtydService {
             format!("{program} {}", args.join(" "))
         };
 
+        // Parse logical `<host>:<workspace>[/<rel>]` URIs early (failing closed on `..` or
+        // invalid syntax) while keeping the logical URI in `ptyd.db` and resolving the raw OS
+        // path late right before `LivePtySession::spawn`.
+        let (stored_cwd, parsed_workspace_uri) = match params.cwd.as_deref() {
+            Some(raw_cwd) if raw_cwd.contains(':') && !raw_cwd.starts_with('/') => {
+                let parsed = parse_workspace_uri(raw_cwd)?;
+                (Some(parsed.canonical()), Some(parsed))
+            }
+            other => (other.map(str::to_owned), None),
+        };
+
+        let resolved_spawn_cwd = match (&parsed_workspace_uri, &stored_cwd, params.spawn_pty) {
+            (Some(uri), _, true) => {
+                Some(self.config.workspace_resolver.resolve_workspace_uri(uri)?)
+            }
+            (None, Some(path_str), true) => Some(PathBuf::from(path_str)),
+            _ => None,
+        };
+
         let record = self.store.create_session(&NewSessionRecord {
             session_id: raw_session_id,
             title: params.title,
@@ -728,7 +1054,7 @@ impl PtydService {
             host_id,
             transport: transport.as_str().to_owned(),
             command: cmd_str,
-            cwd: params.cwd.clone(),
+            cwd: stored_cwd,
             cols: params.cols,
             rows: params.rows,
             provider: params.provider,
@@ -741,7 +1067,7 @@ impl PtydService {
             let spawn_cfg = PtySpawnConfig {
                 program,
                 args,
-                cwd: params.cwd.map(PathBuf::from),
+                cwd: resolved_spawn_cwd,
                 env: params.env,
                 cols: record.cols,
                 rows: record.rows,
@@ -749,7 +1075,11 @@ impl PtydService {
                 max_ring_lines: self.config.max_ring_lines,
                 initial_scrollback: Vec::new(),
             };
-            match LivePtySession::spawn(canonical_id.clone(), &spawn_cfg) {
+            match LivePtySession::spawn_with_log_sink(
+                canonical_id.clone(),
+                &spawn_cfg,
+                Some(self.log_tx.clone()),
+            ) {
                 Ok(live) => {
                     self.live_ptys.insert(canonical_id.clone(), live);
                     self.spawn_configs.insert(canonical_id.clone(), spawn_cfg);
@@ -775,8 +1105,15 @@ impl PtydService {
             .boxes
             .get(&record.host_id)
             .map_or(LinkState::Connected, |b| b.link_state);
+        let (program, args) = if let Some(cfg) = self.spawn_configs.get(&record.session_id) {
+            (cfg.program.clone(), cfg.args.clone())
+        } else {
+            split_command_line(&record.command)
+        };
         if let Some(pty) = self.live_ptys.get(&record.session_id) {
             let metrics = pty.metrics()?;
+            let fg_proc = pty.foreground_process_name();
+            let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
             Ok(SessionView {
                 session: record,
                 live: metrics.alive,
@@ -785,8 +1122,11 @@ impl PtydService {
                 ring_bytes: metrics.ring_bytes,
                 ring_lines: metrics.ring_lines,
                 attached_viewers: metrics.attached_viewers,
+                agent_profile: profile.id().to_owned(),
+                agent_capabilities: profile.capabilities(),
             })
         } else {
+            let profile = detect_agent_profile(&program, &args, None);
             Ok(SessionView {
                 session: record,
                 live: false,
@@ -795,6 +1135,8 @@ impl PtydService {
                 ring_bytes: saved_scrollback_len,
                 ring_lines: 0,
                 attached_viewers: 0,
+                agent_profile: profile.id().to_owned(),
+                agent_capabilities: profile.capabilities(),
             })
         }
     }
@@ -858,7 +1200,12 @@ impl PtydService {
     }
 
     /// Resizes a live PTY session, updates cached spawn geometry, and persists `(cols, rows)`.
-    pub fn resize_session(&mut self, session_id: &str, cols: u16, rows: u16) -> Result<(), PtydError> {
+    pub fn resize_session(
+        &mut self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PtydError> {
         let sid = session_id.trim();
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -1105,9 +1452,12 @@ impl PtydService {
         {
             for sid in &stopped_live_ids {
                 if let Some(mut cfg) = self.spawn_configs.get(sid).cloned() {
-                    cfg.initial_scrollback =
-                        preserved_scrollbacks.remove(sid).unwrap_or_default();
-                    if let Ok(recovered) = LivePtySession::spawn(sid.clone(), &cfg) {
+                    cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
+                    if let Ok(recovered) = LivePtySession::spawn_with_log_sink(
+                        sid.clone(),
+                        &cfg,
+                        Some(self.log_tx.clone()),
+                    ) {
                         self.live_ptys.insert(sid.clone(), recovered);
                         continue;
                     }
@@ -1124,12 +1474,9 @@ impl PtydService {
         for (sid, handoff_path) in &handoff_paths {
             if let Some(base_cfg) = self.spawn_configs.get(sid).cloned() {
                 let mut next_cfg = base_cfg;
-                next_cfg.initial_scrollback =
-                    preserved_scrollbacks.remove(sid).unwrap_or_default();
+                next_cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
                 next_cfg.env.retain(|(k, _)| {
-                    k != "OWO_AUTH_PROVIDER"
-                        && k != "OWO_AUTH_PROFILE"
-                        && k != "OWO_HANDOFF_FILE"
+                    k != "OWO_AUTH_PROVIDER" && k != "OWO_AUTH_PROFILE" && k != "OWO_HANDOFF_FILE"
                 });
                 next_cfg
                     .env
@@ -1142,7 +1489,11 @@ impl PtydService {
                     handoff_path.display().to_string(),
                 ));
 
-                match LivePtySession::spawn(sid.clone(), &next_cfg) {
+                match LivePtySession::spawn_with_log_sink(
+                    sid.clone(),
+                    &next_cfg,
+                    Some(self.log_tx.clone()),
+                ) {
                     Ok(live) => {
                         let resume = build_handoff_resume_prompt(handoff_path, &target_profile);
                         let _ = live.write_input(resume.as_bytes());
@@ -1207,8 +1558,8 @@ impl PtydService {
             }
             "session_move" => {
                 let params: SessionMoveParams = parse_args(val, action)?;
-                let view = self
-                    .move_session_to_folder(&params.session_id, params.folder_id.as_deref())?;
+                let view =
+                    self.move_session_to_folder(&params.session_id, params.folder_id.as_deref())?;
                 to_map(&view)
             }
             "session_send" => {
@@ -1219,7 +1570,9 @@ impl PtydService {
             "session_resize" => {
                 let params: SessionResizeParams = parse_args(val, action)?;
                 self.resize_session(&params.session_id, params.cols, params.rows)?;
-                to_map(&json!({ "session_id": params.session_id, "cols": params.cols, "rows": params.rows }))
+                to_map(
+                    &json!({ "session_id": params.session_id, "cols": params.cols, "rows": params.rows }),
+                )
             }
             "session_scrollback" => {
                 let params: SessionScrollbackParams = parse_args(val, action)?;
@@ -1267,9 +1620,11 @@ impl PtydService {
             }
             "box_register" => {
                 let params: BoxRegisterParams = parse_args(val, action)?;
-                let snap =
-                    self.boxes
-                        .register_box(&params.host_id, params.transport, params.ssh_target)?;
+                let snap = self.boxes.register_box(
+                    &params.host_id,
+                    params.transport,
+                    params.ssh_target,
+                )?;
                 to_map(&snap)
             }
             "box_status" => {
@@ -1349,6 +1704,8 @@ impl PtydService {
                     "host_id": truncate_chars(&s.session.host_id, 24),
                     "live": s.live,
                     "link_state": s.link_state,
+                    "agent_profile": s.agent_profile,
+                    "agent_capabilities": s.agent_capabilities,
                 })
             })
             .collect();
@@ -1422,6 +1779,17 @@ fn mutation_event_topic(action: &str) -> Option<&'static str> {
     }
 }
 
+struct DaemonLoopCtx {
+    socket_path: PathBuf,
+    service: Arc<Mutex<PtydService>>,
+    log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
+    shutdown: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
+    halted: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    registrations: Arc<AtomicU64>,
+}
+
 /// Independent LaunchAgent daemon host connecting outbound-only to `owod.sock`, surviving
 /// `owod` and `OwO Mux` restarts without dropping active PTYs or scrollback.
 pub struct PtydDaemon {
@@ -1435,7 +1803,12 @@ pub struct PtydDaemon {
 
 impl PtydDaemon {
     /// Starts the background outbound `owod.sock` connection + reconnect loop owning `service`.
-    pub fn start(socket_path: PathBuf, service: PtydService) -> Result<Self, PtydError> {
+    pub fn start(socket_path: PathBuf, mut service: PtydService) -> Result<Self, PtydError> {
+        if !service.has_custom_workspace_resolver {
+            service.config.workspace_resolver =
+                Arc::new(OwodWorkspaceResolver::new(socket_path.clone()));
+        }
+        let log_rx = service.log_receiver();
         let service = Arc::new(Mutex::new(service));
         let shutdown = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
@@ -1450,18 +1823,20 @@ impl PtydDaemon {
         let err_clone = Arc::clone(&last_error);
         let regs_clone = Arc::clone(&registrations);
 
+        let ctx = DaemonLoopCtx {
+            socket_path,
+            service: svc_clone,
+            log_rx,
+            shutdown: stop_clone,
+            connected: conn_clone,
+            halted: halt_clone,
+            last_error: err_clone,
+            registrations: regs_clone,
+        };
         let worker = thread::Builder::new()
             .name("owo-ptyd-host".to_owned())
             .spawn(move || {
-                daemon_reconnect_loop(
-                    socket_path,
-                    svc_clone,
-                    stop_clone,
-                    conn_clone,
-                    halt_clone,
-                    err_clone,
-                    regs_clone,
-                );
+                daemon_reconnect_loop(ctx);
             })
             .map_err(|source| PtydError::Io {
                 context: "spawn owo-ptyd daemon thread".into(),
@@ -1518,15 +1893,17 @@ impl Drop for PtydDaemon {
     }
 }
 
-fn daemon_reconnect_loop(
-    socket_path: PathBuf,
-    service: Arc<Mutex<PtydService>>,
-    shutdown: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
-    halted: Arc<AtomicBool>,
-    last_error: Arc<Mutex<Option<String>>>,
-    registrations: Arc<AtomicU64>,
-) {
+fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
+    let DaemonLoopCtx {
+        socket_path,
+        service,
+        log_rx,
+        shutdown,
+        connected,
+        halted,
+        last_error,
+        registrations,
+    } = ctx;
     let mut machine = ReconnectMachine::new(
         BackoffConfig::default(),
         0x5054_5944_u64 ^ u64::from(std::process::id()),
@@ -1545,7 +1922,7 @@ fn daemon_reconnect_loop(
                 connected.store(true, Ordering::Release);
                 registrations.fetch_add(1, Ordering::AcqRel);
 
-                let drain_hint = serve_control_loop(&mut stream, &service, &shutdown);
+                let drain_hint = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
                 connected.store(false, Ordering::Release);
                 drop(stream);
 
@@ -1713,15 +2090,20 @@ fn connect_and_register(
 }
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`, and
-/// `hub.draining` frames from `owod` without ever touching or killing live PTYs on disconnect.
+/// `hub.draining` frames from `owod` without ever touching or killing live PTYs on disconnect,
+/// while draining queued edge-scrubbed `pty_in`/`pty_out` chunks as non-blocking `log.emit` frames.
 fn serve_control_loop(
     stream: &mut UnixStream,
     service: &Arc<Mutex<PtydService>>,
+    log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
     shutdown: &AtomicBool,
 ) -> Option<u64> {
     let raw_fd = stream.as_raw_fd();
     while !shutdown.load(Ordering::Acquire) {
-        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
+        if !drain_and_emit_pty_logs(stream, log_rx) {
+            return None;
+        }
+        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
             Ok(ready) if ready.readable || ready.hangup => {}
             Ok(_) => continue,
             Err(_) => return None,
@@ -1882,12 +2264,57 @@ fn handle_service_call(
     }
 }
 
+fn drain_and_emit_pty_logs(
+    stream: &mut UnixStream,
+    log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
+) -> bool {
+    const MAX_DRAIN_PER_TICK: usize = 64;
+    let mut batch = Vec::new();
+    if let Ok(rx) = log_rx.lock() {
+        for _ in 0..MAX_DRAIN_PER_TICK {
+            match rx.try_recv() {
+                Ok(chunk) => batch.push(chunk),
+                Err(_) => break,
+            }
+        }
+    }
+    for chunk in batch {
+        let mut params = Map::new();
+        params.insert("service".into(), Value::String(SERVICE_ID.to_owned()));
+        params.insert("session_id".into(), Value::String(chunk.session_id));
+        params.insert(
+            "kind".into(),
+            Value::String(chunk.direction.as_log_kind().to_owned()),
+        );
+        params.insert("level".into(), Value::String("info".to_owned()));
+        params.insert("message".into(), Value::String(chunk.message));
+        if write_frame(
+            stream,
+            &Envelope::Notify {
+                method: "log.emit".to_owned(),
+                seq: None,
+                ts_ms: None,
+                params,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) {
     let mut payload = Map::new();
     payload.insert("action".into(), Value::String(action.to_owned()));
     let mut params = Map::new();
     params.insert("topic".into(), Value::String(topic.to_owned()));
-    params.insert("source_service".into(), Value::String(SERVICE_ID.to_owned()));
+    params.insert(
+        "source_service".into(),
+        Value::String(SERVICE_ID.to_owned()),
+    );
     params.insert("payload".into(), Value::Object(payload));
     let _ = write_frame(
         stream,

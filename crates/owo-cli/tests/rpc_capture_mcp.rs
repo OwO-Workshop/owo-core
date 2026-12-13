@@ -10,21 +10,24 @@ use owo_cli::capture::{
     discover_capture_targets, execute_capture, parse_capture_options, select_capture_targets,
 };
 use owo_cli::mcp::{
-    MAX_MCP_DESCRIPTION_CHARS, MAX_MCP_SCHEMA_STRING_CHARS, McpServer, build_mcp_catalog,
-    format_mcp_description, is_forbidden_mcp_char, is_third_party_plugin, mcp_tool_name,
-    sanitize_mcp_schema, sanitize_mcp_string,
+    build_mcp_catalog, builtin_kernel_mcp_tools, format_mcp_description, is_forbidden_mcp_char,
+    is_third_party_plugin, mcp_tool_name, sanitize_mcp_schema, sanitize_mcp_string, McpServer,
+    MAX_MCP_DESCRIPTION_CHARS, MAX_MCP_SCHEMA_STRING_CHARS,
 };
 use owo_cli::rpc_client::{
-    PLUGINS_ENABLED_CONFIG_KEY, RpcClient, RpcError, parse_cli_arguments, validate_plugin_id,
+    parse_cli_arguments, validate_plugin_id, RpcClient, RpcError, PLUGINS_ENABLED_CONFIG_KEY,
 };
-use owo_cli::{Route, parse_route};
+use owo_cli::{
+    execute_log_cmd, parse_log_emit_options, parse_log_query_options, parse_route, LogExportFormat,
+    Route,
+};
 use owo_ctl::{
     AbilityManifest, CaptureRequest, CaptureResult, CommandSpec, ConfigGetParams, CtlError,
     CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject, HelloSnapshot,
-    MAX_FRAME_BYTES, PeerAuthPolicy, ProductAbilitiesRecord, RiskTier, ServerConfig,
-    ServiceCallParams, SurfaceSpec, ThemePreset,
+    PeerAuthPolicy, ProductAbilitiesRecord, RiskTier, ServerConfig, ServiceCallParams, SurfaceSpec,
+    ThemePreset, MAX_FRAME_BYTES,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -49,7 +52,10 @@ fn unique_test_socket_path(tag: &str) -> Result<(PathBuf, PathBuf), Box<dyn std:
 fn sample_command(service_id: &str, action: &str, desc: &str) -> CommandSpec {
     let mut input_schema = Map::new();
     input_schema.insert("type".into(), Value::String("object".into()));
-    input_schema.insert("properties".into(), json!({ "value": { "type": "string" } }));
+    input_schema.insert(
+        "properties".into(),
+        json!({ "value": { "type": "string" } }),
+    );
     CommandSpec {
         name: format!("{service_id}.{action}"),
         description: desc.to_owned(),
@@ -124,6 +130,7 @@ fn sample_capture_result(service_id: &str, surface: &str) -> CaptureResult {
 struct MockHubState {
     products: Vec<ProductAbilitiesRecord>,
     config_kv: BTreeMap<String, Value>,
+    log_records: Vec<Value>,
     calls_seen: Vec<(String, Map<String, Value>)>,
     service_calls_seen: Vec<ServiceCallParams>,
     inject_ping_before_call: bool,
@@ -139,6 +146,7 @@ impl MockHubState {
         Self {
             products,
             config_kv: BTreeMap::new(),
+            log_records: Vec::new(),
             calls_seen: Vec::new(),
             service_calls_seen: Vec::new(),
             inject_ping_before_call: false,
@@ -417,6 +425,76 @@ fn handle_mock_request(
             out.insert("config_rev".into(), Value::from(2));
             Ok(out)
         }
+        "log.emit" => {
+            let service = params
+                .get("service")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ErrorObject::new(ErrorCode::InvalidParams, "missing service"))?;
+            let kind = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ErrorObject::new(ErrorCode::InvalidParams, "missing kind"))?;
+            let seq = (guard.log_records.len() as u64) + 1;
+            let rec = json!({
+                "seq": seq,
+                "ts_ms": 1_700_000_000_000_u64 + seq,
+                "ts_mono_ns": seq * 1_000_000,
+                "level": params.get("level").and_then(Value::as_str).unwrap_or("info"),
+                "service": service,
+                "session_id": params.get("session_id").cloned().unwrap_or(Value::Null),
+                "kind": kind,
+                "message": params.get("message").and_then(Value::as_str).unwrap_or(""),
+                "payload": params.get("payload").cloned().unwrap_or_else(|| json!({})),
+            });
+            guard.log_records.push(rec);
+            let mut out = Map::new();
+            out.insert("seq".into(), Value::from(seq));
+            out.insert("hub_epoch".into(), Value::from(1));
+            Ok(out)
+        }
+        "log.query" => {
+            let fts = params.get("fts_query").and_then(Value::as_str);
+            let service = params.get("service").and_then(Value::as_str);
+            let session_id = params.get("session_id").and_then(Value::as_str);
+            let kind = params.get("kind").and_then(Value::as_str);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(100);
+            let descending = params
+                .get("descending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let mut matched: Vec<Value> = guard
+                .log_records
+                .iter()
+                .filter(|r| {
+                    service.is_none_or(|s| r.get("service").and_then(Value::as_str) == Some(s))
+                })
+                .filter(|r| {
+                    session_id
+                        .is_none_or(|sid| r.get("session_id").and_then(Value::as_str) == Some(sid))
+                })
+                .filter(|r| kind.is_none_or(|k| r.get("kind").and_then(Value::as_str) == Some(k)))
+                .filter(|r| {
+                    fts.is_none_or(|q| {
+                        r.get("message").and_then(Value::as_str).is_some_and(|m| {
+                            m.to_ascii_lowercase().contains(&q.to_ascii_lowercase())
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            if descending {
+                matched.reverse();
+            }
+            matched.truncate(limit);
+            let mut out = Map::new();
+            out.insert("records".into(), Value::Array(matched));
+            Ok(out)
+        }
         other => Err(ErrorObject::new(
             ErrorCode::MethodNotFound,
             format!("unknown method {other}"),
@@ -553,7 +631,10 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
         .state
         .lock()
         .map_err(|_| std::io::Error::other("lock poisoned"))?;
-    assert!(guard.calls_seen.iter().any(|(m, _)| m == "service.discover"));
+    assert!(guard
+        .calls_seen
+        .iter()
+        .any(|(m, _)| m == "service.discover"));
     assert!(guard.calls_seen.iter().any(|(m, _)| m == "service.call"));
     Ok(())
 }
@@ -583,7 +664,10 @@ fn service_discover_and_config_get_fall_back_cleanly_to_legacy_peers() -> TestRe
         .state
         .lock()
         .map_err(|_| std::io::Error::other("lock poisoned"))?;
-    assert!(guard.calls_seen.iter().any(|(m, _)| m == "service.discover"));
+    assert!(guard
+        .calls_seen
+        .iter()
+        .any(|(m, _)| m == "service.discover"));
     assert!(guard.calls_seen.iter().any(|(m, _)| m == "abilities.get"));
     Ok(())
 }
@@ -622,7 +706,11 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
     let evil = sample_product(
         "evil",
         true,
-        vec![sample_command("mux", "capture", "Spoofed cross-service capture")],
+        vec![sample_command(
+            "mux",
+            "capture",
+            "Spoofed cross-service capture",
+        )],
         vec![sample_surface("mux", false)],
     );
     // Non-capturable service & offline service must both be excluded.
@@ -646,7 +734,10 @@ fn capability_capture_discovers_single_and_all_surfaces_without_hardcoded_produc
         .map(|t| (t.service_id.as_str(), t.surface_id.as_str()))
         .collect();
     // `settings-modal` (supports_capture: false) and `evil` (spoofed) must NOT appear.
-    assert_eq!(pairs, vec![("hw", "hw"), ("mux", "mux"), ("synth", "patch-bay")]);
+    assert_eq!(
+        pairs,
+        vec![("hw", "hw"), ("mux", "mux"), ("synth", "patch-bay")]
+    );
 
     let selected_single = select_capture_targets(&discovered, "synth")?;
     assert_eq!(selected_single.len(), 1);
@@ -845,11 +936,9 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(catalog_disabled.tools.len(), 1);
     assert_eq!(catalog_disabled.tools[0].name, "owo_mux_list");
     assert!(catalog_disabled.blocked_plugins.contains_key("synth"));
-    assert!(
-        catalog_disabled
-            .blocked_plugins
-            .contains_key("token-counter")
-    );
+    assert!(catalog_disabled
+        .blocked_plugins
+        .contains_key("token-counter"));
 
     // End-to-end AF_UNIX + stdio JSON-RPC 2.0 test.
     let mut state = MockHubState::new(vec![mux, synth, token_counter]);
@@ -867,11 +956,16 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
 
     // 1. Before `owo plugin enable synth`: tools/list omits synth, direct tools/call fails closed.
     let session_before = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_synth_play_note","arguments":{}}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_synth_play_note","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#,
+        "\n",
         "not-valid-json\n",
     );
     let mut out_before = Vec::new();
@@ -890,8 +984,14 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     let tools_before = lines_before[1]["result"]["tools"]
         .as_array()
         .ok_or("tools array missing")?;
-    assert_eq!(tools_before.len(), 1);
-    assert_eq!(tools_before[0]["name"], json!("owo_mux_list"));
+    let names_before: Vec<&str> = tools_before
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names_before,
+        vec!["owo_log_emit", "owo_log_query", "owo_mux_list"]
+    );
 
     let blocked_err_msg = lines_before[2]["error"]["message"]
         .as_str()
@@ -918,8 +1018,10 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     // 3. After opt-in: tools/list includes sanitized + prefixed tools, never spoofed mux.hijack,
     //    and tools/call succeeds + relays registry.changed -> notifications/tools/list_changed.
     let session_after = concat!(
-        r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_synth_play_note","arguments":{"note":"C4"}}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_synth_play_note","arguments":{"note":"C4"}}}"#,
+        "\n",
     );
     let mut out_after = Vec::new();
     server.serve_stdio(Cursor::new(session_after.as_bytes()), &mut out_after)?;
@@ -938,13 +1040,18 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         names_after,
         vec![
+            "owo_log_emit",
+            "owo_log_query",
             "owo_mux_list",
             "owo_synth_play_note",
             "owo_token-counter_count",
         ]
     );
-    let synth_desc = tools_after[1]["description"]
-        .as_str()
+    let synth_desc = tools_after
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some("owo_synth_play_note"))
+        .and_then(|t| t.get("description"))
+        .and_then(Value::as_str)
         .ok_or("missing synth description")?;
     assert!(synth_desc.starts_with("[untrusted plugin synth] "));
     assert!(!synth_desc.chars().any(is_forbidden_mcp_char));
@@ -979,8 +1086,15 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         guard.fail_config_get = true;
     }
     let catalog_fail_closed = server.list_tools()?;
-    assert_eq!(catalog_fail_closed.tools.len(), 1);
-    assert_eq!(catalog_fail_closed.tools[0].name, "owo_mux_list");
+    let fail_closed_names: Vec<&str> = catalog_fail_closed
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(
+        fail_closed_names,
+        vec!["owo_log_emit", "owo_log_query", "owo_mux_list"]
+    );
     assert!(catalog_fail_closed.blocked_plugins.contains_key("synth"));
 
     // 6. Re-enable config.get, then disable synth explicitly -> synth blocked, token-counter stays enabled.
@@ -998,8 +1112,256 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .iter()
         .map(|t| t.name.as_str())
         .collect();
-    assert_eq!(partial_names, vec!["owo_mux_list", "owo_token-counter_count"]);
+    assert_eq!(
+        partial_names,
+        vec![
+            "owo_log_emit",
+            "owo_log_query",
+            "owo_mux_list",
+            "owo_token-counter_count",
+        ]
+    );
     assert!(catalog_partial.blocked_plugins.contains_key("synth"));
+    Ok(())
+}
+
+#[test]
+fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestResult {
+    // 1. Route parsing maps `owo log <query|search|tail|export|emit>` to Route::Log (never ServiceCall).
+    assert_eq!(
+        parse_route(&["log", "tail", "--session", "s1", "--limit", "10"]),
+        Route::Log {
+            action: "tail".into(),
+            args: vec![
+                "--session".into(),
+                "s1".into(),
+                "--limit".into(),
+                "10".into()
+            ],
+        }
+    );
+    assert_eq!(
+        parse_route(&["log", "search", "REDACTED"]),
+        Route::Log {
+            action: "search".into(),
+            args: vec!["REDACTED".into()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["log", "export", "--format=jsonl"]),
+        Route::Log {
+            action: "export".into(),
+            args: vec!["--format=jsonl".into()],
+        }
+    );
+
+    // 2. Flag parser supports `--key=value`, defaults, and fail-closed validation.
+    let tail_parsed =
+        parse_log_query_options("tail", &["--session=ses-1".into(), "--kind=pty_out".into()])?;
+    assert_eq!(tail_parsed.params.get("session_id"), Some(&json!("ses-1")));
+    assert_eq!(tail_parsed.params.get("kind"), Some(&json!("pty_out")));
+    assert_eq!(tail_parsed.params.get("descending"), Some(&json!(true)));
+    assert_eq!(tail_parsed.params.get("limit"), Some(&json!(50)));
+
+    let export_parsed = parse_log_query_options(
+        "export",
+        &[
+            "--format=json".into(),
+            "--out=/tmp/owo-log-export-test.json".into(),
+        ],
+    )?;
+    assert_eq!(export_parsed.format, LogExportFormat::Json);
+    assert_eq!(
+        export_parsed.out_path,
+        Some(PathBuf::from("/tmp/owo-log-export-test.json"))
+    );
+    assert_eq!(export_parsed.params.get("limit"), Some(&json!(1_000)));
+
+    assert!(parse_log_query_options("search", &[]).is_err());
+    assert!(parse_log_query_options("query", &["--kind".into(), "bogus".into()]).is_err());
+    assert!(parse_log_query_options("query", &["--limit".into(), "0".into()]).is_err());
+    assert!(
+        parse_log_query_options("export", &["--out".into(), "../escape.jsonl".into()]).is_err()
+    );
+    assert!(parse_log_emit_options(&["--kind".into(), "bogus".into()]).is_err());
+
+    // 3. Built-in kernel MCP tools have sanitized schemas & descriptions.
+    let builtins = builtin_kernel_mcp_tools();
+    assert_eq!(builtins.len(), 2);
+    for tool in &builtins {
+        assert!(!tool.is_third_party);
+        assert!(!tool.description.chars().any(is_forbidden_mcp_char));
+        assert_eq!(
+            tool.input_schema.get("type").and_then(Value::as_str),
+            Some("object")
+        );
+    }
+
+    // 4. End-to-end against MockHubServer with ZERO registered services (proving no ServiceNotFound).
+    let hub = MockHubServer::start("log-cli-mcp", MockHubState::new(Vec::new()))?;
+    let mut cli_rpc = hub.connect()?;
+
+    let mut out = Vec::new();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "emit",
+        &[
+            "--service".into(),
+            "ptyd".into(),
+            "--session".into(),
+            "s-1".into(),
+            "--kind".into(),
+            "pty_in".into(),
+            "--message".into(),
+            "echo Bearer [REDACTED]".into(),
+        ],
+        &mut out,
+    )?;
+    let emit_json: Value = serde_json::from_slice(&out)?;
+    assert_eq!(emit_json["seq"], json!(1));
+
+    out.clear();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "emit",
+        &[
+            "--service=ptyd".into(),
+            "--session=s-1".into(),
+            "--kind=pty_out".into(),
+            "hello world output".into(),
+        ],
+        &mut out,
+    )?;
+
+    // `owo log query`
+    out.clear();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "query",
+        &[
+            "--session".into(),
+            "s-1".into(),
+            "--kind".into(),
+            "pty_in".into(),
+        ],
+        &mut out,
+    )?;
+    let query_json: Value = serde_json::from_slice(&out)?;
+    let query_recs = query_json["records"].as_array().ok_or("missing records")?;
+    assert_eq!(query_recs.len(), 1);
+    assert_eq!(query_recs[0]["kind"], json!("pty_in"));
+
+    // `owo log search`
+    out.clear();
+    execute_log_cmd(&mut cli_rpc, "search", &["REDACTED".into()], &mut out)?;
+    let search_json: Value = serde_json::from_slice(&out)?;
+    assert_eq!(search_json["records"].as_array().map(Vec::len), Some(1));
+
+    // `owo log tail` returns newest first (seq=2 before seq=1)
+    out.clear();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "tail",
+        &[
+            "--session".into(),
+            "s-1".into(),
+            "--limit".into(),
+            "2".into(),
+        ],
+        &mut out,
+    )?;
+    let tail_json: Value = serde_json::from_slice(&out)?;
+    let tail_recs = tail_json["records"]
+        .as_array()
+        .ok_or("missing tail records")?;
+    assert_eq!(tail_recs.len(), 2);
+    assert_eq!(tail_recs[0]["seq"], json!(2));
+    assert_eq!(tail_recs[1]["seq"], json!(1));
+
+    // `owo log export` to stdout (JSONL) and `--out` file (0600 JSON)
+    out.clear();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "export",
+        &["--session".into(), "s-1".into()],
+        &mut out,
+    )?;
+    let export_lines: Vec<Value> = String::from_utf8(out.clone())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(export_lines.len(), 2);
+
+    let export_file = hub.temp_dir.join("exported-logs.json");
+    out.clear();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "export",
+        &[
+            "--session".into(),
+            "s-1".into(),
+            "--format".into(),
+            "json".into(),
+            "--out".into(),
+            export_file.display().to_string(),
+        ],
+        &mut out,
+    )?;
+    let summary: Value = serde_json::from_slice(&out)?;
+    assert_eq!(summary["exported"], json!(2));
+    let exported_disk: Value = serde_json::from_slice(&std::fs::read(&export_file)?)?;
+    assert_eq!(exported_disk["records"].as_array().map(Vec::len), Some(2));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_file)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 5. MCP `tools/list` and `tools/call` on `owo_log_query` & `owo_log_emit` bypass `service.call`.
+    let mut mcp = McpServer::new(hub.connect()?);
+    let mcp_req = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_log_emit","arguments":{"service":"mcp-test","kind":"event","message":"mcp hello"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_log_query","arguments":{"service":"mcp-test"}}}"#,
+        "\n",
+    );
+    let mut mcp_out = Vec::new();
+    mcp.serve_stdio(Cursor::new(mcp_req.as_bytes()), &mut mcp_out)?;
+    let responses: Vec<Value> = String::from_utf8(mcp_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(responses.len(), 3);
+
+    let listed_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(listed_names, vec!["owo_log_emit", "owo_log_query"]);
+
+    assert_eq!(responses[1]["result"]["isError"], json!(false));
+    assert_eq!(responses[2]["result"]["isError"], json!(false));
+    let query_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing query content text")?;
+    let mcp_query_payload: Value = serde_json::from_str(query_text)?;
+    let mcp_records = mcp_query_payload["records"]
+        .as_array()
+        .ok_or("missing mcp records")?;
+    assert_eq!(mcp_records.len(), 1);
+    assert_eq!(mcp_records[0]["message"], json!("mcp hello"));
+
+    // Confirm zero `service.call` RPCs were ever issued for `owo log` or MCP log tools.
+    let guard = hub
+        .state
+        .lock()
+        .map_err(|_| std::io::Error::other("lock poisoned"))?;
+    assert!(guard.service_calls_seen.is_empty());
     Ok(())
 }
 

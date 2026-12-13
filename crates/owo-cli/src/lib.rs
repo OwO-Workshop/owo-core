@@ -83,6 +83,10 @@ pub enum Route {
         target: String,
         args: Vec<String>,
     },
+    Log {
+        action: String,
+        args: Vec<String>,
+    },
     Plugin {
         action: String,
         plugin_id: Option<String>,
@@ -107,6 +111,14 @@ pub fn parse_route(args: &[&str]) -> Route {
         },
         ["capture", target, rest @ ..] => Route::Capture {
             target: (*target).to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        ["log"] => Route::Log {
+            action: String::new(),
+            args: Vec::new(),
+        },
+        ["log", action, rest @ ..] => Route::Log {
+            action: (*action).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
         ["plugin"] => Route::Plugin {
@@ -191,6 +203,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
             "unknown or incomplete command '{cmd}' (expected 'owo <service> <action>' or 'owo --help')"
         ))),
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
+        Route::Log { action, args } => run_log_cmd(&action, &args, &mut stdout),
         Route::Plugin {
             action,
             plugin_id,
@@ -214,6 +227,8 @@ Usage:
   owo --version                         Show CLI and owo-ctl protocol version
   owo <service> <action> [args...]      Discover and invoke a service action via owod.sock
   owo capture <service|surface|all>     Capture one or all advertised *.capture surfaces
+  owo log <query|search|tail|export|emit> [options]
+                                        Query, search, tail, export, or emit owo-log.db records via owod.sock
   owo plugin enable <id>                Opt in a third-party plugin for owo mcp
   owo plugin disable <id>               Disable a third-party plugin for owo mcp
   owo plugin list                       List discovered third-party plugins and opt-in state
@@ -229,6 +244,492 @@ Usage:
   owo replay [--input <jsonl|->] [--until-seq <seq>] [--limit <n>]
                                         Deterministically reduce recorded wire/log events
   owo bridge-stdio [options]            Run signed stdio peer-OwO bridge (`ssh <host> owo bridge-stdio`)";
+
+/// Output encoding for `owo log export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogExportFormat {
+    Jsonl,
+    Json,
+}
+
+const VALID_LOG_KINDS: &[&str] = &["pty_in", "pty_out", "state", "rpc", "event", "error"];
+const VALID_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error", "off"];
+
+fn validate_log_kind(raw: &str) -> Result<String, RpcError> {
+    if VALID_LOG_KINDS.contains(&raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(RpcError::InvalidArgument(format!(
+            "invalid log kind '{raw}' (expected one of: {})",
+            VALID_LOG_KINDS.join(", ")
+        )))
+    }
+}
+
+fn validate_log_level(raw: &str) -> Result<String, RpcError> {
+    let lower = raw.to_ascii_lowercase();
+    if VALID_LOG_LEVELS.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(RpcError::InvalidArgument(format!(
+            "invalid log level '{raw}' (expected one of: {})",
+            VALID_LOG_LEVELS.join(", ")
+        )))
+    }
+}
+
+fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, RpcError> {
+    val.parse::<u64>().map_err(|_| {
+        RpcError::InvalidArgument(format!(
+            "flag '{flag}' expects an unsigned integer, got '{val}'"
+        ))
+    })
+}
+
+fn parse_limit_flag(flag: &str, val: &str) -> Result<usize, RpcError> {
+    let parsed = val.parse::<usize>().map_err(|_| {
+        RpcError::InvalidArgument(format!(
+            "flag '{flag}' expects a positive integer, got '{val}'"
+        ))
+    })?;
+    if parsed == 0 || parsed > 1_000 {
+        return Err(RpcError::InvalidArgument(format!(
+            "flag '{flag}' must be in 1..=1000, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn expand_eq_flags(args: &[String]) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.starts_with("--") {
+            if let Some((flag, val)) = arg.split_once('=') {
+                expanded.push(flag.to_owned());
+                expanded.push(val.to_owned());
+                continue;
+            }
+        }
+        expanded.push(arg.clone());
+    }
+    expanded
+}
+
+/// Parsed CLI flags for `owo log <query|search|tail|export>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLogQuery {
+    pub params: Map<String, Value>,
+    pub format: LogExportFormat,
+    pub out_path: Option<PathBuf>,
+}
+
+/// Parses `owo log <query|search|tail|export>` flags into `owod` `LogQueryFilter` JSON params
+/// plus optional export format and `--out` destination path.
+pub fn parse_log_query_options(action: &str, args: &[String]) -> Result<ParsedLogQuery, RpcError> {
+    let args = expand_eq_flags(args);
+    let mut params = Map::new();
+    let mut format = LogExportFormat::Jsonl;
+    let mut out_path: Option<PathBuf> = None;
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--json" => {
+                let raw = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--json requires a JSON object argument".to_owned())
+                })?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                    RpcError::InvalidArgument(format!("invalid JSON passed to --json: {err}"))
+                })?;
+                let Value::Object(obj) = parsed else {
+                    return Err(RpcError::InvalidArgument(
+                        "--json payload must be a JSON object".to_owned(),
+                    ));
+                };
+                for (k, v) in obj {
+                    params.insert(k, v);
+                }
+                idx += 2;
+            }
+            "--fts" | "--fts-query" | "--query" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a search query value"))
+                })?;
+                params.insert("fts_query".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--service" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--service requires a service name".to_owned())
+                })?;
+                params.insert("service".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--session" | "--session-id" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a session_id value"))
+                })?;
+                params.insert("session_id".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--op-id" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--op-id requires an operation id".to_owned())
+                })?;
+                params.insert("op_id".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--kind" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--kind requires a log kind".to_owned())
+                })?;
+                params.insert("kind".into(), Value::String(validate_log_kind(val)?));
+                idx += 2;
+            }
+            "--min-level" | "--level" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a log level"))
+                })?;
+                params.insert("min_level".into(), Value::String(validate_log_level(val)?));
+                idx += 2;
+            }
+            "--since-ts-ms" | "--since" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a millisecond timestamp"))
+                })?;
+                params.insert("since_ts_ms".into(), Value::from(parse_u64_flag(arg, val)?));
+                idx += 2;
+            }
+            "--until-ts-ms" | "--until" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a millisecond timestamp"))
+                })?;
+                params.insert("until_ts_ms".into(), Value::from(parse_u64_flag(arg, val)?));
+                idx += 2;
+            }
+            "--since-seq" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--since-seq requires a sequence number".to_owned())
+                })?;
+                params.insert("since_seq".into(), Value::from(parse_u64_flag(arg, val)?));
+                idx += 2;
+            }
+            "--limit" | "-n" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires an integer limit"))
+                })?;
+                params.insert("limit".into(), Value::from(parse_limit_flag(arg, val)?));
+                idx += 2;
+            }
+            "--descending" | "--desc" => {
+                params.insert("descending".into(), Value::Bool(true));
+                idx += 1;
+            }
+            "--ascending" | "--asc" => {
+                params.insert("descending".into(), Value::Bool(false));
+                idx += 1;
+            }
+            "--format" if action == "export" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--format requires 'jsonl' or 'json'".to_owned())
+                })?;
+                format = match val.as_str() {
+                    "jsonl" => LogExportFormat::Jsonl,
+                    "json" => LogExportFormat::Json,
+                    other => {
+                        return Err(RpcError::InvalidArgument(format!(
+                            "unsupported export format '{other}' (expected 'jsonl' or 'json')"
+                        )));
+                    }
+                };
+                idx += 2;
+            }
+            "--out" if action == "export" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--out requires a destination file path".to_owned())
+                })?;
+                let path = PathBuf::from(val);
+                reject_traversal(&path, "--out")?;
+                out_path = Some(path);
+                idx += 2;
+            }
+            other
+                if !other.starts_with('-')
+                    && action == "search"
+                    && !params.contains_key("fts_query") =>
+            {
+                params.insert("fts_query".into(), Value::String(other.to_owned()));
+                idx += 1;
+            }
+            other => {
+                return Err(RpcError::InvalidArgument(format!(
+                    "unexpected argument '{other}' for 'owo log {action}'"
+                )));
+            }
+        }
+    }
+
+    match action {
+        "tail" => {
+            params
+                .entry("descending".to_owned())
+                .or_insert(Value::Bool(true));
+            params
+                .entry("limit".to_owned())
+                .or_insert(Value::from(50_u64));
+        }
+        "export" => {
+            params
+                .entry("limit".to_owned())
+                .or_insert(Value::from(1_000_u64));
+        }
+        "search" if !params.contains_key("fts_query") => {
+            return Err(RpcError::InvalidArgument(
+                "usage: owo log search <fts_query> [--session <id>] [--service <svc>] [--kind <kind>] [--limit <n>]"
+                    .to_owned(),
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(ParsedLogQuery {
+        params,
+        format,
+        out_path,
+    })
+}
+
+/// Parses `owo log emit` flags into `owod` `LogEmitInput` JSON params.
+pub fn parse_log_emit_options(args: &[String]) -> Result<Map<String, Value>, RpcError> {
+    let args = expand_eq_flags(args);
+    let mut params = Map::new();
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--json" => {
+                let raw = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--json requires a JSON object argument".to_owned())
+                })?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                    RpcError::InvalidArgument(format!("invalid JSON passed to --json: {err}"))
+                })?;
+                let Value::Object(obj) = parsed else {
+                    return Err(RpcError::InvalidArgument(
+                        "--json payload must be a JSON object".to_owned(),
+                    ));
+                };
+                for (k, v) in obj {
+                    params.insert(k, v);
+                }
+                idx += 2;
+            }
+            "--service" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--service requires a service name".to_owned())
+                })?;
+                params.insert("service".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--kind" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--kind requires a log kind".to_owned())
+                })?;
+                params.insert("kind".into(), Value::String(validate_log_kind(val)?));
+                idx += 2;
+            }
+            "--message" | "-m" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a message string"))
+                })?;
+                params.insert("message".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--session" | "--session-id" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument(format!("{arg} requires a session_id value"))
+                })?;
+                params.insert("session_id".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--op-id" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--op-id requires an operation id".to_owned())
+                })?;
+                params.insert("op_id".into(), Value::String(val.clone()));
+                idx += 2;
+            }
+            "--level" => {
+                let val = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--level requires a log level".to_owned())
+                })?;
+                params.insert("level".into(), Value::String(validate_log_level(val)?));
+                idx += 2;
+            }
+            "--payload" => {
+                let raw = args.get(idx + 1).ok_or_else(|| {
+                    RpcError::InvalidArgument("--payload requires a JSON value".to_owned())
+                })?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                    RpcError::InvalidArgument(format!("invalid JSON passed to --payload: {err}"))
+                })?;
+                params.insert("payload".into(), parsed);
+                idx += 2;
+            }
+            other if !other.starts_with('-') && !params.contains_key("message") => {
+                params.insert("message".into(), Value::String(other.to_owned()));
+                idx += 1;
+            }
+            other => {
+                return Err(RpcError::InvalidArgument(format!(
+                    "unexpected argument '{other}' for 'owo log emit'"
+                )));
+            }
+        }
+    }
+
+    params
+        .entry("service".to_owned())
+        .or_insert_with(|| Value::String("cli".to_owned()));
+    params
+        .entry("kind".to_owned())
+        .or_insert_with(|| Value::String("event".to_owned()));
+
+    Ok(params)
+}
+
+/// Executes `owo log <query|search|tail|export|emit>` against an already-connected `owod.sock`
+/// [`RpcClient`] (zero `rusqlite`).
+pub fn execute_log_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    match action {
+        "query" | "search" | "tail" => {
+            let parsed = parse_log_query_options(action, args)?;
+            let result = rpc.log_query(parsed.params)?;
+            write_pretty_json(stdout, &Value::Object(result))?;
+            Ok(())
+        }
+        "export" => {
+            let parsed = parse_log_query_options(action, args)?;
+            let result = rpc.log_query(parsed.params)?;
+            let records = result
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let rendered = match parsed.format {
+                LogExportFormat::Jsonl => {
+                    let mut buf = String::new();
+                    for rec in &records {
+                        let line = serde_json::to_string(rec).map_err(|err| {
+                            RpcError::Protocol(format!("serialize log export line: {err}"))
+                        })?;
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                    buf
+                }
+                LogExportFormat::Json => {
+                    let mut pretty =
+                        serde_json::to_string_pretty(&Value::Object(result)).map_err(|err| {
+                            RpcError::Protocol(format!("serialize log export JSON: {err}"))
+                        })?;
+                    pretty.push('\n');
+                    pretty
+                }
+            };
+            if let Some(dest) = parsed.out_path {
+                write_export_file_atomic_0600(&dest, rendered.as_bytes())?;
+                write_pretty_json(
+                    stdout,
+                    &json!({
+                        "exported": records.len(),
+                        "format": match parsed.format {
+                            LogExportFormat::Jsonl => "jsonl",
+                            LogExportFormat::Json => "json",
+                        },
+                        "out": dest.display().to_string(),
+                    }),
+                )?;
+            } else {
+                stdout
+                    .write_all(rendered.as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .map_err(|source| io_err("write log export output", source))?;
+            }
+            Ok(())
+        }
+        "emit" => {
+            let params = parse_log_emit_options(args)?;
+            let result = rpc.log_emit(params)?;
+            write_pretty_json(stdout, &Value::Object(result))?;
+            Ok(())
+        }
+        "" => Err(RpcError::InvalidArgument(
+            "usage: owo log <query|search|tail|export|emit> [options]".to_owned(),
+        )),
+        other => Err(RpcError::InvalidArgument(format!(
+            "unknown log subcommand '{other}' (expected query, search, tail, export, or emit)"
+        ))),
+    }
+}
+
+fn run_log_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
+    // Validate CLI syntax before dialing `owod.sock` so bad flags fail fast offline.
+    match action {
+        "query" | "search" | "tail" | "export" => {
+            let _ = parse_log_query_options(action, args)?;
+        }
+        "emit" => {
+            let _ = parse_log_emit_options(args)?;
+        }
+        "" => {
+            return Err(RpcError::InvalidArgument(
+                "usage: owo log <query|search|tail|export|emit> [options]".to_owned(),
+            ));
+        }
+        other => {
+            return Err(RpcError::InvalidArgument(format!(
+                "unknown log subcommand '{other}' (expected query, search, tail, export, or emit)"
+            )));
+        }
+    }
+    let mut rpc = RpcClient::connect_default()?;
+    execute_log_cmd(&mut rpc, action, args, stdout)
+}
+
+fn write_export_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RpcError> {
+    reject_traversal(dest, "--out")?;
+    let _ = check_not_symlink(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_external_dir(parent)?;
+    let tmp = unique_tmp_path(dest, "logexport");
+    let mut guard = TempPathGuard::file(tmp.clone());
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|source| io_err(format!("create temp export '{}'", tmp.display()), source))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|source| io_err(format!("write temp export '{}'", tmp.display()), source))?;
+    }
+    fs::rename(&tmp, dest)
+        .map_err(|source| io_err(format!("rename export to '{}'", dest.display()), source))?;
+    guard.disarm();
+    let _ = fsync_dir(parent);
+    Ok(())
+}
 
 fn run_capture_cmd<W: Write>(
     target: &str,

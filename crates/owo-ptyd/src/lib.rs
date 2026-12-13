@@ -9,35 +9,47 @@
 //!   remote pull (`ssh -O check` ControlMaster probe + `(host_id, sha256)` cache), and
 //!   Tier 1/2/3 auth handoff hooks.
 
+pub mod agent_profile;
 pub mod db;
 pub mod multibox;
 pub mod pty;
 pub mod ring;
 pub mod service;
 
+pub use agent_profile::{
+    builtin_agent_profiles, detect_agent_profile, probe_foreground_process_name, profile_by_id,
+    split_command_line, AgentCapabilities, AgentProfile, AgyProfile, ArtifactStorageKind,
+    ClaudeProfile, CodexProfile, GenericShellProfile, GrokProfile, KimiProfile,
+};
+
 pub use db::{
-    CachedArtifactRecord, DB_VERSIONS_FILENAME, DbError, DbVersionRecord, FolderDeleteReport,
-    FolderRecord, Migration, MigrationOutcome, NewSessionRecord, PTYD_DB_FILENAME,
-    PTYD_DB_SCHEMA_VERSION, PtydStore, RecoveryReport, SessionRecord, apply_migrations,
-    default_ptyd_data_dir, lkg_path, pre_migration_backup_path, ptyd_db_migrations,
-    read_pragma_user_version, read_sqlite_header_user_version, recover_from_lkg,
-    restore_pre_migration_backup, write_lkg_checkpoint,
+    apply_migrations, default_ptyd_data_dir, lkg_path, pre_migration_backup_path,
+    ptyd_db_migrations, read_pragma_user_version, read_sqlite_header_user_version,
+    recover_from_lkg, restore_pre_migration_backup, write_lkg_checkpoint, CachedArtifactRecord,
+    DbError, DbVersionRecord, FolderDeleteReport, FolderRecord, Migration, MigrationOutcome,
+    NewSessionRecord, PtydStore, RecoveryReport, SessionRecord, DB_VERSIONS_FILENAME,
+    PTYD_DB_FILENAME, PTYD_DB_SCHEMA_VERSION,
 };
 pub use multibox::{
-    ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport, AuthRotationHook, AuthSwitchTier,
-    BoxLinkSnapshot, BoxLinkTracker, CommandOutput, CommandRunner, LinkState,
-    MAX_ARTIFACT_PULL_BYTES, MultiBoxError, NoopAuthRotationHook, OFFLINE_FAILURE_THRESHOLD,
-    SystemCommandRunner, TransportKind, WAKE_GRACE_WINDOW_MS, build_handoff_resume_prompt,
-    build_handoff_write_prompt, build_ssh_control_check_args, build_ssh_session_args,
-    build_ssm_session_args, prepare_handoff_markdown_path, sha256_bytes, validate_auth_label,
-    validate_ssh_target,
+    build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
+    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path, sha256_bytes,
+    validate_auth_label, validate_ssh_target, ArtifactPullOutcome, ArtifactPuller,
+    AuthHandoffReport, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
+    CommandOutput, CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook,
+    SystemCommandRunner, TransportKind, MAX_ARTIFACT_PULL_BYTES, OFFLINE_FAILURE_THRESHOLD,
+    WAKE_GRACE_WINDOW_MS,
 };
-pub use pty::{LivePtySession, PtyError, PtyMetrics, PtySpawnConfig};
+pub use pty::{
+    LivePtySession, PtyError, PtyLogChunk, PtyLogDirection, PtyMetrics, PtySpawnConfig,
+    DEFAULT_PTY_LOG_QUEUE_CAPACITY, MAX_PTY_LOG_CHUNK_BYTES,
+};
 pub use ring::{
-    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, ScrollbackRing, count_logical_lines,
-    redact_log_chunk, tail_lines_slice,
+    count_logical_lines, redact_log_chunk, tail_lines_slice, ScrollbackRing,
+    DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
 pub use service::{
-    CreateSessionParams, MAX_RPC_SCROLLBACK_BYTES, PTY_STREAM_PURPOSE_PREFIX, PtydConfig,
-    PtydDaemon, PtydError, PtydService, SERVICE_ID, SessionView, build_ability_manifest,
+    build_ability_manifest, parse_workspace_uri, CreateSessionParams, MapWorkspaceResolver,
+    OwodWorkspaceResolver, PtydConfig, PtydDaemon, PtydError, PtydService, SessionView,
+    UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri, MAX_RPC_SCROLLBACK_BYTES,
+    PTY_STREAM_PURPOSE_PREFIX, SERVICE_ID,
 };

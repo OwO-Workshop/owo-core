@@ -17,12 +17,21 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use owo_ctl::{ErrorCode, PollInterest, set_fd_cloexec, set_nosigpipe, wait_ready};
+use owo_ctl::{set_fd_cloexec, set_nosigpipe, wait_ready, ErrorCode, PollInterest};
 
-use crate::ring::{DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES, ScrollbackRing};
+use crate::agent_profile::probe_foreground_process_name;
+use crate::ring::{
+    redact_log_chunk, ScrollbackRing, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
+};
 
 /// Bounded per-viewer outbound chunk queue so a stalled viewer never blocks PTY output.
 const VIEWER_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded `pty_in`/`pty_out` log capture queue capacity (`try_send`, never blocks PTY I/O).
+pub const DEFAULT_PTY_LOG_QUEUE_CAPACITY: usize = 256;
+
+/// Hard byte cap per emitted `pty_in`/`pty_out` log chunk message so `log.emit` frames stay small.
+pub const MAX_PTY_LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// PTY master read buffer size (`16 KiB`).
 const PTY_READ_BUF_BYTES: usize = 16 * 1024;
@@ -113,7 +122,33 @@ impl Default for PtySpawnConfig {
     }
 }
 
-/// Snapshot of live PTY metrics (scrollback bounds & attached viewers).
+/// Direction of captured PTY I/O mapped to `owod` `log.emit` `kind` (`pty_in` / `pty_out`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyLogDirection {
+    PtyIn,
+    PtyOut,
+}
+
+impl PtyLogDirection {
+    /// Canonical `owod` `LogKind` wire string.
+    #[must_use]
+    pub const fn as_log_kind(self) -> &'static str {
+        match self {
+            Self::PtyIn => "pty_in",
+            Self::PtyOut => "pty_out",
+        }
+    }
+}
+
+/// Edge-scrubbed PTY I/O chunk queued for non-blocking `owod` `log.emit` delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyLogChunk {
+    pub session_id: String,
+    pub direction: PtyLogDirection,
+    pub message: String,
+}
+
+/// Snapshot of live PTY metrics (scrollback bounds, attached viewers, dropped log count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtyMetrics {
     pub child_pid: u32,
@@ -125,11 +160,30 @@ pub struct PtyMetrics {
     pub evicted_bytes: u64,
     pub evicted_lines: u64,
     pub attached_viewers: usize,
+    pub dropped_log_chunks: u64,
 }
 
 struct ViewerChannel {
     id: u64,
     tx: SyncSender<Vec<u8>>,
+}
+
+struct PtyLogSink {
+    session_id: String,
+    tx: Option<SyncSender<PtyLogChunk>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl PtyLogSink {
+    fn emit(&self, direction: PtyLogDirection, raw_bytes: &[u8]) {
+        enqueue_pty_log(
+            self.tx.as_ref(),
+            &self.dropped,
+            &self.session_id,
+            direction,
+            raw_bytes,
+        );
+    }
 }
 
 struct OutputState {
@@ -155,6 +209,8 @@ pub struct LivePtySession {
     size: Mutex<(u16, u16)>,
     next_viewer_id: AtomicU64,
     viewer_threads: Mutex<Vec<ViewerPumpHandles>>,
+    log_tx: Option<SyncSender<PtyLogChunk>>,
+    dropped_log_chunks: Arc<AtomicU64>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -163,6 +219,16 @@ impl LivePtySession {
     /// `FD_CLOEXEC` + `O_NONBLOCK` master descriptors and a background reader feeding
     /// [`ScrollbackRing`].
     pub fn spawn(session_id: impl Into<String>, config: &PtySpawnConfig) -> Result<Self, PtyError> {
+        Self::spawn_with_log_sink(session_id, config, None)
+    }
+
+    /// Spawns a new real POSIX PTY child process and optionally streams edge-scrubbed
+    /// `pty_in` / `pty_out` chunks to a bounded non-blocking [`SyncSender<PtyLogChunk>`].
+    pub fn spawn_with_log_sink(
+        session_id: impl Into<String>,
+        config: &PtySpawnConfig,
+        log_tx: Option<SyncSender<PtyLogChunk>>,
+    ) -> Result<Self, PtyError> {
         let session_id = session_id.into();
         if config.program.trim().is_empty() {
             return Err(PtyError::InvalidParams(
@@ -202,7 +268,12 @@ impl LivePtySession {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0 as libc::c_int) < 0 {
+                if libc::ioctl(
+                    slave_raw,
+                    libc::TIOCSCTTY as libc::c_ulong,
+                    0 as libc::c_int,
+                ) < 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 for target_fd in 0..=2 {
@@ -243,11 +314,17 @@ impl LivePtySession {
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let dropped_log_chunks = Arc::new(AtomicU64::new(0));
 
         let output_clone = Arc::clone(&output);
         let child_clone = Arc::clone(&child_arc);
         let alive_clone = Arc::clone(&alive);
         let shutdown_clone = Arc::clone(&shutdown);
+        let reader_sink = PtyLogSink {
+            session_id: session_id.clone(),
+            tx: log_tx.clone(),
+            dropped: Arc::clone(&dropped_log_chunks),
+        };
         let reader_name = format!("ptyd-read-{child_pid}");
         let reader_thread = match thread::Builder::new().name(reader_name).spawn(move || {
             pty_reader_loop(
@@ -256,6 +333,7 @@ impl LivePtySession {
                 child_clone,
                 alive_clone,
                 shutdown_clone,
+                reader_sink,
             );
         }) {
             Ok(h) => h,
@@ -279,6 +357,8 @@ impl LivePtySession {
             size: Mutex::new((cols, rows)),
             next_viewer_id: AtomicU64::new(1),
             viewer_threads: Mutex::new(Vec::new()),
+            log_tx,
+            dropped_log_chunks,
             reader_thread: Some(reader_thread),
         })
     }
@@ -307,7 +387,18 @@ impl LivePtySession {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// Writes raw input bytes to the non-blocking PTY master descriptor with a bounded timeout.
+    /// Probes the current foreground process name on this PTY master descriptor (`tcgetpgrp`).
+    #[must_use]
+    pub fn foreground_process_name(&self) -> Option<String> {
+        if !self.is_alive() {
+            return None;
+        }
+        let guard = self.master_writer.lock().ok()?;
+        probe_foreground_process_name(guard.as_raw_fd())
+    }
+
+    /// Writes raw input bytes to the non-blocking PTY master descriptor with a bounded timeout,
+    /// and queues an edge-scrubbed `pty_in` log chunk without blocking PTY I/O.
     pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
         if bytes.is_empty() {
             return Ok(0);
@@ -320,6 +411,14 @@ impl LivePtySession {
             .lock()
             .map_err(|_| PtyError::LockPoisoned)?;
         write_all_fd_timeout(guard.as_raw_fd(), bytes, PTY_WRITE_TIMEOUT)?;
+        drop(guard);
+        enqueue_pty_log(
+            self.log_tx.as_ref(),
+            &self.dropped_log_chunks,
+            &self.session_id,
+            PtyLogDirection::PtyIn,
+            bytes,
+        );
         Ok(bytes.len())
     }
 
@@ -365,6 +464,7 @@ impl LivePtySession {
             evicted_bytes: out.ring.evicted_bytes(),
             evicted_lines: out.ring.evicted_lines(),
             attached_viewers: out.viewers.len(),
+            dropped_log_chunks: self.dropped_log_chunks.load(Ordering::Acquire),
         })
     }
 
@@ -373,7 +473,11 @@ impl LivePtySession {
     ///
     /// Disconnecting the viewer closes only this `socketpair` and leaves the PTY + scrollback
     /// ring completely intact.
-    pub fn attach_stream(&self, stream_fd: OwnedFd, replay_scrollback: bool) -> Result<u64, PtyError> {
+    pub fn attach_stream(
+        &self,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+    ) -> Result<u64, PtyError> {
         set_fd_cloexec(stream_fd.as_raw_fd())
             .map_err(|err| PtyError::InvalidParams(format!("set FD_CLOEXEC on stream: {err}")))?;
         let _ = set_nosigpipe(stream_fd.as_raw_fd());
@@ -403,7 +507,8 @@ impl LivePtySession {
             .name(format!("ptyd-vout-{viewer_id}"))
             .spawn(move || {
                 let mut write_failed = false;
-                if !initial_snapshot.is_empty() && viewer_writer.write_all(&initial_snapshot).is_err()
+                if !initial_snapshot.is_empty()
+                    && viewer_writer.write_all(&initial_snapshot).is_err()
                 {
                     write_failed = true;
                 }
@@ -432,6 +537,11 @@ impl LivePtySession {
         let shutdown_for_in = Arc::clone(&self.shutdown);
         let alive_for_in = Arc::clone(&self.alive);
         let output_for_in = Arc::clone(&self.output);
+        let viewer_sink = PtyLogSink {
+            session_id: self.session_id.clone(),
+            tx: self.log_tx.clone(),
+            dropped: Arc::clone(&self.dropped_log_chunks),
+        };
         let in_thread = match thread::Builder::new()
             .name(format!("ptyd-vin-{viewer_id}"))
             .spawn(move || {
@@ -440,6 +550,7 @@ impl LivePtySession {
                     master_for_in,
                     shutdown_for_in,
                     alive_for_in,
+                    viewer_sink,
                 );
                 remove_viewer(&output_for_in, viewer_id);
             }) {
@@ -535,12 +646,44 @@ fn remove_viewer(output: &Arc<Mutex<OutputState>>, viewer_id: u64) {
     }
 }
 
+fn enqueue_pty_log(
+    log_tx: Option<&SyncSender<PtyLogChunk>>,
+    dropped_counter: &AtomicU64,
+    session_id: &str,
+    direction: PtyLogDirection,
+    raw_bytes: &[u8],
+) {
+    let Some(tx) = log_tx else {
+        return;
+    };
+    let mut message = redact_log_chunk(raw_bytes);
+    if message.is_empty() {
+        return;
+    }
+    if message.len() > MAX_PTY_LOG_CHUNK_BYTES {
+        let mut end = MAX_PTY_LOG_CHUNK_BYTES;
+        while end > 0 && !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    let chunk = PtyLogChunk {
+        session_id: session_id.to_owned(),
+        direction,
+        message,
+    };
+    if tx.try_send(chunk).is_err() {
+        dropped_counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn pty_reader_loop(
     master_read_fd: OwnedFd,
     output: Arc<Mutex<OutputState>>,
     child: Arc<Mutex<Child>>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    log_sink: PtyLogSink,
 ) {
     let mut buf = [0u8; PTY_READ_BUF_BYTES];
     let raw_fd = master_read_fd.as_raw_fd();
@@ -558,14 +701,15 @@ fn pty_reader_loop(
             let chunk = &buf[..(n as usize)];
             if let Ok(mut guard) = output.lock() {
                 guard.ring.push(chunk);
-                guard.viewers.retain(|viewer| {
-                    match viewer.tx.try_send(chunk.to_vec()) {
+                guard
+                    .viewers
+                    .retain(|viewer| match viewer.tx.try_send(chunk.to_vec()) {
                         Ok(()) => true,
                         Err(TrySendError::Full(_)) => true,
                         Err(TrySendError::Disconnected(_)) => false,
-                    }
-                });
+                    });
             }
+            log_sink.emit(PtyLogDirection::PtyOut, chunk);
         } else if n == 0 {
             break;
         } else {
@@ -593,6 +737,7 @@ fn viewer_input_loop(
     master_writer: Arc<Mutex<OwnedFd>>,
     shutdown: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    log_sink: PtyLogSink,
 ) {
     let mut buf = [0u8; 4096];
     let raw_fd = viewer_reader.as_raw_fd();
@@ -607,12 +752,16 @@ fn viewer_input_loop(
         match viewer_reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let Ok(guard) = master_writer.lock() else {
-                    break;
+                let write_res = {
+                    let Ok(guard) = master_writer.lock() else {
+                        break;
+                    };
+                    write_all_fd_timeout(guard.as_raw_fd(), &buf[..n], PTY_WRITE_TIMEOUT)
                 };
-                if write_all_fd_timeout(guard.as_raw_fd(), &buf[..n], PTY_WRITE_TIMEOUT).is_err() {
+                if write_res.is_err() {
                     break;
                 }
+                log_sink.emit(PtyLogDirection::PtyIn, &buf[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
@@ -649,9 +798,12 @@ fn write_all_fd_timeout(fd: RawFd, mut data: &[u8], timeout: Duration) -> Result
                         ),
                     ));
                 }
-                let rem = deadline.saturating_duration_since(now).min(Duration::from_millis(100));
-                let ready = wait_ready(fd, PollInterest::Writable, rem)
-                    .map_err(|e| PtyError::io("poll PTY master writable", io::Error::other(e.to_string())))?;
+                let rem = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(100));
+                let ready = wait_ready(fd, PollInterest::Writable, rem).map_err(|e| {
+                    PtyError::io("poll PTY master writable", io::Error::other(e.to_string()))
+                })?;
                 if ready.hangup {
                     return Err(PtyError::Exited("PTY master hangup during write".into()));
                 }

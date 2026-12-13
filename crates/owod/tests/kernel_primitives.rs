@@ -8,31 +8,32 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, CBOR_RESERVED_BIT, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode,
+    connect_verified, decode_borrowed_raw_payload, read_frame, read_wire_frame, recv_stream_fd,
+    write_frame, write_inband_frame, AbilityManifest, ClientIdentity, Clock, CtlClient, Envelope,
+    ErrorCode, HelloParams, HubDrainingParams, HubDrainingReason, HubHandoffMode,
+    PeerCodeSigningIdentity, PeerRole, RegisterParams, RpcCancelResult, ServiceHealthStatus,
+    ShmRegion, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenParams,
+    StreamOpenResult, StreamTransport, UptimeClock, WireFrame, CBOR_RESERVED_BIT,
     FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT,
-    HelloParams, HubDrainingParams, HubDrainingReason, HubHandoffMode, MAX_CREDIT_WINDOW_BYTES,
-    MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_OPEN_STREAMS_PER_PEER, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION, PeerCodeSigningIdentity, PeerRole,
-    RegisterParams, RpcCancelResult, ServiceHealthStatus, ShmRegion, StreamCloseParams,
-    StreamCreditParams, StreamFdKind, StreamOpenParams, StreamOpenResult, StreamTransport,
-    UptimeClock, WireFrame, connect_verified, decode_borrowed_raw_payload, read_frame,
-    read_wire_frame, recv_stream_fd, write_frame, write_inband_frame,
+    MAX_CREDIT_WINDOW_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_OPEN_STREAMS_PER_PEER,
+    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION,
 };
+use owod::config_store::parse_workspace_uri;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub, SessionContext};
 use owod::log_store::LogSubscriptionItem;
-use owod::registry::{CIRCUIT_BREAKER_COOLDOWN_MS, EvictionReason, OwnerIdentity};
+use owod::registry::{EvictionReason, OwnerIdentity, CIRCUIT_BREAKER_COOLDOWN_MS};
 use owod::state_bus::{EventBus, EventDelivery, StateDelivery, StateTable};
 use owod::stream_broker::{create_socketpair, relay_one_fd};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -248,12 +249,10 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
 
     // 2. config.* (schema, set, get, export, reload, import_batch, tag, history, undo, rollback, write-scope)
     let schema = hub.dispatch_request(&mut cli_ctx, "config.schema", Map::new())?;
-    assert!(
-        schema
-            .get("fields")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-    );
+    assert!(schema
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty()));
 
     // Product daemons MUST NOT overwrite protected `display.*` or global undo/rollback.
     let prod_cfg_err = hub
@@ -315,12 +314,10 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
         }))?,
     )?;
     let history = hub.dispatch_request(&mut cli_ctx, "config.history", Map::new())?;
-    assert!(
-        history
-            .get("rows")
-            .and_then(Value::as_array)
-            .is_some_and(|r| r.len() >= 2)
-    );
+    assert!(history
+        .get("rows")
+        .and_then(Value::as_array)
+        .is_some_and(|r| r.len() >= 2));
 
     let _rb = hub.dispatch_request(
         &mut cli_ctx,
@@ -336,14 +333,15 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
 
     let export_res = hub.dispatch_request(&mut cli_ctx, "config.export", Map::new())?;
     assert_eq!(
-        export_res
-            .get("config")
-            .and_then(|c| c.get("display.mode")),
+        export_res.get("config").and_then(|c| c.get("display.mode")),
         Some(&Value::String("boring".into()))
     );
 
     let reload_res = hub.dispatch_request(&mut cli_ctx, "config.reload", Map::new())?;
-    assert!(reload_res.get("config_rev").and_then(Value::as_u64).is_some());
+    assert!(reload_res
+        .get("config_rev")
+        .and_then(Value::as_u64)
+        .is_some());
 
     // 3. state.* / events.* (publish, get, watch, emit, subscribe, unsubscribe, anti-spoof)
     let _pub_res = hub.dispatch_request(
@@ -502,7 +500,10 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             "fd_kind": "socket"
         }))?,
     )?;
-    assert_eq!(stream_fd.get("transport"), Some(&Value::String("fd".into())));
+    assert_eq!(
+        stream_fd.get("transport"),
+        Some(&Value::String("fd".into()))
+    );
 
     let stream_shm = hub.dispatch_request(
         &mut cli_ctx,
@@ -548,8 +549,8 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm()
--> Result<(), Box<dyn std::error::Error>> {
+fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let shm_dir = tmp.path().join("shm");
@@ -633,7 +634,12 @@ fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm()
     owo_ctl::send_stream_fd(a.as_raw_fd(), b"S", std::os::fd::AsFd::as_fd(&shm_fd))?;
     drop(shm_fd);
     let mut relay_buf = [0u8; 4];
-    let relayed = relay_one_fd(b.as_raw_fd(), c.as_raw_fd(), StreamFdKind::Shm, &mut relay_buf)?;
+    let relayed = relay_one_fd(
+        b.as_raw_fd(),
+        c.as_raw_fd(),
+        StreamFdKind::Shm,
+        &mut relay_buf,
+    )?;
     assert_eq!(relayed, 1);
     let mut dst_buf = [0u8; 4];
     let (_n, dst_shm_fd) = recv_stream_fd(d.as_raw_fd(), &mut dst_buf, StreamFdKind::Shm)?;
@@ -675,10 +681,7 @@ fn stream_open_one_fd_scm_rights_msg_ctrunc_quota_and_team_id_shm()
         )
         .err()
         .ok_or("expected UnsupportedTransport when unsigned peer requests fd+shm")?;
-    assert_eq!(
-        shm_via_fd_err.error_code(),
-        ErrorCode::UnsupportedTransport
-    );
+    assert_eq!(shm_via_fd_err.error_code(), ErrorCode::UnsupportedTransport);
 
     // Signed matching Team-ID peer succeeds and enforces 32-stream per-peer quota.
     unsigned_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
@@ -791,8 +794,8 @@ fn send_many_fds(
 }
 
 #[test]
-fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_calls()
--> Result<(), Box<dyn std::error::Error>> {
+fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_calls(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
     let mut target_ctx = make_session("echo", PeerRole::Product, Some("echo"), 2001, 1, 1, true);
@@ -839,12 +842,8 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_c
     let mut samples_ns = Vec::with_capacity(1_000);
     for _ in 0..1_000 {
         let start = Instant::now();
-        let fwd = hub.prepare_zero_parse_service_call(
-            &caller_ctx,
-            &raw_req_json,
-            42,
-            MAX_FRAME_BYTES,
-        )?;
+        let fwd =
+            hub.prepare_zero_parse_service_call(&caller_ctx, &raw_req_json, 42, MAX_FRAME_BYTES)?;
         let (resp_frame, err_code) = MicrokernelHub::rewrite_zero_parse_response(
             &raw_res_json,
             fwd.caller_req_id,
@@ -1004,8 +1003,8 @@ fn zero_parse_raw_value_forwarding_meets_latency_budget_and_nonblocking_mutual_c
 }
 
 #[test]
-fn functional_state_ownership_forbids_cross_owner_and_non_product_writes()
--> Result<(), Box<dyn std::error::Error>> {
+fn functional_state_ownership_forbids_cross_owner_and_non_product_writes(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
 
@@ -1223,8 +1222,8 @@ fn drop_oldest_rings_emit_monotonic_lagged_notices() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn call_stack_cycle_detection_and_circuit_breaker_half_open_recovery()
--> Result<(), Box<dyn std::error::Error>> {
+fn call_stack_cycle_detection_and_circuit_breaker_half_open_recovery(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let clock = Arc::new(ManualClock::new(20_000));
     let mut hub = MicrokernelHub::open_with_clock(
@@ -1348,8 +1347,8 @@ fn call_stack_cycle_detection_and_circuit_breaker_half_open_recovery()
 }
 
 #[test]
-fn component_rescan_fails_closed_on_symlinks_permissions_traversal_and_oversize()
--> Result<(), Box<dyn std::error::Error>> {
+fn component_rescan_fails_closed_on_symlinks_permissions_traversal_and_oversize(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Symlink directory refused.
     let tmp1 = TempDir::new()?;
     let real_dir = tmp1.path().join("real");
@@ -1488,7 +1487,13 @@ fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std:
 
     let spoof_health = hub
         .registry_mut()
-        .ack_health_probe("hw", reused.owner, ServiceHealthStatus::Healthy, None, 50_100)
+        .ack_health_probe(
+            "hw",
+            reused.owner,
+            ServiceHealthStatus::Healthy,
+            None,
+            50_100,
+        )
         .err()
         .ok_or("expected Forbidden on health report pidversion mismatch")?;
     assert_eq!(spoof_health.error_code(), ErrorCode::Forbidden);
@@ -1522,11 +1527,10 @@ fn owner_pid_pidversion_prevents_pid_reuse_aliasing() -> Result<(), Box<dyn std:
     let late = hub.cleanup_owner(orig.owner);
     assert!(late.removed_state_deltas.is_empty());
     assert_eq!(late.released_leases, 0);
-    assert!(
-        hub.state_table()
-            .active_lease("hw", "surface", 50_200)
-            .is_some_and(|l| l.owner == reused.owner)
-    );
+    assert!(hub
+        .state_table()
+        .active_lease("hw", "surface", 50_200)
+        .is_some_and(|l| l.owner == reused.owner));
 
     Ok(())
 }
@@ -1631,18 +1635,17 @@ fn clock_uptime_raw_ttl_expiry_for_state_and_leases() -> Result<(), Box<dyn std:
     clock.advance(500);
     let report2 = hub.run_maintenance(Duration::ZERO)?;
     assert_eq!(report2.released_leases, 1);
-    assert!(
-        hub.state_table()
-            .active_lease("speak", "oled", clock.now_ms())
-            .is_none()
-    );
+    assert!(hub
+        .state_table()
+        .active_lease("speak", "oled", clock.now_ms())
+        .is_none());
 
     Ok(())
 }
 
 #[test]
-fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
--> Result<(), Box<dyn std::error::Error>> {
+fn boot_reconcile_window_and_two_second_hung_daemon_eviction(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let clock = Arc::new(ManualClock::new(10_000));
     let mut hub = MicrokernelHub::open_with_clock(
@@ -1650,7 +1653,15 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
 
-    let mut wedged = make_session("wedged", PeerRole::Product, Some("wedged"), 6001, 1, 1, true);
+    let mut wedged = make_session(
+        "wedged",
+        PeerRole::Product,
+        Some("wedged"),
+        6001,
+        1,
+        1,
+        true,
+    );
     let mut cli = make_session("cli", PeerRole::Client, None, 6002, 1, 2, true);
 
     // Inside 1.5s boot-reconcile window (`t = 10_500ms`).
@@ -1687,7 +1698,9 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
     hub.dispatch_request(
         &mut wedged,
         "service.register",
-        to_map(serde_json::to_value(sample_register_params("wedged", 6001))?)?,
+        to_map(serde_json::to_value(sample_register_params(
+            "wedged", 6001,
+        ))?)?,
     )?;
     hub.dispatch_request(
         &mut wedged,
@@ -1740,7 +1753,10 @@ fn boot_reconcile_window_and_two_second_hung_daemon_eviction()
     let after = hub.run_maintenance(Duration::ZERO)?;
     assert_eq!(after.evicted_services.len(), 1);
     assert_eq!(after.evicted_services[0].service_id, "wedged");
-    assert_eq!(after.evicted_services[0].reason, EvictionReason::HungTimeout);
+    assert_eq!(
+        after.evicted_services[0].reason,
+        EvictionReason::HungTimeout
+    );
     assert_eq!(after.removed_state_deltas.len(), 1);
     assert!(after.removed_state_deltas[0].removed);
     assert_eq!(after.released_leases, 1);
@@ -1844,8 +1860,8 @@ fn evfilt_proc_kqueue_cleans_up_exited_child_process() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn hub_draining_graceful_launchd_handoff_preserves_socket()
--> Result<(), Box<dyn std::error::Error>> {
+fn hub_draining_graceful_launchd_handoff_preserves_socket() -> Result<(), Box<dyn std::error::Error>>
+{
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
 
@@ -1873,12 +1889,8 @@ fn hub_draining_graceful_launchd_handoff_preserves_socket()
     assert_eq!(health.get("hub_epoch"), Some(&Value::from(expected_epoch)));
 
     // Trigger `hub.draining` graceful `launchd` handoff.
-    let drain_params = server.drain_and_stop(
-        "2.0.1".into(),
-        HubDrainingReason::SelfUpdate,
-        5_000,
-        250,
-    )?;
+    let drain_params =
+        server.drain_and_stop("2.0.1".into(), HubDrainingReason::SelfUpdate, 5_000, 250)?;
     assert_eq!(drain_params.handoff_mode, HubHandoffMode::LaunchdFd);
     assert_eq!(drain_params.hub_epoch, Some(expected_epoch));
 
@@ -1905,8 +1917,8 @@ fn hub_draining_graceful_launchd_handoff_preserves_socket()
 }
 
 #[test]
-fn live_inband_round_trip_and_bit30_unknown_stream_fail_closed()
--> Result<(), Box<dyn std::error::Error>> {
+fn live_inband_round_trip_and_bit30_unknown_stream_fail_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
@@ -2055,8 +2067,8 @@ fn live_inband_round_trip_and_bit30_unknown_stream_fail_closed()
 }
 
 #[test]
-fn live_stream_credit_and_stream_close_routing_and_quota_release()
--> Result<(), Box<dyn std::error::Error>> {
+fn live_stream_credit_and_stream_close_routing_and_quota_release(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
 
@@ -2125,12 +2137,10 @@ fn live_stream_credit_and_stream_close_routing_and_quota_release()
     let (cli_stream, cli_peer) = connect_verified(&sock_path, Duration::from_secs(2))?;
     let mut cli = CtlClient::from_stream(cli_stream, cli_peer);
     let cli_hello_res = cli.handshake(&cli_hello)?;
-    assert!(
-        cli_hello_res
-            .features
-            .iter()
-            .any(|f| f == FEATURE_STREAM_CREDIT)
-    );
+    assert!(cli_hello_res
+        .features
+        .iter()
+        .any(|f| f == FEATURE_STREAM_CREDIT));
 
     let mut caller_io = cli.into_inner();
     let mut svc_io = svc.into_inner();
@@ -2339,8 +2349,8 @@ fn live_stream_credit_and_stream_close_routing_and_quota_release()
 }
 
 #[test]
-fn live_inflight_tracker_limits_and_rpc_cancel_req_and_notify()
--> Result<(), Box<dyn std::error::Error>> {
+fn live_inflight_tracker_limits_and_rpc_cancel_req_and_notify(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
@@ -2675,6 +2685,128 @@ fn live_inflight_tracker_limits_and_rpc_cancel_req_and_notify()
         Envelope::ResOk { id, .. } if id == recovered_id
     ));
 
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn workspace_uri_parser_and_config_workspace_rpc_resolve_without_log_leak(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Unit checks for `<host>:<workspace>[/<rel>]` parser.
+    let spec = parse_workspace_uri("mini:owo-spec/CHARTER.md")?;
+    assert_eq!(spec.host_id, "mini");
+    assert_eq!(spec.workspace_id, "owo-spec");
+    assert_eq!(spec.rel_path.as_deref(), Some("CHARTER.md"));
+    assert_eq!(spec.canonical(), "mini:owo-spec/CHARTER.md");
+
+    let local_app = parse_workspace_uri("local:app")?;
+    assert_eq!(local_app.host_id, "local");
+    assert_eq!(local_app.workspace_id, "app");
+    assert_eq!(local_app.rel_path, None);
+    assert_eq!(local_app.canonical(), "local:app");
+
+    for bad in [
+        "",
+        "no-colon",
+        ":app",
+        "local:",
+        "local:/etc/passwd",
+        "local:app/",
+        "local:app//nested",
+        "local:app/../secret",
+        "local:app/.",
+        "local:../secret",
+        "all:app",
+        "BAD_HOST:app",
+        "mini:ws:extra",
+        "local:app\\sub",
+    ] {
+        assert!(
+            parse_workspace_uri(bad).is_err(),
+            "expected malformed workspace URI '{bad}' to be rejected"
+        );
+    }
+
+    // 2. Live `owod` `config.workspace_set` / `config.workspace_list` / `config.workspace_resolve`.
+    let scratch = TempDir::new()?;
+    let sock_path = scratch.path().join("owod.sock");
+    let ws_root = scratch.path().join("owo-spec-root");
+    fs::create_dir_all(&ws_root)?;
+
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(scratch.path()))?,
+    )?;
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "ws-cli", None, false)?;
+    let set_res = cli.call(
+        "config.workspace_set",
+        to_map(json!({
+            "host_id": "mini",
+            "workspace_id": "owo-spec",
+            "local_root_path": ws_root.display().to_string(),
+        }))?,
+    )?;
+    assert_eq!(set_res["host_id"], json!("mini"));
+    assert_eq!(set_res["workspace_id"], json!("owo-spec"));
+
+    let list_res = cli.call(
+        "config.workspace_list",
+        to_map(json!({ "host_id": "mini" }))?,
+    )?;
+    assert_eq!(list_res["workspaces"].as_array().map(Vec::len), Some(1));
+
+    // Product daemon cannot mutate global workspaces, but CAN resolve them read-only.
+    let mut prod = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "ws-ptyd",
+        Some("ptyd"),
+        false,
+    )?;
+    let prod_write = prod.call(
+        "config.workspace_set",
+        to_map(json!({
+            "host_id": "local",
+            "workspace_id": "hijack",
+            "local_root_path": ws_root.display().to_string(),
+        }))?,
+    );
+    assert!(prod_write.is_err());
+
+    let resolved = prod.call(
+        "config.workspace_resolve",
+        to_map(json!({ "uri": "mini:owo-spec/CHARTER.md" }))?,
+    )?;
+    assert_eq!(resolved["host_id"], json!("mini"));
+    assert_eq!(resolved["workspace_id"], json!("owo-spec"));
+    assert_eq!(resolved["rel_path"], json!("CHARTER.md"));
+    assert_eq!(
+        resolved["resolved_path"],
+        json!(ws_root.join("CHARTER.md").display().to_string())
+    );
+
+    // Traversal rejected over RPC too.
+    assert!(prod
+        .call(
+            "config.workspace_resolve",
+            to_map(json!({ "uri": "mini:owo-spec/../etc/passwd" }))?,
+        )
+        .is_err());
+
+    // Verify zero raw OS root path was written to `owo-log.db`.
+    let logs = cli.call("log.query", to_map(json!({ "limit": 200 }))?)?;
+    let ws_root_str = ws_root.display().to_string();
+    for rec in logs["records"].as_array().into_iter().flatten() {
+        let encoded = serde_json::to_string(rec)?;
+        assert!(
+            !encoded.contains(&ws_root_str),
+            "raw workspace OS root leaked into owo-log.db: {encoded}"
+        );
+    }
+
+    drop(prod);
+    drop(cli);
     server.stop();
     Ok(())
 }

@@ -18,20 +18,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    ArtifactKind, ArtifactRef, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode,
-    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams,
-    HubDrainingReason, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole, StreamFdKind, StreamOpenResult, StreamTransport, connect_verified, read_frame,
-    recv_stream_fd, write_frame,
+    connect_verified, read_frame, recv_stream_fd, write_frame, ArtifactKind, ArtifactRef,
+    ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, HelloParams, HubDrainingReason,
+    PeerRole, StreamFdKind, StreamOpenResult, StreamTransport, FEATURE_INBAND_STREAMS,
+    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
+    PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use owo_ptyd::{
-    AuthRotationHook, AuthSwitchTier, BoxLinkTracker, CommandOutput, CommandRunner,
-    CreateSessionParams, LinkState, MAX_RPC_SCROLLBACK_BYTES, MultiBoxError, PtydConfig,
-    PtydDaemon, PtydService, SERVICE_ID, TransportKind, WAKE_GRACE_WINDOW_MS,
-    build_ssh_session_args, build_ssm_session_args, sha256_bytes,
+    build_ssh_session_args, build_ssm_session_args, parse_workspace_uri, sha256_bytes,
+    ArtifactStorageKind, AuthRotationHook, AuthSwitchTier, BoxLinkTracker, CommandOutput,
+    CommandRunner, CreateSessionParams, LinkState, MapWorkspaceResolver, MultiBoxError, PtydConfig,
+    PtydDaemon, PtydService, TransportKind, MAX_RPC_SCROLLBACK_BYTES, SERVICE_ID,
+    WAKE_GRACE_WINDOW_MS,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -94,7 +95,10 @@ fn to_map(val: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> 
     }
 }
 
-fn connect_mux_client(sock_path: &Path, name: &str) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+fn connect_mux_client(
+    sock_path: &Path,
+    name: &str,
+) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
     // Pre-build `HelloParams` before `connect_verified` and retry transient handshake EOF
     // (defense against Darwin `accept()` inheriting `O_NONBLOCK` on `HubServer`'s listener).
     let hello = HelloParams {
@@ -146,7 +150,11 @@ fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
     cond()
 }
 
-fn read_until_contains(stream: &mut UnixStream, needle: &[u8], timeout: Duration) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn read_until_contains(
+    stream: &mut UnixStream,
+    needle: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut collected = Vec::new();
     let mut buf = [0u8; 4096];
@@ -229,7 +237,8 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
     let service = PtydService::open(PtydConfig::in_dir(&ptyd_dir))?;
     let mut daemon = PtydDaemon::start(sock_path.clone(), service)?;
     assert!(
-        wait_until(Duration::from_secs(3), || daemon.is_connected() && daemon.registration_count() >= 1),
+        wait_until(Duration::from_secs(3), || daemon.is_connected()
+            && daemon.registration_count() >= 1),
         "owo-ptyd failed to connect and register with owod #1 (halted={}, err={:?})",
         daemon.is_halted(),
         daemon.last_error()
@@ -269,7 +278,11 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
     // 3. Mux #1 opens a direct VT100 `socketpair` via `owod` `stream.open` and exchanges bytes.
     let (_mux1_ctl, mut pty_sock_1, _) = open_pty_socketpair(mux1, "s-live-1")?;
     pty_sock_1.write_all(b"before-restart-ping\n")?;
-    let echoed1 = read_until_contains(&mut pty_sock_1, b"before-restart-ping", Duration::from_secs(3))?;
+    let echoed1 = read_until_contains(
+        &mut pty_sock_1,
+        b"before-restart-ping",
+        Duration::from_secs(3),
+    )?;
     assert!(!echoed1.is_empty());
 
     // 4. Safe-ungroup folder delete over live `service.call` MUST keep live PTY intact.
@@ -283,18 +296,16 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
         }))?,
     )?;
     assert_eq!(del_res.get("deleted"), Some(&Value::Bool(true)));
-    assert_eq!(del_res.get("ungrouped_session_ids"), Some(&json!(["s-live-1"])));
+    assert_eq!(
+        del_res.get("ungrouped_session_ids"),
+        Some(&json!(["s-live-1"]))
+    );
     drop(mux_ops);
 
     // 5. Drop Mux #1 viewer socket AND gracefully drain + stop Hub #1 (`owod` restart!).
     drop(pty_sock_1);
     drop(_mux1_ctl);
-    let _ = server1.drain_and_stop(
-        "2.0.1".into(),
-        HubDrainingReason::SelfUpdate,
-        2_000,
-        50,
-    )?;
+    let _ = server1.drain_and_stop("2.0.1".into(), HubDrainingReason::SelfUpdate, 2_000, 50)?;
     drop(server1);
     let _ = fs::remove_file(&sock_path);
 
@@ -325,18 +336,29 @@ fn ptyd_survives_owod_and_mux_restarts_with_live_pty_and_stream_open_socketpair(
         .and_then(Value::as_array)
         .ok_or("missing sessions array")?;
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].get("child_pid").and_then(Value::as_u64), Some(original_pid));
+    assert_eq!(
+        sessions[0].get("child_pid").and_then(Value::as_u64),
+        Some(original_pid)
+    );
     assert_eq!(sessions[0].get("live"), Some(&Value::Bool(true)));
     assert_eq!(sessions[0].pointer("/session/folder_id"), None);
 
     let (_mux2_ctl, mut pty_sock_2, _) = open_pty_socketpair(mux2, "s-live-1")?;
     // Re-attach replays retained scrollback from before the owod/Mux restart!
-    let replayed = read_until_contains(&mut pty_sock_2, b"before-restart-ping", Duration::from_secs(3))?;
+    let replayed = read_until_contains(
+        &mut pty_sock_2,
+        b"before-restart-ping",
+        Duration::from_secs(3),
+    )?;
     assert!(!replayed.is_empty());
 
     // Live bidirectional VT100 I/O continues on the surviving PTY!
     pty_sock_2.write_all(b"after-restart-pong\n")?;
-    let echoed2 = read_until_contains(&mut pty_sock_2, b"after-restart-pong", Duration::from_secs(3))?;
+    let echoed2 = read_until_contains(
+        &mut pty_sock_2,
+        b"after-restart-pong",
+        Duration::from_secs(3),
+    )?;
     assert!(!echoed2.is_empty());
 
     drop(pty_sock_2);
@@ -353,7 +375,8 @@ fn multibox_link_state_enforces_3s_clock_uptime_raw_wake_grace() -> TestResult {
     let mut tracker = BoxLinkTracker::new(Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>);
 
     let ssh_box = tracker.register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
-    let ssm_box = tracker.register_box("cloud-box", TransportKind::Ssm, Some("i-0abc123".into()))?;
+    let ssm_box =
+        tracker.register_box("cloud-box", TransportKind::Ssm, Some("i-0abc123".into()))?;
     assert_eq!(ssh_box.link_state, LinkState::Connected);
     assert_eq!(ssm_box.link_state, LinkState::Connected);
 
@@ -368,7 +391,8 @@ fn multibox_link_state_enforces_3s_clock_uptime_raw_wake_grace() -> TestResult {
 
     // Transient probe failure at +1,000ms and +2,999ms MUST stay grace-protected (NOT disconnected/offline).
     clock.advance(1_000);
-    let fail_1s = tracker.record_probe_failure("mini", "ControlMaster socket ECONNREFUSED", false)?;
+    let fail_1s =
+        tracker.record_probe_failure("mini", "ControlMaster socket ECONNREFUSED", false)?;
     assert_eq!(fail_1s.link_state, LinkState::Reconnecting);
     assert!(fail_1s.in_wake_grace);
     assert_eq!(fail_1s.wake_grace_remaining_ms, 2_000);
@@ -405,7 +429,10 @@ fn multibox_link_state_enforces_3s_clock_uptime_raw_wake_grace() -> TestResult {
     assert!(build_ssh_session_args("-oProxyCommand=evil", Path::new("/tmp/cp"), None).is_err());
 
     let ssm_args = build_ssm_session_args("i-0abc123456")?;
-    assert_eq!(ssm_args, vec!["ssm", "start-session", "--target", "i-0abc123456"]);
+    assert_eq!(
+        ssm_args,
+        vec!["ssm", "start-session", "--target", "i-0abc123456"]
+    );
     assert!(build_ssm_session_args("--target=evil").is_err());
 
     Ok(())
@@ -532,7 +559,10 @@ fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() ->
     let calls_after_fail = runner.recorded_calls();
     assert_eq!(calls_after_fail.len(), 1);
     assert_eq!(calls_after_fail[0].0, "ssh");
-    assert!(calls_after_fail[0].1.windows(2).any(|w| w == ["-O", "check"]));
+    assert!(calls_after_fail[0]
+        .1
+        .windows(2)
+        .any(|w| w == ["-O", "check"]));
 
     // 2. ControlMaster succeeds, but remote bytes are tampered -> SHA-256 mismatch rejected, nothing cached.
     runner.set_check_ok(true);
@@ -542,7 +572,10 @@ fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() ->
         .err()
         .ok_or("expected ChecksumMismatch on tampered scp output")?;
     assert_eq!(err_tamper.error_code(), ErrorCode::InvalidFrame);
-    assert!(svc.store().get_cached_artifact("mini", &expected_sha)?.is_none());
+    assert!(svc
+        .store()
+        .get_cached_artifact("mini", &expected_sha)?
+        .is_none());
 
     // 3. Valid remote pull succeeds, writes 0600 cached file, records `(host_id, sha256)` in ptyd.db.
     runner.set_payload(payload.clone());
@@ -550,7 +583,10 @@ fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() ->
     assert!(!pulled.cache_hit);
     assert!(pulled.control_master_checked);
     assert_eq!(fs::read(&pulled.local_path)?, payload);
-    let mode = fs::symlink_metadata(&pulled.local_path)?.permissions().mode() & 0o777;
+    let mode = fs::symlink_metadata(&pulled.local_path)?
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(mode, 0o600, "cached artifact file must be 0600");
     let calls_before_cache_hit = runner.call_count();
 
@@ -732,7 +768,8 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
     }));
 
     // Verify Tier 3 override invokes the hook with Tier3Handoff.
-    let t3 = svc.execute_auth_handoff("claude", "enterprise", Some(AuthSwitchTier::Tier3Handoff))?;
+    let t3 =
+        svc.execute_auth_handoff("claude", "enterprise", Some(AuthSwitchTier::Tier3Handoff))?;
     assert_eq!(t3.tier, AuthSwitchTier::Tier3Handoff);
 
     let recorded = hook.snapshots();
@@ -865,16 +902,340 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
     );
 
     // 5. BoxLinkTracker rejects wildcard `all` and non-local `local`.
-    assert!(
-        svc.boxes_mut()
-            .register_box("all", TransportKind::Ssh, None)
-            .is_err()
+    assert!(svc
+        .boxes_mut()
+        .register_box("all", TransportKind::Ssh, None)
+        .is_err());
+    assert!(svc
+        .boxes_mut()
+        .register_box("local", TransportKind::Ssh, None)
+        .is_err());
+
+    Ok(())
+}
+
+#[test]
+fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
+    let scratch = ScratchDir::new("profile-log-ws")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    let ws_root = scratch.path().join("ws-root");
+    let ws_sub = ws_root.join("sub");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    fs::create_dir_all(&ws_sub)?;
+    fs::set_permissions(&hub_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&ptyd_dir, fs::Permissions::from_mode(0o700))?;
+    let sock_path = hub_dir.join("owod.sock");
+
+    let hub_cfg = HubConfig::in_dir(&hub_dir);
+    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(hub_cfg)?)?;
+
+    let mut admin = connect_mux_client(&sock_path, "admin-ws")?;
+    // Register `local:app` workspace root in `owo.db` via `config.workspace_set`.
+    let _ = admin.call(
+        "config.workspace_set",
+        to_map(json!({
+            "host_id": "local",
+            "workspace_id": "app",
+            "local_root_path": ws_root.display().to_string(),
+        }))?,
+    )?;
+
+    let service = PtydService::open(PtydConfig::in_dir(&ptyd_dir))?;
+    let mut daemon = PtydDaemon::start(sock_path.clone(), service)?;
+    let reg_deadline = Instant::now() + Duration::from_secs(3);
+    while !daemon.is_connected() && Instant::now() < reg_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(daemon.is_connected(), "ptyd failed to register with owod");
+
+    // 1. AgentProfile detection on `session_create`, `session_list`, and `state.publish`.
+    let claude_view = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-claude",
+                "title": "Claude Agent",
+                "program": "/usr/local/bin/claude",
+                "args": ["--resume"],
+                "spawn_pty": false
+            }
+        }))?,
+    )?;
+    assert_eq!(claude_view["agent_profile"], json!("claude"));
+    assert_eq!(
+        claude_view["agent_capabilities"]["supports_5h_pace"],
+        json!(true)
     );
-    assert!(
-        svc.boxes_mut()
-            .register_box("local", TransportKind::Ssh, None)
-            .is_err()
+    assert_eq!(
+        claude_view["agent_capabilities"]["artifact_storage"],
+        json!(ArtifactStorageKind::TranscriptDir)
     );
 
+    // 2. Reject malformed & traversal workspace URIs fail-closed.
+    assert!(parse_workspace_uri("local:app/../secret").is_err());
+    assert!(parse_workspace_uri("BAD_HOST:app").is_err());
+    assert!(parse_workspace_uri("all:app").is_err());
+    let bad_uri_res = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-bad-ws",
+                "title": "Bad WS",
+                "cwd": "local:app/../escape",
+                "spawn_pty": true
+            }
+        }))?,
+    );
+    assert!(
+        bad_uri_res.is_err(),
+        "traversal workspace URI must fail closed"
+    );
+
+    // 3. Create live PTY with logical workspace URI `local:app/sub` -> resolves late without
+    //    storing raw OS path in `SessionView.session.cwd` or leaking it to `owo-log.db`.
+    let live_view = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-live-log",
+                "title": "Live Shell",
+                "program": "/bin/sh",
+                "cwd": "local:app/sub",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+    assert_eq!(live_view["agent_profile"], json!("generic_shell"));
+    assert_eq!(
+        live_view["agent_capabilities"]["supports_ctx"],
+        json!(false)
+    );
+    assert_eq!(live_view["session"]["cwd"], json!("local:app/sub"));
+
+    // Verify `session_list` and `state.get` projection include `agent_profile` & `agent_capabilities`.
+    let listed = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_list",
+            "arguments": {}
+        }))?,
+    )?;
+    let sessions_arr = listed["sessions"]
+        .as_array()
+        .ok_or("missing sessions array")?;
+    assert!(sessions_arr.iter().any(|s| {
+        s["session"]["session_id"] == json!("ses-claude") && s["agent_profile"] == json!("claude")
+    }));
+
+    let state_res = admin.call(
+        "state.get",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "key": "overview"
+        }))?,
+    )?;
+    let state_sessions = state_res["entries"][0]["payload"]["sessions"]
+        .as_array()
+        .ok_or("missing state.publish sessions")?;
+    assert!(state_sessions.iter().any(|s| {
+        s["id"] == json!("ses-claude")
+            && s["agent_profile"] == json!("claude")
+            && s["agent_capabilities"]["supports_ctx"] == json!(true)
+    }));
+
+    // Verify PTY actually spawned inside `<ws_root>/sub` using `pwd`.
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_send",
+            "arguments": {
+                "session_id": "ses-live-log",
+                "input": "basename \"$PWD\"\n"
+            }
+        }))?,
+    )?;
+
+    // 4. Send input containing ANSI + simulated secrets via `session_send` and `stream.open`.
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_send",
+            "arguments": {
+                "session_id": "ses-live-log",
+                "input": "printf '\\033[31mOUT_MARKER Bearer tok_1234567890 sk-testsecret987654321\\033[0m\\n'\n"
+            }
+        }))?,
+    )?;
+
+    let mut viewer = connect_mux_client(&sock_path, "viewer-log")?;
+    let open_res = viewer.call(
+        "stream.open",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "purpose": "pty.ses-live-log",
+            "transports": ["fd"],
+            "fd_kind": "socket"
+        }))?,
+    )?;
+    let stream_res: StreamOpenResult = serde_json::from_value(Value::Object(open_res))?;
+    assert_eq!(stream_res.transport, StreamTransport::Fd);
+    let viewer_ctl = viewer.into_inner();
+    let mut tag = [0u8; 4];
+    let (n, fd) = recv_stream_fd(viewer_ctl.as_raw_fd(), &mut tag, StreamFdKind::Socket)?;
+    assert_eq!(n, 4);
+    assert_eq!(u32::from_be_bytes(tag), stream_res.stream_id);
+    let mut pty_sock = UnixStream::from(fd);
+    pty_sock.set_write_timeout(Some(Duration::from_secs(2)))?;
+    pty_sock.write_all(b"echo STREAM_IN_MARKER sk-viewerkey987654321\n")?;
+    pty_sock.flush()?;
+
+    // 5. Query `owo-log.db` via `owod` `log.query` until both `pty_in` and `pty_out` land.
+    let log_deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_pty_in_secret_redacted = false;
+    let mut saw_pty_out_secret_redacted = false;
+    let mut saw_stream_in_marker = false;
+    let mut saw_sub_dir = false;
+    let ws_root_str = ws_root.display().to_string();
+
+    while Instant::now() < log_deadline
+        && !(saw_pty_in_secret_redacted
+            && saw_pty_out_secret_redacted
+            && saw_stream_in_marker
+            && saw_sub_dir)
+    {
+        let log_res = admin.call(
+            "log.query",
+            to_map(json!({
+                "service": SERVICE_ID,
+                "session_id": "ses-live-log",
+                "limit": 200
+            }))?,
+        )?;
+        if let Some(records) = log_res.get("records").and_then(Value::as_array) {
+            for rec in records {
+                let kind = rec["kind"].as_str().unwrap_or("");
+                let msg = rec["message"].as_str().unwrap_or("");
+                assert!(
+                    !msg.contains("tok_1234567890")
+                        && !msg.contains("sk-testsecret987654321")
+                        && !msg.contains("sk-viewerkey987654321"),
+                    "raw secret leaked into owo-log.db ({kind}): {msg}"
+                );
+                assert!(
+                    !msg.contains('\x1b'),
+                    "raw ANSI escape leaked into owo-log.db ({kind}): {msg:?}"
+                );
+                assert!(
+                    !msg.contains(&ws_root_str),
+                    "raw OS workspace root leaked into owo-log.db ({kind}): {msg}"
+                );
+                if kind == "pty_in" && msg.contains("OUT_MARKER") && msg.contains("[REDACTED]") {
+                    saw_pty_in_secret_redacted = true;
+                }
+                if kind == "pty_in"
+                    && msg.contains("STREAM_IN_MARKER")
+                    && msg.contains("[REDACTED]")
+                {
+                    saw_stream_in_marker = true;
+                }
+                if kind == "pty_out" && msg.contains("OUT_MARKER") && msg.contains("[REDACTED]") {
+                    saw_pty_out_secret_redacted = true;
+                }
+                if kind == "pty_out" && msg.contains("sub") {
+                    saw_sub_dir = true;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(
+        saw_pty_in_secret_redacted,
+        "expected redacted pty_in record in owo-log.db"
+    );
+    assert!(
+        saw_stream_in_marker,
+        "expected redacted stream.open pty_in record in owo-log.db"
+    );
+    assert!(
+        saw_pty_out_secret_redacted,
+        "expected redacted pty_out record in owo-log.db"
+    );
+    assert!(
+        saw_sub_dir,
+        "expected PTY to spawn inside resolved workspace subdirectory 'sub'"
+    );
+
+    drop(pty_sock);
+    drop(viewer_ctl);
+    drop(admin);
+    daemon.stop();
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
+    let scratch = ScratchDir::new("bounded-log-q")?;
+    let mut resolver = MapWorkspaceResolver::new();
+    resolver.insert("local", "scratch", scratch.path());
+
+    let mut cfg = PtydConfig::in_dir(scratch.path());
+    cfg.log_queue_capacity = 4;
+    cfg.workspace_resolver = Arc::new(resolver);
+
+    let mut svc = PtydService::open(cfg)?;
+    let view = svc.create_session(CreateSessionParams {
+        session_id: Some("ses-offline-q".into()),
+        title: "Offline Queue Test".into(),
+        folder_id: None,
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: Some("local:scratch".into()),
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        spawn_pty: true,
+    })?;
+    assert!(view.live);
+    assert_eq!(view.session.cwd.as_deref(), Some("local:scratch"));
+
+    // Pump far more chunks than `log_queue_capacity = 4` with nobody draining `log_rx`.
+    let started = Instant::now();
+    for i in 0..40u32 {
+        let line = format!("echo line-{i}\n");
+        let _ = svc.send_input("ses-offline-q", line.as_bytes())?;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "PTY I/O must never block when bounded log queue is full and owod is disconnected"
+    );
+
+    // Wait briefly for PTY reader output to push additional chunks against the full queue.
+    thread::sleep(Duration::from_millis(120));
+    let drained = svc.drain_pty_logs(16);
+    assert_eq!(
+        drained.len(),
+        4,
+        "bounded queue should retain at most capacity=4 chunks while disconnected"
+    );
+
+    let _ = svc.close_session("ses-offline-q")?;
     Ok(())
 }

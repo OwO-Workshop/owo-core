@@ -4,14 +4,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use owo_ctl::{ConfigSetEntry, ErrorCode, REDACTED, is_valid_config_key, is_valid_job_id};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use owo_ctl::{
+    is_valid_config_key, is_valid_host_id, is_valid_job_id, ConfigSetEntry, ErrorCode, REDACTED,
+    RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::db_migrations::{DbError, now_unix_ms, open_owo_db, write_lkg_checkpoint};
+use crate::db_migrations::{now_unix_ms, open_owo_db, write_lkg_checkpoint, DbError};
 use crate::log_store::contains_raw_secret_str;
 
 /// Maximum entries permitted in a single `config.set` / `import_batch` transaction.
@@ -150,8 +153,14 @@ impl std::error::Error for ConfigStoreError {
 pub enum ConfigValueType {
     String,
     Bool,
-    Integer { min: Option<i64>, max: Option<i64> },
-    Float { min: Option<f64>, max: Option<f64> },
+    Integer {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    Float {
+        min: Option<f64>,
+        max: Option<f64>,
+    },
     Enum(Vec<String>),
     StringArray,
     Object,
@@ -340,9 +349,11 @@ impl ConfigSchemaRegistry {
 
 fn is_secret_key_name(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase().replace('-', "_");
-    normalized
-        .split('.')
-        .any(|seg| SECRET_KEY_SEGMENTS.iter().any(|needle| seg.contains(needle)))
+    normalized.split('.').any(|seg| {
+        SECRET_KEY_SEGMENTS
+            .iter()
+            .any(|needle| seg.contains(needle))
+    })
 }
 
 fn validate_secret_value(key: &str, value: &Value) -> Result<(), ConfigStoreError> {
@@ -574,6 +585,140 @@ pub struct ConfigHistoryRow {
     pub undone_by_rev: Option<u64>,
 }
 
+/// Parsed logical workspace URI (`<host>:<workspace>[/<rel>]`) rejecting `..` traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUri {
+    pub host_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+}
+
+impl WorkspaceUri {
+    /// Canonical logical URI string (`<host>:<workspace>` or `<host>:<workspace>/<rel>`).
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match &self.rel_path {
+            Some(rel) => format!("{}:{}/{rel}", self.host_id, self.workspace_id),
+            None => format!("{}:{}", self.host_id, self.workspace_id),
+        }
+    }
+}
+
+/// Persisted workspace mapping from `owo.db` (`workspaces` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub host_id: String,
+    pub workspace_id: String,
+    pub local_root_path: String,
+    pub updated_ts_ms: u64,
+}
+
+/// Result of resolving a logical `<host>:<workspace>[/<rel>]` URI against `workspaces.local_root_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedWorkspace {
+    pub uri: WorkspaceUri,
+    pub local_root_path: String,
+    pub resolved_path: PathBuf,
+}
+
+/// Pure parser for logical workspace URIs (`<host>:<workspace>[/<rel>]`), rejecting `..`
+/// traversal, empty segments, invalid `host_id`, and malformed syntax.
+pub fn parse_workspace_uri(raw: &str) -> Result<WorkspaceUri, ConfigStoreError> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\')
+        || raw.trim() != raw
+    {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "invalid workspace URI '{raw}'"
+        )));
+    }
+    let Some((host_id, rest)) = raw.split_once(':') else {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "workspace URI '{raw}' must have '<host>:<workspace>[/<rel>]' form"
+        )));
+    };
+    validate_workspace_host_id(host_id)?;
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(':') {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "invalid workspace segment in URI '{raw}'"
+        )));
+    }
+
+    let (workspace_id, rel_path) = match rest.split_once('/') {
+        Some((ws, rel)) => {
+            if rel.is_empty() || rel.ends_with('/') || rel.contains("//") {
+                return Err(ConfigStoreError::InvalidParams(format!(
+                    "invalid relative path in workspace URI '{raw}'"
+                )));
+            }
+            for seg in rel.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err(ConfigStoreError::InvalidParams(format!(
+                        "disallowed path segment '{seg}' in workspace URI '{raw}'"
+                    )));
+                }
+            }
+            (ws, Some(rel.to_owned()))
+        }
+        None => (rest, None),
+    };
+
+    validate_workspace_id(workspace_id)?;
+
+    Ok(WorkspaceUri {
+        host_id: host_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        rel_path,
+    })
+}
+
+fn validate_workspace_host_id(host_id: &str) -> Result<(), ConfigStoreError> {
+    if !is_valid_host_id(host_id) || host_id == RESERVED_HOST_ALL {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "invalid host_id '{host_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_workspace_id(workspace_id: &str) -> Result<(), ConfigStoreError> {
+    if workspace_id.is_empty()
+        || workspace_id.len() > 128
+        || workspace_id == "."
+        || workspace_id == ".."
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "invalid workspace_id '{workspace_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_local_root_path(raw: &str) -> Result<PathBuf, ConfigStoreError> {
+    if raw.is_empty() || raw.len() > 1024 || has_control_bytes(raw) || raw.contains('\0') {
+        return Err(ConfigStoreError::InvalidParams(
+            "local_root_path must be a non-empty printable absolute path".into(),
+        ));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "local_root_path '{raw}' must be an absolute path"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ConfigStoreError::InvalidParams(format!(
+            "local_root_path '{raw}' must not contain '..' traversal"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Query filter for [`ConfigStore::history`].
 #[derive(Debug, Clone, Default)]
 pub struct ConfigHistoryFilter {
@@ -642,6 +787,190 @@ impl ConfigStore {
         &mut self.conn
     }
 
+    /// Registers or updates a `(host_id, workspace_id) -> local_root_path` mapping in `owo.db`'s
+    /// `workspaces` table (also ensuring a matching row exists in `hosts`).
+    pub fn upsert_workspace(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        local_root_path: &str,
+    ) -> Result<WorkspaceRecord, ConfigStoreError> {
+        validate_workspace_host_id(host_id)?;
+        validate_workspace_id(workspace_id)?;
+        let _ = validate_local_root_path(local_root_path)?;
+
+        let ts_ms = now_unix_ms();
+        let ts_i64 = i64::try_from(ts_ms).unwrap_or(i64::MAX);
+        let transport = if host_id == RESERVED_HOST_LOCAL {
+            "local"
+        } else {
+            "ssh"
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ConfigStoreError::sqlite("begin workspace upsert tx", err))?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO hosts (host_id, transport, config_json, updated_ts_ms)
+             VALUES (?1, ?2, '{}', ?3)",
+            params![host_id, transport, ts_i64],
+        )
+        .map_err(|err| ConfigStoreError::sqlite("insert host for workspace", err))?;
+
+        tx.execute(
+            "INSERT INTO workspaces (host_id, workspace_id, local_root_path, updated_ts_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id, workspace_id) DO UPDATE SET
+                 local_root_path = excluded.local_root_path,
+                 updated_ts_ms = excluded.updated_ts_ms",
+            params![host_id, workspace_id, local_root_path, ts_i64],
+        )
+        .map_err(|err| ConfigStoreError::sqlite("upsert workspace", err))?;
+
+        tx.commit()
+            .map_err(|err| ConfigStoreError::sqlite("commit workspace upsert", err))?;
+
+        Ok(WorkspaceRecord {
+            host_id: host_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            local_root_path: local_root_path.to_owned(),
+            updated_ts_ms: ts_ms,
+        })
+    }
+
+    /// Looks up a single registered workspace record by `(host_id, workspace_id)`.
+    pub fn get_workspace(
+        &self,
+        host_id: &str,
+        workspace_id: &str,
+    ) -> Result<Option<WorkspaceRecord>, ConfigStoreError> {
+        validate_workspace_host_id(host_id)?;
+        validate_workspace_id(workspace_id)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT host_id, workspace_id, local_root_path, updated_ts_ms
+                 FROM workspaces WHERE host_id = ?1 AND workspace_id = ?2",
+                params![host_id, workspace_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| ConfigStoreError::sqlite("query workspaces", err))?;
+
+        Ok(row.map(|(h, w, root, ts)| WorkspaceRecord {
+            host_id: h,
+            workspace_id: w,
+            local_root_path: root,
+            updated_ts_ms: u64::try_from(ts).unwrap_or(0),
+        }))
+    }
+
+    /// Lists registered workspaces from `owo.db`, optionally filtered by `host_id`.
+    pub fn list_workspaces(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Vec<WorkspaceRecord>, ConfigStoreError> {
+        let mut out = Vec::new();
+        if let Some(host) = host_id {
+            validate_workspace_host_id(host)?;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT host_id, workspace_id, local_root_path, updated_ts_ms
+                     FROM workspaces WHERE host_id = ?1
+                     ORDER BY host_id ASC, workspace_id ASC",
+                )
+                .map_err(|err| ConfigStoreError::sqlite("prepare list_workspaces", err))?;
+            let rows = stmt
+                .query_map([host], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|err| ConfigStoreError::sqlite("query list_workspaces", err))?;
+            for row in rows {
+                let (h, w, root, ts) =
+                    row.map_err(|err| ConfigStoreError::sqlite("read workspace row", err))?;
+                out.push(WorkspaceRecord {
+                    host_id: h,
+                    workspace_id: w,
+                    local_root_path: root,
+                    updated_ts_ms: u64::try_from(ts).unwrap_or(0),
+                });
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT host_id, workspace_id, local_root_path, updated_ts_ms
+                     FROM workspaces
+                     ORDER BY host_id ASC, workspace_id ASC",
+                )
+                .map_err(|err| ConfigStoreError::sqlite("prepare list_workspaces all", err))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|err| ConfigStoreError::sqlite("query list_workspaces all", err))?;
+            for row in rows {
+                let (h, w, root, ts) =
+                    row.map_err(|err| ConfigStoreError::sqlite("read workspace row", err))?;
+                out.push(WorkspaceRecord {
+                    host_id: h,
+                    workspace_id: w,
+                    local_root_path: root,
+                    updated_ts_ms: u64::try_from(ts).unwrap_or(0),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parses `<host>:<workspace>[/<rel>]` and resolves it against `workspaces.local_root_path`
+    /// in `owo.db` without ever emitting raw OS paths into `owo-log`.
+    pub fn resolve_workspace_uri(
+        &self,
+        raw_uri: &str,
+    ) -> Result<ResolvedWorkspace, ConfigStoreError> {
+        let parsed = parse_workspace_uri(raw_uri)?;
+        let record = self
+            .get_workspace(&parsed.host_id, &parsed.workspace_id)?
+            .ok_or_else(|| {
+                ConfigStoreError::NotFound(format!(
+                    "workspace '{}:{}' is not registered in owo.db",
+                    parsed.host_id, parsed.workspace_id
+                ))
+            })?;
+        let mut resolved = validate_local_root_path(&record.local_root_path)?;
+        if let Some(ref rel) = parsed.rel_path {
+            for seg in rel.split('/') {
+                resolved.push(seg);
+            }
+        }
+        Ok(ResolvedWorkspace {
+            uri: parsed,
+            local_root_path: record.local_root_path,
+            resolved_path: resolved,
+        })
+    }
+
     /// Returns the current persisted `config_rev: u64`.
     pub fn current_rev(&self) -> Result<u64, ConfigStoreError> {
         read_current_rev(&self.conn)
@@ -703,7 +1032,8 @@ impl ConfigStore {
 
         let mut out = BTreeMap::new();
         for row in rows {
-            let (key, val_json) = row.map_err(|err| ConfigStoreError::sqlite("row get_all", err))?;
+            let (key, val_json) =
+                row.map_err(|err| ConfigStoreError::sqlite("row get_all", err))?;
             let val: Value = serde_json::from_str(&val_json)
                 .map_err(|err| ConfigStoreError::json("decode get_all value", err))?;
             out.insert(key, val);
@@ -768,7 +1098,9 @@ impl ConfigStore {
         if let Some(expected) = req.expected_rev {
             if expected != current_rev {
                 return Err(ConfigStoreError::Conflict {
-                    message: format!("expected config_rev {expected}, but current is {current_rev}"),
+                    message: format!(
+                        "expected config_rev {expected}, but current is {current_rev}"
+                    ),
                     current_rev,
                     conflicting_keys: Vec::new(),
                 });
@@ -982,9 +1314,8 @@ impl ConfigStore {
             .map_err(|err| ConfigStoreError::sqlite("begin undo_rev tx", err))?;
 
         let current_rev = read_current_rev(&tx)?;
-        let target_rev_i64 = i64::try_from(target_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("target_rev exceeds i64::MAX".into())
-        })?;
+        let target_rev_i64 = i64::try_from(target_rev)
+            .map_err(|_| ConfigStoreError::InvalidParams("target_rev exceeds i64::MAX".into()))?;
 
         let rows: Vec<(String, Option<String>, Option<i64>)> = {
             let mut stmt = tx
@@ -1113,9 +1444,8 @@ impl ConfigStore {
                 "cannot tag empty Genesis rev 0".into(),
             ));
         }
-        let target_rev_i64 = i64::try_from(target_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("rev exceeds i64::MAX".into())
-        })?;
+        let target_rev_i64 = i64::try_from(target_rev)
+            .map_err(|_| ConfigStoreError::InvalidParams("rev exceeds i64::MAX".into()))?;
         let updated = tx
             .execute(
                 "UPDATE config_history SET tag = ?1 WHERE rev = ?2",
@@ -1182,9 +1512,8 @@ impl ConfigStore {
             )));
         }
 
-        let target_rev_i64 = i64::try_from(target_rev).map_err(|_| {
-            ConfigStoreError::InvalidParams("target_rev exceeds i64::MAX".into())
-        })?;
+        let target_rev_i64 = i64::try_from(target_rev)
+            .map_err(|_| ConfigStoreError::InvalidParams("target_rev exceeds i64::MAX".into()))?;
 
         // Reconstruct exact state at `target_rev` by folding Genesis history.
         let mut target_state: BTreeMap<String, String> = BTreeMap::new();

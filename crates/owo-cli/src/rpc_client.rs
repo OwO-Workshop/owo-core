@@ -8,11 +8,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry,
-    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, FEATURE_RPC_CANCEL, HelloParams,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-    PeerAuthPolicy, PeerRole, ServiceCallParams, is_valid_service_id, resolve_socket_path,
-    validate_third_party_service_id,
+    is_valid_service_id, resolve_socket_path, validate_third_party_service_id, AbilitiesGetParams,
+    AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry, ConfigSetParams,
+    CtlClient, CtlError, Envelope, ErrorCode, HelloParams, PeerAuthPolicy, PeerRole,
+    ServiceCallParams, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde_json::{Map, Value};
 
@@ -302,6 +302,21 @@ impl<S: Read + Write> RpcClient<S> {
         params.validate()?;
         let map = into_json_object(serde_json::to_value(params), "service.call")?;
         self.call_raw("service.call", map)
+    }
+
+    /// Queries structured records from `owo-log.db` via the frozen `owod` `log.query` primitive
+    /// over `owod.sock` (zero direct SQLite access).
+    pub fn log_query(
+        &mut self,
+        params: Map<String, Value>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        self.call_raw("log.query", params)
+    }
+
+    /// Emits a structured log record into `owo-log.db` via the frozen `owod` `log.emit` primitive
+    /// over `owod.sock` (zero direct SQLite access).
+    pub fn log_emit(&mut self, params: Map<String, Value>) -> Result<Map<String, Value>, RpcError> {
+        self.call_raw("log.emit", params)
     }
 
     /// Dynamically discovers `<service_id>` via `service.discover`, verifies the action is

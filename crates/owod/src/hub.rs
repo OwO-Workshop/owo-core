@@ -768,6 +768,24 @@ struct ConfigRollbackWireParams {
     tag: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ConfigWorkspaceSetWireParams {
+    host_id: String,
+    workspace_id: String,
+    local_root_path: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConfigWorkspaceListWireParams {
+    #[serde(default)]
+    host_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigWorkspaceResolveWireParams {
+    uri: String,
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct ConfigUndoWireParams {
     #[serde(default)]
@@ -1673,7 +1691,10 @@ impl MicrokernelHub {
             | "config.history"
             | "config.tag"
             | "config.undo"
-            | "config.rollback" => {
+            | "config.rollback"
+            | "config.workspace_set"
+            | "config.workspace_list"
+            | "config.workspace_resolve" => {
                 let (out, changed) = execute_config_request(
                     &self.config_store,
                     &self.config_rev,
@@ -2299,6 +2320,57 @@ fn execute_config_request(
             config_rev.store(outcome.config_rev, Ordering::Release);
             let out = config_outcome_to_map(&outcome)?;
             Ok((out, Some(outcome)))
+        }
+        "config.workspace_set" => {
+            forbid_product_global_config(role, method)?;
+            let parsed: ConfigWorkspaceSetWireParams = parse_params(params, method)?;
+            let rec = cfg
+                .upsert_workspace(
+                    &parsed.host_id,
+                    &parsed.workspace_id,
+                    &parsed.local_root_path,
+                )
+                .map_err(config_err_to_ctl)?;
+            let out = to_result_map(&rec)?;
+            Ok((out, None))
+        }
+        "config.workspace_list" => {
+            let parsed: ConfigWorkspaceListWireParams = parse_params(params, method)?;
+            let workspaces = cfg
+                .list_workspaces(parsed.host_id.as_deref())
+                .map_err(config_err_to_ctl)?;
+            let mut out = Map::new();
+            out.insert(
+                "workspaces".into(),
+                serde_json::to_value(&workspaces).map_err(|e| {
+                    CtlError::InvalidFrame(format!("serialize config.workspace_list: {e}"))
+                })?,
+            );
+            Ok((out, None))
+        }
+        "config.workspace_resolve" => {
+            let parsed: ConfigWorkspaceResolveWireParams = parse_params(params, method)?;
+            let resolved = cfg
+                .resolve_workspace_uri(&parsed.uri)
+                .map_err(config_err_to_ctl)?;
+            let mut out = Map::new();
+            out.insert("host_id".into(), Value::String(resolved.uri.host_id));
+            out.insert(
+                "workspace_id".into(),
+                Value::String(resolved.uri.workspace_id),
+            );
+            if let Some(rel) = resolved.uri.rel_path {
+                out.insert("rel_path".into(), Value::String(rel));
+            }
+            out.insert(
+                "local_root_path".into(),
+                Value::String(resolved.local_root_path),
+            );
+            out.insert(
+                "resolved_path".into(),
+                Value::String(resolved.resolved_path.display().to_string()),
+            );
+            Ok((out, None))
         }
         other => Err(CtlError::stream(
             ErrorCode::MethodNotFound,
@@ -5407,6 +5479,9 @@ fn is_worker_offloaded_method(method: &str) -> bool {
             | "config.tag"
             | "config.undo"
             | "config.rollback"
+            | "config.workspace_set"
+            | "config.workspace_list"
+            | "config.workspace_resolve"
     )
 }
 
