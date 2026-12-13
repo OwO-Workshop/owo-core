@@ -1,28 +1,35 @@
 //! Wave 1 Art & Renderer Foundation TDD integration suite (`OwO-Workshop/owo-core-v2#72`).
 
+#[cfg(feature = "embedded-fun-assets")]
 use std::collections::HashSet;
 use std::error::Error;
 
-use owo_mux::DisplayMode;
-use owo_mux::atlas_cache::{ALL_BUDDIES, BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::biome_art::{
-    ALL_BIOME_IDS, PrimaryFrameRects, append_biome_backdrop, append_biome_frame_texture,
-    append_dressing_room_scene, append_habitat_room_scene, append_helper_hallway_scene,
-    append_modal_ornaments, append_primary_frame_ornaments,
+    append_biome_backdrop, append_biome_frame_texture, append_dressing_room_scene,
+    append_habitat_room_scene, append_helper_hallway_scene, append_modal_ornaments,
+    append_primary_frame_ornaments, PrimaryFrameRects, ALL_BIOME_IDS,
 };
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::palette::{PaletteKind, PaletteRegistry};
+#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::px_icon::{
-    BuddyAccessory, BuddyHat, PxIcon, StatusPipKind, buddy_accessory_preview_sprite,
-    buddy_accessory_sprite, buddy_hat_preview_sprite, buddy_hat_sprite, push_px_icon,
-    px_icon_sprite, status_pip_sprite,
+    buddy_accessory_preview_sprite, buddy_accessory_sprite, buddy_hat_preview_sprite,
+    buddy_hat_sprite, push_px_icon, px_icon_sprite, status_pip_sprite, BuddyAccessory, BuddyHat,
+    PxIcon, StatusPipKind,
 };
 use owo_mux::raster::SceneRasterTarget;
+#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::render_target::SceneSprite;
 use owo_mux::render_target::{
-    ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText,
-    TextAlign, Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL,
-    Z_POPOVER,
+    ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign,
+    Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
+use owo_mux::DisplayMode;
 
+#[cfg(feature = "embedded-fun-assets")]
 fn count_distinct_colors(rgba: &[u8]) -> usize {
     let mut set = HashSet::new();
     for px in rgba.as_chunks::<4>().0 {
@@ -31,6 +38,7 @@ fn count_distinct_colors(rgba: &[u8]) -> usize {
     set.len()
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -41,8 +49,8 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 #[test]
-fn z_layer_ordering_puts_scrim_over_chrome_ornament_and_modal_ornament_over_modal()
--> Result<(), Box<dyn Error>> {
+fn z_layer_ordering_puts_scrim_over_chrome_ornament_and_modal_ornament_over_modal(
+) -> Result<(), Box<dyn Error>> {
     const {
         assert!(Z_BACKDROP < Z_PANEL);
         assert!(Z_PANEL < Z_CHROME_ORNAMENT);
@@ -256,6 +264,7 @@ fn v16_frame_renders_outer_outline_border_bevels_and_radial_glow() -> Result<(),
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() {
     assert!(
@@ -267,7 +276,10 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
     let tint = ColorRgba::rgb(0xf6, 0xee, 0xdc);
     for &icon in PxIcon::ALL {
         let sprite = px_icon_sprite("ico", icon, 0.0, 0.0, 12.0, Some(tint), Z_PANEL);
-        assert!(sprite.tex_w > 0 && sprite.tex_h > 0, "zero size for {icon:?}");
+        assert!(
+            sprite.tex_w > 0 && sprite.tex_h > 0,
+            "zero size for {icon:?}"
+        );
         let expected = (sprite.tex_w as usize) * (sprite.tex_h as usize) * 4;
         assert_eq!(sprite.rgba_pixels.len(), expected, "bad len for {icon:?}");
         let opaque_pixels = sprite
@@ -298,7 +310,8 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
 
     // Verify hats (non-None hats emit non-empty overlays; all hats emit previews).
     for &hat in BuddyHat::ALL {
-        let preview = buddy_hat_preview_sprite("hat_prev", hat, "christmas", 0.0, 0.0, 32.0, Z_MODAL);
+        let preview =
+            buddy_hat_preview_sprite("hat_prev", hat, "christmas", 0.0, 0.0, 32.0, Z_MODAL);
         assert!(
             preview
                 .rgba_pixels
@@ -392,9 +405,10 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
     assert_eq!(scene.sprites.len(), 1);
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
-fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_motion()
--> Result<(), Box<dyn Error>> {
+fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_motion(
+) -> Result<(), Box<dyn Error>> {
     let reg = PaletteRegistry::new();
     let mut target = SceneRasterTarget::new()?;
 
@@ -416,10 +430,22 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
         let build = |now_ms: u64, reduce_motion: bool| {
             let mut s = RenderScene::new(720, 500, 1.0, t.bg, "pixel-biome", DisplayMode::Fun);
             append_biome_backdrop(&mut s, biome_id, 720.0, 500.0, now_ms, reduce_motion);
-            s.push_quad(SceneQuad::v16_frame("top", top_bar, t.panel, t.border, true));
-            s.push_quad(SceneQuad::v16_frame("left", left_rail, t.panel, t.border, true));
-            s.push_quad(SceneQuad::v16_frame("main", main_term, t.term_bg, t.border, true));
-            s.push_quad(SceneQuad::v16_frame("right", right_panel, t.panel, t.border, true));
+            s.push_quad(SceneQuad::v16_frame(
+                "top", top_bar, t.panel, t.border, true,
+            ));
+            s.push_quad(SceneQuad::v16_frame(
+                "left", left_rail, t.panel, t.border, true,
+            ));
+            s.push_quad(SceneQuad::v16_frame(
+                "main", main_term, t.term_bg, t.border, true,
+            ));
+            s.push_quad(SceneQuad::v16_frame(
+                "right",
+                right_panel,
+                t.panel,
+                t.border,
+                true,
+            ));
             append_habitat_room_scene(&mut s, biome_id, stage_rect, now_ms, reduce_motion);
             append_primary_frame_ornaments(
                 &mut s,
@@ -468,6 +494,7 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Result<(), Box<dyn Error>>
 {
@@ -479,10 +506,25 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
         ("christmas", "Xmas", "Christmas", "SNOW + PINE"),
         ("cozy-studio", "Studio", "Cozy Studio", "PEGBOARD"),
         ("deep-ocean", "Ocean", "Deep Ocean", "KELP + SONAR"),
-        ("sakura-shrine", "Sakura", "Sakura Shrine", "SHOJI + LANTERN"),
+        (
+            "sakura-shrine",
+            "Sakura",
+            "Sakura Shrine",
+            "SHOJI + LANTERN",
+        ),
         ("cyber-arcade", "Arcade", "Cyber Arcade", "CRT + NEON"),
-        ("enchanted-forest", "Forest", "Enchanted Forest", "SHROOMS + SPORE"),
-        ("fourth-of-july", "July 4th", "4th of July", "FIREWORKS + BUNTING"),
+        (
+            "enchanted-forest",
+            "Forest",
+            "Enchanted Forest",
+            "SHROOMS + SPORE",
+        ),
+        (
+            "fourth-of-july",
+            "July 4th",
+            "4th of July",
+            "FIREWORKS + BUNTING",
+        ),
         ("halloween", "Spooky", "Halloween", "PUMPKINS + BATS"),
     ];
 
@@ -523,9 +565,10 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
-fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlays()
--> Result<(), Box<dyn Error>> {
+fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlays(
+) -> Result<(), Box<dyn Error>> {
     assert_eq!(ALL_BUDDIES.len(), 16);
     assert_eq!(ALL_BUDDIES[0].id, "pincer");
     assert_eq!(ALL_BUDDIES[1].id, "owo_bot");
@@ -551,7 +594,12 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
             "expected 64x64 RGBA8 frame for {}",
             spec.id
         );
-        let visible = frame0.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+        let visible = frame0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         assert!(visible > 20, "buddy {} frame looks blank", spec.id);
         species_hashes.insert(fnv1a_64(&frame0));
 
@@ -628,11 +676,19 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
         "owo_wave1_corrupt_buddy_test_{}",
         std::process::id()
     ));
-    let neko_dir = tmp.join("buddy").join("global").join("buddies").join("neko");
+    let neko_dir = tmp
+        .join("buddy")
+        .join("global")
+        .join("buddies")
+        .join("neko");
     std::fs::create_dir_all(&neko_dir)?;
     std::fs::write(neko_dir.join("sheet.png"), b"not-a-valid-png")?;
     // Also write a valid 16x8 PNG (wrong dimensions for 512x256 buddy sheet) for pincer.
-    let pincer_dir = tmp.join("buddy").join("global").join("buddies").join("pincer");
+    let pincer_dir = tmp
+        .join("buddy")
+        .join("global")
+        .join("buddies")
+        .join("pincer");
     std::fs::create_dir_all(&pincer_dir)?;
     let tiny_png = owo_mux::headless::encode_rgba_png(16, 8, &vec![255u8; 16 * 8 * 4])?;
     std::fs::write(pincer_dir.join("sheet.png"), tiny_png)?;
@@ -651,9 +707,10 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
-fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_textures()
--> Result<(), Box<dyn Error>> {
+fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_textures(
+) -> Result<(), Box<dyn Error>> {
     let mut target = SceneRasterTarget::new()?;
 
     // 1. Helper hallway sconce glows sit ABOVE the hallway backdrop sprite (not occluded!).
@@ -670,7 +727,9 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
     let rendered = target.render_frame(&hallway_scene)?;
     // Pixel right next to sconce #0 at x=10+45=55, y=10+11=21 should be brightened by the glow
     // vs unlit far-left wall at x=10+10=20, y=10+11=21.
-    let lit = rendered.pixel_at(55, 21).ok_or("missing lit sconce pixel")?;
+    let lit = rendered
+        .pixel_at(55, 21)
+        .ok_or("missing lit sconce pixel")?;
     let dark = rendered.pixel_at(20, 21).ok_or("missing dark wall pixel")?;
     assert!(
         lit.r > dark.r + 15,
@@ -705,7 +764,14 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
     let _ = target.render_frame(&extreme)?;
 
     // 3. Non-finite dimensions must safely early-return instead of looping forever.
-    append_biome_backdrop(&mut extreme, "ancient-temple", f64::INFINITY, 500.0, 0, false);
+    append_biome_backdrop(
+        &mut extreme,
+        "ancient-temple",
+        f64::INFINITY,
+        500.0,
+        0,
+        false,
+    );
     append_biome_backdrop(&mut extreme, "space", f64::NAN, 500.0, 0, false);
     append_biome_frame_texture(
         &mut extreme,
@@ -715,7 +781,12 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
     );
 
     // 4. All 4 textured biomes emit interior texture geometry in append_biome_frame_texture.
-    for biome_id in ["christmas", "cozy-studio", "sakura-shrine", "enchanted-forest"] {
+    for biome_id in [
+        "christmas",
+        "cozy-studio",
+        "sakura-shrine",
+        "enchanted-forest",
+    ] {
         let mut s = RenderScene::new(
             120,
             120,

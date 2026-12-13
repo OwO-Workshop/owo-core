@@ -13,6 +13,7 @@ pub mod live_data;
 pub mod metal_renderer;
 pub mod monitor_wire;
 pub mod mux_skin;
+pub mod pack_loader;
 pub mod palette;
 pub mod px_icon;
 pub mod raster;

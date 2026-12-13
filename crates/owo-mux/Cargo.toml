@@ -9,17 +9,18 @@ publish = false
 [features]
 default = []
 debug-metrics = ["owo-ctl/debug-metrics"]
+embedded-fun-assets = []
 
 [dependencies]
 libc.workspace = true
 owo-ctl.workspace = true
+owo-packs = { path = "../owo-packs" }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 owo-buddyd = { path = "../owo-buddyd" }
 owo-hw-broker = { path = "../owo-hw-broker" }
-owo-packs = { path = "../owo-packs" }
 owo-ptyd = { path = "../owo-ptyd" }
 owod = { path = "../owod" }
 

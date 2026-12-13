@@ -2733,6 +2733,7 @@ fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestR
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions() -> TestResult {
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
@@ -2903,6 +2904,7 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
     Ok(())
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestResult {
     use std::sync::atomic::{AtomicBool, Ordering};

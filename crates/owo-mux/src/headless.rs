@@ -1709,16 +1709,36 @@ pub struct HeadlessCaptureState {
 }
 
 impl HeadlessCaptureState {
-    /// Validates a Fun biome ID against all 10 canonical Variant `#16` biomes.
+    /// Validates a Fun biome ID against canonical Variant `#16` biomes (when
+    /// `embedded-fun-assets` is enabled) or safe runtime pack slug rules in Boring base builds.
     pub fn validate_biome(raw: &str) -> Result<String, String> {
         let norm = raw.trim().to_ascii_lowercase();
-        if crate::biome_art::ALL_BIOME_IDS.contains(&norm.as_str()) {
-            Ok(norm)
-        } else {
-            Err(format!(
-                "invalid --biome '{raw}' (expected one of: {})",
-                crate::biome_art::ALL_BIOME_IDS.join(", ")
-            ))
+        #[cfg(feature = "embedded-fun-assets")]
+        {
+            if crate::biome_art::ALL_BIOME_IDS.contains(&norm.as_str()) {
+                Ok(norm)
+            } else {
+                Err(format!(
+                    "invalid --biome '{raw}' (expected one of: {})",
+                    crate::biome_art::ALL_BIOME_IDS.join(", ")
+                ))
+            }
+        }
+        #[cfg(not(feature = "embedded-fun-assets"))]
+        {
+            let valid = !norm.is_empty()
+                && norm.len() <= 64
+                && !norm.starts_with('-')
+                && norm.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                });
+            if valid {
+                Ok(norm)
+            } else {
+                Err(format!(
+                    "invalid --biome '{raw}' (expected lowercase pack slug [a-z0-9][a-z0-9_-]*)"
+                ))
+            }
         }
     }
 

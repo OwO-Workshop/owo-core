@@ -631,17 +631,35 @@ impl SettingsViewState {
         self.focus_in_cards = false;
     }
 
-    /// Cycles `display.biome` across all 10 Fun biomes, bumping `config_rev`.
+    /// Cycles `display.biome` across installed Fun biomes, bumping `config_rev`.
     pub fn cycle_biome(&mut self, ts_ms: u64) -> Result<u64, SettingsError> {
         let cur = self
             .entries
             .iter()
             .find(|e| e.key == "display.biome")
             .and_then(|e| e.current_value.as_str())
-            .unwrap_or("ancient-temple");
-        let idx = ALL_BIOME_IDS.iter().position(|&b| b == cur).unwrap_or(0);
-        let next = ALL_BIOME_IDS[(idx + 1) % ALL_BIOME_IDS.len()];
+            .unwrap_or("ancient-temple")
+            .to_owned();
+        let enum_choices: Vec<String> = self
+            .entries
+            .iter()
+            .find(|e| e.key == "display.biome")
+            .filter(|e| !e.options.is_empty())
+            .map(|e| e.options.clone())
+            .unwrap_or_else(|| ALL_BIOME_IDS.iter().map(|&s| s.to_owned()).collect());
+        if enum_choices.is_empty() {
+            return self.set_value("display.biome", json!(cur), ts_ms);
+        }
+        let idx = enum_choices.iter().position(|b| b == &cur).unwrap_or(0);
+        let next = enum_choices[(idx + 1) % enum_choices.len()].clone();
         self.set_value("display.biome", json!(next), ts_ms)
+    }
+
+    /// Updates the `display.biome` enum choices from currently registered Fun biomes.
+    pub fn sync_available_biomes(&mut self, biome_ids: &[String]) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "display.biome") {
+            entry.options = biome_ids.to_vec();
+        }
     }
 
     /// Rolls back every change recorded after `target_rev`, restoring previous values in reverse

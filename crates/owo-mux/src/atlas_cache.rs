@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{c_int, c_ulong};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -1107,6 +1106,7 @@ impl<'a> BuddyStyle<'a> {
     }
 }
 
+#[cfg(feature = "embedded-fun-assets")]
 const EMBEDDED_BUDDY_SHEETS: [&[u8]; 16] = [
     include_bytes!("../../../spec/buddies/pincer/sheet.png"),
     include_bytes!("../../../spec/buddies/owo_bot/sheet.png"),
@@ -1126,17 +1126,44 @@ const EMBEDDED_BUDDY_SHEETS: [&[u8]; 16] = [
     include_bytes!("../../../spec/buddies/cloud/sheet.png"),
 ];
 
-type BuddyFrameMap = HashMap<(usize, u32), Arc<Vec<u8>>>;
+/// Owned metadata for a canonical or runtime-loaded buddy entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuddyEntryMeta {
+    pub id: String,
+    pub title: String,
+    pub tagline: String,
+}
 
-/// Fast cached catalog of all 16 OwO Buddies' `512x256` RGBA8 PNG-32 sheets.
+#[derive(Debug, Clone)]
+struct RuntimeBuddyRecord {
+    meta: BuddyEntryMeta,
+    sheet: AtlasSpriteSheet,
+}
+
+type BuddyFrameMap = HashMap<(usize, u32), Arc<Vec<u8>>>;
+type RuntimeFrameMap = HashMap<(String, u32), (u32, u32, Arc<Vec<u8>>)>;
+
+/// Fast cached catalog of OwO Buddy RGBA8 PNG-32 sprite sheets.
 ///
-/// Prefers on-disk overrides at `$OWO_HOME/buddy/global/buddies/<id>/sheet.png` (falling back
-/// cleanly to the embedded `spec/buddies/<id>/sheet.png` sheets so zero personal paths are used).
+/// - Supports dynamically registered runtime buddies from `$OWO_HOME/packs/` and
+///   `$OWO_HOME/buddy/global/buddies/` (always taking precedence over built-in fallbacks).
+/// - In default Boring builds (`not(feature = "embedded-fun-assets")`), ships ZERO embedded
+///   PNG bytes and starts empty until runtime packs are loaded from disk (`CHARTER.md` §5).
+/// - When `feature = "embedded-fun-assets"` is enabled, falls back to the 16 embedded
+///   `spec/buddies/<id>/sheet.png` sheets for showcase/dev builds.
 #[derive(Debug)]
 pub struct BuddyCatalog {
     owo_home: Option<PathBuf>,
     sheets: [OnceLock<Option<AtlasSpriteSheet>>; 16],
     frames: RwLock<BuddyFrameMap>,
+    runtime: RwLock<Vec<RuntimeBuddyRecord>>,
+    runtime_frames: RwLock<RuntimeFrameMap>,
+}
+
+impl Default for BuddyCatalog {
+    fn default() -> Self {
+        Self::new_empty()
+    }
 }
 
 impl BuddyCatalog {
@@ -1147,27 +1174,162 @@ impl BuddyCatalog {
         GLOBAL.get_or_init(|| Self::load_from_dir(resolve_default_owo_home().as_deref()))
     }
 
+    /// Constructs an empty [`BuddyCatalog`] with no pre-configured disk root.
+    ///
+    /// In default Boring builds (`not(feature = "embedded-fun-assets")`), [`Self::is_empty`] is
+    /// `true` until runtime packs are registered via [`Self::register_runtime_buddy`].
+    #[must_use]
+    pub fn new_empty() -> Self {
+        Self::load_from_dir(None)
+    }
+
     /// Constructs a [`BuddyCatalog`] that checks `owo_home/buddy/global/buddies/<id>/sheet.png`
-    /// before falling back to embedded `spec/buddies/<id>/sheet.png`.
+    /// (strictly `O_NOFOLLOW`), falling back to embedded sheets only when
+    /// `feature = "embedded-fun-assets"` is enabled.
     #[must_use]
     pub fn load_from_dir(owo_home: Option<&Path>) -> Self {
         Self {
             owo_home: owo_home.map(Path::to_path_buf),
             sheets: std::array::from_fn(|_| OnceLock::new()),
             frames: RwLock::new(HashMap::new()),
+            runtime: RwLock::new(Vec::new()),
+            runtime_frames: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Looks up a [`BuddySpec`] by canonical slug (`"pincer"`..`"cloud"`).
+    /// Looks up a canonical [`BuddySpec`] by slug (`"pincer"`..`"cloud"`).
     #[must_use]
     pub fn spec(buddy_id: &str) -> Option<&'static BuddySpec> {
         ALL_BUDDIES.iter().find(|s| s.id == buddy_id)
     }
 
-    /// Returns a buddy's index (`0..16`) or `None` if unknown.
+    /// Returns a canonical buddy's index (`0..16`) or `None` if unknown.
     #[must_use]
     pub fn index_of(buddy_id: &str) -> Option<usize> {
         Self::spec(buddy_id).map(|s| s.index)
+    }
+
+    /// Registers or replaces a runtime buddy pack loaded from disk, invalidating cached frames
+    /// for `id` so hot reloads take effect immediately.
+    pub fn register_runtime_buddy(
+        &self,
+        id: String,
+        title: String,
+        tagline: String,
+        sheet: AtlasSpriteSheet,
+    ) {
+        if let Ok(mut guard) = self.runtime.write() {
+            let record = RuntimeBuddyRecord {
+                meta: BuddyEntryMeta {
+                    id: id.clone(),
+                    title,
+                    tagline,
+                },
+                sheet,
+            };
+            if let Some(existing) = guard.iter_mut().find(|r| r.meta.id == id) {
+                *existing = record;
+            } else {
+                guard.push(record);
+            }
+        }
+        if let Ok(mut fguard) = self.runtime_frames.write() {
+            fguard.retain(|(cached_id, _), _| cached_id != &id);
+        }
+    }
+
+    /// Number of runtime buddy packs registered from disk.
+    #[must_use]
+    pub fn runtime_buddy_count(&self) -> usize {
+        self.runtime.read().map_or(0, |g| g.len())
+    }
+
+    /// Returns `true` when zero buddies are available (no runtime packs and no embedded sheets).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of buddies currently available in this catalog.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        #[cfg(feature = "embedded-fun-assets")]
+        {
+            let extra = self.runtime.read().map_or(0, |g| {
+                g.iter()
+                    .filter(|r| Self::spec(&r.meta.id).is_none())
+                    .count()
+            });
+            ALL_BUDDIES.len() + extra
+        }
+        #[cfg(not(feature = "embedded-fun-assets"))]
+        {
+            self.runtime_buddy_count()
+        }
+    }
+
+    /// Returns `true` if `buddy_id` is registered (either as a runtime pack or embedded buddy).
+    #[must_use]
+    pub fn has_buddy(&self, buddy_id: &str) -> bool {
+        let in_runtime = self
+            .runtime
+            .read()
+            .ok()
+            .is_some_and(|g| g.iter().any(|r| r.meta.id == buddy_id));
+        in_runtime || (cfg!(feature = "embedded-fun-assets") && Self::spec(buddy_id).is_some())
+    }
+
+    /// Returns ordered metadata for all currently available buddies (embedded + runtime packs).
+    #[must_use]
+    pub fn all_entries(&self) -> Vec<BuddyEntryMeta> {
+        let mut out: Vec<BuddyEntryMeta> = Vec::new();
+        #[cfg(feature = "embedded-fun-assets")]
+        {
+            for spec in ALL_BUDDIES {
+                out.push(BuddyEntryMeta {
+                    id: spec.id.to_owned(),
+                    title: spec.title.to_owned(),
+                    tagline: spec.tagline.to_owned(),
+                });
+            }
+        }
+        if let Ok(guard) = self.runtime.read() {
+            for rec in guard.iter() {
+                if let Some(existing) = out.iter_mut().find(|e| e.id == rec.meta.id) {
+                    *existing = rec.meta.clone();
+                } else {
+                    out.push(rec.meta.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Looks up metadata for `buddy_id` across runtime packs and (when enabled) embedded buddies.
+    #[must_use]
+    pub fn entry_meta(&self, buddy_id: &str) -> Option<BuddyEntryMeta> {
+        if let Ok(guard) = self.runtime.read() {
+            if let Some(rec) = guard.iter().find(|r| r.meta.id == buddy_id) {
+                return Some(rec.meta.clone());
+            }
+        }
+        Self::spec(buddy_id).map(|spec| BuddyEntryMeta {
+            id: spec.id.to_owned(),
+            title: spec.title.to_owned(),
+            tagline: spec.tagline.to_owned(),
+        })
+    }
+
+    /// Returns a cloned [`AtlasSpriteSheet`] for `buddy_id` if loaded in this catalog.
+    #[must_use]
+    pub fn sheet_for_id(&self, buddy_id: &str) -> Option<AtlasSpriteSheet> {
+        if let Ok(guard) = self.runtime.read() {
+            if let Some(rec) = guard.iter().find(|r| r.meta.id == buddy_id) {
+                return Some(rec.sheet.clone());
+            }
+        }
+        let idx = Self::index_of(buddy_id)?;
+        self.load_sheet_for_index(idx).cloned()
     }
 
     fn load_sheet_for_index(&self, idx: usize) -> Option<&AtlasSpriteSheet> {
@@ -1181,7 +1343,10 @@ impl BuddyCatalog {
                     .join("buddies")
                     .join(spec.id)
                     .join("sheet.png");
-                if let Ok(bytes) = fs::read(&candidate) {
+                if let Ok(bytes) = crate::pack_loader::read_regular_file_nofollow(
+                    &candidate,
+                    owo_packs::MAX_DECODED_RGBA_BYTES as usize,
+                ) {
                     if let Ok((w, h, rgba)) = decode_png_rgba(&bytes) {
                         if w == 512 && h == 256 {
                             if let Ok(sheet) =
@@ -1193,28 +1358,71 @@ impl BuddyCatalog {
                     }
                 }
             }
-            let embedded = EMBEDDED_BUDDY_SHEETS.get(idx)?;
-            let (w, h, rgba) = decode_png_rgba(embedded).ok()?;
-            AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba).ok()
+            #[cfg(feature = "embedded-fun-assets")]
+            {
+                let embedded = EMBEDDED_BUDDY_SHEETS.get(idx)?;
+                let (w, h, rgba) = decode_png_rgba(embedded).ok()?;
+                AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba).ok()
+            }
+            #[cfg(not(feature = "embedded-fun-assets"))]
+            {
+                None
+            }
         })
         .as_ref()
     }
 
-    /// Returns a cached `64x64` RGBA8 frame for `(buddy_id, pose, frame_idx)` (`frame_idx % 8`).
-    #[must_use]
-    pub fn frame_rgba(
+    fn runtime_frame_rgba_with_dims(
         &self,
         buddy_id: &str,
         pose: BuddyPose,
         frame_idx: u32,
-    ) -> Option<Arc<Vec<u8>>> {
+    ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        let linear_frame = {
+            let guard = self.runtime.read().ok()?;
+            let rec = guard.iter().find(|r| r.meta.id == buddy_id)?;
+            let cols = rec.sheet.cols().max(1);
+            let rows = rec.sheet.rows().max(1);
+            let row = pose.row().min(rows - 1);
+            row.saturating_mul(cols).saturating_add(frame_idx % cols)
+        };
+        let key = (buddy_id.to_owned(), linear_frame);
+        if let Ok(fguard) = self.runtime_frames.read() {
+            if let Some((fw, fh, cached)) = fguard.get(&key) {
+                return Some((*fw, *fh, Arc::clone(cached)));
+            }
+        }
+        let (fw, fh, extracted) = {
+            let guard = self.runtime.read().ok()?;
+            let rec = guard.iter().find(|r| r.meta.id == buddy_id)?;
+            let (_, _, fw, fh) = rec.sheet.frame_rect(linear_frame);
+            (fw, fh, Arc::new(rec.sheet.extract_frame_rgba(linear_frame)))
+        };
+        if let Ok(mut fguard) = self.runtime_frames.write() {
+            fguard.insert(key, (fw, fh, Arc::clone(&extracted)));
+        }
+        Some((fw, fh, extracted))
+    }
+
+    /// Returns a cached `(frame_w, frame_h, rgba)` frame for `(buddy_id, pose, frame_idx)`.
+    #[must_use]
+    pub fn frame_rgba_with_dims(
+        &self,
+        buddy_id: &str,
+        pose: BuddyPose,
+        frame_idx: u32,
+    ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        if let Some(hit) = self.runtime_frame_rgba_with_dims(buddy_id, pose, frame_idx) {
+            return Some(hit);
+        }
+
         let idx = Self::index_of(buddy_id)?;
         let linear_frame = pose.row() * 8 + (frame_idx % 8);
         let key = (idx, linear_frame);
 
         if let Ok(guard) = self.frames.read() {
             if let Some(cached) = guard.get(&key) {
-                return Some(Arc::clone(cached));
+                return Some((64, 64, Arc::clone(cached)));
             }
         }
 
@@ -1223,7 +1431,19 @@ impl BuddyCatalog {
         if let Ok(mut guard) = self.frames.write() {
             guard.insert(key, Arc::clone(&extracted));
         }
-        Some(extracted)
+        Some((64, 64, extracted))
+    }
+
+    /// Returns a cached RGBA8 frame for `(buddy_id, pose, frame_idx)` (`frame_idx % cols`).
+    #[must_use]
+    pub fn frame_rgba(
+        &self,
+        buddy_id: &str,
+        pose: BuddyPose,
+        frame_idx: u32,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.frame_rgba_with_dims(buddy_id, pose, frame_idx)
+            .map(|(_, _, rgba)| rgba)
     }
 
     /// Pushes a buddy sprite together with optional accessory, hat, and status badge (`zZ` / `!` / `?`).
@@ -1237,19 +1457,23 @@ impl BuddyCatalog {
         style: BuddyStyle<'_>,
     ) {
         let (pose, frame_idx) = pose_frame;
-        let resolved_id = if Self::index_of(buddy_id).is_some() {
-            buddy_id
-        } else {
-            "owo_bot"
-        };
-        if let Some(rgba) = self.frame_rgba(resolved_id, pose, frame_idx) {
+        let frame = self
+            .frame_rgba_with_dims(buddy_id, pose, frame_idx)
+            .or_else(|| {
+                if buddy_id != "owo_bot" {
+                    self.frame_rgba_with_dims("owo_bot", pose, frame_idx)
+                } else {
+                    None
+                }
+            });
+        if let Some((fw, fh, rgba)) = frame {
             scene.push_sprite(
-                SceneSprite::new(id, rect, 64, 64, rgba)
+                SceneSprite::new(id, rect, fw, fh, rgba)
                     .with_flip_x(style.flip_x)
                     .with_z_layer(style.z_layer),
             );
+            self.push_buddy_overlays(scene, id, rect, style);
         }
-        self.push_buddy_overlays(scene, id, rect, style);
     }
 
     /// Pushes optional accessory, hat, and status badge (`zZ` / `!` / `?`) overlays aligned to `rect`.
