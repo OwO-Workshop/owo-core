@@ -6,6 +6,10 @@ license.workspace = true
 description = "Pure 120Hz GPUI display viewer for The OwO Line v2"
 publish = false
 
+[features]
+default = []
+debug-metrics = ["owo-ctl/debug-metrics"]
+
 [dependencies]
 libc.workspace = true
 owo-ctl.workspace = true
