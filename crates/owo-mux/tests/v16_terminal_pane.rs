@@ -5,15 +5,15 @@
 //! (`OwO-Workshop/owo-core-v2#63`).
 
 use owo_ctl::LayoutRect;
-use owo_mux::DisplayMode;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteRegistry};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame};
 use owo_mux::terminal_pane::{
-    MAX_VIEWER_SCROLLBACK_BYTES, PtyStreamTerminal, TelemetryStripData, TerminalColor, Vt100Screen,
+    PtyStreamTerminal, TelemetryStripData, TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES,
 };
+use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -98,7 +98,10 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     let r1 = &screen.visible_viewport_rows()[1];
     assert_eq!(r1[0].ch, 'Z');
     assert_eq!(r1[1].ch, 'N');
-    assert!(!r1[1].bold, "unsupported 38;3;1m must not execute trailing 1 as bold");
+    assert!(
+        !r1[1].bold,
+        "unsupported 38;3;1m must not execute trailing 1 as bold"
+    );
     assert_eq!(r1[2].ch, 'C');
     assert_eq!(r1[2].fg, Some(TerminalColor::Rgb(255, 10, 20)));
     assert_eq!(r1[3].ch, 'K');
@@ -118,7 +121,15 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     term.screen_mut().feed_bytes(b"abcd");
     let mut wrap_scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
     let mut wrap_hits = Vec::new();
-    term.append_terminal_scene(0.0, 0.0, 400.0, 300.0, &theme, &mut wrap_scene, &mut wrap_hits);
+    term.append_terminal_scene(
+        0.0,
+        0.0,
+        400.0,
+        300.0,
+        &theme,
+        &mut wrap_scene,
+        &mut wrap_hits,
+    );
     let wrap_cursor = wrap_scene
         .quads
         .iter()
@@ -254,7 +265,10 @@ fn append_terminal_scene_renders_ansi_grid_composer_telemetry_and_omits_missing(
             .find(|q| q.id == id)
             .map(|q| q.color)
     };
-    assert_eq!(find_fill_color("telemetry_fill_cpu"), Some(boring_theme.tokens.ok));
+    assert_eq!(
+        find_fill_color("telemetry_fill_cpu"),
+        Some(boring_theme.tokens.ok)
+    );
     assert_eq!(
         find_fill_color("telemetry_fill_ram"),
         Some(boring_theme.tokens.warn)
@@ -383,14 +397,8 @@ fn append_terminal_scene_renders_ansi_grid_composer_telemetry_and_omits_missing(
         "cursor / prompt accent color must appear in rendered pixels"
     );
     // Non-background glyph pixels must exist inside the terminal viewport area
-    let term_glyph_px = count_non_bg_pixels(
-        &rendered_fun,
-        60,
-        120,
-        1200,
-        500,
-        fun_theme.tokens.term_bg,
-    );
+    let term_glyph_px =
+        count_non_bg_pixels(&rendered_fun, 60, 120, 1200, 500, fun_theme.tokens.term_bg);
     assert!(
         term_glyph_px > 400,
         "expected crisp 0xProto terminal glyph pixels, got {term_glyph_px}"
@@ -454,15 +462,7 @@ fn empty_terminal_shows_welcome_line_and_empty_composer_shows_placeholder() -> T
 
     let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
     let mut hit_rects = Vec::new();
-    term.append_terminal_scene(
-        10.0,
-        10.0,
-        780.0,
-        600.0,
-        &theme,
-        &mut scene,
-        &mut hit_rects,
-    );
+    term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
 
     assert!(
         scene
@@ -561,17 +561,11 @@ fn empty_terminal_shows_welcome_line_and_empty_composer_shows_placeholder() -> T
         &mut clamped_hits,
     );
     assert!(
-        clamped_scene
-            .texts
-            .iter()
-            .any(|t| t.text == "CTX 100%")
+        clamped_scene.texts.iter().any(|t| t.text == "CTX 100%")
             && clamped_scene.texts.iter().any(|t| t.text == "CPU 100%")
     );
     assert!(
-        clamped_scene
-            .texts
-            .iter()
-            .any(|t| t.text == "  echo ok"),
+        clamped_scene.texts.iter().any(|t| t.text == "  echo ok"),
         "composer must expand Tab and preserve multi-line structure"
     );
     assert!(term.screen().scrollback_bytes() <= MAX_VIEWER_SCROLLBACK_BYTES);

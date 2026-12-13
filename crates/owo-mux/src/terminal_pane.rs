@@ -12,10 +12,10 @@ use std::os::unix::net::UnixStream;
 
 use owo_ctl::LayoutRect;
 
-use crate::DisplayMode;
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::DisplayMode;
 
 /// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
 pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
@@ -115,8 +115,15 @@ pub struct ResizeRequest {
 enum ParserState {
     Ground,
     Escape,
-    Csi { params: String, overflowed: bool },
-    Osc { buf: String, esc_seen: bool, overflowed: bool },
+    Csi {
+        params: String,
+        overflowed: bool,
+    },
+    Osc {
+        buf: String,
+        esc_seen: bool,
+        overflowed: bool,
+    },
 }
 
 /// Pure incremental VT100 / ANSI screen grid + bounded scrollback buffer.
@@ -241,7 +248,10 @@ impl Vt100Screen {
     pub fn scroll_lines(&mut self, delta: isize) {
         let max_offset = self.scrollback_cells.len();
         if delta >= 0 {
-            self.scroll_offset = self.scroll_offset.saturating_add(delta as usize).min(max_offset);
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_offset);
         } else {
             self.scroll_offset = self.scroll_offset.saturating_sub(delta.unsigned_abs());
         }
@@ -502,8 +512,10 @@ impl Vt100Screen {
                 .rposition(|c| *c != TerminalCell::default())
                 .map_or(0, |idx| idx + 1);
             evicted.truncate(trimmed_len);
-            let line_bytes =
-                text.len() + evicted.len().saturating_mul(std::mem::size_of::<TerminalCell>());
+            let line_bytes = text.len()
+                + evicted
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TerminalCell>());
             self.scrollback.push_back(text);
             self.scrollback_cells.push_back(evicted);
             self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
@@ -514,8 +526,9 @@ impl Vt100Screen {
                 let dropped_text = self.scrollback.pop_front();
                 let dropped_cells = self.scrollback_cells.pop_front();
                 let dropped_bytes = dropped_text.map_or(0, |s| s.len())
-                    + dropped_cells
-                        .map_or(0, |v| v.len().saturating_mul(std::mem::size_of::<TerminalCell>()));
+                    + dropped_cells.map_or(0, |v| {
+                        v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
+                    });
                 self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
             }
             if self.scroll_offset > 0 {
@@ -749,11 +762,7 @@ impl PtyStreamTerminal {
         }
     }
 
-    pub fn new(
-        session_id: impl Into<String>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Self, TerminalError> {
+    pub fn new(session_id: impl Into<String>, cols: u16, rows: u16) -> Result<Self, TerminalError> {
         let mut screen = Vt100Screen::new(cols, rows)?;
         let session_id = session_id.into();
         screen.feed_bytes(
@@ -1103,7 +1112,8 @@ impl PtyStreamTerminal {
             if monitor_open { t.panel_2 } else { t.panel },
         ));
         let cell_count = 6usize;
-        let cell_w = (((w - 36.0) - (cell_count as f64 - 1.0) * 8.0) / (cell_count as f64)).max(16.0);
+        let cell_w =
+            (((w - 36.0) - (cell_count as f64 - 1.0) * 8.0) / (cell_count as f64)).max(16.0);
         let fill_pcts = [0.34, 0.28, 0.46, 0.18, 0.44, 0.62];
         for (idx, pct) in fill_pcts.iter().enumerate() {
             let tx = x + 18.0 + (idx as f64) * (cell_w + 8.0);
@@ -1263,12 +1273,7 @@ fn append_offline_banner(
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) -> f64 {
-    let PaneRect {
-        x,
-        y,
-        w,
-        h: max_h,
-    } = rect;
+    let PaneRect { x, y, w, h: max_h } = rect;
     let banner_h = 28.0_f64.min(max_h);
     if banner_h < 18.0 {
         return 0.0;
@@ -1356,9 +1361,7 @@ fn effective_cell_style(
             bold: cell.bold,
         };
     }
-    let base_fg = cell
-        .fg
-        .map_or(t.text, |c| resolve_terminal_color(c, theme));
+    let base_fg = cell.fg.map_or(t.text, |c| resolve_terminal_color(c, theme));
     let base_bg = cell.bg.map(|c| resolve_terminal_color(c, theme));
     if cell.inverse {
         ResolvedCellStyle {
@@ -1601,7 +1604,10 @@ fn append_composer(
         return;
     }
 
-    let normalized = draft.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
+    let normalized = draft
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "  ");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let visible: &[&str] = if lines.len() > 2 {
         &lines[lines.len() - 2..]
