@@ -55,10 +55,10 @@ use crate::render_target::{
 use crate::right_panel::{push_px_icon_themed, RightPanelState, RightPanelTab};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
-    composer_geometry_for_pane, composer_max_cols_for_width, main_frame_rect, PtyStreamTerminal,
-    ResizeRequest, TelemetryStripData, TerminalError,
+    composer_geometry_for_pane, composer_max_cols_for_width, main_frame_rect,
+    terminal_grid_for_pane, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
 };
-use crate::text_editor::{format_dropped_payload, DroppedPayload};
+use crate::text_editor::{format_dropped_payload, DroppedPayload, TextEditor};
 use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
@@ -243,20 +243,17 @@ pub fn compute_v16_layout(
     }
 }
 
-/// Computes active VT100 terminal `(cols, rows)` fitting the Variant `#16` terminal viewport.
+/// Computes active VT100 terminal `(cols, rows)` fitting the Variant `#16` terminal viewport
+/// at the renderer's `21.0px` line height (default 2-line composer, connected link).
 #[must_use]
 pub fn terminal_grid_for_viewport(
     logical_width: u32,
     logical_height: u32,
     right_panel_open: bool,
 ) -> (u16, u16) {
-    let layout = compute_v16_layout(logical_width, logical_height, right_panel_open);
-    let [_, _, tw, th] = layout.terminal;
-    let grid_w = (tw - 36.0).max(8.06);
-    let grid_h = (th - 116.0).max(19.0);
-    let cols = ((grid_w / 8.06).floor() as u32).clamp(20, 320) as u16;
-    let rows = ((grid_h / 19.0).floor() as u32).clamp(6, 120) as u16;
-    (cols, rows)
+    let [x, y, w, h] = compute_v16_layout(logical_width, logical_height, right_panel_open).terminal;
+    let empty_composer = TextEditor::new();
+    terminal_grid_for_pane(Rect::new(x, y, w, h), &empty_composer, false)
 }
 
 /// Outbound PTY intent queued by [`BoringShell`] for [`crate::runtime_bridge::MuxRuntime`] to send to `owo-ptyd`.
@@ -1248,7 +1245,13 @@ impl BoringShell {
     /// Cuts and returns the active composer text selection for clipboard cut (`Cmd+X`), if any.
     pub fn composer_cut_selection(&mut self) -> Option<String> {
         if self.composer_shortcut_active() {
-            self.terminal.composer_cut_selection()
+            let (w, h) = self.last_viewport;
+            let grid_before = self.terminal_grid_for_current_state(w, h);
+            let cut = self.terminal.composer_cut_selection();
+            if cut.is_some() && self.terminal_grid_for_current_state(w, h) != grid_before {
+                let _ = self.sync_terminal_grid_for_current_viewport();
+            }
+            cut
         } else {
             None
         }
@@ -1281,9 +1284,15 @@ impl BoringShell {
         logical_height: u32,
     ) -> String {
         self.last_viewport = (logical_width, logical_height);
+        let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
         let rects = self.build_hit_rects(logical_width, logical_height);
-        self.handle_dropped_payload_with_rects(payload, pt, &rects)
-            .1
+        let action = self
+            .handle_dropped_payload_with_rects(payload, pt, &rects)
+            .1;
+        if self.terminal_grid_for_current_state(logical_width, logical_height) != grid_before {
+            let _ = self.sync_terminal_grid_for_viewport(logical_width, logical_height);
+        }
+        action
     }
 
     /// Returns `true` when the terminal viewport (not composer, sidebars, inline edits, or overlays)
@@ -1743,6 +1752,7 @@ impl BoringShell {
     /// Updates live `#v16Telemetry` strip values (`CTX/5H/7D/CPU/RAM/SSD`) across active & cached
     /// sessions' host metrics.
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
+        let was_offline = self.terminal.is_offline_banner_visible();
         self.terminal.set_telemetry(snapshot);
         for term in self.session_terminals.values_mut() {
             let mut t = *term.telemetry();
@@ -1750,6 +1760,9 @@ impl BoringShell {
             t.ram_pct = snapshot.ram_pct;
             t.ssd_pct = snapshot.ssd_pct;
             term.set_telemetry(t);
+        }
+        if self.terminal.is_offline_banner_visible() != was_offline {
+            let _ = self.sync_terminal_grid_for_current_viewport();
         }
     }
 
@@ -1955,10 +1968,14 @@ impl BoringShell {
 
     pub fn attach_active_pty_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
+        let was_offline = self.terminal.is_offline_banner_visible();
         self.terminal.attach_stream(stream)?;
         let mut tele = *self.terminal.telemetry();
         tele.link_offline = false;
         self.terminal.set_telemetry(tele);
+        if self.terminal.is_offline_banner_visible() != was_offline {
+            let _ = self.sync_terminal_grid_for_current_viewport();
+        }
         if self.live_workspace {
             self.monitor_wire.set_live_pty_info(
                 Some(self.terminal.session_id().to_owned()),
@@ -2034,6 +2051,41 @@ impl BoringShell {
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
         self.terminal.send_input(bytes)
+    }
+
+    /// Computes the exact VT100 `(cols, rows)` for `(logical_width, logical_height)` given the
+    /// current right-panel state, composer height, and offline banner visibility.
+    #[must_use]
+    pub fn terminal_grid_for_current_state(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> (u16, u16) {
+        let pane = self.terminal_pane_rect((logical_width, logical_height));
+        self.terminal.grid_for_pane(pane)
+    }
+
+    /// Re-syncs active VT100/PTY dimensions to match `(logical_width, logical_height)`,
+    /// current right-panel state, composer height, and offline banner visibility.
+    ///
+    /// Idempotent: emits `PtyShellAction::ResizeSession` only when `(cols, rows)` changes.
+    pub fn sync_terminal_grid_for_viewport(
+        &mut self,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> bool {
+        self.last_viewport = (logical_width, logical_height);
+        let (cols, rows) = self.terminal_grid_for_current_state(logical_width, logical_height);
+        let cur = self.terminal.screen();
+        if cur.cols() == cols && cur.rows() == rows {
+            return false;
+        }
+        self.resize_active_terminal(cols, rows).is_ok()
+    }
+
+    fn sync_terminal_grid_for_current_viewport(&mut self) -> bool {
+        let (w, h) = self.last_viewport;
+        self.sync_terminal_grid_for_viewport(w, h)
     }
 
     pub fn resize_active_terminal(
@@ -4765,6 +4817,7 @@ impl BoringShell {
         scale: f64,
         now_ms: u64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
+        self.last_viewport = (logical_width, logical_height);
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
@@ -5047,7 +5100,7 @@ impl BoringShell {
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
-            let was_right_open = self.right_panel.is_open;
+            let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
             let rects = self.build_hit_rects(logical_width, logical_height);
             dispatched.push(self.dispatch_event(
                 event,
@@ -5056,13 +5109,9 @@ impl BoringShell {
                 logical_width,
                 logical_height,
             )?);
-            if self.right_panel.is_open != was_right_open {
-                let (cols, rows) = terminal_grid_for_viewport(
-                    logical_width,
-                    logical_height,
-                    self.right_panel.is_open,
-                );
-                let _ = self.resize_active_terminal(cols, rows);
+            let grid_after = self.terminal_grid_for_current_state(logical_width, logical_height);
+            if grid_after != grid_before {
+                let _ = self.sync_terminal_grid_for_viewport(logical_width, logical_height);
             }
         }
 
@@ -5617,9 +5666,13 @@ impl BoringShell {
         if let Err(err) = self.terminal.send_input(bytes) {
             eprintln!("owo-mux pty write error: {err}");
             if !self.terminal.is_attached() {
+                let was_offline = self.terminal.is_offline_banner_visible();
                 let mut tele = *self.terminal.telemetry();
                 tele.link_offline = true;
                 self.terminal.set_telemetry(tele);
+                if self.terminal.is_offline_banner_visible() != was_offline {
+                    let _ = self.sync_terminal_grid_for_current_viewport();
+                }
             }
         }
     }
@@ -5804,11 +5857,16 @@ impl BoringShell {
         if active.is_empty() {
             return;
         }
+        let (vp_w, vp_h) = self.last_viewport;
+        let grid_before = self.terminal_grid_for_current_state(vp_w, vp_h);
         let active_meta = self.left_rail.active_session().cloned();
         if self.terminal.session_id() == active {
             if let Some(ref s) = active_meta {
                 self.terminal.set_session_name(s.name.clone());
                 self.terminal.set_link_state(s.link_state);
+            }
+            if self.terminal_grid_for_current_state(vp_w, vp_h) != grid_before {
+                let _ = self.sync_terminal_grid_for_current_viewport();
             }
             return;
         }
@@ -5867,6 +5925,9 @@ impl BoringShell {
         if let Some(ref s) = active_meta {
             self.terminal.set_session_name(s.name.clone());
             self.terminal.set_link_state(s.link_state);
+        }
+        if self.terminal_grid_for_current_state(vp_w, vp_h) != grid_before {
+            let _ = self.sync_terminal_grid_for_current_viewport();
         }
         if self.live_workspace {
             self.monitor_wire.set_live_pty_info(
