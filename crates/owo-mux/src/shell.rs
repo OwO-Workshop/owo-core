@@ -58,7 +58,7 @@ use crate::terminal_pane::{
     composer_geometry_for_pane, composer_max_cols_for_width, main_frame_rect, PtyStreamTerminal,
     ResizeRequest, TelemetryStripData, TerminalError,
 };
-use crate::text_editor::format_dropped_file_paths;
+use crate::text_editor::{format_dropped_payload, DroppedPayload};
 use crate::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
@@ -1263,9 +1263,41 @@ impl BoringShell {
         logical_width: u32,
         logical_height: u32,
     ) -> String {
+        self.handle_dropped_payload(
+            &DroppedPayload::LocalFiles(paths.to_vec()),
+            pt,
+            logical_width,
+            logical_height,
+        )
+    }
+
+    /// Handles a native drag-and-drop payload (local file URLs, remote URLs, or plain text /
+    /// remote paths) at logical viewport point `pt`, routing cleanly into the composer or active PTY.
+    pub fn handle_dropped_payload(
+        &mut self,
+        payload: &DroppedPayload,
+        pt: (f64, f64),
+        logical_width: u32,
+        logical_height: u32,
+    ) -> String {
         self.last_viewport = (logical_width, logical_height);
         let rects = self.build_hit_rects(logical_width, logical_height);
-        self.handle_dropped_files_with_rects(paths, pt, &rects).1
+        self.handle_dropped_payload_with_rects(payload, pt, &rects)
+            .1
+    }
+
+    /// Returns `true` when the terminal viewport (not composer, sidebars, inline edits, or overlays)
+    /// owns direct keyboard focus for driving the attached PTY.
+    #[must_use]
+    pub fn terminal_viewport_focused(&self) -> bool {
+        !self.terminal.composer_focused()
+            && matches!(self.focused_panel, None | Some(PanelFocus::Center))
+            && !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+    }
+
+    fn terminal_pty_input_active(&self) -> bool {
+        self.terminal.is_attached() && self.terminal_viewport_focused()
     }
 
     fn composer_shortcut_active(&self) -> bool {
@@ -1292,35 +1324,57 @@ impl BoringShell {
         pt: (f64, f64),
         rects: &[LayoutRect],
     ) -> (Option<String>, String) {
+        self.handle_dropped_payload_with_rects(
+            &DroppedPayload::LocalFiles(paths.to_vec()),
+            pt,
+            rects,
+        )
+    }
+
+    fn handle_dropped_payload_with_rects(
+        &mut self,
+        payload: &DroppedPayload,
+        pt: (f64, f64),
+        rects: &[LayoutRect],
+    ) -> (Option<String>, String) {
         self.file_drag_hover = false;
         self.file_drag_over_composer = false;
         let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
-        let formatted = format_dropped_file_paths(paths);
-        if formatted.is_empty() {
+        let Some(formatted) = format_dropped_payload(payload) else {
             return (hit, "drop_files:0".to_owned());
-        }
+        };
+        let prefix = match payload {
+            DroppedPayload::LocalFiles(_) => "drop_files",
+            DroppedPayload::RemoteUrls(_) => "drop_urls",
+            DroppedPayload::PlainText(_) => "drop_text",
+        };
+        self.set_focused_panel(None);
+        let _ = self.left_rail.cancel_inline_edit();
         let over_composer = hit.as_deref() == Some("terminal_composer");
         if over_composer || self.terminal.composer_focused() || !self.terminal.is_attached() {
-            let needs_leading_space = !self.terminal.composer().has_selection() && {
-                let cursor = self.terminal.composer_cursor();
-                self.terminal
-                    .composer_draft()
-                    .get(..cursor)
-                    .and_then(|prefix| prefix.chars().next_back())
-                    .is_some_and(|ch| !ch.is_whitespace())
-            };
+            let needs_leading_space =
+                formatted.is_path_like && !self.terminal.composer().has_selection() && {
+                    let cursor = self.terminal.composer_cursor();
+                    self.terminal
+                        .composer_draft()
+                        .get(..cursor)
+                        .and_then(|prefix_str| prefix_str.chars().next_back())
+                        .is_some_and(|ch| !ch.is_whitespace())
+                };
             if needs_leading_space {
-                self.terminal.push_composer_text(&format!(" {formatted}"));
+                self.terminal
+                    .push_composer_text(&format!(" {}", formatted.text));
             } else {
-                self.terminal.push_composer_text(&formatted);
+                self.terminal.push_composer_text(&formatted.text);
             }
             self.terminal.set_composer_focused(true);
             self.focused_id = Some("terminal_composer".to_owned());
-            (hit, format!("drop_files:composer:{}", paths.len()))
+            (hit, format!("{prefix}:composer:{}", formatted.item_count))
         } else {
+            self.focused_id = Some("terminal_viewport".to_owned());
             self.terminal.scroll_to_bottom();
-            self.write_pty_or_mark_offline(formatted.as_bytes());
-            (hit, format!("drop_files:pty:{}", paths.len()))
+            self.write_pty_or_mark_offline(formatted.text.as_bytes());
+            (hit, format!("{prefix}:pty:{}", formatted.item_count))
         }
     }
 
@@ -2532,8 +2586,13 @@ impl BoringShell {
 
         // 3. Center flush Terminal + Composer + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
-        self.terminal
-            .append_terminal_scene(cx, cy, cw, ch, theme, scene, hit_rects);
+        self.terminal.append_terminal_scene_with_focus(
+            Rect::new(cx, cy, cw, ch),
+            theme,
+            self.terminal_viewport_focused(),
+            scene,
+            hit_rects,
+        );
 
         if self.file_drag_hover {
             let pane_rect = Rect::new(cx, cy, cw, ch);
@@ -5360,7 +5419,9 @@ impl BoringShell {
                             self.wire_scrub_dragging = true;
                             self.scrub_wire_track_at(rects, pt.0);
                         } else if tid == "terminal_composer" && !self.any_overlay_open() {
+                            let _ = self.left_rail.cancel_inline_edit();
                             self.terminal.set_composer_focused(true);
+                            self.focused_id = Some("terminal_composer".to_owned());
                             let pane = self.terminal_pane_rect((logical_width, logical_height));
                             let (vrow, vcol, max_cols) =
                                 self.terminal.composer_point_to_visual(pane, pt);
@@ -5371,6 +5432,13 @@ impl BoringShell {
                                 self.shift_held,
                             );
                             self.composer_selecting = true;
+                        } else if matches!(tid.as_str(), "terminal_viewport" | "terminal_pane")
+                            && !self.any_overlay_open()
+                        {
+                            let _ = self.left_rail.cancel_inline_edit();
+                            self.terminal.set_composer_focused(false);
+                            self.composer_selecting = false;
+                            self.focused_id = Some("terminal_viewport".to_owned());
                         }
                     }
                 }
@@ -6360,7 +6428,8 @@ impl BoringShell {
                         return "key_tap:shift+enter->composer_newline".to_owned();
                     }
                     if self.terminal.composer_focused()
-                        || !self.terminal.composer_draft().is_empty()
+                        || (!self.terminal.is_attached()
+                            && !self.terminal.composer_draft().is_empty())
                     {
                         if let Some(submitted) = self.terminal.composer_submit() {
                             if self.terminal.is_attached() {
@@ -6421,6 +6490,11 @@ impl BoringShell {
                         self.terminal.composer_delete_forward();
                         return "key_tap:delete->composer".to_owned();
                     }
+                    if self.terminal_pty_input_active() {
+                        self.terminal.scroll_to_bottom();
+                        self.write_pty_or_mark_offline(b"\x1b[3~");
+                        return "key_tap:delete->pty".to_owned();
+                    }
                 }
                 "home" => {
                     if composer_active {
@@ -6429,6 +6503,11 @@ impl BoringShell {
                             .move_line_start(composer_max_cols, has_shift);
                         return "key_tap:home->composer".to_owned();
                     }
+                    if self.terminal_pty_input_active() {
+                        self.terminal.scroll_to_bottom();
+                        self.write_pty_or_mark_offline(b"\x1b[H");
+                        return "key_tap:home->pty".to_owned();
+                    }
                 }
                 "end" => {
                     if composer_active {
@@ -6436,6 +6515,11 @@ impl BoringShell {
                             .composer_mut()
                             .move_line_end(composer_max_cols, has_shift);
                         return "key_tap:end->composer".to_owned();
+                    }
+                    if self.terminal_pty_input_active() {
+                        self.terminal.scroll_to_bottom();
+                        self.write_pty_or_mark_offline(b"\x1b[F");
+                        return "key_tap:end->pty".to_owned();
                     }
                 }
                 "tab" => {
@@ -6482,6 +6566,7 @@ impl BoringShell {
                                 return "key_tap:up->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
+                                self.terminal.scroll_to_bottom();
                                 self.write_pty_or_mark_offline(b"\x1b[A");
                                 return "key_tap:up->pty".to_owned();
                             }
@@ -6502,6 +6587,7 @@ impl BoringShell {
                                 return "key_tap:down->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
+                                self.terminal.scroll_to_bottom();
                                 self.write_pty_or_mark_offline(b"\x1b[B");
                                 return "key_tap:down->pty".to_owned();
                             }
@@ -6516,6 +6602,7 @@ impl BoringShell {
                                 return "key_tap:right->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
+                                self.terminal.scroll_to_bottom();
                                 self.write_pty_or_mark_offline(b"\x1b[C");
                                 return "key_tap:right->pty".to_owned();
                             }
@@ -6530,6 +6617,7 @@ impl BoringShell {
                                 return "key_tap:left->composer".to_owned();
                             }
                             if self.terminal.is_attached() {
+                                self.terminal.scroll_to_bottom();
                                 self.write_pty_or_mark_offline(b"\x1b[D");
                                 return "key_tap:left->pty".to_owned();
                             }
@@ -7390,7 +7478,10 @@ impl BoringShell {
                 "click:terminal_reconnect".to_owned()
             }
             "terminal_composer" => {
+                self.set_focused_panel(None);
+                let _ = self.left_rail.cancel_inline_edit();
                 self.terminal.set_composer_focused(true);
+                self.focused_id = Some("terminal_composer".to_owned());
                 let pane = self.terminal_pane_rect(viewport);
                 let (vrow, vcol, max_cols) = self.terminal.composer_point_to_visual(pane, pt);
                 if count >= 3 {
@@ -7419,8 +7510,11 @@ impl BoringShell {
                 "click:terminal_composer".to_owned()
             }
             "terminal_viewport" | "terminal_pane" => {
+                self.set_focused_panel(None);
+                let _ = self.left_rail.cancel_inline_edit();
                 self.terminal.set_composer_focused(false);
                 self.composer_selecting = false;
+                self.focused_id = Some("terminal_viewport".to_owned());
                 format!("click:{target_id}")
             }
             "right_tab_tickets" => {

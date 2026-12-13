@@ -14,7 +14,7 @@ use owo_mux::shell::{compute_v16_layout, BoringShell};
 use owo_mux::terminal_pane::{
     composer_geometry_for_pane, PtyStreamTerminal, COMPOSER_CELL_WIDTH, COMPOSER_LINE_HEIGHT,
 };
-use owo_mux::text_editor::{format_dropped_file_paths, TextEditor};
+use owo_mux::text_editor::{format_dropped_file_paths, DroppedPayload, TextEditor};
 use owo_mux::DisplayMode;
 use serde_json::Map;
 
@@ -533,6 +533,311 @@ fn shell_file_drop_routes_to_composer_or_pty_and_toggles_drop_zone_highlight() -
     assert_eq!(
         shell.terminal().composer_draft(),
         "'/tmp/it'\\''s replaced.md'"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pty_and_shows_focus_cue(
+) -> TestResult {
+    let clock = ManualClock::new(4_000);
+    let mut shell = BoringShell::new();
+    let width = 1_440u32;
+    let height = 900u32;
+
+    let (client_stream, mut pty_peer) = UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    // Put composer draft in place, focus composer, then move focus to LeftRail and start an inline rename.
+    shell.terminal_mut().set_composer_draft("pending draft");
+    shell.terminal_mut().set_composer_focused(true);
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![
+            key_tap("arrowleft", &["cmd"], 1),
+            key_tap("arrowleft", &["cmd"], 1),
+        ]),
+        &clock,
+        width,
+        height,
+    )?;
+    assert!(shell.focused_panel().is_some());
+    let active_sid = shell.left_rail().active_session_id().to_owned();
+    assert!(shell.left_rail_mut().start_rename_session(&active_sid));
+    assert!(shell.left_rail().inline_edit().is_some());
+
+    // While composer + sidebar panel are active, terminal cursor must be hollow (not solid fill)
+    // and no terminal_viewport_focus_border should be shown.
+    let (unfocused_scene, _) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    let hollow_cursor = unfocused_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_cursor")
+        .ok_or("missing terminal_cursor when unfocused")?;
+    assert_eq!(
+        hollow_cursor.color.a, 0,
+        "terminal_cursor must be hollow when terminal_viewport does not have focus"
+    );
+    assert!(
+        hollow_cursor.border_color.is_some() && hollow_cursor.border_width > 0.0,
+        "hollow terminal_cursor must have a crisp accent border"
+    );
+    assert!(
+        !unfocused_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_viewport_focus_border"),
+        "terminal_viewport_focus_border must not render while terminal_viewport is unfocused"
+    );
+
+    // Click terminal_viewport: clears focused_panel, cancels inline edit, unfocuses composer,
+    // focuses terminal_viewport.
+    let click_outcome = shell.inject_batch_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("terminal_viewport".into()),
+        }]),
+        &clock,
+        width,
+        height,
+    )?;
+    assert_eq!(shell.focused_panel(), None);
+    assert!(
+        shell.left_rail().inline_edit().is_none(),
+        "clicking terminal_viewport must cancel active inline edit"
+    );
+    assert!(!shell.terminal().composer_focused());
+    assert_eq!(
+        click_outcome.focused_id.as_deref(),
+        Some("terminal_viewport")
+    );
+
+    // Visual focus cue: solid cursor + subtle active border, and NO composer caret despite non-empty draft.
+    let (focused_scene, _) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    let solid_cursor = focused_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_cursor")
+        .ok_or("missing terminal_cursor when focused")?;
+    assert_eq!(
+        solid_cursor.color.a, 255,
+        "terminal_cursor must be solid when terminal_viewport has focus"
+    );
+    assert!(
+        focused_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_viewport_focus_border"),
+        "terminal_viewport_focus_border must render when terminal_viewport has focus"
+    );
+    assert!(
+        !focused_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_composer_caret"),
+        "composer caret must stay hidden when composer is unfocused (even with non-empty draft)"
+    );
+
+    // Route Enter (even with non-empty composer draft!), Escape, Arrows, Delete, Home, End, and text to PTY!
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![
+            key_tap("enter", &[], 1),
+            key_tap("escape", &[], 1),
+            key_tap("arrowup", &[], 1),
+            key_tap("arrowdown", &[], 1),
+            key_tap("arrowright", &[], 1),
+            key_tap("arrowleft", &[], 1),
+            key_tap("delete", &[], 1),
+            key_tap("home", &[], 1),
+            key_tap("end", &[], 1),
+            InjectEvent::Text { text: "ls".into() },
+        ]),
+        &clock,
+        width,
+        height,
+    )?;
+
+    let mut pty_buf = vec![0u8; 256];
+    let n = pty_peer.read(&mut pty_buf)?;
+    assert_eq!(
+        &pty_buf[..n],
+        b"\r\x1b\x1b[A\x1b[B\x1b[C\x1b[D\x1b[3~\x1b[H\x1b[Fls"
+    );
+    assert_eq!(
+        shell.terminal().composer_draft(),
+        "pending draft",
+        "Enter in focused terminal_viewport must NOT submit or clear non-empty composer draft"
+    );
+
+    // Clicking terminal_composer restores composer focus: hollow cursor, caret visible,
+    // and Enter submits the composer draft to the PTY.
+    let comp_click = shell.inject_batch_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("terminal_composer".into()),
+        }]),
+        &clock,
+        width,
+        height,
+    )?;
+    assert_eq!(comp_click.focused_id.as_deref(), Some("terminal_composer"));
+    assert!(shell.terminal().composer_focused());
+    let (comp_scene, comp_hits_boring) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    assert!(
+        comp_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_composer_caret"),
+        "composer caret must appear when composer is focused"
+    );
+    assert!(
+        !comp_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_viewport_focus_border"),
+        "terminal_viewport_focus_border must hide when composer is focused"
+    );
+    let comp_cursor = comp_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_cursor")
+        .ok_or("missing terminal_cursor when composer focused")?;
+    assert_eq!(comp_cursor.color.a, 0);
+
+    // §3.4 Strict Layout Invariance holds across Boring and Fun with focus cues active.
+    shell.set_display_mode(DisplayMode::Fun);
+    let (_, comp_hits_fun) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    assert_eq!(comp_hits_boring, comp_hits_fun);
+    shell.set_display_mode(DisplayMode::Boring);
+
+    // Enter inside focused composer submits draft + CR to PTY.
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![key_tap("enter", &[], 1)]),
+        &clock,
+        width,
+        height,
+    )?;
+    let n2 = pty_peer.read(&mut pty_buf)?;
+    assert_eq!(&pty_buf[..n2], b"pending draft\r");
+    assert!(shell.terminal().composer_draft().is_empty());
+
+    // Clicking terminal_pane also normalizes focus to terminal_viewport.
+    let pane_click = shell.inject_batch_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("terminal_pane".into()),
+        }]),
+        &clock,
+        width,
+        height,
+    )?;
+    assert_eq!(pane_click.focused_id.as_deref(), Some("terminal_viewport"));
+    assert!(!shell.terminal().composer_focused());
+
+    Ok(())
+}
+
+#[test]
+fn shell_remote_url_host_path_and_plain_text_drops_route_cleanly_to_pty_and_composer() -> TestResult
+{
+    let clock = ManualClock::new(5_000);
+    let mut shell = BoringShell::new();
+    let width = 1_440u32;
+    let height = 900u32;
+
+    let (client_stream, mut pty_peer) = UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+
+    let (_, rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    let comp_rect = find_rect(&rects, "terminal_composer").ok_or("missing terminal_composer")?;
+    let view_rect = find_rect(&rects, "terminal_viewport").ok_or("missing terminal_viewport")?;
+    let comp_pt = (
+        comp_rect.x + comp_rect.width * 0.5,
+        comp_rect.y + comp_rect.height * 0.5,
+    );
+    let view_pt = (
+        view_rect.x + view_rect.width * 0.5,
+        view_rect.y + view_rect.height * 0.5,
+    );
+
+    // 1. Remote SFTP/SSH URLs dropped on terminal_viewport go straight to attached PTY.
+    shell.terminal_mut().set_composer_focused(false);
+    let act1 = shell.handle_dropped_payload(
+        &DroppedPayload::RemoteUrls(vec![
+            "sftp://deploy@prod/var/log/app.log".into(),
+            "ssh://dev@box/srv/my repo".into(),
+        ]),
+        view_pt,
+        width,
+        height,
+    );
+    assert_eq!(act1, "drop_urls:pty:2");
+    let mut pty_buf = vec![0u8; 512];
+    let n1 = pty_peer.read(&mut pty_buf)?;
+    assert_eq!(
+        std::str::from_utf8(&pty_buf[..n1])?,
+        "sftp://deploy@prod/var/log/app.log 'ssh://dev@box/srv/my repo'"
+    );
+
+    // 2. Remote host:/path plain text dropped on terminal_viewport goes straight to PTY.
+    let act2 = shell.handle_dropped_payload(
+        &DroppedPayload::PlainText("ubuntu@10.0.0.5:/srv/my report.pdf\n".into()),
+        view_pt,
+        width,
+        height,
+    );
+    assert_eq!(act2, "drop_text:pty:1");
+    let n2 = pty_peer.read(&mut pty_buf)?;
+    assert_eq!(
+        std::str::from_utf8(&pty_buf[..n2])?,
+        "'ubuntu@10.0.0.5:/srv/my report.pdf'"
+    );
+
+    // 3. Plain text snippet dropped on terminal_composer inserts unquoted and focuses composer;
+    //    subsequent remote URL appends with a space separator.
+    let act3 = shell.handle_dropped_payload(
+        &DroppedPayload::PlainText("scp ".into()),
+        comp_pt,
+        width,
+        height,
+    );
+    assert_eq!(act3, "drop_text:composer:1");
+    assert!(shell.terminal().composer_focused());
+    assert_eq!(shell.terminal().composer_draft(), "scp ");
+
+    let act4 = shell.handle_dropped_payload(
+        &DroppedPayload::PlainText("prod-box:/var/log/syslog".into()),
+        comp_pt,
+        width,
+        height,
+    );
+    assert_eq!(act4, "drop_text:composer:1");
+    assert_eq!(
+        shell.terminal().composer_draft(),
+        "scp prod-box:/var/log/syslog"
+    );
+
+    let act5 = shell.handle_dropped_payload(
+        &DroppedPayload::RemoteUrls(vec!["https://example.com/a?x=1&y=2".into()]),
+        view_pt,
+        width,
+        height,
+    );
+    assert_eq!(act5, "drop_urls:composer:1");
+    assert_eq!(
+        shell.terminal().composer_draft(),
+        "scp prod-box:/var/log/syslog 'https://example.com/a?x=1&y=2'"
     );
 
     Ok(())
