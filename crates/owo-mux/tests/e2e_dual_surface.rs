@@ -1131,3 +1131,133 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     assert!(!bad_out.status.success(), "path traversal capture MUST fail closed");
     Ok(())
 }
+
+#[test]
+fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestResult {
+    let tmp = TempDir::new("tier4-fuzz")?;
+    let shm_dir = tmp.path().join("shm");
+    fs::create_dir_all(&shm_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let (shm_writer, shm_fd) = owo_ctl::ShmRegion::create_unlinked(&shm_dir, 16 * 1024)?;
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new(
+        owo_mux::clock::ManualClock::new(5_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+    )?
+    .with_owo_home(tmp.path().to_path_buf());
+    rt.attach_shm_fd(&shm_fd)?;
+
+    // Switch to Fun mode with audio enabled.
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "display.audio": true })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
+
+    // 1. Seed a valid LKG shm frame first.
+    let valid_frame = json!({
+        "game_id": "crabby-jump",
+        "tick": 1,
+        "score": 10,
+        "player_x": 120,
+        "player_y": 240,
+        "jumping": true,
+        "obstacles": []
+    });
+    let _ = shm_writer.write_slot(valid_frame.to_string().as_bytes(), 1)?;
+    let lkg_scene = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(!lkg_scene.0.quads.is_empty());
+
+    // 2. Fuzz attached ShmRegion with adversarial payloads: truncated OWOS header, random bytes,
+    //    bad JSON, huge quad count header, and NUL-filled payload. Must never panic and must keep LKG.
+    let adversarial_payloads: [&[u8]; 5] = [
+        b"OWOS\x01\x00",
+        b"OWOS\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\xff\xff",
+        b"{not valid json!!!",
+        b"\x00\xff\xfe\xfd\x80\x81\x82",
+        b"{\"player_y\": \"not-a-number\"}",
+    ];
+    for payload in adversarial_payloads {
+        let _ = shm_writer.write_slot(payload, 1)?;
+        let (scene, rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        assert_eq!(rects, lkg_scene.1, "layout invariant must survive corrupt shm fuzzing");
+        assert!(!scene.quads.is_empty(), "LKG frame must survive corrupt shm payload");
+    }
+    let st = rt.status();
+    assert_eq!(
+        st.get("corrupt_shm_frames").and_then(Value::as_u64),
+        Some(5),
+        "all 5 corrupt shm frames must be counted without spin-looping"
+    );
+
+    // 3. Hostile config display.mode must fail closed.
+    let bad_mode = rt.apply_config_map(
+        json!({ "display.mode": "../../etc/passwd" })
+            .as_object()
+            .ok_or("obj")?,
+    );
+    assert!(bad_mode.is_err(), "invalid display.mode must fail closed");
+
+    // 4. Oversized > 4 KiB ambient JSON must fail closed.
+    let huge_ambient = format!("{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}", "A".repeat(5_000));
+    let standalone_bridge = owo_mux::runtime_bridge::WiredHabitatSlotBridge::new();
+    assert!(
+        standalone_bridge.apply_ambient_json(huge_ambient.as_bytes()).is_err(),
+        "oversized > 4 KiB ambient JSON must be rejected fail-closed"
+    );
+
+    // 5. OwO Speak Listening hard-mute must stay fail-closed under concurrent audio SFX triggers.
+    rt.apply_state_delta(
+        Some("speak"),
+        "speak.state",
+        false,
+        json!({ "listening": true }).as_object(),
+    );
+    let _ = rt.apply_event(
+        "buddy.audio.cmd",
+        json!({ "cmd": { "op": "play_sfx", "slug": "jump", "volume": 0.9 } })
+            .as_object()
+            .ok_or("obj")?,
+    );
+    let st_muted = rt.status();
+    assert_eq!(st_muted.get("audio_muted"), Some(&Value::Bool(true)));
+
+    // 6. Capture path traversal & symlink escape must fail closed.
+    let symlink_target = tmp.path().join("outside-target.png");
+    let symlink_path = tmp.path().join("global").join("captures").join("escape-link.png");
+    fs::create_dir_all(tmp.path().join("global").join("captures"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&symlink_target, &symlink_path)?;
+    let cap_traversal = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some("../escape.png".into()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: false,
+        host_id: None,
+        extra: Map::new(),
+    });
+    assert!(cap_traversal.is_err(), "traversal capture out_path must fail closed");
+    let cap_symlink = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(symlink_path.to_string_lossy().into_owned()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: false,
+        host_id: None,
+        extra: Map::new(),
+    });
+    assert!(cap_symlink.is_err(), "symlink capture out_path must fail closed");
+    assert!(!symlink_target.exists(), "symlink target must never be created");
+
+    Ok(())
+}

@@ -1548,6 +1548,8 @@ struct PeerConnection {
     registered_service: Mutex<Option<String>>,
 }
 
+const MAX_PENDING_NOTIFY_QUEUE: usize = 512;
+
 impl PeerConnection {
     fn enqueue_notifies(&self, items: Vec<Envelope>) -> bool {
         if items.is_empty() {
@@ -1556,7 +1558,12 @@ impl PeerConnection {
         let Ok(mut q) = self.notify_queue.lock() else {
             return false;
         };
-        q.extend(items);
+        for item in items {
+            if q.len() >= MAX_PENDING_NOTIFY_QUEUE {
+                let _ = q.pop_front();
+            }
+            q.push_back(item);
+        }
         true
     }
 

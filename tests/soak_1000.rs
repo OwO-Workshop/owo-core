@@ -103,40 +103,22 @@ impl Clock for ArcClock {
 fn current_rss_bytes() -> u64 {
     #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct MachTaskBasicInfo {
-            virtual_size: u64,
-            resident_size: u64,
-            resident_size_max: u64,
-            user_time: [u32; 2],
-            system_time: [u32; 2],
-            policy: i32,
-            suspend_count: i32,
-        }
-        const MACH_TASK_BASIC_INFO: u32 = 20;
-        unsafe extern "C" {
-            fn mach_task_self() -> u32;
-            fn task_info(
-                target_task: u32,
-                flavor: u32,
-                task_info_out: *mut MachTaskBasicInfo,
-                task_info_out_cnt: *mut u32,
-            ) -> i32;
-        }
-        let mut info = MachTaskBasicInfo {
-            virtual_size: 0,
-            resident_size: 0,
-            resident_size_max: 0,
-            user_time: [0; 2],
-            system_time: [0; 2],
-            policy: 0,
-            suspend_count: 0,
-        };
-        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-        // SAFETY: `info` is properly sized and `mach_task_self()` targets this process.
-        let rc = unsafe { task_info(mach_task_self(), MACH_TASK_BASIC_INFO, &raw mut info, &raw mut count) };
-        if rc == 0 {
-            return info.resident_size;
+        // Measure Darwin `ri_phys_footprint` (dirty anonymous + non-purgeable Metal/IOKit pages),
+        // excluding clean/purgeable OS file & GPU cache pages that vary across runs.
+        // SAFETY: `rusage_info_v4` is a plain C POD struct where all-zero initialization is valid.
+        let mut rinfo: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        if let Ok(pid) = libc::c_int::try_from(std::process::id()) {
+            // SAFETY: `rinfo` is stack-allocated and matches `RUSAGE_INFO_V4`.
+            let rc = unsafe {
+                libc::proc_pid_rusage(
+                    pid,
+                    libc::RUSAGE_INFO_V4,
+                    (&raw mut rinfo).cast::<libc::rusage_info_t>(),
+                )
+            };
+            if rc == 0 && rinfo.ri_phys_footprint > 0 {
+                return rinfo.ri_phys_footprint;
+            }
         }
     }
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };

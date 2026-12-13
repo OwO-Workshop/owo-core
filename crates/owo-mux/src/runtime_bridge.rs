@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AbilityManifest, AudioCmd, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec,
@@ -102,6 +102,7 @@ struct HabitatBridgeState {
     raw_shm: Option<ShmRegion>,
     raw_shm_scratch: Vec<u8>,
     last_raw_shm_seq: u64,
+    corrupt_shm_frames: u64,
     ambient_frame_seq: u64,
 }
 
@@ -126,6 +127,7 @@ impl HabitatBridgeState {
             raw_shm: None,
             raw_shm_scratch: Vec::new(),
             last_raw_shm_seq: 0,
+            corrupt_shm_frames: 0,
             ambient_frame_seq: 0,
         }
     }
@@ -250,13 +252,17 @@ impl HabitatBridgeState {
                     color: [94, 234, 212, 255],
                 });
             }
-            self.canvas.apply_ambient(AmbientSlotDescriptor {
+            return self.canvas.apply_ambient(AmbientSlotDescriptor {
                 pack_rev: self.pack_rev,
                 frame_seq: seq.max(mg.tick).max(1),
                 sprites: Vec::new(),
                 quads,
-            })?;
+            });
         }
+        // Corrupt or unrecognized shm payload: advance `last_raw_shm_seq` so we do not spin
+        // re-parsing the same bad frame, preserve LKG in `self.canvas`, and record the fault.
+        self.last_raw_shm_seq = seq;
+        self.corrupt_shm_frames = self.corrupt_shm_frames.saturating_add(1);
         Ok(())
     }
 }
@@ -318,6 +324,11 @@ impl WiredHabitatSlotBridge {
             .lock()
             .ok()
             .is_some_and(|g| g.raw_shm.is_some())
+    }
+
+    #[must_use]
+    pub fn corrupt_shm_frames(&self) -> u64 {
+        self.inner.lock().map_or(0, |g| g.corrupt_shm_frames)
     }
 
     #[must_use]
@@ -760,6 +771,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         out.insert("buddy_installed".into(), Value::Bool(self.buddy_installed()));
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
+        out.insert(
+            "corrupt_shm_frames".into(),
+            Value::from(self.bridge.corrupt_shm_frames()),
+        );
         out.insert("minigame_active".into(), Value::Bool(self.minigame_active));
         out.insert("audio_alive".into(), Value::Bool(self.audio.is_queue_alive()));
         out.insert(
@@ -775,8 +790,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 }
 
 fn is_speak_listening(payload: Option<&Map<String, Value>>) -> bool {
-    payload
-        .and_then(|p| p.get("state").or_else(|| p.get("status")))
+    let Some(p) = payload else {
+        return false;
+    };
+    if p.get("listening").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    p.get("state")
+        .or_else(|| p.get("status"))
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("listening"))
 }
@@ -1081,6 +1102,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
 
     let mut pending: HashMap<u64, PendingMuxReq> = HashMap::new();
     let mut shm_pending = false;
+    let mut shm_retry_after: Option<Instant> = None;
 
     for (method, params) in queued_notifies {
         if method == "hub.draining" {
@@ -1120,7 +1142,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
             drop(guard);
-            if !shm_attached && !shm_pending && buddy_installed && mode == DisplayMode::Fun {
+            let retry_ready = shm_retry_after.is_none_or(|t| Instant::now() >= t);
+            if !shm_attached && !shm_pending && retry_ready && buddy_installed && mode == DisplayMode::Fun {
                 request_buddy_shm(
                     &mut stream,
                     &mut next_req_id,
@@ -1239,24 +1262,31 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         .get("stream_id")
                         .and_then(Value::as_u64)
                         .and_then(|v| u32::try_from(v).ok());
+                    let mut attached = false;
                     if transport == Some("shm") {
                         if let Some(sid) = stream_id {
                             let mut tag = [0u8; 4];
                             if let Ok((n, fd)) = recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm) {
                                 if n == 4 && u32::from_be_bytes(tag) == sid {
                                     if let Ok(mut guard) = runtime.lock() {
-                                        let _ = guard.attach_shm_fd(&fd);
+                                        attached = guard.attach_shm_fd(&fd).is_ok();
                                     }
                                 }
                             }
                         }
                     }
+                    shm_retry_after = if attached {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_millis(500))
+                    };
                 }
                 None => {}
             },
             Envelope::ResErr { id, .. } => {
                 if matches!(pending.remove(&id), Some(PendingMuxReq::StreamOpenBuddyShm)) {
                     shm_pending = false;
+                    shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
                 }
             }
             _ => {}

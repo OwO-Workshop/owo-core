@@ -776,8 +776,21 @@ mod macos_window {
             msg_send!(app, sel_run => ());
         }
         shutdown.store(true, Ordering::Release);
+        let mut leftover_timer: Option<NonNull<c_void>> = None;
         if let Ok(mut guard) = slot.lock() {
-            *guard = None;
+            if let Some(ui) = guard.take() {
+                leftover_timer = NonNull::new(ui.timer_ptr as *mut c_void);
+            }
+        }
+        if let Some(t) = leftover_timer {
+            if let Ok(sel_inv) = get_sel(c"invalidate") {
+                // SAFETY: Breaks timer retain cycle if run loop exited without `stop_runloop`.
+                unsafe { msg_send!(t, sel_inv => ()) };
+            }
+        }
+        // SAFETY: Detach window delegate before `target` drops.
+        unsafe {
+            msg_send!(window.as_non_null(), sel_set_del, (None, Option<NonNull<c_void>>) => ());
         }
         Ok(())
     }
