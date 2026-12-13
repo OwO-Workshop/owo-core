@@ -24,6 +24,10 @@ use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign, Z_MODAL,
     Z_MODAL_SCRIM, Z_PANEL,
 };
+use crate::terminal_pane::{
+    append_text_editor_visuals, text_editor_point_to_visual, TextEditorRenderSpec,
+};
+use crate::text_editor::TextEditor;
 use crate::{DisplayMode, MonitorOverlay};
 
 /// Standard workspace tabs when Monitor / Wire Inspector and Contextual Agent are inactive.
@@ -143,8 +147,41 @@ pub struct ContextualAgentState {
     pub monogram: String,
     pub buddy_id: String,
     pub readout: String,
-    pub draft: String,
+    pub draft: TextEditor,
     pub logs: Vec<AgentLogLine>,
+}
+
+const CTX_AGENT_FONT_SIZE: f64 = 10.0;
+const CTX_AGENT_LINE_HEIGHT: f64 = 15.0;
+const CTX_AGENT_CELL_WIDTH: f64 = 6.2;
+const CTX_AGENT_MAX_LINES: usize = 4;
+
+impl ContextualAgentState {
+    /// Computes `(form_y, form_h, input_rect, text_rect, max_cols)` for `ctx_agent_input`.
+    #[must_use]
+    pub fn input_geometry(&self, bounds: Rect) -> (f64, f64, Rect, Rect, usize) {
+        let hdr_h = 42.0;
+        let input_w = (bounds.width - 20.0).max(20.0);
+        let text_w = (input_w - 16.0).max(16.0);
+        let max_cols = ((text_w / CTX_AGENT_CELL_WIDTH).floor() as usize).max(1);
+        let lines = self
+            .draft
+            .layout(max_cols)
+            .line_count()
+            .clamp(1, CTX_AGENT_MAX_LINES);
+        let desired_form_h = (lines as f64) * CTX_AGENT_LINE_HEIGHT + 32.0;
+        let max_form_h = (bounds.height - hdr_h - 48.0).max(56.0);
+        let form_h = desired_form_h.clamp(56.0, max_form_h);
+        let form_y = (bounds.bottom() - form_h - 2.0).max(bounds.y + hdr_h + 12.0);
+        let input_rect = Rect::new(bounds.x + 10.0, form_y + 8.0, input_w, form_h - 16.0);
+        let text_rect = Rect::new(
+            input_rect.x + 8.0,
+            input_rect.y + 6.0,
+            text_w,
+            (input_rect.height - 12.0).max(12.0),
+        );
+        (form_y, form_h, input_rect, text_rect, max_cols)
+    }
 }
 
 const RIGHT_PANEL_SCROLLBAR_W: f64 = 6.0;
@@ -205,6 +242,8 @@ pub struct RightPanelState {
     pub hovered_id: Option<String>,
     /// When `Some`, replaces the 3-tab panel with the tab-less Contextual Agent console.
     pub ctx_agent: Option<ContextualAgentState>,
+    /// Whether the Contextual Agent multi-line `TextEditor` input currently owns keyboard focus.
+    pub ctx_agent_focused: bool,
     /// Per-tab vertical scroll offsets in logical pixels (`[Tickets, Speak, Files/Artifacts]`).
     scroll_offsets_px: [f64; 3],
 }
@@ -313,6 +352,7 @@ impl RightPanelState {
             focused_item_idx: None,
             hovered_id: None,
             ctx_agent: None,
+            ctx_agent_focused: false,
             scroll_offsets_px: [0.0; 3],
         }
     }
@@ -341,8 +381,50 @@ impl RightPanelState {
             focused_item_idx: None,
             hovered_id: None,
             ctx_agent: None,
+            ctx_agent_focused: false,
             scroll_offsets_px: [0.0; 3],
         }
+    }
+
+    /// Maps a logical viewport point inside `panel_rect` to `(visual_row, visual_col, max_cols)`
+    /// inside the Contextual Agent `TextEditor`, if active.
+    #[must_use]
+    pub fn ctx_agent_point_to_visual(
+        &self,
+        panel_rect: Rect,
+        pt: (f64, f64),
+    ) -> Option<(usize, usize, usize)> {
+        let agent = self.ctx_agent.as_ref()?;
+        let bounds = Rect::new(
+            panel_rect.x + RIGHT_PANEL_PAD,
+            panel_rect.y + RIGHT_PANEL_PAD,
+            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
+            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
+        );
+        let (_, _, _, text_rect, _) = agent.input_geometry(bounds);
+        Some(text_editor_point_to_visual(
+            &agent.draft,
+            text_rect,
+            CTX_AGENT_LINE_HEIGHT,
+            CTX_AGENT_CELL_WIDTH,
+            CTX_AGENT_MAX_LINES,
+            pt,
+        ))
+    }
+
+    /// Returns the monospace column budget for the Contextual Agent input inside `panel_rect`.
+    #[must_use]
+    pub fn ctx_agent_max_cols(&self, panel_rect: Rect) -> usize {
+        let Some(agent) = self.ctx_agent.as_ref() else {
+            return 28;
+        };
+        let bounds = Rect::new(
+            panel_rect.x + RIGHT_PANEL_PAD,
+            panel_rect.y + RIGHT_PANEL_PAD,
+            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
+            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
+        );
+        agent.input_geometry(bounds).4
     }
 
     const fn tab_scroll_index(tab: RightPanelTab) -> usize {
@@ -2218,8 +2300,7 @@ impl RightPanelState {
             z_layer: Z_PANEL,
         });
 
-        let form_h = 56.0;
-        let form_y = (bounds.bottom() - form_h - 2.0).max(bounds.y + hdr_h + 12.0);
+        let (form_y, form_h, input_rect, text_rect, _max_cols) = agent.input_geometry(bounds);
         let mut ly = bounds.y + hdr_h + 10.0;
         let max_log_chars = ((bounds.width - 20.0) / 6.6).floor().max(12.0) as usize;
         for (li, entry) in agent.logs.iter().take(40).enumerate() {
@@ -2260,42 +2341,42 @@ impl RightPanelState {
             .with_border(t.border, 1.0)
             .with_z_layer(Z_PANEL),
         );
+        let input_border = if self.ctx_agent_focused {
+            t.accent
+        } else {
+            t.border
+        };
         let input_quad = SceneQuad::new(
             "ctx_agent_input",
             "text_input",
-            bounds.x + 10.0,
-            form_y + 8.0,
-            (bounds.width - 20.0).max(20.0),
-            form_h - 16.0,
+            input_rect.x,
+            input_rect.y,
+            input_rect.width,
+            input_rect.height,
             t.bg,
         )
-        .with_border(t.border, 2.0)
+        .with_border(input_border, 2.0)
         .with_z_layer(Z_PANEL);
         sink.hit_rects.push(input_quad.to_layout_rect());
         sink.scene.push_quad(input_quad);
 
-        let prompt_txt = if agent.draft.is_empty() {
-            format!("Tell {} agent what to do...", agent.session_name)
-        } else {
-            agent.draft.clone()
-        };
-        sink.scene.push_text(SceneText {
-            id: "ctx_agent_input_txt".into(),
-            x: bounds.x + 18.0,
-            y: form_y + 14.0,
-            width: (bounds.width - 36.0).max(16.0),
-            height: form_h - 28.0,
-            text: truncate_single_line(&prompt_txt, max_log_chars),
-            font_size: 10.0,
-            bold: false,
-            color: if agent.draft.is_empty() {
-                t.muted
-            } else {
-                t.text
+        let placeholder = format!("Tell {} agent what to do...", agent.session_name);
+        append_text_editor_visuals(
+            &agent.draft,
+            &TextEditorRenderSpec {
+                id_prefix: "ctx_agent_input_txt",
+                placeholder: &placeholder,
+                rect: text_rect,
+                font_size: CTX_AGENT_FONT_SIZE,
+                line_height: CTX_AGENT_LINE_HEIGHT,
+                cell_width: CTX_AGENT_CELL_WIDTH,
+                max_visible_lines: CTX_AGENT_MAX_LINES,
+                focused: self.ctx_agent_focused,
+                z_layer: Z_PANEL,
             },
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
+            theme,
+            sink.scene,
+        );
     }
 
     /// Builds canonical `316px` right-panel quads.

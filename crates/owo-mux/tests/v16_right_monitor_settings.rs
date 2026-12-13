@@ -28,6 +28,7 @@ use owo_mux::right_panel::{
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::settings_view::SettingsViewState;
 use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
+use owo_mux::text_editor::TextEditor;
 use owo_mux::DisplayMode;
 use serde_json::{json, Map, Value};
 
@@ -379,7 +380,7 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
         monogram: "HW".into(),
         buddy_id: "owo_bot".into(),
         readout: "HID 3-key · TX 14 / RX 14".into(),
-        draft: String::new(),
+        draft: TextEditor::new(),
         logs: vec![
             AgentLogLine {
                 kind: AgentLogKind::Sys,

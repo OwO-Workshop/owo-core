@@ -1588,6 +1588,503 @@ mod macos_metal {
 
 pub use macos_metal::{ensure_prohibited_activation_policy, MetalOffscreenTarget};
 
+/// Classification for characters needing geometric quad fallbacks or safe glyph substitution
+/// when the embedded `0xProto` font lacks native coverage (box-drawing, block elements,
+/// Powerline separators, and Private Use Area icons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlyphFallback {
+    /// Character should be rendered directly by the font rasterizer.
+    Native,
+    /// Character is rendered as pixel-aligned geometric quads (emit space in text run).
+    RenderedQuads,
+    /// Character is outside font coverage; substitute this safe readable glyph.
+    Substitute(char),
+}
+
+/// Classifies whether `ch` requires a geometric quad fallback or safe glyph substitution.
+#[must_use]
+pub const fn classify_glyph_fallback(ch: char) -> GlyphFallback {
+    let cp = ch as u32;
+    match cp {
+        // Box Drawing (`U+2500..=U+257F`) and Block Elements (`U+2580..=U+259F`):
+        // rendered as gapless cell-aligned quads so TUI frames never break across line height.
+        0x2500..=0x259F => GlyphFallback::RenderedQuads,
+        // Powerline iconic symbols lacking coverage in `0xProto` -> clean readable fallbacks.
+        0xE0A0 => GlyphFallback::Substitute('Y'), // Git branch
+        0xE0A1 => GlyphFallback::Substitute('L'), // Line number
+        0xE0A2 => GlyphFallback::Substitute('#'), // Padlock
+        0xE0A3 => GlyphFallback::Substitute('C'), // Column number
+        // Powerline separators (`U+E0B0..=U+E0BF`) and unsupported Private Use Area symbols:
+        // rendered as geometric wedges/chevrons or crisp hollow box quads (zero tofu `.notdef`).
+        0xE000..=0xF8FF | 0x000F_0000..=0x0010_FFFD => GlyphFallback::RenderedQuads,
+        _ => GlyphFallback::Native,
+    }
+}
+
+/// Stroke style for each cardinal arm of a box-drawing glyph (`0=none, 1=light, 2=heavy, 3=double`).
+const fn box_drawing_arms(ch: char) -> Option<(u8, u8, u8, u8)> {
+    // `(left, right, up, down)`
+    Some(match ch {
+        '─' | '┄' | '┈' | '╌' => (1, 1, 0, 0),
+        '━' | '┅' | '┉' | '╍' => (2, 2, 0, 0),
+        '│' | '┆' | '┊' | '╎' => (0, 0, 1, 1),
+        '┃' | '┇' | '┋' | '╏' => (0, 0, 2, 2),
+        '┌' | '╭' => (0, 1, 0, 1),
+        '┍' => (0, 2, 0, 1),
+        '┎' => (0, 1, 0, 2),
+        '┏' => (0, 2, 0, 2),
+        '┐' | '╮' => (1, 0, 0, 1),
+        '┑' => (2, 0, 0, 1),
+        '┒' => (1, 0, 0, 2),
+        '┓' => (2, 0, 0, 2),
+        '└' | '╰' => (0, 1, 1, 0),
+        '┕' => (0, 2, 1, 0),
+        '┖' => (0, 1, 2, 0),
+        '┗' => (0, 2, 2, 0),
+        '┘' | '╯' => (1, 0, 1, 0),
+        '┙' => (2, 0, 1, 0),
+        '┚' => (1, 0, 2, 0),
+        '┛' => (2, 0, 2, 0),
+        '├' => (0, 1, 1, 1),
+        '┝' => (0, 2, 1, 1),
+        '┞' => (0, 1, 2, 1),
+        '┟' => (0, 1, 1, 2),
+        '┠' => (0, 1, 2, 2),
+        '┡' => (0, 2, 2, 1),
+        '┢' => (0, 2, 1, 2),
+        '┣' => (0, 2, 2, 2),
+        '┤' => (1, 0, 1, 1),
+        '┥' => (2, 0, 1, 1),
+        '┦' => (1, 0, 2, 1),
+        '┧' => (1, 0, 1, 2),
+        '┨' => (1, 0, 2, 2),
+        '┩' => (2, 0, 2, 1),
+        '┪' => (2, 0, 1, 2),
+        '┫' => (2, 0, 2, 2),
+        '┬' => (1, 1, 0, 1),
+        '┭' => (2, 1, 0, 1),
+        '┮' => (1, 2, 0, 1),
+        '┯' => (2, 2, 0, 1),
+        '┰' => (1, 1, 0, 2),
+        '┱' => (2, 1, 0, 2),
+        '┲' => (1, 2, 0, 2),
+        '┳' => (2, 2, 0, 2),
+        '┴' => (1, 1, 1, 0),
+        '┵' => (2, 1, 1, 0),
+        '┶' => (1, 2, 1, 0),
+        '┷' => (2, 2, 1, 0),
+        '┸' => (1, 1, 2, 0),
+        '┹' => (2, 1, 2, 0),
+        '┺' => (1, 2, 2, 0),
+        '┻' => (2, 2, 2, 0),
+        '┼' => (1, 1, 1, 1),
+        '┽' => (2, 1, 1, 1),
+        '┾' => (1, 2, 1, 1),
+        '┿' => (2, 2, 1, 1),
+        '╀' => (1, 1, 2, 1),
+        '╁' => (1, 1, 1, 2),
+        '╂' => (1, 1, 2, 2),
+        '╃' => (2, 1, 2, 1),
+        '╄' => (1, 2, 2, 1),
+        '╅' => (2, 1, 1, 2),
+        '╆' => (1, 2, 1, 2),
+        '╇' => (2, 2, 2, 1),
+        '╈' => (2, 2, 1, 2),
+        '╉' => (2, 1, 2, 2),
+        '╊' => (1, 2, 2, 2),
+        '╋' => (2, 2, 2, 2),
+        '═' => (3, 3, 0, 0),
+        '║' => (0, 0, 3, 3),
+        '╒' => (0, 3, 0, 1),
+        '╓' => (0, 1, 0, 3),
+        '╔' => (0, 3, 0, 3),
+        '╕' => (3, 0, 0, 1),
+        '╖' => (1, 0, 0, 3),
+        '╗' => (3, 0, 0, 3),
+        '╘' => (0, 3, 1, 0),
+        '╙' => (0, 1, 3, 0),
+        '╚' => (0, 3, 3, 0),
+        '╛' => (3, 0, 1, 0),
+        '╜' => (1, 0, 3, 0),
+        '╝' => (3, 0, 3, 0),
+        '╞' => (0, 3, 1, 1),
+        '╟' => (0, 1, 3, 3),
+        '╠' => (0, 3, 3, 3),
+        '╡' => (3, 0, 1, 1),
+        '╢' => (1, 0, 3, 3),
+        '╣' => (3, 0, 3, 3),
+        '╤' => (3, 3, 0, 1),
+        '╥' => (1, 1, 0, 3),
+        '╦' => (3, 3, 0, 3),
+        '╧' => (3, 3, 1, 0),
+        '╨' => (1, 1, 3, 0),
+        '╩' => (3, 3, 3, 0),
+        '╪' => (3, 3, 1, 1),
+        '╫' => (1, 1, 3, 3),
+        '╬' => (3, 3, 3, 3),
+        '╴' => (1, 0, 0, 0),
+        '╵' => (0, 0, 1, 0),
+        '╶' => (0, 1, 0, 0),
+        '╷' => (0, 0, 0, 1),
+        '╸' => (2, 0, 0, 0),
+        '╹' => (0, 0, 2, 0),
+        '╺' => (0, 2, 0, 0),
+        '╻' => (0, 0, 0, 2),
+        '╼' => (1, 2, 0, 0),
+        '╽' => (0, 0, 1, 2),
+        '╾' => (2, 1, 0, 0),
+        '╿' => (0, 0, 2, 1),
+        _ => return None,
+    })
+}
+
+fn push_glyph_quad(scene: &mut RenderScene, id: String, rect: Rect, color: ColorRgba, z_layer: u8) {
+    if rect.width > 0.0 && rect.height > 0.0 {
+        scene.push_quad(
+            SceneQuad::new(
+                id,
+                "decoration",
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                color,
+            )
+            .with_z_layer(z_layer),
+        );
+    }
+}
+
+fn render_box_drawing_quads(
+    ch: char,
+    cell: Rect,
+    color: ColorRgba,
+    id_prefix: &str,
+    z_layer: u8,
+    scene: &mut RenderScene,
+) {
+    let mut seq = 0usize;
+    let mut emit = |r: Rect| {
+        push_glyph_quad(scene, format!("{id_prefix}_{seq}"), r, color, z_layer);
+        seq += 1;
+    };
+
+    if matches!(ch, '╱' | '╲' | '╳') {
+        let steps = 4usize;
+        let sw = (cell.width / steps as f64).max(1.0);
+        let sh = (cell.height / steps as f64).max(1.0);
+        for i in 0..steps {
+            let y = cell.y + (i as f64) * sh;
+            if matches!(ch, '╲' | '╳') {
+                emit(Rect::new(cell.x + (i as f64) * sw, y, sw, sh));
+            }
+            if matches!(ch, '╱' | '╳') {
+                let x = cell.x + ((steps - 1 - i) as f64) * sw;
+                emit(Rect::new(x, y, sw, sh));
+            }
+        }
+        return;
+    }
+
+    let Some((left, right, up, down)) = box_drawing_arms(ch) else {
+        // Fallback thin centered line for any rare box-drawing glyph.
+        emit(Rect::new(
+            cell.x,
+            cell.y + cell.height * 0.5 - 0.75,
+            cell.width,
+            1.5,
+        ));
+        return;
+    };
+
+    let cx = cell.x + cell.width * 0.5;
+    let cy = cell.y + cell.height * 0.5;
+    let stroke_t = |style: u8| match style {
+        2 => 2.5,
+        _ => 1.5,
+    };
+
+    if left == 3 {
+        emit(Rect::new(cell.x, cy - 2.0, cell.width * 0.5 + 1.0, 1.0));
+        emit(Rect::new(cell.x, cy + 1.0, cell.width * 0.5 + 1.0, 1.0));
+    } else if left > 0 {
+        let t = stroke_t(left);
+        emit(Rect::new(
+            cell.x,
+            cy - t * 0.5,
+            cell.width * 0.5 + t * 0.5,
+            t,
+        ));
+    }
+
+    if right == 3 {
+        emit(Rect::new(cx - 1.0, cy - 2.0, cell.width * 0.5 + 1.0, 1.0));
+        emit(Rect::new(cx - 1.0, cy + 1.0, cell.width * 0.5 + 1.0, 1.0));
+    } else if right > 0 {
+        let t = stroke_t(right);
+        emit(Rect::new(
+            cx - t * 0.5,
+            cy - t * 0.5,
+            cell.width * 0.5 + t * 0.5,
+            t,
+        ));
+    }
+
+    if up == 3 {
+        emit(Rect::new(cx - 2.0, cell.y, 1.0, cell.height * 0.5 + 1.0));
+        emit(Rect::new(cx + 1.0, cell.y, 1.0, cell.height * 0.5 + 1.0));
+    } else if up > 0 {
+        let t = stroke_t(up);
+        emit(Rect::new(
+            cx - t * 0.5,
+            cell.y,
+            t,
+            cell.height * 0.5 + t * 0.5,
+        ));
+    }
+
+    if down == 3 {
+        emit(Rect::new(cx - 2.0, cy - 1.0, 1.0, cell.height * 0.5 + 1.0));
+        emit(Rect::new(cx + 1.0, cy - 1.0, 1.0, cell.height * 0.5 + 1.0));
+    } else if down > 0 {
+        let t = stroke_t(down);
+        emit(Rect::new(
+            cx - t * 0.5,
+            cy - t * 0.5,
+            t,
+            cell.height * 0.5 + t * 0.5,
+        ));
+    }
+}
+
+fn render_block_element_quads(
+    ch: char,
+    cell: Rect,
+    color: ColorRgba,
+    id_prefix: &str,
+    z_layer: u8,
+    scene: &mut RenderScene,
+) {
+    let cp = ch as u32;
+    let hw = cell.width * 0.5;
+    let hh = cell.height * 0.5;
+    match cp {
+        0x2580 => push_glyph_quad(
+            scene,
+            format!("{id_prefix}_0"),
+            Rect::new(cell.x, cell.y, cell.width, hh),
+            color,
+            z_layer,
+        ),
+        0x2581..=0x2588 => {
+            let frac = f64::from(cp - 0x2580) / 8.0;
+            let h = cell.height * frac;
+            push_glyph_quad(
+                scene,
+                format!("{id_prefix}_0"),
+                Rect::new(cell.x, cell.y + cell.height - h, cell.width, h),
+                color,
+                z_layer,
+            );
+        }
+        0x2589..=0x258F => {
+            let frac = f64::from(0x2590 - cp) / 8.0;
+            push_glyph_quad(
+                scene,
+                format!("{id_prefix}_0"),
+                Rect::new(cell.x, cell.y, cell.width * frac, cell.height),
+                color,
+                z_layer,
+            );
+        }
+        0x2590 => push_glyph_quad(
+            scene,
+            format!("{id_prefix}_0"),
+            Rect::new(cell.x + hw, cell.y, hw, cell.height),
+            color,
+            z_layer,
+        ),
+        0x2591..=0x2593 => {
+            let alpha_scale = match cp {
+                0x2591 => 64u16,
+                0x2592 => 128u16,
+                _ => 192u16,
+            };
+            let a = ((u16::from(color.a) * alpha_scale) / 255) as u8;
+            push_glyph_quad(
+                scene,
+                format!("{id_prefix}_0"),
+                cell,
+                ColorRgba::rgba(color.r, color.g, color.b, a),
+                z_layer,
+            );
+        }
+        0x2594 => push_glyph_quad(
+            scene,
+            format!("{id_prefix}_0"),
+            Rect::new(cell.x, cell.y, cell.width, cell.height / 8.0),
+            color,
+            z_layer,
+        ),
+        0x2595 => {
+            let w = cell.width / 8.0;
+            push_glyph_quad(
+                scene,
+                format!("{id_prefix}_0"),
+                Rect::new(cell.x + cell.width - w, cell.y, w, cell.height),
+                color,
+                z_layer,
+            );
+        }
+        0x2596..=0x259F => {
+            // Bitmask: bit0=UL, bit1=UR, bit2=LL, bit3=LR
+            let mask: u8 = match cp {
+                0x2596 => 0b0100,
+                0x2597 => 0b1000,
+                0x2598 => 0b0001,
+                0x2599 => 0b1101,
+                0x259A => 0b1001,
+                0x259B => 0b0111,
+                0x259C => 0b1011,
+                0x259D => 0b0010,
+                0x259E => 0b0110,
+                _ => 0b1110,
+            };
+            let quads = [
+                (0b0001, Rect::new(cell.x, cell.y, hw, hh)),
+                (0b0010, Rect::new(cell.x + hw, cell.y, hw, hh)),
+                (0b0100, Rect::new(cell.x, cell.y + hh, hw, hh)),
+                (0b1000, Rect::new(cell.x + hw, cell.y + hh, hw, hh)),
+            ];
+            for (i, (bit, rect)) in quads.into_iter().enumerate() {
+                if (mask & bit) != 0 {
+                    push_glyph_quad(scene, format!("{id_prefix}_{i}"), rect, color, z_layer);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_powerline_or_pua_quads(
+    ch: char,
+    cell: Rect,
+    color: ColorRgba,
+    id_prefix: &str,
+    z_layer: u8,
+    scene: &mut RenderScene,
+) {
+    let cp = ch as u32;
+    let slices = 6usize;
+    let slice_h = cell.height / (slices as f64);
+    match cp {
+        // Right-pointing solid arrow (``) or rounded cap (``).
+        0xE0B0 | 0xE0B4 => {
+            for i in 0..slices {
+                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
+                let w = (cell.width * (1.0 - dist)).max(1.5);
+                push_glyph_quad(
+                    scene,
+                    format!("{id_prefix}_{i}"),
+                    Rect::new(cell.x, cell.y + (i as f64) * slice_h, w, slice_h + 0.5),
+                    color,
+                    z_layer,
+                );
+            }
+        }
+        // Left-pointing solid arrow (``) or rounded cap (``).
+        0xE0B2 | 0xE0B6 => {
+            for i in 0..slices {
+                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
+                let w = (cell.width * (1.0 - dist)).max(1.5);
+                push_glyph_quad(
+                    scene,
+                    format!("{id_prefix}_{i}"),
+                    Rect::new(
+                        cell.x + cell.width - w,
+                        cell.y + (i as f64) * slice_h,
+                        w,
+                        slice_h + 0.5,
+                    ),
+                    color,
+                    z_layer,
+                );
+            }
+        }
+        // Thin right chevron (``, ``).
+        0xE0B1 | 0xE0B5 => {
+            for i in 0..slices {
+                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
+                let x = cell.x + (cell.width - 1.5).max(0.0) * (1.0 - dist);
+                push_glyph_quad(
+                    scene,
+                    format!("{id_prefix}_{i}"),
+                    Rect::new(x, cell.y + (i as f64) * slice_h, 1.5, slice_h + 0.5),
+                    color,
+                    z_layer,
+                );
+            }
+        }
+        // Thin left chevron (``, ``).
+        0xE0B3 | 0xE0B7 => {
+            for i in 0..slices {
+                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
+                let x = cell.x + (cell.width - 1.5).max(0.0) * dist;
+                push_glyph_quad(
+                    scene,
+                    format!("{id_prefix}_{i}"),
+                    Rect::new(x, cell.y + (i as f64) * slice_h, 1.5, slice_h + 0.5),
+                    color,
+                    z_layer,
+                );
+            }
+        }
+        // Unsupported Private Use Area glyph: crisp hollow indicator box (never `.notdef` tofu).
+        _ => {
+            let inset_x = (cell.width * 0.2).clamp(1.0, 2.0);
+            let inset_y = (cell.height * 0.22).clamp(2.0, 5.0);
+            let box_w = (cell.width - inset_x * 2.0).max(2.0);
+            let box_h = (cell.height - inset_y * 2.0).max(4.0);
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{id_prefix}_pua"),
+                    "decoration",
+                    cell.x + inset_x,
+                    cell.y + inset_y,
+                    box_w,
+                    box_h,
+                    ColorRgba::rgba(0, 0, 0, 0),
+                )
+                .with_border(color, 1.0)
+                .with_z_layer(z_layer),
+            );
+        }
+    }
+}
+
+/// Renders geometric fallback quads for box-drawing, block-element, Powerline, or PUA symbols
+/// missing from `0xProto`, returning how the caller should handle the character in `SceneText`.
+pub fn render_glyph_fallback(
+    ch: char,
+    cell: Rect,
+    color: ColorRgba,
+    id_prefix: &str,
+    z_layer: u8,
+    scene: &mut RenderScene,
+) -> GlyphFallback {
+    let kind = classify_glyph_fallback(ch);
+    if kind != GlyphFallback::RenderedQuads {
+        return kind;
+    }
+    let cp = ch as u32;
+    match cp {
+        0x2500..=0x257F => render_box_drawing_quads(ch, cell, color, id_prefix, z_layer, scene),
+        0x2580..=0x259F => render_block_element_quads(ch, cell, color, id_prefix, z_layer, scene),
+        _ => render_powerline_or_pua_quads(ch, cell, color, id_prefix, z_layer, scene),
+    }
+    GlyphFallback::RenderedQuads
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,5 +2145,51 @@ mod tests {
         assert!(bridge.sync_frame(0, DisplayMode::Boring)?.is_none());
         assert!(bridge.sync_frame(1_000, DisplayMode::Fun)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn glyph_fallback_renders_box_drawing_blocks_powerline_and_pua_without_tofu() {
+        assert_eq!(classify_glyph_fallback('A'), GlyphFallback::Native);
+        assert_eq!(classify_glyph_fallback('你'), GlyphFallback::Native);
+        assert_eq!(classify_glyph_fallback('─'), GlyphFallback::RenderedQuads);
+        assert_eq!(classify_glyph_fallback('█'), GlyphFallback::RenderedQuads);
+        assert_eq!(
+            classify_glyph_fallback('\u{E0B0}'),
+            GlyphFallback::RenderedQuads
+        );
+        assert_eq!(
+            classify_glyph_fallback('\u{E0A0}'),
+            GlyphFallback::Substitute('Y')
+        );
+        assert_eq!(
+            classify_glyph_fallback('\u{F123}'),
+            GlyphFallback::RenderedQuads
+        );
+
+        let mut scene = RenderScene::new(
+            400,
+            200,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "clean-studio",
+            DisplayMode::Boring,
+        );
+        let cell = Rect::new(10.0, 10.0, 8.06, 21.0);
+        let fg = ColorRgba::rgb(220, 230, 240);
+        for (i, ch) in [
+            '┌', '─', '┼', '═', '█', '▓', '\u{E0B0}', '\u{E0B2}', '\u{F001}',
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = scene.quads.len();
+            let res = render_glyph_fallback(ch, cell, fg, &format!("g_{i}"), Z_PANEL, &mut scene);
+            assert_eq!(res, GlyphFallback::RenderedQuads);
+            assert!(
+                scene.quads.len() > before,
+                "expected geometric fallback quads for U+{:04X}",
+                ch as u32
+            );
+        }
     }
 }
