@@ -3,12 +3,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use owo_ctl::{CtlError, ErrorCode, UptimeClock, resolve_socket_path};
+use owo_ctl::{resolve_socket_path, CtlError, ErrorCode, UptimeClock};
 use owo_hw_broker::{
-    DEFAULT_PSRAM_BUDGET_BYTES, HwBroker, HwBrokerConfig, HwError, SimWindowBridge,
-    USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL, run_headless_self_capture,
-    run_owod_service_loop, run_sim_attach_client_loop, run_sim_window,
+    run_headless_self_capture, run_owod_service_loop, run_sim_attach_client_loop, run_sim_window,
+    HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
+    USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -73,10 +74,7 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
                 idx += 2;
             }
             "--headless-capture" => {
-                let next_val = args
-                    .get(idx + 1)
-                    .filter(|s| !s.starts_with('-'))
-                    .cloned();
+                let next_val = args.get(idx + 1).filter(|s| !s.starts_with('-')).cloned();
                 idx += if next_val.is_some() { 2 } else { 1 };
                 opts.headless_capture = Some(next_val);
             }
@@ -153,64 +151,89 @@ fn main() -> ExitCode {
         },
     };
 
-    let cfg = HwBrokerConfig {
-        virtual_pad: opts.virtual_pad,
-        virtual_terminal: opts.virtual_terminal,
-        sim_window: opts.sim_window,
-        owo_home: opts.owo_home,
-        socket_path: Some(socket_path.clone()),
-        psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
-        live_os_proc_watch: true,
-    };
-
-    let mut broker = match HwBroker::new(cfg, Arc::new(UptimeClock::new())) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("owo-hw-broker initialization error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let shutdown = Arc::new(AtomicBool::new(false));
     if opts.sim_window {
         let bridge = Arc::new(SimWindowBridge::new());
-        broker.attach_sim_bridge(Arc::clone(&bridge));
-        let broker_arc = Arc::new(Mutex::new(broker));
-        let worker_broker = Arc::clone(&broker_arc);
+        let broker_opt = if opts.sim_attach {
+            None
+        } else {
+            let cfg = HwBrokerConfig {
+                virtual_pad: opts.virtual_pad,
+                virtual_terminal: opts.virtual_terminal,
+                sim_window: true,
+                owo_home: opts.owo_home,
+                socket_path: Some(socket_path.clone()),
+                psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
+                live_os_proc_watch: true,
+            };
+            let mut broker = match HwBroker::new(cfg, Arc::new(UptimeClock::new())) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("owo-hw-broker initialization error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            broker.attach_sim_bridge(Arc::clone(&bridge));
+            Some(Arc::new(Mutex::new(broker)))
+        };
+
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_bridge = Arc::clone(&bridge);
         let worker_sock = socket_path.clone();
-        let sim_attach = opts.sim_attach;
 
         let worker = match thread::Builder::new()
             .name("owo-hw-owod".to_owned())
             .spawn(move || {
-                let res = if sim_attach {
-                    run_sim_attach_client_loop(&worker_sock, Arc::clone(&worker_bridge), worker_shutdown)
-                } else {
-                    match run_owod_service_loop(
-                        &worker_sock,
-                        worker_broker,
-                        Arc::clone(&worker_shutdown),
-                    ) {
-                        // If another `hw` broker already owns `service_id = "hw"`, attach cleanly
-                        // as a client controller so `owo hw sim` never crashes on Conflict.
-                        Err(HwError::Ctl(CtlError::Remote(ref remote)))
-                            if remote.code == ErrorCode::Conflict =>
-                        {
-                            run_sim_attach_client_loop(
-                                &worker_sock,
-                                Arc::clone(&worker_bridge),
-                                worker_shutdown,
-                            )
-                        }
-                        other => other,
+                let mut backoff_ms: u64 = 250;
+                while !worker_shutdown.load(Ordering::Acquire) && !worker_bridge.is_shutdown() {
+                    let res = match broker_opt {
+                        None => run_sim_attach_client_loop(
+                            &worker_sock,
+                            Arc::clone(&worker_bridge),
+                            Arc::clone(&worker_shutdown),
+                        ),
+                        Some(ref broker_arc) => match run_owod_service_loop(
+                            &worker_sock,
+                            Arc::clone(broker_arc),
+                            Arc::clone(&worker_shutdown),
+                        ) {
+                            // If another `hw` broker already owns `service_id = "hw"`, attach
+                            // cleanly as a client controller so `owo hw sim` never crashes.
+                            Err(HwError::Ctl(CtlError::Remote(ref remote)))
+                                if remote.code == ErrorCode::Conflict =>
+                            {
+                                run_sim_attach_client_loop(
+                                    &worker_sock,
+                                    Arc::clone(&worker_bridge),
+                                    Arc::clone(&worker_shutdown),
+                                )
+                            }
+                            other => other,
+                        },
+                    };
+                    if worker_shutdown.load(Ordering::Acquire) || worker_bridge.is_shutdown() {
+                        break;
                     }
-                };
-                if let Err(err) = res {
-                    eprintln!("owo-hw-broker owod loop exited: {err}");
+                    match res {
+                        Ok(()) => {
+                            backoff_ms = 250;
+                        }
+                        Err(err) => {
+                            eprintln!("owo-hw-broker owod loop reconnecting after error: {err}");
+                        }
+                    }
+                    // Sleep in short slices so closing the simulator window joins cleanly.
+                    let mut slept = 0u64;
+                    while slept < backoff_ms
+                        && !worker_shutdown.load(Ordering::Acquire)
+                        && !worker_bridge.is_shutdown()
+                    {
+                        let step = (backoff_ms - slept).min(50);
+                        thread::sleep(Duration::from_millis(step));
+                        slept = slept.saturating_add(step);
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
                 }
-                worker_bridge.request_shutdown();
             }) {
             Ok(h) => h,
             Err(err) => {
@@ -231,6 +254,22 @@ fn main() -> ExitCode {
         };
     }
 
+    let cfg = HwBrokerConfig {
+        virtual_pad: opts.virtual_pad,
+        virtual_terminal: opts.virtual_terminal,
+        sim_window: false,
+        owo_home: opts.owo_home,
+        socket_path: Some(socket_path.clone()),
+        psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
+        live_os_proc_watch: true,
+    };
+    let broker = match HwBroker::new(cfg, Arc::new(UptimeClock::new())) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("owo-hw-broker initialization error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let broker_arc = Arc::new(Mutex::new(broker));
     match run_owod_service_loop(&socket_path, broker_arc, shutdown) {
         Ok(()) => ExitCode::SUCCESS,

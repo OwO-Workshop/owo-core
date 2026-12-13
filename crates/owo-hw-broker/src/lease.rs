@@ -7,12 +7,12 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-use owo_ctl::{DrawCmd, set_fd_cloexec};
+use owo_ctl::{set_fd_cloexec, DrawCmd};
 use serde::{Deserialize, Serialize};
 
 use crate::cobs::PsramAssetCache;
 use crate::error::HwError;
-use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH, Rgb565Framebuffer};
+use crate::framebuffer::{Rgb565Framebuffer, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 /// Maximum renewable TTL permitted for Tier 3 (`overlay`) leases (`60 s`, `CHARTER.md` §6).
 pub const MAX_OVERLAY_TTL_MS: u64 = 60_000;
@@ -132,6 +132,8 @@ pub struct LeaseTransition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayActiveState {
     pub active: bool,
+    #[serde(default)]
+    pub terminal_connected: bool,
     pub active_tier: Option<u8>,
     pub active_tier_name: Option<String>,
     pub active_lease_id: Option<String>,
@@ -141,6 +143,23 @@ pub struct DisplayActiveState {
     pub height: u32,
     pub frame_seq: u64,
     pub shadow_resumes: u64,
+}
+
+impl DisplayActiveState {
+    /// Compares only semantic display/lease fields, ignoring per-frame `frame_seq` and
+    /// `shadow_resumes` counters so `state.publish` does not spam `owod` at 60 fps.
+    #[must_use]
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.active == other.active
+            && self.terminal_connected == other.terminal_connected
+            && self.active_tier == other.active_tier
+            && self.active_tier_name == other.active_tier_name
+            && self.active_lease_id == other.active_lease_id
+            && self.active_owner_id == other.active_owner_id
+            && self.audio_muted == other.audio_muted
+            && self.width == other.width
+            && self.height == other.height
+    }
 }
 
 /// Real macOS `kqueue` `EVFILT_PROC` (`NOTE_EXIT`) watcher tracking watched `(pid, pidversion)`
@@ -367,6 +386,7 @@ pub struct SurfaceLeaseStack {
     slots: [Option<TierSlot>; 4],
     blank_fb: Rgb565Framebuffer,
     proc_watcher: LeaseProcWatcher,
+    display_awake: bool,
     next_lease_seq: u64,
     frame_seq: u64,
     shadow_resumes: u64,
@@ -379,10 +399,22 @@ impl SurfaceLeaseStack {
             slots: [None, None, None, None],
             blank_fb: Rgb565Framebuffer::default(),
             proc_watcher: LeaseProcWatcher::new(live_os_watch)?,
+            display_awake: false,
             next_lease_seq: 1,
             frame_seq: 0,
             shadow_resumes: 0,
         })
+    }
+
+    /// Sets whether the display panel is awake independent of an active surface lease.
+    pub fn set_display_awake(&mut self, awake: bool) {
+        self.display_awake = awake;
+    }
+
+    /// Returns whether the display panel is explicitly awake.
+    #[must_use]
+    pub const fn display_awake(&self) -> bool {
+        self.display_awake
     }
 
     /// Returns a zero-copy reference to the currently visible `600x450` RGB565 framebuffer
@@ -457,7 +489,8 @@ impl SurfaceLeaseStack {
     pub fn display_active_state(&self) -> DisplayActiveState {
         let active_lease = self.active_lease();
         DisplayActiveState {
-            active: active_lease.is_some(),
+            active: self.display_awake || active_lease.is_some(),
+            terminal_connected: false,
             active_tier: active_lease.map(|l| l.tier),
             active_tier_name: active_lease.map(|l| l.tier_name.clone()),
             active_lease_id: active_lease.map(|l| l.lease_id.clone()),
