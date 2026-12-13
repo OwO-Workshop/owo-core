@@ -821,7 +821,7 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         .any(|t| t.text == "mbp · owo-core-v2"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "mini · owo-spec"));
 
-    // 4x2 Keybar: 8 keycaps, 24px tall, 1.5px border, cmd_held accent border, twin 3x2 pips on K/N/M.
+    // 4x2 Keybar: 8 keycaps, 24px tall, 1.5px border, cmd_held accent border, twin 3x2 pips on K/N/M/Nav.
     let keycaps: Vec<_> = fun_scene
         .quads
         .iter()
@@ -841,7 +841,7 @@ fn left_rail_renders_fun_habitat_sprites_keybar_and_boring_workspace_status_to_p
         .iter()
         .filter(|q| q.kind == "double_tap_pip")
         .collect();
-    assert_eq!(pips.len(), 6, "3 double-tap keys x 2 twin pips each = 6");
+    assert_eq!(pips.len(), 8, "4 double-tap keys x 2 twin pips each = 8");
     for pip in pips {
         assert!((pip.width - 3.0).abs() < f64::EPSILON);
         assert!((pip.height - 2.0).abs() < f64::EPSILON);

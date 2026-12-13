@@ -65,6 +65,9 @@ use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 /// Double-tap arrow window for intra-menu sub-navigation (e.g., Right Panel tabs).
 pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
 
+/// Tactile keycap depress flash duration (`220ms`).
+pub const KEYCAP_FLASH_DURATION_MS: u64 = 220;
+
 /// Canonical hold-to-delete animation duration (`1600ms`).
 pub const HOLD_DELETE_DURATION_MS: u64 = HOLD_DELETE_THRESHOLD_MS;
 
@@ -558,6 +561,7 @@ pub struct BoringShell {
     last_arrow_tap: Option<(String, bool, u64)>,
     prev_panel_before_arrow: Option<(PanelFocus, u64)>,
     keycap_flash_until_ms: Option<u64>,
+    keycap_tap_until_ms: Option<u64>,
     last_click_tap: Option<(String, u64)>,
     pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
@@ -682,6 +686,7 @@ impl BoringShell {
             last_arrow_tap: None,
             prev_panel_before_arrow: None,
             keycap_flash_until_ms: None,
+            keycap_tap_until_ms: None,
             last_click_tap: None,
             pending_cmd_n_deadline: None,
             live_pty_enabled: true,
@@ -781,6 +786,7 @@ impl BoringShell {
             last_arrow_tap: None,
             prev_panel_before_arrow: None,
             keycap_flash_until_ms: None,
+            keycap_tap_until_ms: None,
             last_click_tap: None,
             pending_cmd_n_deadline: None,
             live_pty_enabled: false,
@@ -1362,7 +1368,11 @@ impl BoringShell {
         if self.left_rail.pressed_key.take().is_some() {
             changed = true;
         }
+        if self.left_rail.keycap_tap_state.take().is_some() {
+            changed = true;
+        }
         self.keycap_flash_until_ms = None;
+        self.keycap_tap_until_ms = None;
         if self.clear_hover() {
             changed = true;
         }
@@ -1386,26 +1396,56 @@ impl BoringShell {
 
     fn flash_keycap(&mut self, key: KeybarKeyId, now_ms: u64) {
         self.left_rail.pressed_key = Some(key);
-        self.keycap_flash_until_ms = Some(now_ms.saturating_add(220));
+        self.keycap_flash_until_ms = Some(now_ms.saturating_add(KEYCAP_FLASH_DURATION_MS));
+        self.left_rail.keycap_tap_state = None;
+        self.keycap_tap_until_ms = None;
     }
 
-    fn clear_keycap_flash(&mut self) {
+    fn flash_keycap_tap(&mut self, key: KeybarKeyId, taps: u8, window_ms: u64, now_ms: u64) {
+        self.left_rail.pressed_key = Some(key);
+        self.keycap_flash_until_ms = Some(now_ms.saturating_add(KEYCAP_FLASH_DURATION_MS));
+        self.left_rail.keycap_tap_state = Some((key, taps.clamp(1, 2)));
+        self.keycap_tap_until_ms =
+            Some(now_ms.saturating_add(window_ms.max(KEYCAP_FLASH_DURATION_MS)));
+    }
+
+    fn release_keycap_depress(&mut self) {
         if self.left_rail.pressed_key.take().is_some() {
             self.anim_dirty = true;
         }
         self.keycap_flash_until_ms = None;
     }
 
+    fn clear_keycap_flash(&mut self) {
+        if self.left_rail.pressed_key.take().is_some() {
+            self.anim_dirty = true;
+        }
+        if self.left_rail.keycap_tap_state.take().is_some() {
+            self.anim_dirty = true;
+        }
+        self.keycap_flash_until_ms = None;
+        self.keycap_tap_until_ms = None;
+    }
+
     fn expire_keycap_flash(&mut self, now_ms: u64) -> bool {
+        let mut expired = false;
         if let Some(until_ms) = self.keycap_flash_until_ms {
             if now_ms >= until_ms {
                 self.keycap_flash_until_ms = None;
                 self.left_rail.pressed_key = None;
                 self.anim_dirty = true;
-                return true;
+                expired = true;
             }
         }
-        false
+        if let Some(until_ms) = self.keycap_tap_until_ms {
+            if now_ms >= until_ms {
+                self.keycap_tap_until_ms = None;
+                self.left_rail.keycap_tap_state = None;
+                self.anim_dirty = true;
+                expired = true;
+            }
+        }
+        expired
     }
 
     fn any_overlay_open(&self) -> bool {
@@ -1456,7 +1496,11 @@ impl BoringShell {
     }
 
     fn record_click_bounce(&mut self, hit_id: &str, rects: &[LayoutRect], now_ms: u64) {
-        if self.reduce_motion() || is_non_bouncing_container(hit_id) {
+        // Keycaps apply their own rigid +2px mechanical depress in left_rail.rs (avoid double-shift).
+        if self.reduce_motion()
+            || is_non_bouncing_container(hit_id)
+            || hit_id.starts_with("keycap_")
+        {
             return;
         }
         let Some(rect) = rects.iter().rev().find(|r| r.id == hit_id) else {
@@ -1576,6 +1620,7 @@ impl BoringShell {
         let mut fast_motion = self.helper_named_anim.is_some()
             || hold_active
             || self.keycap_flash_until_ms.is_some()
+            || self.keycap_tap_until_ms.is_some()
             || (!reduce && !self.click_bounces.is_empty());
         if is_fun && !reduce {
             if self.left_rail.habitat().is_moving() {
@@ -4978,7 +5023,7 @@ impl BoringShell {
                     self.active_hold_delete = None;
                     self.anim_dirty = true;
                 }
-                self.clear_keycap_flash();
+                self.release_keycap_depress();
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action: format!("key_up:{key_lower}"),
@@ -5128,9 +5173,17 @@ impl BoringShell {
                         }
                         let effective_count = if *count >= 2 {
                             *count
-                        } else if matches!(target.as_str(), "keycap_k" | "keycap_n" | "keycap_m") {
+                        } else if matches!(
+                            target.as_str(),
+                            "keycap_k" | "keycap_n" | "keycap_m" | "keycap_nav"
+                        ) {
+                            let window_ms = if target == "keycap_nav" {
+                                ARROW_DOUBLE_TAP_WINDOW_MS
+                            } else {
+                                DOUBLE_TAP_WINDOW_MS
+                            };
                             let rapid = self.last_click_tap.as_ref().is_some_and(|(lt, lts)| {
-                                lt == target && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
+                                lt == target && is_within_window(*lts, now, window_ms)
                             });
                             if rapid {
                                 self.last_click_tap = None;
@@ -5927,7 +5980,12 @@ impl BoringShell {
                         self.session_picker_open = !was_open;
                         self.session_picker_idx = 0;
                         if self.session_picker_open {
-                            self.flash_keycap(KeybarKeyId::CmdN, now_ms);
+                            self.flash_keycap_tap(
+                                KeybarKeyId::CmdN,
+                                2,
+                                DOUBLE_TAP_WINDOW_MS,
+                                now_ms,
+                            );
                         }
                         return format!("chord:cmd+nx2->picker:{}", self.session_picker_open);
                     }
@@ -5937,7 +5995,7 @@ impl BoringShell {
                         self.clear_keycap_flash();
                         return "chord:cmd+n->picker_close".to_owned();
                     }
-                    self.flash_keycap(KeybarKeyId::CmdN, now_ms);
+                    self.flash_keycap_tap(KeybarKeyId::CmdN, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (260ms).
                     self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
                     return "chord:cmd+n->pending_260ms".to_owned();
@@ -5948,7 +6006,12 @@ impl BoringShell {
                         self.close_all_overlays();
                         self.helper_modal_open = !was_helper;
                         if self.helper_modal_open {
-                            self.flash_keycap(KeybarKeyId::CmdK, now_ms);
+                            self.flash_keycap_tap(
+                                KeybarKeyId::CmdK,
+                                2,
+                                DOUBLE_TAP_WINDOW_MS,
+                                now_ms,
+                            );
                         }
                         return format!("chord:cmd+kx2->helper:{}", self.helper_modal_open);
                     }
@@ -5961,7 +6024,7 @@ impl BoringShell {
                     self.close_all_overlays();
                     self.command_palette_open = !was_open;
                     if self.command_palette_open {
-                        self.flash_keycap(KeybarKeyId::CmdK, now_ms);
+                        self.flash_keycap_tap(KeybarKeyId::CmdK, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     }
                     return format!("chord:cmd+k->palette:{}", self.command_palette_open);
                 }
@@ -5984,7 +6047,12 @@ impl BoringShell {
                         self.close_all_overlays();
                         if !was_wire {
                             let _ = self.monitor_wire.on_cmd_m(true);
-                            self.flash_keycap(KeybarKeyId::CmdM, now_ms);
+                            self.flash_keycap_tap(
+                                KeybarKeyId::CmdM,
+                                2,
+                                DOUBLE_TAP_WINDOW_MS,
+                                now_ms,
+                            );
                         }
                         return format!("chord:cmd+m->mode:{:?}", self.monitor_wire.mode());
                     }
@@ -5995,7 +6063,7 @@ impl BoringShell {
                     }
                     self.close_all_overlays();
                     let next = self.monitor_wire.on_cmd_m(false);
-                    self.flash_keycap(KeybarKeyId::CmdM, now_ms);
+                    self.flash_keycap_tap(KeybarKeyId::CmdM, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     return format!("chord:cmd+m->mode:{next:?}");
                 }
                 "u" => {
@@ -6120,8 +6188,13 @@ impl BoringShell {
                             _ => {}
                         }
                     }
-                    self.flash_keycap(KeybarKeyId::CmdNav, now_ms);
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
+                    self.flash_keycap_tap(
+                        KeybarKeyId::CmdNav,
+                        if is_dbl { 2 } else { 1 },
+                        ARROW_DOUBLE_TAP_WINDOW_MS,
+                        now_ms,
+                    );
                     if let Some(action) = self.handle_menu_arrow(dir, true, is_dbl, now_ms) {
                         return action;
                     }
@@ -7212,6 +7285,12 @@ impl BoringShell {
             }
             "keycap_u" => self.apply_key_tap("u", &["cmd".into()], false, now_ms),
             "keycap_nav" => {
+                self.flash_keycap_tap(
+                    KeybarKeyId::CmdNav,
+                    if count >= 2 { 2 } else { 1 },
+                    ARROW_DOUBLE_TAP_WINDOW_MS,
+                    now_ms,
+                );
                 if self.left_rail.cycle_session(1).is_some() {
                     self.sync_terminal_session();
                 }

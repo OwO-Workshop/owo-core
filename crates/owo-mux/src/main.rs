@@ -1428,11 +1428,13 @@ mod macos_window {
         if let Ok(sel_flags) = get_sel(c"modifierFlags") {
             // SAFETY: Valid `NSEvent*` on main thread.
             let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+            let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
             let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
             if let Some(slot) = ACTIVE_MUX_UI.get() {
                 if let Ok(mut guard) = slot.lock() {
                     if let Some(ref mut ui) = *guard {
                         if let Ok(mut rt) = ui.runtime.lock() {
+                            rt.shell_mut().set_cmd_held(cmd_down);
                             rt.shell_mut().set_shift_held(shift_down);
                         }
                     }
