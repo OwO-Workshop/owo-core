@@ -197,6 +197,7 @@ impl SceneRasterTarget {
                 }
             }
         } else {
+            self.backdrop_cache = None;
             if dst.len() != total_bytes {
                 *dst = vec![0u8; total_bytes];
             }
@@ -1766,6 +1767,9 @@ mod macos_text {
                 unsafe { CTFontCreateWithGraphicsFont(cg_font, phys_size, null(), null()) };
             let ct_ref = CfRef::from_raw(ct_ptr, "CTFontCreateWithGraphicsFont")?;
             let raw = ct_ref.as_ptr();
+            if self.fonts.len() >= 128 {
+                self.fonts.clear();
+            }
             self.fonts.insert(key, ct_ref);
             Ok(raw)
         }

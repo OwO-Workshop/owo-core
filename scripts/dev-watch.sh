@@ -75,6 +75,7 @@ while [ $# -gt 0 ]; do
     --interval)
       [ $# -ge 2 ] || die "--interval requires a numeric value" "missing value after --interval." "pass e.g. --interval 1."
       interval="$2"
+      [[ "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid --interval '$interval'" "interval must be a non-negative number of seconds." "pass e.g. --interval 1 or --interval 0.5."
       shift 2
       ;;
     --once)
