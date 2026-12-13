@@ -1443,3 +1443,399 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     );
     Ok(())
 }
+
+#[test]
+fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() -> TestResult {
+    let target = SceneRasterTarget::new()?;
+    let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new(), true)?;
+    let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
+
+    // 1. Even with WiredHabitatSlotBridge mounted, autonomous roaming moves `buddy_ambient_sprite.x`!
+    let (s0, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let amb0 = s0
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_ambient_sprite")
+        .ok_or("missing initial buddy_ambient_sprite")?;
+    let x0 = amb0.x;
+    let pixels0 = amb0.rgba_pixels.clone();
+
+    let mut now = 0u64;
+    for _ in 0..30 {
+        now += 100;
+        let _ = rt.shell_mut().tick_animations(now);
+    }
+    let (s1, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let amb1 = s1
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_ambient_sprite")
+        .ok_or("missing roaming buddy_ambient_sprite")?;
+    assert!(
+        (amb1.x - x0).abs() > 2.0,
+        "WiredHabitatSlotBridge must let habitat pet roam autonomously ({x0} -> {})",
+        amb1.x
+    );
+
+    // Clicking the live moving sprite coordinate directly hits `habitat_buddy` (tracking live x/y)!
+    let live_click_res = rt.inject_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: amb1.x + 20.0,
+            y: amb1.y + 20.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        1_440,
+        900,
+    )?;
+    assert_eq!(
+        live_click_res.dispatched[0].hit_target_id.as_deref(),
+        Some("habitat_buddy"),
+        "clicking live moving buddy_ambient_sprite coordinates must hit habitat_buddy"
+    );
+
+    // 2. Clicking ground walks the wired pet toward clicked X and updates facing flip.
+    let stage = s1
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_stage")
+        .ok_or("missing habitat_stage quad")?;
+    let click_right_x = stage.x + stage.width - 28.0;
+    let click_y = stage.y + stage.height - 10.0;
+    let _ = rt.inject_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: click_right_x,
+            y: click_y,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        1_440,
+        900,
+    )?;
+    for _ in 0..45 {
+        now += 60;
+        let _ = rt.shell_mut().tick_animations(now);
+    }
+    let (s_walk, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let amb_walk = s_walk
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_ambient_sprite")
+        .ok_or("missing walked buddy_ambient_sprite")?;
+    assert!(
+        amb_walk.x > stage.x + 120.0,
+        "ground click right must walk wired pet right (got {})",
+        amb_walk.x
+    );
+    assert!(!amb_walk.flip_x, "walking right must face right");
+
+    // 3. Single-click buddy cycles species & changes rendered pixels; double-click opens Customizer.
+    let before_species = rt.shell().left_rail().habitat().helper_buddy_id();
+    let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
+    let after_species = rt.shell().left_rail().habitat().helper_buddy_id();
+    assert_ne!(before_species, after_species);
+    let (s_cycled, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let amb_cycled = s_cycled
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_ambient_sprite")
+        .ok_or("missing cycled buddy_ambient_sprite")?;
+    assert_ne!(
+        amb_cycled.rgba_pixels, pixels0,
+        "cycling buddy species must update live buddy_ambient_sprite pixels"
+    );
+
+    let _ = rt.inject_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 2,
+            target_id: Some("habitat_buddy".into()),
+        }]),
+        1_440,
+        900,
+    )?;
+    assert!(
+        rt.shell().buddy_picker_open(),
+        "double-clicking habitat_buddy must open Buddy Customizer"
+    );
+    let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
+
+    // 4. Clicking alert bubble jumps to disconnected `prod-api`.
+    assert_eq!(rt.shell().left_rail().active_session_id(), "mux-dev");
+    let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_bubble")]), 1_440, 900)?;
+    assert_eq!(rt.shell().left_rail().active_session_id(), "prod-api");
+
+    // 5. Master OwO Helper Hallway (`Cmd+K x2`) buddy walks & hops smoothly when clicking floor.
+    let _ = rt.inject_in_viewport(&batch(vec![key_tap("k", &["cmd"], 2)]), 1_440, 900)?;
+    let (h0, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let hx0 = h0
+        .sprites
+        .iter()
+        .find(|s| s.id == "helper_hallway_buddy")
+        .map(|s| s.x)
+        .ok_or("missing helper_hallway_buddy")?;
+    let hrule = h0
+        .quads
+        .iter()
+        .find(|q| q.id == "helper_hallway_rule")
+        .ok_or("missing helper_hallway_rule quad")?;
+    let _ = rt.inject_in_viewport(
+        &batch(vec![InjectEvent::PointerClick {
+            x: hrule.x + 60.0,
+            y: hrule.y - 12.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        1_440,
+        900,
+    )?;
+    let mut saw_fast = false;
+    for _ in 0..10 {
+        now += 20;
+        if rt.shell_mut().tick_animations(now) {
+            saw_fast = true;
+        }
+    }
+    assert!(saw_fast, "helper hallway walk must demand 60Hz fast motion");
+    let (h1, _) = rt.build_scene(1_440, 900, 1.0)?;
+    let hx1 = h1
+        .sprites
+        .iter()
+        .find(|s| s.id == "helper_hallway_buddy")
+        .map(|s| s.x)
+        .ok_or("missing walked helper_hallway_buddy")?;
+    assert!(
+        hx1 < hx0 - 15.0,
+        "clicking left side of hallway floor must walk helper buddy left ({hx0} -> {hx1})"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    // 1. Primary panels: Cmd+Right opens closed RightPanel, Cmd+Down steps ticket focus ring,
+    //    Enter opens Ticket Detail Modal, Cmd+Arrow cycles tickets, Enter closes.
+    shell.right_panel_mut().is_open = false;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert!(shell.right_panel().is_open);
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert_eq!(shell.right_panel().focused_item_idx, Some(0));
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        Some(owo_mux::left_rail::KeybarKeyId::CmdNav),
+        "Cmd+Arrow must flash keycap_nav"
+    );
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.right_panel().focused_item_idx, Some(1));
+    let (rp_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        rp_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "right_ticket_141_kb_glow"),
+        "focused Right Panel ticket card must render visible accent glow"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert_eq!(shell.right_panel().open_ticket_idx, Some(1));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.right_panel().open_ticket_idx, Some(2));
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(shell.right_panel().open_ticket_idx.is_none());
+
+    // 2. Double-tap arrow intra-menu navigation on Right Panel: plain ArrowRight x2 AND Cmd+ArrowLeft x2.
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+
+    // Enter on Speak tab inserts focused transcript into composer & focuses terminal!
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!shell.terminal().composer_draft().is_empty());
+    assert_eq!(shell.focused_panel(), None);
+
+    // Re-focus RightPanel and test Cmd+ArrowRight x2 -> Files, Enter toggles preview, Cmd+ArrowLeft x2 -> Speak.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert_eq!(shell.right_panel().preview_artifact_idx, Some(0));
+
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 2)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+
+    // 3. Left Rail: Cmd+Down focuses LeftRail & cycles session, double-tap Left toggles folder collapse, Enter focuses Center.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    let before_sid = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    assert_ne!(shell.left_rail().active_session_id(), before_sid);
+    let active_folder = shell
+        .left_rail()
+        .active_session()
+        .map(|s| s.folder.clone())
+        .ok_or("active session missing")?;
+    let was_collapsed = shell
+        .left_rail()
+        .folders()
+        .iter()
+        .find(|f| f.name == active_folder)
+        .map(|f| f.collapsed)
+        .unwrap_or(false);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &[], 2)]), &clock)?;
+    let now_collapsed = shell
+        .left_rail()
+        .folders()
+        .iter()
+        .find(|f| f.name == active_folder)
+        .map(|f| f.collapsed)
+        .unwrap_or(false);
+    assert_ne!(was_collapsed, now_collapsed);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &[], 2)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), None);
+
+    // 4. Command Palette (`Cmd+K`): Cmd+Down navigates rows, Enter executes.
+    let _ = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    let cp_res = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!cp_res.command_palette_open);
+
+    // 5. Auth Popover (`Cmd+U`): Cmd+Down focuses profiles & footer actions, Cmd+Right cycles providers, Enter activates.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("u", &["cmd"], 1)]), &clock)?;
+    assert!(shell.top_bar().auth_popover_open);
+    let prov0 = shell.top_bar().active_auth_provider_id.clone();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert_ne!(shell.top_bar().active_auth_provider_id, prov0);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    let (auth_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        auth_scene.quads.iter().any(|q| q.id.ends_with("_kb_glow")),
+        "Auth Popover keyboard focus must render visible accent glow"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 6. Biome Popover: Cmd+Arrow navigates 2x5 biome grid with glow, Enter selects & closes.
+    let _ = shell.inject_batch(&batch(vec![click_target("top_bar_palette_picker")]), &clock)?;
+    assert!(shell.top_bar().palette_popover_open);
+    let biome_before = shell.resolved_theme().palette_id;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    let (bio_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        bio_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("palette_opt_") && q.id.ends_with("_kb_glow")),
+        "Biome Popover must render visible focus glow on focused card"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!shell.top_bar().palette_popover_open);
+    assert_ne!(shell.resolved_theme().palette_id, biome_before);
+
+    // 7. Session Picker (`Cmd+N x2`): Cmd+Right + Enter opens focused session.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("n", &["cmd"], 2)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+
+    // 8. Buddy Customizer: Cmd+Right moves grid, double-tap ArrowRight x2 switches BUDDY -> HAT -> ACCESSORY, Enter equips.
+    let _ = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
+    assert!(shell.buddy_picker_open());
+    assert_eq!(
+        shell.buddy_picker_tab(),
+        owo_mux::shell::BuddyPickerTab::Buddy
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
+    assert_eq!(
+        shell.buddy_picker_tab(),
+        owo_mux::shell::BuddyPickerTab::Hat
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
+    assert_eq!(
+        shell.buddy_picker_tab(),
+        owo_mux::shell::BuddyPickerTab::Accessory
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!shell.buddy_picker_open());
+
+    // 9. Unified Settings (`Cmd+/`): Cmd+Down navigates categories, Cmd+Right enters cards with glow, Enter toggles/cycles setting.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().is_open);
+    let cat0 = shell.settings().active_category().to_owned();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    assert_ne!(shell.settings().active_category(), cat0);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().focus_in_cards());
+    let (set_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        set_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("settings_row_") && q.id.ends_with("_kb_glow")),
+        "Unified Settings focused card must render visible accent glow"
+    );
+    let rev_before = shell.settings().config_rev();
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(
+        shell.settings().config_rev() > rev_before,
+        "Enter on focused Settings card must mutate config & bump config_rev"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 10. System Monitor (`Cmd+M`) & Wire Inspector: double-tap flips Monitor <-> Wire, Cmd+Up/Down selects frame, Cmd+Left scrubs replay, Enter toggles pause.
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::Monitor);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
+    assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::WireInspector);
+    let seq0 = shell.monitor_wire().selected_seq();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowUp", &["cmd"], 1)]), &clock)?;
+    assert_ne!(shell.monitor_wire().selected_seq(), seq0);
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert!(shell.monitor_wire().replay_seq().is_some());
+    assert!(!shell.monitor_wire().wire_paused());
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(shell.monitor_wire().wire_paused());
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 11. Master OwO Helper (`Cmd+K x2`): Cmd+Right steps quick chips with glow, Enter executes chip!
+    clock.sleep(Duration::from_millis(500));
+    let _ = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 2)]), &clock)?;
+    let lines_before = shell.helper_lines().len();
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 1)]), &clock)?;
+    let (hlp_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        hlp_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("helper_chip_") && q.id.ends_with("_kb_glow")),
+        "Master OwO Helper focused chip must render visible accent glow"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(
+        shell.helper_lines().len() > lines_before,
+        "Enter on focused Helper chip must execute quick command"
+    );
+    Ok(())
+}

@@ -910,6 +910,8 @@ pub fn status_pip_sprite(
 ) -> SceneSprite {
     let mut c = PixelCanvas::new(8, 8);
     let is_idle = kind == StatusPipKind::Idle;
+    let opacity = fg.a;
+    let fg = ColorRgba::rgb(fg.r, fg.g, fg.b);
 
     match biome_id {
         "ancient-temple" => {
@@ -981,6 +983,12 @@ pub fn status_pip_sprite(
         }
         _ => {
             c.rect(1, 1, 6, 6, fg);
+        }
+    }
+
+    if opacity < 255 {
+        for px in c.rgba.as_chunks_mut::<4>().0 {
+            px[3] = ((u16::from(px[3]) * u16::from(opacity) + 127) / 255) as u8;
         }
     }
 

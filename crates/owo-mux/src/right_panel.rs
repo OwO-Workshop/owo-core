@@ -18,7 +18,8 @@ use crate::px_icon::{
     push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
 };
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL,
+    ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign, Z_MODAL,
+    Z_MODAL_SCRIM, Z_PANEL,
 };
 use crate::{DisplayMode, MonitorOverlay};
 
@@ -239,6 +240,83 @@ impl RightPanelState {
 
     pub fn set_tab(&mut self, tab: RightPanelTab) {
         self.active_tab = tab;
+        if self.focused_item_idx.is_some() {
+            let len = self.active_tab_item_len();
+            self.focused_item_idx = if len > 0 { Some(0) } else { None };
+        }
+    }
+
+    /// Steps across `Tickets <-> Speak <-> Files` tabs (wrapping) and resets keyboard item focus.
+    pub fn cycle_tab(&mut self, delta: isize) -> RightPanelTab {
+        const ORDER: [RightPanelTab; 3] = [
+            RightPanelTab::Tickets,
+            RightPanelTab::Speak,
+            RightPanelTab::Files,
+        ];
+        let cur = ORDER
+            .iter()
+            .position(|&t| t == self.active_tab)
+            .unwrap_or(0) as isize;
+        let next = ORDER[(cur + delta).rem_euclid(ORDER.len() as isize) as usize];
+        self.set_tab(next);
+        next
+    }
+
+    /// Returns the number of navigable items in the active tab.
+    #[must_use]
+    pub fn active_tab_item_len(&self) -> usize {
+        match self.active_tab {
+            RightPanelTab::Tickets => self.tickets.len(),
+            RightPanelTab::Speak => self.dictations.len(),
+            RightPanelTab::Files => self.artifacts.len(),
+        }
+    }
+
+    /// Moves `focused_item_idx` by `delta` within the active tab, initializing to `0` if unset.
+    pub fn step_focused_item(&mut self, delta: isize) -> Option<usize> {
+        let len = self.active_tab_item_len();
+        if len == 0 {
+            self.focused_item_idx = None;
+            return None;
+        }
+        let next = match self.focused_item_idx {
+            Some(cur) => ((cur as isize + delta).rem_euclid(len as isize)) as usize,
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.focused_item_idx = Some(next);
+        Some(next)
+    }
+
+    /// Cycles the open Ticket Detail Modal index by `delta`.
+    pub fn cycle_open_ticket(&mut self, delta: isize) -> Option<usize> {
+        let cur = self.open_ticket_idx?;
+        if self.tickets.is_empty() {
+            return None;
+        }
+        let len = self.tickets.len() as isize;
+        let next = ((cur as isize + delta).rem_euclid(len)) as usize;
+        self.open_ticket_idx = Some(next);
+        Some(next)
+    }
+
+    /// Returns `true` when any visible `in_progress` (warn) ticket pip is blinking.
+    #[must_use]
+    pub fn has_blinking_pip(&self) -> bool {
+        self.is_open
+            && self.ctx_agent.is_none()
+            && self.active_tab == RightPanelTab::Tickets
+            && self.tickets.iter().any(|t| {
+                matches!(
+                    t.status.trim().to_ascii_lowercase().as_str(),
+                    "in_progress" | "in progress" | "active"
+                )
+            })
     }
 
     pub fn open_ticket(&mut self, idx: usize) {
@@ -797,14 +875,43 @@ impl RightPanelState {
                 [t.muted, t.border],
                 Z_PANEL,
             );
+            let is_blinking_pip = pip_kind == StatusPipKind::Warn;
+            let blink_on = !is_blinking_pip
+                || self.reduce_motion
+                || (sink.scene.frame_time_ms / 500).is_multiple_of(2);
+            let effective_pip_color = if blink_on {
+                pip_color
+            } else {
+                ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 76)
+            };
+            let pip_z = if is_blinking_pip {
+                Z_PANEL + 1
+            } else {
+                Z_PANEL
+            };
             if is_fun {
+                let pip_rect = Rect::new(pip_x, row_y + 10.5, pip_sz, pip_sz);
+                if is_blinking_pip && blink_on {
+                    sink.scene.push_glow(SceneGlow::new(
+                        format!("{rect_id}_pip_glow"),
+                        pip_rect.x + pip_rect.width * 0.5,
+                        pip_rect.y + pip_rect.height * 0.5,
+                        8.0,
+                        [
+                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 110),
+                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 48),
+                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 0),
+                        ],
+                        pip_z,
+                    ));
+                }
                 sink.scene.push_sprite(status_pip_sprite(
                     &format!("{rect_id}_pip"),
                     &theme.palette_id,
                     pip_kind,
-                    Rect::new(pip_x, row_y + 10.5, pip_sz, pip_sz),
-                    pip_color,
-                    Z_PANEL,
+                    pip_rect,
+                    effective_pip_color,
+                    pip_z,
                 ));
             } else {
                 sink.scene.push_quad(
@@ -815,9 +922,9 @@ impl RightPanelState {
                         row_y + 11.5,
                         pip_sz,
                         pip_sz,
-                        pip_color,
+                        effective_pip_color,
                     )
-                    .with_z_layer(Z_PANEL),
+                    .with_z_layer(pip_z),
                 );
             }
 
@@ -1092,6 +1199,20 @@ impl RightPanelState {
             }
             let card_id = format!("right_dict_{idx}");
             let is_kb = self.focused_item_idx == Some(idx);
+            if is_kb {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("{card_id}_kb_glow"),
+                        "glow",
+                        rx - 2.0,
+                        row_y - 2.0,
+                        inner_w + 4.0,
+                        card_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
             let card_quad = SceneQuad::new(
                 &card_id,
                 "panel_item",
@@ -1099,7 +1220,7 @@ impl RightPanelState {
                 row_y,
                 inner_w,
                 card_h,
-                card_bg(theme),
+                if is_kb { t.panel_2 } else { card_bg(theme) },
             )
             .with_border(if is_kb { t.accent } else { t.border }, 2.0)
             .with_z_layer(Z_PANEL);
@@ -1252,11 +1373,25 @@ impl RightPanelState {
             } else {
                 t.border
             };
-            let bg = if is_selected || is_hov {
+            let bg = if is_selected || is_kb || is_hov {
                 t.panel_2
             } else {
                 card_bg(theme)
             };
+            if is_kb {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("{rect_id}_kb_glow"),
+                        "glow",
+                        rx - 2.0,
+                        row_y - 2.0,
+                        inner_w + 4.0,
+                        row_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
 
             let row_quad = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, bg)
                 .with_border(border, 2.0)
