@@ -1395,6 +1395,19 @@ impl PtyStreamTerminal {
         );
     }
 
+    /// Returns `true` when the offline/reconnecting link banner is shown above the VT100 grid.
+    #[must_use]
+    pub fn is_offline_banner_visible(&self) -> bool {
+        self.telemetry.link_offline || self.link_state != SessionLinkState::Connected
+    }
+
+    /// Computes the exact VT100 `(cols, rows)` fitting `pane_rect` for this terminal's current
+    /// composer height and offline banner visibility.
+    #[must_use]
+    pub fn grid_for_pane(&self, pane_rect: Rect) -> (u16, u16) {
+        terminal_grid_for_pane(pane_rect, &self.composer, self.is_offline_banner_visible())
+    }
+
     /// Appends the center terminal scene with explicit viewport focus state so callers can
     /// render a solid cursor + subtle active viewport border when driving the PTY directly,
     /// or a hollow outline cursor when composer, sidebars, or overlays hold keyboard focus.
@@ -1439,13 +1452,9 @@ impl PtyStreamTerminal {
             scene.push_quad(main_frame);
 
             let (comp_geom, comp_layout) = composer_geometry_for_pane(pane, &self.composer);
-            let composer_rect = comp_geom.composer_rect;
-            let viewport_rect = Rect::new(
-                main_rect.x,
-                main_rect.y,
-                main_rect.width,
-                (composer_rect.y - main_rect.y).max(0.0),
-            );
+            let show_offline = self.is_offline_banner_visible();
+            let vp = terminal_viewport_layout(pane, comp_geom.composer_rect, show_offline);
+            let viewport_rect = vp.viewport_rect;
 
             hit_rects.push(LayoutRect {
                 id: "terminal_viewport".into(),
@@ -1457,54 +1466,37 @@ impl PtyStreamTerminal {
                 extra: serde_json::Map::new(),
             });
 
-            // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
-            let frame_content_inset = 2.0;
-            let content_w = (viewport_rect.width - frame_content_inset * 2.0).max(0.0);
-            let viewport_inner_h = (viewport_rect.height - frame_content_inset).max(0.0);
-            if viewport_focused && content_w > 0.0 && viewport_inner_h > 0.0 {
+            if viewport_focused && vp.banner_rect.width > 0.0 && vp.banner_rect.height > 0.0 {
                 let focus_accent = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 140);
                 scene.push_quad(
                     SceneQuad::new(
                         "terminal_viewport_focus_border",
                         "decoration",
-                        viewport_rect.x + frame_content_inset,
-                        viewport_rect.y + frame_content_inset,
-                        content_w,
-                        viewport_inner_h,
+                        vp.banner_rect.x,
+                        vp.banner_rect.y,
+                        vp.banner_rect.width,
+                        vp.banner_rect.height,
                         ColorRgba::rgba(0, 0, 0, 0),
                     )
                     .with_border(focus_accent, 1.5)
                     .with_z_layer(Z_PANEL),
                 );
             }
-            let show_offline =
-                self.telemetry.link_offline || self.link_state != SessionLinkState::Connected;
-            let banner_h = if show_offline && content_w > 0.0 {
+            if vp.banner_h > 0.0 {
                 append_offline_banner(
-                    Rect::new(
-                        viewport_rect.x + frame_content_inset,
-                        viewport_rect.y + frame_content_inset,
-                        content_w,
-                        viewport_inner_h,
-                    ),
+                    vp.banner_rect,
+                    vp.banner_h,
                     self.link_state,
                     theme,
                     scene,
                     hit_rects,
-                )
-            } else {
-                0.0
-            };
+                );
+            }
 
-            if content_w > 0.0 {
+            if vp.grid_content_rect.width > 0.0 {
                 append_vt100_grid(
                     &self.screen,
-                    Rect::new(
-                        viewport_rect.x + frame_content_inset,
-                        viewport_rect.y + frame_content_inset + banner_h,
-                        content_w,
-                        (viewport_inner_h - banner_h).max(0.0),
-                    ),
+                    vp.grid_content_rect,
                     viewport_focused,
                     theme,
                     scene,
@@ -1540,6 +1532,100 @@ const TERM_LINE_HEIGHT: f64 = 21.0;
 const TERM_CELL_WIDTH: f64 = 8.06;
 const TERM_PAD_X: f64 = 16.0;
 const TERM_PAD_Y: f64 = 14.0;
+// Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
+const FRAME_CONTENT_INSET: f64 = 2.0;
+const OFFLINE_BANNER_HEIGHT: f64 = 28.0;
+const OFFLINE_BANNER_MIN_HEIGHT: f64 = 18.0;
+const MAX_TERMINAL_COLS: u32 = 320;
+const MAX_TERMINAL_ROWS: u32 = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TerminalViewportLayout {
+    viewport_rect: Rect,
+    banner_rect: Rect,
+    banner_h: f64,
+    grid_content_rect: Rect,
+}
+
+fn offline_banner_height(show_offline: bool, content_w: f64, viewport_inner_h: f64) -> f64 {
+    if !show_offline || content_w <= 0.0 {
+        return 0.0;
+    }
+    let h = OFFLINE_BANNER_HEIGHT.min(viewport_inner_h);
+    if h < OFFLINE_BANNER_MIN_HEIGHT {
+        0.0
+    } else {
+        h
+    }
+}
+
+fn terminal_viewport_layout(
+    pane: Rect,
+    composer_rect: Rect,
+    show_offline: bool,
+) -> TerminalViewportLayout {
+    let main_rect = main_frame_rect(pane);
+    let viewport_rect = Rect::new(
+        main_rect.x,
+        main_rect.y,
+        main_rect.width,
+        (composer_rect.y - main_rect.y).max(0.0),
+    );
+    let content_w = (viewport_rect.width - FRAME_CONTENT_INSET * 2.0).max(0.0);
+    let viewport_inner_h = (viewport_rect.height - FRAME_CONTENT_INSET).max(0.0);
+    let banner_rect = Rect::new(
+        viewport_rect.x + FRAME_CONTENT_INSET,
+        viewport_rect.y + FRAME_CONTENT_INSET,
+        content_w,
+        viewport_inner_h,
+    );
+    let banner_h = offline_banner_height(show_offline, content_w, viewport_inner_h);
+    let grid_content_rect = Rect::new(
+        viewport_rect.x + FRAME_CONTENT_INSET,
+        viewport_rect.y + FRAME_CONTENT_INSET + banner_h,
+        content_w,
+        (viewport_inner_h - banner_h).max(0.0),
+    );
+    TerminalViewportLayout {
+        viewport_rect,
+        banner_rect,
+        banner_h,
+        grid_content_rect,
+    }
+}
+
+/// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
+/// at the renderer's `21.0px` line height (`TERM_LINE_HEIGHT`), accounting for the
+/// telemetry strip, dynamic multi-line composer height, frame inset, offline banner,
+/// and terminal grid padding.
+#[must_use]
+pub fn terminal_grid_for_pane(pane: Rect, composer: &TextEditor, show_offline: bool) -> (u16, u16) {
+    let pane = sanitize_pane(pane);
+    let (comp_geom, _) = composer_geometry_for_pane(pane, composer);
+    let vp = terminal_viewport_layout(pane, comp_geom.composer_rect, show_offline);
+    let content = vp.grid_content_rect;
+    let grid_x = content.x + TERM_PAD_X;
+    let grid_y = content.y + TERM_PAD_Y;
+    let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
+    let grid_right = grid_x + grid_w;
+    let grid_bottom = content.y + content.height - TERM_PAD_Y;
+    let grid_h = (grid_bottom - grid_y).max(0.0);
+
+    let mut cols = ((grid_w / TERM_CELL_WIDTH).floor().max(0.0) as u32).min(MAX_TERMINAL_COLS);
+    while cols > 1 && grid_x + f64::from(cols - 1) * TERM_CELL_WIDTH + TERM_CELL_WIDTH > grid_right
+    {
+        cols -= 1;
+    }
+
+    let mut rows = ((grid_h / TERM_LINE_HEIGHT).floor().max(0.0) as u32).min(MAX_TERMINAL_ROWS);
+    while rows > 1
+        && grid_y + f64::from(rows - 1) * TERM_LINE_HEIGHT + TERM_LINE_HEIGHT > grid_bottom
+    {
+        rows -= 1;
+    }
+
+    (cols.max(1) as u16, rows.max(1) as u16)
+}
 
 const COMPOSER_FONT_SIZE: f64 = 12.0;
 pub const COMPOSER_LINE_HEIGHT: f64 = 18.0;
@@ -1648,20 +1734,20 @@ pub fn composer_geometry_for_pane(
 
 fn append_offline_banner(
     rect: Rect,
+    banner_h: f64,
     link_state: SessionLinkState,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
-) -> f64 {
+) {
     let Rect {
         x,
         y,
         width: w,
-        height: max_h,
+        height: _,
     } = rect;
-    let banner_h = 28.0_f64.min(max_h);
-    if banner_h < 18.0 {
-        return 0.0;
+    if banner_h < OFFLINE_BANNER_MIN_HEIGHT {
+        return;
     }
     let t = &theme.tokens;
     let (bg_color, accent_color) = if link_state == SessionLinkState::Reconnecting {
@@ -1695,7 +1781,7 @@ fn append_offline_banner(
     );
 
     if w < 64.0 {
-        return banner_h;
+        return;
     }
 
     let btn_w = 88.0_f64.min((w * 0.3).max(48.0)).min((w - 16.0).max(0.0));
@@ -1745,8 +1831,6 @@ fn append_offline_banner(
         align: TextAlign::Center,
         z_layer: Z_PANEL,
     });
-
-    banner_h
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2401,5 +2485,133 @@ fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorR
                 ColorRgba::rgb(v, v, v)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+
+    #[test]
+    fn terminal_grid_for_pane_matches_rendered_rows_without_clipping() -> Result<(), TerminalError>
+    {
+        let registry = PaletteRegistry::new();
+        let theme = registry.resolve(
+            DisplayMode::Boring,
+            DEFAULT_BORING_PALETTE,
+            DEFAULT_FUN_BIOME,
+            false,
+        );
+        let panes = [
+            Rect::new(304.0, 68.0, 784.0, 820.0), // 1440x900 right panel open
+            Rect::new(304.0, 68.0, 1112.0, 820.0), // 1440x900 right panel closed
+            Rect::new(304.0, 68.0, 624.0, 720.0), // 1280x800 right panel open
+            Rect::new(304.0, 68.0, 952.0, 720.0), // 1280x800 right panel closed
+            Rect::new(304.0, 68.0, 624.0, 640.0), // 1280x720 right panel open
+        ];
+        let composer_samples = [
+            "",
+            "line1\nline2",
+            "line1\nline2\nline3",
+            "line1\nline2\nline3\nline4",
+            "line1\nline2\nline3\nline4\nline5",
+        ];
+
+        for pane in panes {
+            for draft in composer_samples {
+                for show_offline in [false, true] {
+                    let mut term = PtyStreamTerminal::default_empty_80x24("grid-check");
+                    if !draft.is_empty() {
+                        term.push_composer_text(draft);
+                    }
+                    let mut tele = *term.telemetry();
+                    tele.link_offline = show_offline;
+                    term.set_telemetry(tele);
+
+                    let (cols, rows) = term.grid_for_pane(pane);
+                    assert_eq!(
+                        (cols, rows),
+                        terminal_grid_for_pane(pane, term.composer(), show_offline)
+                    );
+                    let _ = term.resize(cols, rows)?;
+
+                    let last_row = rows.saturating_sub(1);
+                    let marker = "ROW_END";
+                    let seq = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
+                    term.screen_mut().feed_bytes(seq.as_bytes());
+
+                    let mut scene = RenderScene::new(
+                        1_440,
+                        900,
+                        1.0,
+                        theme.tokens.bg,
+                        theme.skin.clone(),
+                        theme.mode,
+                    );
+                    let mut hit_rects = Vec::new();
+                    term.append_terminal_scene_with_focus(
+                        pane,
+                        &theme,
+                        true,
+                        &mut scene,
+                        &mut hit_rects,
+                    );
+
+                    let vp = hit_rects.iter().find(|r| r.id == "terminal_viewport");
+                    assert!(vp.is_some(), "missing terminal_viewport hit rect");
+                    let expected_id = format!("term_run_{last_row}_0");
+                    let row_node = scene
+                        .texts
+                        .iter()
+                        .find(|t| t.id == expected_id && t.text.contains(marker));
+                    assert!(
+                        row_node.is_some(),
+                        "row {last_row} clipped for pane={pane:?} draft={draft:?} offline={show_offline} grid={cols}x{rows}"
+                    );
+                    if let (Some(node), Some(vp)) = (row_node, vp) {
+                        assert!(
+                            node.y >= vp.y && node.y + node.height <= vp.y + vp.height,
+                            "row {last_row} outside terminal_viewport for pane={pane:?}"
+                        );
+                    }
+                    let cursor = scene.quads.iter().find(|q| q.id == "terminal_cursor");
+                    assert!(
+                        cursor.is_some(),
+                        "cursor at ({last_row}, {}) clipped for pane={pane:?} draft={draft:?} offline={show_offline}",
+                        cols.saturating_sub(1)
+                    );
+
+                    // Verify `rows` is the exact maximum: row index `rows` must NOT render.
+                    let _ = term.resize(cols, rows + 1)?;
+                    let extra_seq = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
+                    term.screen_mut().feed_bytes(extra_seq.as_bytes());
+                    let mut extra_scene = RenderScene::new(
+                        1_440,
+                        900,
+                        1.0,
+                        theme.tokens.bg,
+                        theme.skin.clone(),
+                        theme.mode,
+                    );
+                    let mut extra_hits = Vec::new();
+                    term.append_terminal_scene_with_focus(
+                        pane,
+                        &theme,
+                        true,
+                        &mut extra_scene,
+                        &mut extra_hits,
+                    );
+                    assert!(
+                        !extra_scene
+                            .texts
+                            .iter()
+                            .any(|t| t.text.contains("EXTRA_ROW")),
+                        "row {rows} unexpectedly fit for pane={pane:?} draft={draft:?} offline={show_offline}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

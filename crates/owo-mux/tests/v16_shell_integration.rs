@@ -193,6 +193,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     let (cols_open, rows_open) = terminal_grid_for_viewport(1_440, 900, true);
     let (cols_closed, rows_closed) = terminal_grid_for_viewport(1_440, 900, false);
     assert!(cols_closed > cols_open);
+    assert_eq!(rows_open, 32);
     assert_eq!(rows_open, rows_closed);
 
     // Verify §3.4 Strict Layout Invariance on BoringShell::build_scene across Boring & Fun.
@@ -3365,5 +3366,355 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
     let (pb0, pb1) = pip_pair(&s_blur, "keycap_nav")?;
     assert_eq!(pb0.color, pb1.color);
     assert_ne!(pb0.color, accent);
+    Ok(())
+}
+
+#[test]
+fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -> TestResult {
+    use owo_mux::shell::PtyShellAction;
+    use owo_mux::terminal_pane::TelemetryStripData;
+
+    let assert_last_row_visible = |shell: &mut BoringShell,
+                                   w: u32,
+                                   h: u32,
+                                   marker: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        let cols = shell.terminal().screen().cols();
+        let rows = shell.terminal().screen().rows();
+        let last_row = rows.saturating_sub(1);
+        let clear_and_mark = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(clear_and_mark.as_bytes());
+
+        let (scene, rects) = shell.build_scene(w, h, 1.0, 5_000)?;
+        let vp = rects
+            .iter()
+            .find(|r| r.id == "terminal_viewport")
+            .ok_or("missing terminal_viewport hit rect")?;
+
+        let expected_id = format!("term_run_{last_row}_0");
+        let row_text = scene
+            .texts
+            .iter()
+            .find(|t| t.id == expected_id && t.text.contains(marker))
+            .ok_or_else(|| {
+                format!(
+                    "bottom PTY row {last_row} (rows={rows}, viewport={w}x{h}) was clipped; missing {expected_id}"
+                )
+            })?;
+        assert!(
+            row_text.y >= vp.y && row_text.y + row_text.height <= vp.y + vp.height,
+            "bottom row {last_row} ({}..={}) overflows terminal_viewport ({}..={}) at {w}x{h}",
+            row_text.y,
+            row_text.y + row_text.height,
+            vp.y,
+            vp.y + vp.height
+        );
+
+        let cursor = scene
+            .quads
+            .iter()
+            .find(|q| q.id == "terminal_cursor")
+            .ok_or_else(|| {
+                format!(
+                    "cursor at bottom-right ({last_row}, {}) was clipped at {w}x{h}",
+                    cols.saturating_sub(1)
+                )
+            })?;
+        assert!(
+            cursor.y >= vp.y
+                && cursor.y + cursor.height <= vp.y + vp.height
+                && cursor.x >= vp.x
+                && cursor.x + cursor.width <= vp.x + vp.width,
+            "bottom-right cursor overflows terminal_viewport at {w}x{h}"
+        );
+        Ok(())
+    };
+
+    // 1. Exact 21px viewport grid parity at 1440x900 and 1280x800 (right panel open & closed).
+    for &(w, h, right_open, expected_rows) in &[
+        (1_440_u32, 900_u32, true, 32_u16),
+        (1_440, 900, false, 32),
+        (1_280, 800, true, 27),
+        (1_280, 800, false, 27),
+    ] {
+        let (cols, rows) = terminal_grid_for_viewport(w, h, right_open);
+        assert_eq!(
+            rows, expected_rows,
+            "viewport {w}x{h} (right_open={right_open}) must compute exact 21px row count"
+        );
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.right_panel_mut().is_open = right_open;
+        let _ = shell.resize_active_terminal(cols, rows)?;
+        assert_last_row_visible(&mut shell, w, h, "LAST_ROW_OK")?;
+
+        // Proving `rows` is the exact maximum: row index `rows` (the (rows+1)-th row) MUST clip.
+        let _ = shell.resize_active_terminal(cols, rows + 1)?;
+        let extra_row_cmd = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(extra_row_cmd.as_bytes());
+        let (scene, _) = shell.build_scene(w, h, 1.0, 5_100)?;
+        assert!(
+            !scene.texts.iter().any(|t| t.text.contains("EXTRA_ROW")),
+            "row {} should not fit at {w}x{h}, proving {rows} is the exact visible row count",
+            rows
+        );
+    }
+
+    // 2. Multi-line composer growth (2 -> 3 -> 4 lines -> 5 capped -> submit back to 2)
+    //    resizes PTY rows once per height change with zero duplicate ResizeSession actions.
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    assert_eq!(shell.terminal().screen().rows(), 32);
+    let _ = shell.take_pty_actions();
+
+    // Focus composer (still 2 lines -> zero resize).
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
+    assert!(
+        shell.take_pty_actions().is_empty(),
+        "focusing 2-line composer must not emit spurious ResizeSession"
+    );
+
+    // Line 1 + Shift+Enter -> 2 lines (still min 2 lines -> zero resize).
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "line1".into(),
+            },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line2".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().screen().rows(), 32);
+    assert!(
+        shell.take_pty_actions().is_empty(),
+        "staying at 2 composer lines must emit zero ResizeSession"
+    );
+
+    // 2 -> 3 lines: shrinks 32 -> 31 and emits exactly one ResizeSession.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line3".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().screen().rows(), 31);
+    let resize_3: Vec<_> = shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { .. }))
+        .collect();
+    assert_eq!(
+        resize_3.len(),
+        1,
+        "2->3 composer lines must emit exactly 1 ResizeSession, got {resize_3:?}"
+    );
+    assert_last_row_visible(&mut shell, 1_440, 900, "COMP_3_LINES")?;
+
+    // 3 -> 4 lines: shrinks 31 -> 30 and emits exactly one ResizeSession.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line4".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().screen().rows(), 30);
+    let resize_4: Vec<_> = shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { .. }))
+        .collect();
+    assert_eq!(
+        resize_4.len(),
+        1,
+        "3->4 composer lines must emit exactly 1 ResizeSession, got {resize_4:?}"
+    );
+    assert_last_row_visible(&mut shell, 1_440, 900, "COMP_4_LINES")?;
+
+    // 4 -> 5 lines (capped at COMPOSER_MAX_LINES = 4): zero redundant ResizeSession.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line5".into(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().screen().rows(), 30);
+    assert!(
+        shell.take_pty_actions().is_empty(),
+        "4->5 composer lines (height capped) must emit zero ResizeSession"
+    );
+
+    // 3. Offline banner toggle on top of 4-line composer (30 -> 29 rows), idempotent, then restore.
+    let mut tele = TelemetryStripData {
+        ctx_pct: Some(34),
+        five_h_pct: Some(28),
+        seven_d_pct: Some(46),
+        cpu_pct: 18,
+        ram_pct: 44,
+        ssd_pct: 62,
+        link_offline: true,
+    };
+    shell.set_telemetry(tele);
+    assert_eq!(shell.terminal().screen().rows(), 29);
+    let offline_resizes: Vec<_> = shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 29, .. }))
+        .collect();
+    assert_eq!(
+        offline_resizes.len(),
+        1,
+        "enabling offline banner must emit exactly 1 ResizeSession(rows=29)"
+    );
+    assert_last_row_visible(&mut shell, 1_440, 900, "COMP4_OFFLINE")?;
+
+    // Repeating identical offline telemetry emits zero duplicate ResizeSession.
+    shell.set_telemetry(tele);
+    assert!(
+        shell.take_pty_actions().is_empty(),
+        "repeated identical offline telemetry must emit zero ResizeSession"
+    );
+
+    // Submit composer back to empty (2 lines while still offline -> 29 -> 30 rows).
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert_eq!(shell.terminal().screen().rows(), 30);
+    let submit_resizes: Vec<_> = shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 30, .. }))
+        .collect();
+    assert_eq!(
+        submit_resizes.len(),
+        1,
+        "clearing 4-line composer while offline must emit 1 ResizeSession(rows=30)"
+    );
+    assert_last_row_visible(&mut shell, 1_440, 900, "COMP2_OFFLINE")?;
+
+    // Reconnect (link_offline = false -> 30 -> 32 rows).
+    tele.link_offline = false;
+    shell.set_telemetry(tele);
+    assert_eq!(shell.terminal().screen().rows(), 32);
+    let reconnect_resizes: Vec<_> = shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 32, .. }))
+        .collect();
+    assert_eq!(
+        reconnect_resizes.len(),
+        1,
+        "clearing offline banner must emit 1 ResizeSession(rows=32)"
+    );
+    assert_last_row_visible(&mut shell, 1_440, 900, "RECONNECTED_32")?;
+
+    // 4. Same combined 4-line composer + offline banner invariant at 1280x800.
+    let mut shell_small = BoringShell::with_v16_demo_workspace();
+    let (c1280, r1280) = terminal_grid_for_viewport(1_280, 800, true);
+    let _ = shell_small.resize_active_terminal(c1280, r1280)?;
+    let _ = shell_small.take_pty_actions();
+    let _ = shell_small.inject_batch_in_viewport(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text { text: "a".into() },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text { text: "b".into() },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text { text: "c".into() },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text { text: "d".into() },
+        ]),
+        &clock,
+        1_280,
+        800,
+    )?;
+    assert_eq!(shell_small.terminal().screen().rows(), 25);
+    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_COMP4")?;
+
+    tele.link_offline = true;
+    shell_small.set_telemetry(tele);
+    assert_eq!(shell_small.terminal().screen().rows(), 24);
+    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_COMP4_OFF")?;
+
+    // 5. SessionLinkState::Disconnected via sync_live_sessions shrinks rows by the 28px banner
+    //    and restores them cleanly upon reconnect, while sync_terminal_grid_for_viewport is idempotent.
+    let mut live_shell = BoringShell::with_v16_live_workspace(None, Some("macbook".into()));
+    assert!(live_shell.sync_terminal_grid_for_viewport(1_440, 900));
+    assert!(!live_shell.sync_terminal_grid_for_viewport(1_440, 900));
+    let active_id = live_shell.left_rail().active_session_id().to_owned();
+    assert_eq!(live_shell.terminal().screen().rows(), 32);
+    let _ = live_shell.take_pty_actions();
+
+    live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
+        session_id: active_id.clone(),
+        title: "live".into(),
+        folder: String::new(),
+        host: "macbook".into(),
+        workspace: "owo".into(),
+        cwd: None,
+        live: true,
+        disconnected: true,
+    }]);
+    assert_eq!(live_shell.terminal().screen().rows(), 30);
+    let disc_resizes: Vec<_> = live_shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 30, .. }))
+        .collect();
+    assert_eq!(
+        disc_resizes.len(),
+        1,
+        "SessionLinkState::Disconnected must emit 1 ResizeSession(rows=30)"
+    );
+    assert_last_row_visible(&mut live_shell, 1_440, 900, "LINK_DISCONNECTED")?;
+
+    live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
+        session_id: active_id,
+        title: "live".into(),
+        folder: String::new(),
+        host: "macbook".into(),
+        workspace: "owo".into(),
+        cwd: None,
+        live: true,
+        disconnected: false,
+    }]);
+    assert_eq!(live_shell.terminal().screen().rows(), 32);
+    let reconn_resizes: Vec<_> = live_shell
+        .take_pty_actions()
+        .into_iter()
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 32, .. }))
+        .collect();
+    assert_eq!(
+        reconn_resizes.len(),
+        1,
+        "reconnecting SessionLinkState::Connected must emit 1 ResizeSession(rows=32)"
+    );
+    assert_last_row_visible(&mut live_shell, 1_440, 900, "LINK_RECONNECTED")?;
+
+    // 6. Soft word-wrap in composer (long text with zero newlines) also shrinks PTY rows cleanly.
+    let long_wrap = "word ".repeat(65);
+    let _ = live_shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text { text: long_wrap },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(live_shell.terminal().screen().rows(), 30);
+    assert_last_row_visible(&mut live_shell, 1_440, 900, "SOFT_WRAP_4_LINES")?;
     Ok(())
 }
