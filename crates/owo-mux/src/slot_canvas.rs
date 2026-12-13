@@ -497,7 +497,8 @@ impl SlotCanvas {
         SlotTransportMode::Idle
     }
 
-    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds` with zero frame cloning.
+    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds`, emitting [`SceneSprite`]
+    /// frames when cached in [`AtlasCache`] or falling back to [`SceneQuad`] tints when absent.
     ///
     /// Returns `Ok(None)` immediately in [`DisplayMode::Boring`] (zero Fun rendering).
     pub fn render(
