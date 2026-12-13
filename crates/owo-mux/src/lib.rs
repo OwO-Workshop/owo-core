@@ -9,6 +9,7 @@ pub mod left_rail;
 pub mod monitor_wire;
 pub mod mux_skin;
 pub mod palette;
+pub mod raster;
 pub mod render_target;
 pub mod right_panel;
 pub mod runtime_bridge;

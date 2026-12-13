@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use owo_ctl::{CtlError, LayoutRect, MAX_STATE_PAYLOAD_BYTES, ShmRegion};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::DisplayMode;
 use crate::atlas_cache::{AtlasCache, PackRevSyncReport};
 use crate::mux_skin::ORNAMENT_PASSTHROUGH_KIND;
-use crate::render_target::{ColorRgba, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor};
+use crate::render_target::{
+    ColorRgba, MuxSlotBridge, RenderError, SceneQuad, SceneSprite, SlotDescriptor,
+};
 
 /// Hard upper bound on `StateTable` ambient slot descriptors (`4_096` B, matching `owo-ctl`).
 pub const MAX_AMBIENT_DESCRIPTOR_BYTES: usize = MAX_STATE_PAYLOAD_BYTES;
@@ -494,7 +497,8 @@ impl SlotCanvas {
         SlotTransportMode::Idle
     }
 
-    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds` with zero frame cloning.
+    /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds`, emitting [`SceneSprite`]
+    /// frames when cached in [`AtlasCache`] or falling back to [`SceneQuad`] tints when absent.
     ///
     /// Returns `Ok(None)` immediately in [`DisplayMode::Boring`] (zero Fun rendering).
     pub fn render(
@@ -527,26 +531,32 @@ impl SlotCanvas {
             };
 
         let mut scene_quads = Vec::with_capacity(sprites.len() + quads.len());
+        let mut scene_sprites = Vec::with_capacity(sprites.len());
         for sprite in sprites {
             let effective_frame = if *reduce_motion {
                 0
             } else {
                 sprite.frame_index
             };
-            let color = atlas
-                .get(&sprite.atlas_key)
-                .map(|sheet| sheet.sample_frame_rgba(effective_frame))
-                .unwrap_or_else(|| {
-                    ColorRgba::rgba(
-                        sprite.fallback_color[0],
-                        sprite.fallback_color[1],
-                        sprite.fallback_color[2],
-                        sprite.fallback_color[3],
-                    )
-                });
-            if let Some((gx, gy, gw, gh)) =
+            let Some((gx, gy, gw, gh)) =
                 clamp_into_bounds(bounds, sprite.x, sprite.y, sprite.width, sprite.height)
-            {
+            else {
+                continue;
+            };
+            if let Some(sheet) = atlas.get(&sprite.atlas_key) {
+                let (_, _, tex_w, tex_h) = sheet.frame_rect(effective_frame);
+                scene_sprites.push(SceneSprite {
+                    id: sprite.id.clone(),
+                    x: gx,
+                    y: gy,
+                    width: gw,
+                    height: gh,
+                    tex_w,
+                    tex_h,
+                    flip_x: false,
+                    rgba_pixels: Arc::new(sheet.extract_frame_rgba(effective_frame)),
+                });
+            } else {
                 scene_quads.push(SceneQuad::new(
                     sprite.id.clone(),
                     format!("slot_sprite_frame_{effective_frame}"),
@@ -554,7 +564,12 @@ impl SlotCanvas {
                     gy,
                     gw,
                     gh,
-                    color,
+                    ColorRgba::rgba(
+                        sprite.fallback_color[0],
+                        sprite.fallback_color[1],
+                        sprite.fallback_color[2],
+                        sprite.fallback_color[3],
+                    ),
                 ));
             }
         }
@@ -582,6 +597,7 @@ impl SlotCanvas {
             display_mode,
             frame_seq,
             quads: scene_quads,
+            sprites: scene_sprites,
         }))
     }
 }

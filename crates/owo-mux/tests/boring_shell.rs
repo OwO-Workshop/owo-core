@@ -148,6 +148,7 @@ impl MuxSlotBridge for CountingSlotBridge {
                 24.0,
                 ColorRgba::rgb(255, 159, 28),
             )],
+            sprites: Vec::new(),
         }))
     }
 }

@@ -62,7 +62,7 @@ unsafe extern "C" {
 }
 
 /// Computes standard IEEE 802.3 CRC-32 (used by PNG chunks).
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -1420,8 +1420,10 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         }
 
         let now_ms = self.clock.now_ms();
+        let mut sprites = Vec::new();
         if let Some(slot) = self.slot_bridge.sync_frame(now_ms, mode)? {
             quads.extend(slot.quads);
+            sprites.extend(slot.sprites);
         }
 
         let scene = RenderScene {
@@ -1433,6 +1435,8 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             display_mode: mode,
             frame_time_ms: now_ms,
             quads,
+            texts: Vec::new(),
+            sprites,
         };
         Ok((scene, canonical_rects))
     }

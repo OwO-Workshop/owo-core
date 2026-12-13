@@ -452,15 +452,18 @@ impl BoringShell {
         canonical_rects.extend(overlay_quads.iter().map(SceneQuad::to_layout_rect));
 
         let mut quads = Vec::with_capacity(base_quads.len() + overlay_quads.len() + 16);
+        let mut sprites = Vec::new();
         if let Some(backdrop) = self.slots[MuxSlotId::Backdrop as usize]
             .sync_frame(now_ms, theme.mode)?
         {
             quads.extend(backdrop.quads);
+            sprites.extend(backdrop.sprites);
         }
         quads.extend(base_quads);
         for slot in &mut self.slots[1..] {
             if let Some(desc) = slot.sync_frame(now_ms, theme.mode)? {
                 quads.extend(desc.quads);
+                sprites.extend(desc.sprites);
             }
         }
         quads.extend(overlay_quads);
@@ -474,6 +477,8 @@ impl BoringShell {
             display_mode: theme.mode,
             frame_time_ms: now_ms,
             quads,
+            texts: Vec::new(),
+            sprites,
         };
         Ok((scene, canonical_rects))
     }
