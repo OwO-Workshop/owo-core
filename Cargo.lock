@@ -123,7 +123,11 @@ name = "owo-mux"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-buddyd",
  "owo-ctl",
+ "owo-hw-broker",
+ "owo-packs",
+ "owod",
  "serde",
  "serde_json",
 ]

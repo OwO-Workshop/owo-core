@@ -3,7 +3,7 @@
 //! `2s` on-demand hung-daemon eviction, and `hub.draining` graceful `launchd` handoff.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -377,6 +377,21 @@ impl MicrokernelHub {
             Arc::clone(&shared_seq),
             config.server.local_host_id.clone(),
         );
+        if let Some(ref shm_dir) = config.shm_dir {
+            if matches!(
+                std::fs::symlink_metadata(shm_dir),
+                Err(ref err) if err.kind() == io::ErrorKind::NotFound
+            ) {
+                std::fs::create_dir_all(shm_dir)
+                    .map_err(|e| CtlError::io("create shm_dir", e))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(shm_dir, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| CtlError::io("chmod 0700 shm_dir", e))?;
+                }
+            }
+        }
         let stream_broker = StreamBroker::new();
         let proc_watcher = ProcExitWatcher::new()?;
 
@@ -1521,16 +1536,59 @@ struct PendingTable {
 }
 
 /// Active peer transport registry used by [`HubServer`] to route live `service.call`,
-/// `stream.open` 1-FD `SCM_RIGHTS` handoffs, and `hub.draining` broadcasts.
+/// `stream.open` 1-FD `SCM_RIGHTS` handoffs, `hub.draining`, and subscription notifications.
 struct PeerConnection {
+    subscriber_id: u64,
     writer: Mutex<UnixStream>,
+    notify_queue: Mutex<VecDeque<Envelope>>,
+    notify_flush_mu: Mutex<()>,
     max_frame_bytes: usize,
     next_even_id: AtomicU64,
     pending: Mutex<PendingTable>,
     registered_service: Mutex<Option<String>>,
 }
 
+const MAX_PENDING_NOTIFY_QUEUE: usize = 512;
+
 impl PeerConnection {
+    fn enqueue_notifies(&self, items: Vec<Envelope>) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let Ok(mut q) = self.notify_queue.lock() else {
+            return false;
+        };
+        for item in items {
+            if q.len() >= MAX_PENDING_NOTIFY_QUEUE {
+                let _ = q.pop_front();
+            }
+            q.push_back(item);
+        }
+        true
+    }
+
+    fn flush_notifies(&self) {
+        let Ok(_guard) = self.notify_flush_mu.lock() else {
+            return;
+        };
+        loop {
+            let next_batch: Vec<Envelope> = {
+                let Ok(mut q) = self.notify_queue.lock() else {
+                    return;
+                };
+                if q.is_empty() {
+                    return;
+                }
+                q.drain(..).collect()
+            };
+            for env in next_batch {
+                if self.write_envelope(&env).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     fn alloc_even_id(&self) -> u64 {
         self.next_even_id.fetch_add(2, Ordering::AcqRel)
     }
@@ -1766,6 +1824,8 @@ impl HubServer {
                             c.fail_all_waiters(&ev.service_id, "evicted");
                         }
                     }
+
+                    flush_hub_subscriptions(&hub_clone, &peers_clone);
                 }
                 for worker in workers {
                     let _ = worker.join();
@@ -1922,7 +1982,10 @@ fn handle_peer_connection(
     let mut reader_stream = raw_stream;
 
     let peer_conn = Arc::new(PeerConnection {
+        subscriber_id: seq_num,
         writer: Mutex::new(writer_stream),
+        notify_queue: Mutex::new(VecDeque::new()),
+        notify_flush_mu: Mutex::new(()),
         max_frame_bytes,
         next_even_id: AtomicU64::new(2),
         pending: Mutex::new(PendingTable::default()),
@@ -2018,8 +2081,13 @@ fn handle_peer_connection(
             }
             BorrowedRawEnvelope::Notify { method, params, .. } => {
                 if let Ok(map) = serde_json::from_str::<Map<String, Value>>(params.get()) {
-                    if let Ok(mut guard) = hub.lock() {
-                        let _ = guard.dispatch_notify(&mut ctx, method.as_ref(), map);
+                    let ok = hub
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.dispatch_notify(&mut ctx, method.as_ref(), map).ok())
+                        .is_some();
+                    if ok {
+                        flush_hub_subscriptions(&hub, &peers);
                     }
                 }
             }
@@ -2069,6 +2137,7 @@ fn handle_peer_connection(
                     if peer_conn.write_envelope(&reply).is_err() {
                         break;
                     }
+                    flush_hub_subscriptions(&hub, &peers);
                 }
             }
             _ => break,
@@ -2081,6 +2150,87 @@ fn handle_peer_connection(
     peer_conn.fail_all_waiters(ctx.service_id.as_deref().unwrap_or("peer"), "disconnected");
     if let Ok(mut guard) = hub.lock() {
         let _ = guard.cleanup_session(&ctx);
+    }
+    flush_hub_subscriptions(&hub, &peers);
+}
+
+fn push_notify_delivery<T: Serialize>(
+    out: &mut Vec<Envelope>,
+    method: &str,
+    seq: Option<u64>,
+    payload: &T,
+) {
+    if let Ok(params) = to_result_map(payload) {
+        out.push(Envelope::Notify {
+            method: method.to_owned(),
+            seq,
+            ts_ms: Some(now_unix_ms()),
+            params,
+        });
+    }
+}
+
+/// Drains queued `state.delta`, `event.emit`, and `log.record` items per subscriber and
+/// pushes them over connected sockets with all hub/peer locks dropped before I/O.
+fn flush_hub_subscriptions(
+    hub: &Arc<Mutex<MicrokernelHub>>,
+    peers: &Arc<Mutex<HashMap<String, Arc<PeerConnection>>>>,
+) {
+    let peer_snapshot: Vec<Arc<PeerConnection>> = peers
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    if peer_snapshot.is_empty() {
+        return;
+    }
+
+    let mut ready_peers = Vec::new();
+    if let Ok(mut guard) = hub.lock() {
+        let hub_epoch = guard.hub_epoch();
+        for peer in peer_snapshot {
+            let sub_id = peer.subscriber_id;
+            let mut batch = Vec::new();
+            for item in guard.drain_state_watcher(sub_id) {
+                match item {
+                    StateDelivery::Delta(d) => {
+                        push_notify_delivery(&mut batch, "state.delta", d.seq, &d);
+                    }
+                    StateDelivery::Lagged(l) => {
+                        push_notify_delivery(&mut batch, "state.lagged", l.seq, &l);
+                    }
+                }
+            }
+            for item in guard.drain_event_subscriber(sub_id) {
+                match item {
+                    EventDelivery::Event(e) => {
+                        push_notify_delivery(&mut batch, "event.emit", e.seq, &e);
+                    }
+                    EventDelivery::Lagged(l) => {
+                        push_notify_delivery(&mut batch, "event.lagged", l.seq, &l);
+                    }
+                }
+            }
+            for item in guard.drain_log_subscriber(sub_id) {
+                match item {
+                    LogSubscriptionItem::Record(r) => {
+                        push_notify_delivery(&mut batch, "log.record", Some(r.seq), &r);
+                    }
+                    LogSubscriptionItem::Lagged(l) => {
+                        let mut lagged = l.to_wire_event_lagged();
+                        lagged.hub_epoch = Some(hub_epoch);
+                        lagged.seq = Some(l.last_missed_seq);
+                        push_notify_delivery(&mut batch, "log.lagged", lagged.seq, &lagged);
+                    }
+                }
+            }
+            if peer.enqueue_notifies(batch) {
+                ready_peers.push(peer);
+            }
+        }
+    }
+
+    for peer in ready_peers {
+        peer.flush_notifies();
     }
 }
 
@@ -2469,4 +2619,166 @@ fn generate_hub_epoch() -> u64 {
         .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(1));
     let pid = u64::from(std::process::id());
     (nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15))).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_ctl::{
+        AbilityManifest, ClientIdentity, CtlClient, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+        HelloParams, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+        read_frame,
+    };
+
+    fn test_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/owohub-{}-{tag}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn hub_server_flushes_live_state_event_and_log_subscriptions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = test_tmp_dir("live-fanout")?;
+        let sock = dir.join("owod.sock");
+        let hub = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
+        let mut server = HubServer::bind(&sock, hub)?;
+
+        let mut subscriber =
+            CtlClient::connect_with_policy(&sock, Duration::from_secs(2), &PeerAuthPolicy::default())?;
+        let _ = subscriber.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: "2.0.0".to_owned(),
+                pid: std::process::id().max(1),
+                instance_id: "sub-test".to_owned(),
+            },
+            capabilities: vec!["state".into(), "events".into()],
+            features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+            required_features: Vec::new(),
+        })?;
+        let _ = subscriber.call(
+            "state.watch",
+            to_result_map(&StateWatchParams {
+                service_id: None,
+                key: None,
+                host_id: None,
+                hub_epoch: None,
+                since_seq: None,
+            })?,
+        )?;
+        let _ = subscriber.call(
+            "events.subscribe",
+            to_result_map(&EventSubscribeParams {
+                topics: vec!["hw.input.key".to_owned()],
+                hub_epoch: None,
+                since_seq: None,
+                extra: Map::new(),
+            })?,
+        )?;
+        let _ = subscriber.call("log.subscribe", Map::new())?;
+        let mut sub_stream = subscriber.into_inner();
+        sub_stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+
+        let mut producer =
+            CtlClient::connect_with_policy(&sock, Duration::from_secs(2), &PeerAuthPolicy::default())?;
+        let _ = producer.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                service_id: Some("hw".to_owned()),
+                version: "2.0.0".to_owned(),
+                pid: std::process::id().max(1),
+                instance_id: "prod-test".to_owned(),
+            },
+            capabilities: vec!["state.publish".into(), "events.emit".into()],
+            features: vec![FEATURE_RPC_CANCEL.into()],
+            required_features: Vec::new(),
+        })?;
+        let mut abilities = AbilityManifest::default();
+        abilities.events.push(owo_ctl::EventSpec {
+            topic: "hw.input.key".to_owned(),
+            description: "Hardware pad key".to_owned(),
+            payload_schema: None,
+            extra: Map::new(),
+        });
+        let reg = RegisterParams {
+            service_id: "hw".to_owned(),
+            version: "2.0.0".to_owned(),
+            pid: std::process::id().max(1),
+            host_id: None,
+            capabilities: vec!["state.publish".into(), "events.emit".into()],
+            abilities,
+            extra: Map::new(),
+        };
+        let _ = producer.call("service.register", to_result_map(&reg)?)?;
+
+        let mut state_payload = Map::new();
+        state_payload.insert("active".into(), Value::Bool(true));
+        let _ = producer.call(
+            "state.publish",
+            to_result_map(&StatePublishParams {
+                service_id: "hw".to_owned(),
+                key: "hw.display_active".to_owned(),
+                summary_state: Some(owo_ctl::SummaryState::Idle),
+                payload: state_payload,
+                host_id: None,
+            })?,
+        )?;
+
+        let mut key_payload = Map::new();
+        key_payload.insert("key_id".into(), Value::String("k1".into()));
+        key_payload.insert("pressed".into(), Value::Bool(true));
+        let _ = producer.call(
+            "events.emit",
+            to_result_map(&EventEmitParams {
+                topic: "hw.input.key".to_owned(),
+                source_service: "hw".to_owned(),
+                payload: key_payload,
+                hub_epoch: None,
+                seq: None,
+                origin_host: None,
+                hop_count: None,
+            })?,
+        )?;
+
+        let mut log_params = Map::new();
+        log_params.insert("service".into(), Value::String("macros".into()));
+        log_params.insert("kind".into(), Value::String("event".into()));
+        log_params.insert("message".into(), Value::String("macro.fired".into()));
+        let mut log_payload = Map::new();
+        log_payload.insert("event".into(), Value::String("macro.fired".into()));
+        log_params.insert("payload".into(), Value::Object(log_payload));
+        let _ = producer.call("log.emit", log_params)?;
+
+        let mut got_methods = Vec::new();
+        for _ in 0..3 {
+            let env = read_frame(&mut sub_stream, MAX_FRAME_BYTES)?;
+            if let Envelope::Notify { method, .. } = env {
+                got_methods.push(method);
+            }
+        }
+        assert!(got_methods.contains(&"state.delta".to_owned()), "got: {got_methods:?}");
+        assert!(got_methods.contains(&"event.emit".to_owned()), "got: {got_methods:?}");
+        assert!(got_methods.contains(&"log.record".to_owned()), "got: {got_methods:?}");
+
+        drop(producer);
+        drop(sub_stream);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

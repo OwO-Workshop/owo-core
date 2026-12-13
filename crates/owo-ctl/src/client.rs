@@ -428,13 +428,25 @@ impl<S: Read + Write> CtlClient<S> {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, CtlError> {
+        const MAX_INTERLEAVED_ENVELOPES: usize = 1024;
         let id = self.send_request(method, params)?;
-        match self.recv_envelope()? {
-            Envelope::ResOk { id: res_id, result } if res_id == id => Ok(result),
-            Envelope::ResErr { id: res_id, error } if res_id == id => Err(CtlError::Remote(error)),
-            other => Err(CtlError::InvalidFrame(format!(
-                "unexpected envelope while awaiting response for id {id}: {other:?}"
-            ))),
+        for _ in 0..=MAX_INTERLEAVED_ENVELOPES {
+            match self.recv_envelope()? {
+                Envelope::ResOk { id: res_id, result } if res_id == id => return Ok(result),
+                Envelope::ResErr { id: res_id, error } if res_id == id => {
+                    return Err(CtlError::Remote(error));
+                }
+                Envelope::Ping { ts_ms } => self.send_pong(ts_ms)?,
+                Envelope::Notify { .. } if self.handshaken => {}
+                other => {
+                    return Err(CtlError::InvalidFrame(format!(
+                        "unexpected envelope while awaiting response for id {id}: {other:?}"
+                    )));
+                }
+            }
         }
+        Err(CtlError::InvalidFrame(format!(
+            "exceeded {MAX_INTERLEAVED_ENVELOPES} interleaved notifications while awaiting response for id {id}"
+        )))
     }
 }

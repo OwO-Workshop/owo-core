@@ -582,7 +582,7 @@ fn harden_db_and_sidecars(db_path: &Path) -> Result<(), DbError> {
 
 /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `Ok(true)` iff `busy == 0` (complete
 /// checkpoint and WAL truncation) or `Ok(false)` when an active reader prevented truncation.
-pub(crate) fn wal_checkpoint_truncate(conn: &Connection) -> Result<bool, DbError> {
+pub fn wal_checkpoint_truncate(conn: &Connection) -> Result<bool, DbError> {
     let (busy, _log, _checkpointed): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))

@@ -12,8 +12,18 @@ owo-ctl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+owo-buddyd = { path = "../owo-buddyd" }
+owo-hw-broker = { path = "../owo-hw-broker" }
+owo-packs = { path = "../owo-packs" }
+owod = { path = "../owod" }
+
 [lints]
 workspace = true
+
+[[test]]
+name = "soak_1000"
+path = "../../tests/soak_1000.rs"
 
 [[bench]]
 name = "buddy_sprites_bench"
