@@ -28,8 +28,8 @@ use crate::render_target::{
 };
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
-/// Canonical double-tap timing window in milliseconds (`CHARTER.md` §9).
-pub const DOUBLE_TAP_WINDOW_MS: u64 = 300;
+/// Canonical double-tap timing window in milliseconds (`CHARTER.md` §9, Variant `#16`).
+pub const DOUBLE_TAP_WINDOW_MS: u64 = 260;
 
 /// Canonical hold-to-delete duration threshold in milliseconds (`CHARTER.md` §9).
 pub const HOLD_DELETE_THRESHOLD_MS: u64 = 1_600;
@@ -1625,6 +1625,112 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         result.validate()?;
         write_atomic_0600(dest_path, &png_bytes, seq)?;
         Ok(result)
+    }
+}
+
+/// Popover preset for `--headless-capture --popover <auth|biome>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePopover {
+    Auth,
+    Biome,
+}
+
+impl CapturePopover {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auth" => Ok(Self::Auth),
+            "biome" | "palette" => Ok(Self::Biome),
+            other => Err(format!(
+                "invalid --popover '{other}' (expected auth | biome)"
+            )),
+        }
+    }
+}
+
+/// Modal preset for `--headless-capture --modal <palette|helper|picker|sysmon|wire|settings|buddy|ticket>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureModal {
+    Palette,
+    Helper,
+    Picker,
+    Sysmon,
+    Wire,
+    Settings,
+    Buddy,
+    BuddyHats,
+    BuddyAccessories,
+    Ticket,
+}
+
+impl CaptureModal {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "palette" | "command-palette" => Ok(Self::Palette),
+            "helper" | "hallway" => Ok(Self::Helper),
+            "picker" | "session-picker" => Ok(Self::Picker),
+            "sysmon" | "monitor" => Ok(Self::Sysmon),
+            "wire" | "wire-inspector" => Ok(Self::Wire),
+            "settings" => Ok(Self::Settings),
+            "buddy" | "buddy-picker" => Ok(Self::Buddy),
+            "buddy-hats" | "hats" => Ok(Self::BuddyHats),
+            "buddy-accessories" | "accessories" => Ok(Self::BuddyAccessories),
+            "ticket" | "ticket-detail" => Ok(Self::Ticket),
+            other => Err(format!(
+                "invalid --modal '{other}' (expected palette | helper | picker | sysmon | wire | settings | buddy | ticket)"
+            )),
+        }
+    }
+}
+
+/// Validated headless visual-regression state configuration for `--headless-capture`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadlessCaptureState {
+    pub biome: Option<String>,
+    pub palette: Option<String>,
+    pub popover: Option<CapturePopover>,
+    pub modal: Option<CaptureModal>,
+    pub tab: Option<crate::right_panel::RightPanelTab>,
+    pub collapse_right: bool,
+}
+
+impl HeadlessCaptureState {
+    /// Validates a Fun biome ID against all 10 canonical Variant `#16` biomes.
+    pub fn validate_biome(raw: &str) -> Result<String, String> {
+        let norm = raw.trim().to_ascii_lowercase();
+        if crate::biome_art::ALL_BIOME_IDS.contains(&norm.as_str()) {
+            Ok(norm)
+        } else {
+            Err(format!(
+                "invalid --biome '{raw}' (expected one of: {})",
+                crate::biome_art::ALL_BIOME_IDS.join(", ")
+            ))
+        }
+    }
+
+    /// Validates a Boring palette ID against all 4 canonical corporate palettes.
+    pub fn validate_palette(raw: &str) -> Result<String, String> {
+        const BORING_IDS: [&str; 4] = ["slate-dark", "graphite", "paper-light", "nord-clean"];
+        let norm = raw.trim().to_ascii_lowercase();
+        if BORING_IDS.contains(&norm.as_str()) {
+            Ok(norm)
+        } else {
+            Err(format!(
+                "invalid --palette '{raw}' (expected one of: {})",
+                BORING_IDS.join(", ")
+            ))
+        }
+    }
+
+    /// Validates a Right Panel tab flag (`tickets | speak | files`).
+    pub fn parse_tab(raw: &str) -> Result<crate::right_panel::RightPanelTab, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tickets" => Ok(crate::right_panel::RightPanelTab::Tickets),
+            "speak" => Ok(crate::right_panel::RightPanelTab::Speak),
+            "files" => Ok(crate::right_panel::RightPanelTab::Files),
+            other => Err(format!(
+                "invalid --tab '{other}' (expected tickets | speak | files)"
+            )),
+        }
     }
 }
 

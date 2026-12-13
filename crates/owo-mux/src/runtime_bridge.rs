@@ -514,6 +514,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     host: HeadlessMuxHost<T, ArcClock<C>>,
     owo_home: Option<PathBuf>,
     live_pty_session_id: Option<String>,
+    pty_id_by_session: HashMap<String, String>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     #[cfg(target_os = "macos")]
@@ -529,9 +530,41 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         audio_backend: B,
         buddy_installed: bool,
     ) -> Result<Self, RenderError> {
+        Self::from_shell(
+            clock,
+            target,
+            audio_backend,
+            BoringShell::new(),
+            buddy_installed,
+        )
+    }
+
+    /// Constructs a runtime pre-seeded with the full Variant `#16` showcase workspace
+    /// (`OWO` 5 sessions + `REMOTE` `prod-api` DISCONNECTED, demo terminal & 6-gauge telemetry).
+    pub fn new_demo(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        buddy_installed: bool,
+    ) -> Result<Self, RenderError> {
+        Self::from_shell(
+            clock,
+            target,
+            audio_backend,
+            BoringShell::with_v16_demo_workspace(),
+            buddy_installed,
+        )
+    }
+
+    fn from_shell(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        mut shell: BoringShell,
+        buddy_installed: bool,
+    ) -> Result<Self, RenderError> {
         let shared_clock = Arc::new(clock);
         let bridge = WiredHabitatSlotBridge::new();
-        let mut shell = BoringShell::new();
         shell.set_buddy_installed(buddy_installed);
         shell.register_slot_bridge(MuxSlotId::HabitatStrip, Box::new(bridge.clone()));
 
@@ -562,6 +595,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             host,
             owo_home: None,
             live_pty_session_id: None,
+            pty_id_by_session: HashMap::new(),
             minigame_active: false,
             skin_fallback_notice: None,
             #[cfg(target_os = "macos")]
@@ -622,7 +656,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     #[must_use]
     pub fn live_pty_session_id(&self) -> Option<&str> {
-        self.live_pty_session_id.as_deref()
+        let active_ui = self.shell.left_rail().active_session_id();
+        self.pty_id_by_session
+            .get(active_ui)
+            .map(String::as_str)
+            .or(self.live_pty_session_id.as_deref())
+    }
+
+    #[must_use]
+    pub fn pty_id_for_session(&self, ui_session_id: &str) -> Option<&str> {
+        self.pty_id_by_session
+            .get(ui_session_id)
+            .map(String::as_str)
     }
 
     pub fn attach_live_pty(
@@ -630,10 +675,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         session_id: String,
         stream: UnixStream,
     ) -> Result<(), RenderError> {
-        self.live_pty_session_id = Some(session_id.clone());
-        self.shell.terminal_mut().set_session_id(session_id);
+        let active_ui = self.shell.left_rail().active_session_id().to_owned();
+        self.attach_live_pty_for_session(&active_ui, session_id, stream)
+    }
+
+    pub fn attach_live_pty_for_session(
+        &mut self,
+        ui_session_id: &str,
+        pty_session_id: String,
+        stream: UnixStream,
+    ) -> Result<(), RenderError> {
+        let key = if ui_session_id.is_empty() {
+            pty_session_id.clone()
+        } else {
+            ui_session_id.to_owned()
+        };
+        self.pty_id_by_session
+            .insert(key.clone(), pty_session_id.clone());
+        self.live_pty_session_id = Some(pty_session_id);
         self.shell
-            .attach_active_pty_stream(stream)
+            .attach_pty_stream_for_session(&key, stream)
             .map_err(|err| RenderError::CommandExecution(err.to_string()))
     }
 
@@ -700,10 +761,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn sync_skin_from_shell(&mut self) {
+        let mode = self.shell.effective_display_mode();
+        self.audio.set_display_mode(mode);
+        self.pacer.set_reduce_motion(self.shell.reduce_motion());
         if self.custom_skin_override {
             return;
         }
-        let mode = self.shell.effective_display_mode();
         let pid = self.shell.palette_id().to_owned();
         if mode == DisplayMode::Boring {
             self.skin = MuxSkin::from_registry(
@@ -804,10 +867,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
 
+        if let Some(palette) = cfg.get("display.palette").and_then(Value::as_str) {
+            self.custom_skin_override = false;
+            let _ = self.shell.select_boring_palette(palette);
+            let now = self.clock.now_ms();
+            let _ = self.shell.settings_mut().set_value(
+                "display.palette",
+                Value::String(palette.to_owned()),
+                now,
+            );
+        }
+
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             self.custom_skin_override = false;
             if self.shell.effective_display_mode() == DisplayMode::Fun {
                 let _ = self.shell.select_fun_biome(biome);
+                let now = self.clock.now_ms();
+                let _ = self.shell.settings_mut().set_value(
+                    "display.biome",
+                    Value::String(biome.to_owned()),
+                    now,
+                );
                 self.skin = MuxSkin::from_registry(
                     self.shell.palette_registry(),
                     DisplayMode::Fun,
@@ -827,9 +907,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some(reduce) = cfg
             .get("accessibility.reduce_motion")
+            .or_else(|| cfg.get("display.reduce_motion"))
             .and_then(Value::as_bool)
         {
             self.pacer.set_reduce_motion(reduce);
+            let now = self.clock.now_ms();
+            self.shell.set_reduce_motion(reduce, now);
         }
 
         if let Some(skin_raw) = cfg.get("mux.skin").and_then(Value::as_str) {
@@ -891,6 +974,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if key.starts_with("speak.") && matches!(service_id, None | Some("speak")) {
             let listening = !removed && is_speak_listening(payload);
             self.audio.set_speak_listening(listening);
+            self.shell.right_panel_mut().speak_status = if listening {
+                crate::right_panel::SpeakStatus::Listening
+            } else {
+                crate::right_panel::SpeakStatus::Idle
+            };
         }
         if (key.starts_with("stats.") || service_id == Some("stats")) && !removed {
             if let Some(obj) = payload {
@@ -1169,8 +1257,13 @@ enum PendingMuxReq {
     ConfigGet,
     LogSubscribe,
     StreamOpenBuddyShm,
-    PtySessionCreate,
-    PtyStreamOpen { session_id: String },
+    PtySessionCreate {
+        ui_session_id: String,
+    },
+    PtyStreamOpen {
+        ui_session_id: String,
+        pty_session_id: String,
+    },
     PtySessionResize,
 }
 
@@ -1255,10 +1348,11 @@ fn request_pty_session_create<W: io::Write>(
     next_req_id: &mut u64,
     pending: &mut HashMap<u64, PendingMuxReq>,
     max_frame_bytes: usize,
-    session_id: Option<&str>,
+    ui_and_pty_id: (&str, Option<&str>),
     title: &str,
     (cols, rows): (u16, u16),
 ) -> Result<(), CtlError> {
+    let (ui_session_id, session_id) = ui_and_pty_id;
     let mut args = Map::new();
     if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
         args.insert("session_id".into(), Value::String(sid.to_owned()));
@@ -1281,7 +1375,9 @@ fn request_pty_session_create<W: io::Write>(
         max_frame_bytes,
         "service.call",
         params,
-        PendingMuxReq::PtySessionCreate,
+        PendingMuxReq::PtySessionCreate {
+            ui_session_id: ui_session_id.to_owned(),
+        },
     )
 }
 
@@ -1290,11 +1386,12 @@ fn request_pty_stream_open<W: io::Write>(
     next_req_id: &mut u64,
     pending: &mut HashMap<u64, PendingMuxReq>,
     max_frame_bytes: usize,
-    session_id: &str,
+    ui_session_id: &str,
+    pty_session_id: &str,
 ) -> Result<(), CtlError> {
     let open = StreamOpenParams {
         service_id: "ptyd".to_owned(),
-        purpose: format!("pty.{session_id}"),
+        purpose: format!("pty.{pty_session_id}"),
         transports: vec![StreamTransport::Fd],
         fd_kind: Some(StreamFdKind::Socket),
         max_bytes: None,
@@ -1317,7 +1414,8 @@ fn request_pty_stream_open<W: io::Write>(
         "stream.open",
         map,
         PendingMuxReq::PtyStreamOpen {
-            session_id: session_id.to_owned(),
+            ui_session_id: ui_session_id.to_owned(),
+            pty_session_id: pty_session_id.to_owned(),
         },
     )
 }
@@ -1602,18 +1700,31 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     }
 
     while !shutdown.load(Ordering::Acquire) {
-        let (mode, shm_attached, buddy_installed, pty_attached, live_pty_id, cols, rows, actions) = {
+        let (
+            mode,
+            shm_attached,
+            buddy_installed,
+            pty_attached,
+            active_ui_id,
+            live_pty_id,
+            pty_map_snapshot,
+            cols,
+            rows,
+            actions,
+        ) = {
             let mut guard = runtime
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
-            if guard.shell().terminal().is_attached() {
-                let _ = guard.poll_active_terminal();
-            }
+            let _ = guard.poll_active_terminal();
             let mode = guard.display_mode();
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
             let pty_attached = guard.shell().terminal().is_attached();
-            let live_pty_id = guard.live_pty_session_id().map(ToOwned::to_owned);
+            let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
+            let live_pty_id = guard
+                .pty_id_for_session(&active_ui_id)
+                .map(ToOwned::to_owned);
+            let pty_map_snapshot = guard.pty_id_by_session.clone();
             let cols = guard.shell().terminal().screen().cols();
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
@@ -1622,7 +1733,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 shm_attached,
                 buddy_installed,
                 pty_attached,
+                active_ui_id,
                 live_pty_id,
+                pty_map_snapshot,
                 cols,
                 rows,
                 actions,
@@ -1655,6 +1768,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
+                    &active_ui_id,
                     sid,
                 )
             } else {
@@ -1663,7 +1777,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
-                    None,
+                    (
+                        &active_ui_id,
+                        if active_ui_id.is_empty() {
+                            None
+                        } else {
+                            Some(active_ui_id.as_str())
+                        },
+                    ),
                     "zsh",
                     (cols, rows),
                 )
@@ -1691,7 +1812,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
-                        Some(&session_id),
+                        (&session_id, Some(&session_id)),
                         &title,
                         (cols, rows),
                     ) {
@@ -1699,8 +1820,16 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         Err(err) => eprintln!("owo-mux pty session_create failed: {err}"),
                     }
                 }
-                PtyShellAction::ResizeSession { cols, rows, .. } => {
-                    if let Some(ref sid) = live_pty_id {
+                PtyShellAction::ResizeSession {
+                    session_id,
+                    cols,
+                    rows,
+                } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map(String::as_str)
+                        .or(live_pty_id.as_deref());
+                    if let Some(sid) = target_pty {
                         if let Err(err) = request_pty_session_resize(
                             &mut stream,
                             &mut next_req_id,
@@ -1715,18 +1844,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                 }
                 PtyShellAction::ReconnectActive { session_id } => {
-                    let target_sid = live_pty_id.as_deref().or(if session_id.is_empty() {
-                        None
-                    } else {
-                        Some(session_id.as_str())
-                    });
-                    let res = if let Some(sid) = target_sid {
+                    let res = if let Some(pty_sid) = pty_map_snapshot.get(&session_id) {
                         request_pty_stream_open(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
-                            sid,
+                            &session_id,
+                            pty_sid,
                         )
                     } else {
                         request_pty_session_create(
@@ -1734,7 +1859,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
-                            None,
+                            (
+                                &session_id,
+                                if session_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(session_id.as_str())
+                                },
+                            ),
                             "zsh",
                             (cols, rows),
                         )
@@ -1940,7 +2072,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         Some(Instant::now() + Duration::from_millis(500))
                     };
                 }
-                Some(PendingMuxReq::PtySessionCreate) => {
+                Some(PendingMuxReq::PtySessionCreate { ui_session_id }) => {
                     let created_id = result
                         .get("session")
                         .and_then(|s| s.get("session_id"))
@@ -1953,6 +2085,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
+                            &ui_session_id,
                             &sid,
                         )
                         .is_err()
@@ -1965,7 +2098,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
                     }
                 }
-                Some(PendingMuxReq::PtyStreamOpen { session_id }) => {
+                Some(PendingMuxReq::PtyStreamOpen {
+                    ui_session_id,
+                    pty_session_id,
+                }) => {
                     pty_bootstrap_pending = false;
                     let transport = result.get("transport").and_then(Value::as_str);
                     let stream_id = result
@@ -1982,8 +2118,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 if n == 4 && u32::from_be_bytes(tag) == sid {
                                     let unix_stream = UnixStream::from(fd);
                                     if let Ok(mut guard) = runtime.lock() {
-                                        attached =
-                                            guard.attach_live_pty(session_id, unix_stream).is_ok();
+                                        attached = guard
+                                            .attach_live_pty_for_session(
+                                                &ui_session_id,
+                                                pty_session_id,
+                                                unix_stream,
+                                            )
+                                            .is_ok();
                                     }
                                 }
                             }
@@ -2002,7 +2143,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     shm_pending = false;
                     shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
                 }
-                Some(PendingMuxReq::PtySessionCreate | PendingMuxReq::PtyStreamOpen { .. }) => {
+                Some(
+                    PendingMuxReq::PtySessionCreate { .. } | PendingMuxReq::PtyStreamOpen { .. },
+                ) => {
                     pty_bootstrap_pending = false;
                     pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
                 }
@@ -2068,6 +2211,22 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             out.insert(
                 "command_palette_open".into(),
                 Value::Bool(outcome.command_palette_open),
+            );
+            out.insert(
+                "helper_modal_open".into(),
+                Value::Bool(outcome.helper_modal_open),
+            );
+            out.insert(
+                "session_picker_open".into(),
+                Value::Bool(outcome.session_picker_open),
+            );
+            out.insert(
+                "buddy_picker_open".into(),
+                Value::Bool(outcome.buddy_picker_open),
+            );
+            out.insert(
+                "ticket_modal_open".into(),
+                Value::Bool(outcome.ticket_modal_open),
             );
             Ok(out)
         }
@@ -2319,8 +2478,23 @@ mod tests {
             "Boring boot must render 0 Fun slot quads"
         );
         assert!(
-            boring_scene.sprites.is_empty(),
-            "Boring boot must emit 0 buddy sprites"
+            !boring_scene.sprites.iter().any(|s| {
+                (s.tex_w == 64 && s.tex_h == 64)
+                    || s.id.contains("buddy")
+                    || s.id.starts_with("hab_")
+                    || s.z_layer == crate::render_target::Z_BACKDROP
+                    || s.z_layer == crate::render_target::Z_CHROME_ORNAMENT
+                    || s.z_layer == crate::render_target::Z_MODAL_ORNAMENT
+            }),
+            "Boring boot must emit 0 buddy, habitat, backdrop, or ornament sprites"
+        );
+        assert!(
+            !boring_scene.quads.iter().any(|q| {
+                q.z_layer == crate::render_target::Z_BACKDROP
+                    || q.z_layer == crate::render_target::Z_CHROME_ORNAMENT
+                    || q.z_layer == crate::render_target::Z_MODAL_ORNAMENT
+            }) && boring_scene.glows.is_empty(),
+            "Boring boot must emit 0 backdrop/ornament quads and 0 glows"
         );
 
         let _ = rt.apply_config_map(
