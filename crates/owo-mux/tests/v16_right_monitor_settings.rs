@@ -7,17 +7,17 @@
 //! `owod` `log.record` (`metric.*`) ingestion & secret scrubbing, and interactive hit rects.
 
 use owo_ctl::LayoutRect;
-use owo_mux::DisplayMode;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::monitor_wire::MonitorWireState;
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, RenderScene,
+    ColorRgba, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::right_panel::{RightPanelState, RightPanelTab, SpeakStatus};
 use owo_mux::settings_view::SettingsViewState;
-use serde_json::{Map, Value, json};
+use owo_mux::DisplayMode;
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -64,7 +64,14 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
     // 1. Tickets tab in Fun mode (verifies 2px border + 4px pixel shadow + 0xProto text + hit rects)
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Tickets);
-    let mut scene = RenderScene::new(340, 840, 2.0, fun.tokens.bg, "pixel-biome", DisplayMode::Fun);
+    let mut scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        fun.tokens.bg,
+        "pixel-biome",
+        DisplayMode::Fun,
+    );
     let mut hits = Vec::new();
     panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
 
@@ -89,7 +96,9 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
     // Fun 2px border at x=8..10 -> (16..20, 16..20) in 2x physical coords.
     assert_eq!(frame.pixel_at(17, 17), Some(fun.tokens.border));
     // Fun 4px shadow outside right/bottom edge (x = 8 + 316 + 2 = 326 -> phys 652).
-    let shadow_px = frame.pixel_at(652, 652).ok_or("missing Fun right-panel shadow px")?;
+    let shadow_px = frame
+        .pixel_at(652, 652)
+        .ok_or("missing Fun right-panel shadow px")?;
     assert!(
         shadow_px.r < fun.tokens.bg.r && shadow_px.g < fun.tokens.bg.g,
         "expected darkened 4px pixel shadow in Fun mode, got {shadow_px:?}"
@@ -98,14 +107,32 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
     let tab_text_px = count_matching_pixels(&frame, 24, 24, 620, 92, |px| {
         px == fun.tokens.accent || px == fun.tokens.muted || px == fun.tokens.text
     });
-    assert!(tab_text_px > 40, "expected crisp 0xProto tab glyphs, got {tab_text_px}");
+    assert!(
+        tab_text_px > 40,
+        "expected crisp 0xProto tab glyphs, got {tab_text_px}"
+    );
 
     // 2. Speak tab in Boring mode with Listening status (accent glow + Insert into Terminal)
     panel.set_tab(RightPanelTab::Speak);
     panel.speak_status = SpeakStatus::Listening;
-    let mut speak_scene = RenderScene::new(340, 840, 2.0, boring.tokens.bg, "clean-studio", DisplayMode::Boring);
+    let mut speak_scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        boring.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
     let mut speak_hits = Vec::new();
-    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &boring, &mut speak_scene, &mut speak_hits);
+    panel.append_right_panel_scene(
+        8.0,
+        8.0,
+        316.0,
+        820.0,
+        &boring,
+        &mut speak_scene,
+        &mut speak_hits,
+    );
 
     assert!(find_rect(&speak_hits, "right_speak_insert_0").is_some());
     assert!(
@@ -113,7 +140,10 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
         "active Speak status should emit accent glow quad"
     );
     assert!(
-        speak_scene.texts.iter().any(|t| t.text.contains("LISTENING")),
+        speak_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("LISTENING")),
         "expected LISTENING pill text"
     );
     assert!(
@@ -124,22 +154,48 @@ fn right_panel_tickets_speak_files_render_crisp_0xproto_and_hit_rects() -> TestR
         "expected Insert into Terminal button label"
     );
     let speak_frame = target.render_frame(&speak_scene)?;
-    let speak_png = encode_rgba_png(speak_frame.width, speak_frame.height, &speak_frame.rgba_pixels)?;
+    let speak_png = encode_rgba_png(
+        speak_frame.width,
+        speak_frame.height,
+        &speak_frame.rgba_pixels,
+    )?;
     assert_valid_png(&speak_png);
     assert!(speak_frame.has_non_empty_pixels());
 
     // 3. Files tab
     panel.set_tab(RightPanelTab::Files);
-    let mut files_scene = RenderScene::new(340, 840, 2.0, boring.tokens.bg, "clean-studio", DisplayMode::Boring);
+    let mut files_scene = RenderScene::new(
+        340,
+        840,
+        2.0,
+        boring.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
     let mut files_hits = Vec::new();
-    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &boring, &mut files_scene, &mut files_hits);
+    panel.append_right_panel_scene(
+        8.0,
+        8.0,
+        316.0,
+        820.0,
+        &boring,
+        &mut files_scene,
+        &mut files_hits,
+    );
     assert!(find_rect(&files_hits, "right_artifact_0").is_some());
     assert!(
-        files_scene.texts.iter().any(|t| t.text.contains("CHARTER.md")),
+        files_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("CHARTER.md")),
         "expected seeded artifact title"
     );
     let files_frame = target.render_frame(&files_scene)?;
-    let files_png = encode_rgba_png(files_frame.width, files_frame.height, &files_frame.rgba_pixels)?;
+    let files_png = encode_rgba_png(
+        files_frame.width,
+        files_frame.height,
+        &files_frame.rgba_pixels,
+    )?;
     assert_valid_png(&files_png);
 
     Ok(())
@@ -192,12 +248,24 @@ fn monitor_modal_renders_cores_ram_ssd_pace_and_7_daemons_tabless() -> TestResul
     );
 
     let modal_rect = find_rect(&hits, "monitor_modal").ok_or("missing monitor_modal rect")?;
-    assert!((modal_rect.width - 680.0).abs() < 1.0, "expected 680px modal");
+    assert!(
+        (modal_rect.width - 680.0).abs() < 1.0,
+        "expected 680px modal"
+    );
     assert!(find_rect(&hits, "monitor_close").is_some());
     assert!(scene.texts.iter().any(|t| t.text == "SYSTEM MONITOR"));
-    assert!(scene.texts.iter().any(|t| t.text.contains("COMPUTE & MEMORY")));
-    assert!(scene.texts.iter().any(|t| t.text.contains("AGENT CONTEXT & PACE")));
-    assert!(scene.texts.iter().any(|t| t.text.contains("OWO V2 DAEMON FLEET")));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("COMPUTE & MEMORY")));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("AGENT CONTEXT & PACE")));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("OWO V2 DAEMON FLEET")));
     for name in &daemon_names {
         assert!(
             scene.texts.iter().any(|t| t.text == *name),
@@ -225,7 +293,10 @@ fn monitor_modal_renders_cores_ram_ssd_pace_and_7_daemons_tabless() -> TestResul
     let bar_pixels = count_matching_pixels(&frame, 760, 280, 2120, 1520, |px| {
         px == theme.tokens.ok || px == theme.tokens.accent || px == theme.tokens.warn
     });
-    assert!(bar_pixels > 500, "expected rendered core/RAM/pace bar pixels, got {bar_pixels}");
+    assert!(
+        bar_pixels > 500,
+        "expected rendered core/RAM/pace bar pixels, got {bar_pixels}"
+    );
 
     Ok(())
 }
@@ -238,7 +309,10 @@ fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() 
 
     let mut mw = MonitorWireState::new();
     mw.on_cmd_m(true);
-    assert!(!mw.has_tab_bar(), "Wire Inspector must remain strictly tab-less");
+    assert!(
+        !mw.has_tab_bar(),
+        "Wire Inspector must remain strictly tab-less"
+    );
 
     let mut record: Map<String, Value> = Map::new();
     record.insert("seq".into(), json!(42));
@@ -260,7 +334,10 @@ fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() 
     mw.ingest_log_record(&record);
 
     let last_seq = {
-        let last = mw.wire_frames().last().ok_or("expected ingested WireFrame")?;
+        let last = mw
+            .wire_frames()
+            .last()
+            .ok_or("expected ingested WireFrame")?;
         assert_eq!(last.method, "metric.rpc.dispatch");
         assert_eq!(last.latency_us, 247);
         assert!(last.bytes > 0);
@@ -322,10 +399,7 @@ fn wire_inspector_ingests_metric_log_records_scrubs_secrets_and_renders_modal() 
         "raw secret leaked into rendered SceneText"
     );
     assert!(
-        scene
-            .texts
-            .iter()
-            .any(|t| t.text.contains("[REDACTED]")),
+        scene.texts.iter().any(|t| t.text.contains("[REDACTED]")),
         "expected [REDACTED] in JSON payload preview"
     );
     assert!(
@@ -416,7 +490,10 @@ fn settings_modal_renders_rail_search_history_and_redacted_widgets() -> TestResu
     );
 
     let modal_rect = find_rect(&hits, "settings_view").ok_or("missing settings_view rect")?;
-    assert!((modal_rect.width - 780.0).abs() < 1.0, "expected 780px modal");
+    assert!(
+        (modal_rect.width - 780.0).abs() < 1.0,
+        "expected 780px modal"
+    );
     assert!(find_rect(&hits, "settings_close").is_some());
     assert!(find_rect(&hits, "settings_undo").is_some());
     assert!(find_rect(&hits, "settings_rollback").is_some());
@@ -443,7 +520,59 @@ fn settings_modal_renders_rail_search_history_and_redacted_widgets() -> TestResu
     let text_px = count_matching_pixels(&frame, 660, 320, 2220, 1480, |px| {
         px == theme.tokens.text || px == theme.tokens.accent
     });
-    assert!(text_px > 120, "expected crisp 0xProto settings text pixels, got {text_px}");
+    assert!(
+        text_px > 120,
+        "expected crisp 0xProto settings text pixels, got {text_px}"
+    );
 
     Ok(())
+}
+
+#[test]
+fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    let panel = RightPanelState::default_seeded();
+    let mut mw = MonitorWireState::new();
+    mw.on_cmd_m(false);
+    let mut settings = SettingsViewState::with_core_defaults();
+    settings.toggle_open();
+
+    for &(w, h) in &[(f64::NAN, 800.0), (1200.0, f64::INFINITY), (40.0, 40.0)] {
+        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut hits = Vec::new();
+        panel.append_right_panel_scene(0.0, 0.0, w, h, &theme, &mut scene, &mut hits);
+        mw.append_modal_scene(w, h, &theme, &mut scene, &mut hits);
+        settings.append_settings_modal_scene(w, h, &theme, &mut scene, &mut hits);
+        assert!(scene.quads.is_empty(), "expected no quads for ({w}, {h})");
+        assert!(scene.texts.is_empty(), "expected no texts for ({w}, {h})");
+        assert!(hits.is_empty(), "expected no hit rects for ({w}, {h})");
+    }
+
+    // Narrow 260x260 viewport stays clamped inside viewport bounds.
+    let mut narrow_scene =
+        RenderScene::new(260, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut narrow_hits = Vec::new();
+    panel.append_right_panel_scene(
+        0.0,
+        0.0,
+        180.0,
+        260.0,
+        &theme,
+        &mut narrow_scene,
+        &mut narrow_hits,
+    );
+    mw.append_modal_scene(260.0, 260.0, &theme, &mut narrow_scene, &mut narrow_hits);
+    settings.append_settings_modal_scene(260.0, 260.0, &theme, &mut narrow_scene, &mut narrow_hits);
+    for rect in &narrow_hits {
+        assert!(
+            rect.x >= 0.0 && rect.y >= 0.0,
+            "negative origin in {rect:?}"
+        );
+        assert!(
+            rect.x + rect.width <= 260.5 && rect.y + rect.height <= 260.5,
+            "hit rect exceeded narrow viewport bounds: {rect:?}"
+        );
+    }
 }

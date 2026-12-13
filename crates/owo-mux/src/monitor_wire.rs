@@ -6,11 +6,11 @@
 
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
-use crate::MonitorOverlay;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::MonitorOverlay;
 
 /// Maximum retained wire frames in the viewer's bounded replay ring.
 pub const MAX_WIRE_FRAMES: usize = 256;
@@ -357,6 +357,7 @@ impl MonitorWireState {
     }
 
     /// Appends a scrubbed control-plane frame to the bounded wire ring.
+    // Why: public 8-arg wire-recorder signature preserved for shell.rs compatibility.
     #[allow(clippy::too_many_arguments)]
     pub fn record_wire_frame(
         &mut self,
@@ -536,10 +537,21 @@ impl MonitorWireState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        if self.mode == MonitorOverlay::Closed || viewport_w <= 0.0 || viewport_h <= 0.0 {
+        if self.mode == MonitorOverlay::Closed
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w < 120.0
+            || viewport_h < 120.0
+        {
             return;
         }
         let t = &theme.tokens;
+
+        let modal_w = (viewport_w - 48.0).clamp(0.0, 680.0).min(viewport_w);
+        let modal_h = (viewport_h - 64.0).clamp(0.0, 632.0).min(viewport_h);
+        if modal_w < 120.0 || modal_h < 120.0 {
+            return;
+        }
 
         scene.push_quad(SceneQuad::new(
             "monitor_scrim",
@@ -550,15 +562,20 @@ impl MonitorWireState {
             viewport_h,
             ColorRgba::rgba(0, 0, 0, 150),
         ));
-
-        let modal_w = 680.0_f64.min((viewport_w - 48.0).max(320.0));
-        let modal_h = 632.0_f64.min((viewport_h - 64.0).max(360.0));
         let mx = ((viewport_w - modal_w) * 0.5).floor();
         let my = ((viewport_h - modal_h) * 0.5).floor();
 
-        let modal_quad = SceneQuad::new("monitor_modal", "overlay", mx, my, modal_w, modal_h, t.panel)
-            .with_border(t.border_hi, 2.0)
-            .with_shadow(8.0, 8.0, 190);
+        let modal_quad = SceneQuad::new(
+            "monitor_modal",
+            "overlay",
+            mx,
+            my,
+            modal_w,
+            modal_h,
+            t.panel,
+        )
+        .with_border(t.border_hi, 2.0)
+        .with_shadow(8.0, 8.0, 190);
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 
@@ -621,7 +638,7 @@ impl MonitorWireState {
         };
         let body_x = mx + 14.0;
         let body_y = my + hdr_h + 12.0;
-        let body_w = (modal_w - 28.0).max(120.0);
+        let body_w = (modal_w - 28.0).max(60.0);
         let body_max_y = my + modal_h - 12.0;
 
         match self.mode {
@@ -643,474 +660,529 @@ impl MonitorWireState {
         max_y: f64,
         sink: &mut ModalSink<'_>,
     ) {
+        cy = self.append_compute_memory_section(bx, cy, bw, max_y, sink);
+        cy = self.append_pace_section(bx, cy, bw, max_y, sink);
+        self.append_fleet_section(bx, cy, bw, max_y, sink);
+    }
+
+    fn append_compute_memory_section(
+        &self,
+        bx: f64,
+        cy: f64,
+        bw: f64,
+        max_y: f64,
+        sink: &mut ModalSink<'_>,
+    ) -> f64 {
         let t = &sink.theme.tokens;
-
-        // 1. COMPUTE & MEMORY section
         let comp_h = 216.0;
-        if cy + comp_h <= max_y {
-            sink.scene.push_quad(
-                SceneQuad::new("monitor_compute_sec", "decoration", bx, cy, bw, comp_h, t.surface)
-                    .with_border(t.border, 1.0),
-            );
-            let avg_cpu = if self.snapshot.cpu_cores.is_empty() {
-                0
-            } else {
-                let sum: usize = self.snapshot.cpu_cores.iter().map(|&c| usize::from(c)).sum();
-                sum / self.snapshot.cpu_cores.len()
-            };
-            sink.scene.push_text(SceneText {
-                id: "monitor_compute_hdr".into(),
-                x: bx + 10.0,
-                y: cy + 6.0,
-                width: bw * 0.55,
-                height: 16.0,
-                text: "COMPUTE & MEMORY".into(),
-                font_size: 10.0,
-                bold: true,
-                color: t.muted,
-                align: TextAlign::Left,
-            });
-            sink.scene.push_text(SceneText {
-                id: "monitor_compute_summary".into(),
-                x: bx + bw * 0.55,
-                y: cy + 6.0,
-                width: bw * 0.45 - 10.0,
-                height: 16.0,
-                text: format!("CPU {avg_cpu}% | {} CORES", self.snapshot.cpu_cores.len()),
-                font_size: 9.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Right,
-            });
+        if cy + comp_h > max_y {
+            return cy;
+        }
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "monitor_compute_sec",
+                "decoration",
+                bx,
+                cy,
+                bw,
+                comp_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+        let avg_cpu = if self.snapshot.cpu_cores.is_empty() {
+            0
+        } else {
+            let sum: usize = self
+                .snapshot
+                .cpu_cores
+                .iter()
+                .map(|&c| usize::from(c))
+                .sum();
+            sum / self.snapshot.cpu_cores.len()
+        };
+        sink.scene.push_text(SceneText {
+            id: "monitor_compute_hdr".into(),
+            x: bx + 10.0,
+            y: cy + 6.0,
+            width: bw * 0.55,
+            height: 16.0,
+            text: "COMPUTE & MEMORY".into(),
+            font_size: 10.0,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        sink.scene.push_text(SceneText {
+            id: "monitor_compute_summary".into(),
+            x: bx + bw * 0.55,
+            y: cy + 6.0,
+            width: (bw * 0.45 - 10.0).max(20.0),
+            height: 16.0,
+            text: format!("CPU {avg_cpu}% | {} CORES", self.snapshot.cpu_cores.len()),
+            font_size: 9.5,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Right,
+        });
 
-            // 8 vertical core bars C0..C7
-            let cores_x = bx + 10.0;
-            let cores_y = cy + 26.0;
-            let cores_w = bw - 20.0;
-            let cores_h = 68.0;
-            let n = self.snapshot.cpu_cores.len().max(1);
-            let gap = 8.0;
-            let bar_w = ((cores_w - gap * (n as f64 - 1.0)) / (n as f64)).max(12.0);
-            let track_h = 48.0;
-            for (idx, &pct) in self.snapshot.cpu_cores.iter().take(8).enumerate() {
-                let cx = cores_x + (idx as f64) * (bar_w + gap);
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_modal_core_track_{idx}"),
-                        "decoration",
-                        cx,
-                        cores_y,
-                        bar_w,
-                        track_h,
-                        t.panel_2,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                let frac = (f64::from(pct.min(100)) / 100.0).max(0.08);
-                let fh = (track_h - 4.0) * frac;
-                sink.scene.push_quad(SceneQuad::new(
-                    format!("monitor_modal_core_fill_{idx}"),
-                    "decoration",
-                    cx + 2.0,
-                    cores_y + track_h - 2.0 - fh,
-                    (bar_w - 4.0).max(4.0),
-                    fh,
-                    if pct >= 75 { t.warn } else { t.ok },
-                ));
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_modal_core_lbl_{idx}"),
-                    x: cx,
-                    y: cores_y + track_h + 2.0,
-                    width: bar_w,
-                    height: 16.0,
-                    text: format!("C{idx}"),
-                    font_size: 9.0,
-                    bold: true,
-                    color: t.muted,
-                    align: TextAlign::Center,
-                });
-            }
-
-            // Segmented RAM bar + legend
-            let ram_y = cores_y + cores_h + 6.0;
-            let clean_gb = |v: f32| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 };
-            let active_gb = clean_gb(self.snapshot.ram_active_gb);
-            let wired_gb = clean_gb(self.snapshot.ram_wired_gb);
-            let cached_gb = clean_gb(self.snapshot.ram_cached_gb);
-            let total_gb = clean_gb(self.snapshot.ram_total_gb).max(1.0);
-            let used_gb = active_gb + wired_gb + cached_gb;
-            sink.scene.push_text(SceneText {
-                id: "monitor_ram_lbl".into(),
-                x: cores_x,
-                y: ram_y,
-                width: 120.0,
-                height: 15.0,
-                text: "RAM".into(),
-                font_size: 9.5,
-                bold: true,
-                color: t.muted,
-                align: TextAlign::Left,
-            });
-            sink.scene.push_text(SceneText {
-                id: "monitor_ram_val".into(),
-                x: cores_x + 120.0,
-                y: ram_y,
-                width: cores_w - 120.0,
-                height: 15.0,
-                text: format!("{used_gb:.1} / {total_gb:.0} GB"),
-                font_size: 9.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Right,
-            });
-            let track_y = ram_y + 17.0;
+        // 8 vertical core bars C0..C7
+        let cores_x = bx + 10.0;
+        let cores_y = cy + 26.0;
+        let cores_w = (bw - 20.0).max(24.0);
+        let cores_h = 68.0;
+        let n = self.snapshot.cpu_cores.len().clamp(1, 8);
+        let gap = 8.0_f64.min(cores_w * 0.03);
+        let bar_w = ((cores_w - gap * (n as f64 - 1.0)) / (n as f64)).max(4.0);
+        let track_h = 48.0;
+        for (idx, &pct) in self.snapshot.cpu_cores.iter().take(8).enumerate() {
+            let cx = cores_x + (idx as f64) * (bar_w + gap);
             sink.scene.push_quad(
                 SceneQuad::new(
-                    "monitor_modal_ram_track",
+                    format!("monitor_modal_core_track_{idx}"),
                     "decoration",
-                    cores_x,
-                    track_y,
-                    cores_w,
-                    11.0,
+                    cx,
+                    cores_y,
+                    bar_w,
+                    track_h,
                     t.panel_2,
                 )
                 .with_border(t.border, 1.0),
             );
-            let active_w = (cores_w * (active_gb / total_gb)).clamp(0.0, cores_w);
-            let wired_w =
-                (cores_w * (wired_gb / total_gb)).clamp(0.0, (cores_w - active_w).max(0.0));
-            let cached_w = (cores_w * (cached_gb / total_gb))
-                .clamp(0.0, (cores_w - active_w - wired_w).max(0.0));
-            if active_w > 0.0 {
-                sink.scene.push_quad(SceneQuad::new(
-                    "monitor_modal_ram_active",
-                    "decoration",
-                    cores_x,
-                    track_y,
-                    active_w,
-                    11.0,
-                    t.accent,
-                ));
-            }
-            if wired_w > 0.0 {
-                sink.scene.push_quad(SceneQuad::new(
-                    "monitor_modal_ram_wired",
-                    "decoration",
-                    cores_x + active_w,
-                    track_y,
-                    wired_w,
-                    11.0,
-                    t.warn,
-                ));
-            }
-            if cached_w > 0.0 {
-                sink.scene.push_quad(SceneQuad::new(
-                    "monitor_modal_ram_cached",
-                    "decoration",
-                    cores_x + active_w + wired_w,
-                    track_y,
-                    cached_w,
-                    11.0,
-                    t.ok,
-                ));
-            }
+            let frac = (f64::from(pct.min(100)) / 100.0).max(0.08);
+            let fh = (track_h - 4.0) * frac;
+            sink.scene.push_quad(SceneQuad::new(
+                format!("monitor_modal_core_fill_{idx}"),
+                "decoration",
+                cx + 2.0,
+                cores_y + track_h - 2.0 - fh,
+                (bar_w - 4.0).max(2.0),
+                fh,
+                if pct >= 75 { t.warn } else { t.ok },
+            ));
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_modal_core_lbl_{idx}"),
+                x: cx,
+                y: cores_y + track_h + 2.0,
+                width: bar_w,
+                height: 16.0,
+                text: format!("C{idx}"),
+                font_size: 9.0,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Center,
+            });
+        }
 
-            let legend_y = track_y + 15.0;
-            let legend_items = [
-                ("Active", active_gb, t.accent),
-                ("Wired", wired_gb, t.warn),
-                ("Cached", cached_gb, t.ok),
-            ];
-            let leg_w = cores_w / 3.0;
-            for (li, (lbl, gb, col)) in legend_items.iter().enumerate() {
-                let lx = cores_x + (li as f64) * leg_w;
-                sink.scene.push_quad(SceneQuad::new(
-                    format!("monitor_ram_leg_sq_{li}"),
-                    "decoration",
-                    lx,
-                    legend_y + 4.0,
-                    7.0,
-                    7.0,
-                    *col,
-                ));
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_ram_leg_txt_{li}"),
-                    x: lx + 12.0,
-                    y: legend_y,
-                    width: (leg_w - 14.0).max(40.0),
-                    height: 15.0,
-                    text: format!("{lbl} {gb:.1} GB"),
-                    font_size: 9.0,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Left,
-                });
-            }
+        // Segmented RAM bar + legend (shared math with build_panel_quads)
+        let ram_y = cores_y + cores_h + 6.0;
+        let ram = compute_ram_segments(&self.snapshot, cores_w);
+        sink.scene.push_text(SceneText {
+            id: "monitor_ram_lbl".into(),
+            x: cores_x,
+            y: ram_y,
+            width: 80.0,
+            height: 15.0,
+            text: "RAM".into(),
+            font_size: 9.5,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        sink.scene.push_text(SceneText {
+            id: "monitor_ram_val".into(),
+            x: cores_x + 80.0,
+            y: ram_y,
+            width: (cores_w - 80.0).max(40.0),
+            height: 15.0,
+            text: format!("{:.1} / {:.0} GB", ram.used_gb, ram.total_gb),
+            font_size: 9.5,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Right,
+        });
+        let track_y = ram_y + 17.0;
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "monitor_modal_ram_track",
+                "decoration",
+                cores_x,
+                track_y,
+                cores_w,
+                11.0,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0),
+        );
+        if ram.active_w > 0.0 {
+            sink.scene.push_quad(SceneQuad::new(
+                "monitor_modal_ram_active",
+                "decoration",
+                cores_x,
+                track_y,
+                ram.active_w,
+                11.0,
+                t.accent,
+            ));
+        }
+        if ram.wired_w > 0.0 {
+            sink.scene.push_quad(SceneQuad::new(
+                "monitor_modal_ram_wired",
+                "decoration",
+                cores_x + ram.active_w,
+                track_y,
+                ram.wired_w,
+                11.0,
+                t.warn,
+            ));
+        }
+        if ram.cached_w > 0.0 {
+            sink.scene.push_quad(SceneQuad::new(
+                "monitor_modal_ram_cached",
+                "decoration",
+                cores_x + ram.active_w + ram.wired_w,
+                track_y,
+                ram.cached_w,
+                11.0,
+                t.ok,
+            ));
+        }
 
-            // System & External SSD bars
-            let ssd_y = legend_y + 22.0;
-            let half_w = (cores_w - 12.0) * 0.5;
-            let sys_pct = self.snapshot.ssd_used_pct.min(100);
-            let ssd_specs = [
-                ("System SSD", format!("{sys_pct}% used"), f64::from(sys_pct) / 100.0, t.accent),
-                ("External SSD", "612 GB / 1.8 TB".to_owned(), 0.34, t.ok),
-            ];
-            for (si, (title, val, frac, col)) in ssd_specs.iter().enumerate() {
-                let sx = cores_x + (si as f64) * (half_w + 12.0);
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_ssd_lbl_{si}"),
-                    x: sx,
-                    y: ssd_y,
-                    width: half_w * 0.5,
-                    height: 15.0,
-                    text: (*title).to_owned(),
-                    font_size: 9.5,
-                    bold: true,
-                    color: t.muted,
-                    align: TextAlign::Left,
-                });
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_ssd_val_{si}"),
-                    x: sx + half_w * 0.5,
-                    y: ssd_y,
-                    width: half_w * 0.5,
-                    height: 15.0,
-                    text: val.clone(),
-                    font_size: 9.0,
-                    bold: false,
-                    color: t.text,
-                    align: TextAlign::Right,
-                });
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_ssd_track_{si}"),
-                        "decoration",
-                        sx,
-                        ssd_y + 16.0,
-                        half_w,
-                        8.0,
-                        t.panel_2,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                sink.scene.push_quad(SceneQuad::new(
-                    format!("monitor_ssd_fill_{si}"),
+        let legend_y = track_y + 15.0;
+        let legend_items = [
+            ("Active", ram.active_gb, t.accent),
+            ("Wired", ram.wired_gb, t.warn),
+            ("Cached", ram.cached_gb, t.ok),
+        ];
+        let leg_w = cores_w / 3.0;
+        for (li, (lbl, gb, col)) in legend_items.iter().enumerate() {
+            let lx = cores_x + (li as f64) * leg_w;
+            sink.scene.push_quad(SceneQuad::new(
+                format!("monitor_ram_leg_sq_{li}"),
+                "decoration",
+                lx,
+                legend_y + 4.0,
+                7.0,
+                7.0,
+                *col,
+            ));
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_ram_leg_txt_{li}"),
+                x: lx + 12.0,
+                y: legend_y,
+                width: (leg_w - 14.0).max(20.0),
+                height: 15.0,
+                text: format!("{lbl} {gb:.1} GB"),
+                font_size: 9.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+            });
+        }
+
+        // System & External SSD bars
+        let ssd_y = legend_y + 22.0;
+        let half_w = ((cores_w - 12.0) * 0.5).max(24.0);
+        let sys_pct = self.snapshot.ssd_used_pct.min(100);
+        let ssd_specs = [
+            (
+                "System SSD",
+                format!("{sys_pct}% used"),
+                f64::from(sys_pct) / 100.0,
+                t.accent,
+            ),
+            ("External SSD", "612 GB / 1.8 TB".to_owned(), 0.34, t.ok),
+        ];
+        for (si, (title, val, frac, col)) in ssd_specs.iter().enumerate() {
+            let sx = cores_x + (si as f64) * (half_w + 12.0);
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_ssd_lbl_{si}"),
+                x: sx,
+                y: ssd_y,
+                width: half_w * 0.5,
+                height: 15.0,
+                text: (*title).to_owned(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+            });
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_ssd_val_{si}"),
+                x: sx + half_w * 0.5,
+                y: ssd_y,
+                width: half_w * 0.5,
+                height: 15.0,
+                text: val.clone(),
+                font_size: 9.0,
+                bold: false,
+                color: t.text,
+                align: TextAlign::Right,
+            });
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("monitor_ssd_track_{si}"),
                     "decoration",
                     sx,
                     ssd_y + 16.0,
-                    (half_w * frac.clamp(0.0, 1.0)).max(2.0),
+                    half_w,
                     8.0,
-                    *col,
-                ));
-            }
-            cy += comp_h + 10.0;
-        }
-
-        // 2. AGENT CONTEXT & PACE section
-        let pace_h = 84.0;
-        if cy + pace_h <= max_y {
-            sink.scene.push_quad(
-                SceneQuad::new("monitor_pace_sec", "decoration", bx, cy, bw, pace_h, t.surface)
-                    .with_border(t.border, 1.0),
+                    t.panel_2,
+                )
+                .with_border(t.border, 1.0),
             );
+            sink.scene.push_quad(SceneQuad::new(
+                format!("monitor_ssd_fill_{si}"),
+                "decoration",
+                sx,
+                ssd_y + 16.0,
+                (half_w * frac.clamp(0.0, 1.0)).max(2.0),
+                8.0,
+                *col,
+            ));
+        }
+        cy + comp_h + 10.0
+    }
+
+    fn append_pace_section(
+        &self,
+        bx: f64,
+        cy: f64,
+        bw: f64,
+        max_y: f64,
+        sink: &mut ModalSink<'_>,
+    ) -> f64 {
+        let t = &sink.theme.tokens;
+        let pace_h = 84.0;
+        if cy + pace_h > max_y {
+            return cy;
+        }
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "monitor_pace_sec",
+                "decoration",
+                bx,
+                cy,
+                bw,
+                pace_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+        sink.scene.push_text(SceneText {
+            id: "monitor_pace_hdr".into(),
+            x: bx + 10.0,
+            y: cy + 6.0,
+            width: (bw - 20.0).max(24.0),
+            height: 16.0,
+            text: "AGENT CONTEXT & PACE".into(),
+            font_size: 10.0,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        let pace_x = bx + 10.0;
+        let pace_w = ((bw - 40.0) / 3.0).max(24.0);
+        let pace_items = [
+            ("CTX", 34u8, "active session", t.accent),
+            ("5H PACE", 28u8, "reset 2h 14m", t.ok),
+            ("7D PACE", 46u8, "reset 4d 11h", t.ok),
+        ];
+        for (pi, (lbl, pct, sub, col)) in pace_items.iter().enumerate() {
+            let px = pace_x + (pi as f64) * (pace_w + 10.0);
+            let py = cy + 26.0;
             sink.scene.push_text(SceneText {
-                id: "monitor_pace_hdr".into(),
-                x: bx + 10.0,
-                y: cy + 6.0,
-                width: bw - 20.0,
-                height: 16.0,
-                text: "AGENT CONTEXT & PACE".into(),
-                font_size: 10.0,
+                id: format!("monitor_pace_lbl_{pi}"),
+                x: px,
+                y: py,
+                width: pace_w * 0.65,
+                height: 15.0,
+                text: (*lbl).to_owned(),
+                font_size: 9.5,
                 bold: true,
-                color: t.muted,
+                color: t.text,
                 align: TextAlign::Left,
             });
-            let pace_x = bx + 10.0;
-            let pace_w = ((bw - 20.0 - 20.0) / 3.0).max(60.0);
-            let pace_items = [
-                ("CTX", 34u8, "active session", t.accent),
-                ("5H PACE", 28u8, "reset 2h 14m", t.ok),
-                ("7D PACE", 46u8, "reset 4d 11h", t.ok),
-            ];
-            for (pi, (lbl, pct, sub, col)) in pace_items.iter().enumerate() {
-                let px = pace_x + (pi as f64) * (pace_w + 10.0);
-                let py = cy + 26.0;
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_pace_lbl_{pi}"),
-                    x: px,
-                    y: py,
-                    width: pace_w * 0.65,
-                    height: 15.0,
-                    text: (*lbl).to_owned(),
-                    font_size: 9.5,
-                    bold: true,
-                    color: t.text,
-                    align: TextAlign::Left,
-                });
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_pace_pct_{pi}"),
-                    x: px + pace_w * 0.65,
-                    y: py,
-                    width: pace_w * 0.35,
-                    height: 15.0,
-                    text: format!("{pct}%"),
-                    font_size: 9.5,
-                    bold: true,
-                    color: *col,
-                    align: TextAlign::Right,
-                });
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_pace_track_{pi}"),
-                        "decoration",
-                        px,
-                        py + 17.0,
-                        pace_w,
-                        8.0,
-                        t.panel_2,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                sink.scene.push_quad(SceneQuad::new(
-                    format!("monitor_pace_fill_{pi}"),
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_pace_pct_{pi}"),
+                x: px + pace_w * 0.65,
+                y: py,
+                width: pace_w * 0.35,
+                height: 15.0,
+                text: format!("{pct}%"),
+                font_size: 9.5,
+                bold: true,
+                color: *col,
+                align: TextAlign::Right,
+            });
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("monitor_pace_track_{pi}"),
                     "decoration",
                     px,
                     py + 17.0,
-                    (pace_w * (f64::from(*pct) / 100.0)).max(2.0),
+                    pace_w,
                     8.0,
-                    *col,
-                ));
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_pace_sub_{pi}"),
-                    x: px,
-                    y: py + 28.0,
-                    width: pace_w,
-                    height: 14.0,
-                    text: (*sub).to_owned(),
-                    font_size: 8.5,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Left,
-                });
-            }
-            cy += pace_h + 10.0;
-        }
-
-        // 3. OWO V2 DAEMON FLEET table (7 daemons, 5 columns)
-        let fleet_h = (max_y - cy).max(120.0);
-        if cy + 60.0 <= max_y {
-            sink.scene.push_quad(
-                SceneQuad::new("monitor_fleet_sec", "decoration", bx, cy, bw, fleet_h, t.surface)
-                    .with_border(t.border, 1.0),
+                    t.panel_2,
+                )
+                .with_border(t.border, 1.0),
             );
-            let online_cnt = self.snapshot.daemons.iter().filter(|d| d.online).count();
+            sink.scene.push_quad(SceneQuad::new(
+                format!("monitor_pace_fill_{pi}"),
+                "decoration",
+                px,
+                py + 17.0,
+                (pace_w * (f64::from(*pct) / 100.0)).max(2.0),
+                8.0,
+                *col,
+            ));
             sink.scene.push_text(SceneText {
-                id: "monitor_fleet_hdr".into(),
-                x: bx + 10.0,
-                y: cy + 6.0,
-                width: bw * 0.6,
-                height: 16.0,
-                text: "OWO V2 DAEMON FLEET".into(),
-                font_size: 10.0,
-                bold: true,
+                id: format!("monitor_pace_sub_{pi}"),
+                x: px,
+                y: py + 28.0,
+                width: pace_w,
+                height: 14.0,
+                text: (*sub).to_owned(),
+                font_size: 8.5,
+                bold: false,
                 color: t.muted,
                 align: TextAlign::Left,
             });
+        }
+        cy + pace_h + 10.0
+    }
+
+    fn append_fleet_section(
+        &self,
+        bx: f64,
+        cy: f64,
+        bw: f64,
+        max_y: f64,
+        sink: &mut ModalSink<'_>,
+    ) {
+        let t = &sink.theme.tokens;
+        let fleet_h = (max_y - cy).max(0.0);
+        if fleet_h < 60.0 {
+            return;
+        }
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "monitor_fleet_sec",
+                "decoration",
+                bx,
+                cy,
+                bw,
+                fleet_h,
+                t.surface,
+            )
+            .with_border(t.border, 1.0),
+        );
+        let online_cnt = self.snapshot.daemons.iter().filter(|d| d.online).count();
+        sink.scene.push_text(SceneText {
+            id: "monitor_fleet_hdr".into(),
+            x: bx + 10.0,
+            y: cy + 6.0,
+            width: bw * 0.6,
+            height: 16.0,
+            text: "OWO V2 DAEMON FLEET".into(),
+            font_size: 10.0,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+        });
+        sink.scene.push_text(SceneText {
+            id: "monitor_fleet_online".into(),
+            x: bx + bw * 0.6,
+            y: cy + 6.0,
+            width: (bw * 0.4 - 10.0).max(20.0),
+            height: 16.0,
+            text: format!("{online_cnt} / {} ONLINE", self.snapshot.daemons.len()),
+            font_size: 9.5,
+            bold: true,
+            color: t.ok,
+            align: TextAlign::Right,
+        });
+
+        let mut row_y = cy + 28.0;
+        let row_h = 26.0;
+        let name_w = (bw * 0.30).clamp(60.0, 190.0);
+        let state_w = (bw * 0.18).clamp(40.0, 110.0);
+        let cpu_w = (bw * 0.16).clamp(44.0, 90.0);
+        let mem_w = (bw * 0.14).clamp(40.0, 80.0);
+        for daemon in &self.snapshot.daemons {
+            if row_y + row_h > cy + fleet_h - 6.0 {
+                break;
+            }
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("monitor_modal_daemon_{}", daemon.name),
+                    "decoration",
+                    bx + 10.0,
+                    row_y,
+                    (bw - 20.0).max(24.0),
+                    row_h - 3.0,
+                    t.panel_2,
+                )
+                .with_border(t.border, 1.0),
+            );
+            sink.scene.push_quad(SceneQuad::new(
+                format!("monitor_modal_daemon_pip_{}", daemon.name),
+                "decoration",
+                bx + 18.0,
+                row_y + 8.0,
+                7.0,
+                7.0,
+                if daemon.online { t.ok } else { t.idle },
+            ));
             sink.scene.push_text(SceneText {
-                id: "monitor_fleet_online".into(),
-                x: bx + bw * 0.6,
-                y: cy + 6.0,
-                width: bw * 0.4 - 10.0,
-                height: 16.0,
-                text: format!("{online_cnt} / {} ONLINE", self.snapshot.daemons.len()),
-                font_size: 9.5,
+                id: format!("monitor_modal_daemon_name_{}", daemon.name),
+                x: bx + 34.0,
+                y: row_y + 3.0,
+                width: name_w,
+                height: 17.0,
+                text: daemon.name.clone(),
+                font_size: 10.0,
                 bold: true,
-                color: t.ok,
+                color: t.text,
+                align: TextAlign::Left,
+            });
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_modal_daemon_state_{}", daemon.name),
+                x: bx + 38.0 + name_w,
+                y: row_y + 3.0,
+                width: state_w,
+                height: 17.0,
+                text: if daemon.online { "online" } else { "exited" }.to_owned(),
+                font_size: 9.5,
+                bold: false,
+                color: if daemon.online { t.ok } else { t.muted },
+                align: TextAlign::Left,
+            });
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_modal_daemon_cpu_{}", daemon.name),
+                x: bx + bw - 18.0 - mem_w - cpu_w,
+                y: row_y + 3.0,
+                width: cpu_w,
+                height: 17.0,
+                text: format!("{:.1}% CPU", daemon.cpu_pct),
+                font_size: 9.5,
+                bold: false,
+                color: t.muted,
                 align: TextAlign::Right,
             });
-
-            let mut row_y = cy + 28.0;
-            let row_h = 26.0;
-            for daemon in &self.snapshot.daemons {
-                if row_y + row_h > cy + fleet_h - 6.0 {
-                    break;
-                }
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_modal_daemon_{}", daemon.name),
-                        "decoration",
-                        bx + 10.0,
-                        row_y,
-                        bw - 20.0,
-                        row_h - 3.0,
-                        t.panel_2,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                // Col 1: status pip
-                sink.scene.push_quad(SceneQuad::new(
-                    format!("monitor_modal_daemon_pip_{}", daemon.name),
-                    "decoration",
-                    bx + 18.0,
-                    row_y + 8.0,
-                    7.0,
-                    7.0,
-                    if daemon.online { t.ok } else { t.idle },
-                ));
-                // Col 2: daemon name
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_modal_daemon_name_{}", daemon.name),
-                    x: bx + 34.0,
-                    y: row_y + 3.0,
-                    width: 190.0,
-                    height: 17.0,
-                    text: daemon.name.clone(),
-                    font_size: 10.0,
-                    bold: true,
-                    color: t.text,
-                    align: TextAlign::Left,
-                });
-                // Col 3: state
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_modal_daemon_state_{}", daemon.name),
-                    x: bx + 230.0,
-                    y: row_y + 3.0,
-                    width: 110.0,
-                    height: 17.0,
-                    text: if daemon.online { "online" } else { "exited" }.to_owned(),
-                    font_size: 9.5,
-                    bold: false,
-                    color: if daemon.online { t.ok } else { t.muted },
-                    align: TextAlign::Left,
-                });
-                // Col 4: CPU%
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_modal_daemon_cpu_{}", daemon.name),
-                    x: bx + bw - 196.0,
-                    y: row_y + 3.0,
-                    width: 90.0,
-                    height: 17.0,
-                    text: format!("{:.1}% CPU", daemon.cpu_pct),
-                    font_size: 9.5,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Right,
-                });
-                // Col 5: RAM MB
-                sink.scene.push_text(SceneText {
-                    id: format!("monitor_modal_daemon_mem_{}", daemon.name),
-                    x: bx + bw - 98.0,
-                    y: row_y + 3.0,
-                    width: 80.0,
-                    height: 17.0,
-                    text: format!("{} MB", daemon.mem_mb),
-                    font_size: 9.5,
-                    bold: true,
-                    color: t.text,
-                    align: TextAlign::Right,
-                });
-                row_y += row_h;
-            }
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_modal_daemon_mem_{}", daemon.name),
+                x: bx + bw - 14.0 - mem_w,
+                y: row_y + 3.0,
+                width: mem_w,
+                height: 17.0,
+                text: format!("{} MB", daemon.mem_mb),
+                font_size: 9.5,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Right,
+            });
+            row_y += row_h;
         }
     }
 
@@ -1122,8 +1194,6 @@ impl MonitorWireState {
         max_y: f64,
         sink: &mut ModalSink<'_>,
     ) {
-        let t = &sink.theme.tokens;
-        let (p50, p99) = self.latency_percentiles_us();
         let all_frames = &self.wire_frames;
         let min_seq = all_frames.first().map_or(1, |f| f.seq);
         let max_seq = all_frames.last().map_or(1, |f| f.seq);
@@ -1135,12 +1205,37 @@ impl MonitorWireState {
             .and_then(|s| all_frames.iter().find(|f| f.seq == s))
             .or_else(|| all_frames.last());
 
-        // 1. Header metrics + toolbar + 24-bar latency sparkline
+        cy = self.append_wire_toolbar(bx, cy, bw, max_y, sel_frame, sink);
+        cy = self.append_wire_frame_table([bx, cy, bw, max_y], eff_replay_seq, sel_frame, sink);
+        cy = self.append_wire_preview_and_scm(bx, cy, bw, max_y, sel_frame, sink);
+        self.append_wire_replay_bar(
+            [bx, cy, bw, max_y],
+            [min_seq, max_seq, eff_replay_seq],
+            sink,
+        );
+    }
+
+    fn append_wire_toolbar(
+        &self,
+        bx: f64,
+        mut cy: f64,
+        bw: f64,
+        max_y: f64,
+        sel_frame: Option<&WireFrame>,
+        sink: &mut ModalSink<'_>,
+    ) -> f64 {
+        let t = &sink.theme.tokens;
+        let (p50, p99) = self.latency_percentiles_us();
+        let all_frames = &self.wire_frames;
+        if cy + 52.0 > max_y {
+            return cy;
+        }
+
         sink.scene.push_text(SceneText {
             id: "wire_stream_hdr".into(),
             x: bx,
             y: cy,
-            width: bw * 0.5,
+            width: bw * 0.45,
             height: 16.0,
             text: "OWOD.SOCK STREAM".into(),
             font_size: 10.0,
@@ -1150,9 +1245,9 @@ impl MonitorWireState {
         });
         sink.scene.push_text(SceneText {
             id: "wire_metrics_hdr".into(),
-            x: bx + bw * 0.5,
+            x: bx + bw * 0.45,
             y: cy,
-            width: bw * 0.5,
+            width: bw * 0.55,
             height: 16.0,
             text: format!("p50 {p50} us · p99 {p99} us · {} frames", all_frames.len()),
             font_size: 9.5,
@@ -1163,9 +1258,9 @@ impl MonitorWireState {
         cy += 20.0;
 
         let toolbar_h = 28.0;
-        let spark_w = 164.0;
-        let btn_w = 72.0;
-        let filter_w = (bw - spark_w - btn_w * 2.0 - 24.0).max(120.0);
+        let spark_w = (bw * 0.25).clamp(40.0, 164.0);
+        let btn_w = ((bw - spark_w) * 0.16).clamp(36.0, 72.0);
+        let filter_w = (bw - spark_w - btn_w * 2.0 - 24.0).max(24.0);
 
         let filter_quad = SceneQuad::new(
             "wire_filter_input",
@@ -1188,7 +1283,7 @@ impl MonitorWireState {
             id: "wire_filter_text".into(),
             x: bx + 8.0,
             y: cy + 4.0,
-            width: (filter_w - 16.0).max(40.0),
+            width: (filter_w - 16.0).max(12.0),
             height: 20.0,
             text: filter_txt,
             font_size: 9.5,
@@ -1202,58 +1297,22 @@ impl MonitorWireState {
         });
 
         let pause_x = bx + filter_w + 8.0;
-        let pause_quad = SceneQuad::new(
+        push_wire_button(
+            sink,
             "wire_toggle_pause",
-            "wire_action",
-            pause_x,
-            cy,
-            btn_w,
-            toolbar_h,
-            if self.wire_paused { t.accent } else { t.panel_2 },
-        )
-        .with_border(if self.wire_paused { t.accent } else { t.border }, 1.0);
-        sink.hit_rects.push(pause_quad.to_layout_rect());
-        sink.scene.push_quad(pause_quad);
-        sink.scene.push_text(SceneText {
-            id: "wire_toggle_pause_txt".into(),
-            x: pause_x + 2.0,
-            y: cy + 4.0,
-            width: btn_w - 4.0,
-            height: 20.0,
-            text: if self.wire_paused { "Resume" } else { "Pause" }.into(),
-            font_size: 9.5,
-            bold: true,
-            color: if self.wire_paused { t.bg } else { t.text },
-            align: TextAlign::Center,
-        });
-
+            [pause_x, cy, btn_w, toolbar_h],
+            if self.wire_paused { "Resume" } else { "Pause" },
+            self.wire_paused,
+        );
         let add_x = pause_x + btn_w + 8.0;
-        let add_quad = SceneQuad::new(
+        push_wire_button(
+            sink,
             "wire_add_frame",
-            "wire_action",
-            add_x,
-            cy,
-            btn_w,
-            toolbar_h,
-            t.panel_2,
-        )
-        .with_border(t.border, 1.0);
-        sink.hit_rects.push(add_quad.to_layout_rect());
-        sink.scene.push_quad(add_quad);
-        sink.scene.push_text(SceneText {
-            id: "wire_add_frame_txt".into(),
-            x: add_x + 2.0,
-            y: cy + 4.0,
-            width: btn_w - 4.0,
-            height: 20.0,
-            text: "+ Frame".into(),
-            font_size: 9.5,
-            bold: true,
-            color: t.text,
-            align: TextAlign::Center,
-        });
+            [add_x, cy, btn_w, toolbar_h],
+            "+ Frame",
+            false,
+        );
 
-        // 24-bar latency sparkline
         let spark_x = bx + bw - spark_w;
         sink.scene.push_quad(
             SceneQuad::new(
@@ -1275,8 +1334,8 @@ impl MonitorWireState {
             .max(250);
         let recent_start = all_frames.len().saturating_sub(24);
         let spark_slice = &all_frames[recent_start..];
-        let bar_slot = (spark_w - 6.0) / 24.0;
-        let spark_bw = (bar_slot - 1.5).max(3.0);
+        let bar_slot = (spark_w - 6.0).max(24.0) / 24.0;
+        let spark_bw = (bar_slot - 1.5).max(1.0);
         for (idx, frame) in spark_slice.iter().enumerate() {
             let frac = f64::from(frame.latency_us) / f64::from(max_lat);
             let bh = ((toolbar_h - 6.0) * frac).clamp(3.0, toolbar_h - 6.0);
@@ -1284,7 +1343,7 @@ impl MonitorWireState {
             let sy = cy + toolbar_h - 3.0 - bh;
             let bar_col = if Some(frame.seq) == sel_frame.map(|f| f.seq) {
                 t.accent
-            } else if frame.latency_us >= (max_lat * 3) / 4 {
+            } else if u64::from(frame.latency_us) >= (u64::from(max_lat) * 3) / 4 {
                 t.warn
             } else {
                 t.ok
@@ -1299,21 +1358,47 @@ impl MonitorWireState {
                 bar_col,
             ));
         }
-        cy += toolbar_h + 8.0;
+        cy + toolbar_h + 8.0
+    }
 
-        // 2. 5-column frame list (SEQ, ROUTE, METHOD, LAT, BYTES)
-        let list_h = 158.0;
+    fn append_wire_frame_table(
+        &self,
+        bounds: [f64; 4],
+        eff_replay_seq: u64,
+        sel_frame: Option<&WireFrame>,
+        sink: &mut ModalSink<'_>,
+    ) -> f64 {
+        let [bx, cy, bw, max_y] = bounds;
+        let t = &sink.theme.tokens;
+        let avail = max_y - cy;
+        if avail < 52.0 {
+            return cy;
+        }
+        let list_h = 158.0_f64.min(avail);
         sink.scene.push_quad(
             SceneQuad::new("wire_list_box", "decoration", bx, cy, bw, list_h, t.term_bg)
                 .with_border(t.border, 1.0),
         );
+
+        let seq_w = (bw * 0.08).clamp(28.0, 48.0);
+        let lat_w = (bw * 0.12).clamp(36.0, 68.0);
+        let bytes_w = (bw * 0.11).clamp(32.0, 64.0);
+        let rem_w = (bw - seq_w - lat_w - bytes_w - 32.0).max(40.0);
+        let route_w = rem_w * 0.42;
+        let method_w = rem_w * 0.58;
+        let seq_x = bx + 8.0;
+        let route_x = seq_x + seq_w + 4.0;
+        let method_x = route_x + route_w + 4.0;
+        let bytes_x = bx + bw - 8.0 - bytes_w;
+        let lat_x = bytes_x - 4.0 - lat_w;
+
         let cols_y = cy + 4.0;
         let col_specs = [
-            ("SEQ", bx + 8.0, 48.0, TextAlign::Left),
-            ("ROUTE", bx + 60.0, 172.0, TextAlign::Left),
-            ("METHOD", bx + 236.0, 232.0, TextAlign::Left),
-            ("LAT", bx + bw - 144.0, 68.0, TextAlign::Right),
-            ("BYTES", bx + bw - 72.0, 64.0, TextAlign::Right),
+            ("SEQ", seq_x, seq_w, TextAlign::Left),
+            ("ROUTE", route_x, route_w, TextAlign::Left),
+            ("METHOD", method_x, method_w, TextAlign::Left),
+            ("LAT", lat_x, lat_w, TextAlign::Right),
+            ("BYTES", bytes_x, bytes_w, TextAlign::Right),
         ];
         for (ci, (hdr, cx, cw, align)) in col_specs.iter().enumerate() {
             sink.scene.push_text(SceneText {
@@ -1343,7 +1428,7 @@ impl MonitorWireState {
                 "wire_row",
                 bx + 4.0,
                 row_y,
-                bw - 8.0,
+                (bw - 8.0).max(20.0),
                 20.0,
                 if selected { t.panel_2 } else { t.term_bg },
             )
@@ -1363,9 +1448,9 @@ impl MonitorWireState {
 
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_seq_{}", frame.seq),
-                x: bx + 8.0,
+                x: seq_x,
                 y: row_y + 2.0,
-                width: 48.0,
+                width: seq_w,
                 height: 16.0,
                 text: format!("#{}", frame.seq),
                 font_size: 9.5,
@@ -1375,9 +1460,9 @@ impl MonitorWireState {
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_route_{}", frame.seq),
-                x: bx + 60.0,
+                x: route_x,
                 y: row_y + 2.0,
-                width: 172.0,
+                width: route_w,
                 height: 16.0,
                 text: format!("{} -> {}", frame.src, frame.dst),
                 font_size: 9.5,
@@ -1387,9 +1472,9 @@ impl MonitorWireState {
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_method_{}", frame.seq),
-                x: bx + 236.0,
+                x: method_x,
                 y: row_y + 2.0,
-                width: 232.0,
+                width: method_w,
                 height: 16.0,
                 text: frame.method.clone(),
                 font_size: 9.5,
@@ -1399,9 +1484,9 @@ impl MonitorWireState {
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_lat_{}", frame.seq),
-                x: bx + bw - 144.0,
+                x: lat_x,
                 y: row_y + 2.0,
-                width: 68.0,
+                width: lat_w,
                 height: 16.0,
                 text: format!("{} us", frame.latency_us),
                 font_size: 9.5,
@@ -1411,9 +1496,9 @@ impl MonitorWireState {
             });
             sink.scene.push_text(SceneText {
                 id: format!("wire_row_bytes_{}", frame.seq),
-                x: bx + bw - 72.0,
+                x: bytes_x,
                 y: row_y + 2.0,
-                width: 64.0,
+                width: bytes_w,
                 height: 16.0,
                 text: format!("{} B", frame.bytes),
                 font_size: 9.5,
@@ -1423,62 +1508,74 @@ impl MonitorWireState {
             });
             row_y += 22.0;
         }
-        cy += list_h + 8.0;
+        cy + list_h + 8.0
+    }
 
-        // 3. Selected frame redacted JSON preview box (<pre>)
-        let pre_hdr_y = cy;
-        sink.scene.push_text(SceneText {
-            id: "wire_pre_hdr".into(),
-            x: bx,
-            y: pre_hdr_y,
-            width: bw * 0.65,
-            height: 14.0,
-            text: "REDACTED JSON PAYLOAD INSPECTOR".into(),
-            font_size: 9.0,
-            bold: true,
-            color: t.muted,
-            align: TextAlign::Left,
-        });
-        sink.scene.push_text(SceneText {
-            id: "wire_pre_seq".into(),
-            x: bx + bw * 0.65,
-            y: pre_hdr_y,
-            width: bw * 0.35,
-            height: 14.0,
-            text: sel_frame.map_or_else(|| "none".into(), |f| format!("seq #{}", f.seq)),
-            font_size: 9.0,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Right,
-        });
-        cy += 16.0;
-
+    fn append_wire_preview_and_scm(
+        &self,
+        bx: f64,
+        mut cy: f64,
+        bw: f64,
+        max_y: f64,
+        sel_frame: Option<&WireFrame>,
+        sink: &mut ModalSink<'_>,
+    ) -> f64 {
+        let t = &sink.theme.tokens;
         let pre_h = 84.0;
-        sink.scene.push_quad(
-            SceneQuad::new("wire_pre_box", "decoration", bx, cy, bw, pre_h, t.term_bg)
-                .with_border(t.border, 1.0),
-        );
-        let preview_lines = format_redacted_preview_lines(sel_frame, 98, 4);
-        for (li, line) in preview_lines.into_iter().enumerate() {
+        if cy + 16.0 + pre_h <= max_y {
             sink.scene.push_text(SceneText {
-                id: format!("wire_pre_line_{li}"),
-                x: bx + 8.0,
-                y: cy + 5.0 + (li as f64) * 18.0,
-                width: (bw - 16.0).max(40.0),
-                height: 16.0,
-                text: line,
-                font_size: 9.5,
-                bold: false,
-                color: t.text,
+                id: "wire_pre_hdr".into(),
+                x: bx,
+                y: cy,
+                width: bw * 0.65,
+                height: 14.0,
+                text: "REDACTED JSON PAYLOAD INSPECTOR".into(),
+                font_size: 9.0,
+                bold: true,
+                color: t.muted,
                 align: TextAlign::Left,
             });
-        }
-        cy += pre_h + 8.0;
+            sink.scene.push_text(SceneText {
+                id: "wire_pre_seq".into(),
+                x: bx + bw * 0.65,
+                y: cy,
+                width: bw * 0.35,
+                height: 14.0,
+                text: sel_frame.map_or_else(|| "none".into(), |f| format!("seq #{}", f.seq)),
+                font_size: 9.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Right,
+            });
+            cy += 16.0;
 
-        // 4. 2 SCM_RIGHTS stream status cards
+            sink.scene.push_quad(
+                SceneQuad::new("wire_pre_box", "decoration", bx, cy, bw, pre_h, t.term_bg)
+                    .with_border(t.border, 1.0),
+            );
+            let max_chars = ((bw - 16.0) / 6.0).floor().max(24.0) as usize;
+            let preview_lines = format_redacted_preview_lines(sel_frame, max_chars, 4);
+            for (li, line) in preview_lines.into_iter().enumerate() {
+                sink.scene.push_text(SceneText {
+                    id: format!("wire_pre_line_{li}"),
+                    x: bx + 8.0,
+                    y: cy + 5.0 + (li as f64) * 18.0,
+                    width: (bw - 16.0).max(24.0),
+                    height: 16.0,
+                    text: line,
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.text,
+                    align: TextAlign::Left,
+                });
+            }
+            cy += pre_h + 8.0;
+        }
+
         let scm_h = 30.0;
         if cy + scm_h <= max_y {
-            let card_w = (bw - 8.0) * 0.5;
+            let card_w = ((bw - 8.0) * 0.5).max(40.0);
+            let pill_w = (card_w * 0.36).clamp(48.0, 100.0);
             let scm_cards = [
                 ("SCM_RIGHTS PTY socketpair", "<0.3ms · fd=14"),
                 ("SCM_RIGHTS Buddy SHM 30-60Hz", "zero-copy · fd=19"),
@@ -1501,7 +1598,7 @@ impl MonitorWireState {
                     id: format!("wire_scm_title_{si}"),
                     x: sx + 8.0,
                     y: cy + 6.0,
-                    width: (card_w - 116.0).max(40.0),
+                    width: (card_w - pill_w - 16.0).max(20.0),
                     height: 18.0,
                     text: (*title).to_owned(),
                     font_size: 9.0,
@@ -1509,7 +1606,6 @@ impl MonitorWireState {
                     color: t.text,
                     align: TextAlign::Left,
                 });
-                let pill_w = 100.0;
                 sink.scene.push_quad(
                     SceneQuad::new(
                         format!("wire_scm_pill_{si}"),
@@ -1526,7 +1622,7 @@ impl MonitorWireState {
                     id: format!("wire_scm_pill_txt_{si}"),
                     x: sx + card_w - pill_w - 4.0,
                     y: cy + 6.0,
-                    width: pill_w - 4.0,
+                    width: (pill_w - 4.0).max(12.0),
                     height: 18.0,
                     text: (*pill).to_owned(),
                     font_size: 8.5,
@@ -1537,169 +1633,137 @@ impl MonitorWireState {
             }
             cy += scm_h + 8.0;
         }
+        cy
+    }
 
-        // 5. Bottom replay scrubber bar
-        let replay_h = (max_y - cy).clamp(64.0, 82.0);
-        if cy + 60.0 <= max_y {
-            let summary = self.replay_summary();
-            sink.scene.push_quad(
-                SceneQuad::new("wire_replay_bar", "wire_replay", bx, cy, bw, replay_h, t.panel_2)
-                    .with_border(t.accent, 1.0),
-            );
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_title".into(),
-                x: bx + 10.0,
-                y: cy + 5.0,
-                width: bw * 0.62,
-                height: 15.0,
-                text: "Deterministic Replay: step(state, event)".into(),
-                font_size: 9.5,
-                bold: true,
-                color: t.accent,
-                align: TextAlign::Left,
-            });
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_counter".into(),
-                x: bx + bw * 0.62,
-                y: cy + 5.0,
-                width: bw * 0.38 - 10.0,
-                height: 15.0,
-                text: format!(
-                    "Frame #{eff_replay_seq} / #{max_seq} ({})",
-                    if self.replay_seq.is_none() {
-                        "LIVE"
-                    } else {
-                        "SCRUBBED"
-                    }
-                ),
-                font_size: 9.0,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Right,
-            });
-
-            let ctrl_y = cy + 24.0;
-            let prev_quad = SceneQuad::new(
-                "wire_replay_prev",
-                "wire_action",
-                bx + 10.0,
-                ctrl_y,
-                24.0,
-                20.0,
-                t.surface,
+    fn append_wire_replay_bar(
+        &self,
+        bounds: [f64; 4],
+        seq_range: [u64; 3],
+        sink: &mut ModalSink<'_>,
+    ) {
+        let [bx, cy, bw, max_y] = bounds;
+        let [min_seq, max_seq, eff_replay_seq] = seq_range;
+        let t = &sink.theme.tokens;
+        let avail = max_y - cy;
+        if avail < 60.0 {
+            return;
+        }
+        let replay_h = avail.clamp(60.0, 82.0);
+        let summary = self.replay_summary();
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "wire_replay_bar",
+                "wire_replay",
+                bx,
+                cy,
+                bw,
+                replay_h,
+                t.panel_2,
             )
-            .with_border(t.border, 1.0);
-            sink.hit_rects.push(prev_quad.to_layout_rect());
-            sink.scene.push_quad(prev_quad);
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_prev_txt".into(),
-                x: bx + 10.0,
-                y: ctrl_y + 1.0,
-                width: 24.0,
-                height: 18.0,
-                text: "<".into(),
-                font_size: 10.0,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-            });
+            .with_border(t.accent, 1.0),
+        );
+        sink.scene.push_text(SceneText {
+            id: "wire_replay_title".into(),
+            x: bx + 10.0,
+            y: cy + 5.0,
+            width: bw * 0.62,
+            height: 15.0,
+            text: "Deterministic Replay: step(state, event)".into(),
+            font_size: 9.5,
+            bold: true,
+            color: t.accent,
+            align: TextAlign::Left,
+        });
+        sink.scene.push_text(SceneText {
+            id: "wire_replay_counter".into(),
+            x: bx + bw * 0.62,
+            y: cy + 5.0,
+            width: (bw * 0.38 - 10.0).max(20.0),
+            height: 15.0,
+            text: format!(
+                "Frame #{eff_replay_seq} / #{max_seq} ({})",
+                if self.replay_seq.is_none() {
+                    "LIVE"
+                } else {
+                    "SCRUBBED"
+                }
+            ),
+            font_size: 9.0,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Right,
+        });
 
-            let live_w = 48.0;
-            let next_x = bx + bw - 10.0 - live_w - 6.0 - 24.0;
-            let track_x = bx + 40.0;
-            let track_w = (next_x - 6.0 - track_x).max(40.0);
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    "wire_replay_track",
-                    "decoration",
-                    track_x,
-                    ctrl_y + 6.0,
-                    track_w,
-                    8.0,
-                    t.surface,
-                )
-                .with_border(t.border, 1.0),
-            );
-            let span = max_seq.saturating_sub(min_seq).max(1) as f64;
-            let frac = (eff_replay_seq.saturating_sub(min_seq) as f64 / span).clamp(0.0, 1.0);
-            sink.scene.push_quad(SceneQuad::new(
-                "wire_replay_fill",
+        let ctrl_y = cy + 24.0;
+        push_wire_button(
+            sink,
+            "wire_replay_prev",
+            [bx + 10.0, ctrl_y, 24.0, 20.0],
+            "<",
+            false,
+        );
+
+        let live_w = 48.0;
+        let next_x = (bx + bw - 10.0 - live_w - 6.0 - 24.0).max(bx + 44.0);
+        let track_x = bx + 40.0;
+        let track_w = (next_x - 6.0 - track_x).max(16.0);
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "wire_replay_track",
                 "decoration",
                 track_x,
                 ctrl_y + 6.0,
-                (track_w * frac).max(4.0),
+                track_w,
                 8.0,
-                t.accent,
-            ));
-
-            let next_quad = SceneQuad::new(
-                "wire_replay_next",
-                "wire_action",
-                next_x,
-                ctrl_y,
-                24.0,
-                20.0,
                 t.surface,
             )
-            .with_border(t.border, 1.0);
-            sink.hit_rects.push(next_quad.to_layout_rect());
-            sink.scene.push_quad(next_quad);
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_next_txt".into(),
-                x: next_x,
-                y: ctrl_y + 1.0,
-                width: 24.0,
-                height: 18.0,
-                text: ">".into(),
-                font_size: 10.0,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-            });
+            .with_border(t.border, 1.0),
+        );
+        let span = max_seq.saturating_sub(min_seq).max(1) as f64;
+        let frac = (eff_replay_seq.saturating_sub(min_seq) as f64 / span).clamp(0.0, 1.0);
+        sink.scene.push_quad(SceneQuad::new(
+            "wire_replay_fill",
+            "decoration",
+            track_x,
+            ctrl_y + 6.0,
+            (track_w * frac).max(4.0),
+            8.0,
+            t.accent,
+        ));
 
-            let is_live = self.replay_seq.is_none();
-            let live_x = bx + bw - 10.0 - live_w;
-            let live_quad = SceneQuad::new(
-                "wire_replay_live",
-                "wire_action",
-                live_x,
-                ctrl_y,
-                live_w,
-                20.0,
-                if is_live { t.accent } else { t.surface },
-            )
-            .with_border(if is_live { t.accent } else { t.border }, 1.0);
-            sink.hit_rects.push(live_quad.to_layout_rect());
-            sink.scene.push_quad(live_quad);
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_live_txt".into(),
-                x: live_x,
-                y: ctrl_y + 1.0,
-                width: live_w,
-                height: 18.0,
-                text: "Live".into(),
-                font_size: 9.5,
-                bold: true,
-                color: if is_live { t.bg } else { t.text },
-                align: TextAlign::Center,
-            });
+        push_wire_button(
+            sink,
+            "wire_replay_next",
+            [next_x, ctrl_y, 24.0, 20.0],
+            ">",
+            false,
+        );
+        let is_live = self.replay_seq.is_none();
+        let live_x = bx + bw - 10.0 - live_w;
+        push_wire_button(
+            sink,
+            "wire_replay_live",
+            [live_x, ctrl_y, live_w, 20.0],
+            "Live",
+            is_live,
+        );
 
-            sink.scene.push_text(SceneText {
-                id: "wire_replay_status".into(),
-                x: bx + 10.0,
-                y: cy + replay_h - 20.0,
-                width: bw - 20.0,
-                height: 16.0,
-                text: format!(
-                    "mode: {}   config_rev: #{}   session: {}",
-                    summary.mode, summary.config_rev, summary.active_session
-                ),
-                font_size: 9.5,
-                bold: false,
-                color: t.text,
-                align: TextAlign::Left,
-            });
-        }
+        sink.scene.push_text(SceneText {
+            id: "wire_replay_status".into(),
+            x: bx + 10.0,
+            y: cy + replay_h - 20.0,
+            width: (bw - 20.0).max(20.0),
+            height: 16.0,
+            text: format!(
+                "mode: {}   config_rev: #{}   session: {}",
+                summary.mode, summary.config_rev, summary.active_session
+            ),
+            font_size: 9.5,
+            bold: false,
+            color: t.text,
+            align: TextAlign::Left,
+        });
     }
 
     /// Renders the tab-less Monitor (`Cmd+M`) or Wire Inspector (`Cmd+M x2`) inside the
@@ -1721,7 +1785,15 @@ impl MonitorWireState {
             MonitorOverlay::Closed => Vec::new(),
             MonitorOverlay::Monitor => {
                 let mut quads = vec![
-                    SceneQuad::new("monitor_view", "monitor_view", x + 2.0, y + 2.0, w - 4.0, h - 4.0, t.panel),
+                    SceneQuad::new(
+                        "monitor_view",
+                        "monitor_view",
+                        x + 2.0,
+                        y + 2.0,
+                        w - 4.0,
+                        h - 4.0,
+                        t.panel,
+                    ),
                     // Tab-less header bar (title only, ZERO System/Wire tabs)
                     SceneQuad::new(
                         "monitor_header",
@@ -1755,10 +1827,10 @@ impl MonitorWireState {
                     cores_h,
                     t.surface,
                 ));
-                let n = self.snapshot.cpu_cores.len().max(1);
-                let gap = 4.0;
-                let bw = (((inner_w - 16.0) - gap * (n as f64 - 1.0)) / (n as f64)).max(6.0);
-                for (idx, &pct) in self.snapshot.cpu_cores.iter().enumerate() {
+                let n = self.snapshot.cpu_cores.len().clamp(1, 16);
+                let gap = 4.0_f64.min((inner_w - 16.0) * 0.04);
+                let bw = (((inner_w - 16.0) - gap * (n as f64 - 1.0)) / (n as f64)).max(2.0);
+                for (idx, &pct) in self.snapshot.cpu_cores.iter().take(16).enumerate() {
                     let frac = (f64::from(pct.min(100)) / 100.0).max(0.08);
                     let bh = (cores_h - 16.0) * frac;
                     let bx = x + pad + 8.0 + (idx as f64) * (bw + gap);
@@ -1776,14 +1848,7 @@ impl MonitorWireState {
 
                 // Segmented RAM bar (sanitized against non-finite/negative values; never overflows track)
                 let ram_top = cores_top + cores_h + 12.0;
-                let clean_gb = |v: f32| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 };
-                let ram_total = clean_gb(self.snapshot.ram_total_gb).max(1.0);
-                let active_w = (inner_w * (clean_gb(self.snapshot.ram_active_gb) / ram_total))
-                    .clamp(0.0, inner_w);
-                let wired_w = (inner_w * (clean_gb(self.snapshot.ram_wired_gb) / ram_total))
-                    .clamp(0.0, (inner_w - active_w).max(0.0));
-                let cached_w = (inner_w * (clean_gb(self.snapshot.ram_cached_gb) / ram_total))
-                    .clamp(0.0, (inner_w - active_w - wired_w).max(0.0));
+                let ram = compute_ram_segments(&self.snapshot, inner_w);
                 quads.push(SceneQuad::new(
                     "monitor_ram_track",
                     "decoration",
@@ -1793,35 +1858,35 @@ impl MonitorWireState {
                     12.0,
                     t.surface,
                 ));
-                if active_w > 0.0 {
+                if ram.active_w > 0.0 {
                     quads.push(SceneQuad::new(
                         "monitor_ram_active",
                         "decoration",
                         x + pad,
                         ram_top,
-                        active_w,
+                        ram.active_w,
                         12.0,
                         t.accent,
                     ));
                 }
-                if wired_w > 0.0 {
+                if ram.wired_w > 0.0 {
                     quads.push(SceneQuad::new(
                         "monitor_ram_wired",
                         "decoration",
-                        x + pad + active_w,
+                        x + pad + ram.active_w,
                         ram_top,
-                        wired_w,
+                        ram.wired_w,
                         12.0,
                         t.warn,
                     ));
                 }
-                if cached_w > 0.0 {
+                if ram.cached_w > 0.0 {
                     quads.push(SceneQuad::new(
                         "monitor_ram_cached",
                         "decoration",
-                        x + pad + active_w + wired_w,
+                        x + pad + ram.active_w + ram.wired_w,
                         ram_top,
-                        cached_w,
+                        ram.cached_w,
                         12.0,
                         t.ok,
                     ));
@@ -1957,6 +2022,75 @@ struct ModalSink<'a> {
     theme: &'a ResolvedTheme,
     scene: &'a mut RenderScene,
     hit_rects: &'a mut Vec<LayoutRect>,
+}
+
+struct RamSegments {
+    active_gb: f64,
+    wired_gb: f64,
+    cached_gb: f64,
+    used_gb: f64,
+    total_gb: f64,
+    active_w: f64,
+    wired_w: f64,
+    cached_w: f64,
+}
+
+fn compute_ram_segments(snapshot: &MonitorSnapshot, track_w: f64) -> RamSegments {
+    let clean_gb = |v: f32| {
+        if v.is_finite() && v > 0.0 {
+            f64::from(v)
+        } else {
+            0.0
+        }
+    };
+    let active_gb = clean_gb(snapshot.ram_active_gb);
+    let wired_gb = clean_gb(snapshot.ram_wired_gb);
+    let cached_gb = clean_gb(snapshot.ram_cached_gb);
+    let total_gb = clean_gb(snapshot.ram_total_gb).max(1.0);
+    let used_gb = active_gb + wired_gb + cached_gb;
+    let active_w = (track_w * (active_gb / total_gb)).clamp(0.0, track_w);
+    let wired_w = (track_w * (wired_gb / total_gb)).clamp(0.0, (track_w - active_w).max(0.0));
+    let cached_w =
+        (track_w * (cached_gb / total_gb)).clamp(0.0, (track_w - active_w - wired_w).max(0.0));
+    RamSegments {
+        active_gb,
+        wired_gb,
+        cached_gb,
+        used_gb,
+        total_gb,
+        active_w,
+        wired_w,
+        cached_w,
+    }
+}
+
+fn push_wire_button(sink: &mut ModalSink<'_>, id: &str, rect: [f64; 4], label: &str, active: bool) {
+    let t = &sink.theme.tokens;
+    let [bx, by, bw, bh] = rect;
+    let quad = SceneQuad::new(
+        id,
+        "wire_action",
+        bx,
+        by,
+        bw,
+        bh,
+        if active { t.accent } else { t.panel_2 },
+    )
+    .with_border(if active { t.accent } else { t.border }, 1.0);
+    sink.hit_rects.push(quad.to_layout_rect());
+    sink.scene.push_quad(quad);
+    sink.scene.push_text(SceneText {
+        id: format!("{id}_txt"),
+        x: bx + 2.0,
+        y: by + 1.0,
+        width: (bw - 4.0).max(8.0),
+        height: (bh - 2.0).max(8.0),
+        text: label.to_owned(),
+        font_size: 9.5,
+        bold: true,
+        color: if active { t.bg } else { t.text },
+        align: TextAlign::Center,
+    });
 }
 
 fn extract_duration_us(obj: &Map<String, Value>) -> u32 {

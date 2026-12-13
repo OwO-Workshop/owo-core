@@ -10,7 +10,7 @@ use std::fmt;
 
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::palette::ResolvedTheme;
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
@@ -51,7 +51,13 @@ pub enum SettingWidget {
 }
 
 impl SettingWidget {
-    fn parse(raw: Option<&str>, value_type: &str, has_enum: bool, read_only: bool, secret: bool) -> Self {
+    fn parse(
+        raw: Option<&str>,
+        value_type: &str,
+        has_enum: bool,
+        read_only: bool,
+        secret: bool,
+    ) -> Self {
         if read_only {
             return Self::ReadOnly;
         }
@@ -355,11 +361,18 @@ impl SettingsViewState {
                 .ok_or_else(|| SettingsError::InvalidSchema("schema field missing 'key'".into()))?
                 .to_owned();
             let category = category_from_key(&key);
-            self.ensure_category(&category, &title_case(&category), default_category_order(&category));
+            self.ensure_category(
+                &category,
+                &title_case(&category),
+                default_category_order(&category),
+            );
 
             let (value_type, options, type_min, type_max) =
                 parse_config_value_type(obj.get("value_type"));
-            let read_only = obj.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+            let read_only = obj
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let widget_raw = obj.get("x-owo-widget").and_then(Value::as_str);
             let is_secret = value_type == "secret"
                 || widget_raw == Some("secret")
@@ -376,7 +389,8 @@ impl SettingsViewState {
                 read_only,
                 is_secret,
             );
-            let default_value = sanitize_default_value(obj.get("default_value").cloned(), is_secret);
+            let default_value =
+                sanitize_default_value(obj.get("default_value").cloned(), is_secret);
             let current_value = default_value.clone().unwrap_or(Value::Null);
             let description = obj
                 .get("description")
@@ -413,7 +427,9 @@ impl SettingsViewState {
             .get("settings_meta")
             .and_then(Value::as_object)
             .ok_or_else(|| {
-                SettingsError::InvalidSchema("component manifest missing 'settings_meta' object".into())
+                SettingsError::InvalidSchema(
+                    "component manifest missing 'settings_meta' object".into(),
+                )
             })?;
         let service_id = manifest
             .get("service_id")
@@ -534,9 +550,7 @@ impl SettingsViewState {
         self.entries
             .iter()
             .filter(|e| {
-                if !self.buddy_installed
-                    && (e.category == "buddy" || e.key == "display.biome")
-                {
+                if !self.buddy_installed && (e.category == "buddy" || e.key == "display.biome") {
                     return false;
                 }
                 if !q.is_empty() {
@@ -598,7 +612,8 @@ impl SettingsViewState {
                 label: label.to_owned(),
                 order,
             });
-            self.categories.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
+            self.categories
+                .sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
         }
     }
 
@@ -640,7 +655,15 @@ impl SettingsViewState {
         let rail_w = 196.0_f64.min(modal_w * 0.32);
 
         let mut quads = vec![
-            SceneQuad::new("settings_view", "overlay", mx, my, modal_w, modal_h, t.panel),
+            SceneQuad::new(
+                "settings_view",
+                "overlay",
+                mx,
+                my,
+                modal_w,
+                modal_h,
+                t.panel,
+            ),
             SceneQuad::new(
                 "settings_header",
                 "decoration",
@@ -734,10 +757,21 @@ impl SettingsViewState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        if !self.is_open || viewport_w <= 0.0 || viewport_h <= 0.0 {
+        if !self.is_open
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w < 120.0
+            || viewport_h < 120.0
+        {
             return;
         }
         let t = &theme.tokens;
+
+        let modal_w = (viewport_w - 48.0).clamp(0.0, 780.0).min(viewport_w);
+        let modal_h = (viewport_h - 64.0).clamp(0.0, 580.0).min(viewport_h);
+        if modal_w < 120.0 || modal_h < 120.0 {
+            return;
+        }
 
         scene.push_quad(SceneQuad::new(
             "settings_scrim",
@@ -749,14 +783,20 @@ impl SettingsViewState {
             ColorRgba::rgba(0, 0, 0, 150),
         ));
 
-        let modal_w = 780.0_f64.min((viewport_w - 48.0).max(320.0));
-        let modal_h = 580.0_f64.min((viewport_h - 64.0).max(340.0));
         let mx = ((viewport_w - modal_w) * 0.5).floor();
         let my = ((viewport_h - modal_h) * 0.5).floor();
 
-        let modal_quad = SceneQuad::new("settings_view", "overlay", mx, my, modal_w, modal_h, t.panel)
-            .with_border(t.border_hi, 2.0)
-            .with_shadow(8.0, 8.0, 190);
+        let modal_quad = SceneQuad::new(
+            "settings_view",
+            "overlay",
+            mx,
+            my,
+            modal_w,
+            modal_h,
+            t.panel,
+        )
+        .with_border(t.border_hi, 2.0)
+        .with_shadow(8.0, 8.0, 190);
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 
@@ -778,7 +818,7 @@ impl SettingsViewState {
             id: "settings_title".into(),
             x: mx + 14.0,
             y: my + 8.0,
-            width: 240.0,
+            width: (modal_w - 56.0).clamp(40.0, 240.0),
             height: 22.0,
             text: "UNIFIED OWO SETTINGS".into(),
             font_size: 11.5,
@@ -786,30 +826,32 @@ impl SettingsViewState {
             color: t.accent,
             align: TextAlign::Left,
         });
-        scene.push_quad(
-            SceneQuad::new(
-                "settings_shortcut_pill",
-                "decoration",
-                mx + 258.0,
-                my + 10.0,
-                94.0,
-                18.0,
-                t.surface,
-            )
-            .with_border(t.border, 1.0),
-        );
-        scene.push_text(SceneText {
-            id: "settings_shortcut_txt".into(),
-            x: mx + 260.0,
-            y: my + 10.0,
-            width: 90.0,
-            height: 18.0,
-            text: "⌘/ · ⌘1-9".into(),
-            font_size: 9.0,
-            bold: true,
-            color: t.muted,
-            align: TextAlign::Center,
-        });
+        if modal_w >= 400.0 {
+            scene.push_quad(
+                SceneQuad::new(
+                    "settings_shortcut_pill",
+                    "decoration",
+                    mx + 258.0,
+                    my + 10.0,
+                    94.0,
+                    18.0,
+                    t.surface,
+                )
+                .with_border(t.border, 1.0),
+            );
+            scene.push_text(SceneText {
+                id: "settings_shortcut_txt".into(),
+                x: mx + 260.0,
+                y: my + 10.0,
+                width: 90.0,
+                height: 18.0,
+                text: "⌘/ · ⌘1-9".into(),
+                font_size: 9.0,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Center,
+            });
+        }
 
         let close_quad = SceneQuad::new(
             "settings_close",
@@ -855,7 +897,7 @@ impl SettingsViewState {
             id: "settings_dbbar_txt".into(),
             x: mx + 14.0,
             y: db_y + 6.0,
-            width: modal_w - 190.0,
+            width: (modal_w - 190.0).max(20.0),
             height: 18.0,
             text: format!(
                 "SQLite WAL · config_rev #{} · {} snapshots",
@@ -948,7 +990,7 @@ impl SettingsViewState {
             id: "settings_search_txt".into(),
             x: mx + 22.0,
             y: search_y + 5.0,
-            width: modal_w - 44.0,
+            width: (modal_w - 44.0).max(20.0),
             height: 20.0,
             text: search_text,
             font_size: 10.0,
@@ -991,10 +1033,7 @@ impl SettingsViewState {
             cat_h,
             if all_active { t.panel_2 } else { t.surface },
         )
-        .with_border(
-            if all_active { t.accent } else { t.border },
-            1.0,
-        );
+        .with_border(if all_active { t.accent } else { t.border }, 1.0);
         hit_rects.push(all_quad.to_layout_rect());
         scene.push_quad(all_quad);
         scene.push_text(SceneText {
@@ -1025,17 +1064,14 @@ impl SettingsViewState {
                 cat_h,
                 if is_active { t.panel_2 } else { t.surface },
             )
-            .with_border(
-                if is_active { t.accent } else { t.border },
-                1.0,
-            );
+            .with_border(if is_active { t.accent } else { t.border }, 1.0);
             hit_rects.push(cat_quad.to_layout_rect());
             scene.push_quad(cat_quad);
             scene.push_text(SceneText {
                 id: format!("settings_cat_{}_lbl", cat.id),
                 x: rail_x + 12.0,
                 y: cy + 3.0,
-                width: rail_w - 52.0,
+                width: (rail_w - 52.0).max(16.0),
                 height: 20.0,
                 text: cat.label.clone(),
                 font_size: 10.0,
@@ -1059,7 +1095,7 @@ impl SettingsViewState {
 
         // Right settings rows
         let main_x = rail_x + rail_w + 12.0;
-        let main_w = (mx + modal_w - 12.0 - main_x).max(160.0);
+        let main_w = (mx + modal_w - 12.0 - main_x).max(60.0);
         let row_h = 56.0;
         let mut ry = body_y;
         let max_desc_chars = ((main_w - 188.0) / 6.2).floor().max(16.0) as usize;
@@ -1111,10 +1147,12 @@ impl SettingsViewState {
 
             // Scope / reversibility badge
             let badge_txt = format_scope_badge(entry);
-            let badge_w = (badge_txt.len() as f64 * 5.6 + 12.0).clamp(52.0, 96.0);
-            let ctrl_w = 92.0;
-            let ctrl_x = main_x + main_w - 10.0 - ctrl_w;
-            let badge_x = ctrl_x - 8.0 - badge_w;
+            let ctrl_w = 92.0_f64.min((main_w - 20.0).max(28.0));
+            let ctrl_x = (main_x + main_w - 10.0 - ctrl_w).max(main_x + 8.0);
+            let badge_w = (badge_txt.len() as f64 * 5.6 + 12.0)
+                .clamp(32.0, 96.0)
+                .min((ctrl_x - main_x - 16.0).max(24.0));
+            let badge_x = (ctrl_x - 8.0 - badge_w).max(main_x + 8.0);
             scene.push_quad(
                 SceneQuad::new(
                     format!("{row_id}_badge"),
@@ -1301,7 +1339,12 @@ fn validate_entry_value(entry: &SettingEntry, value: &Value) -> Result<(), Setti
     Ok(())
 }
 
-fn check_bounds(key: &str, v: f64, min: Option<f64>, max: Option<f64>) -> Result<(), SettingsError> {
+fn check_bounds(
+    key: &str,
+    v: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Result<(), SettingsError> {
     if !v.is_finite() {
         return Err(SettingsError::InvalidValue(format!(
             "'{key}' must be finite"

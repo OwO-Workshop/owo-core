@@ -5,10 +5,10 @@
 
 use owo_ctl::LayoutRect;
 
-use crate::MonitorOverlay;
 use crate::monitor_wire::MonitorWireState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::MonitorOverlay;
 
 /// Standard workspace tabs when Monitor / Wire Inspector is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -144,12 +144,22 @@ impl RightPanelState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        if !self.is_open || width <= 0.0 || height <= 0.0 {
+        if !self.is_open
+            || !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
             return;
         }
         let t = &theme.tokens;
         let pad = 10.0;
-        let inner_w = (width - pad * 2.0).max(24.0);
+        let inner_w = width - pad * 2.0;
+        if inner_w < 24.0 || height < 64.0 {
+            return;
+        }
         let border_w = t.border_px.max(1.0);
 
         let panel_quad = SceneQuad::new("right_panel", "panel", x, y, width, height, t.panel)
@@ -180,10 +190,7 @@ impl RightPanelState {
                 tab_h,
                 if is_active { t.panel_2 } else { t.surface },
             )
-            .with_border(
-                if is_active { t.accent } else { t.border },
-                border_w,
-            );
+            .with_border(if is_active { t.accent } else { t.border }, border_w);
             hit_rects.push(tab_quad.to_layout_rect());
             scene.push_quad(tab_quad);
             if is_active {
@@ -225,7 +232,10 @@ impl RightPanelState {
         let (sec_title, sec_count) = match self.active_tab {
             RightPanelTab::Tickets => ("ACTIVE TICKETS", format!("{} items", self.tickets.len())),
             RightPanelTab::Speak => ("OWO SPEAK", format!("{} recent", self.dictations.len())),
-            RightPanelTab::Files => ("WORKSPACE ARTIFACTS", format!("{} files", self.artifacts.len())),
+            RightPanelTab::Files => (
+                "WORKSPACE ARTIFACTS",
+                format!("{} files", self.artifacts.len()),
+            ),
         };
         scene.push_text(SceneText {
             id: "right_section_title".into(),
@@ -303,8 +313,16 @@ impl RightPanelState {
             }
             let slug = ticket.id.trim_start_matches('#');
             let rect_id = format!("right_ticket_{slug}");
-            let card = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, card_h, t.surface)
-                .with_border(t.border, border_w);
+            let card = SceneQuad::new(
+                &rect_id,
+                "panel_item",
+                rx,
+                row_y,
+                inner_w,
+                card_h,
+                t.surface,
+            )
+            .with_border(t.border, border_w);
             hit_rects.push(card.to_layout_rect());
             scene.push_quad(card);
 
@@ -324,33 +342,26 @@ impl RightPanelState {
 
             // Status pill + colored status pip
             let (status_label, pip_color) = ticket_status_style(&ticket.status, theme);
-            let pill_w = (status_label.len() as f64 * 5.8 + 14.0).clamp(44.0, 92.0);
+            let max_pill_w = (inner_w - 30.0).max(20.0);
+            let pill_w = (status_label.len() as f64 * 5.8 + 14.0)
+                .clamp(20.0, 92.0)
+                .min(max_pill_w);
             let pip_x = rx + inner_w - 16.0;
-            let pill_x = pip_x - 6.0 - pill_w;
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{rect_id}_status_pill"),
-                    "decoration",
-                    pill_x,
-                    row_y + 6.0,
-                    pill_w,
-                    16.0,
-                    t.panel_2,
-                )
-                .with_border(t.border, 1.0),
+            let pill_x = (pip_x - 6.0 - pill_w).max(rx + 8.0);
+            let mut local_sink = SceneSink {
+                theme,
+                scene,
+                hit_rects,
+            };
+            push_pill(
+                &mut local_sink,
+                format!("{rect_id}_status_pill"),
+                format!("{rect_id}_status_txt"),
+                [pill_x, row_y + 6.0, pill_w, 16.0],
+                status_label,
+                pip_color,
+                t.border,
             );
-            scene.push_text(SceneText {
-                id: format!("{rect_id}_status_txt"),
-                x: pill_x + 2.0,
-                y: row_y + 6.0,
-                width: pill_w - 4.0,
-                height: 16.0,
-                text: status_label.to_owned(),
-                font_size: 8.5,
-                bold: true,
-                color: pip_color,
-                align: TextAlign::Center,
-            });
             scene.push_quad(SceneQuad::new(
                 format!("{rect_id}_pip"),
                 "decoration",
@@ -453,8 +464,11 @@ impl RightPanelState {
                 align: TextAlign::Left,
             });
             let badge_txt = self.speak_status.label();
-            let badge_w = (badge_txt.len() as f64 * 6.2 + 14.0).clamp(52.0, 108.0);
-            let badge_x = rx + inner_w - 8.0 - badge_w;
+            let max_badge_w = (inner_w - 24.0).max(24.0);
+            let badge_w = (badge_txt.len() as f64 * 6.2 + 14.0)
+                .clamp(24.0, 108.0)
+                .min(max_badge_w);
+            let badge_x = (rx + inner_w - 8.0 - badge_w).max(rx + 8.0);
             scene.push_quad(
                 SceneQuad::new(
                     "right_speak_pill",
@@ -471,7 +485,7 @@ impl RightPanelState {
                 id: "right_speak_pill_txt".into(),
                 x: badge_x + 2.0,
                 y: row_y + 9.0,
-                width: badge_w - 4.0,
+                width: (badge_w - 4.0).max(8.0),
                 height: 18.0,
                 text: badge_txt.to_owned(),
                 font_size: 9.0,
@@ -491,8 +505,16 @@ impl RightPanelState {
             }
             let card_id = format!("right_dict_{idx}");
             scene.push_quad(
-                SceneQuad::new(&card_id, "panel_item", rx, row_y, inner_w, card_h, t.surface)
-                    .with_border(t.border, border_w),
+                SceneQuad::new(
+                    &card_id,
+                    "panel_item",
+                    rx,
+                    row_y,
+                    inner_w,
+                    card_h,
+                    t.surface,
+                )
+                .with_border(t.border, border_w),
             );
             scene.push_text(SceneText {
                 id: format!("{card_id}_time"),
@@ -506,32 +528,25 @@ impl RightPanelState {
                 color: t.muted,
                 align: TextAlign::Left,
             });
-            let dur_w = (dict.duration_label.len() as f64 * 6.0 + 12.0).clamp(36.0, 72.0);
-            let dur_x = rx + inner_w - 9.0 - dur_w;
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{card_id}_dur_pill"),
-                    "decoration",
-                    dur_x,
-                    row_y + 6.0,
-                    dur_w,
-                    15.0,
-                    t.panel_2,
-                )
-                .with_border(t.border, 1.0),
+            let max_dur_w = (inner_w - 24.0).max(20.0);
+            let dur_w = (dict.duration_label.len() as f64 * 6.0 + 12.0)
+                .clamp(20.0, 72.0)
+                .min(max_dur_w);
+            let dur_x = (rx + inner_w - 9.0 - dur_w).max(rx + 9.0);
+            let mut dur_sink = SceneSink {
+                theme,
+                scene,
+                hit_rects,
+            };
+            push_pill(
+                &mut dur_sink,
+                format!("{card_id}_dur_pill"),
+                format!("{card_id}_dur_txt"),
+                [dur_x, row_y + 6.0, dur_w, 15.0],
+                &dict.duration_label,
+                t.text,
+                t.border,
             );
-            scene.push_text(SceneText {
-                id: format!("{card_id}_dur_txt"),
-                x: dur_x + 2.0,
-                y: row_y + 6.0,
-                width: dur_w - 4.0,
-                height: 15.0,
-                text: dict.duration_label.clone(),
-                font_size: 8.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-            });
 
             let lines = wrap_text_lines(&dict.text, max_chars, 2);
             for (li, line) in lines.into_iter().enumerate() {
@@ -550,7 +565,7 @@ impl RightPanelState {
             }
 
             let btn_id = format!("right_speak_insert_{idx}");
-            let btn_w = 166.0_f64.min((inner_w - 18.0).max(60.0));
+            let btn_w = 166.0_f64.min((inner_w - 18.0).max(16.0));
             let btn_y = row_y + card_h - 28.0;
             let btn = SceneQuad::new(
                 &btn_id,
@@ -601,8 +616,9 @@ impl RightPanelState {
                 break;
             }
             let rect_id = format!("right_artifact_{idx}");
-            let row_quad = SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, t.surface)
-                .with_border(t.border, border_w);
+            let row_quad =
+                SceneQuad::new(&rect_id, "panel_item", rx, row_y, inner_w, row_h, t.surface)
+                    .with_border(t.border, border_w);
             hit_rects.push(row_quad.to_layout_rect());
             scene.push_quad(row_quad);
 
@@ -621,59 +637,38 @@ impl RightPanelState {
                 align: TextAlign::Left,
             });
 
-            let kind_w = (art.kind.len() as f64 * 5.8 + 12.0).clamp(48.0, 96.0);
-            let ts_w = (art.updated_label.len() as f64 * 5.8 + 12.0).clamp(40.0, 88.0);
+            let avail_badges = (inner_w - 24.0).max(24.0);
+            let kind_w = (art.kind.len() as f64 * 5.8 + 12.0)
+                .clamp(24.0, 96.0)
+                .min(avail_badges * 0.52);
+            let ts_w = (art.updated_label.len() as f64 * 5.8 + 12.0)
+                .clamp(24.0, 88.0)
+                .min((avail_badges - kind_w).max(16.0));
             let badge_y = row_y + 27.0;
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{rect_id}_kind_pill"),
-                    "decoration",
-                    rx + 9.0,
-                    badge_y,
-                    kind_w,
-                    16.0,
-                    t.panel_2,
-                )
-                .with_border(t.border, 1.0),
+            let ts_x = (rx + inner_w - 9.0 - ts_w).max(rx + 12.0 + kind_w);
+            let mut art_sink = SceneSink {
+                theme,
+                scene,
+                hit_rects,
+            };
+            push_pill(
+                &mut art_sink,
+                format!("{rect_id}_kind_pill"),
+                format!("{rect_id}_kind_txt"),
+                [rx + 9.0, badge_y, kind_w, 16.0],
+                &art.kind,
+                t.accent,
+                t.border,
             );
-            scene.push_text(SceneText {
-                id: format!("{rect_id}_kind_txt"),
-                x: rx + 11.0,
-                y: badge_y,
-                width: kind_w - 4.0,
-                height: 16.0,
-                text: art.kind.clone(),
-                font_size: 8.5,
-                bold: true,
-                color: t.accent,
-                align: TextAlign::Center,
-            });
-
-            let ts_x = rx + inner_w - 9.0 - ts_w;
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{rect_id}_ts_pill"),
-                    "decoration",
-                    ts_x,
-                    badge_y,
-                    ts_w,
-                    16.0,
-                    t.panel_2,
-                )
-                .with_border(t.border, 1.0),
+            push_pill(
+                &mut art_sink,
+                format!("{rect_id}_ts_pill"),
+                format!("{rect_id}_ts_txt"),
+                [ts_x, badge_y, ts_w, 16.0],
+                &art.updated_label,
+                t.muted,
+                t.border,
             );
-            scene.push_text(SceneText {
-                id: format!("{rect_id}_ts_txt"),
-                x: ts_x + 2.0,
-                y: badge_y,
-                width: ts_w - 4.0,
-                height: 16.0,
-                text: art.updated_label.clone(),
-                font_size: 8.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Center,
-            });
 
             row_y += row_h + 7.0;
         }
@@ -807,6 +802,42 @@ struct SceneSink<'a> {
     hit_rects: &'a mut Vec<LayoutRect>,
 }
 
+fn push_pill(
+    sink: &mut SceneSink<'_>,
+    quad_id: String,
+    text_id: String,
+    rect: [f64; 4],
+    label: &str,
+    fg: ColorRgba,
+    border: ColorRgba,
+) {
+    let [px, py, pw, ph] = rect;
+    sink.scene.push_quad(
+        SceneQuad::new(
+            quad_id,
+            "decoration",
+            px,
+            py,
+            pw,
+            ph,
+            sink.theme.tokens.panel_2,
+        )
+        .with_border(border, 1.0),
+    );
+    sink.scene.push_text(SceneText {
+        id: text_id,
+        x: px + 2.0,
+        y: py,
+        width: (pw - 4.0).max(8.0),
+        height: ph,
+        text: label.to_owned(),
+        font_size: 8.5,
+        bold: true,
+        color: fg,
+        align: TextAlign::Center,
+    });
+}
+
 fn ticket_status_style(status: &str, theme: &ResolvedTheme) -> (&'static str, ColorRgba) {
     let norm = status.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -838,7 +869,11 @@ fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String
     for (wi, word) in words.iter().enumerate() {
         let word_len = word.chars().count();
         let cur_len = cur.chars().count();
-        let needed = if cur.is_empty() { word_len } else { cur_len + 1 + word_len };
+        let needed = if cur.is_empty() {
+            word_len
+        } else {
+            cur_len + 1 + word_len
+        };
         if needed <= max_c {
             if !cur.is_empty() {
                 cur.push(' ');
