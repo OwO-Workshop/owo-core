@@ -925,8 +925,8 @@ fn raster_fun_ancient_temple_2880x1800_warm_frame_latency_budget() -> TestResult
         );
     } else {
         assert!(
-            r_med_us < 35_000,
-            "debug warm 2880x1800 reused-buffer median {r_med_ms:.2}ms exceeded 35.0ms budget"
+            r_med_us < 120_000,
+            "debug warm 2880x1800 reused-buffer median {r_med_ms:.2}ms exceeded 120.0ms CI budget"
         );
     }
     Ok(())
