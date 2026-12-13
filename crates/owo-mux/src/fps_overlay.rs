@@ -21,12 +21,13 @@ pub const RIGHT_MARGIN_PT: f64 = 12.0;
 /// Bottom viewport margin in logical points (clears the 28pt telemetry bar by 8pt).
 pub const BOTTOM_MARGIN_PT: f64 = 36.0;
 
-const GRAPH_WELL_WIDTH_PT: f64 = 144.0;
-const GRAPH_WELL_HEIGHT_PT: f64 = 32.0;
-const GRAPH_WELL_OFFSET_X_PT: f64 = 12.0;
-const GRAPH_WELL_OFFSET_Y_PT: f64 = 26.0;
+const GRAPH_PLOT_WIDTH_PT: f64 = 144.0;
+const GRAPH_PLOT_HEIGHT_PT: f64 = 32.0;
+const GRAPH_PLOT_OFFSET_X_PT: f64 = 12.0;
+const GRAPH_PLOT_OFFSET_Y_PT: f64 = 26.0;
+const WELL_BORDER_PT: f64 = 1.0;
 const BAR_WIDTH_PT: f64 = 2.0;
-const BAR_PITCH_PT: f64 = GRAPH_WELL_WIDTH_PT / (FPS_HISTORY_CAPACITY as f64);
+const BAR_PITCH_PT: f64 = GRAPH_PLOT_WIDTH_PT / (FPS_HISTORY_CAPACITY as f64);
 
 /// Top of the graph Y-axis in milliseconds (`0..=25ms`).
 const GRAPH_MAX_MS: f64 = 25.0;
@@ -44,9 +45,9 @@ pub const COLOR_CARD_BG: ColorRgba = ColorRgba::rgba(15, 19, 26, 224);
 /// Crisp 1px card border (`#4A586E`).
 pub const COLOR_CARD_BORDER: ColorRgba = ColorRgba::rgb(0x4A, 0x58, 0x6E);
 /// Inset dark graph well fill.
-pub const COLOR_WELL_BG: ColorRgba = ColorRgba::rgba(9, 12, 17, 235);
+const COLOR_WELL_BG: ColorRgba = ColorRgba::rgba(9, 12, 17, 235);
 /// Inset dark graph well border.
-pub const COLOR_WELL_BORDER: ColorRgba = ColorRgba::rgba(46, 56, 72, 200);
+const COLOR_WELL_BORDER: ColorRgba = ColorRgba::rgba(46, 56, 72, 200);
 
 /// Healthy threshold color (FPS >= 55 or render_ms <= 8.3ms).
 pub const COLOR_GREEN: ColorRgba = ColorRgba::rgb(0x4A, 0xDE, 0x80);
@@ -61,7 +62,7 @@ const COLOR_GUIDE_120HZ: ColorRgba = ColorRgba::rgba(0x4A, 0xDE, 0x80, 76);
 const COLOR_GUIDE_60HZ: ColorRgba = ColorRgba::rgba(0xFB, 0xBF, 0x24, 76);
 
 /// Single rendered frame sample stored inline in [`FpsHistory`].
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameSample {
     /// Rasterization + present wall time in milliseconds.
     pub render_ms: f32,
@@ -112,11 +113,10 @@ impl FpsHistory {
     /// Records one live frame's `render_ms` (raster + present) and `frame_dt_ms` (cadence delta)
     /// without allocating. Non-finite or negative inputs are sanitized to `0.0`.
     pub fn record(&mut self, render_ms: f32, frame_dt_ms: f32) {
-        let sample = FrameSample {
+        self.samples[self.head] = FrameSample {
             render_ms: sanitize_ms(render_ms),
             frame_dt_ms: sanitize_ms(frame_dt_ms),
         };
-        self.samples[self.head] = sample;
         self.head = (self.head + 1) % FPS_HISTORY_CAPACITY;
         if self.len < FPS_HISTORY_CAPACITY {
             self.len += 1;
@@ -150,25 +150,18 @@ impl FpsHistory {
             return 0.0;
         }
         let mut sorted = [0.0f32; FPS_HISTORY_CAPACITY];
-        let count = self.copy_sorted_render_ms(&mut sorted);
-        let mid = count / 2;
-        if count % 2 == 1 {
-            sorted[mid]
+        for (i, sample) in self.iter().enumerate() {
+            sorted[i] = sample.render_ms;
+        }
+        let slice = &mut sorted[..self.len];
+        slice.sort_by(f32::total_cmp);
+        let mid = self.len / 2;
+        if self.len % 2 == 1 {
+            slice[mid]
         } else {
-            (sorted[mid - 1] + sorted[mid]) * 0.5
+            let lo = slice[mid - 1];
+            lo + (slice[mid] - lo) * 0.5
         }
-    }
-
-    /// Computes the rolling p95 `render_ms` over retained samples using stack storage only.
-    #[must_use]
-    pub fn p95_render_ms(&self) -> f32 {
-        if self.len == 0 {
-            return 0.0;
-        }
-        let mut sorted = [0.0f32; FPS_HISTORY_CAPACITY];
-        let count = self.copy_sorted_render_ms(&mut sorted);
-        let idx = ((count - 1) * 95) / 100;
-        sorted[idx]
     }
 
     /// Computes delivered display cadence FPS over the newest samples spanning up to `1.0s`,
@@ -200,15 +193,6 @@ impl FpsHistory {
         }
         ((f64::from(count) * 1000.0) / sum_dt_ms).clamp(0.0, MAX_DISPLAY_FPS) as f32
     }
-
-    fn copy_sorted_render_ms(&self, dst: &mut [f32; FPS_HISTORY_CAPACITY]) -> usize {
-        for (i, sample) in self.iter().enumerate() {
-            dst[i] = sample.render_ms;
-        }
-        let slice = &mut dst[..self.len];
-        slice.sort_by(f32::total_cmp);
-        self.len
-    }
 }
 
 /// Color-codes displayed FPS: green (`>= 55`), amber (`30..55`), red (`< 30`).
@@ -238,8 +222,14 @@ pub fn frame_ms_color(render_ms: f32) -> ColorRgba {
 /// Computes the clamped bottom-right logical card rectangle for a viewport of `(width_pt, height_pt)`.
 #[must_use]
 pub fn card_rect(width_pt: f64, height_pt: f64) -> Rect {
-    let x = (width_pt - CARD_WIDTH_PT - RIGHT_MARGIN_PT).max(0.0);
-    let y = (height_pt - CARD_HEIGHT_PT - BOTTOM_MARGIN_PT).max(0.0);
+    let w = if width_pt.is_finite() { width_pt } else { 0.0 };
+    let h = if height_pt.is_finite() {
+        height_pt
+    } else {
+        0.0
+    };
+    let x = (w - CARD_WIDTH_PT - RIGHT_MARGIN_PT).max(0.0);
+    let y = (h - CARD_HEIGHT_PT - BOTTOM_MARGIN_PT).max(0.0);
     Rect::new(x, y, CARD_WIDTH_PT, CARD_HEIGHT_PT)
 }
 
@@ -261,7 +251,7 @@ pub fn append_fps_overlay(
     scene.push_quad(
         SceneQuad::new(
             "fps-overlay-card",
-            "debug_overlay",
+            String::new(),
             card.x,
             card.y,
             card.width,
@@ -274,36 +264,34 @@ pub fn append_fps_overlay(
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
 
-    // 2. Inset dark graph well (144x32pt).
-    let well_x = card.x + GRAPH_WELL_OFFSET_X_PT;
-    let well_y = card.y + GRAPH_WELL_OFFSET_Y_PT;
+    // 2. Inset dark graph well wrapping the exact 144x32pt bar plot area cleanly inside a 1pt border.
+    let plot_x = card.x + GRAPH_PLOT_OFFSET_X_PT;
+    let plot_y = card.y + GRAPH_PLOT_OFFSET_Y_PT;
     scene.push_quad(
         SceneQuad::new(
             "fps-overlay-well",
-            "debug_overlay",
-            well_x,
-            well_y,
-            GRAPH_WELL_WIDTH_PT,
-            GRAPH_WELL_HEIGHT_PT,
+            String::new(),
+            plot_x - WELL_BORDER_PT,
+            plot_y - WELL_BORDER_PT,
+            GRAPH_PLOT_WIDTH_PT + WELL_BORDER_PT * 2.0,
+            GRAPH_PLOT_HEIGHT_PT + WELL_BORDER_PT * 2.0,
             COLOR_WELL_BG,
         )
-        .with_border(COLOR_WELL_BORDER, 1.0)
+        .with_border(COLOR_WELL_BORDER, WELL_BORDER_PT)
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
 
-    // 3. Scrolling 60-sample 2pt vertical bars (newest aligned to the right edge of the well).
-    let count = history.len();
-    let start_slot = FPS_HISTORY_CAPACITY.saturating_sub(count);
+    // 3. Scrolling 60-sample 2pt vertical bars (newest aligned right; empty String avoids 120 heap allocs/frame).
+    let start_slot = FPS_HISTORY_CAPACITY.saturating_sub(history.len());
     for (idx, sample) in history.iter().enumerate() {
         let frac = (f64::from(sample.render_ms) / GRAPH_MAX_MS).clamp(0.0, 1.0);
-        let bar_h = (frac * GRAPH_WELL_HEIGHT_PT).clamp(1.0, GRAPH_WELL_HEIGHT_PT);
-        let slot = start_slot + idx;
-        let bar_x = well_x + (slot as f64) * BAR_PITCH_PT;
-        let bar_y = well_y + GRAPH_WELL_HEIGHT_PT - bar_h;
+        let bar_h = (frac * GRAPH_PLOT_HEIGHT_PT).clamp(1.0, GRAPH_PLOT_HEIGHT_PT);
+        let bar_x = plot_x + ((start_slot + idx) as f64) * BAR_PITCH_PT;
+        let bar_y = plot_y + GRAPH_PLOT_HEIGHT_PT - bar_h;
         scene.push_quad(
             SceneQuad::new(
-                format!("fps-overlay-bar-{slot}"),
-                "debug_overlay",
+                String::new(),
+                String::new(),
                 bar_x,
                 bar_y,
                 BAR_WIDTH_PT,
@@ -315,49 +303,46 @@ pub fn append_fps_overlay(
     }
 
     // 4. Subtle 1pt horizontal guide lines at 8.3ms (120Hz) and 16.6ms (60Hz).
-    let y_120hz = guide_line_y(well_y, f64::from(THRESHOLD_120HZ_MS));
+    let y_120hz = guide_line_y(plot_y, f64::from(THRESHOLD_120HZ_MS));
     scene.push_quad(
         SceneQuad::new(
             "fps-overlay-guide-120hz",
-            "debug_overlay",
-            well_x,
+            String::new(),
+            plot_x,
             y_120hz,
-            GRAPH_WELL_WIDTH_PT,
+            GRAPH_PLOT_WIDTH_PT,
             1.0,
             COLOR_GUIDE_120HZ,
         )
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
-    let y_60hz = guide_line_y(well_y, f64::from(THRESHOLD_60HZ_MS));
+    let y_60hz = guide_line_y(plot_y, f64::from(THRESHOLD_60HZ_MS));
     scene.push_quad(
         SceneQuad::new(
             "fps-overlay-guide-60hz",
-            "debug_overlay",
-            well_x,
+            String::new(),
+            plot_x,
             y_60hz,
-            GRAPH_WELL_WIDTH_PT,
+            GRAPH_PLOT_WIDTH_PT,
             1.0,
             COLOR_GUIDE_60HZ,
         )
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
 
-    // 5. Header row: bold FPS left, compact render_ms right.
-    let (fps_label, fps_tint) = if history.is_empty() {
+    // 5. Header row: bold FPS left, compact render_ms right (colored against displayed rounded values).
+    let fps = history.rolling_fps();
+    let (fps_label, fps_tint) = if fps <= 0.0 {
         ("-- FPS".to_owned(), COLOR_MUTED)
     } else {
-        let fps = history.rolling_fps();
-        if fps <= 0.0 {
-            ("-- FPS".to_owned(), COLOR_MUTED)
-        } else {
-            (format!("{fps:.0} FPS"), fps_color(fps))
-        }
+        let displayed_fps = fps.round();
+        (format!("{displayed_fps:.0} FPS"), fps_color(displayed_fps))
     };
     let (ms_label, ms_tint) = if history.is_empty() {
         ("--ms".to_owned(), COLOR_MUTED)
     } else {
-        let ms = history.median_render_ms();
-        (format!("{ms:.1}ms"), frame_ms_color(ms))
+        let displayed_ms = (history.median_render_ms() * 10.0).round() / 10.0;
+        (format!("{displayed_ms:.1}ms"), frame_ms_color(displayed_ms))
     };
 
     let header_y = card.y + 6.0;
@@ -398,10 +383,10 @@ fn sanitize_ms(val: f32) -> f32 {
 }
 
 #[inline]
-fn guide_line_y(well_y: f64, threshold_ms: f64) -> f64 {
+fn guide_line_y(plot_y: f64, threshold_ms: f64) -> f64 {
     let frac = (threshold_ms / GRAPH_MAX_MS).clamp(0.0, 1.0);
-    (well_y + GRAPH_WELL_HEIGHT_PT - frac * GRAPH_WELL_HEIGHT_PT)
-        .clamp(well_y, well_y + GRAPH_WELL_HEIGHT_PT - 1.0)
+    (plot_y + GRAPH_PLOT_HEIGHT_PT - frac * GRAPH_PLOT_HEIGHT_PT)
+        .clamp(plot_y, plot_y + GRAPH_PLOT_HEIGHT_PT - 1.0)
 }
 
 #[cfg(test)]
@@ -418,7 +403,6 @@ mod tests {
         assert_eq!(h.rolling_fps(), 0.0);
         assert_eq!(h.last_render_ms(), 0.0);
         assert_eq!(h.median_render_ms(), 0.0);
-        assert_eq!(h.p95_render_ms(), 0.0);
 
         // Single sample with 0ms dt must stay finite (0.0 FPS, never Inf/NaN).
         h.record(3.5, 0.0);
@@ -450,6 +434,12 @@ mod tests {
         let mut burst = FpsHistory::new();
         burst.record(0.2, 0.0001);
         assert!((f64::from(burst.rolling_fps()) - MAX_DISPLAY_FPS).abs() < 0.1);
+
+        // Extreme f32::MAX pair median stays finite without overflow.
+        let mut huge = FpsHistory::new();
+        huge.record(f32::MAX, 16.0);
+        huge.record(f32::MAX, 16.0);
+        assert!(huge.median_render_ms().is_finite());
     }
 
     #[test]
@@ -471,7 +461,6 @@ mod tests {
         assert!((samples[59].render_ms - 4.95).abs() < 1e-3);
         assert!((h.last_render_ms() - 4.95).abs() < 1e-3);
         assert!((h.median_render_ms() - 3.475).abs() < 1e-2);
-        assert!(h.p95_render_ms() >= 4.75);
         assert!((h.rolling_fps() - 120.0).abs() < 0.2);
     }
 
@@ -520,11 +509,11 @@ mod tests {
         assert_eq!(card.color, COLOR_CARD_BG);
         assert_eq!(card.border_color, Some(COLOR_CARD_BORDER));
 
-        // Bars: green, amber, red (with 30ms clamped to well height 32pt).
+        // Bars: green, amber, red (with 30ms clamped to plot height 32pt).
         assert_eq!(scene.quads[2].color, COLOR_GREEN);
         assert_eq!(scene.quads[3].color, COLOR_AMBER);
         assert_eq!(scene.quads[4].color, COLOR_RED);
-        assert!((scene.quads[4].height - GRAPH_WELL_HEIGHT_PT).abs() < 1e-6);
+        assert!((scene.quads[4].height - GRAPH_PLOT_HEIGHT_PT).abs() < 1e-6);
 
         // Threshold helpers verify exact boundary colors.
         assert_eq!(fps_color(60.0), COLOR_GREEN);
@@ -537,10 +526,13 @@ mod tests {
         assert_eq!(frame_ms_color(16.6), COLOR_AMBER);
         assert_eq!(frame_ms_color(16.7), COLOR_RED);
 
-        // Tiny viewport clamps card to (0, 0) instead of negative coords.
+        // Tiny / non-finite viewports clamp card safely to (0, 0).
         let clamped = card_rect(100.0, 50.0);
         assert_eq!(clamped.x, 0.0);
         assert_eq!(clamped.y, 0.0);
+        let inf_clamped = card_rect(f64::INFINITY, f64::NAN);
+        assert_eq!(inf_clamped.x, 0.0);
+        assert_eq!(inf_clamped.y, 0.0);
 
         // Non-positive / non-finite viewport emits nothing.
         let mut empty_scene = RenderScene::new(
@@ -702,30 +694,37 @@ mod tests {
             "overlay must not modify pixels outside its bottom-right bounding box"
         );
 
-        // Measure steady-state delta between rendering with and without the overlay.
-        let rounds = 8u32;
-        let base_start = Instant::now();
-        for _ in 0..rounds {
+        // Measure median per-frame delta (overlay append + 2x raster) across 9 interleaved samples.
+        let mut deltas_ms = [0.0f64; 9];
+        for delta in &mut deltas_ms {
+            let t0 = Instant::now();
             let _ = target
                 .render_frame_into(&base_scene, &mut base_buf)
                 .map_err(|e| e.to_string())?;
-        }
-        let base_us = base_start.elapsed().as_micros() as f64 / f64::from(rounds);
+            let base_us = t0.elapsed().as_micros() as f64;
 
-        let ov_start = Instant::now();
-        for _ in 0..rounds {
+            let t1 = Instant::now();
+            let mut s = base_scene.clone();
+            append_fps_overlay(
+                &mut s,
+                f64::from(DEFAULT_CAPTURE_WIDTH),
+                f64::from(DEFAULT_CAPTURE_HEIGHT),
+                &history,
+            );
             let _ = target
-                .render_frame_into(&overlay_scene, &mut overlay_buf)
+                .render_frame_into(&s, &mut overlay_buf)
                 .map_err(|e| e.to_string())?;
+            let ov_us = t1.elapsed().as_micros() as f64;
+            *delta = (ov_us - base_us).max(0.0) / 1000.0;
         }
-        let ov_us = ov_start.elapsed().as_micros() as f64 / f64::from(rounds);
-        let delta_ms = (ov_us - base_us).max(0.0) / 1000.0;
+        deltas_ms.sort_by(f64::total_cmp);
+        let median_delta_ms = deltas_ms[deltas_ms.len() / 2];
 
-        // Release builds stay well under 0.5ms; debug builds skip SIMD/opt so allow generous ceiling.
+        // Release builds stay well under 0.5ms; debug builds skip optimization so allow generous ceiling.
         let budget_ms = if cfg!(debug_assertions) { 10.0 } else { 0.5 };
         assert!(
-            delta_ms < budget_ms,
-            "fps overlay overhead {delta_ms:.3}ms exceeded budget {budget_ms:.1}ms (base={base_us:.0}us, with_overlay={ov_us:.0}us)"
+            median_delta_ms < budget_ms,
+            "fps overlay median overhead {median_delta_ms:.3}ms exceeded budget {budget_ms:.1}ms"
         );
         Ok(())
     }

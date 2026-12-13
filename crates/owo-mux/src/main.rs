@@ -618,9 +618,8 @@ mod macos_window {
         }
 
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
-            let present_started = owo_ctl::metrics::DEBUG_METRICS_ENABLED.then(Instant::now);
             let slot_idx = self.select_reusable_buffer_slot();
-            let timings = {
+            let (timings, present_started) = {
                 let Some(buf) = Arc::get_mut(&mut self.frame_buffers[slot_idx]) else {
                     return Err(RenderError::CommandExecution(
                         "selected framebuffer slot unexpectedly shared".into(),
@@ -634,9 +633,13 @@ mod macos_window {
                         f64::from(scene.logical_height),
                         &self.fps_history,
                     );
-                    self.raster.render_frame_into(&debug_scene, buf)?
+                    let started = Instant::now();
+                    (
+                        self.raster.render_frame_into(&debug_scene, buf)?,
+                        Some(started),
+                    )
                 } else {
-                    self.raster.render_frame_into(scene, buf)?
+                    (self.raster.render_frame_into(scene, buf)?, None)
                 }
             };
             let phys_w = timings.width;
@@ -698,8 +701,8 @@ mod macos_window {
                     now.saturating_duration_since(prev).as_secs_f32() * 1000.0
                 });
                 self.last_frame_at = Some(now);
-                self.fps_history
-                    .record(started.elapsed().as_secs_f32() * 1000.0, frame_dt_ms);
+                let render_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                self.fps_history.record(render_ms, frame_dt_ms);
             }
             self.update_debug_perf_readout(timings.render_us);
 
