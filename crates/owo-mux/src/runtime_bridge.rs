@@ -33,8 +33,8 @@ use crate::headless::{
 };
 use crate::live_data::{
     current_unix_ms, map_auth_list_to_providers, map_ptyd_sessions, map_service_health_to_daemons,
-    map_speak_dictations, sample_cpu_cores, sample_memory, sample_volumes, LiveDataPoller,
-    LiveDataUpdate,
+    map_speak_dictations, merge_auth_providers, sample_cpu_cores, sample_memory, sample_volumes,
+    LiveDataPoller, LiveDataUpdate,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -50,6 +50,7 @@ use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
+use crate::top_bar::AuthProviderSummary;
 use crate::DisplayMode;
 
 /// Canonical `owod` service identifier for `OwO Mux`.
@@ -525,6 +526,9 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
     live_poller: Option<LiveDataPoller>,
+    cli_auth_providers: Vec<AuthProviderSummary>,
+    authd_providers: Vec<AuthProviderSummary>,
+    authd_online: bool,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -625,6 +629,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
             live_poller: None,
+            cli_auth_providers: Vec::new(),
+            authd_providers: Vec::new(),
+            authd_online: false,
         })
     }
 
@@ -905,6 +912,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         }
                     }
                 }
+                LiveDataUpdate::CliAuthProviders(providers) => {
+                    self.apply_cli_auth_providers(providers);
+                }
             }
         }
         true
@@ -969,21 +979,34 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 rp.dictations.clear();
             }
         }
+        self.authd_online = auth_online;
         self.shell.top_bar_mut().auth_online = auth_online;
         if !auth_online && is_live {
-            self.shell
-                .top_bar_mut()
-                .apply_live_auth_providers(Vec::new(), false);
+            self.authd_providers.clear();
+            self.sync_live_auth_providers();
         }
         (auth_online, speak_online, ptyd_online)
     }
 
+    /// Applies background CLI-probed auth providers (`agy`, `gh`, `tailscale`) merged with
+    /// any live `owo-authd` profiles into the Top Bar & Fleet Auth popover.
+    pub fn apply_cli_auth_providers(&mut self, providers: Vec<AuthProviderSummary>) {
+        self.cli_auth_providers = providers;
+        self.sync_live_auth_providers();
+    }
+
     /// Applies a live `owo-authd` `auth.list` payload into the Top Bar & Fleet Auth popover.
     pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
-        let providers = map_auth_list_to_providers(auth_map, current_unix_ms());
+        self.authd_online = true;
+        self.authd_providers = map_auth_list_to_providers(auth_map, current_unix_ms());
+        self.sync_live_auth_providers();
+    }
+
+    fn sync_live_auth_providers(&mut self) {
+        let merged = merge_auth_providers(&self.cli_auth_providers, &self.authd_providers);
         self.shell
             .top_bar_mut()
-            .apply_live_auth_providers(providers, true);
+            .apply_live_auth_providers(merged, self.authd_online);
     }
 
     /// Applies a live `owo-speak` `speak.dictation_list` payload into the Right Panel Speak tab.

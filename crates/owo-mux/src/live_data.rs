@@ -31,6 +31,7 @@ pub const DEFAULT_MAX_WORKSPACE_FILES: usize = 25;
 
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
+const CLI_AUTH_INTERVAL: Duration = Duration::from_secs(30);
 const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(30);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
@@ -109,6 +110,7 @@ pub enum LiveDataUpdate {
         cwd: PathBuf,
         refresh: IssuesRefresh,
     },
+    CliAuthProviders(Vec<AuthProviderSummary>),
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -931,16 +933,335 @@ pub fn map_service_health_to_daemons(
 
 fn auth_provider_meta(id: &str) -> (&'static str, &'static str, u8) {
     match id {
-        "gh" => ("GH", "GitHub CLI & SSH signing", 1),
+        "gh" | "github" => ("GH", "GitHub CLI & SSH signing", 1),
         "aws" => ("AWS", "AWS SSO / STS session", 1),
         "tailscale" => ("TS", "Tailscale mesh identity", 1),
-        "agy" => ("AGY", "Antigravity agent OAuth", 2),
+        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth", 2),
         "claude" => ("Claude", "Claude Code CLI session", 2),
         "codex" => ("Codex", "OpenAI Codex CLI token", 3),
         "kimi" => ("Kimi", "Kimi agent CLI token", 2),
         "grok" => ("Grok", "Grok agent CLI token", 2),
         _ => ("Auth", "Fleet auth provider", 2),
     }
+}
+
+fn contains_secret_marker(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    [
+        "token:",
+        "bearer ",
+        "ya29.",
+        "gho_",
+        "ghp_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "tskey-",
+        "nodekey:",
+        "mkey:",
+        "privkey:",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
+fn canonical_auth_provider_key(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "gh" | "github" => "github".to_owned(),
+        "agy" | "gemini" => "gemini".to_owned(),
+        "ts" | "tailscale" => "tailscale".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Pure parser for read-only `agy login --status` output (`OwO-Workshop/owo-core-v2#108`).
+/// Never reads credential files and strips any secret-bearing lines.
+#[must_use]
+pub fn parse_agy_auth_status(exit_ok: bool, output: &str) -> AuthProviderSummary {
+    let (status, profile, ttl_label) = if exit_ok {
+        let parsed = output.lines().find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || contains_secret_marker(trimmed) {
+                return None;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            let prefix = "signed in as ";
+            let idx = low.find(prefix)?;
+            let mut rest = trimmed.get(idx + prefix.len()..)?.trim();
+            rest = rest.trim_end_matches('.');
+            if rest.ends_with(')') {
+                if let Some((head, _)) = rest.rsplit_once(" (") {
+                    rest = head.trim();
+                }
+            }
+            let account = rest.trim_end_matches('.').trim();
+            if account.is_empty() || contains_secret_marker(account) {
+                None
+            } else {
+                Some(account.to_owned())
+            }
+        });
+        (
+            AuthProviderStatus::Fresh,
+            parsed.unwrap_or_else(|| "signed in".to_owned()),
+            "cli",
+        )
+    } else {
+        let profile = if output.trim().eq_ignore_ascii_case("not installed") {
+            "not installed".to_owned()
+        } else {
+            "not signed in".to_owned()
+        };
+        (AuthProviderStatus::NeedsLogin, profile, "—")
+    };
+
+    AuthProviderSummary {
+        id: "gemini".to_owned(),
+        label: "Gemini (agy)".to_owned(),
+        description: "Gemini / Antigravity CLI OAuth".to_owned(),
+        tier: 2,
+        profiles: vec![profile.clone()],
+        profile,
+        status,
+        ttl_label: ttl_label.to_owned(),
+        enabled: true,
+    }
+}
+
+/// Pure parser for read-only `gh auth status` stdout+stderr output (`OwO-Workshop/owo-core-v2#108`).
+/// Completely ignores `Token:` lines so credentials never enter UI state.
+#[must_use]
+pub fn parse_gh_auth_status(exit_ok: bool, output: &str) -> AuthProviderSummary {
+    let (status, profile, profiles, ttl_label) = if exit_ok {
+        let mut parsed_accounts: Vec<String> = Vec::new();
+        let mut last_account: Option<String> = None;
+        let mut active_account: Option<String> = None;
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("token:")
+                || low.starts_with("- token")
+                || low.starts_with("token")
+                || contains_secret_marker(trimmed)
+            {
+                continue;
+            }
+            if let Some(idx) = low.find("logged in to ") {
+                let rest = trimmed
+                    .get(idx + "logged in to ".len()..)
+                    .unwrap_or_default();
+                let mut tokens = rest.split_whitespace();
+                let _host = tokens.next();
+                let keyword = tokens.next().map(str::to_ascii_lowercase);
+                if matches!(keyword.as_deref(), Some("account" | "as")) {
+                    if let Some(raw_user) = tokens.next() {
+                        let user = raw_user.trim_matches(|c: char| {
+                            matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '\'' | '"')
+                        });
+                        if !user.is_empty() && !contains_secret_marker(user) {
+                            let owned = user.to_owned();
+                            if !parsed_accounts.iter().any(|p| p == &owned) {
+                                parsed_accounts.push(owned.clone());
+                            }
+                            last_account = Some(owned);
+                        }
+                    }
+                }
+            } else if low.contains("active account:") && low.contains("true") {
+                if let Some(ref acct) = last_account {
+                    active_account = Some(acct.clone());
+                }
+            }
+        }
+
+        let active = active_account
+            .or_else(|| parsed_accounts.first().cloned())
+            .unwrap_or_else(|| "signed in".to_owned());
+        if parsed_accounts.is_empty() {
+            parsed_accounts.push(active.clone());
+        }
+        (AuthProviderStatus::Fresh, active, parsed_accounts, "cli")
+    } else {
+        let profile = if output.trim().eq_ignore_ascii_case("not installed") {
+            "not installed".to_owned()
+        } else {
+            "not signed in".to_owned()
+        };
+        (
+            AuthProviderStatus::NeedsLogin,
+            profile.clone(),
+            vec![profile],
+            "—",
+        )
+    };
+
+    AuthProviderSummary {
+        id: "github".to_owned(),
+        label: "GitHub (gh)".to_owned(),
+        description: "GitHub CLI authentication".to_owned(),
+        tier: 1,
+        profile,
+        profiles,
+        status,
+        ttl_label: ttl_label.to_owned(),
+        enabled: true,
+    }
+}
+
+/// Pure parser for read-only `tailscale status --json` output (`OwO-Workshop/owo-core-v2#108`).
+/// Reads only `BackendState`, `Self.HostName`, and `CurrentTailnet.Name`; never stores keys or `AuthURL`.
+#[must_use]
+pub fn parse_tailscale_auth_status(exit_ok: bool, stdout: &str) -> AuthProviderSummary {
+    let (status, profile, ttl_label) = if !exit_ok {
+        let profile = if stdout.trim().eq_ignore_ascii_case("not installed") {
+            "not installed".to_owned()
+        } else {
+            "not signed in".to_owned()
+        };
+        (AuthProviderStatus::NeedsLogin, profile, "—")
+    } else if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(stdout) {
+        let host = obj
+            .get("Self")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("HostName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !contains_secret_marker(s));
+        let tailnet = obj
+            .get("CurrentTailnet")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("Name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !contains_secret_marker(s));
+        let host_label = match (host, tailnet) {
+            (Some(h), Some(t)) => Some(format!("{h} · {t}")),
+            (Some(h), None) => Some(h.to_owned()),
+            (None, Some(t)) => Some(t.to_owned()),
+            (None, None) => None,
+        };
+        match obj
+            .get("BackendState")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("Running") => (
+                AuthProviderStatus::Fresh,
+                host_label.unwrap_or_else(|| "connected".to_owned()),
+                "cli",
+            ),
+            Some("Starting") => (
+                AuthProviderStatus::Expiring,
+                host_label.unwrap_or_else(|| "starting".to_owned()),
+                "—",
+            ),
+            Some("Stopped") => (AuthProviderStatus::NeedsLogin, "stopped".to_owned(), "—"),
+            _ => (
+                AuthProviderStatus::NeedsLogin,
+                "not signed in".to_owned(),
+                "—",
+            ),
+        }
+    } else {
+        (
+            AuthProviderStatus::NeedsLogin,
+            "unavailable".to_owned(),
+            "—",
+        )
+    };
+
+    AuthProviderSummary {
+        id: "tailscale".to_owned(),
+        label: "Tailscale".to_owned(),
+        description: "Tailscale mesh identity".to_owned(),
+        tier: 1,
+        profiles: vec![profile.clone()],
+        profile,
+        status,
+        ttl_label: ttl_label.to_owned(),
+        enabled: true,
+    }
+}
+
+/// Merges CLI-probed providers with `owo-authd` `auth.list` providers without duplicates.
+/// Matches canonical provider aliases (`gemini`/`agy`, `github`/`gh`, `tailscale`/`ts`) case-insensitively,
+/// letting `owo-authd` entries override matching CLI entries while keeping unmatched providers visible.
+#[must_use]
+pub fn merge_auth_providers(
+    cli_providers: &[AuthProviderSummary],
+    authd_providers: &[AuthProviderSummary],
+) -> Vec<AuthProviderSummary> {
+    let mut merged: Vec<AuthProviderSummary> =
+        Vec::with_capacity(cli_providers.len().saturating_add(authd_providers.len()));
+    let mut index_by_key: BTreeMap<String, usize> = BTreeMap::new();
+
+    for prov in cli_providers {
+        let key = canonical_auth_provider_key(&prov.id);
+        if let Some(&idx) = index_by_key.get(&key) {
+            if let Some(slot) = merged.get_mut(idx) {
+                *slot = prov.clone();
+            }
+        } else {
+            index_by_key.insert(key, merged.len());
+            merged.push(prov.clone());
+        }
+    }
+
+    for prov in authd_providers {
+        let key = canonical_auth_provider_key(&prov.id);
+        if let Some(&idx) = index_by_key.get(&key) {
+            if let Some(slot) = merged.get_mut(idx) {
+                *slot = prov.clone();
+            }
+        } else {
+            index_by_key.insert(key, merged.len());
+            merged.push(prov.clone());
+        }
+    }
+
+    merged
+}
+
+fn run_readonly_cli(program: &str, args: &[&str]) -> (bool, String, String) {
+    match Command::new(program).args(args).output() {
+        Ok(out) => (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Err(_) => (false, "not installed".to_owned(), String::new()),
+    }
+}
+
+fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        stdout.to_owned()
+    } else if stdout.is_empty() {
+        stderr.to_owned()
+    } else {
+        format!("{stdout}\n{stderr}")
+    }
+}
+
+/// Probes read-only CLI auth status for Gemini (`agy`), GitHub (`gh`), and Tailscale (`tailscale`).
+/// Intended for background thread execution inside [`LiveDataPoller`], never the UI thread.
+#[must_use]
+pub fn probe_cli_auth_providers() -> Vec<AuthProviderSummary> {
+    let (agy_ok, agy_out, agy_err) = run_readonly_cli("agy", &["login", "--status"]);
+    let gemini = parse_agy_auth_status(agy_ok, &combine_stdout_stderr(&agy_out, &agy_err));
+
+    let (gh_ok, gh_out, gh_err) = run_readonly_cli("gh", &["auth", "status"]);
+    let github = parse_gh_auth_status(gh_ok, &combine_stdout_stderr(&gh_out, &gh_err));
+
+    let (ts_ok, ts_out, _ts_err) = run_readonly_cli("tailscale", &["status", "--json"]);
+    let tailscale = parse_tailscale_auth_status(ts_ok, &ts_out);
+
+    vec![gemini, github, tailscale]
 }
 
 fn parse_auth_status(raw: &str) -> AuthProviderStatus {
@@ -1260,6 +1581,7 @@ fn run_live_data_loop(
     let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
     let mut last_metrics_at: Option<Instant> = None;
     let mut last_files_at: Option<Instant> = None;
+    let mut last_auth_at: Option<Instant> = None;
     let mut last_issues_at: Option<Instant> = None;
     let mut last_cwd: Option<PathBuf> = None;
 
@@ -1310,6 +1632,23 @@ fn run_live_data_loop(
                 break;
             }
             last_files_at = Some(Instant::now());
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let need_auth =
+            last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
+        if need_auth {
+            let providers = probe_cli_auth_providers();
+            if tx
+                .send(LiveDataUpdate::CliAuthProviders(providers))
+                .is_err()
+            {
+                break;
+            }
+            last_auth_at = Some(Instant::now());
         }
 
         if shutdown.load(Ordering::Acquire) {
