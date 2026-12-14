@@ -1009,11 +1009,14 @@ name = "owo-mux"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-authd",
  "owo-buddyd",
+ "owo-cli",
  "owo-ctl",
  "owo-hw-broker",
  "owo-packs",
  "owo-ptyd",
+ "owo-stats",
  "owod",
  "serde",
  "serde_json",
