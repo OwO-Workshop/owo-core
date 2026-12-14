@@ -1,4 +1,6 @@
-//! Tier 5. Real simulator, CLI and MCP routes, isolated owod, virtual hardware.
+//! Tier 5. Production entry points through isolated Control fixtures.
+#[path = "control_parity/presets.rs"]
+mod presets;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -101,14 +103,27 @@ fn invoke(entry: Entry, socket: &Path, attempts: &AtomicUsize) -> Result<Option<
             // retained display state and event count, not an RPC response body.
             Ok(None)
         }
+        _ => invoke_frontend(entry, socket, "hw", "inject", input),
+    }
+}
+
+fn invoke_frontend(
+    entry: Entry,
+    socket: &Path,
+    product: &str,
+    verb: &str,
+    input: Value,
+) -> Result<Option<Value>> {
+    match entry {
+        Entry::Simulator => Err("human action requires its product handler".into()),
         Entry::Cli => {
             let owo_cli::Route::ServiceCall {
                 service,
                 action,
                 args,
-            } = owo_cli::parse_route(&["hw", "inject", "--json", &input.to_string()])
+            } = owo_cli::parse_route(&[product, verb, "--json", &input.to_string()])
             else {
-                return Err("CLI no longer routes hw inject".into());
+                return Err(format!("CLI no longer routes {product} {verb}").into());
             };
             let args = parse_service_call_arguments(&service, &action, &args)?;
             let mut cli = RpcClient::connect(socket, LIMIT)?;
@@ -120,7 +135,7 @@ fn invoke(entry: Entry, socket: &Path, attempts: &AtomicUsize) -> Result<Option<
             ))
         }
         Entry::Mcp => {
-            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_hw_inject","arguments":input}});
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":format!("owo_{product}_{verb}"),"arguments":input}});
             let mut mcp = McpServer::new(RpcClient::connect(socket, LIMIT)?);
             let mut bytes = Vec::new();
             mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
@@ -300,7 +315,11 @@ fn compare_actions(declared: &BTreeSet<String>, compiled: &BTreeSet<String>) -> 
 // Frozen at the pre-gate commit. Editing inventory.json cannot extend this
 // exception. A case function must complete a real replay before returning Ok.
 type Case = (&'static str, fn() -> Result);
-const CASES: &[Case] = &[("hw.inject", hw_inject_k1_parity)];
+const CASES: &[Case] = &[
+    ("hw.inject", hw_inject_k1_parity),
+    ("ptyd.preset", presets::catalog),
+    ("ptyd.session_create", presets::launch),
+];
 
 fn require_case(name: &str) -> Result {
     if !CASES.iter().any(|(route, _)| *route == name) {

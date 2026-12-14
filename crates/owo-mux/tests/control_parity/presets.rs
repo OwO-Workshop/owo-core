@@ -1,0 +1,354 @@
+//! Session tile replay. Mux runs its normal bridge on all three paths so
+//! the independent view must observe external writes without echoing them.
+use super::{Entry, LIMIT, Result, RpcClient, invoke_frontend, until};
+use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_mux::{
+    audio_queue::MockAudioBackend,
+    clock::UptimeClock,
+    render_target::MetalOffscreenTarget,
+    runtime_bridge::{MuxRuntime, run_owod_mux_loop},
+};
+use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
+use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+type Runtime = MuxRuntime<MetalOffscreenTarget, UptimeClock, MockAudioBackend>;
+type Shared = Arc<Mutex<Runtime>>;
+
+fn click(id: &str) -> InjectBatchParams {
+    InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            },
+            InjectEvent::PointerClick {
+                x: 0.,
+                y: 0.,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(id.to_owned()),
+            },
+        ],
+        extra: Map::new(),
+    }
+}
+
+fn state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
+    let params = serde_json::from_value(json!({"service_id":"ptyd","key":"overview"}))?;
+    let reply = observer.call_raw("state.get", params)?;
+    let payload = &reply["entries"][0]["payload"];
+    Ok(json!([payload["session_count"], payload["live_pty_count"]]))
+}
+
+fn observed(mux: &Shared) -> Result<Value> {
+    Ok(serde_json::to_value(
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .shell()
+            .custom_session_presets(),
+    )?)
+}
+
+// First call resolves the seed session. The next real owner dispatch times
+// out before committing. A retry would increment attempts again.
+struct TimedOutWorkspace {
+    root: std::path::PathBuf,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl owo_ptyd::WorkspaceResolver for TimedOutWorkspace {
+    fn resolve_workspace_uri(
+        &self,
+        _: &owo_ptyd::WorkspaceUri,
+    ) -> std::result::Result<std::path::PathBuf, owo_ptyd::PtydError> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(self.root.clone());
+        }
+        Err(owo_ptyd::PtydError::Ctl(owo_ctl::CtlError::Timeout(
+            "workspace unavailable".into(),
+        )))
+    }
+}
+
+fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Value> {
+    let socket = root.join("owod.sock");
+    let data = root.join("ptyd");
+    fs::create_dir(&data)?;
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let resolver = Arc::new(TimedOutWorkspace {
+        root: root.to_owned(),
+        attempts: 0.into(),
+    });
+    let mut service = PtydService::open(PtydConfig::in_dir(&data))?;
+    let cwd = if timeout {
+        service.set_workspace_resolver(resolver.clone());
+        Path::new("local:timeout")
+    } else {
+        root
+    };
+    let mut daemon = PtydDaemon::start(socket.clone(), service)?;
+    until(|| Ok(daemon.is_connected()))?;
+    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    observer.dispatch_dynamic(
+        "ptyd",
+        "session_create",
+        serde_json::from_value(json!({
+            "title":"Base","session_id":"local-1","program":"/bin/cat","cwd":cwd
+        }))?,
+        None,
+    )?;
+    until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
+    let mut preset = json!({"id":"check","name":"Check","agent_kind":"shell","workspace_mode":"current","command":"/bin/sh","args":["-c","printf '%s\\n' \"$1\" >> marker; exec /bin/cat","demo","two words"]});
+    if launch {
+        observer.dispatch_dynamic(
+            "ptyd",
+            "preset",
+            serde_json::from_value(json!({"op":"upsert","preset":preset}))?,
+            None,
+        )?;
+        until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
+    }
+    let mux = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(cwd.to_owned()),
+        )?
+        .with_owo_home(root.to_owned()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let signal = stop.clone();
+        let sock = socket.clone();
+        let runtime = mux.clone();
+        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
+    };
+    let result = (|| -> Result<Value> {
+        until(|| {
+            Ok(mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .shell()
+                .terminal()
+                .is_attached())
+        })?;
+        observer.call_raw(
+            "events.subscribe",
+            serde_json::from_value(json!({"topics":["ptyd.session.changed"]}))?,
+        )?;
+        let frontend = |verb: &str, args: Value| -> Result<Value> {
+            invoke_frontend(entry, &socket, "ptyd", verb, args)?
+                .ok_or_else(|| "missing frontend reply".into())
+        };
+        let mut outcomes = Vec::new();
+        if launch {
+            until(|| Ok(observed(&mux)? == json!([preset])))?;
+            if matches!(entry, Entry::Simulator) {
+                mux.lock()
+                    .map_err(|_| "mux lock")?
+                    .inject(&click("session_picker_custom_check"))?;
+            } else {
+                let reply = frontend(
+                    "session_create",
+                    json!({"preset_id":"check","title":"Check","cwd":cwd}),
+                )?;
+                if timeout {
+                    assert!(
+                        reply.as_str().is_some_and(|s| s.contains("TIMEOUT")),
+                        "{reply}"
+                    );
+                } else {
+                    assert_eq!(reply["session"]["title"], "Check", "{reply}");
+                }
+            }
+            if timeout {
+                until(|| Ok(resolver.attempts.load(Ordering::SeqCst) >= 2))?;
+            } else {
+                until(|| {
+                    Ok(state(&mut observer)? == json!([2, 2]) && root.join("marker").exists())
+                })?;
+            }
+        } else {
+            for name in ["Check", "Renamed"] {
+                preset["name"] = json!(name);
+                if matches!(entry, Entry::Simulator) {
+                    mux.lock()
+                        .map_err(|_| "mux lock")?
+                        .shell_mut()
+                        .upsert_custom_session_preset(
+                            serde_json::from_value(preset.clone())?,
+                            false,
+                            1000,
+                        )?;
+                } else {
+                    let saved = frontend("preset", json!({"op":"upsert","preset":preset}))?;
+                    assert_eq!(saved["presets"], json!([preset]), "{saved}");
+                }
+                until(|| {
+                    let listed = observer.dispatch_dynamic(
+                        "ptyd",
+                        "preset",
+                        serde_json::from_value(json!({"op":"list"}))?,
+                        None,
+                    )?;
+                    Ok(
+                        listed["presets"] == json!([preset])
+                            && observed(&mux)? == listed["presets"],
+                    )
+                })?;
+                let items = observed(&mux)?;
+                if !matches!(entry, Entry::Simulator) {
+                    assert_eq!(frontend("preset", json!({"op":"list"}))?["presets"], items);
+                    assert_eq!(
+                        frontend("preset", json!({"op":"get","id":"check"}))?["preset"],
+                        items[0]
+                    );
+                }
+                outcomes.push(items);
+            }
+            let mut bad = preset.clone();
+            bad["command"] = json!("");
+            if matches!(entry, Entry::Simulator) {
+                assert!(
+                    mux.lock()
+                        .map_err(|_| "mux lock")?
+                        .shell_mut()
+                        .upsert_custom_session_preset(serde_json::from_value(bad)?, false, 1001)
+                        .is_err()
+                );
+            } else {
+                let rejected = frontend("preset", json!({"op":"upsert","preset":bad}))?;
+                assert!(
+                    rejected
+                        .as_str()
+                        .is_some_and(|s| s.contains("command must")),
+                    "{rejected}"
+                );
+            }
+            assert_eq!(observed(&mux)?, json!([preset]));
+            if matches!(entry, Entry::Simulator) {
+                mux.lock()
+                    .map_err(|_| "mux lock")?
+                    .inject(&click("session_picker_custom_del_check"))?;
+            } else {
+                assert_eq!(
+                    frontend("preset", json!({"op":"remove","id":"check"}))?["presets"],
+                    json!([])
+                );
+            }
+            until(|| {
+                Ok(observed(&mux)? == json!([])
+                    && fs::read_to_string(data.join("session-presets.json"))? == "[]")
+            })?;
+        }
+        // Observe past the bridge's two-second bootstrap retry window after a timeout.
+        thread::sleep(Duration::from_millis(if timeout { 2500 } else { 150 }));
+        let counts = state(&mut observer)?;
+        let events = observer
+            .drain_notifications()
+            .iter()
+            .filter(|m| m.as_str() == "event.emit")
+            .count();
+        let marker = match fs::read_to_string(root.join("marker")) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        assert_eq!(
+            resolver.attempts.load(Ordering::SeqCst),
+            if timeout { 2 } else { 0 }
+        );
+        let launched = launch && !timeout;
+        assert_eq!(
+            events,
+            if timeout {
+                0
+            } else if launch {
+                1
+            } else {
+                3
+            }
+        );
+        assert_eq!(marker, if launched { "two words\n" } else { "" });
+        assert_eq!(
+            counts,
+            if launched {
+                json!([2, 2])
+            } else {
+                json!([1, 1])
+            }
+        );
+        Ok(
+            json!({"timeout":timeout,"outcomes":outcomes,"state":counts,"events":events,"marker":marker,"catalog":observed(&mux)?}),
+        )
+    })();
+    stop.store(true, Ordering::SeqCst);
+    worker
+        .join()
+        .map_err(|_| "Mux worker panic")?
+        .map_err(|e| e.to_string())?;
+    daemon.stop();
+    result
+}
+
+fn replay(launch: bool, timeout: bool) -> Result {
+    let mut baseline = None;
+    let action = if launch {
+        "ptyd.session_create"
+    } else {
+        "ptyd.preset"
+    };
+    for (entry, label) in [
+        (Entry::Simulator, "Mux"),
+        (Entry::Cli, "CLI"),
+        (Entry::Mcp, "MCP"),
+    ] {
+        let scenario = if timeout {
+            "timeout"
+        } else if launch {
+            "launch"
+        } else {
+            "catalog"
+        };
+        let root =
+            std::env::temp_dir().join(format!("t5p-{scenario}-{}-{label}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = exercise(entry, &root, launch, timeout);
+        fs::remove_dir_all(&root)?;
+        let trace = result?;
+        println!("{}", json!({"action":action,"entry":label,"trace":trace}));
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &trace)
+        } else {
+            baseline = Some(trace.clone())
+        }
+        let mut duplicate = trace.clone();
+        duplicate["events"] = json!(99);
+        assert_ne!(Some(duplicate), baseline);
+    }
+    println!(
+        "{}",
+        json!({"action":action,"case":if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
+    );
+    Ok(())
+}
+pub(super) fn catalog() -> Result {
+    replay(false, false)
+}
+pub(super) fn launch() -> Result {
+    replay(true, false)?;
+    replay(true, true)
+}
