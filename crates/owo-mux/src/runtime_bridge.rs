@@ -3,12 +3,17 @@
 //! `log.subscribe` over `owod.sock` (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::ffi::OsStr;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
@@ -47,9 +52,9 @@ use crate::render_target::{
 };
 use crate::right_panel::ArtifactEntry;
 use crate::shell::{
-    load_buddy_sprite_sheet, AuthShellAction, BoringShell, LivePluginSlot, LiveRemoteHostSlot,
-    MuxSlotId, PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome,
-    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, AuthShellAction, BoringShell, HelperAgentRequest, HelperAgentResponse,
+    LivePluginSlot, LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
+    RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -64,6 +69,361 @@ pub const MUX_SERVICE_ID: &str = "mux";
 
 /// Quiet PTY duration before a live session transitions from `Running` (`working`) to `Idle`.
 pub const PTY_IDLE_TIMEOUT_MS: u64 = 4_000;
+
+/// Default bounded wall-clock timeout for one Master OwO Helper local agent CLI turn.
+pub const DEFAULT_HELPER_AGENT_TIMEOUT: Duration = Duration::from_secs(90);
+
+const MAX_HELPER_AGENT_OUTPUT_BYTES: u64 = 64 * 1024;
+const HELPER_AGENT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Supported local agent CLI backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperAgentKind {
+    Agy,
+    Claude,
+    Codex,
+}
+
+impl HelperAgentKind {
+    /// Canonical executable name searched in `PATH`.
+    #[must_use]
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// Short uppercase badge shown in the Master OwO Helper header (`BRAIN: <label>`).
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Agy => "AGY",
+            Self::Claude => "CLAUDE",
+            Self::Codex => "CODEX",
+        }
+    }
+}
+
+/// Configured `helper.agent` setting from `owod` global config (`auto | agy | claude | codex | off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperAgentPreference {
+    #[default]
+    Auto,
+    Force(HelperAgentKind),
+    Off,
+}
+
+impl HelperAgentPreference {
+    /// Parses a `helper.agent` string case-insensitively, defaulting unknown values to `Auto`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agy" | "gemini" => Self::Force(HelperAgentKind::Agy),
+            "claude" => Self::Force(HelperAgentKind::Claude),
+            "codex" => Self::Force(HelperAgentKind::Codex),
+            "off" | "none" | "disabled" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Formats a [`HelperAgentRequest`] with a concise OwO workspace context prefix so the local agent
+/// can answer workspace questions and invoke `owo` CLI commands safely.
+#[must_use]
+pub fn format_helper_agent_prompt(req: &HelperAgentRequest) -> String {
+    format!(
+        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo config set <key> <value>`, `owo pty list`, `owo auth list`) to inspect or update OwO state when requested.\n\n[User Request]\n{}",
+        req.workspace_summary, req.prompt
+    )
+}
+
+/// Builds the exact non-interactive CLI `(program, argv)` for a [`HelperAgentKind`].
+#[must_use]
+pub fn build_helper_agent_argv(
+    kind: HelperAgentKind,
+    prompt_with_context: &str,
+    conversation_id: Option<&str>,
+    timeout: Duration,
+) -> (&'static str, Vec<String>) {
+    match kind {
+        HelperAgentKind::Agy => {
+            let timeout_secs = timeout.as_secs().max(1);
+            let mut args = vec![
+                "--print".to_owned(),
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                "--effort".to_owned(),
+                "low".to_owned(),
+                "--print-timeout".to_owned(),
+                format!("{timeout_secs}s"),
+            ];
+            if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push("--conversation".to_owned());
+                args.push(cid.to_owned());
+            }
+            args.push(prompt_with_context.to_owned());
+            (kind.program(), args)
+        }
+        HelperAgentKind::Claude => (
+            kind.program(),
+            vec![
+                "-p".to_owned(),
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                prompt_with_context.to_owned(),
+            ],
+        ),
+        HelperAgentKind::Codex => (
+            kind.program(),
+            vec!["exec".to_owned(), prompt_with_context.to_owned()],
+        ),
+    }
+}
+
+/// Searches `path_var` for an executable file named `program` without spawning a subprocess.
+#[must_use]
+pub fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let paths = path_var?;
+    for dir in std::env::split_paths(paths) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves the highest-priority installed local agent CLI (`agy` -> `claude` -> `codex`)
+/// for `preference` using `path_var`.
+#[must_use]
+pub fn detect_helper_agent_in_path(
+    preference: HelperAgentPreference,
+    path_var: Option<&OsStr>,
+) -> Option<(HelperAgentKind, PathBuf)> {
+    match preference {
+        HelperAgentPreference::Off => None,
+        HelperAgentPreference::Force(kind) => {
+            find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))
+        }
+        HelperAgentPreference::Auto => [
+            HelperAgentKind::Agy,
+            HelperAgentKind::Claude,
+            HelperAgentKind::Codex,
+        ]
+        .into_iter()
+        .find_map(|kind| find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))),
+    }
+}
+
+/// Injectable execution seam for Master OwO Helper's local agent backend (`OwO-Workshop/owo-core-v2#189`).
+pub trait HelperAgentRunner: Send + Sync + 'static {
+    /// Resolves which local agent backend is currently available under `preference`.
+    fn resolve_agent(&self, preference: HelperAgentPreference) -> Option<HelperAgentKind>;
+
+    /// Executes a single Helper request synchronously (always invoked off the UI thread).
+    fn run(
+        &self,
+        req: &HelperAgentRequest,
+        preference: HelperAgentPreference,
+        timeout: Duration,
+    ) -> Result<(HelperAgentKind, String), String>;
+}
+
+/// Production local CLI agent runner (`agy` / `claude` / `codex`) with bounded output and timeout.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalCliHelperAgentRunner;
+
+fn read_bounded_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe
+            .by_ref()
+            .take(MAX_HELPER_AGENT_OUTPUT_BYTES)
+            .read_to_end(&mut buf);
+        let _ = io::copy(&mut pipe, &mut io::sink());
+        buf
+    })
+}
+
+fn run_cli_subprocess(
+    program_path: &Path,
+    program_label: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new(program_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cwd.is_dir() {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to launch {program_label}: {err}"))?;
+    let stdout_handle = child.stdout.take().map(read_bounded_pipe);
+    let stderr_handle = child.stderr.take().map(read_bounded_pipe);
+
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "{program_label} timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                thread::sleep(HELPER_AGENT_WAIT_POLL_INTERVAL);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on {program_label}: {err}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+
+    if !status.success() {
+        let code = status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        let detail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no error output");
+        return Err(format!("{program_label} exited ({code}): {detail}"));
+    }
+
+    if stdout.is_empty() {
+        return Err(format!("{program_label} returned an empty reply"));
+    }
+    Ok(stdout)
+}
+
+impl HelperAgentRunner for LocalCliHelperAgentRunner {
+    fn resolve_agent(&self, preference: HelperAgentPreference) -> Option<HelperAgentKind> {
+        let path_var = std::env::var_os("PATH");
+        detect_helper_agent_in_path(preference, path_var.as_deref()).map(|(kind, _)| kind)
+    }
+
+    fn run(
+        &self,
+        req: &HelperAgentRequest,
+        preference: HelperAgentPreference,
+        timeout: Duration,
+    ) -> Result<(HelperAgentKind, String), String> {
+        let path_var = std::env::var_os("PATH");
+        let Some((kind, bin_path)) = detect_helper_agent_in_path(preference, path_var.as_deref())
+        else {
+            return Err(match preference {
+                HelperAgentPreference::Off => {
+                    "Helper agent disabled (helper.agent = off)".to_owned()
+                }
+                HelperAgentPreference::Force(kind) => format!(
+                    "Configured helper.agent '{}' not found in PATH",
+                    kind.program()
+                ),
+                HelperAgentPreference::Auto => {
+                    "No local agent CLI found in PATH (install agy, claude, or codex)".to_owned()
+                }
+            });
+        };
+        let prompt_with_context = format_helper_agent_prompt(req);
+        let (prog_label, args) = build_helper_agent_argv(kind, &prompt_with_context, None, timeout);
+        let reply = run_cli_subprocess(&bin_path, prog_label, &args, &req.cwd, timeout)?;
+        Ok((kind, reply))
+    }
+}
+
+struct HelperAgentJob {
+    request: HelperAgentRequest,
+    preference: HelperAgentPreference,
+    timeout: Duration,
+    runner: Arc<dyn HelperAgentRunner>,
+}
+
+struct HelperAgentWorker {
+    tx: mpsc::Sender<HelperAgentJob>,
+    rx: mpsc::Receiver<HelperAgentResponse>,
+}
+
+impl HelperAgentWorker {
+    fn spawn() -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<HelperAgentJob>();
+        let (res_tx, res_rx) = mpsc::channel::<HelperAgentResponse>();
+        let _ = thread::Builder::new()
+            .name("owo-mux-helper-agent".to_owned())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let outcome = job.runner.run(&job.request, job.preference, job.timeout);
+                    let response = match outcome {
+                        Ok((kind, text)) => HelperAgentResponse {
+                            request_id: job.request.request_id,
+                            agent_label: Some(kind.program().to_owned()),
+                            reply: Ok(text),
+                        },
+                        Err(err) => HelperAgentResponse {
+                            request_id: job.request.request_id,
+                            agent_label: None,
+                            reply: Err(err),
+                        },
+                    };
+                    if res_tx.send(response).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            tx: job_tx,
+            rx: res_rx,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionPtyActivity {
@@ -611,6 +971,10 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
     ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
     config_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
+    helper_agent_runner: Arc<dyn HelperAgentRunner>,
+    helper_agent_pref: HelperAgentPreference,
+    helper_agent_timeout: Duration,
+    helper_agent_worker: Option<HelperAgentWorker>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -694,7 +1058,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
 
-        Ok(Self {
+        let mut runtime = Self {
             clock: shared_clock,
             shell,
             bridge,
@@ -727,7 +1091,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             discovered_service_plugins: BTreeMap::new(),
             ptyd_remote_hosts: BTreeMap::new(),
             config_remote_hosts: BTreeMap::new(),
-        })
+            helper_agent_runner: Arc::new(LocalCliHelperAgentRunner),
+            helper_agent_pref: HelperAgentPreference::Auto,
+            helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
+            helper_agent_worker: None,
+        };
+        runtime.sync_helper_agent_badge();
+        Ok(runtime)
     }
 
     #[must_use]
@@ -1301,11 +1671,104 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    /// Injects a custom [`HelperAgentRunner`] (for deterministic tests without calling real LLMs).
+    pub fn set_helper_agent_runner(&mut self, runner: Arc<dyn HelperAgentRunner>) {
+        self.helper_agent_runner = runner;
+        self.helper_agent_worker = None;
+        self.sync_helper_agent_badge();
+    }
+
+    /// Overrides the bounded wall-clock timeout used by the background Helper agent worker.
+    pub fn set_helper_agent_timeout(&mut self, timeout: Duration) {
+        self.helper_agent_timeout = timeout.max(Duration::from_secs(1));
+    }
+
+    /// Returns the currently active `helper.agent` backend selection policy.
+    #[must_use]
+    pub const fn helper_agent_preference(&self) -> HelperAgentPreference {
+        self.helper_agent_pref
+    }
+
+    fn sync_helper_agent_badge(&mut self) {
+        let badge = if self.shell.is_live_workspace() {
+            self.helper_agent_runner
+                .resolve_agent(self.helper_agent_pref)
+                .map(HelperAgentKind::badge_label)
+        } else {
+            None
+        };
+        self.shell.set_helper_agent_badge(badge);
+    }
+
+    fn dispatch_pending_helper_requests(&mut self) {
+        let pending = self.shell.take_helper_agent_requests();
+        if pending.is_empty() {
+            return;
+        }
+        let pref = self.helper_agent_pref;
+        let timeout = self.helper_agent_timeout;
+        for request in pending {
+            let job = HelperAgentJob {
+                request: request.clone(),
+                preference: pref,
+                timeout,
+                runner: Arc::clone(&self.helper_agent_runner),
+            };
+            let worker = self
+                .helper_agent_worker
+                .get_or_insert_with(HelperAgentWorker::spawn);
+            if worker.tx.send(job).is_err() {
+                // Respawn once if a previous worker thread exited cleanly; otherwise fail closed.
+                let fresh = HelperAgentWorker::spawn();
+                let retry_job = HelperAgentJob {
+                    request: request.clone(),
+                    preference: pref,
+                    timeout,
+                    runner: Arc::clone(&self.helper_agent_runner),
+                };
+                if fresh.tx.send(retry_job).is_err() {
+                    let _ = self.shell.apply_helper_agent_response(HelperAgentResponse {
+                        request_id: request.request_id,
+                        agent_label: None,
+                        reply: Err("Helper agent background worker unavailable".to_owned()),
+                    });
+                } else {
+                    self.helper_agent_worker = Some(fresh);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking drain of queued Helper agent requests and completed background replies.
+    /// Returns `true` when any Helper transcript or state change requires immediate repaint.
+    pub fn poll_helper_agent(&mut self) -> bool {
+        self.dispatch_pending_helper_requests();
+        let mut responses = Vec::new();
+        if let Some(ref worker) = self.helper_agent_worker {
+            while let Ok(resp) = worker.rx.try_recv() {
+                responses.push(resp);
+            }
+        }
+        let mut changed = false;
+        for resp in responses {
+            let succeeded = resp.reply.is_ok();
+            if self.shell.apply_helper_agent_response(resp) {
+                changed = true;
+                if succeeded {
+                    self.pending_owod_refresh = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Non-blocking drain of background [`LiveDataPoller`] updates into shell state.
-    /// Returns `true` if any metric, file list, issue list, or live session status changed.
+    /// Returns `true` if any metric, file list, issue list, Helper reply, or live session status changed.
     pub fn poll_live_data(&mut self) -> bool {
+        let helper_changed = self.poll_helper_agent();
         let status_changed = self.sync_live_session_statuses(0)
-            | std::mem::take(&mut self.pending_session_status_dirty);
+            | std::mem::take(&mut self.pending_session_status_dirty)
+            | helper_changed;
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
         let updates = if let Some(ref poller) = self.live_poller {
             poller.set_active_cwd(active_cwd);
@@ -1930,11 +2393,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.sync_live_remote_hosts();
         }
 
+        if let Some(agent_raw) = cfg.get("helper.agent").and_then(Value::as_str) {
+            self.helper_agent_pref = HelperAgentPreference::parse(agent_raw);
+        }
+
         let _ = self
             .shell
             .settings_mut()
             .sync_from_config_map(cfg, config_rev);
 
+        self.sync_helper_agent_badge();
         self.sync_skin_from_shell();
         self.host.set_display(
             self.skin.active_id(),
@@ -2145,6 +2613,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(req) = self.shell.take_refresh_request() {
             self.handle_shell_refresh_request(req);
         }
+        self.dispatch_pending_helper_requests();
         Ok(outcome)
     }
 
@@ -2170,6 +2639,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(req) = self.shell.take_refresh_request() {
             self.handle_shell_refresh_request(req);
         }
+        self.dispatch_pending_helper_requests();
         Ok(outcome)
     }
 
@@ -4799,6 +5269,121 @@ mod tests {
             sync.pending_entries.get("display.reduce_motion"),
             Some(&json!(true))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_189_helper_agent_preference_and_path_priority(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            HelperAgentPreference::parse("auto"),
+            HelperAgentPreference::Auto
+        );
+        assert_eq!(
+            HelperAgentPreference::parse("AGY"),
+            HelperAgentPreference::Force(HelperAgentKind::Agy)
+        );
+        assert_eq!(
+            HelperAgentPreference::parse("claude"),
+            HelperAgentPreference::Force(HelperAgentKind::Claude)
+        );
+        assert_eq!(
+            HelperAgentPreference::parse("codex"),
+            HelperAgentPreference::Force(HelperAgentKind::Codex)
+        );
+        assert_eq!(
+            HelperAgentPreference::parse("off"),
+            HelperAgentPreference::Off
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("owo_mux_189_path_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let write_bin = |name: &str, exec: bool| -> Result<PathBuf, Box<dyn std::error::Error>> {
+            let p = dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho ok\n")?;
+            #[cfg(unix)]
+            {
+                let mode = if exec { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(p)
+        };
+
+        let path_os = dir.as_os_str();
+        // Empty dir -> None.
+        assert!(detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(path_os)).is_none());
+
+        // Non-executable file named `agy` is ignored; executable `codex` is picked.
+        let _ = write_bin("agy", false)?;
+        let codex_p = write_bin("codex", true)?;
+        assert_eq!(
+            detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(path_os)),
+            Some((HelperAgentKind::Codex, codex_p))
+        );
+
+        // Adding executable `claude` takes priority over `codex`.
+        let claude_p = write_bin("claude", true)?;
+        assert_eq!(
+            detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(path_os)),
+            Some((HelperAgentKind::Claude, claude_p.clone()))
+        );
+
+        // Making `agy` executable puts it first in `Auto`, while `Force(Claude)` still selects `claude`.
+        let agy_p = write_bin("agy", true)?;
+        assert_eq!(
+            detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(path_os)),
+            Some((HelperAgentKind::Agy, agy_p))
+        );
+        assert_eq!(
+            detect_helper_agent_in_path(
+                HelperAgentPreference::Force(HelperAgentKind::Claude),
+                Some(path_os)
+            ),
+            Some((HelperAgentKind::Claude, claude_p))
+        );
+        assert!(detect_helper_agent_in_path(HelperAgentPreference::Off, Some(path_os)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_189_cli_subprocess_handles_reply_error_and_timeout(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("owo_mux_189_subproc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let ok_script = dir.join("fake_ok");
+        std::fs::write(&ok_script, "#!/bin/sh\necho \"hello from fake agent\"\n")?;
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))?;
+        let reply = run_cli_subprocess(&ok_script, "agy", &[], &dir, Duration::from_secs(5))?;
+        assert_eq!(reply, "hello from fake agent");
+
+        let err_script = dir.join("fake_err");
+        std::fs::write(&err_script, "#!/bin/sh\necho \"boom detail\" >&2\nexit 2\n")?;
+        std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755))?;
+        let err = run_cli_subprocess(&err_script, "claude", &[], &dir, Duration::from_secs(5))
+            .err()
+            .ok_or("expected non-zero exit error")?;
+        assert!(err.contains("exited (2)"));
+        assert!(err.contains("boom detail"));
+
+        let slow_script = dir.join("fake_slow");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n")?;
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755))?;
+        let timeout_err =
+            run_cli_subprocess(&slow_script, "codex", &[], &dir, Duration::from_secs(1))
+                .err()
+                .ok_or("expected timeout error")?;
+        assert!(timeout_err.contains("timed out after 1s"));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
