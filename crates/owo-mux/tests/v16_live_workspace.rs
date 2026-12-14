@@ -198,7 +198,17 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     assert!(mon_text.contains("0 / 7 ONLINE"));
     assert!(mon_text.contains("offline"));
     assert!(mon_text.contains("None mounted"));
-    assert!(mon_text.contains("No active agent telemetry"));
+    assert!(
+        !mon_scene.quads.iter().any(|q| q.id == "monitor_pace_sec"),
+        "live monitor without agent telemetry must omit monitor_pace_sec completely"
+    );
+    assert!(
+        !mon_scene
+            .texts
+            .iter()
+            .any(|t| t.id.starts_with("monitor_pace")),
+        "live monitor without agent telemetry must emit zero monitor_pace texts"
+    );
 
     // 6. Wire Inspector (Cmd+M x2): starts empty, zero synthetic frames, real detached PTY strip.
     let _ = shell.monitor_wire_mut().on_cmd_m(true);
@@ -4076,7 +4086,11 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
     let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
     let (init_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(!init_scene.texts.iter().any(|t| t.id == "telemetry_label_ctx"));
-    assert!(all_scene_text(&init_scene).contains("No active agent telemetry"));
+    assert!(!init_scene.quads.iter().any(|q| q.id == "monitor_pace_sec"));
+    assert!(!init_scene
+        .texts
+        .iter()
+        .any(|t| t.id.starts_with("monitor_pace")));
     rt.shell_mut().monitor_wire_mut().close();
 
     // 2. Neutral agy output + 5s..8s silent pause MUST NOT flicker to Idle (12s sustained window).
@@ -4204,8 +4218,15 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
         "plain shell session without context telemetry must omit CTX from bottom strip"
     );
     assert!(
-        all_scene_text(&shell_scene).contains("No active agent telemetry"),
-        "System Monitor must omit agent telemetry on plain shell session"
+        !shell_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "monitor_pace_sec")
+            && !shell_scene
+                .texts
+                .iter()
+                .any(|t| t.id.starts_with("monitor_pace")),
+        "System Monitor must omit monitor_pace_sec completely on plain shell session"
     );
     rt.shell_mut().monitor_wire_mut().close();
 

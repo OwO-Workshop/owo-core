@@ -22,6 +22,9 @@ use crate::{DisplayMode, MonitorOverlay};
 /// Maximum retained wire frames in the viewer's bounded replay ring.
 pub const MAX_WIRE_FRAMES: usize = 256;
 
+/// Maximum rows rendered in the Wire Inspector frame table viewport at once.
+pub const WIRE_TABLE_VISIBLE_ROWS: usize = 6;
+
 /// Single daemon health entry displayed in the `Cmd+M` System Monitor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DaemonHealthRow {
@@ -303,6 +306,7 @@ pub struct MonitorWireState {
     next_seq: u64,
     wire_filter: String,
     wire_paused: bool,
+    wire_scroll_offset: usize,
     selected_seq: Option<u64>,
     replay_seq: Option<u64>,
     live_mode: bool,
@@ -328,6 +332,7 @@ impl MonitorWireState {
             next_seq: 101,
             wire_filter: String::new(),
             wire_paused: false,
+            wire_scroll_offset: 0,
             selected_seq: None,
             replay_seq: None,
             live_mode: false,
@@ -423,6 +428,7 @@ impl MonitorWireState {
             next_seq: 1,
             wire_filter: String::new(),
             wire_paused: false,
+            wire_scroll_offset: 0,
             selected_seq: None,
             replay_seq: None,
             live_mode: true,
@@ -497,10 +503,41 @@ impl MonitorWireState {
 
     pub fn set_wire_filter(&mut self, query: impl Into<String>) {
         self.wire_filter = query.into();
+        self.wire_scroll_offset = self
+            .wire_scroll_offset
+            .min(self.max_wire_scroll_offset());
     }
 
     pub fn pop_wire_filter_char(&mut self) {
         self.wire_filter.pop();
+        self.wire_scroll_offset = self
+            .wire_scroll_offset
+            .min(self.max_wire_scroll_offset());
+    }
+
+    /// Current top-row scroll offset into the newest-first Wire Inspector frame table.
+    #[must_use]
+    pub const fn wire_scroll_offset(&self) -> usize {
+        self.wire_scroll_offset
+    }
+
+    /// Maximum valid scroll offset for the current filtered frame list.
+    #[must_use]
+    pub fn max_wire_scroll_offset(&self) -> usize {
+        self.filtered_frames()
+            .len()
+            .saturating_sub(WIRE_TABLE_VISIBLE_ROWS)
+    }
+
+    /// Scrolls the Wire Inspector frame table by `delta` rows (`+` toward older frames, `-`
+    /// toward newest), clamping cleanly to `0..=max_wire_scroll_offset()`.
+    pub fn scroll_wire_frames_by(&mut self, delta: isize) -> usize {
+        let max_off = self.max_wire_scroll_offset();
+        let next = (self.wire_scroll_offset as isize)
+            .saturating_add(delta)
+            .clamp(0, max_off as isize) as usize;
+        self.wire_scroll_offset = next;
+        next
     }
 
     #[must_use]
@@ -539,6 +576,7 @@ impl MonitorWireState {
 
     pub fn close(&mut self) {
         self.mode = MonitorOverlay::Closed;
+        self.wire_scroll_offset = 0;
     }
 
     /// Flips intra-menu between `System Monitor` and `Control Plane Wire` when either is open.
@@ -685,10 +723,19 @@ impl MonitorWireState {
     pub fn replay_summary(&self) -> ReplaySummary {
         let max_seq = self.wire_frames.last().map_or(0, |f| f.seq);
         let cutoff = self.replay_seq.unwrap_or(max_seq).min(max_seq);
+        let mut init = ReplaySummary::default();
+        if self.live_mode {
+            init.active_session = self
+                .active_pty_session
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—")
+                .to_owned();
+        }
         self.wire_frames
             .iter()
             .filter(|f| f.seq <= cutoff)
-            .fold(ReplaySummary::default(), replay_step)
+            .fold(init, replay_step)
     }
 
     pub fn scrub_prev(&mut self) {
@@ -1289,46 +1336,7 @@ impl MonitorWireState {
     ) -> f64 {
         let t = &sink.theme.tokens;
         if !self.snapshot.has_agent_telemetry {
-            let empty_h = 46.0;
-            if cy + empty_h > max_y {
-                return cy;
-            }
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    "monitor_pace_sec",
-                    "decoration",
-                    bx,
-                    cy,
-                    bw,
-                    empty_h,
-                    t.panel_2,
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_MODAL),
-            );
-            let content_y = append_modal_section_header(
-                sink,
-                "monitor_pace",
-                bx + 10.0,
-                cy + 7.0,
-                (bw - 20.0).max(24.0),
-                "AGENT CONTEXT & PACE",
-                "NONE",
-            );
-            sink.scene.push_text(SceneText {
-                id: "monitor_pace_empty".into(),
-                x: bx + 10.0,
-                y: content_y,
-                width: (bw - 20.0).max(24.0),
-                height: 14.0,
-                text: "No active agent telemetry (omitted per Pillar 6)".into(),
-                font_size: 9.0,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
-            return cy + empty_h + 10.0;
+            return cy;
         }
         let pace_h = 84.0;
         if cy + pace_h > max_y {
@@ -1855,7 +1863,14 @@ impl MonitorWireState {
             return cy + list_h + 7.0;
         }
         let strip_bg = wire_row_strip_bg(sink.theme);
-        for frame in filtered.iter().rev().take(6) {
+        let max_offset = filtered.len().saturating_sub(WIRE_TABLE_VISIBLE_ROWS);
+        let offset = self.wire_scroll_offset.min(max_offset);
+        for frame in filtered
+            .iter()
+            .rev()
+            .skip(offset)
+            .take(WIRE_TABLE_VISIBLE_ROWS)
+        {
             if row_y + 20.0 > cy + list_h - 4.0 {
                 break;
             }
@@ -2500,7 +2515,9 @@ impl MonitorWireState {
                 let frames = self.filtered_frames();
                 let mut row_y = y + 74.0;
                 let max_list_y = (y + h - 120.0).max(row_y + 24.0);
-                for frame in frames.iter().rev().take(12) {
+                let max_offset = frames.len().saturating_sub(WIRE_TABLE_VISIBLE_ROWS);
+                let offset = self.wire_scroll_offset.min(max_offset);
+                for frame in frames.iter().rev().skip(offset).take(12) {
                     if row_y + 22.0 > max_list_y {
                         break;
                     }

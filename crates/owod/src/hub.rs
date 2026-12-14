@@ -723,6 +723,8 @@ struct ForwardedCallEnvelope<'a> {
 pub struct HubHealthSnapshot {
     pub service: String,
     pub version: String,
+    #[serde(default)]
+    pub hub_pid: u32,
     pub hub_epoch: u64,
     pub boot_reconciling: bool,
     pub boot_reconcile_remaining_ms: u64,
@@ -1255,6 +1257,7 @@ impl MicrokernelHub {
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            hub_pid: std::process::id(),
             hub_epoch: self.hub_epoch(),
             boot_reconciling: self.registry.is_in_boot_reconcile(now_mono_ms),
             boot_reconcile_remaining_ms: self.registry.boot_reconcile_remaining_ms(now_mono_ms),
@@ -1916,6 +1919,13 @@ impl MicrokernelHub {
                 self.log_subscriptions.insert(ctx.subscriber_id, sub);
                 let mut out = Map::new();
                 out.insert("subscribed".into(), Value::Bool(true));
+                out.insert("hub_epoch".into(), Value::from(self.hub_epoch()));
+                Ok(out)
+            }
+            "log.unsubscribe" => {
+                let removed = self.log_subscriptions.remove(&ctx.subscriber_id).is_some();
+                let mut out = Map::new();
+                out.insert("unsubscribed".into(), Value::Bool(removed));
                 out.insert("hub_epoch".into(), Value::from(self.hub_epoch()));
                 Ok(out)
             }
@@ -6302,6 +6312,53 @@ mod tests {
             }),
             "expected metric.rpc.dispatch with duration_us=137 in owo-log.db, got: {records:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn health_snapshot_includes_hub_pid_and_log_unsubscribe_clears_subscription(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = test_tmp_dir("health-pid-log-unsub")?;
+        let mut hub = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
+        let mut cli_ctx = SessionContext {
+            session_id: "sess-health".into(),
+            client_id: "cli-health".into(),
+            subscriber_id: 77,
+            role: PeerRole::Client,
+            service_id: None,
+            owner: OwnerIdentity::new(std::process::id() as i32, 1),
+            direct_local_socket: true,
+            negotiated_features: Vec::new(),
+            peer_code_signing: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: None,
+        };
+
+        // 1. HubHealthSnapshot & `service.health` RPC both expose live `hub_pid`.
+        let snap = hub.health_snapshot()?;
+        assert_eq!(snap.hub_pid, std::process::id());
+        let health_map = hub.dispatch_request(&mut cli_ctx, "service.health", Map::new())?;
+        assert_eq!(
+            health_map.get("hub_pid").and_then(Value::as_u64),
+            Some(u64::from(std::process::id()))
+        );
+
+        // 2. `log.subscribe` -> `has_log_subscribers() == true`; `log.unsubscribe` -> `false`.
+        assert!(!hub.has_log_subscribers());
+        let sub_res = hub.dispatch_request(&mut cli_ctx, "log.subscribe", Map::new())?;
+        assert_eq!(sub_res.get("subscribed"), Some(&Value::Bool(true)));
+        assert!(hub.has_log_subscribers());
+
+        let unsub_res = hub.dispatch_request(&mut cli_ctx, "log.unsubscribe", Map::new())?;
+        assert_eq!(unsub_res.get("unsubscribed"), Some(&Value::Bool(true)));
+        assert!(!hub.has_log_subscribers());
+
+        // Idempotent second `log.unsubscribe` returns `unsubscribed: false` cleanly.
+        let unsub_again = hub.dispatch_request(&mut cli_ctx, "log.unsubscribe", Map::new())?;
+        assert_eq!(unsub_again.get("unsubscribed"), Some(&Value::Bool(false)));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

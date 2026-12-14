@@ -597,7 +597,7 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-fn query_mach_timebase() -> (u32, u32) {
+pub(crate) fn query_mach_timebase() -> (u32, u32) {
     let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
     // SAFETY: `info` is a stack-allocated plain-old-data C struct matching Darwin's `mach_timebase_info_data_t`.
     let kr = unsafe { mach_timebase_info(&raw mut info) };
@@ -609,20 +609,23 @@ fn query_mach_timebase() -> (u32, u32) {
 }
 
 #[cfg(target_os = "macos")]
-struct DarwinRusageSample {
-    user_time: u64,
-    system_time: u64,
-    phys_footprint_bytes: u64,
+pub(crate) struct DarwinRusageSample {
+    pub(crate) user_time: u64,
+    pub(crate) system_time: u64,
+    pub(crate) phys_footprint_bytes: u64,
 }
 
 #[cfg(target_os = "macos")]
-fn read_darwin_rusage() -> Option<DarwinRusageSample> {
-    // SAFETY: `libc::rusage_info_v4` is a plain-old-data C struct of integers and a byte array.
-    let mut rinfo: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    let pid = i32::try_from(std::process::id()).ok()?;
+pub(crate) fn read_darwin_rusage_for_pid(raw_pid: u32) -> Option<DarwinRusageSample> {
+    if raw_pid == 0 {
+        return None;
+    }
+    let pid = i32::try_from(raw_pid).ok()?;
     if pid <= 0 {
         return None;
     }
+    // SAFETY: `libc::rusage_info_v4` is a plain-old-data C struct of integers and a byte array.
+    let mut rinfo: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     // SAFETY: `rinfo` is stack-allocated and matches `libc::RUSAGE_INFO_V4`.
     let rc = unsafe {
         libc::proc_pid_rusage(
@@ -642,7 +645,17 @@ fn read_darwin_rusage() -> Option<DarwinRusageSample> {
 }
 
 #[cfg(target_os = "macos")]
-fn compute_cpu_pct_from_ticks(delta_ticks: u64, wall_ns: u128, numer: u32, denom: u32) -> f32 {
+fn read_darwin_rusage() -> Option<DarwinRusageSample> {
+    read_darwin_rusage_for_pid(std::process::id())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn compute_cpu_pct_from_ticks(
+    delta_ticks: u64,
+    wall_ns: u128,
+    numer: u32,
+    denom: u32,
+) -> f32 {
     if wall_ns == 0 || numer == 0 || denom == 0 {
         return 0.0;
     }

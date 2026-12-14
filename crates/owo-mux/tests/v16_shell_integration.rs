@@ -729,7 +729,28 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
         "Live owo-ptyd PTY echo output must stream directly into TerminalPane::screen"
     );
 
-    // 5. Emit a live `metric.v16_test` log record via `owod` and verify `log.subscribe` feeds MonitorWireState!
+    // 5. Open Wire Inspector (`log.subscribe` is lazy per #144), emit a live `metric.ptyd_frame`
+    //    log record via `owod`, and verify `log.subscribe` feeds MonitorWireState!
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
+        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(true);
+    }
+    let sub_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < sub_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard
+                .shell()
+                .monitor_wire()
+                .wire_frames()
+                .iter()
+                .any(|f| f.method == "log.subscribe")
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
     let mut log_client = CtlClient::connect_with_policy(
         &sock_path,
         Duration::from_secs(3),

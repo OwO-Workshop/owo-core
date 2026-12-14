@@ -8121,6 +8121,9 @@ impl BoringShell {
                     } else if self.settings.is_open {
                         self.settings.scroll_by(-lines.signum());
                         action = format!("scroll:settings={}", self.settings.scroll_offset());
+                    } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
+                        let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
+                        action = format!("scroll:wire_inspector={offset}");
                     } else if self.helper_modal_open
                         || self.session_picker_open
                         || self.buddy_picker_target.is_some()
