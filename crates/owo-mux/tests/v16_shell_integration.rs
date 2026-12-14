@@ -4555,6 +4555,20 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
     pty_peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(client_stream)?;
 
+    let session_ids: Vec<String> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(session_ids.len() >= 3);
+    let initial_sid = shell.left_rail().active_session_id().to_owned();
+    let initial_idx = session_ids
+        .iter()
+        .position(|id| id == &initial_sid)
+        .ok_or("active session missing from left rail")?;
+    let next_sid = &session_ids[(initial_idx + 1) % session_ids.len()];
+
     // 1. terminal_viewport focused (focused_panel == None, !composer_focused): Tab goes to PTY.
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     assert_eq!(shell.focused_panel(), None);
@@ -4564,48 +4578,54 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
         b"\t",
         "Tab when terminal_viewport is focused must forward \\t to attached PTY"
     );
+    assert_eq!(shell.left_rail().active_session_id(), initial_sid);
 
-    // 2. Composer focused (focused_panel == None, composer_focused): Tab inserts into composer.
+    // 2. Composer focused without slash popup: Tab cycles to next session and Shift+Tab cycles back
+    //    without inserting a tab into composer or leaking \t to PTY (#230).
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
     let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
-    assert!(!shell.terminal().composer_draft().is_empty());
+    assert_eq!(shell.left_rail().active_session_id(), next_sid.as_str());
+    assert_eq!(shell.terminal().session_id(), next_sid.as_str());
+    assert!(shell.terminal().composer_draft().is_empty());
     assert!(
         drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Tab in composer must not leak \\t to PTY"
+        "Tab cycling sessions from composer must not leak \\t to PTY"
     );
 
-    // 3. Side panel focus active (LeftRail): Tab opens RightPanel & focuses it without leaking \t.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), initial_sid);
+    assert_eq!(shell.terminal().session_id(), initial_sid);
+    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
+
+    // 3. Side panel focus active (LeftRail via Cmd+Left): Tab cycles sessions (not panels) without
+    //    leaking \t; Cmd+Right still moves panel focus to RightPanel.
     shell.right_panel_mut().is_open = false;
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
 
     let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
-    assert!(shell.right_panel().is_open);
-    assert_eq!(
-        shell.focused_panel(),
-        Some(PanelFocus::RightPanel),
-        "Tab from LeftRail must focus RightPanel"
-    );
-    assert!(
-        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Tab while cycling panel focus must NOT leak \\t to PTY"
-    );
-
-    // 4. Shift+Tab from RightPanel cycles back to LeftRail without leaking \t.
-    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
     assert_eq!(
         shell.focused_panel(),
         Some(PanelFocus::LeftRail),
-        "Shift+Tab from RightPanel must cycle back to LeftRail"
+        "Tab from LeftRail must cycle sessions while preserving LeftRail focus"
     );
-    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
+    assert_eq!(shell.left_rail().active_session_id(), next_sid.as_str());
+    assert_eq!(shell.terminal().session_id(), next_sid.as_str());
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "Tab while cycling sessions from LeftRail must NOT leak \\t to PTY"
+    );
 
-    // 5. Shift+Tab from LeftRail cycles to RightPanel, and Tab from RightPanel returns to LeftRail.
+    // 4. Cmd+Right×2 navigates to RightPanel, and Shift+Tab from RightPanel cycles to previous session.
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
+    assert!(shell.right_panel().is_open);
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
+
     let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
-    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
-    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
+    assert_eq!(shell.left_rail().active_session_id(), initial_sid);
+    assert_eq!(shell.terminal().session_id(), initial_sid);
     assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
     Ok(())
 }
@@ -7383,6 +7403,127 @@ fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResu
     assert_eq!(shell.session_picker_name_draft(), "worker-1");
     let closed = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
     assert!(!closed.session_picker_open);
+
+    Ok(())
+}
+
+#[test]
+fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() -> TestResult {
+    let clock = ManualClock::new(340_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+
+    // Add enough sessions so cycling past the bottom requires left-rail scrolling.
+    for _ in 0..14 {
+        let _ = shell.left_rail_mut().create_quick_session(None);
+    }
+    let session_ids: Vec<String> = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    let total = session_ids.len();
+    assert!(total >= 16);
+
+    // 1. Composer focused without slash popup: repeated Tab cycles through sessions (wrapping
+    //    around) and Shift+Tab cycles backwards, scrolling newly selected sessions into view.
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
+    let start_id = shell.left_rail().active_session_id().to_owned();
+    let start_idx = session_ids
+        .iter()
+        .position(|id| id == &start_id)
+        .ok_or("start session missing")?;
+
+    // Shift+Tab from index 0 wraps to the last session and scrolls the left rail down!
+    let prev_out = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
+    let last_id = &session_ids[(start_idx + total - 1) % total];
+    assert_eq!(shell.left_rail().active_session_id(), last_id.as_str());
+    assert_eq!(shell.terminal().session_id(), last_id.as_str());
+    assert!(
+        shell.left_rail().scroll_offset_px() > 0.0,
+        "wrapping to the bottom session via Shift+Tab must scroll it into view"
+    );
+    assert!(prev_out
+        .dispatched
+        .iter()
+        .any(|d| d.action == "key_tap:shift+tab->session_prev"));
+
+    // Tab wraps back to start_id and scrolls back up; second Tab advances to start_idx + 1.
+    let next_out = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), start_id);
+    assert_eq!(shell.terminal().session_id(), start_id);
+    assert!(next_out
+        .dispatched
+        .iter()
+        .any(|d| d.action == "key_tap:tab->session_next"));
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(
+        shell.left_rail().active_session_id(),
+        session_ids[(start_idx + 1) % total].as_str()
+    );
+    assert!(
+        shell.terminal().composer_focused(),
+        "repeated Tab cycling from composer must preserve composer focus"
+    );
+
+    // 2. Composer slash popup visible: Tab completes slash hint and does NOT switch session.
+    let before_slash = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "/".into() },
+            key_tap("Tab", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), before_slash);
+    assert!(shell.terminal().composer_draft().starts_with('/'));
+    shell.terminal_mut().set_composer_draft("");
+
+    // 3. Buddy Picker open: Tab cycles buddy picker tab and does NOT switch session.
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
+    assert!(shell.buddy_picker_open());
+    let buddy_tab_before = shell.buddy_picker_tab();
+    let before_buddy = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert!(shell.buddy_picker_open());
+    assert_ne!(shell.buddy_picker_tab(), buddy_tab_before);
+    assert_eq!(shell.left_rail().active_session_id(), before_buddy);
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!shell.buddy_picker_open());
+
+    // 4. Inline rename active: Tab does NOT switch session.
+    let before_rename = shell.left_rail().active_session_id().to_owned();
+    assert!(shell.left_rail_mut().start_rename_session(&before_rename));
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), before_rename);
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 5. Direct PTY raw mode (terminal_viewport clicked with attached PTY): Tab sends \t to PTY
+    //    and does NOT switch session.
+    let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    let before_pty = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_eq!(drain_pty_nonblocking(&mut pty_peer)?, b"\t");
+    assert_eq!(shell.left_rail().active_session_id(), before_pty);
+
+    // 6. Session Picker open in live workspace: Tab cycles picker agent, not active session.
+    let mut live_shell = BoringShell::with_v16_live_workspace(Some(std::env::temp_dir()), None);
+    let _ = live_shell.left_rail_mut().create_quick_session(None);
+    let _ = live_shell.left_rail_mut().create_quick_session(None);
+    let picker_open = live_shell.inject_batch(&batch(vec![key_tap("p", &["cmd"], 1)]), &clock)?;
+    assert!(picker_open.session_picker_open);
+    let agent_before = live_shell.selected_picker_agent().to_owned();
+    let live_sid_before = live_shell.left_rail().active_session_id().to_owned();
+    let _ = live_shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert_ne!(live_shell.selected_picker_agent(), agent_before);
+    assert_eq!(live_shell.left_rail().active_session_id(), live_sid_before);
 
     Ok(())
 }

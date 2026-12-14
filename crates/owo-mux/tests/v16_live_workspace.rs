@@ -7314,3 +7314,164 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_ctl::{
+        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, FEATURE_SCM_RIGHTS,
+        MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+        PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::clock::UptimeClock;
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let tmp = make_temp_dir("owo-230-mux-rpc")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+
+    let mut server =
+        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+    let mut mux_rt = MuxRuntime::new(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+    )?
+    .with_owo_home(tmp.clone());
+
+    let session_ids: Vec<String> = mux_rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(session_ids.len() >= 3);
+    let initial_id = mux_rt.shell().left_rail().active_session_id().to_owned();
+    let initial_idx = session_ids
+        .iter()
+        .position(|id| id == &initial_id)
+        .ok_or("initial session missing")?;
+    let expected_next = session_ids[(initial_idx + 1) % session_ids.len()].clone();
+    let expected_after_two = session_ids[(initial_idx + 2) % session_ids.len()].clone();
+
+    // Ensure session_next/session_prev work cleanly over HubServer regardless of focus.
+    mux_rt.shell_mut().terminal_mut().set_composer_focused(true);
+
+    let shared_mux = Arc::new(Mutex::new(mux_rt));
+    let stop_mux = Arc::new(AtomicBool::new(false));
+    let mux_handle = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&shared_mux);
+        let stop = Arc::clone(&stop_mux);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop))
+    };
+
+    let mut macros_client = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(3),
+        &PeerAuthPolicy::default(),
+    )?;
+    let _ = macros_client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id().max(1),
+            instance_id: "owo-macros-230".into(),
+        },
+        capabilities: vec!["service.discover".into(), "service.call".into()],
+        features: vec![FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
+
+    // Wait until `mux` is registered in `owod` and advertises `mux.session_next` & `mux.session_prev`.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut advertised = false;
+    while Instant::now() < deadline {
+        if let Ok(disc) = macros_client.call("service.discover", Map::new()) {
+            let has_both = disc
+                .get("products")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.get("service_id").and_then(Value::as_str) == Some("mux"))
+                .any(|s| {
+                    let cmds = s
+                        .get("abilities")
+                        .and_then(|a| a.get("commands"))
+                        .and_then(Value::as_array);
+                    cmds.is_some_and(|list| {
+                        let has_next = list
+                            .iter()
+                            .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_next"));
+                        let has_prev = list
+                            .iter()
+                            .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_prev"));
+                        has_next && has_prev
+                    })
+                });
+            if has_both {
+                advertised = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        advertised,
+        "owod service.discover must advertise mux.session_next and mux.session_prev"
+    );
+
+    let call_mux = |client: &mut CtlClient<UnixStream>, action: &str| {
+        let mut params = Map::new();
+        params.insert("service_id".into(), Value::String("mux".into()));
+        params.insert("action".into(), Value::String(action.into()));
+        params.insert("arguments".into(), Value::Object(Map::new()));
+        client.call("service.call", params)
+    };
+
+    let res1 = call_mux(&mut macros_client, "session_next")?;
+    assert_eq!(res1.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        res1.get("active_session_id").and_then(Value::as_str),
+        Some(expected_next.as_str())
+    );
+
+    let res2 = call_mux(&mut macros_client, "session_next")?;
+    assert_eq!(res2.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        res2.get("active_session_id").and_then(Value::as_str),
+        Some(expected_after_two.as_str())
+    );
+
+    let res3 = call_mux(&mut macros_client, "session_prev")?;
+    assert_eq!(res3.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        res3.get("active_session_id").and_then(Value::as_str),
+        Some(expected_next.as_str())
+    );
+
+    {
+        let guard = shared_mux.lock().map_err(|_| "mux lock")?;
+        assert_eq!(guard.shell().left_rail().active_session_id(), expected_next);
+        assert_eq!(guard.shell().terminal().session_id(), expected_next);
+    }
+
+    stop_mux.store(true, Ordering::SeqCst);
+    let _ = mux_handle.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
