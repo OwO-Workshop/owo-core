@@ -519,6 +519,12 @@ pub fn append_biome_backdrop(
                     .with_z_layer(Z_BACKDROP),
                 );
             }
+            append_deep_ocean_backdrop_creatures(
+                scene,
+                Rect::new(0.0, 0.0, width, height),
+                now_ms,
+                reduce_motion,
+            );
         }
         "sakura-shrine" => {
             scene.push_glow(SceneGlow::new(
@@ -2479,6 +2485,239 @@ fn push_kelp(
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OceanCreatureKind {
+    Jellyfish,
+    BackdropFish,
+    HabitatFish,
+    Manta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OceanCreaturePose {
+    x: f64,
+    y: f64,
+    flip_x: bool,
+    frame: usize,
+}
+
+fn ocean_creature_pose(
+    kind: OceanCreatureKind,
+    now_ms: u64,
+    seed: u64,
+    bounds: Rect,
+    reduce_motion: bool,
+) -> Option<OceanCreaturePose> {
+    if reduce_motion
+        || !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+    {
+        return None;
+    }
+
+    let min_h = match kind {
+        OceanCreatureKind::HabitatFish => 48.0,
+        _ => 80.0,
+    };
+    if bounds.width < 120.0 || bounds.height < min_h {
+        return None;
+    }
+
+    let (anim, hidden_frac, frame_ms) = match kind {
+        OceanCreatureKind::Jellyfish => (OrganicAnim::new(26_000, 14), 0.58, 650_u64),
+        OceanCreatureKind::BackdropFish => (OrganicAnim::new(21_000, 12), 0.60, 320_u64),
+        OceanCreatureKind::HabitatFish => (OrganicAnim::new(23_500, 12), 0.62, 340_u64),
+        OceanCreatureKind::Manta => (OrganicAnim::new(31_000, 10), 0.65, 780_u64),
+    };
+
+    let period = anim.jittered_period_ms(seed).max(1);
+    let offset = anim.start_tick_offset_ms(seed);
+    let total_ms = now_ms.wrapping_add(offset);
+    let parity = splitmix64(seed ^ 0xA5A5_5A5A_4F43_4541) & 1;
+    let cycle_idx = (total_ms / period).wrapping_add(parity);
+    let phase_ms = total_ms % period;
+    let u = (phase_ms as f64) / (period as f64);
+
+    if u < hidden_frac {
+        return None;
+    }
+
+    let progress = ((u - hidden_frac) / (1.0 - hidden_frac)).clamp(0.0, 1.0);
+    let frame = ((phase_ms / frame_ms) as usize) % 2;
+    let lane_u =
+        ((splitmix64(seed ^ cycle_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 101) as f64) / 100.0;
+    let even_cycle = cycle_idx.is_multiple_of(2);
+
+    let (x, y, flip_x) = match kind {
+        OceanCreatureKind::Jellyfish => {
+            let margin = (bounds.width * 0.04).clamp(8.0, 44.0);
+            let sway_amp = (bounds.width * 0.014).clamp(6.0, 14.0);
+            let base_x = if even_cycle {
+                bounds.x + margin
+            } else {
+                (bounds.right() - 20.0 - margin).max(bounds.x)
+            };
+            let x = base_x + (progress * 2.0 * TAU).sin() * sway_amp;
+            let start_y = bounds.bottom() + 4.0;
+            let end_y = bounds.y - 28.0;
+            let y = start_y + (end_y - start_y) * progress;
+            (x, y, !even_cycle)
+        }
+        OceanCreatureKind::BackdropFish => {
+            let travel = if even_cycle { progress } else { 1.0 - progress };
+            let x = (bounds.x - 20.0) + (bounds.width + 24.0) * travel;
+            let min_y = bounds.y + bounds.height * 0.34;
+            let max_y = bounds.y + bounds.height * 0.78;
+            let lane_y = min_y + (max_y - min_y) * lane_u;
+            let y = lane_y + (progress * 3.0 * TAU).sin() * 10.0;
+            (x, y, !even_cycle)
+        }
+        OceanCreatureKind::HabitatFish => {
+            let travel = if even_cycle { progress } else { 1.0 - progress };
+            let min_x = bounds.x + 12.0;
+            let max_x = (bounds.right() - 27.0).max(min_x);
+            let x = min_x + (max_x - min_x) * travel;
+            let min_y = bounds.y + 10.0;
+            let max_y = (bounds.bottom() - 44.0).max(min_y);
+            let lane_y = min_y + (max_y - min_y) * lane_u;
+            let y = (lane_y + (progress * 2.5 * TAU).sin() * 3.0)
+                .clamp(bounds.y + 4.0, (bounds.bottom() - 32.0).max(bounds.y + 4.0));
+            (x, y, !even_cycle)
+        }
+        OceanCreatureKind::Manta => {
+            let travel = if even_cycle { progress } else { 1.0 - progress };
+            let x = (bounds.x - 28.0) + (bounds.width + 32.0) * travel;
+            let min_y = bounds.y + bounds.height * 0.08;
+            let max_y = bounds.y + bounds.height * 0.28;
+            let lane_y = min_y + (max_y - min_y) * lane_u;
+            let y = lane_y + (progress * 1.5 * TAU).sin() * 7.0;
+            (x, y, !even_cycle)
+        }
+    };
+
+    Some(OceanCreaturePose {
+        x,
+        y,
+        flip_x,
+        frame,
+    })
+}
+
+fn append_deep_ocean_backdrop_creatures(
+    scene: &mut RenderScene,
+    bounds: Rect,
+    now_ms: u64,
+    reduce_motion: bool,
+) {
+    let boot_seed = scene.anim_seed;
+
+    let jelly_seed = derive_anim_seed(boot_seed, "bg_ocean_jellyfish");
+    if let Some(pose) = ocean_creature_pose(
+        OceanCreatureKind::Jellyfish,
+        now_ms,
+        jelly_seed,
+        bounds,
+        reduce_motion,
+    ) {
+        scene.push_glow(SceneGlow::new(
+            "bg_ocean_jellyfish_glow",
+            pose.x + 10.0,
+            pose.y + 8.0,
+            20.0,
+            [
+                rgba(0x5e, 0xea, 0xd4, 34),
+                rgba(0xc0, 0x84, 0xfc, 14),
+                rgba(0xc0, 0x84, 0xfc, 0),
+            ],
+            Z_BACKDROP,
+        ));
+        scene.push_sprite(
+            SceneSprite::new(
+                "bg_ocean_jellyfish",
+                Rect::new(pose.x, pose.y, 20.0, 24.0),
+                10,
+                12,
+                Arc::clone(ocean_jellyfish_sprite(pose.frame)),
+            )
+            .with_flip_x(pose.flip_x)
+            .with_z_layer(Z_BACKDROP),
+        );
+    }
+
+    let fish_seed = derive_anim_seed(boot_seed, "bg_ocean_fish");
+    if let Some(pose) = ocean_creature_pose(
+        OceanCreatureKind::BackdropFish,
+        now_ms,
+        fish_seed,
+        bounds,
+        reduce_motion,
+    ) {
+        scene.push_sprite(
+            SceneSprite::new(
+                "bg_ocean_fish",
+                Rect::new(pose.x, pose.y, 20.0, 12.0),
+                10,
+                6,
+                Arc::clone(ocean_fish_sprite(pose.frame)),
+            )
+            .with_flip_x(pose.flip_x)
+            .with_z_layer(Z_BACKDROP),
+        );
+    }
+
+    let manta_seed = derive_anim_seed(boot_seed, "bg_ocean_manta");
+    if let Some(pose) = ocean_creature_pose(
+        OceanCreatureKind::Manta,
+        now_ms,
+        manta_seed,
+        bounds,
+        reduce_motion,
+    ) {
+        scene.push_sprite(
+            SceneSprite::new(
+                "bg_ocean_manta",
+                Rect::new(pose.x, pose.y, 28.0, 16.0),
+                14,
+                8,
+                Arc::clone(ocean_manta_sprite(pose.frame)),
+            )
+            .with_flip_x(pose.flip_x)
+            .with_z_layer(Z_BACKDROP),
+        );
+    }
+}
+
+fn push_deep_ocean_habitat_fish(
+    scene: &mut RenderScene,
+    stage_rect: Rect,
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let seed = derive_anim_seed(scene.anim_seed, "hab_ocean_fish");
+    if let Some(pose) = ocean_creature_pose(
+        OceanCreatureKind::HabitatFish,
+        now_ms,
+        seed,
+        stage_rect,
+        reduce_motion,
+    ) {
+        scene.push_sprite(
+            SceneSprite::new(
+                "hab_ocean_fish",
+                Rect::new(pose.x, pose.y, 15.0, 9.0),
+                10,
+                6,
+                Arc::clone(ocean_fish_sprite(pose.frame)),
+            )
+            .with_flip_x(pose.flip_x)
+            .with_z_layer(z),
+        );
+    }
+}
+
 fn push_coral_cluster(
     scene: &mut RenderScene,
     id: &str,
@@ -3292,6 +3531,7 @@ pub fn append_habitat_room_scene_with_props(
                 .with_z_layer(z),
             );
         }
+        push_deep_ocean_habitat_fish(scene, stage_rect, now_ms, reduce_motion, z);
     }
 
     // Left & right 32x40 pixel-art props (`left: 8, bottom: 16` and `right: 8, bottom: 16`).
@@ -3988,6 +4228,145 @@ fn coral_cluster_sprite() -> &'static Arc<Vec<u8>> {
         c.rect(19, 8, 2, 3, rgb(0x7d, 0xd3, 0xfc));
         c.into_arc()
     })
+}
+
+fn draw_pixel_rows(c: &mut PixelCanvas, rows: &[&[u8]], palette: impl Fn(u8) -> Option<ColorRgba>) {
+    for (y, row) in rows.iter().enumerate() {
+        for (x, &ch) in row.iter().enumerate() {
+            if let Some(col) = palette(ch) {
+                c.rect(x as i32, y as i32, 1, 1, col);
+            }
+        }
+    }
+}
+
+fn ocean_jellyfish_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static FRAMES: OnceLock<[Arc<Vec<u8>>; 2]> = OnceLock::new();
+    let sprites = FRAMES.get_or_init(|| {
+        let palette = |ch: u8| match ch {
+            b'e' => Some(rgba(0x2d, 0xd4, 0xbf, 185)),
+            b'b' => Some(rgba(0x5e, 0xea, 0xd4, 195)),
+            b'l' => Some(rgba(0xc0, 0x84, 0xfc, 180)),
+            b's' => Some(rgba(0x38, 0xbd, 0xf8, 175)),
+            b'c' => Some(rgba(0xe0, 0xf2, 0xfe, 225)),
+            b'h' => Some(rgba(0x5e, 0xea, 0xd4, 155)),
+            b'm' => Some(rgba(0xc0, 0x84, 0xfc, 130)),
+            b't' => Some(rgba(0x38, 0xbd, 0xf8, 105)),
+            _ => None,
+        };
+        let frame0: [&[u8]; 12] = [
+            b"...eeee...",
+            b"..bcccbb..",
+            b".bccbbllb.",
+            b".sslcclss.",
+            b".elelelel.",
+            b"..h.h.h.h.",
+            b"..h.h.h.h.",
+            b".m.m...m.m",
+            b".m.m...m.m",
+            b"..t.t.t.t.",
+            b"..t.t.t...",
+            b"...t...t..",
+        ];
+        let frame1: [&[u8]; 12] = [
+            b"...bccb...",
+            b"..bccbbl..",
+            b"..slccls..",
+            b"..bbllbb..",
+            b"..eeeeee..",
+            b"...eeee...",
+            b"..h.h.h.h.",
+            b"...h.h.h..",
+            b"..m.m.m.m.",
+            b"..mm...m..",
+            b".t..t.t...",
+            b"....tt....",
+        ];
+        let build = |rows: &[&[u8]]| {
+            let mut c = PixelCanvas::new(10, 12);
+            draw_pixel_rows(&mut c, rows, palette);
+            c.into_arc()
+        };
+        [build(&frame0), build(&frame1)]
+    });
+    &sprites[frame % 2]
+}
+
+fn ocean_fish_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static FRAMES: OnceLock<[Arc<Vec<u8>>; 2]> = OnceLock::new();
+    let sprites = FRAMES.get_or_init(|| {
+        let palette = |ch: u8| match ch {
+            b'r' => Some(rgba(0xfb, 0x71, 0x85, 225)),
+            b'g' => Some(rgba(0xe0, 0xf2, 0xfe, 220)),
+            b'a' => Some(rgba(0x5e, 0xea, 0xd4, 215)),
+            b'f' => Some(rgba(0x2d, 0xd4, 0xbf, 200)),
+            b'e' => Some(rgba(0x0f, 0x76, 0x6e, 240)),
+            _ => None,
+        };
+        let frame0: [&[u8]; 6] = [
+            b".....aa...",
+            b"af..rggr..",
+            b".frrrarerr",
+            b".frrrarrrr",
+            b"af..rrrr..",
+            b".....aa...",
+        ];
+        let frame1: [&[u8]; 6] = [
+            b".....aa...",
+            b"af..rggr..",
+            b"afrrrarerr",
+            b".frrrarrrr",
+            b"....rrrr..",
+            b".....aa...",
+        ];
+        let build = |rows: &[&[u8]]| {
+            let mut c = PixelCanvas::new(10, 6);
+            draw_pixel_rows(&mut c, rows, palette);
+            c.into_arc()
+        };
+        [build(&frame0), build(&frame1)]
+    });
+    &sprites[frame % 2]
+}
+
+fn ocean_manta_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static FRAMES: OnceLock<[Arc<Vec<u8>>; 2]> = OnceLock::new();
+    let sprites = FRAMES.get_or_init(|| {
+        let palette = |ch: u8| match ch {
+            b'd' => Some(rgba(0x0f, 0x76, 0x6e, 140)),
+            b'm' => Some(rgba(0x2d, 0xd4, 0xbf, 150)),
+            b'g' => Some(rgba(0x5e, 0xea, 0xd4, 130)),
+            b't' => Some(rgba(0x0f, 0x76, 0x6e, 115)),
+            _ => None,
+        };
+        let frame0: [&[u8]; 8] = [
+            b".......mm.....",
+            b".......ddm....",
+            b"......dddd.mm.",
+            b"t....ddmggdd..",
+            b".ttttddmmmdd..",
+            b"......dddd.mm.",
+            b".......ddm....",
+            b".......mm.....",
+        ];
+        let frame1: [&[u8]; 8] = [
+            b"..............",
+            b"......mmm.....",
+            b"......dddd.mm.",
+            b".....ddmggdd..",
+            b"..tttddmmmdd..",
+            b"tt....dddd.mm.",
+            b"......mmm.....",
+            b"..............",
+        ];
+        let build = |rows: &[&[u8]]| {
+            let mut c = PixelCanvas::new(14, 8);
+            draw_pixel_rows(&mut c, rows, palette);
+            c.into_arc()
+        };
+        [build(&frame0), build(&frame1)]
+    });
+    &sprites[frame % 2]
 }
 
 fn lantern_sprite() -> &'static Arc<Vec<u8>> {
@@ -5770,5 +6149,370 @@ mod tests {
                 assert_eq!(s.rgba_pixels, *mini_kelp_sprite(0));
             }
         }
+    }
+
+    fn has_rgb_pixel(pixels: &[u8], target: [u8; 3]) -> bool {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0 && px[0] == target[0] && px[1] == target[1] && px[2] == target[2])
+    }
+
+    #[test]
+    fn ocean_creature_sprites_are_cached_two_frame_and_match_deep_ocean_palette() {
+        let j0 = ocean_jellyfish_sprite(0);
+        let j1 = ocean_jellyfish_sprite(1);
+        assert!(Arc::ptr_eq(j0, ocean_jellyfish_sprite(2)));
+        assert_eq!(j0.len(), 10 * 12 * 4);
+        assert_eq!(j1.len(), 10 * 12 * 4);
+        assert_ne!(j0, j1, "jellyfish 2-frame bell pulse must animate");
+        assert!(has_rgb_pixel(j0, [0x2d, 0xd4, 0xbf]));
+        assert!(has_rgb_pixel(j0, [0x5e, 0xea, 0xd4]));
+        assert!(has_rgb_pixel(j0, [0x38, 0xbd, 0xf8]));
+        assert!(has_rgb_pixel(j0, [0xc0, 0x84, 0xfc]));
+        assert!(has_rgb_pixel(j0, [0xe0, 0xf2, 0xfe]));
+        assert!(
+            j0.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .all(|px| px[3] < 245),
+            "jellyfish should render with soft translucent alpha"
+        );
+
+        let f0 = ocean_fish_sprite(0);
+        let f1 = ocean_fish_sprite(1);
+        assert!(Arc::ptr_eq(f0, ocean_fish_sprite(2)));
+        assert_eq!(f0.len(), 10 * 6 * 4);
+        assert_eq!(f1.len(), 10 * 6 * 4);
+        assert_ne!(f0, f1, "tiny fish 2-frame tail swish must animate");
+        assert!(has_rgb_pixel(f0, [0xfb, 0x71, 0x85]));
+        assert!(has_rgb_pixel(f0, [0x5e, 0xea, 0xd4]));
+        assert!(has_rgb_pixel(f0, [0x2d, 0xd4, 0xbf]));
+
+        let m0 = ocean_manta_sprite(0);
+        let m1 = ocean_manta_sprite(1);
+        assert!(Arc::ptr_eq(m0, ocean_manta_sprite(2)));
+        assert_eq!(m0.len(), 14 * 8 * 4);
+        assert_eq!(m1.len(), 14 * 8 * 4);
+        assert_ne!(m0, m1, "manta 2-frame wing glide must animate");
+        assert!(has_rgb_pixel(m0, [0x0f, 0x76, 0x6e]));
+        assert!(has_rgb_pixel(m0, [0x2d, 0xd4, 0xbf]));
+        assert!(
+            m0.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .all(|px| px[3] <= 170),
+            "manta silhouette should stay at soft alpha"
+        );
+    }
+
+    #[test]
+    fn ocean_creature_pose_periodically_appears_hides_and_flips_direction() {
+        let backdrop = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let habitat = Rect::new(12.0, 48.0, 268.0, 92.0);
+        let cases = [
+            (OceanCreatureKind::Jellyfish, "bg_ocean_jellyfish", backdrop),
+            (OceanCreatureKind::BackdropFish, "bg_ocean_fish", backdrop),
+            (OceanCreatureKind::HabitatFish, "hab_ocean_fish", habitat),
+            (OceanCreatureKind::Manta, "bg_ocean_manta", backdrop),
+        ];
+
+        for (kind, key, bounds) in cases {
+            let seed = derive_anim_seed(17, key);
+            let mut hidden_count = 0usize;
+            let mut active_count = 0usize;
+            let mut saw_f0 = false;
+            let mut saw_f1 = false;
+            let mut saw_ltr = false;
+            let mut saw_rtl = false;
+            let mut saw_rise = false;
+            let mut prev: Option<OceanCreaturePose> = None;
+
+            for step in 0..=320_u64 {
+                let now_ms = step * 250;
+                match ocean_creature_pose(kind, now_ms, seed, bounds, false) {
+                    None => {
+                        hidden_count += 1;
+                        prev = None;
+                    }
+                    Some(pose) => {
+                        active_count += 1;
+                        assert!(pose.x.is_finite() && pose.y.is_finite());
+                        if pose.frame == 0 {
+                            saw_f0 = true;
+                        } else {
+                            saw_f1 = true;
+                        }
+                        if kind == OceanCreatureKind::HabitatFish {
+                            assert!(
+                                pose.x >= bounds.x && pose.x + 15.0 <= bounds.right(),
+                                "habitat fish must stay inside stage_rect x bounds: {pose:?}"
+                            );
+                            assert!(
+                                pose.y >= bounds.y && pose.y + 9.0 <= bounds.bottom() - 20.0,
+                                "habitat fish must stay in water above habitat floor: {pose:?}"
+                            );
+                        }
+                        if let Some(p) = prev {
+                            let dx = pose.x - p.x;
+                            let dy = pose.y - p.y;
+                            match kind {
+                                OceanCreatureKind::Jellyfish => {
+                                    assert!(
+                                        dy < 0.0 && dy.abs() < 45.0,
+                                        "jellyfish must rise smoothly upward: prev={p:?} cur={pose:?}"
+                                    );
+                                    assert!(
+                                        dx.abs() < 25.0,
+                                        "jellyfish horizontal sway must stay smooth: dx={dx}"
+                                    );
+                                    saw_rise = true;
+                                }
+                                _ => {
+                                    assert!(
+                                        dx.abs() > 0.1 && dx.abs() < 80.0,
+                                        "{key} must glide smoothly horizontally: dx={dx}"
+                                    );
+                                    assert!(
+                                        dy.abs() < 20.0,
+                                        "{key} vertical bob must stay smooth: dy={dy}"
+                                    );
+                                    if dx > 0.0 {
+                                        assert!(
+                                            !pose.flip_x,
+                                            "{key} moving L->R must have flip_x=false"
+                                        );
+                                        saw_ltr = true;
+                                    } else {
+                                        assert!(
+                                            pose.flip_x,
+                                            "{key} moving R->L must have flip_x=true"
+                                        );
+                                        saw_rtl = true;
+                                    }
+                                }
+                            }
+                        }
+                        prev = Some(pose);
+                    }
+                }
+            }
+
+            assert!(
+                hidden_count > active_count,
+                "{key} must spend most of its cycle hidden off-stage (hidden={hidden_count}, active={active_count})"
+            );
+            assert!(
+                active_count >= 25,
+                "{key} must periodically visit across an 80s window (active={active_count})"
+            );
+            assert!(
+                saw_f0 && saw_f1,
+                "{key} must animate both frames during visits"
+            );
+            if kind == OceanCreatureKind::Jellyfish {
+                assert!(saw_rise, "jellyfish must rise smoothly during visits");
+            } else {
+                assert!(
+                    saw_ltr && saw_rtl,
+                    "{key} must alternate L->R and R->L visits with matching flip_x"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ocean_creatures_have_independent_seeded_schedules() {
+        let backdrop = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let habitat = Rect::new(0.0, 0.0, 268.0, 92.0);
+        let pairs = [
+            (
+                OceanCreatureKind::Jellyfish,
+                derive_anim_seed(0, "bg_ocean_jellyfish"),
+                backdrop,
+                OceanCreatureKind::BackdropFish,
+                derive_anim_seed(0, "bg_ocean_fish"),
+                backdrop,
+            ),
+            (
+                OceanCreatureKind::BackdropFish,
+                derive_anim_seed(0, "bg_ocean_fish"),
+                backdrop,
+                OceanCreatureKind::Manta,
+                derive_anim_seed(0, "bg_ocean_manta"),
+                backdrop,
+            ),
+            (
+                OceanCreatureKind::BackdropFish,
+                derive_anim_seed(0, "bg_ocean_fish"),
+                backdrop,
+                OceanCreatureKind::HabitatFish,
+                derive_anim_seed(0, "hab_ocean_fish"),
+                habitat,
+            ),
+        ];
+
+        for (k_a, s_a, b_a, k_b, s_b, b_b) in pairs {
+            let mut presence_diffs = 0usize;
+            for step in 0..120_u64 {
+                let t = step * 500;
+                let a = ocean_creature_pose(k_a, t, s_a, b_a, false).is_some();
+                let b = ocean_creature_pose(k_b, t, s_b, b_b, false).is_some();
+                if a != b {
+                    presence_diffs += 1;
+                }
+            }
+            assert!(
+                presence_diffs > 10,
+                "independent ocean creatures must not share identical visit schedules (diffs={presence_diffs})"
+            );
+        }
+    }
+
+    #[test]
+    fn ocean_creature_pose_stays_motionless_under_reduce_motion_and_rejects_bad_bounds() {
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        for (kind, key) in [
+            (OceanCreatureKind::Jellyfish, "bg_ocean_jellyfish"),
+            (OceanCreatureKind::BackdropFish, "bg_ocean_fish"),
+            (OceanCreatureKind::HabitatFish, "hab_ocean_fish"),
+            (OceanCreatureKind::Manta, "bg_ocean_manta"),
+        ] {
+            let seed = derive_anim_seed(99, key);
+            for t in [0_u64, 1_500, 9_000, 18_750, 29_400, 44_000] {
+                assert_eq!(
+                    ocean_creature_pose(kind, t, seed, bounds, true),
+                    None,
+                    "reduce_motion=true must keep {key} hidden/motionless at t={t}"
+                );
+            }
+            assert_eq!(
+                ocean_creature_pose(kind, 15_000, seed, Rect::new(0.0, 0.0, 40.0, 30.0), false),
+                None,
+                "tiny viewport bounds must safely suppress {key}"
+            );
+            assert_eq!(
+                ocean_creature_pose(
+                    kind,
+                    15_000,
+                    seed,
+                    Rect::new(0.0, 0.0, f64::NAN, 900.0),
+                    false
+                ),
+                None,
+                "non-finite bounds must safely suppress {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_ocean_backdrop_and_habitat_emit_sea_creatures_during_visit_windows() {
+        let mut saw_jelly = false;
+        let mut saw_jelly_glow = false;
+        let mut saw_fish = false;
+        let mut saw_manta = false;
+        let mut saw_jelly_hidden = false;
+        let mut saw_fish_hidden = false;
+        let mut saw_manta_hidden = false;
+
+        for step in 0..=80_u64 {
+            let t = step * 500;
+            let mut scene = RenderScene::new(
+                1440,
+                900,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            append_biome_backdrop(&mut scene, "deep-ocean", 1440.0, 900.0, t, false);
+
+            if let Some(j) = scene.sprites.iter().find(|s| s.id == "bg_ocean_jellyfish") {
+                saw_jelly = true;
+                assert_eq!(j.z_layer, Z_BACKDROP);
+                assert_eq!((j.tex_w, j.tex_h), (10, 12));
+                if let Some(g) = scene
+                    .glows
+                    .iter()
+                    .find(|g| g.id == "bg_ocean_jellyfish_glow")
+                {
+                    saw_jelly_glow = true;
+                    assert_eq!(g.z_layer, Z_BACKDROP);
+                }
+            } else {
+                saw_jelly_hidden = true;
+            }
+
+            if let Some(f) = scene.sprites.iter().find(|s| s.id == "bg_ocean_fish") {
+                saw_fish = true;
+                assert_eq!(f.z_layer, Z_BACKDROP);
+                assert_eq!((f.tex_w, f.tex_h), (10, 6));
+            } else {
+                saw_fish_hidden = true;
+            }
+
+            if let Some(m) = scene.sprites.iter().find(|s| s.id == "bg_ocean_manta") {
+                saw_manta = true;
+                assert_eq!(m.z_layer, Z_BACKDROP);
+                assert_eq!((m.tex_w, m.tex_h), (14, 8));
+            } else {
+                saw_manta_hidden = true;
+            }
+        }
+
+        assert!(saw_jelly && saw_jelly_hidden && saw_jelly_glow);
+        assert!(saw_fish && saw_fish_hidden);
+        assert!(saw_manta && saw_manta_hidden);
+
+        // Habitat stage emits periodic tiny fish at Z_PANEL inside stage_rect.
+        let stage = Rect::new(12.0, 48.0, 268.0, 92.0);
+        let mut saw_hab_fish = false;
+        let mut saw_hab_hidden = false;
+        for step in 0..=64_u64 {
+            let t = step * 500;
+            let mut scene = RenderScene::new(
+                300,
+                200,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            append_habitat_room_scene(&mut scene, "deep-ocean", stage, t, false);
+            if let Some(f) = scene.sprites.iter().find(|s| s.id == "hab_ocean_fish") {
+                saw_hab_fish = true;
+                assert_eq!(f.z_layer, Z_PANEL);
+                assert_eq!((f.tex_w, f.tex_h), (10, 6));
+                assert!(f.x >= stage.x && f.x + f.width <= stage.right());
+            } else {
+                saw_hab_hidden = true;
+            }
+        }
+        assert!(saw_hab_fish && saw_hab_hidden);
+
+        // reduce_motion=true produces identical scenes with zero moving sea creatures.
+        let mut bg_rm0 = RenderScene::new(
+            1440,
+            900,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        let mut bg_rm1 = RenderScene::new(
+            1440,
+            900,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_biome_backdrop(&mut bg_rm0, "deep-ocean", 1440.0, 900.0, 0, true);
+        append_biome_backdrop(&mut bg_rm1, "deep-ocean", 1440.0, 900.0, 22_000, true);
+        assert_eq!(bg_rm0, bg_rm1);
+        assert!(bg_rm0.sprites.is_empty());
     }
 }
