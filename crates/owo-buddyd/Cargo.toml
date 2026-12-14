@@ -27,6 +27,7 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11.1", default-features = false, features = ["metal"] }
+candle-metal-kernels = { version = "0.11.1", default-features = false }
 candle-transformers = { version = "0.11.1", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
