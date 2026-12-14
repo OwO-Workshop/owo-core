@@ -541,6 +541,20 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     let mut server = HubServer::bind(&sock_path, hub)?;
     let shutdown = Arc::new(AtomicBool::new(false));
 
+    // Pin the baseline before Mux can queue its own delayed Boring config seed.
+    let mut admin = connect_client(&sock_path, "e2e-admin")?;
+    admin.call(
+        "config.set",
+        Map::from_iter([(
+            "entries".into(),
+            json!([
+                { "key": "display.mode", "value": "boring" },
+                { "key": "display.palette", "value": "default" },
+                { "key": "display.biome", "value": "default" }
+            ]),
+        )]),
+    )?;
+
     // 1. Start owo-hw-broker (--virtual-pad --virtual-terminal) sharing deterministic Clock.
     let hw_broker = HwBroker::new(
         HwBrokerConfig {
@@ -564,21 +578,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         })
     };
 
-    // 2. Start owo-buddyd sharing deterministic Clock.
-    let mut buddy_cfg = BuddyServiceConfig::new(buddy_root);
-    buddy_cfg.display_mode = "fun".to_owned();
-    let (buddy_svc, _) = BuddyService::new_manual(buddy_cfg, Arc::clone(&clock_dyn))?;
-    let buddy_arc = Arc::new(Mutex::new(buddy_svc));
-    let buddy_thread = {
-        let sock = sock_path.clone();
-        let svc = Arc::clone(&buddy_arc);
-        let stop = Arc::clone(&shutdown);
-        thread::spawn(move || {
-            let _ = run_buddy_loop(&sock, svc, stop);
-        })
-    };
-
-    // 3. Start owo-mux --headless runtime with wired MuxSlotBridge + MetalOffscreenTarget.
+    // 2. Start owo-mux --headless runtime with wired MuxSlotBridge + MetalOffscreenTarget.
     let metal = MetalOffscreenTarget::new()?;
     let mux_rt = MuxRuntime::new(
         ArcClockAdapter(Arc::clone(&shared_clock)),
@@ -597,7 +597,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         })
     };
 
-    // 4. Start real Swift owo-macrosd binary when built/discovered alongside wire-faithful chord bridge.
+    // 3. Start real Swift owo-macrosd binary when built/discovered alongside wire-faithful chord bridge.
     let swift_bin = discover_swift_macros_binary();
     if env::var("OWO_E2E_REQUIRE_SWIFT_MACROS").ok().as_deref() == Some("1")
         && swift_bin.is_none()
@@ -640,9 +640,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         })
     };
 
-    let mut admin = connect_client(&sock_path, "e2e-admin")?;
     wait_for_service(&mut admin, "hw", Duration::from_secs(3))?;
-    wait_for_service(&mut admin, "buddy", Duration::from_secs(3))?;
     wait_for_service(&mut admin, "mux", Duration::from_secs(3))?;
     wait_for_service(&mut admin, "macros", Duration::from_secs(3))?;
 
@@ -696,7 +694,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Flip display.mode = "fun" via config.set and wait for owo-mux + owo-buddyd to sync.
+    // Commit the Fun transition before starting Buddy.
     let _ = admin.call(
         "config.set",
         json!({
@@ -710,16 +708,33 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
+    // Buddy exits on Boring. Start it only after Control commits Fun, just
+    // as a cold start would, then require both ends of the stream to attach.
+    let buddy_cfg = BuddyServiceConfig::new(buddy_root);
+    let (buddy_svc, _) = BuddyService::new_manual(buddy_cfg, Arc::clone(&clock_dyn))?;
+    let buddy_arc = Arc::new(Mutex::new(buddy_svc));
+    let buddy_thread = {
+        let sock = sock_path.clone();
+        let svc = Arc::clone(&buddy_arc);
+        let stop = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            let _ = run_buddy_loop(&sock, svc, stop);
+        })
+    };
+
+    wait_for_service(&mut admin, "buddy", Duration::from_secs(3))?;
     let fun_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let st = call_service(&mut admin, "mux", "status", Map::new())?;
+        let buddy_attached = buddy_arc.lock().map_err(|_| "buddy lock poisoned")?.shm_stream_count() > 0;
         if st.get("display_mode").and_then(Value::as_str) == Some("fun")
             && st.get("shm_attached").and_then(Value::as_bool) == Some(true)
+            && buddy_attached
         {
             break;
         }
         if Instant::now() >= fun_deadline {
-            return Err(format!("timed out waiting for owo-mux fun+shm ready, last status: {st:?}").into());
+            return Err(format!("timed out waiting for Fun stream, buddy_attached={buddy_attached}, mux={st:?}").into());
         }
         thread::sleep(Duration::from_millis(20));
     }
