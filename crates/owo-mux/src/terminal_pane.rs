@@ -353,6 +353,8 @@ pub struct TerminalCell {
     pub underline: bool,
     pub inverse: bool,
     pub wide_continuation: bool,
+    /// Last cell before VT automatic wrapping.
+    pub soft_wrap: bool,
     pub hyperlink_id: Option<NonZeroU32>,
 }
 
@@ -367,6 +369,7 @@ impl Default for TerminalCell {
             underline: false,
             inverse: false,
             wide_continuation: false,
+            soft_wrap: false,
             hyperlink_id: None,
         }
     }
@@ -515,6 +518,7 @@ pub struct Vt100Screen {
     selection: Option<TerminalSelection>,
     title: Option<String>,
     cwd: Option<String>,
+    cwd_host: String,
     osc_agent_signal: Option<AgentActivitySignal>,
     bell_count: u64,
     parser: ParserState,
@@ -554,6 +558,7 @@ impl Vt100Screen {
             selection: None,
             title: None,
             cwd: None,
+            cwd_host: String::new(),
             osc_agent_signal: None,
             bell_count: 0,
             parser: ParserState::Ground,
@@ -595,6 +600,7 @@ impl Vt100Screen {
             selection: None,
             title: None,
             cwd: None,
+            cwd_host: String::new(),
             osc_agent_signal: None,
             bell_count: 0,
             parser: ParserState::Ground,
@@ -626,6 +632,10 @@ impl Vt100Screen {
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    pub(crate) fn cwd_host(&self) -> &str {
+        &self.cwd_host
     }
 
     /// Current working directory reported via `OSC 7;file://host/path`.
@@ -810,7 +820,7 @@ impl Vt100Screen {
         }
     }
 
-    fn row_cells_at_abs(&self, abs_row: usize) -> Option<&[TerminalCell]> {
+    pub(crate) fn row_cells_at_abs(&self, abs_row: usize) -> Option<&[TerminalCell]> {
         if self.in_alternate_screen() {
             self.cells.get(abs_row).map(Vec::as_slice)
         } else {
@@ -1151,6 +1161,18 @@ impl Vt100Screen {
         }
     }
 
+    fn wrap_line(&mut self) {
+        if let Some(last) = self
+            .cells
+            .get_mut(usize::from(self.cursor_row))
+            .and_then(|r| r.last_mut())
+        {
+            last.soft_wrap = true;
+        }
+        self.cursor_col = 0;
+        self.line_feed();
+    }
+
     fn put_char(&mut self, ch: char) {
         let width = char_display_width(ch);
         if width == 0 {
@@ -1158,8 +1180,7 @@ impl Vt100Screen {
         }
         if width == 2 && self.cols >= 2 {
             if self.cursor_col >= self.cols {
-                self.cursor_col = 0;
-                self.line_feed();
+                self.wrap_line();
             } else if self.cursor_col + 1 >= self.cols {
                 let r = usize::from(self.cursor_row);
                 let c = usize::from(self.cursor_col);
@@ -1167,8 +1188,7 @@ impl Vt100Screen {
                 if let Some(cell) = self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
                     *cell = TerminalCell::default();
                 }
-                self.cursor_col = 0;
-                self.line_feed();
+                self.wrap_line();
             }
             let r = usize::from(self.cursor_row);
             let c = usize::from(self.cursor_col);
@@ -1185,6 +1205,7 @@ impl Vt100Screen {
                         underline: self.active_underline,
                         inverse: self.active_inverse,
                         wide_continuation: false,
+                        soft_wrap: false,
                         hyperlink_id: self.active_hyperlink,
                     };
                 }
@@ -1198,6 +1219,7 @@ impl Vt100Screen {
                         underline: self.active_underline,
                         inverse: self.active_inverse,
                         wide_continuation: true,
+                        soft_wrap: false,
                         hyperlink_id: self.active_hyperlink,
                     };
                 }
@@ -1207,8 +1229,7 @@ impl Vt100Screen {
         }
 
         if self.cursor_col >= self.cols {
-            self.cursor_col = 0;
-            self.line_feed();
+            self.wrap_line();
         }
         let r = usize::from(self.cursor_row);
         let c = usize::from(self.cursor_col);
@@ -1223,6 +1244,7 @@ impl Vt100Screen {
                 underline: self.active_underline,
                 inverse: self.active_inverse,
                 wide_continuation: false,
+                soft_wrap: false,
                 hyperlink_id: self.active_hyperlink,
             };
         }
@@ -1451,6 +1473,7 @@ impl Vt100Screen {
             self.title = Some(rest.to_owned());
         } else if let Some(rest) = payload.strip_prefix("7;") {
             if let Some(path) = parse_osc7_cwd(rest) {
+                self.cwd_host = rest[7..].split('/').next().unwrap_or_default().into();
                 self.cwd = Some(path);
             }
         } else if let Some(rest) = payload.strip_prefix("8;") {

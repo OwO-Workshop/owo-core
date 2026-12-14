@@ -1092,6 +1092,10 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
 /// Callback invoked when the user clicks an external artifact (`.html`/`.png`/`.pdf`).
 pub type ArtifactOpener = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
 
+/// The platform host supplies this adapter only for an interactive window.
+pub type LinkOpener = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> + Send>;
+
 #[derive(Debug, Clone, Default)]
 struct CachedSessionTickets {
     tickets: Vec<TicketEntry>,
@@ -1139,6 +1143,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
     pending_artifact_open: Option<PathBuf>,
     artifact_opener: Option<ArtifactOpener>,
+    links: Option<(PathBuf, LinkOpener)>,
     pending_refresh_request: Option<RefreshRequest>,
     pending_owod_refresh: bool,
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
@@ -1260,6 +1265,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             session_artifacts_cache: HashMap::new(),
             pending_artifact_open: None,
             artifact_opener: None,
+            links: None,
             pending_refresh_request: None,
             pending_owod_refresh: false,
             discovered_component_plugins: BTreeMap::new(),
@@ -2087,6 +2093,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Configures (or clears) the external opener callback for `.html`/`.png`/`.pdf` artifacts.
     pub fn set_artifact_opener(&mut self, opener: Option<ArtifactOpener>) {
         self.artifact_opener = opener;
+    }
+
+    /// Bind terminal activation to the window's own Control hub. Headless by default.
+    pub fn set_link_opener(&mut self, socket: PathBuf, opener: LinkOpener) {
+        self.links = Some((socket, opener));
+    }
+
+    /// Run the returned one-shot client off the AppKit thread and outside the runtime lock.
+    pub fn take_link_request(&mut self) -> Option<LinkRequest> {
+        let link = self.shell.take_link_activation()?;
+        let socket = self.links.as_ref()?.0.clone();
+        Some(Box::new(move || {
+            let mut client = connect_config_client(&socket, "mux-link")?;
+            let params = json!({"service_id":"mux","action":"open_link","arguments":{
+                "row":link.row,"column":link.col,"session":link.session,"expected":link.text
+            },"timeout_ms":500});
+            let Value::Object(params) = params else {
+                return Err(CtlError::InvalidParams("invalid link request".into()));
+            };
+            client.call("service.call", params)
+        }))
     }
 
     /// Drains the most recent external artifact open path triggered by clicking an artifact.
@@ -4104,6 +4131,22 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 false,
             ),
+            {
+                let mut spec = cmd(
+                    "open_link",
+                    "Open a terminal link by zero-based viewport row and column. Optional session ID and expected text guard against stale clicks.",
+                    RiskTier::Write,
+                    false,
+                );
+                spec.input_schema.insert("required".into(), json!(["row", "column"]));
+                spec.input_schema.insert("properties".into(), json!({
+                    "row":{"type":"integer","minimum":0},
+                    "column":{"type":"integer","minimum":0},
+                    "expected":{"type":"string"},
+                    "session":{"type":"string"}
+                }));
+                spec
+            },
             cmd(
                 "session_next",
                 "Cycle OwO Mux to the next active left-rail session.",
@@ -7416,6 +7459,53 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     })?;
     match action {
         "status" => Ok(guard.status()),
+        "open_link" => {
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "expected a visible terminal link at row and column".to_owned(),
+                )
+            };
+            let args = arguments.ok_or_else(invalid)?;
+            let index = |key| {
+                args.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|i| u16::try_from(i).ok())
+                    .ok_or_else(invalid)
+            };
+            let link = guard
+                .shell
+                .link_at(index("row")?, index("column")?)
+                .ok_or_else(invalid)?;
+            if args.get("session").is_some_and(|v| v != &link.session)
+                || args.get("expected").is_some_and(|v| v != &link.text)
+            {
+                return Err((ErrorCode::Conflict, "terminal link changed".into()));
+            }
+            let target = guard.shell.resolve_link(&link.text).ok_or_else(|| {
+                (
+                    ErrorCode::Unavailable,
+                    "local target unavailable or unsupported".into(),
+                )
+            })?;
+            let (_, open) = guard.links.as_ref().ok_or_else(|| {
+                (
+                    ErrorCode::Unavailable,
+                    "requires an interactive Mux window".into(),
+                )
+            })?;
+            let open = Arc::clone(open);
+            drop(guard);
+            open(&target).map_err(|e| {
+                let code = if e.kind() == io::ErrorKind::TimedOut {
+                    ErrorCode::Timeout
+                } else {
+                    ErrorCode::Unavailable
+                };
+                (code, e.to_string())
+            })?;
+            Ok(Map::from_iter([("opened".into(), Value::Bool(true))]))
+        }
         "capture" => {
             let args_val =
                 arguments.map_or_else(|| Value::Object(Map::new()), |m| Value::Object(m.clone()));

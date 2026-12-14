@@ -24,6 +24,7 @@ pub use owo_ctl::session_presets;
 pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;
+mod terminal_link;
 pub mod terminal_pane;
 pub mod text_editor;
 pub mod top_bar;

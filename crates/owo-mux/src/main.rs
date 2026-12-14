@@ -1183,8 +1183,25 @@ mod macos_window {
                 };
                 if let Ok(mut rt) = ui.runtime.lock() {
                     let was_right_open = rt.shell().right_panel().is_open;
+                    let release = batch
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, InjectEvent::PointerUp { .. }));
                     if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
+                    } else if release {
+                        if let Some(request) = rt.take_link_request() {
+                            if let Err(err) = std::thread::Builder::new()
+                                .name("mux-link".into())
+                                .spawn(move || {
+                                    if let Err(err) = request() {
+                                        eprintln!("owo-mux link unavailable: {err}")
+                                    }
+                                })
+                            {
+                                eprintln!("owo-mux link worker unavailable: {err}")
+                            }
+                        }
                     }
                     if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
                         let _ = write_clipboard_string(&clip_text);
@@ -3228,34 +3245,46 @@ fn main() -> ExitCode {
                 .set_anim_boot_seed(owo_mux::anim::boot_random_seed());
             rt.shell_mut()
                 .apply_capture_state(&opts.capture_state, init_ms);
+            let socket = opts.socket.clone().or_else(|| resolve_socket_path().ok());
+            if let Some(path) = socket.as_ref() {
+                rt.set_link_opener(
+                    path.clone(),
+                    Arc::new(|target| {
+                        let status = std::process::Command::new("/usr/bin/open")
+                            .arg(target)
+                            .status()?;
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other(format!("macOS open returned {status}")))
+                        }
+                    }),
+                );
+            }
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));
             let explicit_sock = opts.socket.is_some();
-            let worker = opts
-                .socket
-                .clone()
-                .or_else(|| resolve_socket_path().ok())
-                .and_then(|sock| {
-                    if !sock.exists() {
-                        if explicit_sock {
-                            eprintln!(
-                                "owo-mux: requested socket '{}' does not exist; starting offline",
-                                sock.display()
-                            );
-                        }
-                        return None;
+            let worker = socket.and_then(|sock| {
+                if !sock.exists() {
+                    if explicit_sock {
+                        eprintln!(
+                            "owo-mux: requested socket '{}' does not exist; starting offline",
+                            sock.display()
+                        );
                     }
-                    let worker_rt = Arc::clone(&rt_arc);
-                    let worker_stop = Arc::clone(&shutdown);
-                    thread::Builder::new()
-                        .name("owo-mux-owod".to_owned())
-                        .spawn(move || {
-                            if let Err(err) = run_owod_mux_loop(&sock, worker_rt, worker_stop) {
-                                eprintln!("owo-mux owod loop exited: {err}");
-                            }
-                        })
-                        .ok()
-                });
+                    return None;
+                }
+                let worker_rt = Arc::clone(&rt_arc);
+                let worker_stop = Arc::clone(&shutdown);
+                thread::Builder::new()
+                    .name("owo-mux-owod".to_owned())
+                    .spawn(move || {
+                        if let Err(err) = run_owod_mux_loop(&sock, worker_rt, worker_stop) {
+                            eprintln!("owo-mux owod loop exited: {err}");
+                        }
+                    })
+                    .ok()
+            });
             let binary_watch = BinaryWatch::capture(
                 std::env::current_exe().ok(),
                 resolve_release_current_binary(opts.owo_home.as_deref()),

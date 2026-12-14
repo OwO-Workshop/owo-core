@@ -1,6 +1,8 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
 #[path = "control_parity/presets.rs"]
 mod presets;
+#[path = "control_parity/links.rs"]
+mod links;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -319,6 +321,7 @@ const CASES: &[Case] = &[
     ("hw.inject", hw_inject_k1_parity),
     ("ptyd.preset", presets::catalog),
     ("ptyd.session_create", presets::launch),
+    ("mux.open_link", links::replay),
 ];
 
 fn require_case(name: &str) -> Result {
