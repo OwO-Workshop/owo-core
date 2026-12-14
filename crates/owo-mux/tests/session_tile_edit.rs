@@ -1,0 +1,158 @@
+use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_mux::{
+    clock::ManualClock,
+    headless::DOUBLE_TAP_WINDOW_MS as WINDOW,
+    shell::{BoringShell, CustomSessionPreset, PtyShellAction, SessionWorkspaceMode},
+};
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+fn key(s: &str) -> InjectEvent {
+    InjectEvent::KeyTap {
+        key: s.into(),
+        modifiers: vec!["cmd".into()],
+        count: 1,
+    }
+}
+fn click(s: &str) -> InjectEvent {
+    InjectEvent::PointerClick {
+        x: 0.,
+        y: 0.,
+        button: Some("left".into()),
+        count: 1,
+        target_id: Some(s.into()),
+    }
+}
+fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
+    InjectBatchParams {
+        surface: Some("mux".into()),
+        events,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn pending_shortcut_is_cancelled_on_blur() -> Result {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(10);
+    shell.inject_batch(&batch(vec![key("n")]), &clock)?;
+    shell.on_window_blur();
+    assert!(!shell.poll_pending_chords(10 + WINDOW));
+    assert!(shell.take_pty_actions().is_empty());
+    Ok(())
+}
+#[test]
+fn shortcut_window_has_one_unambiguous_deadline() -> Result {
+    for delay in 0..=WINDOW + 2 {
+        let mut shell = BoringShell::with_v16_live_workspace(None, None);
+        let clock = ManualClock::new(10);
+        shell.inject_batch(&batch(vec![key("n")]), &clock)?;
+        clock.advance_ms(delay);
+        let report = shell.inject_batch(&batch(vec![key("n")]), &clock)?;
+        assert_eq!(report.session_picker_open, delay < WINDOW, "delay {delay}");
+        shell.poll_pending_chords(10 + delay + WINDOW);
+        let actions = shell.take_pty_actions();
+        assert_eq!(
+            actions.len(),
+            if delay < WINDOW { 0 } else { 2 },
+            "delay {delay}"
+        );
+        assert!(actions.iter().all(|a| matches!(a,PtyShellAction::CreateSession{agent:Some(name),preset_id:None,..} if name=="shell")));
+    }
+    Ok(())
+}
+#[test]
+fn editing_tile_retains_identity_workspace_and_command_boundaries() -> Result {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(10);
+    let mut tile = CustomSessionPreset {
+        id: "stable".into(),
+        name: "Before".into(),
+        agent_kind: "codex".into(),
+        command: "my wrapper".into(),
+        args: vec!["".into(), "we're here".into(), "a\\b".into()],
+        workspace_mode: SessionWorkspaceMode::NewFolder {
+            parent_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            prefix: "demo".into(),
+        },
+        setup_commands: vec!["echo done".into()],
+    };
+    shell.upsert_custom_session_preset(tile.clone(), true, 10)?;
+    let edit = "session_picker_edit_stable";
+    shell.inject_batch(&batch(vec![key("n"), key("n"), click(edit)]), &clock)?;
+    assert!(shell.session_picker_creating_preset());
+    shell.inject_batch(
+        &batch(vec![
+            key("a"),
+            InjectEvent::Text {
+                text: "After".into(),
+            },
+            click("session_picker_preset_save"),
+        ]),
+        &clock,
+    )?;
+    tile.name = "After".into();
+    assert_eq!(shell.custom_session_presets(), &[tile]);
+    assert_eq!(shell.default_session_preset(), Some("stable"));
+    assert!(shell.take_pty_actions().is_empty());
+    Ok(())
+}
+#[test]
+fn compact_picker_has_distinct_targets_and_keyboard_edit_cancels_cleanly() -> Result {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(10);
+    let tile = CustomSessionPreset {
+        id: "saved".into(),
+        name: "Workspace with a very long saved session title".into(),
+        agent_kind: "shell".into(),
+        command: "zsh".into(),
+        args: vec!["-l".into()],
+        workspace_mode: SessionWorkspaceMode::Current,
+        setup_commands: Vec::new(),
+    };
+    shell.upsert_custom_session_preset(tile.clone(), true, 10)?;
+    shell.inject_batch(&batch(vec![key("n"), key("n")]), &clock)?;
+    for width in [320, 480, 1024] {
+        let (scene, rects) = shell.build_scene(width, 768, 1.0, 10)?;
+        let rect = |id: &str| {
+            rects
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or("missing tile target")
+        };
+        for pill in rects
+            .iter()
+            .filter(|r| r.id.starts_with("session_picker_agent_"))
+        {
+            assert!(
+                pill.width >= 46.0 && pill.x + pill.width < f64::from(width),
+                "{pill:?}"
+            );
+        }
+        let star = rect("session_picker_custom_default_saved")?;
+        let edit = rect("session_picker_edit_saved")?;
+        let delete = rect("session_picker_custom_del_saved")?;
+        assert!(star.x + star.width <= edit.x && edit.x + edit.width <= delete.x);
+        let label = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "session_picker_custom_saved_name")
+            .ok_or("missing tile name")?;
+        assert!(label.text.ends_with("..."));
+    }
+    shell.inject_batch(&batch(vec![key("enter")]), &clock)?;
+    assert!(shell.session_picker_creating_preset());
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "Discard me".into(),
+            },
+            click("session_picker_preset_cancel"),
+        ]),
+        &clock,
+    )?;
+    assert!(!shell.session_picker_creating_preset());
+    assert!(!shell.poll_pending_chords(10 + WINDOW));
+    assert_eq!(shell.custom_session_presets(), &[tile]);
+    assert!(shell.take_pty_actions().is_empty());
+    Ok(())
+}

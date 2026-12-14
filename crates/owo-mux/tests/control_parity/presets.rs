@@ -1,16 +1,16 @@
 //! Session tile replay. Mux runs its normal bridge on all three paths so
 //! the independent view must observe external writes without echoing them.
-use super::{Entry, LIMIT, Result, RpcClient, invoke_frontend, until};
+use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::{
     audio_queue::MockAudioBackend,
     clock::UptimeClock,
     render_target::MetalOffscreenTarget,
-    runtime_bridge::{MuxRuntime, run_owod_mux_loop},
+    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
 };
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
@@ -23,23 +23,26 @@ use std::time::Duration;
 type Runtime = MuxRuntime<MetalOffscreenTarget, UptimeClock, MockAudioBackend>;
 type Shared = Arc<Mutex<Runtime>>;
 
-fn click(id: &str) -> InjectBatchParams {
+fn tap(count: u8) -> InjectEvent {
+    InjectEvent::KeyTap {
+        key: "n".into(),
+        modifiers: vec!["cmd".into()],
+        count,
+    }
+}
+fn click(id: &str) -> InjectEvent {
+    InjectEvent::PointerClick {
+        x: 0.,
+        y: 0.,
+        button: Some("left".into()),
+        count: 1,
+        target_id: Some(id.to_owned()),
+    }
+}
+fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     InjectBatchParams {
         surface: Some("mux".into()),
-        events: vec![
-            InjectEvent::KeyTap {
-                key: "n".into(),
-                modifiers: vec!["cmd".into()],
-                count: 2,
-            },
-            InjectEvent::PointerClick {
-                x: 0.,
-                y: 0.,
-                button: Some("left".into()),
-                count: 1,
-                target_id: Some(id.to_owned()),
-            },
-        ],
+        events,
         extra: Map::new(),
     }
 }
@@ -81,7 +84,45 @@ impl owo_ptyd::WorkspaceResolver for TimedOutWorkspace {
     }
 }
 
-fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Value> {
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Catalog,
+    Quick,
+    Launch,
+    Timeout,
+}
+
+fn edit(mux: &Shared, name: &str, command: &str) -> Result {
+    let mut actions = if name == "Check" {
+        vec![tap(2), click("session_picker_new_preset")]
+    } else {
+        vec![click("session_picker_edit_check")]
+    };
+    let select = InjectEvent::KeyTap {
+        key: "a".into(),
+        modifiers: vec!["cmd".into()],
+        count: 1,
+    };
+    actions.extend([
+        select.clone(),
+        InjectEvent::Text { text: name.into() },
+        click("session_picker_preset_cmd"),
+        select,
+        InjectEvent::Text {
+            text: command.into(),
+        },
+        click("session_picker_preset_save"),
+    ]);
+    mux.lock()
+        .map_err(|_| "mux lock")?
+        .inject(&batch(actions))?;
+    Ok(())
+}
+
+fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
+    let launch = scenario != Scenario::Catalog;
+    let quick = scenario == Scenario::Quick;
+    let timeout = scenario == Scenario::Timeout;
     let socket = root.join("owod.sock");
     let data = root.join("ptyd");
     fs::create_dir(&data)?;
@@ -110,7 +151,7 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
     let mut preset = json!({"id":"check","name":"Check","agent_kind":"shell","workspace_mode":"current","command":"/bin/sh","args":["-c","printf '%s\\n' \"$1\" >> marker; exec /bin/cat","demo","two words"]});
-    if launch {
+    if launch && !quick {
         observer.dispatch_dynamic(
             "ptyd",
             "preset",
@@ -154,12 +195,26 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
                 .ok_or_else(|| "missing frontend reply".into())
         };
         let mut outcomes = Vec::new();
-        if launch {
+        if quick {
+            if matches!(entry, Entry::Simulator) {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.inject(&batch(vec![tap(1)]))?;
+                let deadline = rt.now_ms() + owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
+                assert!(rt.shell_mut().poll_pending_chords(deadline));
+            } else {
+                let reply = frontend(
+                    "session_create",
+                    json!({"title":"Terminal","cwd":cwd,"agent":"shell"}),
+                )?;
+                assert!(reply["session"].is_object(), "{reply}");
+            }
+            until(|| Ok(state(&mut observer)? == json!([2, 2])))?;
+        } else if launch {
             until(|| Ok(observed(&mux)? == json!([preset])))?;
             if matches!(entry, Entry::Simulator) {
                 mux.lock()
                     .map_err(|_| "mux lock")?
-                    .inject(&click("session_picker_custom_check"))?;
+                    .inject(&batch(vec![tap(2), click("session_picker_custom_check")]))?;
             } else {
                 let reply = frontend(
                     "session_create",
@@ -184,15 +239,21 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
         } else {
             for name in ["Check", "Renamed"] {
                 preset["name"] = json!(name);
+                preset["command"] = json!(if name == "Check" {
+                    "/bin/sh"
+                } else {
+                    "/bin/zsh"
+                });
+                preset["args"] = json!(["-c", "echo two words", ""]);
                 if matches!(entry, Entry::Simulator) {
-                    mux.lock()
-                        .map_err(|_| "mux lock")?
-                        .shell_mut()
-                        .upsert_custom_session_preset(
-                            serde_json::from_value(preset.clone())?,
-                            false,
-                            1000,
-                        )?;
+                    edit(
+                        &mux,
+                        name,
+                        &format!(
+                            "{} -c 'echo two words' ''",
+                            preset["command"].as_str().ok_or("command")?
+                        ),
+                    )?;
                 } else {
                     let saved = frontend("preset", json!({"op":"upsert","preset":preset}))?;
                     assert_eq!(saved["presets"], json!([preset]), "{saved}");
@@ -222,13 +283,12 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
             let mut bad = preset.clone();
             bad["command"] = json!("");
             if matches!(entry, Entry::Simulator) {
-                assert!(
-                    mux.lock()
-                        .map_err(|_| "mux lock")?
-                        .shell_mut()
-                        .upsert_custom_session_preset(serde_json::from_value(bad)?, false, 1001)
-                        .is_err()
-                );
+                assert!(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell_mut()
+                    .upsert_custom_session_preset(serde_json::from_value(bad)?, false, 1001)
+                    .is_err());
             } else {
                 let rejected = frontend("preset", json!({"op":"upsert","preset":bad}))?;
                 assert!(
@@ -240,9 +300,8 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
             }
             assert_eq!(observed(&mux)?, json!([preset]));
             if matches!(entry, Entry::Simulator) {
-                mux.lock()
-                    .map_err(|_| "mux lock")?
-                    .inject(&click("session_picker_custom_del_check"))?;
+                let delete = batch(vec![click("session_picker_custom_del_check")]);
+                mux.lock().map_err(|_| "mux lock")?.inject(&delete)?;
             } else {
                 assert_eq!(
                     frontend("preset", json!({"op":"remove","id":"check"}))?["presets"],
@@ -282,7 +341,14 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
                 3
             }
         );
-        assert_eq!(marker, if launched { "two words\n" } else { "" });
+        assert_eq!(
+            marker,
+            if launched && !quick {
+                "two words\n"
+            } else {
+                ""
+            }
+        );
         assert_eq!(
             counts,
             if launched {
@@ -304,7 +370,9 @@ fn exercise(entry: Entry, root: &Path, launch: bool, timeout: bool) -> Result<Va
     result
 }
 
-fn replay(launch: bool, timeout: bool) -> Result {
+fn replay(case: Scenario) -> Result {
+    let launch = case != Scenario::Catalog;
+    let timeout = case == Scenario::Timeout;
     let mut baseline = None;
     let action = if launch {
         "ptyd.session_create"
@@ -316,7 +384,9 @@ fn replay(launch: bool, timeout: bool) -> Result {
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let scenario = if timeout {
+        let scenario = if case == Scenario::Quick {
+            "quick"
+        } else if timeout {
             "timeout"
         } else if launch {
             "launch"
@@ -326,7 +396,7 @@ fn replay(launch: bool, timeout: bool) -> Result {
         let root =
             std::env::temp_dir().join(format!("t5p-{scenario}-{}-{label}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root, launch, timeout);
+        let result = exercise(entry, &root, case);
         fs::remove_dir_all(&root)?;
         let trace = result?;
         println!("{}", json!({"action":action,"entry":label,"trace":trace}));
@@ -341,14 +411,15 @@ fn replay(launch: bool, timeout: bool) -> Result {
     }
     println!(
         "{}",
-        json!({"action":action,"case":if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
+        json!({"action":action,"case":if case==Scenario::Quick{"single tap terminal"}else if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
     );
     Ok(())
 }
 pub(super) fn catalog() -> Result {
-    replay(false, false)
+    replay(Scenario::Catalog)
 }
 pub(super) fn launch() -> Result {
-    replay(true, false)?;
-    replay(true, true)
+    replay(Scenario::Quick)?;
+    replay(Scenario::Launch)?;
+    replay(Scenario::Timeout)
 }

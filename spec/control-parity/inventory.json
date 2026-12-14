@@ -81,7 +81,7 @@
     {
       "service": "ptyd",
       "source": "core",
-      "human": "OwO Mux named session tiles, folders, boxes and terminals",
+      "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, folders and boxes",
       "observable": "Preset catalog, session tree, scrollback, files and PTY writes",
       "actions": [
         "ptyd.artifact_list",

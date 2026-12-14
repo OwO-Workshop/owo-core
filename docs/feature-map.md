@@ -2,7 +2,7 @@
 
 ## Terminal links
 
-Every agent profile uses the same terminal gesture. Click a web address, an OSC 8 label or a local path. Hold Command while clicking when the terminal program captures the mouse. Dragging selects text. Changing sessions, losing focus or replacing the target before release cancels the open.
+Every agent profile uses the same terminal gesture. Click a web address, an OSC 8 label or a local path. Hold Command while clicking when the terminal program captures the mouse. Dragging selects text. Changing sessions, losing focus or replacing the target before release cancels the open. The same rules apply to sessions opened with [⌘N or a saved tile](session-presets.md).
 
 The native window sends a one-shot request through OwO Control. The owner reads the active viewport at the specified zero-based row and column, including scrollback. Pass the optional session ID and expected link text to reject stale requests.
 
