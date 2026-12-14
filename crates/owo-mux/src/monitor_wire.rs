@@ -852,10 +852,14 @@ impl MonitorWireState {
         );
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let modal_quad =
-            SceneQuad::v16_frame("monitor_modal", modal_rect, t.panel, modal_border, is_fun)
-                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-                .with_z_layer(Z_MODAL);
+        let modal_quad = SceneQuad::v16_modal_frame(
+            "monitor_modal",
+            modal_rect,
+            t.panel,
+            modal_border,
+            &theme.palette_id,
+            is_fun,
+        );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 

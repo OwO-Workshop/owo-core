@@ -364,13 +364,28 @@ impl BuddyAccessory {
     }
 }
 
-/// Session/ticket status pip semantic state (`htmlStatusPip` in `prototype-16.html`).
+/// Session/ticket semantic status lamp state (Figma 01 `5:189-243`, `prototype-16.html`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusPipKind {
     Ok,
+    Thinking,
+    Happy,
     Warn,
     Idle,
+    Sleeping,
     Err,
+}
+
+impl StatusPipKind {
+    /// Canonical 6-state semantic lamp set (`Ok`, `Thinking`, `Happy`, `Warn`, `Sleeping`, `Err`).
+    pub const SEMANTIC_SIX: [Self; 6] = [
+        Self::Ok,
+        Self::Thinking,
+        Self::Happy,
+        Self::Warn,
+        Self::Sleeping,
+        Self::Err,
+    ];
 }
 
 /// Tiny crisp pixel canvas builder shared by `px_icon` and `biome_art`.
@@ -896,9 +911,8 @@ fn rasterize_px_icon(icon: PxIcon, fg: ColorRgba) -> Arc<Vec<u8>> {
 // Biome-Native 8x8 Status Pips (prototype-16.html:6138-6211)
 // =========================================================================
 
-/// Builds a crisp `8x8` biome-native status pip sprite (`ancient-temple` rune diamond,
-/// `sakura-shrine` blossom, `cyber-arcade` heart/diamond/square, `deep-ocean` sonar ring,
-/// `fourth-of-july` star, `halloween` pumpkin/ghost, or crisp square fallback).
+/// Builds a crisp `8x8` biome-native 6-state semantic lamp sprite (`Ok`, `Thinking`, `Happy`,
+/// `Warn`, `Sleeping`, `Err`, plus `Idle`) with distinct `8x8` silhouettes per state.
 #[must_use]
 pub fn status_pip_sprite(
     id: &str,
@@ -909,64 +923,77 @@ pub fn status_pip_sprite(
     z_layer: u8,
 ) -> SceneSprite {
     let mut c = PixelCanvas::new(8, 8);
-    let is_idle = kind == StatusPipKind::Idle;
-    let opacity = fg.a;
+    let is_hollow = matches!(kind, StatusPipKind::Idle | StatusPipKind::Sleeping);
+    // Sleeping dims to 62% luminance (`Figma 5:243`: `--v16-idle (62%)`).
+    let base_opacity = if kind == StatusPipKind::Sleeping {
+        ((u16::from(fg.a) * 158 + 127) / 255) as u8
+    } else {
+        fg.a
+    };
     let fg = ColorRgba::rgb(fg.r, fg.g, fg.b);
+    let dim_fg = with_alpha(fg, 172);
+    let glint = rgb(0xff, 0xff, 0xff);
 
-    match biome_id {
+    let bg_cut = match biome_id {
         "ancient-temple" => {
             c.rect(3, 0, 2, 8, fg);
             c.rect(1, 2, 6, 4, fg);
-            if is_idle {
-                c.rect(3, 3, 2, 2, rgb(0x14, 0x10, 0x0d));
-            }
+            rgb(0x14, 0x10, 0x0d)
         }
         "sakura-shrine" => {
             c.rect(3, 0, 2, 2, fg);
             c.rect(3, 6, 2, 2, fg);
             c.rect(0, 3, 2, 2, fg);
             c.rect(6, 3, 2, 2, fg);
-            if is_idle {
-                c.rect(3, 3, 2, 2, rgb(0x17, 0x0d, 0x12));
-            } else {
+            if !is_hollow {
                 c.rect(2, 2, 4, 4, fg);
             }
+            rgb(0x17, 0x0d, 0x12)
         }
-        "cyber-arcade" => match kind {
-            StatusPipKind::Warn => {
-                c.rect(3, 1, 2, 6, fg);
-                c.rect(1, 3, 6, 2, fg);
+        "cyber-arcade" => {
+            match kind {
+                StatusPipKind::Warn => {
+                    c.rect(3, 1, 2, 6, fg);
+                    c.rect(1, 3, 6, 2, fg);
+                }
+                StatusPipKind::Idle | StatusPipKind::Sleeping => {
+                    c.rect(1, 1, 6, 6, fg);
+                    c.rect(2, 2, 4, 4, rgb(0x0b, 0x06, 0x14));
+                }
+                StatusPipKind::Thinking => {
+                    c.rect(0, 3, 2, 2, fg);
+                    c.rect(3, 3, 2, 2, dim_fg);
+                    c.rect(6, 3, 2, 2, fg);
+                }
+                StatusPipKind::Happy => {
+                    c.rect(3, 0, 2, 8, fg);
+                    c.rect(0, 3, 8, 2, fg);
+                    c.rect(2, 2, 4, 4, fg);
+                }
+                StatusPipKind::Ok | StatusPipKind::Err => {
+                    c.rect(1, 1, 2, 2, fg);
+                    c.rect(5, 1, 2, 2, fg);
+                    c.rect(0, 2, 8, 2, fg);
+                    c.rect(1, 4, 6, 1, fg);
+                    c.rect(2, 5, 4, 1, fg);
+                    c.rect(3, 6, 2, 1, fg);
+                }
             }
-            StatusPipKind::Idle => {
-                c.rect(1, 1, 6, 6, fg);
-                c.rect(2, 2, 4, 4, rgb(0x0b, 0x06, 0x14));
-            }
-            StatusPipKind::Ok | StatusPipKind::Err => {
-                c.rect(1, 1, 2, 2, fg);
-                c.rect(5, 1, 2, 2, fg);
-                c.rect(0, 2, 8, 2, fg);
-                c.rect(1, 4, 6, 1, fg);
-                c.rect(2, 5, 4, 1, fg);
-                c.rect(3, 6, 2, 1, fg);
-            }
-        },
+            rgb(0x0b, 0x06, 0x14)
+        }
         "deep-ocean" => {
             c.stroke_rect(0, 0, 8, 8, with_alpha(fg, 140));
             c.rect(2, 2, 4, 4, fg);
-            if is_idle {
-                c.rect(3, 3, 2, 2, rgb(0x04, 0x13, 0x1a));
-            }
+            rgb(0x04, 0x13, 0x1a)
         }
         "fourth-of-july" => {
             c.rect(3, 0, 2, 8, fg);
             c.rect(0, 3, 8, 2, fg);
             c.rect(2, 2, 4, 4, fg);
-            if is_idle {
-                c.rect(3, 3, 2, 2, rgb(0x0b, 0x11, 0x24));
-            }
+            rgb(0x0b, 0x11, 0x24)
         }
         "halloween" => {
-            if is_idle {
+            if is_hollow {
                 c.rect(2, 1, 4, 5, fg);
                 c.rect(1, 2, 6, 4, fg);
                 c.rect(1, 6, 2, 1, fg);
@@ -980,15 +1007,97 @@ pub fn status_pip_sprite(
                 c.rect(5, 3, 1, 1, rgb(0x12, 0x0c, 0x1a));
                 c.rect(2, 5, 4, 1, rgb(0x12, 0x0c, 0x1a));
             }
+            rgb(0x12, 0x0c, 0x1a)
         }
         _ => {
-            c.rect(1, 1, 6, 6, fg);
+            match kind {
+                StatusPipKind::Ok => {
+                    c.rect(1, 1, 6, 6, fg);
+                    c.rect(2, 2, 2, 2, with_alpha(glint, 96));
+                }
+                StatusPipKind::Thinking => {
+                    c.rect(0, 3, 2, 2, fg);
+                    c.rect(3, 3, 2, 2, dim_fg);
+                    c.rect(6, 3, 2, 2, fg);
+                    c.rect(3, 1, 2, 1, dim_fg);
+                }
+                StatusPipKind::Happy => {
+                    c.rect(3, 0, 2, 8, fg);
+                    c.rect(0, 3, 8, 2, fg);
+                    c.rect(2, 2, 4, 4, fg);
+                    c.rect(3, 3, 2, 2, glint);
+                }
+                StatusPipKind::Warn => {
+                    c.rect(3, 0, 2, 8, fg);
+                    c.rect(1, 2, 6, 4, fg);
+                    c.rect(3, 2, 2, 2, glint);
+                }
+                StatusPipKind::Idle => {
+                    c.stroke_rect(1, 1, 6, 6, fg);
+                }
+                StatusPipKind::Sleeping => {
+                    c.stroke_rect(1, 2, 6, 4, fg);
+                    c.rect(2, 4, 4, 1, fg);
+                }
+                StatusPipKind::Err => {
+                    c.rect(1, 1, 2, 2, fg);
+                    c.rect(5, 1, 2, 2, fg);
+                    c.rect(3, 3, 2, 2, fg);
+                    c.rect(1, 5, 2, 2, fg);
+                    c.rect(5, 5, 2, 2, fg);
+                }
+            }
+            CUTOUT_DARK
+        }
+    };
+
+    // Semantic micro-cues overlaid on biome-specific shapes so all 6 states remain distinct.
+    let is_named_biome = matches!(
+        biome_id,
+        "ancient-temple"
+            | "sakura-shrine"
+            | "cyber-arcade"
+            | "deep-ocean"
+            | "fourth-of-july"
+            | "halloween"
+    );
+    if is_named_biome {
+        match kind {
+            StatusPipKind::Ok => {}
+            StatusPipKind::Thinking => {
+                c.rect(1, 3, 1, 2, bg_cut);
+                c.rect(6, 3, 1, 2, bg_cut);
+                c.rect(3, 3, 2, 2, glint);
+            }
+            StatusPipKind::Happy => {
+                c.rect(3, 3, 2, 2, glint);
+                c.rect(0, 0, 1, 1, glint);
+                c.rect(7, 0, 1, 1, glint);
+            }
+            StatusPipKind::Warn => {
+                c.rect(3, 1, 2, 3, glint);
+                c.rect(3, 5, 2, 1, bg_cut);
+            }
+            StatusPipKind::Idle => {
+                c.rect(3, 3, 2, 2, bg_cut);
+            }
+            StatusPipKind::Sleeping => {
+                c.rect(2, 3, 4, 1, bg_cut);
+                c.rect(2, 4, 4, 1, fg);
+            }
+            StatusPipKind::Err => {
+                c.rect(2, 2, 1, 1, bg_cut);
+                c.rect(5, 2, 1, 1, bg_cut);
+                c.rect(2, 5, 1, 1, bg_cut);
+                c.rect(5, 5, 1, 1, bg_cut);
+                c.rect(3, 3, 2, 2, glint);
+            }
         }
     }
 
-    if opacity < 255 {
+    if base_opacity < 255 {
         for px in c.rgba.as_chunks_mut::<4>().0 {
-            px[3] = ((u16::from(px[3]) * u16::from(opacity) + 127) / 255) as u8;
+            px[3] = ((u16::from(px[3]) * u16::from(base_opacity) + 127) / 255) as u8;
         }
     }
 

@@ -15,8 +15,9 @@ use crate::px_icon::{
     buddy_accessory_sprite, buddy_hat_sprite, BuddyAccessory, BuddyHat, PixelCanvas,
 };
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneSprite, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM,
+    ColorRgba, Rect, RenderScene, SceneGlow, SceneSprite, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM,
 };
+use crate::DisplayMode;
 
 /// Hard 30-day memory ceiling for `OwO Mux` sprite/atlas textures (`64 MiB`, `CHARTER.md` §10.6).
 pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -1071,6 +1072,76 @@ impl BuddyPose {
     }
 }
 
+/// Returns logical-point `(dx, dy)` pose-synced bob offsets for buddy hats and accessories
+/// aligned to the 8-frame sheet cadence (`prototype-16.html:2646-2666`).
+///
+/// Offsets are expressed in 1/16ths of `rect` (matching the canonical `16x16` buddy pixel grid)
+/// and horizontally mirrored when `flip_x` is `true`.
+#[must_use]
+pub fn buddy_overlay_bob_offset(
+    pose: BuddyPose,
+    frame_idx: u32,
+    rect: Rect,
+    flip_x: bool,
+) -> (f64, f64) {
+    let col = (frame_idx % 8) as usize;
+    let (grid_dx, grid_dy): (f64, f64) = match pose {
+        BuddyPose::Typing => {
+            const DY: [f64; 8] = [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0, -1.0];
+            (0.0, DY[col])
+        }
+        BuddyPose::Waving => {
+            const DY: [f64; 8] = [0.0, -1.0, -2.0, -1.0, 0.0, -1.0, -2.0, -1.0];
+            (0.0, DY[col])
+        }
+        BuddyPose::Snoozing => {
+            const DY: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+            (0.0, DY[col])
+        }
+        BuddyPose::Alarmed => {
+            const DX: [f64; 8] = [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0];
+            (DX[col], 0.0)
+        }
+    };
+    let signed_dx = if flip_x { -grid_dx } else { grid_dx };
+    (
+        rect.width * (signed_dx / 16.0),
+        rect.height * (grid_dy / 16.0),
+    )
+}
+
+/// Returns the canonical biome rim glow RGB tint behind Fun-mode buddy sprites.
+#[must_use]
+pub const fn biome_rim_glow_color(biome_id: &str) -> ColorRgba {
+    match biome_id.as_bytes() {
+        b"space" => ColorRgba::rgb(0x38, 0xbd, 0xf8),
+        b"christmas" => ColorRgba::rgb(0xf8, 0x71, 0x71),
+        b"cozy-studio" => ColorRgba::rgb(0xf5, 0x9e, 0x0b),
+        b"deep-ocean" => ColorRgba::rgb(0x2d, 0xd4, 0xbf),
+        b"sakura-shrine" => ColorRgba::rgb(0xf4, 0x72, 0xb6),
+        b"cyber-arcade" => ColorRgba::rgb(0xe8, 0x79, 0xf9),
+        b"enchanted-forest" => ColorRgba::rgb(0xa3, 0xe6, 0x35),
+        b"fourth-of-july" => ColorRgba::rgb(0xf4, 0x3f, 0x5e),
+        b"halloween" => ColorRgba::rgb(0xfb, 0x92, 0x3c),
+        _ => ColorRgba::rgb(0xff, 0x9f, 0x1c),
+    }
+}
+
+fn build_silhouette_shadow(rgba: &[u8]) -> Arc<Vec<u8>> {
+    let mut out = vec![0u8; rgba.len()];
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        if src[3] > 0 {
+            dst[3] = ((u16::from(src[3]) * 166 + 127) / 255) as u8;
+        }
+    }
+    Arc::new(out)
+}
+
 /// Optional status marker overlaid on the upper-right corner of a buddy sprite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BuddyBadge {
@@ -1156,8 +1227,10 @@ pub struct BuddyCatalog {
     owo_home: Option<PathBuf>,
     sheets: [OnceLock<Option<AtlasSpriteSheet>>; 16],
     frames: RwLock<BuddyFrameMap>,
+    shadow_frames: RwLock<BuddyFrameMap>,
     runtime: RwLock<Vec<RuntimeBuddyRecord>>,
     runtime_frames: RwLock<RuntimeFrameMap>,
+    runtime_shadow_frames: RwLock<RuntimeFrameMap>,
 }
 
 impl Default for BuddyCatalog {
@@ -1192,8 +1265,10 @@ impl BuddyCatalog {
             owo_home: owo_home.map(Path::to_path_buf),
             sheets: std::array::from_fn(|_| OnceLock::new()),
             frames: RwLock::new(HashMap::new()),
+            shadow_frames: RwLock::new(HashMap::new()),
             runtime: RwLock::new(Vec::new()),
             runtime_frames: RwLock::new(HashMap::new()),
+            runtime_shadow_frames: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1235,6 +1310,9 @@ impl BuddyCatalog {
         }
         if let Ok(mut fguard) = self.runtime_frames.write() {
             fguard.retain(|(cached_id, _), _| cached_id != &id);
+        }
+        if let Ok(mut sguard) = self.runtime_shadow_frames.write() {
+            sguard.retain(|(cached_id, _), _| cached_id != &id);
         }
     }
 
@@ -1446,7 +1524,64 @@ impl BuddyCatalog {
             .map(|(_, _, rgba)| rgba)
     }
 
-    /// Pushes a buddy sprite together with optional accessory, hat, and status badge (`zZ` / `!` / `?`).
+    fn frame_shadow_rgba_with_dims(
+        &self,
+        buddy_id: &str,
+        pose: BuddyPose,
+        frame_idx: u32,
+        fw: u32,
+        fh: u32,
+        rgba: &[u8],
+    ) -> Arc<Vec<u8>> {
+        let is_runtime = self
+            .runtime
+            .read()
+            .ok()
+            .is_some_and(|g| g.iter().any(|r| r.meta.id == buddy_id));
+        if is_runtime {
+            let linear_frame = self
+                .runtime
+                .read()
+                .ok()
+                .and_then(|g| {
+                    let rec = g.iter().find(|r| r.meta.id == buddy_id)?;
+                    let cols = rec.sheet.cols().max(1);
+                    let rows = rec.sheet.rows().max(1);
+                    let row = pose.row().min(rows - 1);
+                    Some(row.saturating_mul(cols).saturating_add(frame_idx % cols))
+                })
+                .unwrap_or(0);
+            let key = (buddy_id.to_owned(), linear_frame);
+            if let Ok(guard) = self.runtime_shadow_frames.read() {
+                if let Some((_, _, cached)) = guard.get(&key) {
+                    return Arc::clone(cached);
+                }
+            }
+            let shadow = build_silhouette_shadow(rgba);
+            if let Ok(mut guard) = self.runtime_shadow_frames.write() {
+                guard.insert(key, (fw, fh, Arc::clone(&shadow)));
+            }
+            return shadow;
+        }
+        if let Some(idx) = Self::index_of(buddy_id) {
+            let linear_frame = pose.row() * 8 + (frame_idx % 8);
+            let key = (idx, linear_frame);
+            if let Ok(guard) = self.shadow_frames.read() {
+                if let Some(cached) = guard.get(&key) {
+                    return Arc::clone(cached);
+                }
+            }
+            let shadow = build_silhouette_shadow(rgba);
+            if let Ok(mut guard) = self.shadow_frames.write() {
+                guard.insert(key, Arc::clone(&shadow));
+            }
+            return shadow;
+        }
+        build_silhouette_shadow(rgba)
+    }
+
+    /// Pushes a buddy sprite together with Fun-mode `2px` drop shadow, subtle biome rim glow,
+    /// and pose-synced accessory, hat, and status badge (`zZ` / `!` / `?`).
     pub fn push_buddy_composite(
         &self,
         scene: &mut RenderScene,
@@ -1457,37 +1592,68 @@ impl BuddyCatalog {
         style: BuddyStyle<'_>,
     ) {
         let (pose, frame_idx) = pose_frame;
-        let frame = self
-            .frame_rgba_with_dims(buddy_id, pose, frame_idx)
-            .or_else(|| {
-                if buddy_id != "owo_bot" {
-                    self.frame_rgba_with_dims("owo_bot", pose, frame_idx)
-                } else {
-                    None
-                }
-            });
+        let (resolved_id, frame) = match self.frame_rgba_with_dims(buddy_id, pose, frame_idx) {
+            Some(f) => (buddy_id, Some(f)),
+            None if buddy_id != "owo_bot" => {
+                ("owo_bot", self.frame_rgba_with_dims("owo_bot", pose, frame_idx))
+            }
+            None => (buddy_id, None),
+        };
         if let Some((fw, fh, rgba)) = frame {
+            if scene.display_mode == DisplayMode::Fun {
+                let rim = biome_rim_glow_color(style.biome_id);
+                let rim_radius = (rect.width * 0.62).clamp(14.0, 28.0);
+                scene.push_glow(SceneGlow::new(
+                    format!("{id}_rim_glow"),
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    rim_radius,
+                    [
+                        ColorRgba::rgba(rim.r, rim.g, rim.b, 64),
+                        ColorRgba::rgba(rim.r, rim.g, rim.b, 24),
+                        ColorRgba::rgba(rim.r, rim.g, rim.b, 0),
+                    ],
+                    style.z_layer,
+                ));
+                let shadow_rgba =
+                    self.frame_shadow_rgba_with_dims(resolved_id, pose, frame_idx, fw, fh, &rgba);
+                scene.push_sprite(
+                    SceneSprite::new(
+                        format!("{id}_shadow"),
+                        Rect::new(rect.x, rect.y + 2.0, rect.width, rect.height),
+                        fw,
+                        fh,
+                        shadow_rgba,
+                    )
+                    .with_flip_x(style.flip_x)
+                    .with_z_layer(style.z_layer),
+                );
+            }
             scene.push_sprite(
                 SceneSprite::new(id, rect, fw, fh, rgba)
                     .with_flip_x(style.flip_x)
                     .with_z_layer(style.z_layer),
             );
-            self.push_buddy_overlays(scene, id, rect, style);
+            self.push_buddy_overlays(scene, id, pose_frame, rect, style);
         }
     }
 
-    /// Pushes optional accessory, hat, and status badge (`zZ` / `!` / `?`) overlays aligned to `rect`.
+    /// Pushes pose-synced accessory, hat, and status badge (`zZ` / `!` / `?`) overlays aligned to `rect`.
     pub fn push_buddy_overlays(
         &self,
         scene: &mut RenderScene,
         id: &str,
+        pose_frame: (BuddyPose, u32),
         rect: Rect,
         style: BuddyStyle<'_>,
     ) {
+        let (pose, frame_idx) = pose_frame;
+        let (bob_dx, bob_dy) = buddy_overlay_bob_offset(pose, frame_idx, rect, style.flip_x);
+        let overlay_rect = Rect::new(rect.x + bob_dx, rect.y + bob_dy, rect.width, rect.height);
         if let Some(acc_sprite) = buddy_accessory_sprite(
             &format!("{id}_acc"),
             style.accessory,
-            rect,
+            overlay_rect,
             style.flip_x,
             style.z_layer,
         ) {
@@ -1497,7 +1663,7 @@ impl BuddyCatalog {
             &format!("{id}_hat"),
             style.hat,
             style.biome_id,
-            rect,
+            overlay_rect,
             style.flip_x,
             style.z_layer,
         ) {

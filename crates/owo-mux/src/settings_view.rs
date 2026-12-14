@@ -19,7 +19,8 @@ use crate::biome_art::{self, ALL_BIOME_IDS};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::PxIcon;
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText,
+    TextAlign, Z_MODAL, Z_MODAL_SCRIM, PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::right_panel::push_px_icon_themed;
 use crate::DisplayMode;
@@ -1655,10 +1656,14 @@ impl SettingsViewState {
         );
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let modal_quad =
-            SceneQuad::v16_frame("settings_view", modal_rect, t.panel, modal_border, is_fun)
-                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-                .with_z_layer(Z_MODAL);
+        let modal_quad = SceneQuad::v16_modal_frame(
+            "settings_view",
+            modal_rect,
+            t.panel,
+            modal_border,
+            &theme.palette_id,
+            is_fun,
+        );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 
@@ -2247,11 +2252,36 @@ impl SettingsViewState {
 
         // Right scrollable setting cards
         let main_x = rail_x + rail_w + 10.0;
-        let main_w = (mx + modal_w - 14.0 - main_x).max(60.0);
-        let mut ry = body_y + 10.0;
+        let full_main_w = (mx + modal_w - 14.0 - main_x).max(60.0);
+        let cards_top = body_y + 10.0;
         let max_body_y = body_y + body_h - 6.0;
+        let visible_h = (max_body_y - cards_top).max(0.0);
         let entries = self.visible_entries();
         let start_idx = self.scroll_offset.min(entries.len());
+        let entry_height = |e: &SettingEntry| {
+            if e.key == "auth.enabled_providers" {
+                104.0
+            } else {
+                78.0
+            }
+        };
+        let total_content_h = if entries.is_empty() {
+            0.0
+        } else {
+            entries.iter().map(|e| entry_height(e) + 8.0).sum::<f64>() - 8.0
+        };
+        let scroll_offset_px: f64 = entries
+            .iter()
+            .take(start_idx)
+            .map(|e| entry_height(e) + 8.0)
+            .sum();
+        let needs_scrollbar = total_content_h > visible_h && visible_h > 8.0;
+        let main_w = if needs_scrollbar {
+            (full_main_w - 10.0).max(50.0)
+        } else {
+            full_main_w
+        };
+        let mut ry = cards_top;
 
         let mut sink = SettingsSink {
             theme,
@@ -2261,8 +2291,7 @@ impl SettingsViewState {
         for (offset, entry) in entries.into_iter().skip(start_idx).enumerate() {
             let abs_idx = start_idx + offset;
             let is_focused = self.focus_in_cards && abs_idx == self.focused_card_idx;
-            let is_full_width = entry.key == "auth.enabled_providers";
-            let card_h = if is_full_width { 104.0 } else { 78.0 };
+            let card_h = entry_height(entry);
             if ry + card_h > max_body_y {
                 break;
             }
@@ -2273,6 +2302,28 @@ impl SettingsViewState {
                 &mut sink,
             );
             ry += card_h + 8.0;
+        }
+        if needs_scrollbar {
+            let track_rect = Rect::new(
+                mx + modal_w - 14.0 - PIXEL_SCROLLBAR_WIDTH,
+                cards_top,
+                PIXEL_SCROLLBAR_WIDTH,
+                visible_h,
+            );
+            let _ = push_pixel_scrollbar(
+                scene,
+                "settings_scrollbar",
+                PixelScrollbarParams {
+                    track_rect,
+                    total: total_content_h,
+                    visible: visible_h,
+                    offset: scroll_offset_px,
+                    border: t.border,
+                    thumb: t.border_hi,
+                    is_fun,
+                    z_layer: Z_MODAL,
+                },
+            );
         }
 
         if is_fun {

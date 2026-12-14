@@ -494,7 +494,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .ok_or("missing auth_popover")?;
     assert!((pop_quad.width - 400.0).abs() < f64::EPSILON);
     assert_eq!(pop_quad.z_layer, Z_POPOVER);
-    assert!((pop_quad.border_width - 2.0).abs() < f64::EPSILON);
+    assert!((pop_quad.border_width - fun_theme.tokens.border_px).abs() < f64::EPSILON);
     assert!(pop_quad.outer_outline_color.is_some());
     assert!((pop_quad.shadow_dx - 6.0).abs() < f64::EPSILON);
     assert!((pop_quad.shadow_dy - 6.0).abs() < f64::EPSILON);
@@ -579,7 +579,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .ok_or("missing palette_popover")?;
     assert!((pal_quad.width - 374.0).abs() < f64::EPSILON);
     assert_eq!(pal_quad.z_layer, Z_POPOVER);
-    assert!((pal_quad.border_width - 2.0).abs() < f64::EPSILON);
+    assert!((pal_quad.border_width - fun_theme.tokens.border_px).abs() < f64::EPSILON);
     assert!(pal_quad.outer_outline_color.is_some());
     assert!((pal_quad.shadow_dx - 6.0).abs() < f64::EPSILON);
     assert!(biome_scene.quads.iter().all(|q| q.z_layer == Z_POPOVER));

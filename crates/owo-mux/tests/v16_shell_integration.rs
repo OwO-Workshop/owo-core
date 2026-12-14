@@ -5813,3 +5813,799 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     );
     Ok(())
 }
+
+#[test]
+fn ticket_149_per_biome_v16_frame_bevel_glows_and_border_width_all_10_biomes() -> TestResult {
+    use std::collections::HashSet;
+
+    use owo_mux::render_target::{ColorRgba, Rect, SceneQuad};
+
+    let all_biomes = [
+        "ancient-temple",
+        "space",
+        "christmas",
+        "cozy-studio",
+        "deep-ocean",
+        "sakura-shrine",
+        "cyber-arcade",
+        "enchanted-forest",
+        "fourth-of-july",
+        "halloween",
+    ];
+    let rect = Rect::new(10.0, 10.0, 300.0, 200.0);
+    let fill = ColorRgba::rgb(0x1f, 0x19, 0x15);
+    let border = ColorRgba::rgb(0x63, 0x4d, 0x39);
+
+    let temple = SceneQuad::v16_frame_for_biome("q", rect, fill, border, "ancient-temple", true);
+    let arcade = SceneQuad::v16_frame_for_biome("q", rect, fill, border, "cyber-arcade", true);
+    assert!((temple.border_width - 2.0).abs() < f64::EPSILON);
+    assert!((arcade.border_width - 3.0).abs() < f64::EPSILON);
+    assert_ne!(temple.bevel_top_left, arcade.bevel_top_left);
+    assert_ne!(temple.bevel_bottom_right, arcade.bevel_bottom_right);
+    assert_ne!(temple.soft_shadow_color, arcade.soft_shadow_color);
+    // Cyber Arcade must carry cyan top-left & magenta bottom-right neon bevels + magenta glow.
+    assert_eq!(arcade.bevel_top_left, Some(ColorRgba::rgba(34, 211, 238, 64)));
+    assert_eq!(
+        arcade.bevel_bottom_right,
+        Some(ColorRgba::rgba(232, 121, 249, 46))
+    );
+    assert_eq!(
+        arcade.soft_shadow_color,
+        Some(ColorRgba::rgba(232, 121, 249, 54))
+    );
+
+    let mut distinct_signatures = HashSet::new();
+    let rgba_key = |c: Option<ColorRgba>| c.map(|v| (v.r, v.g, v.b, v.a));
+    for biome in all_biomes {
+        let q = SceneQuad::v16_frame_for_biome(biome, rect, fill, border, biome, true);
+        let expected_bw = if biome == "cyber-arcade" { 3.0 } else { 2.0 };
+        assert!(
+            (q.border_width - expected_bw).abs() < f64::EPSILON,
+            "biome {biome} border_width mismatch"
+        );
+        assert!(q.outer_outline_color.is_some());
+        assert!(q.bevel_top_left.is_some());
+        assert!(q.bevel_bottom_right.is_some());
+        assert!(q.soft_shadow_color.is_some());
+        distinct_signatures.insert((
+            rgba_key(q.outer_outline_color),
+            rgba_key(q.bevel_top_left),
+            rgba_key(q.bevel_bottom_right),
+            rgba_key(q.soft_shadow_color),
+        ));
+    }
+    assert_eq!(
+        distinct_signatures.len(),
+        10,
+        "all 10 Fun biomes must produce distinct .v16-frame bevel/outline/glow chrome"
+    );
+
+    let boring = SceneQuad::v16_frame_for_biome("b", rect, fill, border, "cyber-arcade", false);
+    assert!((boring.border_width - 1.0).abs() < f64::EPSILON);
+    assert!(boring.outer_outline_color.is_none());
+    assert!(boring.bevel_top_left.is_none());
+    Ok(())
+}
+
+#[test]
+fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -> TestResult {
+    use owo_mux::render_target::{
+        push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, Z_PANEL,
+        PIXEL_SCROLLBAR_WIDTH,
+    };
+
+    let bg = ColorRgba::rgb(0x14, 0x10, 0x0d);
+    let border = ColorRgba::rgb(0x63, 0x4d, 0x39);
+    let thumb = ColorRgba::rgb(0xa3, 0x7f, 0x59);
+    let track_rect = Rect::new(270.0, 40.0, 6.0, 200.0);
+
+    // Fits: omitted cleanly.
+    let mut fit_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    assert!(!push_pixel_scrollbar(
+        &mut fit_scene,
+        "demo_sb",
+        PixelScrollbarParams {
+            track_rect,
+            total: 180.0,
+            visible: 200.0,
+            offset: 0.0,
+            border,
+            thumb,
+            is_fun: true,
+            z_layer: Z_PANEL,
+        },
+    ));
+    assert!(fit_scene.quads.is_empty());
+
+    // Overflows: emits 6px track + proportional thumb (100px for 50% visible) at top, then bottom.
+    let mut top_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    assert!(push_pixel_scrollbar(
+        &mut top_scene,
+        "demo_sb",
+        PixelScrollbarParams {
+            track_rect,
+            total: 400.0,
+            visible: 200.0,
+            offset: 0.0,
+            border,
+            thumb,
+            is_fun: true,
+            z_layer: Z_PANEL,
+        },
+    ));
+    let track = top_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "demo_sb_track")
+        .ok_or("missing demo_sb_track")?;
+    let thumb_q = top_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "demo_sb_thumb")
+        .ok_or("missing demo_sb_thumb")?;
+    assert!((track.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+    assert!((thumb_q.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+    assert!((thumb_q.height - 100.0).abs() < f64::EPSILON);
+    assert!((thumb_q.y - track.y).abs() < f64::EPSILON);
+    assert!((thumb_q.corner_radius - 0.0).abs() < f64::EPSILON);
+    assert!(thumb_q.bevel_top_left.is_some());
+
+    // Extreme overflow clamps thumb to minimum 24px height and places thumb at bottom when at max offset.
+    let mut bot_scene = RenderScene::new(300, 300, 1.0, bg, "clean-studio", DisplayMode::Boring);
+    assert!(push_pixel_scrollbar(
+        &mut bot_scene,
+        "demo_sb",
+        PixelScrollbarParams {
+            track_rect,
+            total: 10_000.0,
+            visible: 200.0,
+            offset: 9_800.0,
+            border,
+            thumb,
+            is_fun: false,
+            z_layer: Z_PANEL,
+        },
+    ));
+    let bot_thumb = bot_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "demo_sb_thumb")
+        .ok_or("missing bot demo_sb_thumb")?;
+    assert!((bot_thumb.height - 24.0).abs() < f64::EPSILON);
+    assert!(((bot_thumb.y + bot_thumb.height) - (track_rect.y + track_rect.height)).abs() < 1e-6);
+    assert!((bot_thumb.corner_radius - 3.0).abs() < f64::EPSILON);
+    Ok(())
+}
+
+#[test]
+fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> TestResult {
+    use std::collections::HashSet;
+
+    use owo_mux::left_rail::{LeftRailRenderOptions, LeftRailState, SessionStatus};
+    use owo_mux::palette::PaletteRegistry;
+    use owo_mux::px_icon::{status_pip_sprite, StatusPipKind};
+    use owo_mux::render_target::{ColorRgba, Rect, RenderScene, Z_PANEL};
+    use owo_mux::right_panel::{RightPanelState, RightPanelTab, TicketEntry};
+
+    let fg = ColorRgba::rgb(0x4a, 0xde, 0x80);
+    let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+    for biome in [
+        "ancient-temple",
+        "cyber-arcade",
+        "deep-ocean",
+        "sakura-shrine",
+        "fourth-of-july",
+        "halloween",
+        "boring",
+    ] {
+        let mut buffers = HashSet::new();
+        for kind in StatusPipKind::SEMANTIC_SIX {
+            let spr = status_pip_sprite("pip", biome, kind, rect, fg, Z_PANEL);
+            assert_eq!((spr.tex_w, spr.tex_h), (8, 8));
+            assert_eq!(spr.rgba_pixels.len(), 8 * 8 * 4);
+            buffers.insert(spr.rgba_pixels.as_ref().clone());
+        }
+        assert_eq!(
+            buffers.len(),
+            6,
+            "biome '{biome}' must render 6 distinct 8x8 lamp buffers for SEMANTIC_SIX"
+        );
+    }
+
+    // Sleeping must dim alpha to ~62% (158/255).
+    let sleep_spr = status_pip_sprite("s", "boring", StatusPipKind::Sleeping, rect, fg, Z_PANEL);
+    let max_sleep_alpha = sleep_spr
+        .rgba_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3])
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_sleep_alpha, 158);
+
+    // Left Rail maps all 6 semantic states and reduce_motion freezes Thinking/Warn deterministically.
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let mut rail = LeftRailState::with_v16_demo_sessions();
+    let mut sessions = rail.sessions().to_vec();
+    let statuses = [
+        SessionStatus::Running,
+        SessionStatus::Thinking,
+        SessionStatus::Happy,
+        SessionStatus::NeedsAttention,
+        SessionStatus::Sleeping,
+        SessionStatus::Error,
+    ];
+    while sessions.len() < statuses.len() {
+        let mut extra = sessions[0].clone();
+        extra.id = format!("lamp-{}", sessions.len());
+        extra.name = format!("lamp-{}", sessions.len());
+        sessions.push(extra);
+    }
+    for (s, st) in sessions.iter_mut().zip(statuses.iter().copied()) {
+        s.status = st;
+        s.disconnected = false;
+    }
+    rail.replace_sessions(rail.folders().to_vec(), sessions, None);
+    assert!(rail.has_blinking_pip());
+
+    let render_rail = |now_ms: u64, reduce: bool| {
+        let mut sc = RenderScene::new(320, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut hits = Vec::new();
+        rail.append_v16_left_rail_scene(
+            Rect::new(10.0, 10.0, 288.0, 880.0),
+            &theme,
+            LeftRailRenderOptions::new(DisplayMode::Boring, false).with_clock(now_ms, reduce),
+            &mut sc,
+            &mut hits,
+        );
+        sc
+    };
+    let reduced_a = render_rail(0, true);
+    let reduced_b = render_rail(450, true);
+    assert_eq!(
+        reduced_a.sprites, reduced_b.sprites,
+        "reduce_motion must keep static deterministic lamps across timestamps"
+    );
+
+    // Right Panel maps all 6 semantic ticket states cleanly.
+    let mut panel = RightPanelState::default();
+    panel.is_open = true;
+    panel.active_tab = RightPanelTab::Tickets;
+    panel.reduce_motion = true;
+    panel.tickets = vec![
+        TicketEntry {
+            id: "#1".into(),
+            title: "ok".into(),
+            status: "done".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+        TicketEntry {
+            id: "#2".into(),
+            title: "thinking".into(),
+            status: "thinking".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+        TicketEntry {
+            id: "#3".into(),
+            title: "happy".into(),
+            status: "happy".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+        TicketEntry {
+            id: "#4".into(),
+            title: "warn".into(),
+            status: "in_progress".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+        TicketEntry {
+            id: "#5".into(),
+            title: "sleep".into(),
+            status: "sleeping".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+        TicketEntry {
+            id: "#6".into(),
+            title: "err".into(),
+            status: "error".into(),
+            repo: "owo".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+        },
+    ];
+    assert!(panel.has_blinking_pip());
+    let mut rp_scene = RenderScene::new(340, 800, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    panel.append_right_panel_scene(0.0, 0.0, 316.0, 760.0, &theme, &mut rp_scene, &mut Vec::new());
+    for n in 1..=6 {
+        assert!(
+            rp_scene
+                .quads
+                .iter()
+                .any(|q| q.id == format!("right_ticket_{n}_pip")),
+            "missing right_ticket_{n}_pip"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadows() -> TestResult {
+    let clock = ManualClock::new(1_000);
+
+    let assert_modal_shadow = |shell: &mut BoringShell, modal_id: &str, expect_fun: bool| -> TestResult {
+        let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        let modal = scene
+            .quads
+            .iter()
+            .find(|q| q.id == modal_id)
+            .ok_or_else(|| format!("missing modal quad '{modal_id}'"))?;
+        if expect_fun {
+            assert!(
+                (modal.shadow_dx - 8.0).abs() < f64::EPSILON
+                    && (modal.shadow_dy - 8.0).abs() < f64::EPSILON,
+                "Fun modal '{modal_id}' must have 8px shadow, got ({}, {})",
+                modal.shadow_dx,
+                modal.shadow_dy
+            );
+            assert!((modal.border_width - 3.0).abs() < f64::EPSILON);
+        } else {
+            assert!(
+                (modal.shadow_dx - 0.0).abs() < f64::EPSILON
+                    && (modal.shadow_dy - 4.0).abs() < f64::EPSILON,
+                "Boring modal '{modal_id}' must use clean elevated shadow, got ({}, {})",
+                modal.shadow_dx,
+                modal.shadow_dy
+            );
+        }
+        Ok(())
+    };
+
+    let mut fun_shell = BoringShell::with_v16_demo_workspace();
+    fun_shell.set_buddy_installed(true);
+    let _ = fun_shell.set_display_mode(DisplayMode::Fun);
+
+    // 1. command_palette
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "command_palette", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 2. helper_modal (Cmd+Shift+K)
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "helper_modal", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 3. session_picker (double-tap Cmd+N)
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("n", &["cmd"], 2)]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "session_picker", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 4. buddy_picker (Fun-only)
+    let _ = fun_shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "buddy_picker", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 5. settings_view
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "settings_view", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 6. monitor_modal
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
+    assert_modal_shadow(&mut fun_shell, "monitor_modal", true)?;
+    let _ = fun_shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 7. ticket_detail_modal
+    fun_shell.right_panel_mut().is_open = true;
+    fun_shell.right_panel_mut().open_ticket(0);
+    assert_modal_shadow(&mut fun_shell, "ticket_detail_modal", true)?;
+
+    // Verify Boring mode preserves clean elevated shadow on settings_view.
+    let mut boring_shell = BoringShell::with_v16_demo_workspace();
+    let _ = boring_shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert_modal_shadow(&mut boring_shell, "settings_view", false)?;
+    Ok(())
+}
+
+#[test]
+fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_fit() -> TestResult {
+    use owo_mux::palette::PaletteRegistry;
+    use owo_mux::render_target::{Rect, RenderScene, PIXEL_SCROLLBAR_WIDTH};
+    use owo_mux::settings_view::SettingsViewState;
+    use owo_mux::terminal_pane::PtyStreamTerminal;
+
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    // 1. Settings View: filtered to 1 item fits (no scrollbar); full category overflows (6px scrollbar).
+    let mut settings = SettingsViewState::with_core_defaults();
+    settings.is_open = true;
+    settings.set_search_query("display.biome");
+    let mut fit_scene = RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    settings.append_settings_modal_scene(1_200.0, 900.0, &theme, &mut fit_scene, &mut Vec::new());
+    assert!(
+        !fit_scene.quads.iter().any(|q| q.id == "settings_scrollbar_track"),
+        "non-overflowing settings modal must omit scrollbar"
+    );
+
+    settings.set_search_query("");
+    let mut overflow_scene =
+        RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    settings.append_settings_modal_scene(
+        1_200.0,
+        900.0,
+        &theme,
+        &mut overflow_scene,
+        &mut Vec::new(),
+    );
+    let s_track = overflow_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "settings_scrollbar_track")
+        .ok_or("missing settings_scrollbar_track on overflow")?;
+    let s_thumb = overflow_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "settings_scrollbar_thumb")
+        .ok_or("missing settings_scrollbar_thumb on overflow")?;
+    assert!((s_track.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+    assert!((s_thumb.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+
+    // 2. Terminal Pane: empty scrollback omits scrollbar; > viewport rows emits 6px scrollbar.
+    let mut term = PtyStreamTerminal::new_empty("term-sb", 80, 12)?;
+    let pane_rect = Rect::new(300.0, 52.0, 760.0, 500.0);
+    let mut empty_term_scene =
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    term.append_terminal_scene_with_focus(
+        pane_rect,
+        &theme,
+        true,
+        &mut empty_term_scene,
+        &mut Vec::new(),
+    );
+    assert!(
+        !empty_term_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_scrollbar_track"),
+        "terminal with zero scrollback must omit scrollbar"
+    );
+
+    let mut output = String::new();
+    for line in 0..80 {
+        output.push_str(&format!("line {line}\r\n"));
+    }
+    term.screen_mut().feed_bytes(output.as_bytes());
+    let mut full_term_scene =
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    term.append_terminal_scene_with_focus(
+        pane_rect,
+        &theme,
+        true,
+        &mut full_term_scene,
+        &mut Vec::new(),
+    );
+    let t_track = full_term_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_scrollbar_track")
+        .ok_or("missing terminal_scrollbar_track when scrollback overflows")?;
+    let t_thumb_bottom = full_term_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_scrollbar_thumb")
+        .ok_or("missing terminal_scrollbar_thumb")?;
+    assert!((t_track.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+    assert!((t_thumb_bottom.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
+
+    // Scrolling up moves the thumb higher toward track top.
+    term.scroll_lines(40);
+    let mut scrolled_term_scene =
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    term.append_terminal_scene_with_focus(
+        pane_rect,
+        &theme,
+        true,
+        &mut scrolled_term_scene,
+        &mut Vec::new(),
+    );
+    let t_thumb_up = scrolled_term_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_scrollbar_thumb")
+        .ok_or("missing scrolled terminal_scrollbar_thumb")?;
+    assert!(
+        t_thumb_up.y < t_thumb_bottom.y,
+        "scrolling terminal up must shift scrollbar thumb upward"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "embedded-fun-assets")]
+#[test]
+fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker() -> TestResult {
+    use owo_mux::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
+    use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+    use owo_mux::render_target::{ColorRgba, Rect, RenderScene, Z_PANEL};
+
+    let catalog = BuddyCatalog::global();
+    let rect = Rect::new(40.0, 40.0, 40.0, 40.0);
+
+    // 1. Unit verification of push_buddy_composite: pose-synced hat/acc (dx, dy) + 2px shadow + rim glow.
+    let mut waving_ys = Vec::new();
+    for col in 0..4u32 {
+        let mut sc = RenderScene::new(
+            120,
+            120,
+            1.0,
+            ColorRgba::rgb(11, 6, 20),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        catalog.push_buddy_composite(
+            &mut sc,
+            "b",
+            "pincer",
+            (BuddyPose::Waving, col),
+            rect,
+            BuddyStyle {
+                flip_x: false,
+                hat: BuddyHat::Crown,
+                accessory: BuddyAccessory::Scarf,
+                badge: BuddyBadge::None,
+                biome_id: "cyber-arcade",
+                z_layer: Z_PANEL,
+            },
+        );
+        let shadow = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "b_shadow")
+            .ok_or("missing b_shadow")?;
+        assert!((shadow.y - (rect.y + 2.0)).abs() < f64::EPSILON);
+        assert!(sc.glows.iter().any(|g| g.id == "b_rim_glow"));
+        let hat = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "b_hat")
+            .ok_or("missing b_hat")?;
+        let acc = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "b_acc")
+            .ok_or("missing b_acc")?;
+        assert!((hat.y - acc.y).abs() < f64::EPSILON);
+        waving_ys.push(hat.y);
+    }
+    assert!(
+        waving_ys[2] < waving_ys[1] && waving_ys[1] < waving_ys[0],
+        "Waving hat must bob upward across cols 0 -> 1 -> 2, got {waving_ys:?}"
+    );
+
+    // Alarmed shifts hat horizontally and mirrors sign when flip_x = true.
+    let mut alarm_l = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", DisplayMode::Fun);
+    catalog.push_buddy_composite(
+        &mut alarm_l,
+        "a",
+        "neko",
+        (BuddyPose::Alarmed, 0),
+        rect,
+        BuddyStyle {
+            flip_x: false,
+            hat: BuddyHat::Wizard,
+            accessory: BuddyAccessory::None,
+            badge: BuddyBadge::None,
+            biome_id: "ancient-temple",
+            z_layer: Z_PANEL,
+        },
+    );
+    let mut alarm_r = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", DisplayMode::Fun);
+    catalog.push_buddy_composite(
+        &mut alarm_r,
+        "a",
+        "neko",
+        (BuddyPose::Alarmed, 1),
+        rect,
+        BuddyStyle {
+            flip_x: false,
+            hat: BuddyHat::Wizard,
+            accessory: BuddyAccessory::None,
+            badge: BuddyBadge::None,
+            biome_id: "ancient-temple",
+            z_layer: Z_PANEL,
+        },
+    );
+    let hat_l = alarm_l.sprites.iter().find(|s| s.id == "a_hat").ok_or("missing a_hat L")?;
+    let hat_r = alarm_r.sprites.iter().find(|s| s.id == "a_hat").ok_or("missing a_hat R")?;
+    assert!(hat_l.x < rect.x && hat_r.x > rect.x);
+
+    // 2. Live shell integration: BOTH Habitat AND Buddy Picker hat bob cleanly across timestamps!
+    let clock = ManualClock::new(1_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_fun_biome("cyber-arcade");
+    shell.left_rail_mut().habitat_mut().hat = BuddyHat::Crown;
+    shell.left_rail_mut().habitat_mut().accessory = BuddyAccessory::Scarf;
+
+    // Cyber Arcade primary chrome must use 3px border.
+    let (base_scene, _) = shell.build_scene(1_440, 900, 1.0, 0)?;
+    let rail_quad = base_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail")
+        .ok_or("missing left_rail")?;
+    assert!((rail_quad.border_width - 3.0).abs() < f64::EPSILON);
+
+    // Habitat hat bobs across animation frames (direct Left Rail path).
+    let mut hab_hat_ys = Vec::new();
+    for step in 0..8u64 {
+        let (sc, _) = shell.build_scene(1_440, 900, 1.0, step * 125)?;
+        let hat = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "habitat_buddy_sprite_hat")
+            .ok_or("missing habitat_buddy_sprite_hat")?;
+        assert!(sc.sprites.iter().any(|s| s.id == "habitat_buddy_sprite_shadow"));
+        assert!(sc.glows.iter().any(|g| g.id == "habitat_buddy_sprite_rim_glow"));
+        hab_hat_ys.push(hat.y);
+    }
+    let hab_min = hab_hat_ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let hab_max = hab_hat_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (hab_max - hab_min) >= 1.5,
+        "Habitat buddy hat must bob with animation, got ys={hab_hat_ys:?}"
+    );
+
+    // Ambient HabitatStrip SlotBridge override path must ALSO bob hat & preserve shadow/rim glow.
+    struct AmbientBuddyBridge;
+    impl owo_mux::render_target::MuxSlotBridge for AmbientBuddyBridge {
+        fn slot_id(&self) -> &str {
+            "habitat_strip"
+        }
+        fn sync_frame(
+            &mut self,
+            _now_ms: u64,
+            mode: DisplayMode,
+        ) -> Result<Option<owo_mux::render_target::SlotDescriptor>, owo_mux::render_target::RenderError>
+        {
+            if mode != DisplayMode::Fun {
+                return Ok(None);
+            }
+            Ok(Some(owo_mux::render_target::SlotDescriptor {
+                slot_id: "habitat_strip".into(),
+                bounds: owo_ctl::LayoutRect {
+                    id: "habitat_strip".into(),
+                    x: 12.0,
+                    y: 52.0,
+                    width: 288.0,
+                    height: 92.0,
+                    kind: Some("slot".into()),
+                    extra: serde_json::Map::new(),
+                },
+                pack_rev: 1,
+                display_mode: mode,
+                frame_seq: 1,
+                quads: Vec::new(),
+                sprites: vec![owo_mux::render_target::SceneSprite::new(
+                    "buddy_ambient_sprite",
+                    Rect::new(20.0, 60.0, 40.0, 40.0),
+                    1,
+                    1,
+                    std::sync::Arc::new(vec![255, 255, 255, 255]),
+                )
+                .with_z_layer(owo_mux::render_target::Z_CHROME_ORNAMENT)],
+            }))
+        }
+    }
+    shell.register_slot_bridge(
+        owo_mux::shell::MuxSlotId::HabitatStrip,
+        Box::new(AmbientBuddyBridge),
+    );
+    let mut amb_hat_ys = Vec::new();
+    for step in 0..8u64 {
+        let (sc, _) = shell.build_scene(1_440, 900, 1.0, step * 125)?;
+        let hat = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "habitat_buddy_sprite_hat")
+            .ok_or("missing ambient habitat_buddy_sprite_hat")?;
+        assert!(sc.sprites.iter().any(|s| s.id == "buddy_ambient_sprite"));
+        assert!(sc.sprites.iter().any(|s| s.id == "habitat_buddy_sprite_shadow"));
+        assert!(sc.glows.iter().any(|g| g.id == "habitat_buddy_sprite_rim_glow"));
+        amb_hat_ys.push(hat.y);
+    }
+    assert_eq!(
+        amb_hat_ys, hab_hat_ys,
+        "Ambient HabitatStrip slot hat bob must match direct habitat bob"
+    );
+
+    // Open Buddy Picker modal -> Spotlight preview hat AND accessory MUST bob in lockstep!
+    let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
+    assert!(shell.buddy_picker_open());
+
+    let mut picker_hat_ys = Vec::new();
+    let mut picker_acc_ys = Vec::new();
+    for step in 0..8u64 {
+        let (sc, _) = shell.build_scene(1_440, 900, 1.0, step * 125)?;
+        let hat = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "buddy_picker_spotlight_sprite_hat")
+            .ok_or("missing buddy_picker_spotlight_sprite_hat")?;
+        let acc = sc
+            .sprites
+            .iter()
+            .find(|s| s.id == "buddy_picker_spotlight_sprite_acc")
+            .ok_or("missing buddy_picker_spotlight_sprite_acc")?;
+        assert!(sc
+            .sprites
+            .iter()
+            .any(|s| s.id == "buddy_picker_spotlight_sprite_shadow"));
+        assert!(sc
+            .glows
+            .iter()
+            .any(|g| g.id == "buddy_picker_spotlight_sprite_rim_glow"));
+        picker_hat_ys.push(hat.y);
+        picker_acc_ys.push(acc.y);
+    }
+    let p_min = picker_hat_ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let p_max = picker_hat_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (p_max - p_min) >= 4.0,
+        "Buddy Picker spotlight hat must bob across Waving frames, got ys={picker_hat_ys:?}"
+    );
+    assert_eq!(
+        picker_hat_ys, picker_acc_ys,
+        "Buddy Picker spotlight hat and accessory must bob in lockstep"
+    );
+
+    // Reduce motion freezes Buddy Picker spotlight hat deterministically.
+    shell.set_reduce_motion(true, 0);
+    let (rm0, _) = shell.build_scene(1_440, 900, 1.0, 0)?;
+    let (rm1, _) = shell.build_scene(1_440, 900, 1.0, 250)?;
+    let rm_hat0 = rm0
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_picker_spotlight_sprite_hat")
+        .ok_or("missing rm_hat0")?;
+    let rm_hat1 = rm1
+        .sprites
+        .iter()
+        .find(|s| s.id == "buddy_picker_spotlight_sprite_hat")
+        .ok_or("missing rm_hat1")?;
+    assert!((rm_hat0.y - rm_hat1.y).abs() < f64::EPSILON);
+
+    // Boring mode keeps 0 Fun buddy sprites and 0 Fun glows.
+    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let (boring_scene, _) = shell.build_scene(1_440, 900, 1.0, 0)?;
+    assert!(
+        boring_scene.glows.is_empty(),
+        "Boring mode must emit 0 glows, got {}",
+        boring_scene.glows.len()
+    );
+    assert!(
+        !boring_scene
+            .sprites
+            .iter()
+            .any(|s| s.id.contains("buddy") || s.id.ends_with("_shadow")),
+        "Boring mode must emit 0 Fun buddy/shadow sprites"
+    );
+    Ok(())
+}
