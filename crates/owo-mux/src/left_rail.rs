@@ -534,8 +534,10 @@ impl SessionItem {
             (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion)
         } else if matches!(self.status, SessionStatus::NeedsAttention) || self.is_disconnected() {
             (BuddyPose::Waving, BuddyBadge::AlertBang)
+        } else if matches!(self.status, SessionStatus::Thinking) {
+            (BuddyPose::Typing, BuddyBadge::ThinkingDots)
         } else if matches!(self.status, SessionStatus::Happy) {
-            (BuddyPose::Waving, BuddyBadge::None)
+            (BuddyPose::Waving, BuddyBadge::OkCheck)
         } else if matches!(self.status, SessionStatus::Idle | SessionStatus::Sleeping) {
             (BuddyPose::Snoozing, BuddyBadge::SleepZz)
         } else {
@@ -4181,7 +4183,7 @@ impl LeftRailState {
                         content_rect.x,
                         (vis_y - 4.0).max(list_top),
                         content_rect.width,
-                        t.accent,
+                        drop_cyan,
                     );
                 }
                 self.append_v16_session_tile(
@@ -4216,7 +4218,7 @@ impl LeftRailState {
             };
             if raw_line_y >= list_top - 4.0 && raw_line_y <= list_bottom {
                 let line_y = raw_line_y.clamp(list_top, (list_bottom - 4.0).max(list_top));
-                push_session_drop_line(scene, content_rect.x, line_y, content_rect.width, t.accent);
+                push_session_drop_line(scene, content_rect.x, line_y, content_rect.width, drop_cyan);
             }
         }
 
@@ -4482,7 +4484,7 @@ impl LeftRailState {
                             content_rect.x,
                             (cursor_y - 4.0).max(list_top),
                             content_rect.width,
-                            t.accent,
+                            drop_cyan,
                         );
                     }
                     self.append_v16_session_tile(
@@ -4517,7 +4519,7 @@ impl LeftRailState {
                         content_rect.x,
                         raw_line_y.clamp(list_top, (list_bottom - 4.0).max(list_top)),
                         content_rect.width,
-                        t.accent,
+                        drop_cyan,
                     );
                 }
             }
@@ -5420,7 +5422,7 @@ fn push_session_drop_line(scene: &mut RenderScene, x: f64, y: f64, width: f64, a
             x + 3.0,
             y,
             (width - 6.0).max(8.0),
-            2.0,
+            4.0,
             accent,
         )
         .with_z_layer(z),
@@ -5430,7 +5432,7 @@ fn push_session_drop_line(scene: &mut RenderScene, x: f64, y: f64, width: f64, a
             "session_drop_pip_l",
             "decoration",
             x,
-            y - 1.5,
+            y - 0.5,
             5.0,
             5.0,
             accent,
@@ -5442,7 +5444,7 @@ fn push_session_drop_line(scene: &mut RenderScene, x: f64, y: f64, width: f64, a
             "session_drop_pip_r",
             "decoration",
             (x + width - 5.0).max(x),
-            y - 1.5,
+            y - 0.5,
             5.0,
             5.0,
             accent,

@@ -1142,7 +1142,8 @@ fn build_silhouette_shadow(rgba: &[u8]) -> Arc<Vec<u8>> {
     Arc::new(out)
 }
 
-/// Optional status marker overlaid on the upper-right corner of a buddy sprite.
+/// Optional status marker overlaid on the upper-right corner of a buddy sprite
+/// (matching all 6 cells in `spec/buddies/manifest.json` `markers.items`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BuddyBadge {
     #[default]
@@ -1150,6 +1151,9 @@ pub enum BuddyBadge {
     SleepZz,
     AlertBang,
     AlarmQuestion,
+    ThinkingDots,
+    OkCheck,
+    Star,
 }
 
 /// Composite rendering style options passed to [`BuddyCatalog::push_buddy_composite`].
@@ -1699,7 +1703,9 @@ fn resolve_default_owo_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".owo"))
 }
 
-fn buddy_badge_rgba(badge: BuddyBadge) -> Option<Arc<Vec<u8>>> {
+/// Renders a cached `12x12` RGBA8 pixel buffer for the given [`BuddyBadge`] marker cell.
+#[must_use]
+pub fn buddy_badge_rgba(badge: BuddyBadge) -> Option<Arc<Vec<u8>>> {
     match badge {
         BuddyBadge::None => None,
         BuddyBadge::SleepZz => {
@@ -1744,6 +1750,51 @@ fn buddy_badge_rgba(badge: BuddyBadge) -> Option<Arc<Vec<u8>>> {
                 c.rect(5, 9, 2, 2, red);
                 c.rect(4, 2, 4, 1, white);
                 c.rect(5, 10, 2, 1, white);
+                c.into_arc()
+            })))
+        }
+        BuddyBadge::ThinkingDots => {
+            static THINK: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(THINK.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                let cyan = ColorRgba::rgb(0x39, 0xc5, 0xcf);
+                let white = ColorRgba::rgb(0xff, 0xff, 0xff);
+                c.rect(1, 3, 10, 6, cyan);
+                c.rect(2, 2, 8, 8, cyan);
+                c.rect(2, 5, 2, 2, white);
+                c.rect(5, 5, 2, 2, white);
+                c.rect(8, 5, 2, 2, white);
+                c.into_arc()
+            })))
+        }
+        BuddyBadge::OkCheck => {
+            static OK: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(OK.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                let green = ColorRgba::rgb(0x56, 0xd3, 0x64);
+                let white = ColorRgba::rgb(0xff, 0xff, 0xff);
+                c.rect(1, 2, 10, 8, green);
+                c.rect(2, 1, 8, 10, green);
+                c.rect(3, 6, 1, 2, white);
+                c.rect(4, 7, 2, 2, white);
+                c.rect(6, 5, 1, 2, white);
+                c.rect(7, 4, 1, 2, white);
+                c.rect(8, 3, 1, 2, white);
+                c.into_arc()
+            })))
+        }
+        BuddyBadge::Star => {
+            static STAR: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+            Some(Arc::clone(STAR.get_or_init(|| {
+                let mut c = PixelCanvas::new(12, 12);
+                let brass = ColorRgba::rgb(0xc8, 0xa8, 0x6b);
+                let white = ColorRgba::rgb(0xff, 0xff, 0xff);
+                c.rect(5, 1, 2, 10, brass);
+                c.rect(1, 4, 10, 2, brass);
+                c.rect(3, 3, 6, 5, brass);
+                c.rect(2, 8, 2, 2, brass);
+                c.rect(8, 8, 2, 2, brass);
+                c.rect(5, 4, 2, 2, white);
                 c.into_arc()
             })))
         }

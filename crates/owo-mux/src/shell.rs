@@ -69,8 +69,8 @@ use crate::text_editor::{format_dropped_payload, DroppedPayload, FormattedDrop, 
 use crate::top_bar::{AuthFocusItem, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
-/// Double-tap arrow window (`300ms`) for panel switching (`Cmd+ArrowLeft/Right x2`) and modal sub-navigation.
-pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = 300;
+/// Double-tap arrow window unified with [`DOUBLE_TAP_WINDOW_MS`] (`300ms`).
+pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = DOUBLE_TAP_WINDOW_MS;
 
 /// Tactile keycap depress flash duration (`220ms`).
 pub const KEYCAP_FLASH_DURATION_MS: u64 = 220;
@@ -848,6 +848,8 @@ pub struct BoringShell {
     active_hold_delete: Option<ActiveHoldDelete>,
     click_bounces: Vec<ClickBounce>,
     drag_origin: Option<(String, f64, f64)>,
+    drag_cursor: Option<(f64, f64)>,
+    pending_clipboard_copy: Option<String>,
     anim_boot_seed: u64,
     anim_dirty: bool,
     wire_scrub_dragging: bool,
@@ -996,6 +998,8 @@ impl BoringShell {
             active_hold_delete: None,
             click_bounces: Vec::new(),
             drag_origin: None,
+            drag_cursor: None,
+            pending_clipboard_copy: None,
             anim_boot_seed: 0,
             anim_dirty: false,
             wire_scrub_dragging: false,
@@ -1119,6 +1123,8 @@ impl BoringShell {
             active_hold_delete: None,
             click_bounces: Vec::new(),
             drag_origin: None,
+            drag_cursor: None,
+            pending_clipboard_copy: None,
             anim_boot_seed: 0,
             anim_dirty: false,
             wire_scrub_dragging: false,
@@ -2155,6 +2161,11 @@ impl BoringShell {
         &self.click_bounces
     }
 
+    /// Drains any pending clipboard write requested by a UI button (e.g. Ticket Modal `Copy Issue URL`).
+    pub fn take_pending_clipboard_copy(&mut self) -> Option<String> {
+        self.pending_clipboard_copy.take()
+    }
+
     /// Consumes the animation-completion dirty flag so the host renders the final settled frame.
     pub fn take_animation_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.anim_dirty, false)
@@ -2205,7 +2216,10 @@ impl BoringShell {
         if self.cancel_hold_delete() {
             changed = true;
         }
-        if self.drag_origin.take().is_some() || self.left_rail.dragged_session_id().is_some() {
+        if self.drag_origin.take().is_some()
+            || self.drag_cursor.take().is_some()
+            || self.left_rail.dragged_session_id().is_some()
+        {
             self.left_rail.cancel_session_drag();
             changed = true;
         }
@@ -4622,6 +4636,118 @@ impl BoringShell {
         // 7. Centered 780px Unified OwO Settings (Cmd+/)
         self.settings
             .append_settings_modal_scene(w, h, theme, scene, hit_rects);
+
+        // 8. Pointer-following 68x68 Session Drag Ghost (`Z_MODAL + 2`, non-hit-blocking)
+        if let (Some(drag_sid), Some((cx, cy))) =
+            (self.left_rail.dragged_session_id(), self.drag_cursor)
+        {
+            self.append_session_drag_ghost(drag_sid, (cx, cy), (w, h), theme, now_ms, scene);
+        }
+    }
+
+    fn append_session_drag_ghost(
+        &self,
+        drag_sid: &str,
+        cursor: (f64, f64),
+        viewport: (f64, f64),
+        theme: &ResolvedTheme,
+        now_ms: u64,
+        scene: &mut RenderScene,
+    ) {
+        const GHOST_SIZE: f64 = 68.0;
+        let (cx, cy) = cursor;
+        let (vw, vh) = viewport;
+        if !cx.is_finite() || !cy.is_finite() || !vw.is_finite() || !vh.is_finite() {
+            return;
+        }
+        let gx = (cx - GHOST_SIZE * 0.5).clamp(0.0, (vw - GHOST_SIZE).max(0.0));
+        let gy = (cy - GHOST_SIZE * 0.5).clamp(0.0, (vh - GHOST_SIZE).max(0.0));
+        let t = &theme.tokens;
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let z = Z_MODAL + 2;
+        let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
+
+        scene.push_quad(
+            SceneQuad::new(
+                "session_drag_ghost",
+                "drag_ghost",
+                gx,
+                gy,
+                GHOST_SIZE,
+                GHOST_SIZE,
+                ColorRgba::rgba(t.panel_2.r, t.panel_2.g, t.panel_2.b, 232),
+            )
+            .with_border(drop_cyan, 2.0)
+            .with_radius(if is_fun { 0.0 } else { 6.0 })
+            .with_shadow(0.0, 4.0, 96)
+            .with_z_layer(z),
+        );
+
+        let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == drag_sid) else {
+            return;
+        };
+        if is_fun {
+            let (pose, badge) = sess.buddy_pose_and_badge();
+            let frame_idx = pose.col_index(now_ms, self.reduce_motion());
+            let style = BuddyStyle {
+                flip_x: false,
+                hat: sess.hat,
+                accessory: sess.accessory,
+                badge,
+                biome_id: &theme.palette_id,
+                z_layer: z,
+            };
+            BuddyCatalog::global().push_buddy_composite(
+                scene,
+                "session_drag_ghost_buddy",
+                &sess.buddy_id,
+                (pose, frame_idx),
+                Rect::new(gx + 14.0, gy + 5.0, 40.0, 40.0),
+                style,
+            );
+        } else {
+            scene.push_quad(
+                SceneQuad::new(
+                    "session_drag_ghost_mono_bg",
+                    "decoration",
+                    gx + 16.0,
+                    gy + 9.0,
+                    36.0,
+                    34.0,
+                    t.panel,
+                )
+                .with_border(t.border, 1.0)
+                .with_radius(4.0)
+                .with_z_layer(z),
+            );
+            scene.push_text(SceneText {
+                id: "session_drag_ghost_mono".into(),
+                x: gx + 16.0,
+                y: gy + 18.0,
+                width: 36.0,
+                height: 16.0,
+                text: sess.monogram(),
+                font_size: 11.0,
+                bold: true,
+                color: t.accent,
+                align: TextAlign::Center,
+                z_layer: z,
+            });
+        }
+        let label: String = sess.name.chars().take(10).collect();
+        scene.push_text(SceneText {
+            id: "session_drag_ghost_label".into(),
+            x: gx + 4.0,
+            y: gy + 49.0,
+            width: GHOST_SIZE - 8.0,
+            height: 14.0,
+            text: label,
+            font_size: 9.0,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Center,
+            z_layer: z,
+        });
     }
 
     fn resolve_left_rail_context_target(
@@ -8238,6 +8364,7 @@ impl BoringShell {
                     }
                 }
                 if self.left_rail.dragged_session_id().is_some() {
+                    self.drag_cursor = Some((*x, *y));
                     let target = self.compute_session_drop_target(rects, *x, *y, hit.as_deref());
                     self.left_rail.set_drop_target(target);
                 }
@@ -8257,6 +8384,7 @@ impl BoringShell {
                 self.ctx_agent_selecting = false;
                 self.terminal_select_anchor = None;
                 self.drag_origin = None;
+                self.drag_cursor = None;
                 let mouse_release_btn = self.terminal_mouse_button_down.take().or_else(|| {
                     let over_term_vp = hit.as_deref().is_some_and(|tid| {
                         matches!(tid, "terminal_viewport" | "terminal_pane")
@@ -9128,9 +9256,9 @@ impl BoringShell {
                         return "chord:cmd+n->picker_close".to_owned();
                     }
                     self.flash_keycap_tap(KeybarKeyId::CmdN, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
-                    // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (260ms).
+                    // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (300ms).
                     self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
-                    return "chord:cmd+n->pending_260ms".to_owned();
+                    return "chord:cmd+n->pending_300ms".to_owned();
                 }
                 "k" if has_shift => {
                     let was_helper = self.helper_modal_open;
@@ -10795,6 +10923,27 @@ impl BoringShell {
                 self.right_panel.close_ticket();
                 "click:ticket_modal_close".to_owned()
             }
+            "ticket_modal_copy_url" => {
+                if let Some(idx) = self.right_panel.open_ticket_idx {
+                    if let Some(t) = self.right_panel.tickets.get(idx) {
+                        if let Some(ref url) = t.url {
+                            self.pending_clipboard_copy = Some(url.clone());
+                            if !self.live_workspace {
+                                self.monitor_wire.record_wire_frame(
+                                    now_ms,
+                                    "owo-mux",
+                                    "owod",
+                                    "ticket.copy_url",
+                                    12,
+                                    url.len(),
+                                    json!({ "repo": t.repo, "id": t.id, "url": url }),
+                                );
+                            }
+                        }
+                    }
+                }
+                "click:ticket_modal_copy_url".to_owned()
+            }
             "ticket_modal_open_github" => {
                 if !self.live_workspace {
                     if let Some(idx) = self.right_panel.open_ticket_idx {
@@ -11297,11 +11446,11 @@ fn is_non_bouncing_container(id: &str) -> bool {
             | "terminal_pane"
             | "command_palette"
             | "helper_modal"
-            | "session_picker_modal"
-            | "buddy_picker_modal"
+            | "session_picker"
+            | "buddy_picker"
             | "monitor_modal"
             | "wire_modal"
-            | "settings_modal"
+            | "settings_view"
             | "ticket_detail_modal"
             | "auth_popover"
             | "palette_popover"

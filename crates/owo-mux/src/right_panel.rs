@@ -194,6 +194,28 @@ const RIGHT_PANEL_SPEAK_STAGE_H: f64 = 58.0;
 const RIGHT_PANEL_SPEAK_STAGE_GAP: f64 = 10.0;
 const RIGHT_PANEL_ARTIFACT_PREVIEW_H: f64 = 84.0;
 const RIGHT_PANEL_ARTIFACT_PREVIEW_GAP: f64 = 8.0;
+const RIGHT_PANEL_TICKETS_FOOTER_H: f64 = 20.0;
+const RIGHT_PANEL_TICKETS_FOOTER_GAP: f64 = 6.0;
+
+/// Formats the Tickets tab / Ticket Modal live refresh timestamp into a human-friendly relative label.
+#[must_use]
+pub fn format_tickets_updated_label(updated_unix_ms: Option<u64>, now_unix_ms: u64) -> String {
+    let Some(ts) = updated_unix_ms else {
+        return "Not yet updated".to_owned();
+    };
+    let elapsed_secs = now_unix_ms.saturating_sub(ts) / 1_000;
+    if elapsed_secs < 5 {
+        "Updated just now".to_owned()
+    } else if elapsed_secs < 60 {
+        format!("Updated {elapsed_secs}s ago")
+    } else if elapsed_secs < 3_600 {
+        format!("Updated {}m ago", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("Updated {}h ago", elapsed_secs / 3_600)
+    } else {
+        format!("Updated {}d ago", elapsed_secs / 86_400)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RightTabScrollLayout {
@@ -218,6 +240,10 @@ pub struct RightPanelState {
     pub speak_online: bool,
     /// Truthful empty-state message shown in Tickets tab when `tickets.is_empty()`.
     pub tickets_empty_reason: Option<String>,
+    /// Unix epoch milliseconds when live GitHub tickets were last refreshed (`None` if never polled).
+    pub tickets_updated_unix_ms: Option<u64>,
+    /// Optional deterministic clock override for relative timestamp formatting in headless/tests.
+    pub now_unix_ms_override: Option<u64>,
     pub tickets: Vec<TicketEntry>,
     pub dictations: Vec<DictationEntry>,
     pub artifacts: Vec<ArtifactEntry>,
@@ -266,6 +292,8 @@ impl RightPanelState {
             speak_status: SpeakStatus::Idle,
             speak_online: true,
             tickets_empty_reason: None,
+            tickets_updated_unix_ms: None,
+            now_unix_ms_override: None,
             tickets: vec![
                 TicketEntry {
                     id: "#140".into(),
@@ -374,6 +402,8 @@ impl RightPanelState {
             speak_status: SpeakStatus::Idle,
             speak_online: false,
             tickets_empty_reason: Some("No open issues".into()),
+            tickets_updated_unix_ms: None,
+            now_unix_ms_override: None,
             tickets: Vec::new(),
             dictations: Vec::new(),
             artifacts: Vec::new(),
@@ -626,11 +656,19 @@ impl RightPanelState {
                 .and_then(|i| self.artifacts.get(i))
                 .is_some()
             && max_y - list_top >= RIGHT_PANEL_ARTIFACT_PREVIEW_H;
+        let has_tickets_footer = tab == RightPanelTab::Tickets
+            && max_y - list_top >= RIGHT_PANEL_TICKETS_FOOTER_H + 24.0;
         let (list_bottom, preview_y) = if has_preview {
             let py = max_y - RIGHT_PANEL_ARTIFACT_PREVIEW_H;
             (
                 (py - RIGHT_PANEL_ARTIFACT_PREVIEW_GAP).max(list_top),
                 Some(py),
+            )
+        } else if has_tickets_footer {
+            (
+                (max_y - RIGHT_PANEL_TICKETS_FOOTER_H - RIGHT_PANEL_TICKETS_FOOTER_GAP)
+                    .max(list_top),
+                None,
             )
         } else {
             (max_y, None)
@@ -666,6 +704,15 @@ impl RightPanelState {
 
     pub fn toggle_open(&mut self) {
         self.is_open = !self.is_open;
+    }
+
+    /// Returns the formatted relative last-updated label for the Tickets tab / modal footer.
+    #[must_use]
+    pub fn tickets_updated_label(&self) -> String {
+        let now_ms = self
+            .now_unix_ms_override
+            .unwrap_or_else(crate::live_data::current_unix_ms);
+        format_tickets_updated_label(self.tickets_updated_unix_ms, now_ms)
     }
 
     pub fn set_tab(&mut self, tab: RightPanelTab) {
@@ -1119,12 +1166,19 @@ impl RightPanelState {
             return;
         }
 
-        let body_max_chars = ((modal_w - 32.0) / 7.0).floor().max(18.0) as usize;
-        let body_lines = wrap_text_lines(&ticket.body, body_max_chars, 5);
-        let body_text_h = (body_lines.len().max(1) as f64) * 18.0;
-        let desired_h = (38.0 + 12.0 + 22.0 + 12.0 + body_text_h + 14.0 + 28.0 + 14.0).max(176.0);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
-        let modal_h = desired_h.min((viewport_h - my - 16.0).max(120.0));
+        let max_modal_h = (viewport_h - my - 16.0).max(120.0);
+        let has_updated_footer = self.tickets_updated_unix_ms.is_some();
+        let updated_row_h = if has_updated_footer { 16.0 } else { 0.0 };
+        let chrome_h = 134.0 + updated_row_h;
+        let body_max_chars = ((modal_w - 32.0) / 7.0).floor().max(18.0) as usize;
+        let max_body_lines = (((max_modal_h - chrome_h).max(18.0)) / 18.0)
+            .floor()
+            .clamp(1.0, 32.0) as usize;
+        let body_lines = wrap_multiline_text(&ticket.body, body_max_chars, max_body_lines);
+        let body_text_h = (body_lines.len().max(1) as f64) * 18.0;
+        let desired_h = (chrome_h + body_text_h).max(176.0);
+        let modal_h = desired_h.min(max_modal_h);
         let mx = ((viewport_w - modal_w) * 0.5).floor();
         let modal_rect = Rect::new(mx, my, modal_w, modal_h);
 
@@ -1284,8 +1338,11 @@ impl RightPanelState {
         }
         cy += 30.0;
 
+        let cta_h = 28.0;
+        let cta_y = (my + modal_h - 14.0 - cta_h).max(my + hdr_h + 10.0);
+        let body_bottom_lim = cta_y - updated_row_h - 6.0;
         for (li, line) in body_lines.into_iter().enumerate() {
-            if cy + 16.0 > my + modal_h - 42.0 {
+            if cy + 16.0 > body_bottom_lim {
                 break;
             }
             scene.push_text(SceneText {
@@ -1304,12 +1361,43 @@ impl RightPanelState {
             cy += 18.0;
         }
 
-        let cta_w = 136.0_f64.min((modal_w - 28.0).max(80.0));
-        let cta_h = 28.0;
+        if has_updated_footer && cta_y - 16.0 >= my + hdr_h + 10.0 {
+            scene.push_text(SceneText {
+                id: "ticket_modal_updated_txt".into(),
+                x: bx,
+                y: cta_y - 16.0,
+                width: (modal_w - 28.0).max(40.0),
+                height: 14.0,
+                text: self.tickets_updated_label(),
+                font_size: 9.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+        }
+
+        let avail_footer_w = (modal_w - 28.0).max(80.0);
+        let (cta_w, copy_layout) = if ticket.url.is_some() {
+            if avail_footer_w >= 266.0 {
+                let gw = 136.0;
+                let cw = 122.0;
+                let gx = mx + modal_w - 14.0 - gw;
+                (gw, Some((gx - 8.0 - cw, cw)))
+            } else {
+                let gap = 6.0;
+                let cw = ((avail_footer_w - gap) * 0.48).floor().max(40.0);
+                let gw = (avail_footer_w - gap - cw).max(40.0);
+                let gx = mx + modal_w - 14.0 - gw;
+                (gw, Some((gx - gap - cw, cw)))
+            }
+        } else {
+            (136.0_f64.min(avail_footer_w), None)
+        };
         let cta_x = mx + modal_w - 14.0 - cta_w;
-        let cta_y = (my + modal_h - 14.0 - cta_h).max(cy + 6.0);
-        if let Some(ref url) = ticket.url {
-            let url_w = (cta_x - bx - 10.0).max(0.0);
+
+        if let (Some(ref url), Some((copy_x, copy_w))) = (&ticket.url, copy_layout) {
+            let url_w = (copy_x - bx - 10.0).max(0.0);
             if url_w >= 48.0 {
                 scene.push_text(SceneText {
                     id: "ticket_modal_url".into(),
@@ -1325,6 +1413,41 @@ impl RightPanelState {
                     z_layer: Z_MODAL,
                 });
             }
+            let copy_quad = SceneQuad::new(
+                "ticket_modal_copy_url",
+                "modal_action",
+                copy_x,
+                cta_y,
+                copy_w,
+                cta_h,
+                pill_bg(theme),
+            )
+            .with_border(t.border, 2.0)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(copy_quad.to_layout_rect());
+            scene.push_quad(copy_quad);
+            push_px_icon_themed(
+                scene,
+                theme.mode,
+                "ticket_modal_copy_url_icon",
+                PxIcon::Files,
+                Rect::new(copy_x + 9.0, cta_y + 8.5, 11.0, 11.0),
+                Some(t.text),
+                Z_MODAL,
+            );
+            scene.push_text(SceneText {
+                id: "ticket_modal_copy_url_txt".into(),
+                x: copy_x + 23.0,
+                y: cta_y + 4.0,
+                width: (copy_w - 28.0).max(16.0),
+                height: 20.0,
+                text: "Copy Issue URL".into(),
+                font_size: 10.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
         }
         let cta_fg = contrast_on_accent(theme);
         let cta_quad = SceneQuad::new(
@@ -1419,6 +1542,7 @@ impl RightPanelState {
                     z_layer: Z_PANEL,
                 });
             }
+            self.append_tickets_updated_footer(rx, list_top, inner_w, max_y, sink);
             return;
         }
 
@@ -1606,6 +1730,47 @@ impl RightPanelState {
         if scroll.scrollable {
             append_right_scrollbar(sink, rx + inner_w, scroll);
         }
+        self.append_tickets_updated_footer(rx, list_top, inner_w, max_y, sink);
+    }
+
+    fn append_tickets_updated_footer(
+        &self,
+        rx: f64,
+        list_top: f64,
+        inner_w: f64,
+        max_y: f64,
+        sink: &mut SceneSink<'_>,
+    ) {
+        if max_y - list_top < RIGHT_PANEL_TICKETS_FOOTER_H + 12.0 {
+            return;
+        }
+        let t = &sink.theme.tokens;
+        let footer_y = max_y - RIGHT_PANEL_TICKETS_FOOTER_H;
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "right_tickets_footer_rule",
+                "decoration",
+                rx,
+                footer_y - 2.0,
+                inner_w,
+                1.0,
+                t.border,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+        sink.scene.push_text(SceneText {
+            id: "right_tickets_updated_txt".into(),
+            x: rx + 2.0,
+            y: footer_y + 3.0,
+            width: (inner_w - 4.0).max(16.0),
+            height: 15.0,
+            text: self.tickets_updated_label(),
+            font_size: 9.5,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_PANEL,
+        });
     }
 
     fn append_speak_tab(

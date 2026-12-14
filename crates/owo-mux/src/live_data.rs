@@ -181,6 +181,7 @@ pub enum LiveDataUpdate {
     GithubIssues {
         cwd: PathBuf,
         refresh: IssuesRefresh,
+        updated_unix_ms: u64,
     },
     CliAuthProviders(Vec<AuthProviderSummary>),
 }
@@ -2125,10 +2126,12 @@ fn run_live_data_loop(
                 .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
         if need_issues {
             let refresh = (probes.fetch_issues)(&cwd);
+            let updated_unix_ms = current_unix_ms();
             if tx
                 .send(LiveDataUpdate::GithubIssues {
                     cwd: cwd.clone(),
                     refresh,
+                    updated_unix_ms,
                 })
                 .is_err()
             {

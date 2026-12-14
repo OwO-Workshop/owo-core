@@ -3343,10 +3343,10 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
     // 2. Test single tap -> tick #1 only; key release within window -> bright accent tick #1 on surface;
     //    double tap -> BOTH tick #1 and tick #2 lit; expiry -> both back to muted, across ALL 4 double-tap keys.
     let cases: [(&str, &str, u64); 4] = [
-        ("n", "keycap_n", 260),
-        ("k", "keycap_k", 260),
-        ("m", "keycap_m", 260),
-        ("ArrowDown", "keycap_nav", 300),
+        ("n", "keycap_n", DOUBLE_TAP_WINDOW_MS),
+        ("k", "keycap_k", DOUBLE_TAP_WINDOW_MS),
+        ("m", "keycap_m", DOUBLE_TAP_WINDOW_MS),
+        ("ArrowDown", "keycap_nav", DOUBLE_TAP_WINDOW_MS),
     ];
     for (key, keycap_id, window_ms) in cases {
         now += 1_000;
