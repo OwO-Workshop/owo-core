@@ -637,8 +637,7 @@ pub struct PersistedDisplayState {
     pub buddy_brain: String,
 }
 
-/// Snapshot of named session launch presets & default `⌘N` action persisted in `owod` global
-/// `config_kv` under `"mux.default_session_preset"` and `"mux.session_presets"`.
+/// Snapshot of ptyd presets and the Mux default selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSessionPresetsState {
     pub default_session_preset: String,
@@ -1365,8 +1364,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.persisted_workspace_state()
     }
 
-    /// Captures the current `⌘N` default preset and saved custom session presets for `owod`
-    /// `"mux.default_session_preset"` and `"mux.session_presets"` persistence.
+    /// Captures the default selection and the editable PTY catalog for Control.
     #[must_use]
     pub fn persisted_session_presets_state(&self) -> PersistedSessionPresetsState {
         PersistedSessionPresetsState {
@@ -4241,7 +4239,7 @@ fn connect_config_client(
             pid,
             instance_id: origin_client_id.to_owned(),
         },
-        capabilities: vec!["config.set".to_owned()],
+        capabilities: vec!["config.set".to_owned(), "service.call".to_owned()],
         features: Vec::new(),
         required_features: Vec::new(),
     })?;
@@ -4389,6 +4387,7 @@ struct ConfigSyncState {
     last_display: Option<PersistedDisplayState>,
     last_workspace: Option<PersistedMuxWorkspace>,
     last_presets: Option<PersistedSessionPresetsState>,
+    preset_edits: Vec<Value>,
     pending_entries: BTreeMap<String, Value>,
     first_dirty_at: Option<Instant>,
     last_dirty_at: Option<Instant>,
@@ -4405,6 +4404,7 @@ impl ConfigSyncState {
             last_display: None,
             last_workspace: None,
             last_presets: None,
+            preset_edits: Vec::new(),
             pending_entries: BTreeMap::new(),
             first_dirty_at: None,
             last_dirty_at: None,
@@ -4474,11 +4474,16 @@ impl ConfigSyncState {
             );
             changed = true;
         }
-        if presets.session_presets != prev.session_presets {
-            if let Ok(val) = serde_json::to_value(&presets.session_presets) {
-                self.pending_entries
-                    .insert("mux.session_presets".to_owned(), val);
-                changed = true;
+        // Send only edits made here. A stale viewer must not replace entries
+        // created independently via CLI or MCP.
+        for old in &prev.session_presets {
+            if !presets.session_presets.iter().any(|p| p.id == old.id) {
+                self.preset_edits.push(json!({"op":"remove","id":old.id}));
+            }
+        }
+        for new in &presets.session_presets {
+            if !prev.session_presets.contains(new) {
+                self.preset_edits.push(json!({"op":"upsert","preset":new}));
             }
         }
         self.last_presets = Some(presets);
@@ -4486,6 +4491,37 @@ impl ConfigSyncState {
             self.first_dirty_at.get_or_insert(now);
             self.last_dirty_at = Some(now);
         }
+    }
+
+    // Serialize catalog edits on the existing control writer, outside the UI
+    // lock. A launch in the same batch must follow the owner's acknowledgement.
+    fn sync_presets(
+        &mut self,
+        socket_path: &Path,
+        refresh: bool,
+    ) -> Result<Option<Vec<CustomSessionPreset>>, CtlError> {
+        if refresh && self.preset_edits.is_empty() {
+            self.preset_edits.push(json!({"op":"list"}));
+        }
+        let mut latest = None;
+        for arguments in std::mem::take(&mut self.preset_edits) {
+            let mut params = Map::new();
+            params.insert("service_id".into(), json!("ptyd"));
+            params.insert("action".into(), json!("preset"));
+            params.insert("arguments".into(), arguments);
+            let mut client = match self.writer.take() {
+                Some(client) => client,
+                None => connect_config_client(socket_path, &self.origin_client_id)?,
+            };
+            let mut reply = client.call("service.call", params)?;
+            self.writer = Some(client);
+            let entries = reply.remove("presets").ok_or_else(|| {
+                CtlError::InvalidFrame("missing ptyd preset catalog".into())
+            })?;
+            latest = Some(serde_json::from_value(entries)
+                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?);
+        }
+        Ok(latest)
     }
 
     fn should_suppress_echo(&self, payload: Option<&Map<String, Value>>) -> bool {
@@ -4725,6 +4761,7 @@ fn request_buddy_shm<W: io::Write>(
 }
 
 struct PtyCreateSpec<'a> {
+    preset_id: Option<&'a str>,
     ui_session_id: &'a str,
     session_id: Option<&'a str>,
     title: &'a str,
@@ -4768,7 +4805,9 @@ fn request_pty_session_create<W: io::Write>(
     if let Some(agent) = spec.agent.filter(|s| !s.is_empty() && *s != "shell") {
         args.insert("provider".into(), Value::String(agent.to_owned()));
     }
-    if !is_remote {
+    if let Some(id) = spec.preset_id {
+        args.insert("preset_id".into(), Value::String(id.to_owned()));
+    } else if !is_remote {
         let program = spec
             .program
             .filter(|s| !s.is_empty())
@@ -5716,6 +5755,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut pty_list_pending = false;
     let mut pty_folder_list_pending = false;
     let mut pty_refresh_queued = false;
+    let mut presets_loaded = false;
     let mut box_status_checked = false;
     let mut box_status_pending = false;
     let mut health_pending = false;
@@ -5855,6 +5895,46 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let now_cfg = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
         config_sync.observe_presets(presets_snapshot, now_cfg);
+        let refresh_presets = ptyd_seen && (!presets_loaded || force_owod_refresh || ptyd_refresh_requested);
+        let editing = !config_sync.preset_edits.is_empty();
+        let mut preset_write_failed = false;
+        match config_sync.sync_presets(socket_path, refresh_presets) {
+            Ok(Some(entries)) => {
+                if let Ok(mut guard) = runtime.lock() {
+                    // Do not overwrite a newer UI edit made during the RPC.
+                    let current = guard.persisted_session_presets_state();
+                    if config_sync.last_presets.as_ref() == Some(&current) {
+                        let now = guard.now_ms();
+                        guard.shell_mut().set_custom_session_presets(entries, now);
+                        if !presets_loaded && !editing {
+                            if let Some(default) = startup_cfg.as_ref()
+                                .and_then(|cfg| cfg.get("mux.default_session_preset"))
+                                .and_then(Value::as_str)
+                            {
+                                guard.shell_mut().set_default_session_preset(Some(default), now);
+                            }
+                        }
+                        config_sync.on_remote_presets_applied(guard.persisted_session_presets_state());
+                    }
+                }
+                presets_loaded = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                preset_write_failed = editing;
+                if editing {
+                    // Reconcile from the owner on the next tick. Never retry a
+                    // failed edit automatically or invoke its older definition.
+                    config_sync.pending_entries.remove("mux.default_session_preset");
+                    pty_refresh_queued = true;
+                }
+                presets_loaded = !editing;
+                if let Ok(mut guard) = runtime.lock() {
+                    guard.shell_mut().report_preset_error(&err.to_string());
+                }
+                eprintln!("owo-mux preset sync: {err}");
+            }
+        }
         config_sync.flush_if_due(socket_path, now_cfg, false);
 
         // Lazy `log.subscribe` / `log.unsubscribe` gated strictly on Wire Inspector visibility.
@@ -6118,7 +6198,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         // and gate empty-boot auto-`zsh` spawn with `bootstrapped_initial_pty` so external
         // close-all stays cleanly at 0 sessions.
         let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
-        if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
+        let has_explicit_create = actions.iter().any(|action| matches!(action, PtyShellAction::CreateSession { .. }));
+        if !has_explicit_create && ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
             let mut sent_list = false;
             let bootstrap_res =
                 if is_live_ws && !pty_list_checked && !pty_list_pending && live_pty_id.is_none() {
@@ -6162,6 +6243,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         &mut pending,
                         max_frame_bytes,
                         PtyCreateSpec {
+                            preset_id: None,
                             ui_session_id: &active_ui_id,
                             session_id: if active_ui_id.is_empty() {
                                 None
@@ -6241,6 +6323,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         for action in actions {
             match action {
                 PtyShellAction::CreateSession {
+                    preset_id,
                     session_id,
                     title,
                     folder_id,
@@ -6254,12 +6337,20 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     program,
                     args,
                 } => {
+                    if preset_write_failed && preset_id.is_some() {
+                        bootstrapped_initial_pty = true;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.shell_mut().left_rail_mut().delete_session(&session_id);
+                        }
+                        continue;
+                    }
                     match request_pty_session_create(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         PtyCreateSpec {
+                            preset_id: preset_id.as_deref(),
                             ui_session_id: &session_id,
                             session_id: Some(&session_id),
                             title: &title,
@@ -6426,6 +6517,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             &mut pending,
                             max_frame_bytes,
                             PtyCreateSpec {
+                                preset_id: None,
                                 ui_session_id: &session_id,
                                 session_id: if session_id.is_empty() {
                                     None
@@ -6718,7 +6810,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         let rev = result.get("config_rev").and_then(Value::as_u64);
                         if let Some(Value::Object(cfg_map)) = result.get("config") {
                             if let Ok(mut guard) = runtime.lock() {
-                                let _ = guard.apply_config_map_with_rev(cfg_map, rev);
+                                let mut live = cfg_map.clone();
+                                live.remove("mux.session_presets");
+                                let _ = guard.apply_config_map_with_rev(&live, rev);
                                 config_sync.on_remote_config_applied(
                                     cfg_map,
                                     guard.persisted_display_state(),
@@ -7017,6 +7111,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         };
                     }
                     PendingMuxReq::PtySessionCreate { ui_session_id } => {
+                        if let Some(cwd) = result.get("session").and_then(|s| s.get("cwd")).and_then(Value::as_str) {
+                            if let Ok(mut guard) = runtime.lock() {
+                                guard.shell_mut().apply_session_cwd(&ui_session_id, cwd);
+                            }
+                        }
                         let created_id = result
                             .get("session")
                             .and_then(|s| s.get("session_id"))
@@ -7296,6 +7395,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let now_end = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_end);
         config_sync.observe_presets(presets_snapshot, now_end);
+        config_sync.sync_presets(socket_path, false)?;
         config_sync.flush_if_due(socket_path, now_end, true);
     }
 
@@ -8472,6 +8572,44 @@ mod tests {
     }
 
     #[test]
+    fn session_preset_mux_refresh_recovers_after_invalid_edit() -> Result<(), Box<dyn std::error::Error>> {
+        use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
+        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+        let root = std::env::temp_dir().join(format!("p250-{}", std::process::id()));
+        let socket = root.join("owod.sock");
+        let data = root.join("ptyd");
+        let hub = root.join("hub");
+        std::fs::create_dir_all(&hub)?;
+        std::fs::create_dir_all(&data)?;
+        let server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub))?)?;
+        let mut client = connect_config_client(&socket, "preset-upgrade")?;
+        let preset = json!({"id":"legacy","name":"Legacy","command":"/bin/sh"});
+        let mut params = Map::new();
+        params.insert("entries".into(), json!([{"key":"mux.session_presets","value":[preset]}]));
+        client.call("config.set", params)?;
+        let mut daemon = PtydDaemon::start(socket.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
+        let start = Instant::now();
+        while !daemon.is_connected() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.is_connected(), "{:?}", daemon.last_error());
+        let mut sync = ConfigSyncState::new();
+        let imported = sync.sync_presets(&socket, true)?.ok_or("missing imported catalog")?;
+        assert_eq!(imported[0].id, "legacy");
+        let path = data.join("session-presets.json");
+        std::fs::write(&path, b"not valid json")?;
+        assert!(sync.sync_presets(&socket, true).is_err());
+        std::fs::write(&path, b"[]")?;
+        assert_eq!(sync.sync_presets(&socket, true)?, Some(Vec::new()));
+        sync.preset_edits.push(json!({"op":"upsert","preset":preset}));
+        assert_eq!(sync.sync_presets(&socket, false)?, Some(imported));
+        daemon.stop();
+        drop(server);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn ticket_245_session_presets_owod_config_roundtrip_and_cmd_n_execution(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let parent_dir = std::env::temp_dir().join(format!(
@@ -8540,7 +8678,10 @@ mod tests {
             rt.persisted_session_presets_state(),
             t0 + Duration::from_millis(20),
         );
-        assert!(sync.pending_entries.contains_key("mux.session_presets"));
+        assert!(!sync.pending_entries.contains_key("mux.session_presets"));
+        assert_eq!(sync.preset_edits.len(), 1);
+        assert_eq!(sync.preset_edits[0]["op"], "upsert");
+        assert_eq!(sync.preset_edits[0]["preset"]["id"], "claude-review");
         assert!(!sync.pending_entries.contains_key("mux.default_session_preset"));
 
         // 3. Single-tap Cmd+N fires the default custom preset with NewFolder + setup + agy args.
@@ -8560,34 +8701,10 @@ mod tests {
         assert!(rt.shell_mut().poll_pending_chords(now_ms));
 
         let actions = rt.shell_mut().take_pty_actions();
-        let created = actions.iter().find_map(|a| match a {
-            PtyShellAction::CreateSession {
-                title,
-                cwd,
-                agent,
-                program,
-                args,
-                ..
-            } => Some((title, cwd, agent, program, args)),
-            _ => None,
-        });
-        let (title, cwd, agent, program, args) = created.ok_or("expected CreateSession action")?;
-        assert_eq!(title, "Agy + Matt Pocock Skills");
-        assert_eq!(agent.as_deref(), Some("agy"));
-        assert_eq!(program.as_deref(), Some("/bin/zsh"));
-        assert_eq!(
-            args,
-            &vec![
-                "-ilc".to_owned(),
-                "mkdir -p .skills && echo ok > .skills/matt; exec 'agy' '--dangerously-skip-permissions'".to_owned()
-            ]
-        );
-        let created_dir = PathBuf::from(cwd.as_deref().ok_or("missing created cwd")?);
-        assert!(created_dir.is_dir(), "expected created workspace dir to exist");
-        assert!(
-            created_dir.starts_with(std::fs::canonicalize(&parent_dir)?),
-            "created dir must live under parent_dir"
-        );
+        assert!(matches!(actions.as_slice(), [PtyShellAction::CreateSession {
+            preset_id: Some(id), title, agent: Some(agent), program: None, args, ..
+        }] if id == "agy-matt-pocock" && title == "Agy + Matt Pocock Skills" && agent == "agy" && args.is_empty()));
+        assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
         let _ = std::fs::remove_dir_all(&parent_dir);
         Ok(())

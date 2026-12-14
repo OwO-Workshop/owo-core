@@ -3662,43 +3662,12 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     )?;
     assert!(!launch_res.session_picker_open);
     let modal_actions = shell.take_pty_actions();
-    let first_dir = modal_actions
-        .iter()
-        .find_map(|a| match a {
-            PtyShellAction::CreateSession {
-                title,
-                cwd,
-                agent,
-                program,
-                args,
-                ..
-            } => {
-                assert_eq!(title, "Sprint 42");
-                assert_eq!(agent.as_deref(), Some("agy"));
-                assert_eq!(program.as_deref(), Some("/bin/zsh"));
-                assert_eq!(
-                    args,
-                    &vec![
-                        "-ilc".to_owned(),
-                        "mkdir -p .skills && echo ready > .skills/ok; exec 'agy' '--dangerously-skip-permissions'".to_owned()
-                    ]
-                );
-                cwd.clone()
-            }
-            _ => None,
-        })
-        .ok_or("missing CreateSession from custom preset click")?;
-    let first_path = std::path::PathBuf::from(&first_dir);
-    assert!(first_path.is_dir());
-    assert!(
-        first_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("sprint-42-")),
-        "expected folder prefix from name override, got {first_dir}"
-    );
+    assert!(matches!(modal_actions.as_slice(), [PtyShellAction::CreateSession {
+        preset_id: Some(id), title, agent: Some(agent), program: None, args, ..
+    }] if id == &preset_id && title == "Sprint 42" && agent == "agy" && args.is_empty()));
+    assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
-    // 4. Single-tap Cmd+N fires the default preset, creating a second distinct folder.
+    // Single-tap dispatches one launch by ID. Only ptyd creates directories.
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -3714,27 +3683,10 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     assert!(shell.has_pending_chords());
     assert!(shell.poll_pending_chords(1_770_000_010_000 + owo_mux::headless::DOUBLE_TAP_WINDOW_MS));
     let quick_actions = shell.take_pty_actions();
-    let second_dir = quick_actions
-        .iter()
-        .find_map(|a| match a {
-            PtyShellAction::CreateSession {
-                title,
-                cwd,
-                agent,
-                program,
-                ..
-            } => {
-                assert_eq!(title, "Agy + Matt Pocock Skills");
-                assert_eq!(agent.as_deref(), Some("agy"));
-                assert_eq!(program.as_deref(), Some("/bin/zsh"));
-                cwd.clone()
-            }
-            _ => None,
-        })
-        .ok_or("missing CreateSession from single-tap Cmd+N")?;
-    let second_path = std::path::PathBuf::from(&second_dir);
-    assert!(second_path.is_dir());
-    assert_ne!(first_path, second_path);
+    assert!(matches!(quick_actions.as_slice(), [PtyShellAction::CreateSession {
+        preset_id: Some(id), title, program: None, args, ..
+    }] if id == &preset_id && title == "Agy + Matt Pocock Skills" && args.is_empty()));
+    assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
     // 5. Reopen Cmd+N x2 and delete the custom preset; default resets cleanly to shell.
     let _ = shell.inject_batch(
@@ -3870,13 +3822,14 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
             PtyShellAction::CreateSession {
                 title,
                 agent: Some(ag),
-                program: Some(prog),
+                preset_id: Some(id),
+                program: None,
                 args,
                 ..
             } if title == "Agy Fast"
                 && ag == "agy"
-                && prog == "agy"
-                && args == &vec!["--dangerously-skip-permissions".to_owned()]
+                && id == "agy-fast"
+                && args.is_empty()
         )),
         "expected Cmd+N to execute Settings-chosen Agy Fast preset, got {actions:?}"
     );

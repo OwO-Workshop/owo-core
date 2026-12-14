@@ -63,7 +63,6 @@ pub use crate::session_presets::{
     CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
 };
 use crate::session_presets::{
-    build_launch_program_and_args, create_unique_workspace_dir, expand_tilde_path,
     is_builtin_preset_id, is_valid_agent_kind, sanitize_folder_prefix, slugify_preset_id,
     split_command_args, validate_preset_list,
 };
@@ -297,6 +296,7 @@ pub struct LivePluginSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyShellAction {
     CreateSession {
+        preset_id: Option<String>,
         session_id: String,
         title: String,
         folder_id: Option<String>,
@@ -4352,7 +4352,7 @@ impl BoringShell {
         true
     }
 
-    /// Replaces the saved custom session presets (e.g. from `owod` `config.get`/`config.changed`),
+    /// Replaces the saved custom session presets from the owner,
     /// synchronizing `SettingsViewState` and resetting stale defaults to `"shell"`.
     pub fn set_custom_session_presets(&mut self, presets: Vec<CustomSessionPreset>, now_ms: u64) {
         let mut valid = Vec::new();
@@ -4418,6 +4418,16 @@ impl BoringShell {
             let _ = self.settings.set_default_session_preset("shell", now_ms);
         }
         true
+    }
+
+    pub(crate) fn apply_session_cwd(&mut self, id: &str, cwd: &str) {
+        if let Some(dir) = self.session_cwds.get_mut(id) {
+            *dir = PathBuf::from(cwd);
+        }
+    }
+
+    pub(crate) fn report_preset_error(&mut self, message: &str) {
+        self.helper_bubble_text = format!("Session preset: {message}");
     }
 
     /// Returns the working directory associated with the currently active session.
@@ -11462,6 +11472,7 @@ impl BoringShell {
         };
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
+                preset_id: None,
                 session_id: id.clone(),
                 title: title.clone(),
                 folder_id: assigned_folder_id,
@@ -11522,6 +11533,7 @@ impl BoringShell {
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
+                preset_id: None,
                 session_id: id.clone(),
                 title: title.clone(),
                 folder_id: None,
@@ -11555,21 +11567,9 @@ impl BoringShell {
         now_ms: u64,
     ) -> String {
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
-        let dir = match &preset.workspace_mode {
-            SessionWorkspaceMode::Current => self.active_session_cwd().to_path_buf(),
-            SessionWorkspaceMode::FixedPath(raw) => {
-                expand_tilde_path(raw, user_home_dir().as_deref())
-                    .unwrap_or_else(|_| self.active_session_cwd().to_path_buf())
-            }
-            SessionWorkspaceMode::NewFolder { parent_dir, prefix } => {
-                let effective_prefix = custom_name
-                    .map(|n| sanitize_folder_prefix(n, prefix))
-                    .unwrap_or_else(|| prefix.clone());
-                expand_tilde_path(parent_dir, user_home_dir().as_deref())
-                    .and_then(|parent| create_unique_workspace_dir(&parent, &effective_prefix, now_ms))
-                    .unwrap_or_else(|_| self.active_session_cwd().to_path_buf())
-            }
-        };
+        // The owner resolves the actual workspace at launch. Keep the source
+        // cwd for current-directory presets until the create reply arrives.
+        let dir = self.active_session_cwd().to_path_buf();
         let ws = workspace_name_from_cwd(&dir);
         let host = self.local_hostname.clone();
         let agent_slug = if is_valid_agent_kind(&preset.agent_kind) {
@@ -11604,13 +11604,9 @@ impl BoringShell {
         let cwd_str = dir.to_string_lossy().into_owned();
         self.session_cwds.insert(id.clone(), dir);
         self.sync_terminal_session_inner(false);
-        let (program, args) = build_launch_program_and_args(
-            &preset.command,
-            &preset.args,
-            &preset.setup_commands,
-        );
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
+                preset_id: Some(preset.id.clone()),
                 session_id: id.clone(),
                 title: title.clone(),
                 folder_id: assigned_folder_id,
@@ -11621,8 +11617,8 @@ impl BoringShell {
                 transport: None,
                 ssh_target: None,
                 agent: Some(agent_slug.to_owned()),
-                program: Some(program),
-                args,
+                program: None,
+                args: Vec::new(),
             });
         self.pulse_buddy_reaction(
             "reacting",
@@ -11671,6 +11667,7 @@ impl BoringShell {
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
+                preset_id: None,
                 session_id: id.clone(),
                 title: id.clone(),
                 folder_id: assigned_folder_id,
@@ -11841,6 +11838,7 @@ impl BoringShell {
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
+                preset_id: None,
                 session_id: next_id.clone(),
                 title: display_name.clone(),
                 folder_id: Some(tpl_folder_id),

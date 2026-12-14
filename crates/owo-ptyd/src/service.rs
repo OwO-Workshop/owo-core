@@ -26,6 +26,7 @@ use owo_ctl::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::presets::Catalog;
 use crate::agent_profile::{
     detect_agent_profile, parse_ctx_pct_for_profile, probe_local_ctx_for_profile,
     split_command_line, AgentCapabilities, LocalSessionProbe,
@@ -779,6 +780,14 @@ pub fn build_ability_manifest() -> AbilityManifest {
     AbilityManifest {
         commands: vec![
             cmd(
+                "preset",
+                "Manage saved session types: list, get/remove by id, upsert preset.",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                false,
+                schema(&["op"], &[("op", "string"), ("id", "string"), ("preset", "object")]),
+            ),
+            cmd(
                 "session_create",
                 "Create a persistent PTY session and optionally spawn a live PTY.",
                 RiskTier::Write,
@@ -789,6 +798,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                     &[
                         ("session_id", "string"),
                         ("title", "string"),
+                        ("preset_id", "string"),
                         ("folder_id", "string"),
                         ("host_id", "string"),
                         ("transport", "string"),
@@ -1898,10 +1908,31 @@ impl PtydService {
         let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
+            "preset" => Catalog::beside(&self.config.db_path).dispatch(val),
             "session_create" => {
-                let params: CreateSessionParams = parse_args(val, action)?;
-                let view = self.create_session(params)?;
-                to_map(&view)
+                let preset_id = val.get("preset_id").cloned();
+                let mut params: CreateSessionParams = parse_args(val, action)?;
+                let mut created = None;
+                if let Some(id) = preset_id {
+                    let id = id.as_str().ok_or_else(|| PtydError::InvalidParams("expected string preset_id".into()))?;
+                    if let Some(sid) = params.session_id.as_deref() {
+                        if sid.trim().is_empty() || self.store.get_session(sid.trim())?.is_some() {
+                            return Err(PtydError::InvalidParams("missing or duplicate session_id".into()));
+                        }
+                    }
+                    created = Catalog::beside(&self.config.db_path).prepare(id, &mut params)?;
+                }
+                match self.create_session(params) {
+                    Ok(view) => to_map(&view),
+                    Err(err) => {
+                        if let Some(dir) = created {
+                            if let Err(cleanup) = std::fs::remove_dir(dir) {
+                                eprintln!("ptyd: preserving failed session workspace: {cleanup}");
+                            }
+                        }
+                        Err(err)
+                    }
+                }
             }
             "session_list" => {
                 let sessions = self.list_sessions()?;
@@ -2522,6 +2553,18 @@ fn connect_and_register(
 
     let mut client = CtlClient::connect(socket_path, Duration::from_secs(2))?;
     let _ = client.handshake(&hello)?;
+    // Import the old config before exposing the owner. An empty catalog records
+    // intentional deletion, so a restart can never resurrect removed entries.
+    let catalog = service.lock().map(|guard| Catalog::beside(&guard.config.db_path))
+        .map_err(|_| CtlError::InvalidFrame("ptyd service lock poisoned".into()))?;
+    if catalog.missing().map_err(|e| CtlError::InvalidFrame(e.to_string()))? {
+        let mut params = Map::new();
+        params.insert("key".into(), json!("mux.session_presets"));
+        let config = client.call("config.get", params)?;
+        if let Some(entries) = config.get("value").filter(|v| !v.is_null()) {
+            catalog.import_legacy(entries).map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
+        }
+    }
     let _ = client.call("service.register", reg_map)?;
 
     // Publish initial immutable `StateTable` projection immediately upon registration / re-attach.
@@ -2700,6 +2743,8 @@ fn handle_service_call(
         );
     }
 
+    let preset_changed = call.action == "preset"
+        && matches!(call.arguments.get("op").and_then(Value::as_str), Some("upsert" | "remove"));
     let action_name = call.action.clone();
     let outcome = match service.lock() {
         Ok(mut guard) => guard.dispatch_action(&call.action, call.arguments),
@@ -2707,7 +2752,11 @@ fn handle_service_call(
     };
     match outcome {
         Ok(result) => {
-            let topic = mutation_event_topic(&action_name).map(|t| (t, action_name));
+            let topic = if preset_changed {
+                Some(("ptyd.session.changed", action_name))
+            } else {
+                mutation_event_topic(&action_name).map(|t| (t, action_name))
+            };
             (Envelope::ResOk { id: req_id, result }, topic)
         }
         Err(err) => (

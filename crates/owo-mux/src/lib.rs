@@ -20,7 +20,7 @@ pub mod raster;
 pub mod render_target;
 pub mod right_panel;
 pub mod runtime_bridge;
-pub mod session_presets;
+pub use owo_ctl::session_presets;
 pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;

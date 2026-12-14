@@ -1899,3 +1899,104 @@ fn ticket_243_scrollback_strip_ansi_overview_folders_auto_folder_id_and_manifest
     );
     Ok(())
 }
+
+#[test]
+fn session_preset_owner_round_trip() -> TestResult {
+    let dir = ScratchDir::new("presets")?;
+    let mut svc = PtydService::open(PtydConfig::in_dir(dir.path()))?;
+    let call = |svc: &mut PtydService, args: Value| {
+        svc.dispatch_action("preset", args.as_object().cloned().unwrap_or_default())
+    };
+    let mut preset = json!({"name":"Review","id":"review","command":"/bin/echo","args":["hello world","two"],
+        "workspace_mode":{"new_folder":{"parent_dir":dir.path(),"prefix":"review"}}});
+    assert_eq!(call(&mut svc, json!({"op":"list"}))?["presets"], json!([]));
+    call(&mut svc, json!({"op":"upsert","preset":preset}))?;
+    preset["name"] = json!("Review 2");
+    call(&mut svc, json!({"op":"upsert","preset":preset}))?;
+    let mut bad = preset.clone();
+    bad["command"] = json!("");
+    assert!(call(&mut svc, json!({"op":"upsert","preset":bad})).is_err());
+    drop(svc);
+    let mut svc = PtydService::open(PtydConfig::in_dir(dir.path()))?;
+    assert_eq!(
+        call(&mut svc, json!({"op":"get","id":"review"}))?["preset"]["name"],
+        "Review 2"
+    );
+    let count = || -> std::io::Result<usize> {
+        Ok(std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .filter(|p| p.file_name().to_string_lossy().starts_with("review-"))
+            .count())
+    };
+    assert_eq!(count()?, 0);
+    let create = to_map(
+        json!({"session_id":"review-session","title":"Review 2","preset_id":"review","spawn_pty":false}),
+    )?;
+    svc.dispatch_action("session_create", create.clone())?;
+    assert_eq!(count()?, 1);
+    assert!(svc.dispatch_action("session_create", create).is_err());
+    assert_eq!(count()?, 1);
+    call(&mut svc, json!({"op":"remove","id":"review"}))?;
+    assert!(call(&mut svc, json!({"op":"get","id":"review"})).is_err());
+    assert!(
+        build_ability_manifest()
+            .commands
+            .iter()
+            .any(|c| c.name == "ptyd.preset")
+    );
+    Ok(())
+}
+
+#[test]
+fn session_preset_cli_mcp_live_parity() -> TestResult {
+    use owo_cli::{
+        mcp::McpServer,
+        rpc_client::{RpcClient, parse_cli_arguments},
+    };
+    let dir = ScratchDir::new("preset-rpc")?;
+    let socket = dir.path().join("owod.sock");
+    let data = dir.path().join("ptyd");
+    let hub = dir.path().join("hub");
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(&hub)?;
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub))?)?;
+    let mut daemon = PtydDaemon::start(
+        socket.clone(),
+        PtydService::open(PtydConfig::in_dir(&data))?,
+    )?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected()),
+        "{:?}",
+        daemon.last_error()
+    );
+    let mut cli = RpcClient::connect(&socket, Duration::from_secs(2))?;
+    let mut mcp = McpServer::new(RpcClient::connect(&socket, Duration::from_secs(2))?);
+    let saved = json!({"op":"upsert","preset":{"id":"example","name":"Sample","command":"/bin/sh","args":["-c", "printf '%s' \"$1\" > result; exec /bin/cat", "sample", "hello world"]}});
+    let args = parse_cli_arguments(&["--json".to_owned(), saved.to_string()])?;
+    let stored = cli.dispatch_dynamic("ptyd", "preset", args, None)?;
+    assert_eq!(stored["presets"][0]["name"], "Sample");
+    let reply = mcp.handle_json_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"owo_ptyd_session_create","arguments":{"preset_id":"example","title":"Example","cwd":data,"session_id":"one-launch"}}})).ok_or("MCP response missing")?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(wait_until(Duration::from_secs(3), || fs::read_to_string(
+        data.join("result")
+    )
+    .is_ok_and(|s| s == "hello world")));
+    let sessions = cli.dispatch_dynamic("ptyd", "session_list", Map::new(), None)?;
+    assert_eq!(sessions["sessions"].as_array().ok_or("sessions")?.len(), 1);
+    let reply = mcp
+        .handle_json_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"owo_ptyd_preset","arguments":{"op":"remove","id":"example"}}}))
+        .ok_or("MCP response missing")?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let listed = cli.dispatch_dynamic("ptyd", "preset", to_map(json!({"op":"list"}))?, None)?;
+    assert_eq!(listed["presets"], json!([]));
+    cli.dispatch_dynamic(
+        "ptyd",
+        "session_close",
+        to_map(json!({"session_id":"one-launch"}))?,
+        None,
+    )?;
+    daemon.stop();
+    Ok(())
+}
