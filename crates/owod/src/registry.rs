@@ -1335,7 +1335,22 @@ fn read_verified_app_bundles_dir(
     Ok(Some(paths))
 }
 
+fn is_system_applications_bundle(app_path: &Path) -> bool {
+    app_path.parent() == Some(Path::new("/Applications")) && app_path.file_name().is_some()
+}
+
+const fn is_trusted_bundle_owner_and_mode(
+    uid: u32,
+    mode: u32,
+    expected_uid: u32,
+    allow_root_owner: bool,
+) -> bool {
+    let owner_ok = uid == expected_uid || (allow_root_owner && uid == 0);
+    owner_ok && (mode & 0o022) == 0
+}
+
 fn verify_bundle_dir_chain(app_path: &Path, expected_uid: u32) -> Result<(), CtlError> {
+    let allow_root_owner = is_system_applications_bundle(app_path);
     let contents = app_path.join("Contents");
     let resources = contents.join("Resources");
     for dir in [app_path, contents.as_path(), resources.as_path()] {
@@ -1358,13 +1373,23 @@ fn verify_bundle_dir_chain(app_path: &Path, expected_uid: u32) -> Result<(), Ctl
                 dir.display()
             )));
         }
-        if meta.uid() != expected_uid || (meta.mode() & 0o022) != 0 {
+        if !is_trusted_bundle_owner_and_mode(
+            meta.uid(),
+            meta.mode(),
+            expected_uid,
+            allow_root_owner,
+        ) {
             return Err(CtlError::InsecurePermissions {
                 path: dir.to_path_buf(),
                 mode: meta.mode() & 0o7777,
                 uid: meta.uid(),
                 expected_uid,
-                reason: "app bundle directory must be same-UID and not group/world writable".into(),
+                reason: if allow_root_owner {
+                    "system /Applications bundle directory must be same-UID or root-owned and not group/world writable"
+                } else {
+                    "app bundle directory must be same-UID and not group/world writable"
+                }
+                .into(),
             });
         }
     }
@@ -1398,13 +1423,21 @@ fn load_verified_component_manifest(
             path.display()
         )));
     }
-    if meta.uid() != expected_uid || (meta.mode() & 0o022) != 0 {
+    let allow_root_owner = app_bundle_path
+        .as_deref()
+        .is_some_and(is_system_applications_bundle);
+    if !is_trusted_bundle_owner_and_mode(meta.uid(), meta.mode(), expected_uid, allow_root_owner) {
         return Err(CtlError::InsecurePermissions {
             path: path.to_path_buf(),
             mode: meta.mode() & 0o7777,
             uid: meta.uid(),
             expected_uid,
-            reason: "component manifest must be same-UID and not group/world writable".into(),
+            reason: if allow_root_owner {
+                "system /Applications bundle manifest must be same-UID or root-owned and not group/world writable"
+            } else {
+                "component manifest must be same-UID and not group/world writable"
+            }
+            .into(),
         });
     }
     if meta.len() > MAX_COMPONENT_MANIFEST_BYTES {
@@ -1804,5 +1837,130 @@ impl ProcExitWatcher {
             let _ = timeout;
             Ok(Vec::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Result<Self, io::Error> {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "owod-registry-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn system_applications_bundle_predicate_matches_only_direct_system_children() {
+        assert!(is_system_applications_bundle(Path::new(
+            "/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/home/dev/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/tmp/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/Applications/Nested/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/Applications/.."
+        )));
+        assert!(!is_system_applications_bundle(Path::new("OwO Mux.app")));
+    }
+
+    #[test]
+    fn trusted_bundle_owner_and_mode_enforces_root_only_under_system_applications() {
+        let user_uid = 501;
+
+        // System /Applications allows root-owned 0755/0644 and same-UID 0755/0644.
+        assert!(is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, true));
+        assert!(is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, true));
+        assert!(is_trusted_bundle_owner_and_mode(
+            user_uid, 0o755, user_uid, true
+        ));
+
+        // Group/world writable modes are always rejected even for root under /Applications.
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o775, user_uid, true));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o757, user_uid, true));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o664, user_uid, true));
+        assert!(!is_trusted_bundle_owner_and_mode(
+            user_uid, 0o775, user_uid, true
+        ));
+
+        // Non-root foreign UID is rejected even under /Applications.
+        assert!(!is_trusted_bundle_owner_and_mode(
+            999, 0o755, user_uid, true
+        ));
+
+        // ~/Applications and $OWO_HOME disallow root ownership when running as non-root user.
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, false));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, false));
+        assert!(is_trusted_bundle_owner_and_mode(
+            user_uid, 0o755, user_uid, false
+        ));
+    }
+
+    #[test]
+    fn verify_bundle_dir_chain_rejects_group_writable_symlinks_and_foreign_uid(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = ScopedTempDir::new("bundle-chain")?;
+        let app = tmp.0.join("OwO Mux.app");
+        let contents = app.join("Contents");
+        let resources = contents.join("Resources");
+        fs::create_dir_all(&resources)?;
+        for dir in [&app, &contents, &resources] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+        }
+        // SAFETY: `geteuid()` is thread-safe and infallible.
+        let uid = unsafe { libc::geteuid() };
+
+        assert!(verify_bundle_dir_chain(&app, uid).is_ok());
+
+        // Foreign UID must be rejected on non-/Applications bundles.
+        let foreign_uid = uid.wrapping_add(1);
+        assert!(matches!(
+            verify_bundle_dir_chain(&app, foreign_uid),
+            Err(CtlError::InsecurePermissions { .. })
+        ));
+
+        // Group-writable 0775 directory must be rejected.
+        fs::set_permissions(&resources, fs::Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            verify_bundle_dir_chain(&app, uid),
+            Err(CtlError::InsecurePermissions { .. })
+        ));
+        fs::set_permissions(&resources, fs::Permissions::from_mode(0o755))?;
+
+        // Symlinked Contents/Resources must be rejected.
+        let real_res = tmp.0.join("real-res");
+        fs::create_dir_all(&real_res)?;
+        fs::remove_dir(&resources)?;
+        symlink(&real_res, &resources)?;
+        assert!(matches!(
+            verify_bundle_dir_chain(&app, uid),
+            Err(CtlError::SymlinkRefused(_))
+        ));
+
+        Ok(())
     }
 }
