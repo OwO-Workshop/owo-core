@@ -127,7 +127,10 @@ pub const BUDDY_SHEET_COLS: u32 = 8;
 pub const BUDDY_SHEET_ROWS: u32 = 4;
 
 const HELPER_NAMED_ANIM_DURATION_MS: u64 = 2_600;
-const HELPER_LOG_CAPACITY: usize = 40;
+const HELPER_LOG_CAPACITY: usize = 80;
+const HELPER_REPLY_WRAP_COLS: usize = 76;
+const HELPER_REPLY_MAX_LINES: usize = 24;
+const HELPER_THINKING_LINE: &str = "[...] thinking...";
 
 /// Loads a real RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames or custom pack grid).
 ///
@@ -489,12 +492,30 @@ pub enum HelperLogKind {
     Sys,
     Cmd,
     Ok,
+    Err,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperLogLine {
     pub kind: HelperLogKind,
     pub text: String,
+}
+
+/// Queued non-blocking natural-language prompt from Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperAgentRequest {
+    pub request_id: u64,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub workspace_summary: String,
+}
+
+/// Completed async reply from the background Helper agent runner delivered back into [`BoringShell`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperAgentResponse {
+    pub request_id: u64,
+    pub agent_label: Option<String>,
+    pub reply: Result<String, String>,
 }
 
 /// Adapter A live macOS AppKit / `OwoMuxView` window host seam.
@@ -739,6 +760,11 @@ pub struct BoringShell {
     helper_bubble_text: String,
     helper_named_anim: Option<(String, u64)>,
     helper_focused_chip: Option<usize>,
+    helper_agent_badge: Option<String>,
+    helper_thinking_request_id: Option<u64>,
+    next_helper_request_id: u64,
+    helper_cleared_through_request_id: u64,
+    pending_helper_agent_requests: Vec<HelperAgentRequest>,
     ctx_agent_selecting: bool,
     terminal_mouse_button_down: Option<TerminalMouseButton>,
     pending_hyperlink_open: Option<String>,
@@ -878,6 +904,11 @@ impl BoringShell {
             helper_bubble_text: "ready when you are!".into(),
             helper_named_anim: None,
             helper_focused_chip: None,
+            helper_agent_badge: None,
+            helper_thinking_request_id: None,
+            next_helper_request_id: 1,
+            helper_cleared_through_request_id: 0,
+            pending_helper_agent_requests: Vec::new(),
             ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             pending_hyperlink_open: None,
@@ -992,6 +1023,11 @@ impl BoringShell {
             helper_bubble_text: "ready when you are!".into(),
             helper_named_anim: None,
             helper_focused_chip: None,
+            helper_agent_badge: None,
+            helper_thinking_request_id: None,
+            next_helper_request_id: 1,
+            helper_cleared_through_request_id: 0,
+            pending_helper_agent_requests: Vec::new(),
             ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             pending_hyperlink_open: None,
@@ -2123,6 +2159,92 @@ impl BoringShell {
     }
 
     #[must_use]
+    pub const fn is_helper_thinking(&self) -> bool {
+        self.helper_thinking_request_id.is_some()
+    }
+
+    #[must_use]
+    pub fn helper_bubble_text(&self) -> &str {
+        &self.helper_bubble_text
+    }
+
+    #[must_use]
+    pub fn helper_agent_badge(&self) -> Option<&str> {
+        self.helper_agent_badge.as_deref()
+    }
+
+    /// Updates the active Helper agent header badge (e.g. `Some("AGY")`, `Some("CLAUDE")`,
+    /// `Some("CODEX")`, or `None` for the `CODE · 0 MB` fallback).
+    pub fn set_helper_agent_badge(&mut self, badge: Option<&str>) {
+        let next = badge
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.helper_agent_badge != next {
+            self.helper_agent_badge = next;
+            self.anim_dirty = true;
+        }
+    }
+
+    /// Drains queued non-blocking Helper agent requests for background dispatch.
+    pub fn take_helper_agent_requests(&mut self) -> Vec<HelperAgentRequest> {
+        std::mem::take(&mut self.pending_helper_agent_requests)
+    }
+
+    /// Applies an async Helper agent response onto the transcript and restores idle state.
+    /// Returns `true` if the transcript or thinking state changed and needs repaint.
+    pub fn apply_helper_agent_response(&mut self, response: HelperAgentResponse) -> bool {
+        if response.request_id <= self.helper_cleared_through_request_id {
+            return false;
+        }
+        if self
+            .helper_thinking_request_id
+            .is_some_and(|active_id| active_id > response.request_id)
+        {
+            return false;
+        }
+        if self.helper_thinking_request_id == Some(response.request_id) {
+            self.helper_thinking_request_id = None;
+        }
+        if self
+            .helper_lines
+            .last()
+            .is_some_and(|l| l.kind == HelperLogKind::Sys && l.text == HELPER_THINKING_LINE)
+        {
+            self.helper_lines.pop();
+        }
+        match response.reply {
+            Ok(text) => {
+                let wrapped =
+                    wrap_helper_reply_lines(&text, HELPER_REPLY_WRAP_COLS, HELPER_REPLY_MAX_LINES);
+                if wrapped.is_empty() {
+                    let who = response.agent_label.as_deref().unwrap_or("agent");
+                    self.push_helper_line(
+                        HelperLogKind::Err,
+                        format!("[ERR] {who} returned an empty reply"),
+                    );
+                    self.helper_bubble_text = "agent error!".to_owned();
+                } else {
+                    for line in wrapped {
+                        self.push_helper_line(HelperLogKind::Ok, line);
+                    }
+                    self.helper_bubble_text = "ready when you are!".to_owned();
+                }
+            }
+            Err(err) => {
+                let err_lines =
+                    wrap_helper_reply_lines(&format!("[ERR] {err}"), HELPER_REPLY_WRAP_COLS, 6);
+                for line in err_lines {
+                    self.push_helper_line(HelperLogKind::Err, line);
+                }
+                self.helper_bubble_text = "agent error!".to_owned();
+            }
+        }
+        self.anim_dirty = true;
+        true
+    }
+
+    #[must_use]
     pub fn helper_draft(&self) -> &str {
         self.helper_editor.text()
     }
@@ -2194,6 +2316,7 @@ impl BoringShell {
         }
 
         let mut fast_motion = self.helper_named_anim.is_some()
+            || (!reduce && self.helper_modal_open && self.helper_thinking_request_id.is_some())
             || hold_active
             || self.keycap_flash_until_ms.is_some()
             || self.keycap_tap_until_ms.is_some()
@@ -3257,6 +3380,12 @@ impl BoringShell {
         match parse_helper_intent(cmd) {
             HelperIntent::Clear => {
                 self.helper_lines.clear();
+                self.helper_cleared_through_request_id = self
+                    .helper_cleared_through_request_id
+                    .max(self.next_helper_request_id.saturating_sub(1));
+                self.helper_thinking_request_id = None;
+                self.pending_helper_agent_requests.clear();
+                self.helper_bubble_text = "ready when you are!".to_owned();
                 self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
             }
             HelperIntent::Help => {
@@ -3326,7 +3455,22 @@ impl BoringShell {
                     self.execute_helper_unknown(cmd);
                 }
             }
-            HelperIntent::Unknown(_) => self.execute_helper_unknown(cmd),
+            HelperIntent::AgentPrompt(prompt) => {
+                if self.live_workspace || self.helper_agent_badge.is_some() {
+                    self.queue_helper_agent_request(&prompt);
+                } else {
+                    self.execute_helper_unknown(cmd);
+                }
+            }
+            HelperIntent::Unknown(_) => {
+                if (self.live_workspace || self.helper_agent_badge.is_some())
+                    && !cmd.starts_with('/')
+                {
+                    self.queue_helper_agent_request(cmd);
+                } else {
+                    self.execute_helper_unknown(cmd);
+                }
+            }
         }
     }
 
@@ -3671,6 +3815,58 @@ impl BoringShell {
                 "[?] Unknown command '{cmd}' — try /biome space, /status, /tickets, /mode boring, /help"
             ),
         );
+    }
+
+    fn build_helper_workspace_summary(&self) -> String {
+        let mode = self.effective_display_mode().as_str();
+        let active_theme = self.palette_id();
+        let cwd = self.active_session_cwd().display();
+        let active_sid = self.left_rail.active_session_id();
+        let sess_list: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .take(8)
+            .map(|s| {
+                if s.id == active_sid {
+                    format!("{}*", s.name)
+                } else {
+                    s.name.clone()
+                }
+            })
+            .collect();
+        let snap = self.monitor_wire.snapshot();
+        let online_daemons = snap.daemons.iter().filter(|d| d.online).count();
+        let total_daemons = snap.daemons.len();
+        let tickets = self.right_panel.tickets.len();
+        format!(
+            "mode={mode} theme={active_theme} cwd={cwd} sessions={} ({}) daemons={online_daemons}/{total_daemons} tickets={tickets}",
+            self.left_rail.sessions().len(),
+            sess_list.join(", ")
+        )
+    }
+
+    fn queue_helper_agent_request(&mut self, prompt: &str) {
+        let request_id = self.next_helper_request_id;
+        self.next_helper_request_id = self.next_helper_request_id.saturating_add(1);
+        let req = HelperAgentRequest {
+            request_id,
+            prompt: prompt.to_owned(),
+            cwd: self.active_session_cwd().to_path_buf(),
+            workspace_summary: self.build_helper_workspace_summary(),
+        };
+        if self
+            .helper_lines
+            .last()
+            .is_some_and(|l| l.kind == HelperLogKind::Sys && l.text == HELPER_THINKING_LINE)
+        {
+            self.helper_lines.pop();
+        }
+        self.helper_thinking_request_id = Some(request_id);
+        self.helper_bubble_text = "thinking...".to_owned();
+        self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
+        self.pending_helper_agent_requests.push(req);
+        self.anim_dirty = true;
     }
 
     fn resolve_fun_biome_id(&self, raw_query: &str) -> Option<String> {
@@ -4673,8 +4869,12 @@ impl BoringShell {
             z_layer: Z_MODAL,
         });
 
-        let (brain_upper, _) = self.current_helper_brain_label();
-        let brain_txt = format!("BRAIN: {brain_upper}");
+        let brain_txt = if let Some(ref badge) = self.helper_agent_badge {
+            format!("BRAIN: {badge}")
+        } else {
+            let (brain_upper, _) = self.current_helper_brain_label();
+            format!("BRAIN: {brain_upper}")
+        };
         let brain_w = ((brain_txt.len() as f64) * 5.8 + 14.0).clamp(90.0, 152.0);
         let brain_x = mx + 180.0;
         scene.push_quad(
@@ -4766,13 +4966,17 @@ impl BoringShell {
             let buddy_x = (hallway_rect.x + self.helper_walk_x * hallway_rect.width - 20.0)
                 .clamp(hallway_rect.x + 12.0, hallway_rect.right() - 52.0);
             let buddy_y = hallway_rect.bottom() - 12.0 - 40.0 + self.helper_walk_hop_y;
-            let (pose, badge) = match self.helper_named_anim.as_ref().map(|(a, _)| a.as_str()) {
-                Some("coffee_sip") => (BuddyPose::Snoozing, BuddyBadge::SleepZz),
-                Some("celebrate") => (BuddyPose::Waving, BuddyBadge::AlertBang),
-                _ if (self.helper_target_x - self.helper_walk_x).abs() > 0.01 => {
-                    (BuddyPose::Typing, BuddyBadge::None)
+            let (pose, badge) = if self.helper_thinking_request_id.is_some() {
+                (BuddyPose::Typing, BuddyBadge::None)
+            } else {
+                match self.helper_named_anim.as_ref().map(|(a, _)| a.as_str()) {
+                    Some("coffee_sip") => (BuddyPose::Snoozing, BuddyBadge::SleepZz),
+                    Some("celebrate") => (BuddyPose::Waving, BuddyBadge::AlertBang),
+                    _ if (self.helper_target_x - self.helper_walk_x).abs() > 0.01 => {
+                        (BuddyPose::Typing, BuddyBadge::None)
+                    }
+                    _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
                 }
-                _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
             };
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
@@ -5051,6 +5255,7 @@ impl BoringShell {
                 HelperLogKind::Sys => (t.muted, false),
                 HelperLogKind::Cmd => (t.accent, true),
                 HelperLogKind::Ok => (ok_color, false),
+                HelperLogKind::Err => (t.err, false),
             };
             scene.push_text(SceneText {
                 id: format!("helper_log_line_{idx}"),
@@ -10769,6 +10974,7 @@ enum HelperIntent {
     Buddy(Option<String>),
     Animate(&'static str),
     SlashShorthand(String),
+    AgentPrompt(String),
     Unknown(String),
 }
 
@@ -10800,6 +11006,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "buddy" => HelperIntent::Buddy(opt_arg()),
             "celebrate" => HelperIntent::Animate("celebrate"),
             "coffee_sip" | "coffee" | "sip" => HelperIntent::Animate("coffee_sip"),
+            "ask" if !rest.is_empty() => HelperIntent::AgentPrompt(rest.to_owned()),
             slug if !slug.is_empty() && rest.is_empty() => {
                 HelperIntent::SlashShorthand(slug.to_owned())
             }
@@ -10997,6 +11204,83 @@ fn is_known_biome_shorthand(slug: &str) -> bool {
     !biome_alias_candidates(slug).is_empty()
 }
 
+fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    let limit = max_cols.max(16);
+    let cap = max_lines.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    'outer: for raw_line in raw.replace("\r\n", "\n").lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut cur_len = 0usize;
+        for word in trimmed_end.split_whitespace() {
+            let word_len = word.chars().count();
+            if cur_len > 0 && cur_len.saturating_add(1).saturating_add(word_len) > limit {
+                if out.len() >= cap {
+                    truncated = true;
+                    break 'outer;
+                }
+                out.push(std::mem::take(&mut current));
+                cur_len = 0;
+            }
+            if word_len > limit {
+                if cur_len > 0 {
+                    if out.len() >= cap {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    out.push(std::mem::take(&mut current));
+                    cur_len = 0;
+                }
+                let mut chunk = String::new();
+                let mut chunk_len = 0usize;
+                for ch in word.chars() {
+                    if chunk_len >= limit {
+                        if out.len() >= cap {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        out.push(std::mem::take(&mut chunk));
+                        chunk_len = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_len += 1;
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                    cur_len = chunk_len;
+                }
+            } else {
+                if cur_len > 0 {
+                    current.push(' ');
+                    cur_len += 1;
+                }
+                current.push_str(word);
+                cur_len += word_len;
+            }
+        }
+        if !current.is_empty() {
+            if out.len() >= cap {
+                truncated = true;
+                break;
+            }
+            out.push(current);
+        }
+    }
+
+    if truncated {
+        if let Some(last) = out.last_mut() {
+            *last = truncate_ellipsis(last, limit.saturating_sub(12));
+            last.push_str(" [truncated]");
+        }
+    }
+    out
+}
+
 fn palette_alias_candidates(slug: &str) -> &'static [&'static str] {
     match slug {
         "slate" | "dark" | "default" => &["slate-dark"],
@@ -11063,6 +11347,10 @@ mod helper_intent_tests {
             HelperIntent::Biome(Some("space".into()))
         );
         assert_eq!(
+            parse_helper_intent("/ask summarize open tickets"),
+            HelperIntent::AgentPrompt("summarize open tickets".into())
+        );
+        assert_eq!(
             parse_helper_intent("what is a biome?"),
             HelperIntent::Unknown("what is a biome?".into())
         );
@@ -11070,5 +11358,30 @@ mod helper_intent_tests {
             parse_helper_intent("nonsense query"),
             HelperIntent::Unknown("nonsense query".into())
         );
+    }
+
+    #[test]
+    fn wraps_and_bounds_helper_agent_replies() {
+        let wrapped = wrap_helper_reply_lines(
+            "first line\n\nsecond line with several words that should wrap cleanly onto another line",
+            30,
+            10,
+        );
+        assert!(wrapped.len() >= 3);
+        assert_eq!(wrapped[0], "first line");
+        assert!(wrapped.iter().all(|l| l.chars().count() <= 30));
+
+        let long_token = "a".repeat(65);
+        let split = wrap_helper_reply_lines(&long_token, 20, 10);
+        assert_eq!(split.len(), 4);
+        assert!(split.iter().all(|l| l.chars().count() <= 20));
+
+        let many_lines = (0..12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = wrap_helper_reply_lines(&many_lines, 40, 3);
+        assert_eq!(capped.len(), 3);
+        assert!(capped[2].ends_with("[truncated]"));
     }
 }

@@ -6,7 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{ArtifactKind, ArtifactRef, InjectBatchParams, InjectEvent};
 use owo_mux::atlas_cache::{BuddyBadge, BuddyPose};
@@ -29,8 +30,13 @@ use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
-use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
-use owo_mux::shell::{AuthShellAction, BoringShell, PtyShellAction, RefreshRequest};
+use owo_mux::runtime_bridge::{
+    build_helper_agent_argv, format_helper_agent_prompt, HelperAgentKind, HelperAgentPreference,
+    HelperAgentRunner, MuxRuntime, DEFAULT_HELPER_AGENT_TIMEOUT, PTY_IDLE_TIMEOUT_MS,
+};
+use owo_mux::shell::{
+    AuthShellAction, BoringShell, HelperAgentRequest, HelperLogKind, PtyShellAction, RefreshRequest,
+};
 use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, AuthProviderSummary};
 use serde_json::{json, Map, Value};
 
@@ -3449,5 +3455,504 @@ fn ticket_139_simulate_expired_gated_out_of_live_workspace_but_active_in_demo() 
         .find(|p| p.id == "gh")
         .ok_or("missing demo gh")?;
     assert_eq!(gh.status, AuthProviderStatus::NeedsLogin);
+    Ok(())
+}
+
+struct MockHelperRunner {
+    available: Mutex<Vec<HelperAgentKind>>,
+    gate_rx: Mutex<Option<mpsc::Receiver<Result<String, String>>>>,
+    seen_requests: Mutex<Vec<HelperAgentRequest>>,
+    started_tx: Mutex<Option<mpsc::Sender<u64>>>,
+}
+
+impl MockHelperRunner {
+    fn new(
+        available: Vec<HelperAgentKind>,
+        gate_rx: mpsc::Receiver<Result<String, String>>,
+        started_tx: mpsc::Sender<u64>,
+    ) -> Self {
+        Self {
+            available: Mutex::new(available),
+            gate_rx: Mutex::new(Some(gate_rx)),
+            seen_requests: Mutex::new(Vec::new()),
+            started_tx: Mutex::new(Some(started_tx)),
+        }
+    }
+
+    fn seen_requests(&self) -> Vec<HelperAgentRequest> {
+        self.seen_requests
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl HelperAgentRunner for MockHelperRunner {
+    fn resolve_agent(&self, preference: HelperAgentPreference) -> Option<HelperAgentKind> {
+        let avail = self.available.lock().ok()?;
+        match preference {
+            HelperAgentPreference::Off => None,
+            HelperAgentPreference::Force(kind) => avail.contains(&kind).then_some(kind),
+            HelperAgentPreference::Auto => [
+                HelperAgentKind::Agy,
+                HelperAgentKind::Claude,
+                HelperAgentKind::Codex,
+            ]
+            .into_iter()
+            .find(|k| avail.contains(k)),
+        }
+    }
+
+    fn run(
+        &self,
+        req: &HelperAgentRequest,
+        preference: HelperAgentPreference,
+        _timeout: Duration,
+    ) -> Result<(HelperAgentKind, String), String> {
+        if let Ok(mut seen) = self.seen_requests.lock() {
+            seen.push(req.clone());
+        }
+        if let Ok(guard) = self.started_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(req.request_id);
+            }
+        }
+        let Some(kind) = self.resolve_agent(preference) else {
+            return Err(
+                "No local agent CLI found (install agy, claude, or codex, or configure helper.agent)"
+                    .to_owned(),
+            );
+        };
+        let reply = {
+            let guard = self
+                .gate_rx
+                .lock()
+                .map_err(|_| "mock gate lock poisoned".to_owned())?;
+            if let Some(ref rx) = *guard {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "mock gate timed out".to_owned())?
+            } else {
+                Err("mock gate closed".to_owned())
+            }
+        };
+        reply.map(|text| (kind, text))
+    }
+}
+
+fn poll_until_helper_reply<T, C, B>(rt: &mut MuxRuntime<T, C, B>) -> bool
+where
+    T: owo_mux::render_target::MuxRenderTarget,
+    C: owo_ctl::Clock,
+    B: owo_mux::audio_queue::AudioOutputBackend,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if rt.poll_live_data() && !rt.shell().is_helper_thinking() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn ticket_189_helper_agent_argv_and_prompt_context_are_exact() {
+    let req = HelperAgentRequest {
+        request_id: 7,
+        prompt: "why is build failing?".to_owned(),
+        cwd: PathBuf::from("workspace/demo"),
+        workspace_summary: "mode=fun biome=space sessions=1 (main) cwd=workspace/demo".to_owned(),
+    };
+    let formatted = format_helper_agent_prompt(&req);
+    assert!(formatted.contains("mode=fun biome=space"));
+    assert!(formatted.contains("owo config set"));
+    assert!(formatted.contains("why is build failing?"));
+    assert!(!formatted.starts_with('-'));
+
+    let (prog, args) = build_helper_agent_argv(
+        HelperAgentKind::Agy,
+        &formatted,
+        None,
+        DEFAULT_HELPER_AGENT_TIMEOUT,
+    );
+    assert_eq!(prog, "agy");
+    assert_eq!(
+        args,
+        vec![
+            "--print",
+            "--output-format",
+            "text",
+            "--effort",
+            "low",
+            "--print-timeout",
+            "90s",
+            formatted.as_str(),
+        ]
+    );
+
+    let (prog_conv, args_conv) = build_helper_agent_argv(
+        HelperAgentKind::Agy,
+        &formatted,
+        Some("conv-42"),
+        Duration::from_secs(45),
+    );
+    assert_eq!(prog_conv, "agy");
+    assert_eq!(
+        args_conv,
+        vec![
+            "--print",
+            "--output-format",
+            "text",
+            "--effort",
+            "low",
+            "--print-timeout",
+            "45s",
+            "--conversation",
+            "conv-42",
+            formatted.as_str(),
+        ]
+    );
+
+    let (claude_prog, claude_args) = build_helper_agent_argv(
+        HelperAgentKind::Claude,
+        &formatted,
+        None,
+        DEFAULT_HELPER_AGENT_TIMEOUT,
+    );
+    assert_eq!(claude_prog, "claude");
+    assert_eq!(
+        claude_args,
+        vec!["-p", "--output-format", "text", formatted.as_str()]
+    );
+
+    let (codex_prog, codex_args) = build_helper_agent_argv(
+        HelperAgentKind::Codex,
+        &formatted,
+        None,
+        DEFAULT_HELPER_AGENT_TIMEOUT,
+    );
+    assert_eq!(codex_prog, "codex");
+    assert_eq!(codex_args, vec!["exec", formatted.as_str()]);
+}
+
+#[test]
+fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> TestResult {
+    let dir = make_temp_dir("ticket189_e2e")?;
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        Some(dir.clone()),
+    )?;
+    let _ = rt.apply_config_map(
+        json!({ "display.mode": "fun", "helper.agent": "auto" })
+            .as_object()
+            .ok_or("cfg obj")?,
+    )?;
+
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let mock = Arc::new(MockHelperRunner::new(
+        vec![
+            HelperAgentKind::Agy,
+            HelperAgentKind::Claude,
+            HelperAgentKind::Codex,
+        ],
+        gate_rx,
+        started_tx,
+    ));
+    rt.set_helper_agent_runner(mock.clone());
+
+    // 1. Open Master OwO Helper via Cmd+K x2 and verify `BRAIN: AGY` header badge.
+    let open_res = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "k".into(),
+            modifiers: vec!["cmd".into()],
+            count: 2,
+        }],
+        extra: Map::new(),
+    })?;
+    assert!(open_res.helper_modal_open);
+
+    let (scene_open, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let brain_text = scene_open
+        .texts
+        .iter()
+        .find(|t| t.id == "helper_brain_txt")
+        .map(|t| t.text.as_str());
+    assert_eq!(brain_text, Some("BRAIN: AGY"));
+
+    // 2. Local slash `/status` stays zero-latency and does NOT invoke the agent runner.
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "/status".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert!(!rt.shell().is_helper_thinking());
+    assert!(mock.seen_requests().is_empty());
+
+    // 3. Natural-language prompt queues async request, enters thinking state without blocking UI.
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "why is my build failing?".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert!(rt.shell().is_helper_thinking());
+    assert_eq!(rt.shell().helper_bubble_text(), "thinking...");
+    assert!(rt.shell_mut().tick_animations(10_016));
+
+    // Confirm background worker received the request with workspace context.
+    let started_id = started_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(started_id, 1);
+
+    let (thinking_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let bubble_text = thinking_scene
+        .texts
+        .iter()
+        .find(|t| t.id == "helper_hallway_bubble_txt")
+        .map(|t| t.text.as_str());
+    assert_eq!(bubble_text, Some("thinking..."));
+    assert!(rt
+        .shell()
+        .helper_lines()
+        .iter()
+        .any(|l| l.text.contains("thinking...")));
+
+    // 4. Release mock reply -> non-blocking poll appends wrapped lines and returns buddy to idle.
+    gate_tx.send(Ok(
+        "Build failed in owo-mux.\nRun `cargo test -p owo-mux` and inspect the clippy warning on the helper state machine to resolve it cleanly.".to_owned(),
+    ))?;
+    assert!(
+        poll_until_helper_reply(&mut rt),
+        "poll_live_data must deliver async Helper agent reply"
+    );
+    assert!(!rt.shell().is_helper_thinking());
+    assert_ne!(rt.shell().helper_bubble_text(), "thinking...");
+    assert!(
+        !rt.shell()
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("[...] thinking...")),
+        "thinking placeholder must be cleared once reply arrives"
+    );
+    let transcript = rt
+        .shell()
+        .helper_lines()
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(transcript.contains("Build failed in owo-mux."));
+    assert!(transcript.contains("cargo test -p owo-mux"));
+    assert!(
+        rt.shell()
+            .helper_lines()
+            .iter()
+            .filter(|l| l.kind == HelperLogKind::Ok)
+            .all(|l| l.text.chars().count() <= 160),
+        "wrapped reply lines must remain bounded in width"
+    );
+
+    let seen = mock.seen_requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].prompt, "why is my build failing?");
+    assert_eq!(seen[0].cwd, dir);
+    assert!(seen[0].workspace_summary.contains("mode=fun"));
+    assert!(seen[0].workspace_summary.contains("sessions="));
+
+    // 5. `helper.agent` config switches badge to CLAUDE, CODEX, and CODE · 0 MB when off.
+    for (cfg_val, expected_badge) in [
+        ("claude", "BRAIN: CLAUDE"),
+        ("codex", "BRAIN: CODEX"),
+        ("off", "BRAIN: CODE · 0 MB"),
+    ] {
+        let _ = rt.apply_config_map(
+            json!({ "helper.agent": cfg_val })
+                .as_object()
+                .ok_or("cfg obj")?,
+        )?;
+        let (sc, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let badge = sc
+            .texts
+            .iter()
+            .find(|t| t.id == "helper_brain_txt")
+            .map(|t| t.text.as_str());
+        assert_eq!(badge, Some(expected_badge));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_189_helper_agent_error_timeout_and_offline_fail_closed() -> TestResult {
+    let dir = make_temp_dir("ticket189_err")?;
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(20_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        Some(dir.clone()),
+    )?;
+
+    // 1. Offline / no CLI installed: badge is `BRAIN: CODE · 0 MB` and prompt fails closed cleanly.
+    let (_gate_tx_off, gate_rx_off) = mpsc::channel();
+    let (started_tx_off, started_rx_off) = mpsc::channel();
+    let offline_mock = Arc::new(MockHelperRunner::new(
+        Vec::new(),
+        gate_rx_off,
+        started_tx_off,
+    ));
+    rt.set_helper_agent_runner(offline_mock);
+
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            },
+            InjectEvent::Text {
+                text: "summarize workspace".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    let (sc_off, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert_eq!(
+        sc_off
+            .texts
+            .iter()
+            .find(|t| t.id == "helper_brain_txt")
+            .map(|t| t.text.as_str()),
+        Some("BRAIN: CODE · 0 MB")
+    );
+    let _ = started_rx_off.recv_timeout(Duration::from_secs(2))?;
+    assert!(poll_until_helper_reply(&mut rt));
+    assert!(!rt.shell().is_helper_thinking());
+    assert!(
+        rt.shell()
+            .helper_lines()
+            .iter()
+            .any(|l| l.kind == HelperLogKind::Err && l.text.contains("No local agent CLI")),
+        "offline Helper must show crisp [ERR] line"
+    );
+
+    // 2. Subprocess timeout/error returns crisp [ERR] line and restores idle state.
+    let (gate_tx_err, gate_rx_err) = mpsc::channel();
+    let (started_tx_err, started_rx_err) = mpsc::channel();
+    let timeout_mock = Arc::new(MockHelperRunner::new(
+        vec![HelperAgentKind::Agy],
+        gate_rx_err,
+        started_tx_err,
+    ));
+    rt.set_helper_agent_runner(timeout_mock);
+
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "check flaky daemon".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    let _ = started_rx_err.recv_timeout(Duration::from_secs(2))?;
+    gate_tx_err.send(Err("agy timed out after 90s".to_owned()))?;
+    assert!(poll_until_helper_reply(&mut rt));
+    assert!(!rt.shell().is_helper_thinking());
+    assert!(
+        rt.shell()
+            .helper_lines()
+            .iter()
+            .any(|l| l.kind == HelperLogKind::Err && l.text.contains("timed out after 90s")),
+        "timeout must render crisp [ERR] line"
+    );
+
+    // 3. `/clear` while a prompt is in-flight cancels thinking state and drops stale replies.
+    let (gate_tx_clr, gate_rx_clr) = mpsc::channel();
+    let (started_tx_clr, started_rx_clr) = mpsc::channel();
+    let clear_mock = Arc::new(MockHelperRunner::new(
+        vec![HelperAgentKind::Agy],
+        gate_rx_clr,
+        started_tx_clr,
+    ));
+    rt.set_helper_agent_runner(clear_mock);
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "slow query before clear".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    let _ = started_rx_clr.recv_timeout(Duration::from_secs(2))?;
+    assert!(rt.shell().is_helper_thinking());
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "/clear".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert!(!rt.shell().is_helper_thinking());
+    gate_tx_clr.send(Ok("stale reply that must be ignored".to_owned()))?;
+    std::thread::sleep(Duration::from_millis(30));
+    let _ = rt.poll_live_data();
+    assert!(
+        !rt.shell()
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("stale reply")),
+        "/clear must suppress stale in-flight Helper replies"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
