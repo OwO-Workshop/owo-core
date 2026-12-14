@@ -2430,6 +2430,30 @@ fn push_keycap_charms(
     }
 }
 
+const KELP_FRAME_COUNT: usize = 8;
+const KELP_CANVAS_W: u32 = 22;
+const KELP_CANVAS_H: u32 = 48;
+const KELP_ROOT_START_Y: i32 = 42;
+const KELP_RENDER_W: f64 = 34.0;
+const KELP_RENDER_H: f64 = 84.0;
+const KELP_ANIM: OrganicAnim = OrganicAnim::new(5_800, 14);
+
+const HAB_KELP_CANVAS_W: u32 = 12;
+const HAB_KELP_CANVAS_H: u32 = 24;
+const HAB_KELP_ROOT_START_Y: i32 = 20;
+const HAB_KELP_ANIM: OrganicAnim = OrganicAnim::new(6_200, 14);
+
+fn kelp_frame_index(
+    anim: OrganicAnim,
+    now_ms: u64,
+    boot_seed: u64,
+    id: &str,
+    reduce_motion: bool,
+) -> usize {
+    let seed = derive_anim_seed(boot_seed, id);
+    anim.step(now_ms, seed, KELP_FRAME_COUNT as u64, reduce_motion) as usize
+}
+
 fn push_kelp(
     scene: &mut RenderScene,
     id: &str,
@@ -2439,19 +2463,16 @@ fn push_kelp(
     z: u8,
 ) {
     let (x, y, flip_x) = pos;
-    let phase = seeded_step_phase(now_ms, scene.anim_seed, id, 2_400, 4, reduce_motion);
-    let sway_x = if reduce_motion {
-        0.0
-    } else {
-        (phase * std::f64::consts::TAU).sin() * 1.5
-    };
+    let frame = kelp_frame_index(KELP_ANIM, now_ms, scene.anim_seed, id, reduce_motion);
+    // Center the wider 34px bend canvas on the same rooted anchor as the original 28px box.
+    let anchored_x = x - (KELP_RENDER_W - 28.0) * 0.5;
     scene.push_sprite(
         SceneSprite::new(
             id,
-            Rect::new(x + sway_x, y, 28.0, 84.0),
-            16,
-            48,
-            Arc::clone(kelp_sprite()),
+            Rect::new(anchored_x, y, KELP_RENDER_W, KELP_RENDER_H),
+            KELP_CANVAS_W,
+            KELP_CANVAS_H,
+            Arc::clone(kelp_sprite(frame)),
         )
         .with_flip_x(flip_x)
         .with_z_layer(z),
@@ -3184,7 +3205,13 @@ pub fn append_habitat_room_scene_with_props(
 ) {
     let boot_seed = scene.anim_seed;
     let z = Z_PANEL;
-    let left_period = if props.left_active { 140 } else { 360 };
+    let left_period = if props.left_active {
+        140
+    } else if biome_id == "deep-ocean" {
+        1_800
+    } else {
+        360
+    };
     let right_period = if props.right_active { 140 } else { 360 };
     let alt_left = if props.left_active && reduce_motion {
         true
@@ -3245,6 +3272,27 @@ pub fn append_habitat_room_scene_with_props(
         )
         .with_z_layer(z),
     );
+
+    if biome_id == "deep-ocean" && stage_rect.width >= 120.0 {
+        let kelp_y = stage_rect.bottom() - 52.0;
+        for (id, x, flip_x) in [
+            ("hab_ocean_kelp_l", stage_rect.x + 42.0, false),
+            ("hab_ocean_kelp_r", stage_rect.right() - 60.0, true),
+        ] {
+            let frame = kelp_frame_index(HAB_KELP_ANIM, now_ms, boot_seed, id, reduce_motion);
+            scene.push_sprite(
+                SceneSprite::new(
+                    id,
+                    Rect::new(x, kelp_y, 18.0, 36.0),
+                    HAB_KELP_CANVAS_W,
+                    HAB_KELP_CANVAS_H,
+                    Arc::clone(mini_kelp_sprite(frame)),
+                )
+                .with_flip_x(flip_x)
+                .with_z_layer(z),
+            );
+        }
+    }
 
     // Left & right 32x40 pixel-art props (`left: 8, bottom: 16` and `right: 8, bottom: 16`).
     let prop_y = stage_rect.bottom() - 56.0;
@@ -3776,22 +3824,153 @@ fn brass_screw_sprite() -> &'static Arc<Vec<u8>> {
     })
 }
 
-fn kelp_sprite() -> &'static Arc<Vec<u8>> {
-    static CACHE: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut c = PixelCanvas::new(16, 48);
-        c.rect(6, 4, 2, 10, rgb(0x0d, 0x94, 0x88));
-        c.rect(8, 14, 2, 12, rgb(0x0f, 0x76, 0x6e));
-        c.rect(6, 26, 2, 12, rgb(0x0d, 0x94, 0x88));
-        c.rect(8, 38, 2, 10, rgb(0x11, 0x5e, 0x59));
-        c.rect(2, 8, 4, 3, rgb(0x2d, 0xd4, 0xbf));
-        c.rect(10, 16, 4, 3, rgb(0x14, 0xb8, 0xa6));
-        c.rect(2, 24, 4, 3, rgb(0x5e, 0xea, 0xd4));
-        c.rect(10, 32, 4, 3, rgb(0x2d, 0xd4, 0xbf));
-        c.rect(3, 9, 2, 1, rgb(0xcc, 0xfb, 0xf1));
-        c.rect(3, 25, 2, 1, rgb(0xcc, 0xfb, 0xf1));
-        c.into_arc()
-    })
+fn kelp_frame_phase(frame: usize) -> f64 {
+    // Phase offset 1.45 rad places frame 0 in a balanced upright rest pose for reduce_motion.
+    ((frame % KELP_FRAME_COUNT) as f64 / KELP_FRAME_COUNT as f64) * TAU + 1.45
+}
+
+fn kelp_bend_x(h: f64, frame_phase: f64, amplitude: f64) -> i32 {
+    if h <= 0.0 {
+        return 0;
+    }
+    ((frame_phase - h * 1.45).sin() * (amplitude * h.powf(1.35))).round() as i32
+}
+
+fn render_kelp_frame(frame: usize) -> Arc<Vec<u8>> {
+    let mut c = PixelCanvas::new(KELP_CANVAS_W, KELP_CANVAS_H);
+    let base_x = 10i32;
+    let phase = kelp_frame_phase(frame);
+    let stalk_span = f64::from(KELP_ROOT_START_Y - 4);
+
+    // Strictly rooted lower stem (y = 42..48) stays fixed at base_x across all frames.
+    c.rect(
+        base_x,
+        KELP_ROOT_START_Y,
+        2,
+        (KELP_CANVAS_H as i32) - KELP_ROOT_START_Y,
+        rgb(0x11, 0x5e, 0x59),
+    );
+
+    // Progressive S-wave bending stalk (y = 4..42) plus buoyant crown tip at y = 3.
+    let tip_x = base_x + kelp_bend_x(1.0, phase, 3.6);
+    c.rect(tip_x, 3, 2, 1, rgb(0x2d, 0xd4, 0xbf));
+    for y in 4..KELP_ROOT_START_Y {
+        let h = f64::from(KELP_ROOT_START_Y - y) / stalk_span;
+        let sx = base_x + kelp_bend_x(h, phase, 3.6);
+        let stalk_col = if y < 14 {
+            rgb(0x0d, 0x94, 0x88)
+        } else if y < 26 {
+            rgb(0x0f, 0x76, 0x6e)
+        } else if y < 38 {
+            rgb(0x0d, 0x94, 0x88)
+        } else {
+            rgb(0x11, 0x5e, 0x59)
+        };
+        c.rect(sx, y, 2, 1, stalk_col);
+    }
+
+    // Alternating fronds trailing 0.55 rad behind their stalk row so leaves curl in the current.
+    let fronds: [(i32, bool, ColorRgba, Option<ColorRgba>); 5] = [
+        (8, false, rgb(0x2d, 0xd4, 0xbf), Some(rgb(0xcc, 0xfb, 0xf1))),
+        (15, true, rgb(0x14, 0xb8, 0xa6), Some(rgb(0x5e, 0xea, 0xd4))),
+        (22, false, rgb(0x5e, 0xea, 0xd4), Some(rgb(0xcc, 0xfb, 0xf1))),
+        (29, true, rgb(0x2d, 0xd4, 0xbf), Some(rgb(0xcc, 0xfb, 0xf1))),
+        (36, false, rgb(0x14, 0xb8, 0xa6), None),
+    ];
+    for (fy, on_right, leaf_col, hi_col) in fronds {
+        let h = f64::from(KELP_ROOT_START_Y - fy) / stalk_span;
+        let sx = base_x + kelp_bend_x(h, phase, 3.6);
+        let trail = (phase - h * 1.45 - 0.55).sin();
+        let tip_dy = (trail * 1.1).round() as i32;
+        let curl = (trail * 0.7).round().clamp(-1.0, 1.0) as i32;
+        if on_right {
+            c.rect(sx + 2, fy, 2, 3, leaf_col);
+            if curl > 0 {
+                c.rect(sx + 4, fy + tip_dy, 3, 2, leaf_col);
+            } else {
+                c.rect(sx + 4 + curl, fy + tip_dy, 2, 2, leaf_col);
+            }
+            if let Some(hi) = hi_col {
+                c.rect(sx + 3, fy + 1, 2, 1, hi);
+            }
+        } else {
+            c.rect(sx - 2, fy, 2, 3, leaf_col);
+            if curl < 0 {
+                c.rect(sx - 5, fy + tip_dy, 3, 2, leaf_col);
+            } else {
+                c.rect(sx - 4 + curl, fy + tip_dy, 2, 2, leaf_col);
+            }
+            if let Some(hi) = hi_col {
+                c.rect(sx - 3, fy + 1, 2, 1, hi);
+            }
+        }
+    }
+
+    c.into_arc()
+}
+
+fn kelp_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static CACHE: OnceLock<[Arc<Vec<u8>>; KELP_FRAME_COUNT]> = OnceLock::new();
+    let frames = CACHE.get_or_init(|| std::array::from_fn(render_kelp_frame));
+    &frames[frame % KELP_FRAME_COUNT]
+}
+
+fn render_mini_kelp_frame(frame: usize) -> Arc<Vec<u8>> {
+    let mut c = PixelCanvas::new(HAB_KELP_CANVAS_W, HAB_KELP_CANVAS_H);
+    let base_x = 5i32;
+    let phase = kelp_frame_phase(frame);
+    let stalk_span = f64::from(HAB_KELP_ROOT_START_Y - 3);
+
+    // Strictly rooted seafloor stem (y = 20..24).
+    c.rect(
+        base_x,
+        HAB_KELP_ROOT_START_Y,
+        2,
+        (HAB_KELP_CANVAS_H as i32) - HAB_KELP_ROOT_START_Y,
+        rgb(0x11, 0x5e, 0x59),
+    );
+
+    let tip_x = base_x + kelp_bend_x(1.0, phase, 2.2);
+    c.rect(tip_x, 2, 2, 1, rgb(0x2d, 0xd4, 0xbf));
+    for y in 3..HAB_KELP_ROOT_START_Y {
+        let h = f64::from(HAB_KELP_ROOT_START_Y - y) / stalk_span;
+        let sx = base_x + kelp_bend_x(h, phase, 2.2);
+        let stalk_col = if y < 10 {
+            rgb(0x0d, 0x94, 0x88)
+        } else if y < 16 {
+            rgb(0x0f, 0x76, 0x6e)
+        } else {
+            rgb(0x11, 0x5e, 0x59)
+        };
+        c.rect(sx, y, 2, 1, stalk_col);
+    }
+
+    for (fy, on_right, leaf_col, hi_col) in [
+        (6, false, rgb(0x2d, 0xd4, 0xbf), Some(rgb(0x5e, 0xea, 0xd4))),
+        (11, true, rgb(0x14, 0xb8, 0xa6), None),
+        (15, false, rgb(0x2d, 0xd4, 0xbf), None),
+    ] {
+        let h = f64::from(HAB_KELP_ROOT_START_Y - fy) / stalk_span;
+        let sx = base_x + kelp_bend_x(h, phase, 2.2);
+        let trail = (phase - h * 1.45 - 0.55).sin();
+        let tip_dy = (trail * 0.8).round() as i32;
+        if on_right {
+            c.rect(sx + 2, fy + tip_dy, 2, 2, leaf_col);
+        } else {
+            c.rect(sx - 2, fy + tip_dy, 2, 2, leaf_col);
+            if let Some(hi) = hi_col {
+                c.rect(sx - 1, fy + tip_dy, 1, 1, hi);
+            }
+        }
+    }
+
+    c.into_arc()
+}
+
+fn mini_kelp_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static CACHE: OnceLock<[Arc<Vec<u8>>; KELP_FRAME_COUNT]> = OnceLock::new();
+    let frames = CACHE.get_or_init(|| std::array::from_fn(render_mini_kelp_frame));
+    &frames[frame % KELP_FRAME_COUNT]
 }
 
 fn coral_cluster_sprite() -> &'static Arc<Vec<u8>> {
@@ -4356,13 +4535,15 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             r.rect(10, 14, 4, 6, rgb(0xc2, 0x41, 0x0c));
         }
         "deep-ocean" => {
-            // Left: Swaying Kelp (1px frond sway on alt).
+            // Left: Swaying Kelp (rooted lower stalks fixed, upper stalks & fronds bend on alt).
             let sway = if alt { 1 } else { 0 };
-            l.rect(4, 3, 2, 17, rgb(0x0d, 0x94, 0x88));
+            l.rect(4 + sway, 3, 2, 6, rgb(0x0d, 0x94, 0x88));
+            l.rect(4, 9, 2, 11, rgb(0x0d, 0x94, 0x88));
             l.rect(2 + sway, 5, 2, 3, rgb(0x2d, 0xd4, 0xbf));
             l.rect(6 + sway, 8, 2, 3, rgb(0x14, 0xb8, 0xa6));
             l.rect(2, 12, 2, 3, rgb(0x2d, 0xd4, 0xbf));
-            l.rect(10, 6, 2, 14, rgb(0x11, 0x5e, 0x59));
+            l.rect(10 - sway, 6, 2, 6, rgb(0x11, 0x5e, 0x59));
+            l.rect(10, 12, 2, 8, rgb(0x11, 0x5e, 0x59));
             l.rect(8 - sway, 9, 2, 3, rgb(0x14, 0xb8, 0xa6));
             l.rect(12 - sway, 13, 2, 3, rgb(0x2d, 0xd4, 0xbf));
             // Right: Glowing Coral Anemone (bioluminescent tip pulse on alt).
@@ -5280,5 +5461,314 @@ mod tests {
         append_habitat_room_scene(&mut hab_rm1, "halloween", stage, 22_000, true);
         assert!(hab_rm0.sprites.iter().any(|s| s.id == "hab_hw_spider"));
         assert_eq!(hab_rm0, hab_rm1);
+    }
+
+    fn row_slice(pixels: &[u8], width: usize, y_start: usize, y_end: usize) -> &[u8] {
+        let stride = width * 4;
+        &pixels[y_start * stride..y_end * stride]
+    }
+
+    fn opaque_mean_x(pixels: &[u8], width: usize, y_start: usize, y_end: usize) -> f64 {
+        let mut sum_x = 0.0;
+        let mut count = 0.0;
+        for y in y_start..y_end {
+            for x in 0..width {
+                let alpha = pixels[(y * width + x) * 4 + 3];
+                if alpha > 0 {
+                    sum_x += x as f64;
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 0.0, "expected non-empty pixels in rows {y_start}..{y_end}");
+        sum_x / count
+    }
+
+    #[test]
+    fn kelp_sprite_frames_keep_rooted_base_anchored_and_bend_tip_across_cycle() {
+        let frames: Vec<&Arc<Vec<u8>>> = (0..KELP_FRAME_COUNT).map(kelp_sprite).collect();
+        let w = KELP_CANVAS_W as usize;
+        let h = KELP_CANVAS_H as usize;
+        let root_y = KELP_ROOT_START_Y as usize;
+        let base_root = row_slice(frames[0], w, root_y, h);
+        assert!(
+            base_root.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "kelp rooted base rows {root_y}..{h} must contain opaque stem pixels"
+        );
+
+        let mut tip_means = Vec::with_capacity(KELP_FRAME_COUNT);
+        let mut unique_frames = std::collections::HashSet::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.len(), w * h * 4, "kelp frame {idx} byte size mismatch");
+            assert_eq!(
+                row_slice(frame, w, root_y, h),
+                base_root,
+                "kelp rooted base rows {root_y}..{h} must remain strictly anchored on frame {idx}"
+            );
+            tip_means.push(opaque_mean_x(frame, w, 3, 10));
+            unique_frames.insert(frame.as_slice());
+
+            // Preserve the exact Deep Ocean kelp teal/aqua palette across all frames.
+            for expected in [
+                [0x0d, 0x94, 0x88, 255],
+                [0x0f, 0x76, 0x6e, 255],
+                [0x11, 0x5e, 0x59, 255],
+                [0x2d, 0xd4, 0xbf, 255],
+                [0x14, 0xb8, 0xa6, 255],
+                [0x5e, 0xea, 0xd4, 255],
+                [0xcc, 0xfb, 0xf1, 255],
+            ] {
+                assert!(
+                    has_rgba_pixel(frame, expected),
+                    "kelp frame {idx} missing palette color {expected:?}"
+                );
+            }
+        }
+
+        assert_eq!(
+            unique_frames.len(),
+            KELP_FRAME_COUNT,
+            "all 8 kelp bend frames should be visually distinct"
+        );
+        let min_tip_x = tip_means.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_tip_x = tip_means.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let root_mean_x = opaque_mean_x(frames[0], w, root_y, h);
+        assert!(
+            min_tip_x < root_mean_x - 1.5 && max_tip_x > root_mean_x + 1.5,
+            "kelp tip must bend smoothly both left and right of rooted column {root_mean_x:.2} (min={min_tip_x:.2}, max={max_tip_x:.2})"
+        );
+    }
+
+    #[test]
+    fn push_kelp_anchors_rect_x_cycles_slowly_and_freezes_under_reduce_motion() {
+        let mut seen_frames = std::collections::HashSet::new();
+        let mut same_adjacent_100ms = 0usize;
+        let mut prev_pixels: Option<Arc<Vec<u8>>> = None;
+        let expected_x = 100.0 - (KELP_RENDER_W - 28.0) * 0.5;
+
+        for step in 0..=72_u64 {
+            let now_ms = step * 100;
+            let mut scene = RenderScene::new(
+                400,
+                300,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            push_kelp(
+                &mut scene,
+                "orn_kelp_left",
+                (100.0, 200.0, false),
+                now_ms,
+                false,
+                Z_CHROME_ORNAMENT,
+            );
+            let found = scene.sprites.iter().find(|s| s.id == "orn_kelp_left");
+            assert!(found.is_some(), "missing orn_kelp_left at t={now_ms}");
+            if let Some(spr) = found {
+                assert_eq!(
+                    spr.x, expected_x,
+                    "push_kelp must never slide rect.x horizontally at t={now_ms}"
+                );
+                assert_eq!(spr.y, 200.0);
+                assert_eq!(spr.width, KELP_RENDER_W);
+                assert_eq!(spr.height, KELP_RENDER_H);
+                assert_eq!(spr.tex_w, KELP_CANVAS_W);
+                assert_eq!(spr.tex_h, KELP_CANVAS_H);
+                if let Some(ref prev) = prev_pixels {
+                    if prev == &spr.rgba_pixels {
+                        same_adjacent_100ms += 1;
+                    }
+                }
+                for f in 0..KELP_FRAME_COUNT {
+                    if spr.rgba_pixels == *kelp_sprite(f) {
+                        seen_frames.insert(f);
+                    }
+                }
+                prev_pixels = Some(Arc::clone(&spr.rgba_pixels));
+            }
+        }
+
+        assert_eq!(
+            seen_frames.len(),
+            KELP_FRAME_COUNT,
+            "push_kelp must cycle through all 8 bend frames over ~5.8s window (seen={seen_frames:?})"
+        );
+        assert!(
+            same_adjacent_100ms > 50,
+            "kelp pacing must be slow and dreamy (~5.8s cycle), not twitchy (held={same_adjacent_100ms})"
+        );
+
+        // reduce_motion=true freezes cleanly on neutral rest frame 0 with anchored rect.x.
+        for now_ms in [0_u64, 900, 2_450, 5_800, 11_200] {
+            let mut scene = RenderScene::new(
+                400,
+                300,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            push_kelp(
+                &mut scene,
+                "orn_kelp_left",
+                (100.0, 200.0, false),
+                now_ms,
+                true,
+                Z_CHROME_ORNAMENT,
+            );
+            let found = scene.sprites.iter().find(|s| s.id == "orn_kelp_left");
+            assert!(found.is_some());
+            if let Some(spr) = found {
+                assert_eq!(spr.x, expected_x);
+                assert_eq!(
+                    spr.rgba_pixels,
+                    *kelp_sprite(0),
+                    "reduce_motion=true must freeze kelp on frame 0 at t={now_ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kelp_stalks_have_independent_seeded_phases() {
+        let rects = PrimaryFrameRects::new(
+            Rect::new(0.0, 0.0, 1440.0, 44.0),
+            Rect::new(0.0, 50.0, 288.0, 840.0),
+            Rect::new(294.0, 50.0, 820.0, 840.0),
+            Some(Rect::new(1120.0, 50.0, 316.0, 840.0)),
+        );
+        let mut diffs = 0usize;
+        let mut left_xs = Vec::new();
+        let mut right_xs = Vec::new();
+        for step in 0..24_u64 {
+            let t = step * 300;
+            let mut scene = RenderScene::new(
+                1440,
+                900,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            append_primary_frame_ornaments(&mut scene, "deep-ocean", rects, t, false);
+            let left = scene.sprites.iter().find(|s| s.id == "orn_kelp_left");
+            let right = scene.sprites.iter().find(|s| s.id == "orn_kelp_right");
+            assert!(left.is_some() && right.is_some());
+            if let (Some(l), Some(r)) = (left, right) {
+                left_xs.push(l.x);
+                right_xs.push(r.x);
+                if l.rgba_pixels != r.rgba_pixels {
+                    diffs += 1;
+                }
+            }
+        }
+        assert!(
+            diffs > 12,
+            "orn_kelp_left and orn_kelp_right must sway out-of-phase via derive_anim_seed (diffs={diffs})"
+        );
+        assert!(left_xs.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0));
+        assert!(right_xs.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0));
+    }
+
+    #[test]
+    fn deep_ocean_habitat_emits_slow_bending_background_kelp_respecting_reduce_motion() {
+        let w = HAB_KELP_CANVAS_W as usize;
+        let h = HAB_KELP_CANVAS_H as usize;
+        let root_y = HAB_KELP_ROOT_START_Y as usize;
+        let base_root = row_slice(mini_kelp_sprite(0), w, root_y, h);
+        let mut tip_means = Vec::with_capacity(KELP_FRAME_COUNT);
+        for frame in 0..KELP_FRAME_COUNT {
+            let px = mini_kelp_sprite(frame);
+            assert_eq!(px.len(), w * h * 4);
+            assert_eq!(
+                row_slice(px, w, root_y, h),
+                base_root,
+                "mini habitat kelp rooted base must stay anchored on frame {frame}"
+            );
+            tip_means.push(opaque_mean_x(px, w, 2, 8));
+        }
+        let min_tip = tip_means.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_tip = tip_means.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_tip - min_tip >= 2.0,
+            "mini habitat kelp tip must visibly bend across frames (min={min_tip:.2}, max={max_tip:.2})"
+        );
+
+        let stage = Rect::new(10.0, 60.0, 268.0, 92.0);
+        let mut left_seen = std::collections::HashSet::new();
+        let mut out_of_phase = 0usize;
+        let mut prev_pos: Option<(f64, f64, f64, f64)> = None;
+        for step in 0..24_u64 {
+            let t = step * 350;
+            let mut scene = RenderScene::new(
+                300,
+                200,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            append_habitat_room_scene(&mut scene, "deep-ocean", stage, t, false);
+            let kl = scene.sprites.iter().find(|s| s.id == "hab_ocean_kelp_l");
+            let kr = scene.sprites.iter().find(|s| s.id == "hab_ocean_kelp_r");
+            assert!(kl.is_some(), "missing hab_ocean_kelp_l at t={t}");
+            assert!(kr.is_some(), "missing hab_ocean_kelp_r at t={t}");
+            if let (Some(l), Some(r)) = (kl, kr) {
+                assert_eq!(l.z_layer, Z_PANEL);
+                assert_eq!(r.z_layer, Z_PANEL);
+                let pos = (l.x, l.y, r.x, r.y);
+                if let Some(prev) = prev_pos {
+                    assert_eq!(pos, prev, "habitat kelp rects must stay rooted at t={t}");
+                }
+                prev_pos = Some(pos);
+                for f in 0..KELP_FRAME_COUNT {
+                    if l.rgba_pixels == *mini_kelp_sprite(f) {
+                        left_seen.insert(f);
+                    }
+                }
+                if l.rgba_pixels != r.rgba_pixels {
+                    out_of_phase += 1;
+                }
+            }
+        }
+        assert_eq!(
+            left_seen.len(),
+            KELP_FRAME_COUNT,
+            "hab_ocean_kelp_l must visit all 8 frames slowly over ~6.2s"
+        );
+        assert!(
+            out_of_phase > 10,
+            "hab_ocean_kelp_l and hab_ocean_kelp_r must sway out-of-phase (diffs={out_of_phase})"
+        );
+
+        // reduce_motion=true freezes both habitat kelp stalks on neutral rest frame 0.
+        let mut rm0 = RenderScene::new(
+            300,
+            200,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        let mut rm1 = RenderScene::new(
+            300,
+            200,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_habitat_room_scene(&mut rm0, "deep-ocean", stage, 0, true);
+        append_habitat_room_scene(&mut rm1, "deep-ocean", stage, 5_500, true);
+        assert_eq!(rm0, rm1);
+        for id in ["hab_ocean_kelp_l", "hab_ocean_kelp_r"] {
+            let found = rm0.sprites.iter().find(|s| s.id == id);
+            assert!(found.is_some());
+            if let Some(s) = found {
+                assert_eq!(s.rgba_pixels, *mini_kelp_sprite(0));
+            }
+        }
     }
 }
