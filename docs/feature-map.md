@@ -36,3 +36,18 @@ Hiding or minimizing Mux and closing terminal sessions leave the policy in force
 ### Verify
 
 Run `cargo test --locked -p owo-mux --test control_parity -- --nocapture` for isolated click, keyboard, CLI and MCP replays with a fake power source. On macOS use `pmset -g assertions` to check for one `OwO Mux Caffeine` entry for the window process under Always, the same entry while hidden, and no entry after Off or quit. Restore the desired preference after the check.
+
+## Terminal selection and paste
+
+Drag across text and press ⌘C. Hold Shift while dragging or scrolling when a coding agent captures the mouse. Shift-drag also selects links without opening them. Ctrl-C still sends an interrupt. Copy joins soft-wrapped rows and preserves explicit line breaks.
+
+⌘V pastes once into the focused editor or terminal. In bracketed paste mode, the terminal receives a single framed paste. Otherwise Mux stages multiline text in the composer so line breaks cannot submit commands. Review the draft and press Return when ready. Switching session or focus during a native clipboard read cancels that paste.
+
+Use the current `pty_session_id` from `owo mux status` in place of `local-1`. The Control actions use the current terminal or composer selection and explicit text. They never read or change the macOS clipboard. `mux.inject` accepts Shift key and pointer events to select text remotely.
+
+| Gesture | CLI | MCP with the same JSON |
+| --- | --- | --- |
+| ⌘C | `owo mux selection --json '{"session":"local-1"}'` | `owo_mux_selection` |
+| ⌘V | `owo mux paste --json '{"session":"local-1","text":"hello"}'` | `owo_mux_paste` |
+
+Replay all nine profiles with `cargo test --locked -p owo-mux --test terminal_clipboard` and the isolated Control and PTY paths with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`.

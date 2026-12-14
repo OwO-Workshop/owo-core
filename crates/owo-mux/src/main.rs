@@ -1393,7 +1393,9 @@ mod macos_window {
                 rt.shell().copy_selection()
             });
             if let Some(selected) = copied {
-                let _ = write_clipboard_string(&selected);
+                if !write_clipboard_string(&selected) {
+                    eprintln!("owo-mux could not copy selection");
+                }
                 return;
             }
         }
@@ -1419,26 +1421,40 @@ mod macos_window {
         }
 
         // Cmd+V pastes clipboard text into active PTY (bracketed when ?2004h) / composer / modal.
-        if has_cmd && chars_no_mod.eq_ignore_ascii_case("v") {
-            if let Some(clip) = read_clipboard_string() {
-                if !clip.is_empty() {
-                    if let Some(slot) = ACTIVE_MUX_UI.get() {
-                        if let Ok(mut guard) = slot.lock() {
-                            if let Some(ref mut ui) = *guard {
-                                if let Ok(mut rt) = ui.runtime.lock() {
-                                    if let Err(err) = rt.shell_mut().paste_clipboard(&clip) {
-                                        eprintln!("owo-mux cmd+v paste warning: {err}");
-                                    }
-                                    if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                        eprintln!("owo-mux cmd+v render warning: {err}");
-                                    }
-                                    ui.dirty = false;
-                                }
-                            }
-                        }
-                    }
-                }
+        if has_cmd && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("v") {
+            // SAFETY: ev is the current NSEvent on the AppKit thread.
+            if get_sel(c"isARepeat")
+                .ok()
+                .is_some_and(|sel| unsafe { msg_send!(ev,sel => i8) } != 0)
+            {
+                return;
             }
+            let Some(slot) = ACTIVE_MUX_UI.get() else { return; };
+            let target = slot.lock().ok().and_then(|ui| {
+                ui.as_ref()?.runtime.lock().ok()?.shell().paste_destination()
+            });
+            let Some(target) = target else { return; };
+            let Some(clip) = read_clipboard_string().filter(|s| !s.is_empty()) else { return; };
+            let Ok(mut guard) = slot.lock() else {
+                eprintln!("owo-mux paste cancelled: UI unavailable");
+                return;
+            };
+            let Some(ui) = guard.as_mut() else { return; };
+            let Ok(mut rt) = ui.runtime.lock() else {
+                eprintln!("owo-mux paste cancelled: runtime unavailable");
+                return;
+            };
+            if rt.shell().paste_destination().as_ref() != Some(&target) {
+                eprintln!("owo-mux paste cancelled: focus changed");
+                return;
+            }
+            if let Err(err) = rt.shell_mut().paste_clipboard(&clip) {
+                eprintln!("owo-mux cmd+v paste warning: {err}");
+            }
+            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                eprintln!("owo-mux cmd+v render warning: {err}");
+            }
+            ui.dirty = false;
             return;
         }
 

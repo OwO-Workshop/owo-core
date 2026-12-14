@@ -842,7 +842,8 @@ impl Vt100Screen {
         let first_row = start_row.min(max_row);
         let last_row = end_row.min(max_row);
         let cols = usize::from(self.cols);
-        let mut lines = Vec::with_capacity(last_row.saturating_sub(first_row) + 1);
+        let mut out = String::new();
+        let mut content = false;
 
         for abs_row in first_row..=last_row {
             let c0 = if abs_row == first_row {
@@ -855,29 +856,29 @@ impl Vt100Screen {
             } else {
                 cols.saturating_sub(1)
             };
-            let line = self
-                .row_cells_at_abs(abs_row)
-                .map_or_else(String::new, |row| {
-                    if c0 >= row.len() || c0 > c1 {
-                        String::new()
-                    } else {
-                        let end_excl = (c1 + 1).min(row.len());
-                        let raw: String = row[c0..end_excl]
-                            .iter()
-                            .filter(|c| !c.wide_continuation)
-                            .map(|c| c.ch)
-                            .collect();
-                        raw.trim_end().to_owned()
-                    }
-                });
-            lines.push(line);
+            if let Some(row) = self.row_cells_at_abs(abs_row) {
+                let wrapped = abs_row < last_row && row.last().is_some_and(|cell| cell.soft_wrap);
+                let start = if row.get(c0).is_some_and(|cell| cell.wide_continuation) {
+                    c0.saturating_sub(1)
+                } else {
+                    c0
+                };
+                let end = (c1 + 1).min(row.len());
+                let raw: String = row
+                    .get(start..end)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|c| !c.wide_continuation)
+                    .map(|c| c.ch)
+                    .collect();
+                content |= !raw.trim_end().is_empty();
+                out.push_str(if wrapped { &raw } else { raw.trim_end() });
+                if !wrapped && abs_row < last_row {
+                    out.push('\n');
+                }
+            }
         }
-
-        if lines.iter().all(String::is_empty) {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
+        content.then_some(out)
     }
 
     #[must_use]
