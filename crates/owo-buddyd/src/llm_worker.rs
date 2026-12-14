@@ -376,9 +376,26 @@ fn prepend_prefilled_brace(prefilled: bool, decoded: String) -> String {
 fn select_inference_device() -> (Device, InferenceDevice) {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(metal) = Device::new_metal(0) {
-            return (metal, InferenceDevice::Metal);
-        }
+        let count = candle_metal_kernels::metal::Device::all().len();
+        select_inference_device_with(count, Device::new_metal)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (Device::Cpu, InferenceDevice::Cpu)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_inference_device_with(
+    device_count: usize,
+    open: impl FnOnce(usize) -> candle_core::Result<Device>,
+) -> (Device, InferenceDevice) {
+    // Candle 0.11.1 indexes the device list before it can return an error.
+    if device_count == 0 {
+        return (Device::Cpu, InferenceDevice::Cpu);
+    }
+    if let Ok(metal) = open(0) {
+        return (metal, InferenceDevice::Metal);
     }
     (Device::Cpu, InferenceDevice::Cpu)
 }
@@ -1420,6 +1437,45 @@ fn worker_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_device_empty_inventory_skips_metal() {
+        let mut attempted = false;
+        let (device, kind) = select_inference_device_with(0, |_| {
+            attempted = true;
+            Err(candle_core::Error::Msg("unexpected open".into()))
+        });
+        assert!(!attempted);
+        assert!(device.is_cpu());
+        assert_eq!(kind, InferenceDevice::Cpu);
+    }
+
+    #[test]
+    fn inference_device_init_failure_falls_back_to_cpu() {
+        let mut opened = None;
+        let (device, kind) = select_inference_device_with(1, |index| {
+            opened = Some(index);
+            Err(candle_core::Error::Msg("unavailable".into()))
+        });
+        assert_eq!(opened, Some(0));
+        assert!(device.is_cpu());
+        assert_eq!(kind, InferenceDevice::Cpu);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inference_device_prefers_available_metal() {
+        let available = !candle_metal_kernels::metal::Device::all().is_empty()
+            && Device::new_metal(0).is_ok();
+        let (device, kind) = select_inference_device();
+        assert_eq!(device.is_metal(), available);
+        let expected = if available {
+            InferenceDevice::Metal
+        } else {
+            InferenceDevice::Cpu
+        };
+        assert_eq!(kind, expected);
+    }
 
     #[test]
     fn decode_token_tensor_is_2d_and_logits_extraction_handles_2d_and_3d()

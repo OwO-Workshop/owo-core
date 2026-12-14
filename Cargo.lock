@@ -963,6 +963,7 @@ name = "owo-buddyd"
 version = "2.0.0"
 dependencies = [
  "candle-core",
+ "candle-metal-kernels",
  "candle-transformers",
  "libc",
  "owo-ctl",
