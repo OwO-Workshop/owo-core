@@ -242,6 +242,8 @@ pub struct RightPanelState {
     pub tickets_empty_reason: Option<String>,
     /// Unix epoch milliseconds when live GitHub tickets were last refreshed (`None` if never polled).
     pub tickets_updated_unix_ms: Option<u64>,
+    /// Active session/workspace label rendered in the Tickets footer in live mode.
+    pub active_workspace_label: Option<String>,
     /// Optional deterministic clock override for relative timestamp formatting in headless/tests.
     pub now_unix_ms_override: Option<u64>,
     pub tickets: Vec<TicketEntry>,
@@ -293,6 +295,7 @@ impl RightPanelState {
             speak_online: true,
             tickets_empty_reason: None,
             tickets_updated_unix_ms: None,
+            active_workspace_label: None,
             now_unix_ms_override: None,
             tickets: vec![
                 TicketEntry {
@@ -403,6 +406,7 @@ impl RightPanelState {
             speak_online: false,
             tickets_empty_reason: Some("No open issues".into()),
             tickets_updated_unix_ms: None,
+            active_workspace_label: None,
             now_unix_ms_override: None,
             tickets: Vec::new(),
             dictations: Vec::new(),
@@ -1758,11 +1762,21 @@ impl RightPanelState {
             )
             .with_z_layer(Z_PANEL),
         );
+        let scope = self
+            .active_workspace_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let left_w = if scope.is_some() {
+            ((inner_w - 8.0) * 0.52).max(64.0)
+        } else {
+            (inner_w - 4.0).max(16.0)
+        };
         sink.scene.push_text(SceneText {
             id: "right_tickets_updated_txt".into(),
             x: rx + 2.0,
             y: footer_y + 3.0,
-            width: (inner_w - 4.0).max(16.0),
+            width: left_w,
             height: 15.0,
             text: self.tickets_updated_label(),
             font_size: 9.5,
@@ -1771,6 +1785,33 @@ impl RightPanelState {
             align: TextAlign::Left,
             z_layer: Z_PANEL,
         });
+        if let Some(scope_label) = scope {
+            let right_w = (inner_w - left_w - 8.0).max(32.0);
+            let max_chars = ((right_w / 5.7).floor() as usize).max(4);
+            let truncated = if scope_label.chars().count() > max_chars {
+                let mut s: String = scope_label
+                    .chars()
+                    .take(max_chars.saturating_sub(1))
+                    .collect();
+                s.push('…');
+                s
+            } else {
+                scope_label.to_owned()
+            };
+            sink.scene.push_text(SceneText {
+                id: "right_tickets_scope_txt".into(),
+                x: rx + inner_w - right_w - 2.0,
+                y: footer_y + 3.0,
+                width: right_w,
+                height: 15.0,
+                text: truncated,
+                font_size: 9.5,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Right,
+                z_layer: Z_PANEL,
+            });
+        }
     }
 
     fn append_speak_tab(
