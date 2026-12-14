@@ -577,6 +577,10 @@ impl LocalLlmBrain {
         self.worker.unload_sync(reason);
     }
 
+    pub fn record_fallback_reason(&self, reason: String) {
+        self.worker.record_fallback_reason(reason);
+    }
+
     pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
         self.worker.set_low_battery_fallback(low_battery);
     }
@@ -689,11 +693,20 @@ impl BuddyBrainRuntime {
 
     #[must_use]
     pub fn new_with_models_dir(kind: BrainKind, models_dir: PathBuf) -> Self {
+        Self::new_with_models_dir_active(kind, models_dir, kind == BrainKind::LocalLlm)
+    }
+
+    #[must_use]
+    pub fn new_with_models_dir_active(
+        kind: BrainKind,
+        models_dir: PathBuf,
+        activate_local_llm: bool,
+    ) -> Self {
         let mut local_llm = LocalLlmBrain {
             worker: LlmWorker::new(models_dir),
             voice_prompt: None,
         };
-        if kind == BrainKind::LocalLlm {
+        if activate_local_llm && kind == BrainKind::LocalLlm {
             local_llm.set_active(true);
         }
         Self {
@@ -708,6 +721,15 @@ impl BuddyBrainRuntime {
         }
     }
 
+    pub fn set_active(&mut self, active: bool) {
+        self.local_llm
+            .set_active(active && self.kind == BrainKind::LocalLlm);
+    }
+
+    pub fn unload_with_reason(&mut self, reason: &str) {
+        self.local_llm.unload_sync(reason);
+    }
+
     #[must_use]
     pub const fn kind(&self) -> BrainKind {
         self.kind
@@ -716,8 +738,14 @@ impl BuddyBrainRuntime {
     /// Switches active brain mode. Switching away from `LocalLlm` immediately unloads weights to
     /// `0 MB` RAM; switching to `LocalLlm` triggers model discovery & load.
     pub fn set_kind(&mut self, kind: BrainKind) {
+        self.set_kind_if_active(kind, true);
+    }
+
+    /// Switches active brain mode while gating model loading on `allow_active` (e.g. Fun + enabled).
+    pub fn set_kind_if_active(&mut self, kind: BrainKind, allow_active: bool) {
         self.kind = kind;
-        self.local_llm.set_active(kind == BrainKind::LocalLlm);
+        self.local_llm
+            .set_active(allow_active && kind == BrainKind::LocalLlm);
     }
 
     pub fn set_local_llm(&mut self, mut brain: LocalLlmBrain) {
@@ -880,8 +908,12 @@ impl BuddyBrainRuntime {
         };
 
         if self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded() {
-            if let Ok(llm_res) = self.local_llm.ask(prompt, workspace_context, &ctx, seed) {
-                return llm_res;
+            match self.local_llm.ask(prompt, workspace_context, &ctx, seed) {
+                Ok(llm_res) => return llm_res,
+                Err(reason) => {
+                    eprintln!("owo-buddyd llm fallback: {reason}");
+                    self.local_llm.record_fallback_reason(reason);
+                }
             }
         }
         CodeBrain::ask(prompt, workspace_context, &ctx, seed)

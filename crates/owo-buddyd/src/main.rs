@@ -143,6 +143,9 @@ fn run() -> Result<(), BuddyError> {
     if cli.self_check {
         let clock = Arc::new(UptimeClock::new());
         let (mut svc, _) = BuddyService::new_manual(cfg, clock)?;
+        if !should_self_exit(&cli.display_mode) && cli.brain == BrainKind::LocalLlm {
+            svc.reload_llm_models_sync();
+        }
         let status = svc.status();
         let serialized = serde_json::to_string_pretty(&status)
             .map_err(|err| BuddyError::json("serialize self-check status", err))?;
