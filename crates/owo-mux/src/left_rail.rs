@@ -2153,6 +2153,12 @@ impl LeftRailState {
     /// Jumps to a waiting/disconnected session when alert (returning `Some(session_id)`),
     /// or nudges the helper buddy with a fresh thought and returns `None`.
     pub fn habitat_click_bubble(&mut self) -> Option<String> {
+        let id = self.habitat_bubble_target()?;
+        self.select_session(&id);
+        Some(id)
+    }
+
+    pub(crate) fn habitat_bubble_target(&mut self) -> Option<String> {
         let alert_id = self
             .habitat
             .alert_session_id
@@ -2171,7 +2177,6 @@ impl LeftRailState {
             });
 
         if let Some(id) = alert_id {
-            let _ = self.select_session(&id);
             return Some(id);
         }
 

@@ -1166,6 +1166,10 @@ mod macos_window {
     }
 
     fn dispatch_ui_events(events: Vec<InjectEvent>, render_now: bool) {
+        dispatch_window_input(events, render_now, false);
+    }
+
+    fn dispatch_window_input(events: Vec<InjectEvent>, render_now: bool, auto_repeat: bool) {
         if events.is_empty() {
             return;
         }
@@ -1187,7 +1191,8 @@ mod macos_window {
                         .events
                         .iter()
                         .any(|e| matches!(e, InjectEvent::PointerUp { .. }));
-                    if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
+                    let result = rt.inject_window_input(&batch, w, h, auto_repeat);
+                    if let Err(err) = result {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
                     } else if release {
                         if let Some(request) = rt.take_link_request() {
@@ -1490,10 +1495,10 @@ mod macos_window {
         };
 
         if let Some(named) = special_key {
+            let is_repeat = get_sel(c"isARepeat")
+                .ok()
+                .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0);
             if named == "Escape" && mods.is_empty() {
-                let is_repeat = get_sel(c"isARepeat")
-                    .ok()
-                    .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0);
                 if is_repeat {
                     return;
                 }
@@ -1513,13 +1518,14 @@ mod macos_window {
                 );
                 return;
             }
-            dispatch_ui_events(
+            dispatch_window_input(
                 vec![InjectEvent::KeyTap {
                     key: named.to_owned(),
                     modifiers: mods,
                     count: 1,
                 }],
                 true,
+                is_repeat,
             );
             return;
         }
@@ -3288,6 +3294,7 @@ fn main() -> ExitCode {
                     }),
                 );
             }
+            rt.shell_mut().require_selection_control();
             let edits = rt.install_caffeine(Box::new(owo_mux::caffeine::macos::MacPower));
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));

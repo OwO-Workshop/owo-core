@@ -1,5 +1,19 @@
 # OwO Mux
 
+## Switch sessions
+
+| Mux | CLI | MCP |
+| --- | --- | --- |
+| Click the tile for session `local-1` | `owo mux session_select --json '{"session_id":"local-1"}'` | `owo_mux_session_select` with `{"session_id":"local-1"}` |
+| ⌘↓ or Down in the rail | `owo mux session_next` | `owo_mux_session_next` |
+| ⌘↑ or Up in the rail | `owo mux session_prev` | `owo_mux_session_prev` |
+
+Navigation goes through OwO Control. Tab and Shift-Tab use the same actions when Mux handles them as navigation. A disconnected window keeps its selection. A held shortcut cannot cycle repeatedly. Do not automatically retry a relative switch after a timeout.
+
+Use `owo mux status` or `owo_mux_status` for the selected tile (`active_session_id`), its mapped PTY (`pty_session_id`, when known) and attachment (`pty_attached`). The process counts explicit switches that changed selection in `selection_revision` and records the most recent action in `last_selection_action`. Workspace restoration, session creation and fallback when a session closes are separate lifecycle events. Refreshing saved preferences leaves a valid selection in place.
+
+Replay in isolation with `cargo test --locked -p owo-mux --test session_switch --test control_parity -- --show-output`.
+
 ## Terminal links
 
 Every agent profile uses the same terminal gesture. Click a web address, an OSC 8 label or a local path. Hold Command while clicking when the terminal program captures the mouse. Dragging selects text. Changing sessions, losing focus or replacing the target before release cancels the open. The same rules apply to sessions opened with [⌘N or a saved tile](session-presets.md).

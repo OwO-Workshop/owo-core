@@ -1,6 +1,8 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
 #[path = "control_parity/clipboard.rs"]
 mod clipboard;
+#[path = "control_parity/session_switch.rs"]
+mod session_switch;
 #[path = "control_parity/links.rs"]
 mod links;
 #[path = "control_parity/presets.rs"]
@@ -337,6 +339,7 @@ mod workspace;
 // exception. A case function must complete a real replay before returning Ok.
 type Case = (&'static str, fn() -> Result);
 const CASES: &[Case] = &[
+    ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
     ("hw.inject", hw_inject_k1_parity),
     ("auth.workspace_status", workspace::status),
