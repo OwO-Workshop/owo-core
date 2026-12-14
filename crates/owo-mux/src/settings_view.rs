@@ -204,7 +204,7 @@ const BORING_PALETTE_BUTTONS: [(&str, &str); 4] = [
 
 const BUDDY_BRAIN_BUTTONS: [(&str, &str); 3] = [
     ("code", "code (0 MB)"),
-    ("local_llm", "local_llm (ANE)"),
+    ("local_llm", "local_llm"),
     ("off", "off"),
 ];
 
@@ -234,6 +234,7 @@ pub struct SettingsViewState {
     focus_in_cards: bool,
     focused_card_idx: usize,
     active_edit: Option<SettingEditDraft>,
+    buddy_brain_status_badge: Option<String>,
 }
 
 impl Default for SettingsViewState {
@@ -260,6 +261,7 @@ impl SettingsViewState {
             focus_in_cards: false,
             focused_card_idx: 0,
             active_edit: None,
+            buddy_brain_status_badge: None,
         };
 
         let core_schema = json!({
@@ -393,7 +395,7 @@ impl SettingsViewState {
                     "title": "BuddyBrain Engine",
                     "value_type": { "enum": ["code", "local_llm", "off"] },
                     "default_value": "code",
-                    "description": "code (0 MB deterministic default), local_llm (ANE local quips), or off (exits owo-buddyd)."
+                    "description": "code (0 MB deterministic default), local_llm (local Metal/CPU GGUF quips with code fallback), or off (pauses brain reactions without exiting owo-buddyd)."
                 },
                 {
                     "key": "buddy.roaming",
@@ -486,6 +488,34 @@ impl SettingsViewState {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "buddy.enabled") {
             entry.current_value = Value::Bool(enabled);
         }
+    }
+
+    /// Returns the active `buddy.brain` engine (`"code"` | `"local_llm"` | `"off"`, default `"code"`).
+    #[must_use]
+    pub fn buddy_brain(&self) -> &str {
+        self.entries
+            .iter()
+            .find(|e| e.key == "buddy.brain")
+            .and_then(|e| e.current_value.as_str())
+            .filter(|s| matches!(*s, "code" | "local_llm" | "off"))
+            .unwrap_or("code")
+    }
+
+    /// Updates `buddy.brain` in place when `brain` is `"code"`, `"local_llm"`, or `"off"`.
+    pub fn set_buddy_brain(&mut self, brain: &str) -> bool {
+        if !matches!(brain, "code" | "local_llm" | "off") {
+            return false;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "buddy.brain") {
+            entry.current_value = Value::String(brain.to_owned());
+            return true;
+        }
+        false
+    }
+
+    /// Updates the live brain readiness badge shown on the `buddy.brain` card (e.g. `LOCAL_LLM · METAL`).
+    pub fn set_buddy_brain_status_badge(&mut self, badge: Option<String>) {
+        self.buddy_brain_status_badge = badge;
     }
 
     #[must_use]
@@ -2651,16 +2681,73 @@ impl SettingsViewState {
             }
             "buddy.brain" => {
                 let cur = entry.current_value.as_str().unwrap_or("code");
+                let status_lbl = self
+                    .buddy_brain_status_badge
+                    .clone()
+                    .unwrap_or_else(|| match cur {
+                        "local_llm" => "LOCAL_LLM · METAL".to_owned(),
+                        "off" => "OFF".to_owned(),
+                        _ => "CODE · 0 MB".to_owned(),
+                    });
+                let pill_w = ((status_lbl.len() as f64) * 5.2 + 12.0)
+                    .clamp(56.0, 148.0)
+                    .min((rect.width - 24.0).max(56.0));
+                let pill_x = (rect.right() - 11.0 - pill_w).max(rect.x + 11.0);
+                let pill_y = rect.y + 7.0;
+                let is_fallback = status_lbl.contains("FALLBACK");
+                let is_metal = status_lbl.contains("METAL");
+                let pill_border = if is_fallback {
+                    t.warn
+                } else if is_metal {
+                    t.ok
+                } else {
+                    t.border
+                };
+                let pill_fg = if is_fallback {
+                    t.warn
+                } else if is_metal {
+                    t.ok
+                } else {
+                    t.muted
+                };
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "settings_buddy_brain_status_pill",
+                        "decoration",
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        16.0,
+                        pill_bg(sink.theme),
+                    )
+                    .with_border(pill_border, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: "settings_buddy_brain_status_txt".into(),
+                    x: pill_x + 2.0,
+                    y: pill_y + 1.0,
+                    width: (pill_w - 4.0).max(8.0),
+                    height: 14.0,
+                    text: status_lbl,
+                    font_size: 8.0,
+                    bold: true,
+                    color: pill_fg,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL,
+                });
+
                 let gap = 4.0;
                 let total_w = (ctrl_reserve - 10.0).max(110.0);
                 let btn_w = ((total_w - gap * 2.0) / 3.0).max(32.0);
                 let start_x = (rect.right() - 11.0 - (btn_w * 3.0 + gap * 2.0)).max(rect.x + 11.0);
+                let btn_y = (ctrl_mid_y + 6.0).min(rect.bottom() - 28.0);
                 for (bi, (bid, lbl)) in BUDDY_BRAIN_BUTTONS.iter().enumerate() {
                     let bx = start_x + (bi as f64) * (btn_w + gap);
                     push_seg_button(
                         sink,
                         &format!("settings_val_buddy.brain_{bid}"),
-                        Rect::new(bx, ctrl_mid_y, btn_w, 25.0),
+                        Rect::new(bx, btn_y, btn_w, 25.0),
                         lbl,
                         cur == *bid,
                     );

@@ -39,7 +39,7 @@ use crate::headless::{
 use crate::left_rail::{
     resolve_habitat_hat, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
     LeftRailRenderOptions, LeftRailState, SessionDropOutcome, SessionItem, SessionKind,
-    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
+    SessionLinkState, SessionStatus, AMBIENT_QUIP_TTL_MS, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
@@ -358,7 +358,24 @@ pub enum AuthShellAction {
 /// Queued `owo-buddyd` RPC action drained by `runtime_bridge.rs` for `owod` `service.call`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddyShellAction {
-    PropEvent { prop_id: String, event: String },
+    PropEvent {
+        prop_id: String,
+        event: String,
+    },
+    Select {
+        buddy_id: String,
+    },
+    Equip {
+        buddy_id: String,
+        slot: String,
+        gear_id: Option<String>,
+    },
+    Care {
+        action: String,
+    },
+    Animate {
+        animation: String,
+    },
 }
 
 const fn persisted_workspace_version() -> u32 {
@@ -815,6 +832,7 @@ pub struct BoringShell {
     helper_walk_hop_y: f64,
     helper_facing_right: bool,
     helper_bubble_text: String,
+    helper_ambient_bubble_until_ms: Option<u64>,
     helper_named_anim: Option<(String, u64)>,
     helper_focused_chip: Option<usize>,
     helper_agent_badge: Option<String>,
@@ -967,6 +985,7 @@ impl BoringShell {
             helper_walk_hop_y: 0.0,
             helper_facing_right: false,
             helper_bubble_text: "ready when you are!".into(),
+            helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
             helper_agent_badge: None,
@@ -1094,6 +1113,7 @@ impl BoringShell {
             helper_walk_hop_y: 0.0,
             helper_facing_right: false,
             helper_bubble_text: "ready when you are!".into(),
+            helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
             helper_agent_badge: None,
@@ -1202,6 +1222,65 @@ impl BoringShell {
     #[must_use]
     pub fn buddy_roaming(&self) -> bool {
         self.settings.buddy_roaming()
+    }
+
+    #[must_use]
+    pub fn buddy_brain(&self) -> &str {
+        self.settings.buddy_brain()
+    }
+
+    /// Updates `buddy.brain` (`"code"` | `"local_llm"` | `"off"`) in Settings and refreshes the
+    /// live brain status badge without waiting for a round-trip from `owo-buddyd`.
+    pub fn set_buddy_brain(&mut self, brain: &str, ts_ms: u64) -> bool {
+        if !matches!(brain, "code" | "local_llm" | "off") {
+            return false;
+        }
+        let changed = self.settings.buddy_brain() != brain;
+        let _ = self
+            .settings
+            .set_value("buddy.brain", Value::String(brain.to_owned()), ts_ms);
+        let amb = self.left_rail.habitat_mut().ambient_mut();
+        if amb.brain.as_deref() != Some(brain) {
+            amb.brain = Some(brain.to_owned());
+            if changed {
+                amb.model_loaded = None;
+                amb.inference_device = None;
+                amb.fallback_reason = None;
+            }
+        }
+        self.sync_settings_brain_badge();
+        self.anim_dirty = true;
+        true
+    }
+
+    /// Cycles `buddy.brain` (`code` -> `local_llm` -> `off` -> `code`).
+    pub fn cycle_buddy_brain(&mut self, ts_ms: u64) -> &'static str {
+        let next = match self.buddy_brain() {
+            "code" => "local_llm",
+            "local_llm" => "off",
+            _ => "code",
+        };
+        let _ = self.set_buddy_brain(next, ts_ms);
+        next
+    }
+
+    /// Projects a full `owo-buddyd` `buddy.ambient` payload into the Left Rail habitat,
+    /// Helper hallway bubble (with non-spam TTL), and live brain readiness badges.
+    pub fn apply_buddy_ambient(&mut self, obj: &serde_json::Map<String, Value>, now_ms: u64) {
+        if let Some(fresh_quip) = self.left_rail.apply_buddy_ambient(obj, now_ms) {
+            if self.helper_thinking_request_id.is_none() && self.helper_named_anim.is_none() {
+                self.helper_bubble_text = fresh_quip;
+                self.helper_ambient_bubble_until_ms =
+                    Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+            }
+            self.anim_dirty = true;
+        }
+        self.sync_settings_brain_badge();
+    }
+
+    fn sync_settings_brain_badge(&mut self) {
+        let (upper, _) = self.current_helper_brain_label();
+        self.settings.set_buddy_brain_status_badge(Some(upper));
     }
 
     pub fn set_reduce_motion(&mut self, reduce: bool, ts_ms: u64) {
@@ -1413,6 +1492,16 @@ impl BoringShell {
         let reduce = self.settings.reduce_motion();
         self.monitor_wire.reduce_motion = reduce;
         self.right_panel.reduce_motion = reduce;
+
+        let brain = self.settings.buddy_brain().to_owned();
+        let amb = self.left_rail.habitat_mut().ambient_mut();
+        if amb.brain.as_deref() != Some(brain.as_str()) {
+            amb.brain = Some(brain);
+            amb.model_loaded = None;
+            amb.inference_device = None;
+            amb.fallback_reason = None;
+        }
+        self.sync_settings_brain_badge();
 
         if let Some(enc) = self
             .settings
@@ -2667,6 +2756,15 @@ impl BoringShell {
                 self.anim_dirty = true;
             }
         }
+        if let Some(expires_at) = self.helper_ambient_bubble_until_ms {
+            if now_ms >= expires_at {
+                self.helper_ambient_bubble_until_ms = None;
+                if self.helper_thinking_request_id.is_none() && self.helper_named_anim.is_none() {
+                    self.helper_bubble_text = "ready when you are!".to_owned();
+                    self.anim_dirty = true;
+                }
+            }
+        }
 
         let mut fast_motion = self.helper_named_anim.is_some()
             || (!reduce && self.helper_modal_open && self.helper_thinking_request_id.is_some())
@@ -3628,19 +3726,18 @@ impl BoringShell {
         Ok(req)
     }
 
-    fn current_helper_brain_label(&self) -> (&'static str, &'static str) {
-        let brain = self
-            .settings
-            .entries()
-            .iter()
-            .find(|e| e.key == "buddy.brain")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("code");
-        match brain {
-            "local_llm" => ("LOCAL_LLM · ANE", "local_llm · ANE"),
-            "off" => ("OFF · EXITED", "off · exited"),
-            _ => ("CODE · 0 MB", "code · 0 MB"),
-        }
+    fn current_helper_brain_label(&self) -> (String, String) {
+        let amb = self.left_rail.habitat().ambient();
+        let brain = amb
+            .brain
+            .as_deref()
+            .unwrap_or_else(|| self.settings.buddy_brain());
+        format_buddy_brain_status(
+            brain,
+            amb.model_loaded,
+            amb.inference_device.as_deref(),
+            amb.fallback_reason.as_deref(),
+        )
     }
 
     fn current_buddy_picker_state(&self) -> (String, String, BuddyHat, BuddyAccessory) {
@@ -3705,6 +3802,45 @@ impl BoringShell {
                 hab.hat = next_hat;
                 hab.accessory = next_acc;
                 hab.thought = format!("looking sharp as {next_buddy}!");
+                if buddy_id.is_some() && next_buddy != cur_buddy {
+                    self.pending_buddy_actions.push(BuddyShellAction::Select {
+                        buddy_id: next_buddy.clone(),
+                    });
+                }
+                if hat.is_some() {
+                    let prev_gear = match cur_hat {
+                        BuddyHat::None | BuddyHat::Auto => None,
+                        other => Some(other.id()),
+                    };
+                    let next_gear = match next_hat {
+                        BuddyHat::None | BuddyHat::Auto => None,
+                        other => Some(other.id()),
+                    };
+                    if next_gear != prev_gear {
+                        self.pending_buddy_actions.push(BuddyShellAction::Equip {
+                            buddy_id: next_buddy.clone(),
+                            slot: "hat".to_owned(),
+                            gear_id: next_gear.map(str::to_owned),
+                        });
+                    }
+                }
+                if accessory.is_some() {
+                    let prev_gear = match cur_acc {
+                        BuddyAccessory::None => None,
+                        other => Some(other.id()),
+                    };
+                    let next_gear = match next_acc {
+                        BuddyAccessory::None => None,
+                        other => Some(other.id()),
+                    };
+                    if next_gear != prev_gear {
+                        self.pending_buddy_actions.push(BuddyShellAction::Equip {
+                            buddy_id: next_buddy,
+                            slot: "accessory".to_owned(),
+                            gear_id: next_gear.map(str::to_owned),
+                        });
+                    }
+                }
             }
             None => {}
         }
@@ -3721,13 +3857,10 @@ impl BoringShell {
         ));
         self.helper_bubble_text = quip.to_owned();
         self.left_rail.habitat_mut().thought = quip.to_owned();
-        let brain = self
-            .settings
-            .entries()
-            .iter()
-            .find(|e| e.key == "buddy.brain")
-            .and_then(|e| e.current_value.as_str())
-            .unwrap_or("code");
+        self.pending_buddy_actions.push(BuddyShellAction::Animate {
+            animation: anim.to_owned(),
+        });
+        let brain = self.settings.buddy_brain();
         if !self.live_workspace {
             self.monitor_wire.record_wire_frame(
                 now_ms,
@@ -3739,6 +3872,28 @@ impl BoringShell {
                 json!({ "anim": anim, "brain": brain }),
             );
         }
+    }
+
+    fn trigger_buddy_care(&mut self, action: &str, now_ms: u64) {
+        if !matches!(action, "pet" | "feed" | "play" | "nap" | "wake") {
+            return;
+        }
+        let quip = match action {
+            "pet" => "*purr* thanks!",
+            "feed" => "fed +15 energy!",
+            "play" => "playtime +5 xp!",
+            "nap" => "zzz...",
+            _ => "wide awake!",
+        };
+        let hab = self.left_rail.habitat_mut();
+        hab.thought = quip.to_owned();
+        hab.ambient_mut().sleeping = action == "nap";
+        self.helper_bubble_text = quip.to_owned();
+        self.helper_ambient_bubble_until_ms = Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+        self.pending_buddy_actions.push(BuddyShellAction::Care {
+            action: action.to_owned(),
+        });
+        self.anim_dirty = true;
     }
 
     fn push_helper_line(&mut self, kind: HelperLogKind, text: impl Into<String>) {
@@ -3828,6 +3983,10 @@ impl BoringShell {
             HelperIntent::Animate(anim) => {
                 self.trigger_named_buddy_anim(anim, now_ms);
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.animate -> {anim}"));
+            }
+            HelperIntent::Care(action) => {
+                self.trigger_buddy_care(action, now_ms);
+                self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.care -> {action}"));
             }
             HelperIntent::SlashShorthand(slug) => {
                 if self.resolve_fun_biome_id(&slug).is_some() || is_known_biome_shorthand(&slug) {
@@ -4184,6 +4343,9 @@ impl BoringShell {
             }
         }
         let active = self.left_rail.habitat().helper_buddy_id().to_owned();
+        self.pending_buddy_actions.push(BuddyShellAction::Select {
+            buddy_id: active.clone(),
+        });
         self.helper_bubble_text = format!("hi, i'm {active}!");
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] helper buddy -> {active}"));
     }
@@ -7072,6 +7234,92 @@ impl BoringShell {
             });
         }
 
+        // Live Tamagotchi stats badge (left of spotlight stage) + Care buttons (right of spotlight stage).
+        let ambient = self.left_rail.habitat().ambient();
+        if let Some(stats) = ambient.stats {
+            let stats_txt = if ambient.sleeping {
+                format!("ZZZ · H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp)
+            } else {
+                format!("H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp)
+            };
+            let sw = ((stats_txt.len() as f64) * 5.2 + 12.0).clamp(84.0, 168.0);
+            let sx = stage_rect.x + 8.0;
+            let sy = stage_rect.y + 8.0;
+            scene.push_quad(
+                SceneQuad::new(
+                    "buddy_stats_pill",
+                    "decoration",
+                    sx,
+                    sy,
+                    sw,
+                    18.0,
+                    ColorRgba::rgba(11, 13, 18, 212),
+                )
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_MODAL + 1),
+            );
+            scene.push_text(SceneText {
+                id: "buddy_stats_txt".into(),
+                x: sx + 2.0,
+                y: sy + 2.0,
+                width: (sw - 4.0).max(8.0),
+                height: 14.0,
+                text: stats_txt,
+                font_size: 8.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 1,
+            });
+        }
+
+        let sleep_btn = if ambient.sleeping {
+            ("buddy_care_wake", "wake")
+        } else {
+            ("buddy_care_nap", "nap")
+        };
+        let care_buttons = [
+            ("buddy_care_pet", "pet", 0usize, 0usize),
+            ("buddy_care_feed", "feed", 1usize, 0usize),
+            ("buddy_care_play", "play", 0usize, 1usize),
+            (sleep_btn.0, sleep_btn.1, 1usize, 1usize),
+        ];
+        let care_bw = 48.0;
+        let care_bh = 18.0;
+        let care_gap = 4.0;
+        let care_x0 = stage_rect.right() - (care_bw * 2.0 + care_gap) - 8.0;
+        let care_y0 = stage_rect.y + 8.0;
+        for (cid, label, col_i, row_i) in care_buttons {
+            let cx = care_x0 + (col_i as f64) * (care_bw + care_gap);
+            let cy = care_y0 + (row_i as f64) * (care_bh + care_gap);
+            let btn = SceneQuad::new(
+                cid,
+                "modal_action",
+                cx,
+                cy,
+                care_bw,
+                care_bh,
+                ColorRgba::rgba(11, 13, 18, 204),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_MODAL + 1);
+            hit_rects.push(btn.to_layout_rect());
+            scene.push_quad(btn);
+            scene.push_text(SceneText {
+                id: format!("{cid}_txt"),
+                x: cx,
+                y: cy + 2.0,
+                width: care_bw,
+                height: 14.0,
+                text: label.to_owned(),
+                font_size: 8.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 1,
+            });
+        }
+
         // Persona Row: slug + [TITLE] badge + tagline
         let persona_y = stage_rect.bottom();
         let persona_h = 30.0;
@@ -7197,29 +7445,36 @@ impl BoringShell {
             align: TextAlign::Left,
             z_layer: Z_MODAL,
         });
-        let (_, brain_lower) = self.current_helper_brain_label();
-        let bpill_w = ((brain_lower.len() as f64) * 5.8 + 14.0).clamp(70.0, 124.0);
-        scene.push_quad(
-            SceneQuad::new(
-                "buddy_brain_val_pill",
-                "decoration",
-                mx + 86.0,
-                brain_y + 5.0,
-                bpill_w,
-                18.0,
-                ColorRgba::rgba(0, 0, 0, 96),
-            )
-            .with_border(t.border, 1.0)
-            .with_z_layer(Z_MODAL),
-        );
+        let (brain_upper, _) = self.current_helper_brain_label();
+        let bpill_w = ((brain_upper.len() as f64) * 5.4 + 14.0).clamp(64.0, 152.0);
+        let bpill_border = if brain_upper.contains("FALLBACK") {
+            t.warn
+        } else if brain_upper.contains("METAL") {
+            t.ok
+        } else {
+            t.border
+        };
+        let bpill = SceneQuad::new(
+            "buddy_brain_val_pill",
+            "modal_action",
+            mx + 86.0,
+            brain_y + 5.0,
+            bpill_w,
+            18.0,
+            ColorRgba::rgba(0, 0, 0, 96),
+        )
+        .with_border(bpill_border, 1.0)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(bpill.to_layout_rect());
+        scene.push_quad(bpill);
         scene.push_text(SceneText {
             id: "buddy_brain_val".into(),
             x: mx + 86.0,
             y: brain_y + 7.0,
             width: bpill_w,
             height: 14.0,
-            text: brain_lower.to_owned(),
-            font_size: 9.0,
+            text: brain_upper,
+            font_size: 8.5,
             bold: true,
             color: t.text,
             align: TextAlign::Center,
@@ -11127,6 +11382,16 @@ impl BoringShell {
                     self.sync_terminal_session();
                     return format!("click:habitat_bubble->session:{sid}");
                 }
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    let care = if self.left_rail.habitat().ambient().sleeping {
+                        "wake"
+                    } else {
+                        "pet"
+                    };
+                    self.pending_buddy_actions.push(BuddyShellAction::Care {
+                        action: care.to_owned(),
+                    });
+                }
                 "click:habitat_bubble".to_owned()
             }
             "habitat_buddy" => {
@@ -11216,6 +11481,30 @@ impl BoringShell {
                     self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
                 }
                 "click:anim:coffee_sip".to_owned()
+            }
+            "buddy_brain_val_pill" => {
+                let next = self.cycle_buddy_brain(now_ms);
+                format!("click:buddy_brain->{next}")
+            }
+            "buddy_care_pet" => {
+                self.trigger_buddy_care("pet", now_ms);
+                "click:buddy_care:pet".to_owned()
+            }
+            "buddy_care_feed" => {
+                self.trigger_buddy_care("feed", now_ms);
+                "click:buddy_care:feed".to_owned()
+            }
+            "buddy_care_play" => {
+                self.trigger_buddy_care("play", now_ms);
+                "click:buddy_care:play".to_owned()
+            }
+            "buddy_care_nap" => {
+                self.trigger_buddy_care("nap", now_ms);
+                "click:buddy_care:nap".to_owned()
+            }
+            "buddy_care_wake" => {
+                self.trigger_buddy_care("wake", now_ms);
+                "click:buddy_care:wake".to_owned()
             }
             "buddy_picker_close" => {
                 self.buddy_picker_target = None;
@@ -12322,6 +12611,38 @@ fn apply_shared_editor_plain_arrow(
     }
 }
 
+/// Formats live `buddy.brain` + optional model readiness into `(UPPER, lower)` badges.
+#[must_use]
+pub fn format_buddy_brain_status(
+    brain: &str,
+    model_loaded: Option<bool>,
+    inference_device: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> (String, String) {
+    match brain {
+        "local_llm" => {
+            if fallback_reason.is_some_and(|r| !r.trim().is_empty()) || model_loaded == Some(false)
+            {
+                (
+                    "LOCAL_LLM · FALLBACK".to_owned(),
+                    "local_llm · fallback".to_owned(),
+                )
+            } else {
+                let dev = inference_device
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("metal");
+                (
+                    format!("LOCAL_LLM · {}", dev.to_ascii_uppercase()),
+                    format!("local_llm · {}", dev.to_ascii_lowercase()),
+                )
+            }
+        }
+        "off" => ("OFF".to_owned(), "off".to_owned()),
+        _ => ("CODE · 0 MB".to_owned(), "code · 0 MB".to_owned()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HelperIntent {
     Clear,
@@ -12338,6 +12659,7 @@ enum HelperIntent {
     Biome(Option<String>),
     Buddy(Option<String>),
     Animate(&'static str),
+    Care(&'static str),
     SlashShorthand(String),
     AgentPrompt(String),
     Unknown(String),
@@ -12371,6 +12693,11 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "buddy" => HelperIntent::Buddy(opt_arg()),
             "celebrate" => HelperIntent::Animate("celebrate"),
             "coffee_sip" | "coffee" | "sip" => HelperIntent::Animate("coffee_sip"),
+            "pet" => HelperIntent::Care("pet"),
+            "feed" => HelperIntent::Care("feed"),
+            "play" => HelperIntent::Care("play"),
+            "nap" | "sleep" => HelperIntent::Care("nap"),
+            "wake" => HelperIntent::Care("wake"),
             "ask" if !rest.is_empty() => HelperIntent::AgentPrompt(rest.to_owned()),
             slug if !slug.is_empty() && rest.is_empty() => {
                 HelperIntent::SlashShorthand(slug.to_owned())
@@ -12393,6 +12720,11 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
         "coffee_sip" | "coffee" | "sip coffee" | "drink coffee" => {
             return HelperIntent::Animate("coffee_sip")
         }
+        "pet" | "pet buddy" => return HelperIntent::Care("pet"),
+        "feed" | "feed buddy" => return HelperIntent::Care("feed"),
+        "play" | "play with buddy" => return HelperIntent::Care("play"),
+        "nap" | "sleep" => return HelperIntent::Care("nap"),
+        "wake" | "wake up" => return HelperIntent::Care("wake"),
         "help" | "commands" | "list commands" | "show commands" | "what can you do" => {
             return HelperIntent::Help
         }
