@@ -1,4 +1,6 @@
-# OwO Mux terminal links
+# OwO Mux
+
+## Terminal links
 
 Every agent profile uses the same terminal gesture. Click a web address, an OSC 8 label or a local path. Hold Command while clicking when the terminal program captures the mouse. Dragging selects text. Changing sessions, losing focus or replacing the target before release cancels the open.
 
@@ -15,3 +17,22 @@ HTTP and HTTPS links open in the default browser. Local paths open in the system
 File activation requires a local session. Missing files, remote authorities, executable files and app bundles are unavailable. The terminal never passes displayed text to a shell. A reported timeout does not trigger a retry. An interactive window and a connected OwO Control hub are required.
 
 Replay with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`. The test records native open attempts with a substitute handler and compares all three surfaces through an isolated hub.
+
+## Caffeine
+
+Open Settings with ⌘, and search for **Caffeine**. Click the selector or focus the card and press Return to cycle through Always, AC only, Battery only and Off. The card reports whether Mux currently holds an idle sleep assertion. Always is the default, including on battery. Keeping a Mac awake can significantly reduce battery life.
+
+With the Mux window process running, read the effective state or change the saved preference through OwO Control.
+
+| Operation | CLI | MCP |
+| --- | --- | --- |
+| Read | `owo mux status` | `owo_mux_status` |
+| Save | `owo mux caffeine --json '{"mode":"AC only"}'` | `owo_mux_caffeine` with `{"mode":"AC only"}` |
+
+The response includes `caffeine.mode`, `active`, `window` and `error`. A failed assertion is retried. A failed save leaves the previous mode in force. Control stores the preference as `mux.caffeine` and restores it on connected launch. An offline launch without a saved setting from Control falls back to Always. Reopen Mux with Control running to recover the persisted mode.
+
+Hiding or minimizing Mux and closing terminal sessions leave the policy in force. Quitting releases the assertion. Headless capture never takes one. The display can still sleep and the screen can lock. Manual sleep, lid closure and macOS power overrides still apply.
+
+### Verify
+
+Run `cargo test --locked -p owo-mux --test control_parity -- --nocapture` for isolated click, keyboard, CLI and MCP replays with a fake power source. On macOS use `pmset -g assertions` to check for one `OwO Mux Caffeine` entry for the window process under Always, the same entry while hidden, and no entry after Off or quit. Restore the desired preference after the check.

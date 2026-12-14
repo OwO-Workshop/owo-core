@@ -1,8 +1,8 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
-#[path = "control_parity/presets.rs"]
-mod presets;
 #[path = "control_parity/links.rs"]
 mod links;
+#[path = "control_parity/presets.rs"]
+mod presets;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -70,6 +70,8 @@ impl PadTransport for Pad {
 
 #[derive(Clone, Copy, Debug)]
 enum Entry {
+    Settings,
+    Keyboard,
     Simulator,
     Cli,
     Mcp,
@@ -117,7 +119,9 @@ fn invoke_frontend(
     input: Value,
 ) -> Result<Option<Value>> {
     match entry {
-        Entry::Simulator => Err("human action requires its product handler".into()),
+        Entry::Settings | Entry::Keyboard | Entry::Simulator => {
+            Err("human action requires its product handler".into())
+        }
         Entry::Cli => {
             let owo_cli::Route::ServiceCall {
                 service,
@@ -318,6 +322,7 @@ fn compare_actions(declared: &BTreeSet<String>, compiled: &BTreeSet<String>) -> 
 // exception. A case function must complete a real replay before returning Ok.
 type Case = (&'static str, fn() -> Result);
 const CASES: &[Case] = &[
+    ("mux.caffeine", caffeine_parity),
     ("hw.inject", hw_inject_k1_parity),
     ("ptyd.preset", presets::catalog),
     ("ptyd.session_create", presets::launch),
@@ -419,5 +424,144 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
     let mut extra = compiled.clone();
     extra.insert("mux.unaccounted".into());
     assert!(compare_actions(&declared, &extra).is_err());
+    Ok(())
+}
+
+#[derive(Default)]
+struct PowerProbe {
+    acquired: AtomicUsize,
+    released: AtomicUsize,
+}
+struct Probe(Arc<PowerProbe>);
+impl owo_mux::caffeine::Power for Probe {
+    fn on_ac(&self) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    fn acquire(&self) -> std::result::Result<u32, String> {
+        self.0.acquired.fetch_add(1, Ordering::SeqCst);
+        Ok(7)
+    }
+    fn release(&self, id: u32) -> std::result::Result<(), String> {
+        assert_eq!(id, 7);
+        self.0.released.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn caffeine_trace(entry: Entry, root: &Path) -> Result<Value> {
+    use owo_mux::{
+        audio_queue::MockAudioBackend,
+        clock::ManualClock,
+        render_target::MetalOffscreenTarget,
+        runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+    };
+    let socket = root.join("owod.sock");
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let power = Arc::new(PowerProbe::default());
+    let mut app = MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        Some(root.to_owned()),
+    )?;
+    assert_eq!(app.status()["caffeine"]["active"], false);
+    let changes = app.install_caffeine(Box::new(Probe(power.clone())));
+    let rt = Arc::new(Mutex::new(app));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let runtime = rt.clone();
+        let path = socket.clone();
+        let shutdown = stop.clone();
+        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
+    };
+    let client = {
+        let runtime = rt.clone();
+        let path = socket.clone();
+        let shutdown = stop.clone();
+        thread::spawn(move || MuxRuntime::run_caffeine(runtime, Some(path), changes, shutdown))
+    };
+    let result = (|| -> Result<Value> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut read = || -> Result<Value> {
+            Ok(observer
+                .dispatch_dynamic("mux", "status", Default::default(), None)?
+                .get("caffeine")
+                .cloned()
+                .ok_or("missing caffeine")?)
+        };
+        until(|| {
+            Ok(read().is_ok_and(|state| state["active"] == true && state["mode"] == "Always"))
+        })?;
+        let expected = json!({"active":false,"window":true,"mode":"AC only","error":null});
+        match entry {
+            Entry::Settings | Entry::Keyboard => {
+                let mut runtime = rt.lock().map_err(|_| "Mux lock")?;
+                let view = runtime.shell_mut().settings_mut();
+                view.set_search_query("mux.caffeine");
+                if matches!(entry, Entry::Keyboard) {
+                    assert_eq!(
+                        view.activate_focused_card(1).as_deref(),
+                        Some("mux.caffeine")
+                    );
+                } else {
+                    assert!(view.apply_click("settings_select_mux.caffeine", 1));
+                }
+            }
+            Entry::Simulator => return Err("no simulator gesture".into()),
+            _ => {
+                let reply =
+                    invoke_frontend(entry, &socket, "mux", "caffeine", json!({"mode":"AC only"}))?
+                        .ok_or("missing Caffeine reply")?;
+                assert_eq!(reply["caffeine"], expected, "{reply}");
+                let invalid =
+                    invoke_frontend(entry, &socket, "mux", "caffeine", json!({"mode":"invalid"}))?
+                        .ok_or("missing Caffeine rejection")?;
+                assert!(invalid.is_string(), "{invalid}");
+            }
+        }
+        until(|| Ok(read()? == expected))?;
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(read()?, expected);
+        let config = observer.call_raw("config.get", Default::default())?;
+        assert_eq!(config["config"]["mux.caffeine"], "AC only");
+        let runtime = rt.lock().map_err(|_| "Mux lock")?;
+        assert!(runtime
+            .shell()
+            .settings()
+            .entries()
+            .iter()
+            .any(|e| e.key == "mux.caffeine"
+                && e.current_value == "AC only"
+                && e.description.contains("Idle sleep allowed")));
+        assert_eq!(power.acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(power.released.load(Ordering::SeqCst), 1);
+        Ok(json!({"status":expected,"released":power.released.load(Ordering::SeqCst)}))
+    })();
+    stop.store(true, Ordering::Release);
+    client.join().map_err(|_| "Caffeine worker failed")?;
+    worker.join().map_err(|_| "Mux worker failed")??;
+    result
+}
+
+fn caffeine_parity() -> Result {
+    let mut traces = Vec::new();
+    for entry in [Entry::Settings, Entry::Keyboard, Entry::Cli, Entry::Mcp] {
+        let root = std::env::temp_dir().join(format!("cf-{}-{entry:?}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = caffeine_trace(entry, &root);
+        fs::remove_dir_all(&root)?;
+        let trace = result?;
+        println!("mux.caffeine {entry:?} {trace} acquired=1 released=1");
+        traces.push(trace);
+    }
+    let equal = |items: &[Value]| items.windows(2).all(|pair| pair[0] == pair[1]);
+    assert!(equal(&traces));
+    traces[0]["released"] = json!(2);
+    assert!(!equal(&traces));
+    println!(
+        "{}",
+        json!({"action":"mux.caffeine","case":"Always to AC only on battery","duplicate_control":"detected","status":"verified"})
+    );
     Ok(())
 }

@@ -3261,8 +3261,15 @@ fn main() -> ExitCode {
                     }),
                 );
             }
+            let edits = rt.install_caffeine(Box::new(owo_mux::caffeine::macos::MacPower));
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let caffeine = {
+                let socket = socket.clone();
+                let runtime = Arc::clone(&rt_arc);
+                let stop = Arc::clone(&shutdown);
+                thread::spawn(move || MuxRuntime::run_caffeine(runtime, socket, edits, stop))
+            };
             let explicit_sock = opts.socket.is_some();
             let worker = socket.and_then(|sock| {
                 if !sock.exists() {
@@ -3298,6 +3305,9 @@ fn main() -> ExitCode {
             shutdown.store(true, Ordering::Release);
             if let Some(h) = worker {
                 let _ = h.join();
+            }
+            if caffeine.join().is_err() {
+                eprintln!("Caffeine worker failed");
             }
             drop(rt_arc);
             return match res {

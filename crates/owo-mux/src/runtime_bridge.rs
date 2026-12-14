@@ -38,6 +38,7 @@ use serde_json::{json, Map, Value};
 
 use crate::atlas_cache::AtlasSpriteSheet;
 use crate::audio_queue::{AudioOutputBackend, MuxAudioEngine};
+use crate::caffeine::{Caffeine, Mode, Power, KEY as CAFFEINE};
 use crate::frame_pacing::FramePacer;
 use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
@@ -1134,6 +1135,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
     daemon_sampler: DaemonProcessSampler,
+    caffeine: Caffeine,
     live_poller: Option<LiveDataPoller>,
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
@@ -1164,6 +1166,69 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
+    fn refresh_caffeine(&mut self) {
+        self.caffeine.refresh();
+        self.shell
+            .settings_mut()
+            .show_caffeine(self.caffeine.mode, self.caffeine.description());
+    }
+
+    /// Attach only to an interactive AppKit window. The service loop hydrates
+    /// the saved policy before first use. The worker covers offline launches.
+    pub fn install_caffeine(&mut self, power: Box<dyn Power>) -> std::sync::mpsc::Receiver<Value> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shell.settings_mut().caffeine_request = Some(tx);
+        self.caffeine.power = Some(power);
+        rx
+    }
+
+    /// Keep RPC and power changes independent of frame ticks, focus, and active sessions.
+    pub fn run_caffeine(
+        runtime: Arc<Mutex<Self>>,
+        socket: Option<PathBuf>,
+        rx: std::sync::mpsc::Receiver<Value>,
+        shutdown: Arc<AtomicBool>,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        while !shutdown.load(Ordering::Acquire) {
+            let result = match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(mode) => {
+                    let params = Map::from_iter([
+                        ("service_id".into(), json!("mux")),
+                        ("action".into(), json!("caffeine")),
+                        ("arguments".into(), json!({"mode":mode})),
+                    ]);
+                    socket
+                        .as_deref()
+                        .ok_or_else(|| CtlError::InvalidParams("Missing Control socket".into()))
+                        .and_then(|path| connect_config_client(path, "mux-caffeine-ui"))
+                        .and_then(|mut client| client.call("service.call", params))
+                        .map(|_| ())
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => Ok(()),
+            };
+            let Ok(mut guard) = runtime.lock() else {
+                eprintln!("Caffeine runtime unavailable");
+                break;
+            };
+            if let Err(err) = result {
+                eprintln!("Caffeine change failed: {err}");
+                let mode = guard.caffeine.mode;
+                guard
+                    .shell
+                    .settings_mut()
+                    .show_caffeine(mode, "Cannot save. Check OwO Control and retry.".to_owned());
+            } else if guard.caffeine.needs_poll() {
+                guard.refresh_caffeine();
+            }
+        }
+        // AppKit can retain the runtime after the window loop exits.
+        if let Ok(mut guard) = runtime.lock() {
+            guard.caffeine = Caffeine::default();
+        }
+    }
+
     /// Constructs a 100% Boring runtime with [`WiredHabitatSlotBridge`] (`SlotCanvas` +
     /// `AtlasCache`) registered into [`BoringShell`] and [`MuxAudioEngine`] disposed.
     pub fn new(
@@ -1256,6 +1321,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
             daemon_sampler: DaemonProcessSampler::default(),
+            caffeine: Caffeine::default(),
             live_poller: None,
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
@@ -3394,6 +3460,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         config_rev: Option<u64>,
     ) -> Result<DisplayMode, RenderError> {
         let now = self.clock.now_ms();
+        if let Some(value) = cfg.get(CAFFEINE) {
+            match serde_json::from_value(value.clone()) {
+                Ok(mode) => self.caffeine.mode = mode,
+                Err(err) => eprintln!("Mux ignored invalid Caffeine preference: {err}"),
+            }
+        }
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
             self.set_buddy_enabled(enabled);
             let _ = self
@@ -3565,6 +3637,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.effective_display_mode(),
             self.shell.buddy_installed(),
         );
+        self.refresh_caffeine();
         Ok(self.shell.effective_display_mode())
     }
 
@@ -3955,6 +4028,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn status(&self) -> Map<String, Value> {
         let mut out = Map::new();
+        out.insert("caffeine".into(), self.caffeine.status());
         out.insert(
             "service_id".into(),
             Value::String(MUX_SERVICE_ID.to_owned()),
@@ -4111,8 +4185,25 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
+    let mut caffeine = cmd(
+        "caffeine",
+        "Set Caffeine while Mux runs. Read effective state via mux.status.",
+        RiskTier::Write,
+        true,
+    );
+    caffeine.input_schema.insert(
+        "properties".into(),
+        json!({"mode":{"type":"string","enum":["Always","AC only","Battery only","Off"]}}),
+    );
+    caffeine
+        .input_schema
+        .insert("required".into(), json!(["mode"]));
+    caffeine
+        .input_schema
+        .insert("additionalProperties".into(), json!(false));
     AbilityManifest {
         commands: vec![
+            caffeine,
             cmd(
                 "status",
                 "Return current display_mode, active skin, pack_rev, shm state, and audio gating.",
@@ -6794,7 +6885,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let arguments = params.get("arguments").and_then(Value::as_object);
-                    let res = handle_mux_service_call(&runtime, action, arguments);
+                    let res = if action == "caffeine" {
+                        set_caffeine(socket_path, &runtime, arguments)
+                    } else {
+                        handle_mux_service_call(&runtime, action, arguments)
+                    };
                     match res {
                         Ok(result) => {
                             write_frame(
@@ -7443,6 +7538,43 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     }
 
     Ok(MuxExitReason::ShutdownSignal)
+}
+
+fn set_caffeine<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    socket: &Path,
+    runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
+    args: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, (ErrorCode, String)> {
+    let mode: Mode = args
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a.get("mode"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            (
+                ErrorCode::InvalidParams,
+                "Choose Always, AC only, Battery only or Off".into(),
+            )
+        })?;
+    let entry = ConfigSetEntry {
+        key: CAFFEINE.into(),
+        value: json!(mode),
+        extra: Map::new(),
+    };
+    write_owod_global_config(socket, "mux-caffeine", vec![entry]).map_err(|err| {
+        (
+            ErrorCode::InternalError,
+            format!("Cannot save Caffeine. {err}. Check OwO Control and retry."),
+        )
+    })?;
+    let mut guard = runtime
+        .lock()
+        .map_err(|_| (ErrorCode::InternalError, "Mux unavailable".to_owned()))?;
+    guard.caffeine.mode = mode;
+    guard.refresh_caffeine();
+    Ok(Map::from_iter([(
+        "caffeine".into(),
+        guard.caffeine.status(),
+    )]))
 }
 
 fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
