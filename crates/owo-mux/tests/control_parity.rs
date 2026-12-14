@@ -5,6 +5,8 @@ mod clipboard;
 mod links;
 #[path = "control_parity/presets.rs"]
 mod presets;
+#[path = "control_parity/helper.rs"]
+mod helper;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -340,6 +342,7 @@ const CASES: &[Case] = &[
     ("auth.workspace_status", workspace::status),
     ("auth.workspace_refresh", workspace::refresh),
     ("ptyd.preset", presets::catalog),
+    ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),

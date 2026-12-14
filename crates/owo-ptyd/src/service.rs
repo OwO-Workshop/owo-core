@@ -788,7 +788,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         commands: vec![
             cmd(
                 "preset",
-                "List, get, remove or upsert a preset.",
+                "List/get/upsert/remove",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -796,7 +796,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_create",
-                "Create a session, optionally spawn PTY.",
+                "Create, optional PTY",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -822,7 +822,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_list",
-                "List sessions, metrics and link state.",
+                "Sessions and links",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -830,7 +830,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_rename",
-                "Rename session.",
+                "Rename",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -841,7 +841,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_move",
-                "Group or ungroup session.",
+                "Group/ungroup",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -851,8 +851,16 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 ),
             ),
             cmd(
+                "helper",
+                "Start turn (agent, prompt, cwd), result or cancel by id.",
+                RiskTier::Write,
+                Reversibility::Irreversible,
+                false,
+                schema(&["op"], &[("op", "string"), ("id", "integer"), ("turn", "object")]),
+            ),
+            cmd(
                 "session_send",
-                "Write UTF-8 to PTY.",
+                "Send UTF-8",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -863,7 +871,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_resize",
-                "Persist PTY dimensions.",
+                "Resize PTY",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -878,7 +886,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_scrollback",
-                "Read ≤192 KiB. Stream for 4 MiB.",
+                "Read ≤192 KiB",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -893,7 +901,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_close",
-                "Stop and delete session.",
+                "Stop and delete",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -901,7 +909,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_create",
-                "Create folder.",
+                "Create folder",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -916,7 +924,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_list",
-                "List folders.",
+                "List folders",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -924,7 +932,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_rename",
-                "Rename folder.",
+                "Rename",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -935,7 +943,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_delete",
-                "Ungroup sessions, delete folder.",
+                "Delete and ungroup",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -943,7 +951,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_register",
-                "Register SSH/SSM host.",
+                "Add SSH/SSM host",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -958,7 +966,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_status",
-                "Read link and wake state.",
+                "Link and wake",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -966,7 +974,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_wake",
-                "Arm 3s wake grace.",
+                "Arm 3s grace",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -974,7 +982,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_probe",
-                "Record host probe.",
+                "Record probe",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -989,7 +997,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "reconnect",
-                "Reconnect SSH/SSM host.",
+                "SSH/SSM reconnect",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1013,7 +1021,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_pull",
-                "Pull and cache remote artifact.",
+                "Cache remote file",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1024,7 +1032,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "file_push",
-                "Upload via SSH ControlMaster.",
+                "Upload via SSH",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -1040,7 +1048,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "auth_handoff",
-                "Instant or Markdown auth handoff.",
+                "Switch or hand off",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -1085,6 +1093,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
 pub struct PtydService {
     config: PtydConfig,
     store: PtydStore,
+    helpers: crate::helper::Helpers,
     live_ptys: HashMap<String, LivePtySession>,
     spawn_configs: HashMap<String, PtySpawnConfig>,
     boxes: BoxLinkTracker,
@@ -1095,6 +1104,12 @@ pub struct PtydService {
 }
 
 impl PtydService {
+    /// Configure a process-local helper search path without changing the environment.
+    pub fn set_helper_search_path(&mut self, path: std::ffi::OsString) {
+        self.helpers.search = Some(path);
+    }
+
+
     /// Opens `ptyd.db` (creating/migrating with `0600` + WAL + `fullfsync=ON`), reconciles
     /// stale `'running'` rows from any prior process exit to `'detached'`, and seeds
     /// [`BoxLinkTracker`] with persisted remote hosts.
@@ -1123,6 +1138,7 @@ impl PtydService {
         Ok(Self {
             config,
             store,
+            helpers: Default::default(),
             live_ptys: HashMap::new(),
             spawn_configs: HashMap::new(),
             boxes,
@@ -1931,6 +1947,7 @@ impl PtydService {
         let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
+            "helper" => self.helpers.dispatch(val),
             "preset" => Catalog::beside(&self.config.db_path).dispatch(val),
             "session_create" => {
                 let preset_id = val.get("preset_id").cloned();
