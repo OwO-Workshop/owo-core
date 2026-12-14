@@ -59,6 +59,7 @@ use crate::render_target::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use crate::right_panel::{ArtifactEntry, TicketEntry};
+use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
     load_buddy_sprite_sheet, sanitize_mux_event_summary, AuthShellAction, BoringShell,
     BuddyAskPayload, BuddyShellAction, HelperAgentRequest, HelperAgentResponse,
@@ -634,6 +635,14 @@ pub struct PersistedDisplayState {
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
+}
+
+/// Snapshot of named session launch presets & default `⌘N` action persisted in `owod` global
+/// `config_kv` under `"mux.default_session_preset"` and `"mux.session_presets"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSessionPresetsState {
+    pub default_session_preset: String,
+    pub session_presets: Vec<CustomSessionPreset>,
 }
 
 const CONFIG_WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -1354,6 +1363,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn persisted_workspace_state(&self) -> PersistedMuxWorkspace {
         self.shell.persisted_workspace_state()
+    }
+
+    /// Captures the current `⌘N` default preset and saved custom session presets for `owod`
+    /// `"mux.default_session_preset"` and `"mux.session_presets"` persistence.
+    #[must_use]
+    pub fn persisted_session_presets_state(&self) -> PersistedSessionPresetsState {
+        PersistedSessionPresetsState {
+            default_session_preset: self.shell.effective_default_session_preset().to_owned(),
+            session_presets: self.shell.custom_session_presets().to_vec(),
+        }
     }
 
     /// Removes PTY tracking state for a closed session so stale IDs are never reused.
@@ -3461,6 +3480,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let _ = self.shell.set_buddy_brain(brain, now);
         }
 
+        if let Some(presets_val) = cfg.get("mux.session_presets") {
+            let parsed = parse_presets_json(presets_val);
+            self.shell.set_custom_session_presets(parsed, now);
+        }
+
+        if let Some(default_preset) = cfg.get("mux.default_session_preset").and_then(Value::as_str)
+        {
+            let _ = self
+                .shell
+                .set_default_session_preset(Some(default_preset), now);
+        }
+
         if let Some(ws_val) = cfg.get("mux.workspace") {
             if let Ok(ws) = serde_json::from_value::<PersistedMuxWorkspace>(ws_val.clone()) {
                 self.shell.apply_persisted_workspace(ws);
@@ -4357,6 +4388,7 @@ struct ConfigSyncState {
     origin_client_id: String,
     last_display: Option<PersistedDisplayState>,
     last_workspace: Option<PersistedMuxWorkspace>,
+    last_presets: Option<PersistedSessionPresetsState>,
     pending_entries: BTreeMap<String, Value>,
     first_dirty_at: Option<Instant>,
     last_dirty_at: Option<Instant>,
@@ -4372,6 +4404,7 @@ impl ConfigSyncState {
             origin_client_id: format!("owo-mux-cfg-{pid}-{seq}"),
             last_display: None,
             last_workspace: None,
+            last_presets: None,
             pending_entries: BTreeMap::new(),
             first_dirty_at: None,
             last_dirty_at: None,
@@ -4418,6 +4451,41 @@ impl ConfigSyncState {
 
     fn arm_workspace_baseline(&mut self, ws: PersistedMuxWorkspace) {
         self.last_workspace = Some(ws);
+    }
+
+    fn arm_presets_baseline(&mut self, presets: PersistedSessionPresetsState) {
+        self.last_presets = Some(presets);
+    }
+
+    fn on_remote_presets_applied(&mut self, presets: PersistedSessionPresetsState) {
+        self.last_presets = Some(presets);
+    }
+
+    fn observe_presets(&mut self, presets: PersistedSessionPresetsState, now: Instant) {
+        let Some(prev) = self.last_presets.as_ref() else {
+            self.last_presets = Some(presets);
+            return;
+        };
+        let mut changed = false;
+        if presets.default_session_preset != prev.default_session_preset {
+            self.pending_entries.insert(
+                "mux.default_session_preset".to_owned(),
+                Value::String(presets.default_session_preset.clone()),
+            );
+            changed = true;
+        }
+        if presets.session_presets != prev.session_presets {
+            if let Ok(val) = serde_json::to_value(&presets.session_presets) {
+                self.pending_entries
+                    .insert("mux.session_presets".to_owned(), val);
+                changed = true;
+            }
+        }
+        self.last_presets = Some(presets);
+        if changed {
+            self.first_dirty_at.get_or_insert(now);
+            self.last_dirty_at = Some(now);
+        }
     }
 
     fn should_suppress_echo(&self, payload: Option<&Map<String, Value>>) -> bool {
@@ -5609,6 +5677,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         if !guard.shell().is_live_workspace() || !ptyd_seen {
             config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
         }
+        config_sync.arm_presets_baseline(guard.persisted_session_presets_state());
     }
 
     let reg = RegisterParams {
@@ -5727,6 +5796,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             wire_inspector_open,
             display_snapshot,
             workspace_snapshot,
+            presets_snapshot,
         ) = {
             let mut guard = runtime
                 .lock()
@@ -5760,6 +5830,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let display_snapshot = guard.persisted_display_state();
             let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
             let workspace_snapshot = workspace_ready.then(|| guard.persisted_workspace_state());
+            let presets_snapshot = guard.persisted_session_presets_state();
             (
                 mode,
                 shm_attached,
@@ -5777,11 +5848,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 wire_inspector_open,
                 display_snapshot,
                 workspace_snapshot,
+                presets_snapshot,
             )
         };
 
         let now_cfg = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
+        config_sync.observe_presets(presets_snapshot, now_cfg);
         config_sync.flush_if_due(socket_path, now_cfg, false);
 
         // Lazy `log.subscribe` / `log.unsubscribe` gated strictly on Wire Inspector visibility.
@@ -6651,6 +6724,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                     guard.persisted_display_state(),
                                     guard.persisted_workspace_state(),
                                 );
+                                config_sync
+                                    .on_remote_presets_applied(guard.persisted_session_presets_state());
                             }
                         }
                     }
@@ -7216,9 +7291,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
         let display_snapshot = guard.persisted_display_state();
         let workspace_snapshot = workspace_ready.then(|| guard.persisted_workspace_state());
+        let presets_snapshot = guard.persisted_session_presets_state();
         drop(guard);
         let now_end = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_end);
+        config_sync.observe_presets(presets_snapshot, now_end);
         config_sync.flush_if_due(socket_path, now_end, true);
     }
 
@@ -8391,6 +8468,128 @@ mod tests {
             "new Cmd+N session must skip detached local-4 and allocate local-5"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_245_session_presets_owod_config_roundtrip_and_cmd_n_execution(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let parent_dir = std::env::temp_dir().join(format!(
+            "owo-245-rt-presets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&parent_dir)?;
+
+        let clock = ManualClock::new(1_770_000_000_000);
+        let target = MetalOffscreenTarget::new()?;
+        let mut rt = MuxRuntime::new_live(
+            clock.clone(),
+            target,
+            MockAudioBackend::new(),
+            false,
+            Some(parent_dir.clone()),
+        )?;
+
+        let preset = CustomSessionPreset {
+            id: "agy-matt-pocock".into(),
+            name: "Agy + Matt Pocock Skills".into(),
+            agent_kind: "agy".into(),
+            workspace_mode: crate::session_presets::SessionWorkspaceMode::NewFolder {
+                parent_dir: parent_dir.to_string_lossy().into_owned(),
+                prefix: "agy-ws".into(),
+            },
+            setup_commands: vec!["mkdir -p .skills && echo ok > .skills/matt".into()],
+            command: "agy".into(),
+            args: vec!["--dangerously-skip-permissions".into()],
+        };
+
+        // 1. Hydrate from owod config map (mux.session_presets + mux.default_session_preset).
+        let cfg = json!({
+            "mux.session_presets": [preset.clone()],
+            "mux.default_session_preset": "agy-matt-pocock"
+        });
+        let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
+        assert_eq!(rt.shell().custom_session_presets(), std::slice::from_ref(&preset));
+        assert_eq!(rt.shell().default_session_preset(), Some("agy-matt-pocock"));
+        assert_eq!(
+            rt.shell().settings().default_session_preset(),
+            "agy-matt-pocock"
+        );
+
+        // 2. ConfigSyncState baseline & diff emission for preset updates.
+        let mut sync = ConfigSyncState::new();
+        let t0 = Instant::now();
+        sync.arm_presets_baseline(rt.persisted_session_presets_state());
+        sync.observe_presets(rt.persisted_session_presets_state(), t0);
+        assert!(sync.pending_entries.is_empty());
+
+        let mut second = preset.clone();
+        second.id = "claude-review".into();
+        second.name = "Claude Review".into();
+        second.agent_kind = "claude".into();
+        second.command = "claude".into();
+        second.args = Vec::new();
+        second.setup_commands = Vec::new();
+        second.workspace_mode = crate::session_presets::SessionWorkspaceMode::Current;
+        rt.shell_mut()
+            .upsert_custom_session_preset(second, false, 1_770_000_000_100)?;
+        sync.observe_presets(
+            rt.persisted_session_presets_state(),
+            t0 + Duration::from_millis(20),
+        );
+        assert!(sync.pending_entries.contains_key("mux.session_presets"));
+        assert!(!sync.pending_entries.contains_key("mux.default_session_preset"));
+
+        // 3. Single-tap Cmd+N fires the default custom preset with NewFolder + setup + agy args.
+        let _ = rt.shell_mut().take_pty_actions();
+        let batch = owo_ctl::InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        };
+        let _ = rt.inject(&batch)?;
+        let _ = clock.advance_ms(crate::headless::DOUBLE_TAP_WINDOW_MS);
+        let now_ms = rt.now_ms();
+        assert!(rt.shell_mut().poll_pending_chords(now_ms));
+
+        let actions = rt.shell_mut().take_pty_actions();
+        let created = actions.iter().find_map(|a| match a {
+            PtyShellAction::CreateSession {
+                title,
+                cwd,
+                agent,
+                program,
+                args,
+                ..
+            } => Some((title, cwd, agent, program, args)),
+            _ => None,
+        });
+        let (title, cwd, agent, program, args) = created.ok_or("expected CreateSession action")?;
+        assert_eq!(title, "Agy + Matt Pocock Skills");
+        assert_eq!(agent.as_deref(), Some("agy"));
+        assert_eq!(program.as_deref(), Some("/bin/zsh"));
+        assert_eq!(
+            args,
+            &vec![
+                "-ilc".to_owned(),
+                "mkdir -p .skills && echo ok > .skills/matt; exec 'agy' '--dangerously-skip-permissions'".to_owned()
+            ]
+        );
+        let created_dir = PathBuf::from(cwd.as_deref().ok_or("missing created cwd")?);
+        assert!(created_dir.is_dir(), "expected created workspace dir to exist");
+        assert!(
+            created_dir.starts_with(std::fs::canonicalize(&parent_dir)?),
+            "created dir must live under parent_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent_dir);
         Ok(())
     }
 }

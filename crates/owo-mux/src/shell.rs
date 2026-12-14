@@ -59,6 +59,14 @@ use crate::render_target::{
 use crate::right_panel::{
     push_px_icon_themed, AgentLogKind, AgentLogLine, RightPanelState, RightPanelTab,
 };
+pub use crate::session_presets::{
+    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
+};
+use crate::session_presets::{
+    build_launch_program_and_args, create_unique_workspace_dir, expand_tilde_path,
+    is_builtin_preset_id, is_valid_agent_kind, sanitize_folder_prefix, slugify_preset_id,
+    split_command_args, validate_preset_list,
+};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
     append_text_editor_visuals, composer_geometry_for_pane, composer_max_cols_for_width,
@@ -1082,6 +1090,199 @@ fn point_in_v16_rect(r: [f64; 4], x: f64, y: f64) -> bool {
     x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetDraftField {
+    Name,
+    Command,
+    WorkspacePath,
+    WorkspacePrefix,
+    Setup,
+}
+
+#[derive(Debug, Clone)]
+struct PresetCreatorDraft {
+    name: TextEditor,
+    command_line: TextEditor,
+    /// `0` = Current, `1` = New Folder, `2` = Fixed Path.
+    ws_mode_idx: u8,
+    ws_path: TextEditor,
+    ws_prefix: TextEditor,
+    setup: TextEditor,
+    set_as_default: bool,
+    focused: PresetDraftField,
+    error: Option<String>,
+}
+
+impl PresetCreatorDraft {
+    fn new(initial_name: &str, initial_agent: &str) -> Self {
+        let mut name = TextEditor::new();
+        if !initial_name.trim().is_empty() {
+            name.insert_str(initial_name.trim());
+        }
+        let mut command_line = TextEditor::new();
+        let default_cmd = if initial_agent.is_empty() || initial_agent == "shell" {
+            "zsh"
+        } else {
+            initial_agent
+        };
+        command_line.insert_str(default_cmd);
+        let mut ws_path = TextEditor::new();
+        ws_path.insert_str("~/Documents/workspace");
+        let mut ws_prefix = TextEditor::new();
+        ws_prefix.insert_str(if default_cmd == "zsh" {
+            "workspace"
+        } else {
+            default_cmd
+        });
+        Self {
+            name,
+            command_line,
+            ws_mode_idx: 0,
+            ws_path,
+            ws_prefix,
+            setup: TextEditor::new(),
+            set_as_default: false,
+            focused: PresetDraftField::Name,
+            error: None,
+        }
+    }
+
+    const fn active_editor(&self) -> &TextEditor {
+        match self.focused {
+            PresetDraftField::Name => &self.name,
+            PresetDraftField::Command => &self.command_line,
+            PresetDraftField::WorkspacePath => &self.ws_path,
+            PresetDraftField::WorkspacePrefix => &self.ws_prefix,
+            PresetDraftField::Setup => &self.setup,
+        }
+    }
+
+    fn active_editor_mut(&mut self) -> &mut TextEditor {
+        match self.focused {
+            PresetDraftField::Name => &mut self.name,
+            PresetDraftField::Command => &mut self.command_line,
+            PresetDraftField::WorkspacePath => &mut self.ws_path,
+            PresetDraftField::WorkspacePrefix => &mut self.ws_prefix,
+            PresetDraftField::Setup => &mut self.setup,
+        }
+    }
+
+    fn visible_fields(&self) -> Vec<PresetDraftField> {
+        match self.ws_mode_idx {
+            1 => vec![
+                PresetDraftField::Name,
+                PresetDraftField::Command,
+                PresetDraftField::WorkspacePath,
+                PresetDraftField::WorkspacePrefix,
+                PresetDraftField::Setup,
+            ],
+            2 => vec![
+                PresetDraftField::Name,
+                PresetDraftField::Command,
+                PresetDraftField::WorkspacePath,
+                PresetDraftField::Setup,
+            ],
+            _ => vec![
+                PresetDraftField::Name,
+                PresetDraftField::Command,
+                PresetDraftField::Setup,
+            ],
+        }
+    }
+
+    fn step_focus(&mut self, reverse: bool) {
+        let fields = self.visible_fields();
+        let idx = fields.iter().position(|f| *f == self.focused).unwrap_or(0);
+        let next = if reverse {
+            (idx + fields.len() - 1) % fields.len()
+        } else {
+            (idx + 1) % fields.len()
+        };
+        self.focused = fields[next];
+    }
+
+    fn cycle_ws_mode(&mut self) {
+        self.ws_mode_idx = (self.ws_mode_idx + 1) % 3;
+        let visible = self.visible_fields();
+        if !visible.contains(&self.focused) {
+            self.focused = PresetDraftField::Command;
+        }
+    }
+
+    const fn ws_mode_label(&self) -> &'static str {
+        match self.ws_mode_idx {
+            1 => "New Folder",
+            2 => "Fixed Path",
+            _ => "Current",
+        }
+    }
+
+    fn to_preset(
+        &self,
+        existing: &[CustomSessionPreset],
+        agent_hint: &str,
+    ) -> Result<CustomSessionPreset, SessionPresetError> {
+        let name = self.name.text().trim().to_owned();
+        if name.is_empty() {
+            return Err(SessionPresetError::InvalidField(
+                "preset name cannot be empty".into(),
+            ));
+        }
+        let (command, args) = split_command_args(self.command_line.text())?;
+        let cmd_stem = Path::new(&command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&command)
+            .to_ascii_lowercase();
+        let agent_kind = if is_valid_agent_kind(&cmd_stem) {
+            cmd_stem
+        } else if is_valid_agent_kind(agent_hint) {
+            agent_hint.to_owned()
+        } else {
+            "shell".to_owned()
+        };
+        let workspace_mode = match self.ws_mode_idx {
+            1 => {
+                let raw_prefix = self.ws_prefix.text().trim();
+                let prefix = if raw_prefix.is_empty() {
+                    sanitize_folder_prefix(&name, &agent_kind)
+                } else {
+                    raw_prefix.to_owned()
+                };
+                SessionWorkspaceMode::NewFolder {
+                    parent_dir: self.ws_path.text().trim().to_owned(),
+                    prefix,
+                }
+            }
+            2 => SessionWorkspaceMode::FixedPath(self.ws_path.text().trim().to_owned()),
+            _ => SessionWorkspaceMode::Current,
+        };
+        let setup_raw = self.setup.text().trim();
+        let setup_commands = if setup_raw.is_empty() {
+            Vec::new()
+        } else {
+            setup_raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let id = slugify_preset_id(&name, existing);
+        let preset = CustomSessionPreset {
+            id,
+            name,
+            agent_kind,
+            workspace_mode,
+            setup_commands,
+            command,
+            args,
+        };
+        preset.validate()?;
+        Ok(preset)
+    }
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1132,6 +1333,9 @@ pub struct BoringShell {
     session_picker_agent_idx: usize,
     session_picker_name_editor: TextEditor,
     session_picker_name_selecting: bool,
+    session_picker_preset_creator: Option<PresetCreatorDraft>,
+    default_session_preset: Option<String>,
+    custom_session_presets: Vec<CustomSessionPreset>,
     live_remote_hosts: Vec<LiveRemoteHostSlot>,
     live_plugin_slots: Vec<LivePluginSlot>,
     buddy_picker_target: Option<BuddyPickerTarget>,
@@ -1294,6 +1498,9 @@ impl BoringShell {
             session_picker_agent_idx: 0,
             session_picker_name_editor: TextEditor::new(),
             session_picker_name_selecting: false,
+            session_picker_preset_creator: None,
+            default_session_preset: None,
+            custom_session_presets: Vec::new(),
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
@@ -1431,6 +1638,9 @@ impl BoringShell {
             session_picker_agent_idx: 0,
             session_picker_name_editor: TextEditor::new(),
             session_picker_name_selecting: false,
+            session_picker_preset_creator: None,
+            default_session_preset: None,
+            custom_session_presets: Vec::new(),
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
@@ -1831,6 +2041,17 @@ impl BoringShell {
         }
         self.sync_settings_brain_badge();
 
+        let settings_presets = self.settings.custom_session_presets().to_vec();
+        if settings_presets != self.custom_session_presets {
+            self.custom_session_presets = settings_presets;
+        }
+        let def_preset = self.settings.default_session_preset();
+        self.default_session_preset = if def_preset == "shell" || def_preset.trim().is_empty() {
+            None
+        } else {
+            Some(def_preset.to_owned())
+        };
+
         if let Some(enc) = self
             .settings
             .entries()
@@ -2090,6 +2311,9 @@ impl BoringShell {
             return edit.editor.selected_text().map(str::to_owned);
         }
         if self.session_picker_open {
+            if let Some(creator) = self.session_picker_preset_creator.as_ref() {
+                return creator.active_editor().selected_text().map(str::to_owned);
+            }
             return self
                 .session_picker_name_editor
                 .selected_text()
@@ -2141,8 +2365,14 @@ impl BoringShell {
             Ok(format!("{prefix}:inline_edit"))
         } else if self.session_picker_open {
             let clean = sanitize_single_line_text(text);
-            self.session_picker_name_editor.insert_str(&clean);
-            Ok(format!("{prefix}:session_picker_name"))
+            if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                creator.error = None;
+                creator.active_editor_mut().insert_str(&clean);
+                Ok(format!("{prefix}:session_picker_preset_draft"))
+            } else {
+                self.session_picker_name_editor.insert_str(&clean);
+                Ok(format!("{prefix}:session_picker_name"))
+            }
         } else if self.command_palette_open {
             self.command_palette_query.push_str(text);
             self.command_palette_selected_idx = 0;
@@ -2210,6 +2440,9 @@ impl BoringShell {
             return edit.editor.cut_selection();
         }
         if self.session_picker_open {
+            if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                return creator.active_editor_mut().cut_selection();
+            }
             return self.session_picker_name_editor.cut_selection();
         }
         if self.helper_modal_open {
@@ -2344,17 +2577,29 @@ impl BoringShell {
     fn session_picker_modal_rect(&self, viewport: (u32, u32)) -> Rect {
         let viewport_w = f64::from(viewport.0);
         let viewport_h = f64::from(viewport.1);
-        let modal_w = if self.live_workspace {
+        let modal_w = if self.live_workspace || self.session_picker_preset_creator.is_some() {
             (viewport_w * 0.92).clamp(240.0, 560.0).min(viewport_w)
         } else {
             (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w)
         };
-        let desired_h: f64 = if self.live_workspace {
+        let desired_h: f64 = if let Some(creator) = self.session_picker_preset_creator.as_ref() {
+            let base = 290.0;
+            let extra = match creator.ws_mode_idx {
+                1 => 68.0,
+                2 => 36.0,
+                _ => 0.0,
+            };
+            base + extra + if creator.error.is_some() { 20.0 } else { 0.0 }
+        } else if self.live_workspace {
+            let custom_rows = self.custom_session_presets.len().div_ceil(3);
             let local_agent_rows =
                 (LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len()).div_ceil(3);
             let host_rows = self.live_remote_hosts.len().div_ceil(3);
             let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
             let mut h = 38.0 + 32.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 74.0 + 18.0;
+            if custom_rows > 0 {
+                h += 24.0 + (custom_rows as f64) * 74.0;
+            }
             if host_rows > 0 {
                 h += 24.0 + (host_rows as f64) * 74.0;
             }
@@ -2362,6 +2607,9 @@ impl BoringShell {
                 h += 24.0 + (plugin_rows as f64) * 74.0;
             }
             h
+        } else if !self.custom_session_presets.is_empty() {
+            let custom_rows = self.custom_session_presets.len().div_ceil(3);
+            290.0 + 24.0 + (custom_rows as f64) * 74.0
         } else {
             290.0
         };
@@ -4036,11 +4284,15 @@ impl BoringShell {
 
     fn live_picker_slot_ids(&self) -> Vec<String> {
         let mut ids = Vec::with_capacity(
-            LIVE_SESSION_TEMPLATES.len()
+            self.custom_session_presets.len()
+                + LIVE_SESSION_TEMPLATES.len()
                 + LIVE_AGENT_PRESETS.len()
                 + self.live_remote_hosts.len()
                 + self.live_plugin_slots.len(),
         );
+        for preset in &self.custom_session_presets {
+            ids.push(format!("custom-{}", preset.id));
+        }
         for tpl in &LIVE_SESSION_TEMPLATES {
             ids.push(tpl.id.to_owned());
         }
@@ -4054,6 +4306,118 @@ impl BoringShell {
             ids.push(format!("live-plugin-{}", plugin.service_id));
         }
         ids
+    }
+
+    /// Returns the configured default `⌘N` session preset ID (`None` means quick shell).
+    #[must_use]
+    pub fn default_session_preset(&self) -> Option<&str> {
+        self.default_session_preset.as_deref()
+    }
+
+    /// Returns the canonical `mux.default_session_preset` wire value (`"shell"` when unset).
+    #[must_use]
+    pub fn effective_default_session_preset(&self) -> &str {
+        self.default_session_preset.as_deref().unwrap_or("shell")
+    }
+
+    /// Returns all saved user-defined custom session launch presets.
+    #[must_use]
+    pub fn custom_session_presets(&self) -> &[CustomSessionPreset] {
+        &self.custom_session_presets
+    }
+
+    /// Returns `true` when the inline `+ New Preset` creator is open inside `⌘N×2`.
+    #[must_use]
+    pub const fn session_picker_creating_preset(&self) -> bool {
+        self.session_picker_preset_creator.is_some()
+    }
+
+    /// Sets `mux.default_session_preset` if it refers to `"shell"`, a built-in agent, or a saved
+    /// custom preset; syncs `SettingsViewState`.
+    pub fn set_default_session_preset(&mut self, preset_id: Option<&str>, now_ms: u64) -> bool {
+        let normalized = preset_id.map(str::trim).filter(|s| !s.is_empty());
+        let resolved = match normalized {
+            None | Some("shell") => None,
+            Some(id)
+                if is_builtin_preset_id(id)
+                    || self.custom_session_presets.iter().any(|p| p.id == id) =>
+            {
+                Some(id.to_owned())
+            }
+            Some(_) => return false,
+        };
+        self.default_session_preset = resolved;
+        let wire_val = self.default_session_preset.as_deref().unwrap_or("shell");
+        let _ = self.settings.set_default_session_preset(wire_val, now_ms);
+        true
+    }
+
+    /// Replaces the saved custom session presets (e.g. from `owod` `config.get`/`config.changed`),
+    /// synchronizing `SettingsViewState` and resetting stale defaults to `"shell"`.
+    pub fn set_custom_session_presets(&mut self, presets: Vec<CustomSessionPreset>, now_ms: u64) {
+        let mut valid = Vec::new();
+        for p in presets {
+            if p.validate().is_ok() && !valid.iter().any(|e: &CustomSessionPreset| e.id == p.id) {
+                valid.push(p);
+            }
+            if valid.len() >= crate::session_presets::MAX_CUSTOM_SESSION_PRESETS {
+                break;
+            }
+        }
+        self.custom_session_presets = valid;
+        if let Some(ref def_id) = self.default_session_preset {
+            if !is_builtin_preset_id(def_id)
+                && !self.custom_session_presets.iter().any(|p| &p.id == def_id)
+            {
+                self.default_session_preset = None;
+                let _ = self.settings.set_default_session_preset("shell", now_ms);
+            }
+        }
+        self.settings
+            .sync_session_presets(&self.custom_session_presets);
+    }
+
+    /// Validates and saves (insert or update by `id`) a custom session launch preset.
+    pub fn upsert_custom_session_preset(
+        &mut self,
+        preset: CustomSessionPreset,
+        set_as_default: bool,
+        now_ms: u64,
+    ) -> Result<(), SessionPresetError> {
+        preset.validate()?;
+        let mut next = self.custom_session_presets.clone();
+        if let Some(existing) = next.iter_mut().find(|p| p.id == preset.id) {
+            *existing = preset.clone();
+        } else {
+            next.push(preset.clone());
+        }
+        validate_preset_list(&next)?;
+        self.custom_session_presets = next;
+        let _ = self
+            .settings
+            .set_custom_session_presets(self.custom_session_presets.clone(), now_ms);
+        if set_as_default {
+            let _ = self.set_default_session_preset(Some(&preset.id), now_ms);
+        }
+        Ok(())
+    }
+
+    /// Deletes a saved custom session preset by ID (never affects built-ins).
+    pub fn delete_custom_session_preset(&mut self, preset_id: &str, now_ms: u64) -> bool {
+        let before = self.custom_session_presets.len();
+        self.custom_session_presets.retain(|p| p.id != preset_id);
+        if self.custom_session_presets.len() == before {
+            return false;
+        }
+        let was_default = self.default_session_preset.as_deref() == Some(preset_id);
+        let _ = self
+            .settings
+            .set_custom_session_presets(self.custom_session_presets.clone(), now_ms);
+        if was_default {
+            self.default_session_preset = None;
+            let _ = self.settings.set_default_session_preset("shell", now_ms);
+        }
+        true
     }
 
     /// Returns the working directory associated with the currently active session.
@@ -7578,13 +7942,53 @@ impl BoringShell {
             id: "session_picker_title".into(),
             x: mx + 33.0,
             y: my + 11.0,
-            width: (modal_w - 178.0).max(40.0),
+            width: (modal_w - 270.0).max(40.0),
             height: 20.0,
-            text: "NEW OWO SESSION".into(),
+            text: if self.session_picker_preset_creator.is_some() {
+                "NEW SESSION PRESET".into()
+            } else {
+                "NEW OWO SESSION".into()
+            },
             font_size: 11.0,
             bold: true,
             color: t.accent,
             align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+
+        let preset_btn_active = self.session_picker_preset_creator.is_some();
+        let preset_btn = SceneQuad::new(
+            "session_picker_new_preset",
+            "modal_action",
+            mx + modal_w - 230.0,
+            my + 9.0,
+            90.0,
+            24.0,
+            if preset_btn_active {
+                t.accent
+            } else {
+                pill_bg(theme)
+            },
+        )
+        .with_border(if preset_btn_active { t.accent } else { t.border }, 1.5)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(preset_btn.to_layout_rect());
+        scene.push_quad(preset_btn);
+        scene.push_text(SceneText {
+            id: "session_picker_new_preset_txt".into(),
+            x: mx + modal_w - 230.0,
+            y: my + 13.0,
+            width: 90.0,
+            height: 16.0,
+            text: if preset_btn_active {
+                "← Presets".into()
+            } else {
+                "+ New Preset".into()
+            },
+            font_size: 9.0,
+            bold: true,
+            color: if preset_btn_active { t.bg } else { t.text },
+            align: TextAlign::Center,
             z_layer: Z_MODAL,
         });
 
@@ -7639,6 +8043,289 @@ impl BoringShell {
             Some(t.muted),
             Z_MODAL,
         );
+
+        if let Some(creator) = self.session_picker_preset_creator.as_ref() {
+            let mut y = my + hdr_h + 12.0;
+            let lbl_w = 88.0;
+            let box_x = mx + 14.0 + lbl_w;
+            let box_w = (modal_w - 28.0 - lbl_w).max(120.0);
+            let field_h = 24.0;
+            let row_gap = 10.0;
+
+            let draw_field = |scene: &mut RenderScene,
+                                  hit_rects: &mut Vec<LayoutRect>,
+                                  id: &str,
+                                  label: &str,
+                                  placeholder: &str,
+                                  editor: &TextEditor,
+                                  focused: bool,
+                                  ry: f64| {
+                scene.push_text(SceneText {
+                    id: format!("{id}_lbl"),
+                    x: mx + 14.0,
+                    y: ry + 4.0,
+                    width: lbl_w - 4.0,
+                    height: 16.0,
+                    text: label.to_owned(),
+                    font_size: 8.5,
+                    bold: true,
+                    color: if focused { t.accent } else { t.muted },
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                let box_quad = SceneQuad::new(id, "input", box_x, ry, box_w, field_h, t.bg)
+                    .with_border(if focused { t.accent } else { t.border }, 1.5)
+                    .with_z_layer(Z_MODAL);
+                hit_rects.push(box_quad.to_layout_rect());
+                scene.push_quad(box_quad);
+                append_text_editor_visuals(
+                    editor,
+                    &TextEditorRenderSpec {
+                        id_prefix: &format!("{id}_txt"),
+                        placeholder,
+                        rect: Rect::new(box_x + 6.0, ry + 4.0, (box_w - 12.0).max(40.0), 16.0),
+                        font_size: 10.0,
+                        line_height: 16.0,
+                        cell_width: 10.0 * 0.62,
+                        max_visible_lines: 1,
+                        focused,
+                        z_layer: Z_MODAL,
+                    },
+                    theme,
+                    scene,
+                );
+            };
+
+            draw_field(
+                scene,
+                hit_rects,
+                "session_picker_preset_name",
+                "PRESET NAME",
+                "e.g. Agy + Matt Pocock Skills",
+                &creator.name,
+                creator.focused == PresetDraftField::Name,
+                y,
+            );
+            y += field_h + row_gap;
+
+            draw_field(
+                scene,
+                hit_rects,
+                "session_picker_preset_cmd",
+                "COMMAND",
+                "e.g. agy --dangerously-skip-permissions",
+                &creator.command_line,
+                creator.focused == PresetDraftField::Command,
+                y,
+            );
+            y += field_h + row_gap;
+
+            // Workspace mode cycle pill (`Current` | `New Folder` | `Fixed Path`)
+            scene.push_text(SceneText {
+                id: "session_picker_preset_ws_lbl".into(),
+                x: mx + 14.0,
+                y: y + 4.0,
+                width: lbl_w - 4.0,
+                height: 16.0,
+                text: "WORKSPACE".into(),
+                font_size: 8.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            let ws_btn = SceneQuad::new(
+                "session_picker_preset_ws_mode",
+                "modal_action",
+                box_x,
+                y,
+                148.0,
+                field_h,
+                pill_bg(theme),
+            )
+            .with_border(t.border_hi, 1.5)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(ws_btn.to_layout_rect());
+            scene.push_quad(ws_btn);
+            scene.push_text(SceneText {
+                id: "session_picker_preset_ws_mode_txt".into(),
+                x: box_x + 6.0,
+                y: y + 4.0,
+                width: 136.0,
+                height: 16.0,
+                text: format!("{} ▾", creator.ws_mode_label()),
+                font_size: 9.5,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+            y += field_h + row_gap;
+
+            if creator.ws_mode_idx == 1 || creator.ws_mode_idx == 2 {
+                let path_lbl = if creator.ws_mode_idx == 1 {
+                    "PARENT DIR"
+                } else {
+                    "TARGET DIR"
+                };
+                draw_field(
+                    scene,
+                    hit_rects,
+                    "session_picker_preset_ws_path",
+                    path_lbl,
+                    "~/Documents/workspace",
+                    &creator.ws_path,
+                    creator.focused == PresetDraftField::WorkspacePath,
+                    y,
+                );
+                y += field_h + row_gap;
+            }
+            if creator.ws_mode_idx == 1 {
+                draw_field(
+                    scene,
+                    hit_rects,
+                    "session_picker_preset_ws_prefix",
+                    "FOLDER SLUG",
+                    "e.g. agy-ws",
+                    &creator.ws_prefix,
+                    creator.focused == PresetDraftField::WorkspacePrefix,
+                    y,
+                );
+                y += field_h + row_gap;
+            }
+
+            draw_field(
+                scene,
+                hit_rects,
+                "session_picker_preset_setup",
+                "SETUP CMD",
+                "Optional shell setup before launch...",
+                &creator.setup,
+                creator.focused == PresetDraftField::Setup,
+                y,
+            );
+            y += field_h + row_gap;
+
+            // Default toggle (`Set as ⌘N Default`)
+            let def_toggle = SceneQuad::new(
+                "session_picker_preset_default_toggle",
+                "modal_action",
+                box_x,
+                y,
+                172.0,
+                24.0,
+                if creator.set_as_default {
+                    t.accent
+                } else {
+                    pill_bg(theme)
+                },
+            )
+            .with_border(
+                if creator.set_as_default {
+                    t.accent
+                } else {
+                    t.border
+                },
+                1.5,
+            )
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(def_toggle.to_layout_rect());
+            scene.push_quad(def_toggle);
+            scene.push_text(SceneText {
+                id: "session_picker_preset_default_toggle_txt".into(),
+                x: box_x + 4.0,
+                y: y + 4.0,
+                width: 164.0,
+                height: 16.0,
+                text: if creator.set_as_default {
+                    "★ Set as ⌘N Default: ON".into()
+                } else {
+                    "☆ Set as ⌘N Default: OFF".into()
+                },
+                font_size: 9.0,
+                bold: true,
+                color: if creator.set_as_default { t.bg } else { t.text },
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+            y += 32.0;
+
+            if let Some(ref err_msg) = creator.error {
+                scene.push_text(SceneText {
+                    id: "session_picker_preset_err".into(),
+                    x: mx + 14.0,
+                    y,
+                    width: (modal_w - 28.0).max(80.0),
+                    height: 16.0,
+                    text: err_msg.clone(),
+                    font_size: 8.8,
+                    bold: true,
+                    color: t.err,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                y += 18.0;
+            }
+
+            let save_w = 104.0;
+            let cancel_w = 78.0;
+            let save_x = mx + modal_w - 14.0 - save_w;
+            let cancel_x = save_x - 8.0 - cancel_w;
+            let cancel_btn = SceneQuad::new(
+                "session_picker_preset_cancel",
+                "modal_action",
+                cancel_x,
+                y,
+                cancel_w,
+                26.0,
+                pill_bg(theme),
+            )
+            .with_border(t.border, 1.5)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(cancel_btn.to_layout_rect());
+            scene.push_quad(cancel_btn);
+            scene.push_text(SceneText {
+                id: "session_picker_preset_cancel_txt".into(),
+                x: cancel_x + 4.0,
+                y: y + 5.0,
+                width: cancel_w - 8.0,
+                height: 16.0,
+                text: "Cancel".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+
+            let save_btn = SceneQuad::new(
+                "session_picker_preset_save",
+                "modal_action",
+                save_x,
+                y,
+                save_w,
+                26.0,
+                t.accent,
+            )
+            .with_border(t.accent, 1.5)
+            .with_z_layer(Z_MODAL);
+            hit_rects.push(save_btn.to_layout_rect());
+            scene.push_quad(save_btn);
+            scene.push_text(SceneText {
+                id: "session_picker_preset_save_txt".into(),
+                x: save_x + 4.0,
+                y: y + 5.0,
+                width: save_w - 8.0,
+                height: 16.0,
+                text: "Save Preset".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.bg,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+            return;
+        }
 
         // Custom session name single-line TextEditor bar
         scene.push_text(SceneText {
@@ -7747,7 +8434,8 @@ impl BoringShell {
                 });
             }
 
-            let total_live_slots = LIVE_SESSION_TEMPLATES.len()
+            let total_live_slots = self.custom_session_presets.len()
+                + LIVE_SESSION_TEMPLATES.len()
                 + LIVE_AGENT_PRESETS.len()
                 + self.live_remote_hosts.len()
                 + self.live_plugin_slots.len();
@@ -7760,43 +8448,16 @@ impl BoringShell {
                 format!("{} · {}", self.local_hostname, ws_dir_name),
                 format!("{} · ~", self.local_hostname),
             ];
+            let active_default = self.effective_default_session_preset();
 
             let mut cur_y = agent_bar_y + 30.0;
-            let local_agent_count = LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len();
-            scene.push_text(SceneText {
-                id: "session_picker_sec_lbl".into(),
-                x: mx + 14.0,
-                y: cur_y,
-                width: 220.0,
-                height: 16.0,
-                text: "LOCAL & AGENT SESSIONS".into(),
-                font_size: 9.5,
-                bold: true,
-                color: t.muted,
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
-            scene.push_text(SceneText {
-                id: "session_picker_sec_cnt".into(),
-                x: mx + modal_w - 114.0,
-                y: cur_y,
-                width: 100.0,
-                height: 16.0,
-                text: format!("{local_agent_count} SLOTS"),
-                font_size: 9.5,
-                bold: true,
-                color: t.muted,
-                align: TextAlign::Right,
-                z_layer: Z_MODAL,
-            });
-            cur_y += 20.0;
-
             let push_live_card = |scene: &mut RenderScene,
                                   hit_rects: &mut Vec<LayoutRect>,
                                   card_id: String,
                                   cx: f64,
                                   cy: f64,
                                   is_active: bool,
+                                  is_default: bool,
                                   icon: PxIcon,
                                   icon_color: ColorRgba,
                                   name: String,
@@ -7809,17 +8470,36 @@ impl BoringShell {
                     ColorRgba::rgba(0, 0, 0, 72)
                 };
                 let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
-                    .with_border(if is_active { t.accent } else { t.border }, 2.0)
+                    .with_border(if is_active || is_default { t.accent } else { t.border }, 2.0)
                     .with_z_layer(Z_MODAL);
                 hit_rects.push(card.to_layout_rect());
                 scene.push_quad(card);
+                if is_default {
+                    scene.push_text(SceneText {
+                        id: format!("{card_id}_default_badge"),
+                        x: cx + 4.0,
+                        y: cy + 4.0,
+                        width: 44.0,
+                        height: 12.0,
+                        text: "★ ⌘N".into(),
+                        font_size: 7.5,
+                        bold: true,
+                        color: t.accent,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                }
                 push_px_icon_themed(
                     scene,
                     theme.mode,
                     &format!("{card_id}_icon"),
                     icon,
                     Rect::new(cx + (card_w - 16.0) * 0.5, cy + 8.0, 16.0, 16.0),
-                    Some(if is_active { t.accent } else { icon_color }),
+                    Some(if is_active || is_default {
+                        t.accent
+                    } else {
+                        icon_color
+                    }),
                     Z_MODAL,
                 );
                 scene.push_text(SceneText {
@@ -7851,9 +8531,150 @@ impl BoringShell {
             };
 
             let mut global_idx = 0usize;
+            if !self.custom_session_presets.is_empty() && cur_y + 20.0 <= max_modal_y {
+                scene.push_text(SceneText {
+                    id: "session_picker_custom_lbl".into(),
+                    x: mx + 14.0,
+                    y: cur_y,
+                    width: 220.0,
+                    height: 16.0,
+                    text: "CUSTOM PRESETS".into(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.accent,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: "session_picker_custom_cnt".into(),
+                    x: mx + modal_w - 114.0,
+                    y: cur_y,
+                    width: 100.0,
+                    height: 16.0,
+                    text: format!("{} SAVED", self.custom_session_presets.len()),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                cur_y += 20.0;
+                for (ci, preset) in self.custom_session_presets.iter().enumerate() {
+                    let cx = grid_x + ((ci % cols) as f64) * (card_w + gap);
+                    let cy = cur_y + ((ci / cols) as f64) * (card_h + gap);
+                    let is_def = active_default == preset.id;
+                    if cy + card_h <= max_modal_y {
+                        push_live_card(
+                            scene,
+                            hit_rects,
+                            format!("session_picker_custom_{}", preset.id),
+                            cx,
+                            cy,
+                            global_idx == selected,
+                            is_def,
+                            PxIcon::Terminal,
+                            t.accent,
+                            preset.name.clone(),
+                            preset.summary_subtitle(),
+                        );
+                        // One-click ★ default button (top-left) and × delete button (top-right).
+                        let star_id = format!("session_picker_custom_default_{}", preset.id);
+                        let star_q = SceneQuad::new(
+                            &star_id,
+                            "modal_action",
+                            cx + 4.0,
+                            cy + 4.0,
+                            18.0,
+                            16.0,
+                            if is_def { t.accent } else { pill_bg(theme) },
+                        )
+                        .with_border(if is_def { t.accent } else { t.border }, 1.0)
+                        .with_z_layer(Z_MODAL);
+                        hit_rects.push(star_q.to_layout_rect());
+                        scene.push_quad(star_q);
+                        scene.push_text(SceneText {
+                            id: format!("{star_id}_txt"),
+                            x: cx + 4.0,
+                            y: cy + 4.0,
+                            width: 18.0,
+                            height: 16.0,
+                            text: "★".into(),
+                            font_size: 8.5,
+                            bold: true,
+                            color: if is_def { t.bg } else { t.muted },
+                            align: TextAlign::Center,
+                            z_layer: Z_MODAL,
+                        });
+
+                        let del_id = format!("session_picker_custom_del_{}", preset.id);
+                        let del_q = SceneQuad::new(
+                            &del_id,
+                            "modal_action",
+                            cx + card_w - 22.0,
+                            cy + 4.0,
+                            18.0,
+                            16.0,
+                            pill_bg(theme),
+                        )
+                        .with_border(t.border, 1.0)
+                        .with_z_layer(Z_MODAL);
+                        hit_rects.push(del_q.to_layout_rect());
+                        scene.push_quad(del_q);
+                        scene.push_text(SceneText {
+                            id: format!("{del_id}_txt"),
+                            x: cx + card_w - 22.0,
+                            y: cy + 4.0,
+                            width: 18.0,
+                            height: 16.0,
+                            text: "×".into(),
+                            font_size: 9.0,
+                            bold: true,
+                            color: t.muted,
+                            align: TextAlign::Center,
+                            z_layer: Z_MODAL,
+                        });
+                    }
+                    global_idx += 1;
+                }
+                let custom_rows = self.custom_session_presets.len().div_ceil(cols);
+                cur_y += (custom_rows as f64) * (card_h + gap) + 4.0;
+            } else {
+                global_idx += self.custom_session_presets.len();
+            }
+
+            let local_agent_count = LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len();
+            scene.push_text(SceneText {
+                id: "session_picker_sec_lbl".into(),
+                x: mx + 14.0,
+                y: cur_y,
+                width: 220.0,
+                height: 16.0,
+                text: "LOCAL & AGENT SESSIONS".into(),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            scene.push_text(SceneText {
+                id: "session_picker_sec_cnt".into(),
+                x: mx + modal_w - 114.0,
+                y: cur_y,
+                width: 100.0,
+                height: 16.0,
+                text: format!("{local_agent_count} SLOTS"),
+                font_size: 9.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Right,
+                z_layer: Z_MODAL,
+            });
+            cur_y += 20.0;
+
             for (li, tpl) in LIVE_SESSION_TEMPLATES.iter().enumerate() {
                 let cx = grid_x + ((li % cols) as f64) * (card_w + gap);
                 let cy = cur_y + ((li / cols) as f64) * (card_h + gap);
+                let is_def = tpl.id == "live-local-cwd" && active_default == "shell";
                 if cy + card_h <= max_modal_y {
                     push_live_card(
                         scene,
@@ -7862,6 +8683,7 @@ impl BoringShell {
                         cx,
                         cy,
                         global_idx == selected,
+                        is_def,
                         tpl.icon,
                         t.text,
                         tpl.name.to_owned(),
@@ -7874,6 +8696,7 @@ impl BoringShell {
                 let grid_pos = LIVE_SESSION_TEMPLATES.len() + ai;
                 let cx = grid_x + ((grid_pos % cols) as f64) * (card_w + gap);
                 let cy = cur_y + ((grid_pos / cols) as f64) * (card_h + gap);
+                let is_def = active_default == preset.agent;
                 if cy + card_h <= max_modal_y {
                     push_live_card(
                         scene,
@@ -7882,6 +8705,7 @@ impl BoringShell {
                         cx,
                         cy,
                         global_idx == selected,
+                        is_def,
                         preset.icon,
                         t.text,
                         preset.name.to_owned(),
@@ -7934,6 +8758,7 @@ impl BoringShell {
                             cx,
                             cy,
                             global_idx == selected,
+                            false,
                             PxIcon::Terminal,
                             t.ok,
                             host.host_id.clone(),
@@ -7988,6 +8813,7 @@ impl BoringShell {
                             cx,
                             cy,
                             global_idx == selected,
+                            false,
                             PxIcon::Gear,
                             t.text,
                             plugin.display_name.clone(),
@@ -10346,6 +11172,7 @@ impl BoringShell {
         self.session_picker_open = false;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
+        self.session_picker_preset_creator = None;
         if self.focused_id.as_deref() == Some("session_picker_name_input") {
             self.focused_id = None;
         }
@@ -10364,7 +11191,49 @@ impl BoringShell {
         self.session_picker_idx = 0;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
+        self.session_picker_preset_creator = None;
         self.focused_id = Some("session_picker_name_input".to_owned());
+    }
+
+    fn open_session_preset_creator(&mut self) {
+        let seed_name = self.session_picker_name_editor.text().to_owned();
+        let seed_agent = self.selected_picker_agent().to_owned();
+        self.session_picker_preset_creator = Some(PresetCreatorDraft::new(&seed_name, &seed_agent));
+        self.focused_id = Some("session_picker_preset_name".to_owned());
+    }
+
+    fn commit_session_preset_creator(&mut self, now_ms: u64) -> String {
+        let Some(draft) = self.session_picker_preset_creator.as_ref() else {
+            return "session_picker_preset:none".to_owned();
+        };
+        let agent_hint = self.selected_picker_agent().to_owned();
+        let set_default = draft.set_as_default;
+        match draft.to_preset(&self.custom_session_presets, &agent_hint) {
+            Ok(preset) => {
+                let id = preset.id.clone();
+                match self.upsert_custom_session_preset(preset, set_default, now_ms) {
+                    Ok(()) => {
+                        self.session_picker_preset_creator = None;
+                        self.session_picker_name_editor.clear();
+                        self.session_picker_idx = 0;
+                        self.focused_id = Some("session_picker_name_input".to_owned());
+                        format!("session_picker_preset:saved:{id}")
+                    }
+                    Err(err) => {
+                        if let Some(d) = self.session_picker_preset_creator.as_mut() {
+                            d.error = Some(err.to_string());
+                        }
+                        "session_picker_preset:error".to_owned()
+                    }
+                }
+            }
+            Err(err) => {
+                if let Some(d) = self.session_picker_preset_creator.as_mut() {
+                    d.error = Some(err.to_string());
+                }
+                "session_picker_preset:error".to_owned()
+            }
+        }
     }
 
     /// Cycles the active left-rail session by `delta` (`+1` next, `-1` previous),
@@ -10678,12 +11547,116 @@ impl BoringShell {
         id
     }
 
+    fn spawn_custom_session_preset(
+        &mut self,
+        preset: &CustomSessionPreset,
+        custom_name: Option<&str>,
+        folder: Option<&str>,
+        now_ms: u64,
+    ) -> String {
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        let dir = match &preset.workspace_mode {
+            SessionWorkspaceMode::Current => self.active_session_cwd().to_path_buf(),
+            SessionWorkspaceMode::FixedPath(raw) => {
+                expand_tilde_path(raw, user_home_dir().as_deref())
+                    .unwrap_or_else(|_| self.active_session_cwd().to_path_buf())
+            }
+            SessionWorkspaceMode::NewFolder { parent_dir, prefix } => {
+                let effective_prefix = custom_name
+                    .map(|n| sanitize_folder_prefix(n, prefix))
+                    .unwrap_or_else(|| prefix.clone());
+                expand_tilde_path(parent_dir, user_home_dir().as_deref())
+                    .and_then(|parent| create_unique_workspace_dir(&parent, &effective_prefix, now_ms))
+                    .unwrap_or_else(|_| self.active_session_cwd().to_path_buf())
+            }
+        };
+        let ws = workspace_name_from_cwd(&dir);
+        let host = self.local_hostname.clone();
+        let agent_slug = if is_valid_agent_kind(&preset.agent_kind) {
+            preset.agent_kind.as_str()
+        } else {
+            "shell"
+        };
+        let title = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(preset.name.as_str())
+            .to_owned();
+        let id = self
+            .left_rail
+            .create_live_shell_session(folder, &title, &host, &ws);
+        if agent_slug != "shell" {
+            let folders = self.left_rail.folders().to_vec();
+            let mut sessions = self.left_rail.sessions().to_vec();
+            if let Some(item) = sessions.iter_mut().find(|s| s.id == id) {
+                item.agent_type = agent_slug.to_owned();
+                item.kind = SessionKind::from_agent_type(agent_slug);
+            }
+            self.left_rail
+                .replace_sessions(folders, sessions, Some(&id));
+        }
+        let assigned_folder_id = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.folder_id().map(ToOwned::to_owned));
+        let cwd_str = dir.to_string_lossy().into_owned();
+        self.session_cwds.insert(id.clone(), dir);
+        self.sync_terminal_session_inner(false);
+        let (program, args) = build_launch_program_and_args(
+            &preset.command,
+            &preset.args,
+            &preset.setup_commands,
+        );
+        self.pending_pty_actions
+            .push(PtyShellAction::CreateSession {
+                session_id: id.clone(),
+                title: title.clone(),
+                folder_id: assigned_folder_id,
+                cols: self.terminal.screen().cols(),
+                rows: self.terminal.screen().rows(),
+                cwd: Some(cwd_str),
+                host_id: None,
+                transport: None,
+                ssh_target: None,
+                agent: Some(agent_slug.to_owned()),
+                program: Some(program),
+                args,
+            });
+        self.pulse_buddy_reaction(
+            "reacting",
+            "waving",
+            Some("!"),
+            "fresh terminal ready!",
+            now_ms,
+        );
+        self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
+        id
+    }
+
     fn spawn_quick_session(&mut self, now_ms: u64) -> String {
         self.spawn_quick_session_in_folder(None, now_ms)
     }
 
     fn spawn_quick_session_in_folder(&mut self, folder: Option<&str>, now_ms: u64) -> String {
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        if let Some(default_id) = self.default_session_preset.clone() {
+            if !default_id.is_empty() && default_id != "shell" {
+                if let Some(preset) = self
+                    .custom_session_presets
+                    .iter()
+                    .find(|p| p.id == default_id)
+                    .cloned()
+                {
+                    return self.spawn_custom_session_preset(&preset, None, folder, now_ms);
+                }
+                if is_valid_agent_kind(&default_id) {
+                    let dir = self.active_session_cwd().to_path_buf();
+                    return self.spawn_live_local_session_in_folder(dir, &default_id, None, folder);
+                }
+            }
+        }
         if self.live_workspace {
             let dir = self.active_session_cwd().to_path_buf();
             return self.spawn_live_local_session_in_folder(dir, "shell", None, folder);
@@ -10743,6 +11716,24 @@ impl BoringShell {
         };
         self.session_picker_open = false;
         self.session_picker_name_selecting = false;
+        self.session_picker_preset_creator = None;
+        if let Some(custom_id) = template_id.strip_prefix("custom-") {
+            if let Some(preset) = self
+                .custom_session_presets
+                .iter()
+                .find(|p| p.id == custom_id)
+                .cloned()
+            {
+                let id = self.spawn_custom_session_preset(
+                    &preset,
+                    custom_name.as_deref(),
+                    None,
+                    now_ms,
+                );
+                return format!("session_picker:spawn:{id}");
+            }
+            return format!("session_picker:unknown:{template_id}");
+        }
         if self.live_workspace {
             let selected_agent = self.selected_picker_agent();
             if let Some(host_id) = template_id.strip_prefix("live-host-") {
@@ -11205,6 +12196,10 @@ impl BoringShell {
                     return "chord:cmd+backspace->inline_edit_delete_line_start".to_owned();
                 }
                 "a" if self.session_picker_open => {
+                    if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                        creator.active_editor_mut().select_all();
+                        return "chord:cmd+a->session_picker_preset_select_all".to_owned();
+                    }
                     self.session_picker_name_editor.select_all();
                     return "chord:cmd+a->session_picker_select_all".to_owned();
                 }
@@ -11212,10 +12207,21 @@ impl BoringShell {
                     return "chord:cmd+c->session_picker_copy".to_owned();
                 }
                 "x" if self.session_picker_open => {
+                    if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                        let _ = creator.active_editor_mut().cut_selection();
+                        return "chord:cmd+x->session_picker_preset_cut".to_owned();
+                    }
                     let _ = self.session_picker_name_editor.cut_selection();
                     return "chord:cmd+x->session_picker_cut".to_owned();
                 }
                 "backspace" if self.session_picker_open => {
+                    if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                        let ed = creator.active_editor_mut();
+                        let max_cols = ed.len().max(1);
+                        let _ = ed.delete_to_line_start(max_cols);
+                        return "chord:cmd+backspace->session_picker_preset_delete_line_start"
+                            .to_owned();
+                    }
                     let max_cols = self.session_picker_name_editor.len().max(1);
                     let _ = self
                         .session_picker_name_editor
@@ -11294,6 +12300,15 @@ impl BoringShell {
                         }
                     }
                     if self.session_picker_open && matches!(dir, "left" | "right") {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            if dir == "left" {
+                                creator.active_editor_mut().move_doc_start(has_shift);
+                                return "chord:cmd+left->session_picker_preset_line_start"
+                                    .to_owned();
+                            }
+                            creator.active_editor_mut().move_doc_end(has_shift);
+                            return "chord:cmd+right->session_picker_preset_line_end".to_owned();
+                        }
                         if dir == "left" {
                             self.session_picker_name_editor.move_doc_start(has_shift);
                             return "chord:cmd+left->session_picker_line_start".to_owned();
@@ -11433,6 +12448,11 @@ impl BoringShell {
                     if self.helper_modal_open && self.helper_editor.clear_selection() {
                         return "key_tap:escape->helper_clear_selection".to_owned();
                     }
+                    if self.session_picker_open && self.session_picker_preset_creator.is_some() {
+                        self.session_picker_preset_creator = None;
+                        self.focused_id = Some("session_picker_name_input".to_owned());
+                        return "key_tap:escape->session_picker_preset_cancel".to_owned();
+                    }
                     if self.settings.is_open && self.settings.cancel_active_edit() {
                         return "key_tap:escape->settings_cancel_edit".to_owned();
                     }
@@ -11558,6 +12578,15 @@ impl BoringShell {
                         return "key_tap:backspace->inline_edit".to_owned();
                     }
                     if self.session_picker_open {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            creator.error = None;
+                            if has_alt {
+                                let _ = creator.active_editor_mut().delete_word_backward();
+                                return "key_tap:alt+backspace->session_picker_preset".to_owned();
+                            }
+                            let _ = creator.active_editor_mut().backspace();
+                            return "key_tap:backspace->session_picker_preset".to_owned();
+                        }
                         if has_alt {
                             let _ = self.session_picker_name_editor.delete_word_backward();
                             return "key_tap:alt+backspace->session_picker_name".to_owned();
@@ -11620,6 +12649,11 @@ impl BoringShell {
                         return "key_tap:delete->inline_edit".to_owned();
                     }
                     if self.session_picker_open {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            creator.error = None;
+                            let _ = creator.active_editor_mut().delete_forward();
+                            return "key_tap:delete->session_picker_preset".to_owned();
+                        }
                         let _ = self.session_picker_name_editor.delete_forward();
                         return "key_tap:delete->session_picker_name".to_owned();
                     }
@@ -11650,6 +12684,10 @@ impl BoringShell {
                         return "key_tap:home->inline_edit".to_owned();
                     }
                     if self.session_picker_open {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            creator.active_editor_mut().move_doc_start(has_shift);
+                            return "key_tap:home->session_picker_preset".to_owned();
+                        }
                         self.session_picker_name_editor.move_doc_start(has_shift);
                         return "key_tap:home->session_picker_name".to_owned();
                     }
@@ -11685,6 +12723,10 @@ impl BoringShell {
                         return "key_tap:end->inline_edit".to_owned();
                     }
                     if self.session_picker_open {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            creator.active_editor_mut().move_doc_end(has_shift);
+                            return "key_tap:end->session_picker_preset".to_owned();
+                        }
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "key_tap:end->session_picker_name".to_owned();
                     }
@@ -11715,6 +12757,12 @@ impl BoringShell {
                     }
                 }
                 "tab" => {
+                    if self.session_picker_open {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            creator.step_focus(has_shift);
+                            return format!("key_tap:tab->session_picker_preset:{:?}", creator.focused);
+                        }
+                    }
                     if self.session_picker_open && self.live_workspace {
                         let len = LIVE_PICKER_AGENTS.len();
                         self.session_picker_agent_idx = if has_shift {
@@ -11764,6 +12812,17 @@ impl BoringShell {
                             has_alt,
                             "inline_edit",
                         );
+                    }
+                    if self.session_picker_open && matches!(dir, "left" | "right") {
+                        if let Some(creator) = self.session_picker_preset_creator.as_mut() {
+                            return apply_single_line_editor_arrow(
+                                creator.active_editor_mut(),
+                                dir,
+                                has_shift,
+                                has_alt,
+                                "session_picker_preset",
+                            );
+                        }
                     }
                     if self.session_picker_open
                         && matches!(dir, "left" | "right")
@@ -12536,6 +13595,9 @@ impl BoringShell {
             return Some("key_tap:enter->ctx_agent_empty".to_owned());
         }
         if self.session_picker_open {
+            if self.session_picker_preset_creator.is_some() {
+                return Some(self.commit_session_preset_creator(now_ms));
+            }
             let tpl_id = if self.live_workspace {
                 let slots = self.live_picker_slot_ids();
                 let idx = self.session_picker_idx % slots.len().max(1);
@@ -13171,15 +14233,85 @@ impl BoringShell {
             }
             "session_picker_close" => {
                 self.session_picker_open = false;
-        self.session_picker_name_editor.clear();
-        self.session_picker_name_selecting = false;
+                self.session_picker_name_editor.clear();
+                self.session_picker_name_selecting = false;
+                self.session_picker_preset_creator = None;
                 self.clear_keycap_flash();
                 "click:session_picker_close".to_owned()
             }
+            "session_picker_new_preset" => {
+                if self.session_picker_preset_creator.is_some() {
+                    self.session_picker_preset_creator = None;
+                    self.focused_id = Some("session_picker_name_input".to_owned());
+                    "click:session_picker_preset_cancel".to_owned()
+                } else {
+                    self.open_session_preset_creator();
+                    "click:session_picker_new_preset".to_owned()
+                }
+            }
+            "session_picker_preset_name" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.focused = PresetDraftField::Name;
+                }
+                self.focused_id = Some("session_picker_preset_name".to_owned());
+                "click:session_picker_preset_name".to_owned()
+            }
+            "session_picker_preset_cmd" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.focused = PresetDraftField::Command;
+                }
+                self.focused_id = Some("session_picker_preset_cmd".to_owned());
+                "click:session_picker_preset_cmd".to_owned()
+            }
+            "session_picker_preset_ws_mode" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.cycle_ws_mode();
+                    return format!("click:session_picker_preset_ws_mode:{}", c.ws_mode_label());
+                }
+                "click:session_picker_preset_ws_mode:none".to_owned()
+            }
+            "session_picker_preset_ws_path" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.focused = PresetDraftField::WorkspacePath;
+                }
+                self.focused_id = Some("session_picker_preset_ws_path".to_owned());
+                "click:session_picker_preset_ws_path".to_owned()
+            }
+            "session_picker_preset_ws_prefix" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.focused = PresetDraftField::WorkspacePrefix;
+                }
+                self.focused_id = Some("session_picker_preset_ws_prefix".to_owned());
+                "click:session_picker_preset_ws_prefix".to_owned()
+            }
+            "session_picker_preset_setup" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.focused = PresetDraftField::Setup;
+                }
+                self.focused_id = Some("session_picker_preset_setup".to_owned());
+                "click:session_picker_preset_setup".to_owned()
+            }
+            "session_picker_preset_default_toggle" => {
+                if let Some(c) = self.session_picker_preset_creator.as_mut() {
+                    c.set_as_default = !c.set_as_default;
+                    return format!(
+                        "click:session_picker_preset_default_toggle:{}",
+                        c.set_as_default
+                    );
+                }
+                "click:session_picker_preset_default_toggle:none".to_owned()
+            }
+            "session_picker_preset_cancel" => {
+                self.session_picker_preset_creator = None;
+                self.focused_id = Some("session_picker_name_input".to_owned());
+                "click:session_picker_preset_cancel".to_owned()
+            }
+            "session_picker_preset_save" => self.commit_session_preset_creator(now_ms),
             "session_picker_new_folder" => {
                 self.session_picker_open = false;
-        self.session_picker_name_editor.clear();
-        self.session_picker_name_selecting = false;
+                self.session_picker_name_editor.clear();
+                self.session_picker_name_selecting = false;
+                self.session_picker_preset_creator = None;
                 self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms)
             }
             "session_picker_new" => {
@@ -13258,6 +14390,19 @@ impl BoringShell {
                 }
                 return format!("click:session_picker_agent:{agent_slug}");
             }
+        }
+        if let Some(preset_id) = other.strip_prefix("session_picker_custom_default_") {
+            if self.set_default_session_preset(Some(preset_id), now_ms) {
+                return format!("click:session_picker_custom_default:{preset_id}");
+            }
+        }
+        if let Some(preset_id) = other.strip_prefix("session_picker_custom_del_") {
+            if self.delete_custom_session_preset(preset_id, now_ms) {
+                return format!("click:session_picker_custom_del:{preset_id}");
+            }
+        }
+        if let Some(preset_id) = other.strip_prefix("session_picker_custom_") {
+            return self.open_core_v2_session(&format!("custom-{preset_id}"), now_ms);
         }
         if let Some(tpl_id) = other.strip_prefix("session_picker_core_") {
             return self.open_core_v2_session(tpl_id, now_ms);

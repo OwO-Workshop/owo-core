@@ -23,6 +23,9 @@ use crate::render_target::{
     TextAlign, Z_MODAL, Z_MODAL_SCRIM, PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::right_panel::push_px_icon_themed;
+use crate::session_presets::{
+    builtin_preset_display_name, parse_presets_json, CustomSessionPreset, BUILTIN_SESSION_PRESETS,
+};
 use crate::DisplayMode;
 
 /// Scope hint from `x-owo-scope` (`owo-component.schema.json`).
@@ -235,6 +238,7 @@ pub struct SettingsViewState {
     focused_card_idx: usize,
     active_edit: Option<SettingEditDraft>,
     buddy_brain_status_badge: Option<String>,
+    custom_session_presets: Vec<CustomSessionPreset>,
 }
 
 impl Default for SettingsViewState {
@@ -244,7 +248,7 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
-    /// Seeds Unified Settings with all 21 Variant `#16` OwO v2 core schema keys across all 8
+    /// Seeds Unified Settings with all 23 Variant `#16` OwO v2 core schema keys across all 8
     /// canonical categories (`Display & Identity` through `Control Plane / owod`).
     #[must_use]
     pub fn with_core_defaults() -> Self {
@@ -262,7 +266,11 @@ impl SettingsViewState {
             focused_card_idx: 0,
             active_edit: None,
             buddy_brain_status_badge: None,
+            custom_session_presets: Vec::new(),
         };
+
+        let builtin_preset_ids: Vec<&str> =
+            BUILTIN_SESSION_PRESETS.iter().map(|(id, _)| *id).collect();
 
         let core_schema = json!({
             "fields": [
@@ -337,6 +345,20 @@ impl SettingsViewState {
                     "value_type": "bool",
                     "default_value": true,
                     "description": "Automatically equip biome-matched hats on the habitat helper buddy in Fun mode."
+                },
+                {
+                    "key": "mux.default_session_preset",
+                    "title": "Default ⌘N Action",
+                    "value_type": { "enum": builtin_preset_ids },
+                    "default_value": "shell",
+                    "description": "Session launched on single-tap ⌘N (Shell, built-in agent, or named custom preset)."
+                },
+                {
+                    "key": "mux.session_presets",
+                    "title": "Named Session Presets (⌘N×2)",
+                    "value_type": "array",
+                    "default_value": [],
+                    "description": "Custom named launch presets with workspace folder creation, setup commands, and agent args."
                 },
                 {
                     "key": "speak.encrypt",
@@ -461,6 +483,142 @@ impl SettingsViewState {
             .find(|e| e.key == "mux.buddy_gear")
             .and_then(|e| e.current_value.as_bool())
             .unwrap_or(true)
+    }
+
+    /// Returns the active `mux.default_session_preset` ID (defaults to `"shell"`).
+    #[must_use]
+    pub fn default_session_preset(&self) -> &str {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.default_session_preset")
+            .and_then(|e| e.current_value.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("shell")
+    }
+
+    /// Returns the currently synchronized custom session presets.
+    #[must_use]
+    pub fn custom_session_presets(&self) -> &[CustomSessionPreset] {
+        &self.custom_session_presets
+    }
+
+    /// Returns the human display name for any built-in or custom session preset ID.
+    #[must_use]
+    pub fn session_preset_display_name(&self, preset_id: &str) -> String {
+        if let Some(custom) = self
+            .custom_session_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+        {
+            return custom.name.clone();
+        }
+        builtin_preset_display_name(preset_id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Shell (zsh)".to_owned())
+    }
+
+    fn rebuild_default_preset_options(&mut self) {
+        let mut opts: Vec<String> = BUILTIN_SESSION_PRESETS
+            .iter()
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        for preset in &self.custom_session_presets {
+            if !opts.iter().any(|o| o == &preset.id) {
+                opts.push(preset.id.clone());
+            }
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == "mux.default_session_preset")
+        {
+            entry.options = opts.clone();
+            let cur = entry.current_value.as_str().unwrap_or("shell");
+            if !opts.iter().any(|o| o == cur) {
+                entry.current_value = Value::String("shell".to_owned());
+            }
+        }
+    }
+
+    /// Synchronizes custom session presets from shell or `owod` without recording an undo entry.
+    pub fn sync_session_presets(&mut self, presets: &[CustomSessionPreset]) {
+        self.custom_session_presets = presets.to_vec();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == "mux.session_presets")
+        {
+            entry.current_value =
+                serde_json::to_value(&self.custom_session_presets).unwrap_or_else(|_| json!([]));
+        }
+        self.rebuild_default_preset_options();
+    }
+
+    /// Updates `mux.default_session_preset` and records a settings revision.
+    pub fn set_default_session_preset(
+        &mut self,
+        preset_id: &str,
+        ts_ms: u64,
+    ) -> Result<u64, SettingsError> {
+        self.rebuild_default_preset_options();
+        self.set_value(
+            "mux.default_session_preset",
+            Value::String(preset_id.to_owned()),
+            ts_ms,
+        )
+    }
+
+    /// Cycles `mux.default_session_preset` across built-in `Shell`, built-in agents, and custom presets.
+    pub fn cycle_default_session_preset(&mut self, ts_ms: u64) -> Result<u64, SettingsError> {
+        self.rebuild_default_preset_options();
+        let next = self
+            .entries
+            .iter()
+            .find(|e| e.key == "mux.default_session_preset")
+            .and_then(|e| {
+                if e.options.is_empty() {
+                    return None;
+                }
+                let cur = e.current_value.as_str().unwrap_or("shell");
+                let idx = e.options.iter().position(|o| o == cur).unwrap_or(0);
+                Some(e.options[(idx + 1) % e.options.len()].clone())
+            })
+            .unwrap_or_else(|| "shell".to_owned());
+        self.set_value("mux.default_session_preset", Value::String(next), ts_ms)
+    }
+
+    /// Updates `mux.session_presets` via Settings with full undo history support.
+    pub fn set_custom_session_presets(
+        &mut self,
+        presets: Vec<CustomSessionPreset>,
+        ts_ms: u64,
+    ) -> Result<u64, SettingsError> {
+        let encoded = serde_json::to_value(&presets)
+            .map_err(|err| SettingsError::InvalidValue(err.to_string()))?;
+        let rev = self.set_value("mux.session_presets", encoded, ts_ms)?;
+        self.custom_session_presets = presets;
+        self.rebuild_default_preset_options();
+        Ok(rev)
+    }
+
+    /// Deletes a custom session preset by ID (never affects built-ins).
+    pub fn delete_custom_session_preset(&mut self, preset_id: &str, ts_ms: u64) -> bool {
+        let before = self.custom_session_presets.len();
+        let remaining: Vec<CustomSessionPreset> = self
+            .custom_session_presets
+            .iter()
+            .filter(|p| p.id != preset_id)
+            .cloned()
+            .collect();
+        if remaining.len() == before {
+            return false;
+        }
+        let was_default = self.default_session_preset() == preset_id;
+        let ok = self.set_custom_session_presets(remaining, ts_ms).is_ok();
+        if ok && was_default {
+            let _ = self.set_default_session_preset("shell", ts_ms);
+        }
+        ok
     }
 
     /// Returns whether `buddy.roaming` (autonomous habitat patrol) is enabled (default `true`).
@@ -1045,7 +1203,19 @@ impl SettingsViewState {
                 self.active_edit = None;
                 return self.cycle_biome(ts_ms).is_ok();
             }
+            "settings_val_mux.default_session_preset_cycle" => {
+                self.active_edit = None;
+                return self.cycle_default_session_preset(ts_ms).is_ok();
+            }
             _ => {}
+        }
+        if let Some(preset_id) = target_id.strip_prefix("settings_preset_default_") {
+            self.active_edit = None;
+            return self.set_default_session_preset(preset_id, ts_ms).is_ok();
+        }
+        if let Some(preset_id) = target_id.strip_prefix("settings_preset_delete_") {
+            self.active_edit = None;
+            return self.delete_custom_session_preset(preset_id, ts_ms);
         }
         if let Some(cat_id) = target_id.strip_prefix("settings_cat_") {
             self.select_category(cat_id);
@@ -1367,7 +1537,17 @@ impl SettingsViewState {
             self.config_rev = self.config_rev.max(rev);
         }
         let mut updated = 0usize;
+        // Hydrate custom session presets first so `mux.default_session_preset` options include
+        // custom preset IDs before `validate_entry_value` checks it.
+        if let Some(presets_val) = cfg.get("mux.session_presets") {
+            let parsed = parse_presets_json(presets_val);
+            self.sync_session_presets(&parsed);
+            updated = updated.saturating_add(1);
+        }
         for (key, val) in cfg {
+            if key == "mux.session_presets" {
+                continue;
+            }
             if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
                 if entry.secret || entry.widget == SettingWidget::Secret {
                     let sanitized =
@@ -1498,6 +1678,9 @@ impl SettingsViewState {
             if let Some(installed) = last.old_value.as_bool() {
                 self.buddy_installed = installed;
             }
+        } else if last.key == "mux.session_presets" {
+            self.custom_session_presets = parse_presets_json(&last.old_value);
+            self.rebuild_default_preset_options();
         }
         self.config_rev = self.config_rev.saturating_add(1);
         Some(last)
@@ -2336,6 +2519,13 @@ impl SettingsViewState {
         let entry_height = |e: &SettingEntry| {
             if e.key == "auth.enabled_providers" {
                 104.0
+            } else if e.key == "mux.session_presets" {
+                let rows = self.custom_session_presets.len().min(4);
+                if rows == 0 {
+                    84.0
+                } else {
+                    62.0 + (rows as f64) * 26.0 + 8.0
+                }
             } else {
                 78.0
             }
@@ -2463,7 +2653,8 @@ impl SettingsViewState {
             "buddy.brain" => (rect.width * 0.48).clamp(150.0, 240.0),
             "speak.encrypt" => (rect.width * 0.42).clamp(140.0, 210.0),
             "display.biome" => 154.0,
-            "auth.enabled_providers" => 0.0,
+            "mux.default_session_preset" => 176.0,
+            "auth.enabled_providers" | "mux.session_presets" => 0.0,
             _ if !entry.read_only
                 && matches!(
                     entry.widget,
@@ -2514,7 +2705,10 @@ impl SettingsViewState {
         let desc_lines = wrap_setting_lines(
             &entry.description,
             max_desc_chars,
-            if entry.key == "auth.enabled_providers" || draft_err.is_some() {
+            if entry.key == "auth.enabled_providers"
+                || entry.key == "mux.session_presets"
+                || draft_err.is_some()
+            {
                 1
             } else {
                 2
@@ -2649,6 +2843,119 @@ impl SettingsViewState {
                     Some(t.muted),
                     Z_MODAL,
                 );
+            }
+            "mux.default_session_preset" => {
+                let active_id = entry.current_value.as_str().unwrap_or("shell");
+                let display_lbl = self.session_preset_display_name(active_id);
+                let sel_w = 166.0_f64.min((rect.width - 24.0).max(60.0));
+                let sel_x = (rect.right() - 11.0 - sel_w).max(rect.x + 11.0);
+                let sel_quad = SceneQuad::new(
+                    "settings_val_mux.default_session_preset_cycle",
+                    "settings_action",
+                    sel_x,
+                    ctrl_mid_y,
+                    sel_w,
+                    26.0,
+                    t.term_bg,
+                )
+                .with_border(t.border_hi, 1.0)
+                .with_z_layer(Z_MODAL);
+                sink.hit_rects.push(sel_quad.to_layout_rect());
+                sink.scene.push_quad(sel_quad);
+                let max_lbl_chars = ((sel_w - 24.0) / 5.8).floor().max(8.0) as usize;
+                sink.scene.push_text(SceneText {
+                    id: "settings_val_mux.default_session_preset_txt".into(),
+                    x: sel_x + 8.0,
+                    y: ctrl_mid_y + 4.0,
+                    width: (sel_w - 24.0).max(24.0),
+                    height: 18.0,
+                    text: truncate_setting_text(&display_lbl, max_lbl_chars),
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                push_px_icon_themed(
+                    sink.scene,
+                    sink.theme.mode,
+                    "settings_val_mux.default_session_preset_chev",
+                    PxIcon::ChevronDown,
+                    Rect::new(sel_x + sel_w - 15.0, ctrl_mid_y + 9.0, 8.0, 8.0),
+                    Some(t.muted),
+                    Z_MODAL,
+                );
+            }
+            "mux.session_presets" => {
+                let active_default = self.default_session_preset().to_owned();
+                if self.custom_session_presets.is_empty() {
+                    sink.scene.push_text(SceneText {
+                        id: "settings_presets_empty".into(),
+                        x: rect.x + 11.0,
+                        y: rect.y + 58.0,
+                        width: (rect.width - 22.0).max(40.0),
+                        height: 16.0,
+                        text: "No custom presets yet — press ⌘N×2 and click + New Preset.".into(),
+                        font_size: 8.8,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                } else {
+                    for (pi, preset) in self.custom_session_presets.iter().take(4).enumerate() {
+                        let py = rect.y + 58.0 + (pi as f64) * 26.0;
+                        let is_def = active_default == preset.id;
+                        let del_w = 22.0;
+                        let def_w = 72.0;
+                        let del_x = (rect.right() - 11.0 - del_w).max(rect.x + 11.0);
+                        let def_x = (del_x - 5.0 - def_w).max(rect.x + 11.0);
+                        let lbl_w = (def_x - (rect.x + 17.0)).max(40.0);
+
+                        sink.scene.push_quad(
+                            SceneQuad::new(
+                                format!("settings_preset_row_{}", preset.id),
+                                "decoration",
+                                rect.x + 11.0,
+                                py,
+                                (rect.width - 22.0).max(40.0),
+                                22.0,
+                                pill_bg(sink.theme),
+                            )
+                            .with_border(if is_def { t.accent } else { t.border }, 1.0)
+                            .with_z_layer(Z_MODAL),
+                        );
+                        let max_chars = (lbl_w / 5.6).floor().max(10.0) as usize;
+                        let row_txt = format!("{} — {}", preset.name, preset.summary_subtitle());
+                        sink.scene.push_text(SceneText {
+                            id: format!("settings_preset_row_{}_txt", preset.id),
+                            x: rect.x + 17.0,
+                            y: py + 3.0,
+                            width: lbl_w,
+                            height: 16.0,
+                            text: truncate_setting_text(&row_txt, max_chars),
+                            font_size: 8.8,
+                            bold: is_def,
+                            color: if is_def { t.text } else { t.muted },
+                            align: TextAlign::Left,
+                            z_layer: Z_MODAL,
+                        });
+                        push_seg_button(
+                            sink,
+                            &format!("settings_preset_default_{}", preset.id),
+                            Rect::new(def_x, py + 1.0, def_w, 20.0),
+                            if is_def { "★ Default" } else { "Set Default" },
+                            is_def,
+                        );
+                        push_seg_button(
+                            sink,
+                            &format!("settings_preset_delete_{}", preset.id),
+                            Rect::new(del_x, py + 1.0, del_w, 20.0),
+                            "×",
+                            false,
+                        );
+                    }
+                }
             }
             "display.buddy_installed" => {
                 let installed = entry
