@@ -6,7 +6,7 @@
 //! channel. Zero IP networking, zero credential/SSH reads (`RULE-036`), and zero machine-specific
 //! path literals (`ADR-0002`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -95,7 +95,7 @@ pub const CANONICAL_DAEMONS: [(&str, &str); 7] = [
     ("ptyd", "owo-ptyd"),
     ("auth", "owo-authd"),
     ("buddy", "owo-buddyd"),
-    ("hw-broker", "owo-hw-broker"),
+    ("hw", "owo-hw-broker"),
     ("speak", "owo-speak"),
     ("macros", "owo-macros"),
 ];
@@ -1063,6 +1063,59 @@ pub fn open_artifact_externally(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to launch artifact opener: {e}"))
 }
 
+/// Stateful per-PID Darwin `proc_pid_rusage` (`RUSAGE_INFO_V4`) sampler for live daemon CPU%
+/// (delta between samples) and physical memory footprint (`mem_mb`). Fails closed (`0.0`, `0`)
+/// on `EPERM`, exited/invalid PIDs, or non-macOS hosts.
+#[derive(Debug, Default)]
+pub struct DaemonProcessSampler {
+    prev: HashMap<u32, (Instant, u64)>,
+    #[cfg(target_os = "macos")]
+    timebase: Option<(u32, u32)>,
+}
+
+impl DaemonProcessSampler {
+    /// Samples live `(cpu_pct, mem_mb)` for `pid` at wall-clock `now`.
+    /// First sample for a PID populates `mem_mb` and seeds CPU ticks (`cpu_pct = 0.0`); subsequent
+    /// samples compute real delta CPU%. Fails closed `(0.0, 0)` on `EPERM` or invalid/exited PIDs.
+    #[cfg(target_os = "macos")]
+    pub fn sample_pid(&mut self, pid: u32, now: Instant) -> (f32, u32) {
+        let Some(raw) = crate::fps_overlay::read_darwin_rusage_for_pid(pid) else {
+            self.prev.remove(&pid);
+            return (0.0, 0);
+        };
+        let total_ticks = raw.user_time.saturating_add(raw.system_time);
+        let mem_mb = u32::try_from(
+            ((raw.phys_footprint_bytes as f64) / (1024.0 * 1024.0)).round() as u64,
+        )
+        .unwrap_or(u32::MAX)
+        .max(u32::from(raw.phys_footprint_bytes > 0));
+
+        let cpu_pct = match self.prev.insert(pid, (now, total_ticks)) {
+            Some((prev_at, prev_ticks)) if now > prev_at => {
+                let wall_ns = now.saturating_duration_since(prev_at).as_nanos();
+                let delta_ticks = total_ticks.saturating_sub(prev_ticks);
+                let (numer, denom) = *self
+                    .timebase
+                    .get_or_insert_with(crate::fps_overlay::query_mach_timebase);
+                crate::fps_overlay::compute_cpu_pct_from_ticks(delta_ticks, wall_ns, numer, denom)
+            }
+            _ => 0.0,
+        };
+        (cpu_pct, mem_mb)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn sample_pid(&mut self, _pid: u32, _now: Instant) -> (f32, u32) {
+        self.prev.clear();
+        (0.0, 0)
+    }
+
+    /// Drops cached CPU-tick baselines for PIDs that are no longer online.
+    pub fn retain_pids(&mut self, active_pids: &HashSet<u32>) {
+        self.prev.retain(|pid, _| active_pids.contains(pid));
+    }
+}
+
 /// Maps an `owod` `service.health` (or `service.list`) JSON result onto the canonical OwO v2
 /// daemon rows, returning `(daemons, speak_online)`. Stopped services truthfully show `online: false`.
 #[must_use]
@@ -1070,18 +1123,37 @@ pub fn map_service_health_to_daemons(
     result: &Map<String, Value>,
     owod_online: bool,
 ) -> (Vec<DaemonHealthRow>, bool) {
-    let mut by_id: BTreeMap<String, (bool, f32, u32)> = BTreeMap::new();
+    map_service_health_to_daemons_with_sampler(result, owod_online, None, Instant::now())
+}
+
+/// Maps an `owod` `service.health` JSON result onto the canonical OwO v2 daemon rows, optionally
+/// sampling live per-daemon CPU% and `mem_mb` via [`DaemonProcessSampler`] using `hub_pid` and
+/// each service's `owner.pid` (failing closed to `0.0%` / `0 MB` on `EPERM` or invalid PIDs).
+#[must_use]
+pub fn map_service_health_to_daemons_with_sampler(
+    result: &Map<String, Value>,
+    owod_online: bool,
+    mut sampler: Option<&mut DaemonProcessSampler>,
+    now: Instant,
+) -> (Vec<DaemonHealthRow>, bool) {
+    let mut by_id: BTreeMap<String, (bool, f32, u32, Option<u32>)> = BTreeMap::new();
     if let Some(services) = result.get("services").and_then(Value::as_array) {
         for svc in services {
             let Some(obj) = svc.as_object() else {
                 continue;
             };
-            let Some(sid) = obj
+            let Some(raw_sid) = obj
                 .get("service_id")
                 .or_else(|| obj.get("id"))
                 .and_then(Value::as_str)
             else {
                 continue;
+            };
+            // `owo-hw-broker` registers as `service_id = "hw"`; keep `"hw-broker"` as a fallback alias.
+            let sid = if raw_sid == "hw-broker" {
+                "hw"
+            } else {
+                raw_sid
             };
             let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
             let cpu_pct = obj
@@ -1095,17 +1167,60 @@ pub fn map_service_health_to_daemons(
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0);
-            by_id.insert(sid.to_owned(), (online, cpu_pct, mem_mb));
+            let pid = obj
+                .get("owner")
+                .and_then(|o| o.get("pid"))
+                .or_else(|| obj.get("pid"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&p| p > 0);
+
+            let replace = raw_sid == sid
+                || by_id
+                    .get(sid)
+                    .is_none_or(|(prev_online, _, _, _)| !*prev_online && online);
+            if replace {
+                by_id.insert(sid.to_owned(), (online, cpu_pct, mem_mb, pid));
+            }
         }
     }
 
+    let hub_pid = result
+        .get("hub_pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p > 0);
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
     let mut rows = Vec::with_capacity(CANONICAL_DAEMONS.len());
     for (sid, display) in CANONICAL_DAEMONS {
-        let (online, cpu_pct, mem_mb) = if sid == "owod" {
-            by_id.get("owod").copied().unwrap_or((owod_online, 0.0, 0))
+        let (online, mut cpu_pct, mut mem_mb, pid) = if sid == "owod" {
+            by_id.get("owod").copied().map_or(
+                (owod_online, 0.0, 0, hub_pid),
+                |(on, c, m, p)| (on, c, m, p.or(hub_pid)),
+            )
         } else {
-            by_id.get(sid).copied().unwrap_or((false, 0.0, 0))
+            by_id.get(sid).copied().unwrap_or((false, 0.0, 0, None))
         };
+
+        if online {
+            if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
+                live_pids.insert(pid);
+                let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
+                if sampled_mem > 0 || sampled_cpu > 0.0 {
+                    if cpu_pct == 0.0 {
+                        cpu_pct = sampled_cpu;
+                    }
+                    if mem_mb == 0 {
+                        mem_mb = sampled_mem;
+                    }
+                }
+            }
+        } else {
+            cpu_pct = 0.0;
+            mem_mb = 0;
+        }
+
         rows.push(DaemonHealthRow {
             name: display.to_owned(),
             online,
@@ -1113,7 +1228,10 @@ pub fn map_service_health_to_daemons(
             mem_mb,
         });
     }
-    let speak_online = by_id.get("speak").is_some_and(|(on, _, _)| *on);
+    if let Some(proc_sampler) = sampler {
+        proc_sampler.retain_pids(&live_pids);
+    }
+    let speak_online = by_id.get("speak").is_some_and(|(on, _, _, _)| *on);
     (rows, speak_online)
 }
 
@@ -2139,5 +2257,109 @@ impl BinaryWatch {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod daemon_health_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_health_sampler_populates_live_pid_hw_alias_and_fails_closed_on_invalid_pids(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let my_pid = std::process::id();
+        let health_val = json!({
+            "hub_pid": my_pid,
+            "services": [
+                { "service_id": "ptyd", "online": true, "owner": { "pid": my_pid, "pidversion": 1 } },
+                { "service_id": "hw", "online": true, "owner": { "pid": 999_999_999u32, "pidversion": 1 } },
+                { "service_id": "auth", "online": false, "owner": { "pid": my_pid, "pidversion": 1 } }
+            ]
+        });
+        let health_map = health_val
+            .as_object()
+            .ok_or("expected JSON object for health snapshot")?;
+
+        let mut sampler = DaemonProcessSampler::default();
+        let t0 = Instant::now();
+        let (rows0, speak_on) =
+            map_service_health_to_daemons_with_sampler(health_map, true, Some(&mut sampler), t0);
+        assert!(!speak_on);
+
+        let owod = rows0
+            .iter()
+            .find(|r| r.name == "owod")
+            .ok_or("missing owod row")?;
+        assert!(owod.online);
+        let ptyd = rows0
+            .iter()
+            .find(|r| r.name == "owo-ptyd")
+            .ok_or("missing owo-ptyd row")?;
+        assert!(ptyd.online);
+        let hw = rows0
+            .iter()
+            .find(|r| r.name == "owo-hw-broker")
+            .ok_or("missing owo-hw-broker row")?;
+        assert!(hw.online, "service_id=\"hw\" must map to owo-hw-broker");
+        assert_eq!(hw.cpu_pct, 0.0, "invalid PID must fail closed to 0.0% CPU");
+        assert_eq!(hw.mem_mb, 0, "invalid PID must fail closed to 0 MB RAM");
+
+        let auth = rows0
+            .iter()
+            .find(|r| r.name == "owo-authd")
+            .ok_or("missing owo-authd row")?;
+        assert!(!auth.online);
+        assert_eq!(auth.cpu_pct, 0.0, "offline daemon must report 0.0% CPU");
+        assert_eq!(auth.mem_mb, 0, "offline daemon must report 0 MB RAM");
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                owod.mem_mb > 0,
+                "live hub_pid must sample non-zero physical RAM on macOS"
+            );
+            assert!(
+                ptyd.mem_mb > 0,
+                "live service owner.pid must sample non-zero physical RAM on macOS"
+            );
+            // Burn a tiny slice of CPU then sample again to exercise delta CPU%.
+            let mut acc: u64 = 0;
+            for i in 0..250_000u64 {
+                acc = acc.wrapping_add(i.wrapping_mul(31));
+            }
+            std::hint::black_box(acc);
+            let t1 = t0 + Duration::from_millis(20);
+            let (rows1, _) = map_service_health_to_daemons_with_sampler(
+                health_map,
+                true,
+                Some(&mut sampler),
+                t1,
+            );
+            let owod1 = rows1
+                .iter()
+                .find(|r| r.name == "owod")
+                .ok_or("missing owod row on second sample")?;
+            assert!(owod1.mem_mb > 0);
+            assert!(
+                owod1.cpu_pct.is_finite() && owod1.cpu_pct >= 0.0,
+                "delta cpu_pct must be finite and non-negative (got {})",
+                owod1.cpu_pct
+            );
+        }
+
+        // Legacy `service_id = "hw-broker"` alias still maps to `owo-hw-broker`.
+        let legacy_val = json!({
+            "services": [
+                { "service_id": "hw-broker", "online": true }
+            ]
+        });
+        let legacy_map = legacy_val.as_object().ok_or("expected legacy map")?;
+        let (legacy_rows, _) = map_service_health_to_daemons(legacy_map, true);
+        assert!(legacy_rows
+            .iter()
+            .any(|r| r.name == "owo-hw-broker" && r.online));
+
+        Ok(())
     }
 }

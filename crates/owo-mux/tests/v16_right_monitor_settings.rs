@@ -2381,3 +2381,494 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
     );
     Ok(())
 }
+
+#[test]
+fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    // 1. Live MonitorSnapshot::empty_live() renders ZERO monitor_pace_sec quads or texts.
+    let mut live_mw = MonitorWireState::new_live();
+    assert_eq!(live_mw.replay_summary().active_session, "—");
+    assert_ne!(live_mw.replay_summary().active_session, "mux-dev");
+
+    live_mw.set_live_pty_info(Some("live-shell-42".into()), Some(17));
+    assert_eq!(live_mw.replay_summary().active_session, "live-shell-42");
+
+    live_mw.on_cmd_m(false);
+    let mut mon_scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.mode,
+    );
+    let mut mon_hits = Vec::new();
+    live_mw.append_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &theme,
+        &mut mon_scene,
+        &mut mon_hits,
+    );
+    assert!(
+        !mon_scene.quads.iter().any(|q| q.id == "monitor_pace_sec"),
+        "live monitor without agent telemetry must emit zero monitor_pace_sec quads"
+    );
+    assert!(
+        !mon_scene
+            .texts
+            .iter()
+            .any(|t| t.id.starts_with("monitor_pace")),
+        "live monitor without agent telemetry must emit zero monitor_pace texts"
+    );
+
+    // 2. Wire Inspector scrolls cleanly beyond 6 rows via InjectEvent::Scroll and clamps at bounds.
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let _ = shell.monitor_wire_mut().on_cmd_m(true);
+    for idx in 1..=12u64 {
+        shell.monitor_wire_mut().record_wire_frame(
+            10_000 + idx,
+            "owo-mux",
+            "owod",
+            &format!("rpc.sample_{idx}"),
+            (idx * 10) as u32,
+            (idx * 32) as usize,
+            json!({ "idx": idx }),
+        );
+    }
+
+    let visible_wire_rows = |scene: &RenderScene| -> Vec<String> {
+        scene
+            .quads
+            .iter()
+            .filter(|q| q.id.starts_with("wire_row_"))
+            .map(|q| q.id.clone())
+            .collect()
+    };
+
+    let (scene0, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_050)?;
+    assert_eq!(
+        visible_wire_rows(&scene0),
+        vec![
+            "wire_row_12",
+            "wire_row_11",
+            "wire_row_10",
+            "wire_row_9",
+            "wire_row_8",
+            "wire_row_7",
+        ]
+    );
+
+    let scroll_down = |dy: f64| InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::Scroll {
+            x: 640.0,
+            y: 360.0,
+            dx: 0.0,
+            dy,
+        }],
+        extra: Map::new(),
+    };
+
+    let res = shell.inject_batch(&scroll_down(-3.0), &clock)?;
+    assert_eq!(res.dispatched[0].action, "scroll:wire_inspector=3");
+    assert_eq!(shell.monitor_wire().wire_scroll_offset(), 3);
+    let (scene1, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_060)?;
+    assert_eq!(
+        visible_wire_rows(&scene1),
+        vec![
+            "wire_row_9",
+            "wire_row_8",
+            "wire_row_7",
+            "wire_row_6",
+            "wire_row_5",
+            "wire_row_4",
+        ]
+    );
+
+    // Clamp at max bound (12 - 6 = 6).
+    let res_max = shell.inject_batch(&scroll_down(-24.0), &clock)?;
+    assert_eq!(res_max.dispatched[0].action, "scroll:wire_inspector=6");
+    assert_eq!(shell.monitor_wire().wire_scroll_offset(), 6);
+    let (scene2, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_070)?;
+    assert_eq!(
+        visible_wire_rows(&scene2),
+        vec![
+            "wire_row_6",
+            "wire_row_5",
+            "wire_row_4",
+            "wire_row_3",
+            "wire_row_2",
+            "wire_row_1",
+        ]
+    );
+
+    // Clamp back at 0 on scroll up.
+    let res_min = shell.inject_batch(&scroll_down(24.0), &clock)?;
+    assert_eq!(res_min.dispatched[0].action, "scroll:wire_inspector=0");
+    assert_eq!(shell.monitor_wire().wire_scroll_offset(), 0);
+    Ok(())
+}
+
+#[test]
+fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> TestResult {
+    use owo_ctl::{
+        read_frame, write_frame, Envelope, ErrorCode, ErrorObject, HelloResult, HelloSnapshot,
+        ThemePreset, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-144-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))?;
+    let sock_path = tmp_dir.join("owod.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+
+    let seen_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_methods);
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_clone = Arc::clone(&srv_stop);
+    let live_pid = std::process::id();
+
+    let delta_params_ref = json!({
+        "service_id": "ptyd",
+        "key": "ptyd.ready",
+        "removed": false,
+        "payload": { "online": true, "note": "ticket-144-real-byte-length-check-payload" }
+    });
+    let expected_delta_bytes = serde_json::to_vec(&delta_params_ref)?.len();
+    let event_params_ref = json!({
+        "topic": "config.changed",
+        "payload": { "origin": "external-cli", "config_rev": 19, "detail": "ticket-144-real-event-bytes" }
+    });
+    let expected_event_bytes = serde_json::to_vec(&event_params_ref)?.len();
+
+    let srv_handle = std::thread::spawn(move || -> Result<(), String> {
+        let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
+        conn.set_read_timeout(Some(Duration::from_millis(40)))
+            .map_err(|e| e.to_string())?;
+
+        // Handshake
+        let hello_env = read_frame(&mut conn, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        if let Envelope::Req { id, .. } = hello_env {
+            let hello_res = HelloResult {
+                protocol: PROTOCOL_NAME.to_owned(),
+                negotiated_protocol_version: PROTOCOL_VERSION,
+                server_protocol_version: PROTOCOL_VERSION,
+                server_min_protocol_version: PROTOCOL_VERSION,
+                protocol_compat: None,
+                daemon_version: "2.0.0".to_owned(),
+                session_id: "ses_0123456789abcdef".to_owned(),
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                ping_interval_ms: 15_000,
+                idle_timeout_ms: 60_000,
+                capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                snapshot: HelloSnapshot {
+                    config_rev: 19,
+                    theme_preset: Some(ThemePreset::OwoBrass),
+                },
+                features: Vec::new(),
+                client_id: Some("owo-mux-144".to_owned()),
+                hub_epoch: Some(1),
+            };
+            let res_map = match serde_json::to_value(&hello_res) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            write_frame(
+                &mut conn,
+                &Envelope::ResOk {
+                    id,
+                    result: res_map,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let mut sent_notifies = false;
+        while !srv_stop_clone.load(Ordering::Acquire) {
+            let env = match read_frame(&mut conn, MAX_FRAME_BYTES) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if let Envelope::Req { id, method, params } = env {
+                if let Ok(mut log) = seen_srv.lock() {
+                    log.push(method.clone());
+                }
+                if method == "service.call"
+                    && params.get("action").and_then(Value::as_str) == Some("box_status")
+                {
+                    let _ = write_frame(
+                        &mut conn,
+                        &Envelope::ResErr {
+                            id,
+                            error: ErrorObject::new(
+                                ErrorCode::Unavailable,
+                                "simulated box_status unavailable",
+                            ),
+                        },
+                        MAX_FRAME_BYTES,
+                    );
+                    continue;
+                }
+                let result: Map<String, Value> = match method.as_str() {
+                    "service.health" => match json!({
+                        "service": "owod",
+                        "hub_pid": live_pid,
+                        "services": [
+                            { "service_id": "ptyd", "online": true, "owner": { "pid": live_pid, "pidversion": 1 } },
+                            { "service_id": "hw", "online": true, "owner": { "pid": 999_999_999u32, "pidversion": 1 } }
+                        ]
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "config.get" => match json!({
+                        "config_rev": 19,
+                        "config": { "display.mode": "boring" }
+                    }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "log.subscribe" => match json!({ "subscribed": true, "hub_epoch": 1 }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    "log.unsubscribe" => match json!({ "unsubscribed": true, "hub_epoch": 1 }) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    },
+                    _ => Map::new(),
+                };
+                let _ = write_frame(&mut conn, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES);
+
+                if method == "service.health" && !sent_notifies {
+                    sent_notifies = true;
+                    if let Value::Object(dp) = delta_params_ref.clone() {
+                        let _ = write_frame(
+                            &mut conn,
+                            &Envelope::Notify {
+                                method: "state.delta".into(),
+                                seq: Some(1),
+                                ts_ms: None,
+                                params: dp,
+                            },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                    if let Value::Object(ep) = event_params_ref.clone() {
+                        let _ = write_frame(
+                            &mut conn,
+                            &Envelope::Notify {
+                                method: "event.emit".into(),
+                                seq: Some(2),
+                                ts_ms: None,
+                                params: ep,
+                            },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let target = MetalOffscreenTarget::new()?;
+    let runtime = Arc::new(Mutex::new(MuxRuntime::new_live(
+        ManualClock::new(2_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp_dir.clone()),
+    )?));
+    let rt_loop = Arc::clone(&runtime);
+    let sock_loop = sock_path.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_loop = Arc::clone(&shutdown);
+    let loop_handle = std::thread::spawn(move || {
+        let _ = run_owod_mux_loop(&sock_loop, rt_loop, shutdown_loop);
+    });
+
+    // Wait for service.health, state.delta, event.emit -> config.get, and ResErr service.call.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(guard) = runtime.lock() {
+            let frames = guard.shell().monitor_wire().wire_frames();
+            let has_health = frames.iter().any(|f| f.method == "service.health");
+            let has_cfg = frames.iter().any(|f| f.method == "config.get");
+            let has_call = frames.iter().any(|f| f.method == "service.call");
+            let has_delta = frames.iter().any(|f| f.method == "state.delta");
+            let has_event = frames.iter().any(|f| f.method == "config.changed");
+            if has_health && has_cfg && has_call && has_delta && has_event {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !ready {
+        let recorded: Vec<String> = runtime
+            .lock()
+            .map(|g| {
+                g.shell()
+                    .monitor_wire()
+                    .wire_frames()
+                    .iter()
+                    .map(|f| f.method.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let seen = seen_methods
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        return Err(format!(
+            "expected real RPC frames and notifies; recorded={recorded:?}, seen={seen:?}"
+        )
+        .into());
+    }
+
+    // 1. While MonitorOverlay is Closed -> Monitor, ZERO `log.subscribe` requests were sent!
+    {
+        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    {
+        let methods = seen_methods.lock().map_err(|_| "seen lock poisoned")?;
+        assert!(
+            !methods.iter().any(|m| m == "log.subscribe"),
+            "log.subscribe must NOT be sent while MonitorOverlay is Closed or Monitor (got {methods:?})"
+        );
+    }
+
+    // 2. Verify real RPC WireFrames + zero hardcoded 24/18 us or 128/96 B notify stubs + live daemon RAM/hw.
+    {
+        let guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let frames = guard.shell().monitor_wire().wire_frames();
+        for method in ["service.health", "config.get", "service.call"] {
+            let frame = frames
+                .iter()
+                .find(|f| f.method == method)
+                .ok_or_else(|| format!("missing WireFrame for RPC method {method}"))?;
+            assert!(
+                frame.bytes > 0,
+                "RPC WireFrame for {method} must record real byte length > 0"
+            );
+        }
+        let delta_frame = frames
+            .iter()
+            .find(|f| f.method == "state.delta")
+            .ok_or("missing state.delta WireFrame")?;
+        assert_eq!(
+            delta_frame.latency_us, 0,
+            "one-way state.delta must record 0 us instead of hardcoded 24 us"
+        );
+        assert_eq!(
+            delta_frame.bytes, expected_delta_bytes,
+            "state.delta must record real serialized byte length instead of hardcoded 128 B"
+        );
+        let event_frame = frames
+            .iter()
+            .find(|f| f.method == "config.changed")
+            .ok_or("missing config.changed event WireFrame")?;
+        assert_eq!(
+            event_frame.latency_us, 0,
+            "one-way event.emit must record 0 us instead of hardcoded 18 us"
+        );
+        assert_eq!(
+            event_frame.bytes, expected_event_bytes,
+            "event.emit must record real serialized byte length instead of hardcoded 96 B"
+        );
+
+        let daemons = &guard.shell().monitor_wire().snapshot().daemons;
+        let owod = daemons
+            .iter()
+            .find(|d| d.name == "owod")
+            .ok_or("missing owod daemon row")?;
+        let ptyd = daemons
+            .iter()
+            .find(|d| d.name == "owo-ptyd")
+            .ok_or("missing owo-ptyd daemon row")?;
+        let hw = daemons
+            .iter()
+            .find(|d| d.name == "owo-hw-broker")
+            .ok_or("missing owo-hw-broker daemon row")?;
+        assert!(owod.online && ptyd.online);
+        assert!(hw.online, "service_id=\"hw\" must show owo-hw-broker online");
+        assert_eq!(hw.cpu_pct, 0.0);
+        assert_eq!(hw.mem_mb, 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(owod.mem_mb > 0, "live hub_pid must populate owod mem_mb > 0");
+            assert!(ptyd.mem_mb > 0, "live ptyd owner.pid must populate mem_mb > 0");
+        }
+    }
+
+    // 3. Enter WireInspector -> sends `log.subscribe`.
+    {
+        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(true);
+    }
+    let sub_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_subscribe = false;
+    while Instant::now() < sub_deadline {
+        if let Ok(methods) = seen_methods.lock() {
+            if methods.iter().any(|m| m == "log.subscribe") {
+                saw_subscribe = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_subscribe,
+        "entering MonitorOverlay::WireInspector must send log.subscribe"
+    );
+
+    // 4. Close WireInspector -> sends `log.unsubscribe`.
+    {
+        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        guard.shell_mut().monitor_wire_mut().close();
+    }
+    let unsub_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_unsubscribe = false;
+    while Instant::now() < unsub_deadline {
+        if let Ok(methods) = seen_methods.lock() {
+            if methods.iter().any(|m| m == "log.unsubscribe") {
+                saw_unsubscribe = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_unsubscribe,
+        "closing MonitorOverlay::WireInspector must send log.unsubscribe"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    srv_stop.store(true, Ordering::Release);
+    let _ = loop_handle.join();
+    let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}

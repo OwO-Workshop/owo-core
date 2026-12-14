@@ -40,9 +40,10 @@ use crate::headless::{
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
-    map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, open_artifact_externally, sample_cpu_cores, sample_memory,
-    sample_volumes, LiveDataPoller, LiveDataProbes, LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
+    map_ptyd_sessions, map_service_health_to_daemons_with_sampler, map_speak_dictations,
+    merge_artifacts, merge_auth_providers, open_artifact_externally, sample_cpu_cores,
+    sample_memory, sample_volumes, DaemonProcessSampler, LiveDataPoller, LiveDataProbes,
+    LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -62,7 +63,7 @@ use crate::slot_canvas::{
 };
 use crate::terminal_pane::{TerminalError, Vt100Screen};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
-use crate::DisplayMode;
+use crate::{DisplayMode, MonitorOverlay};
 
 /// Canonical `owod` service identifier for `OwO Mux`.
 pub const MUX_SERVICE_ID: &str = "mux";
@@ -1655,6 +1656,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
+    daemon_sampler: DaemonProcessSampler,
     live_poller: Option<LiveDataPoller>,
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
@@ -1777,6 +1779,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             minigame_active: false,
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
+            daemon_sampler: DaemonProcessSampler::default(),
             live_poller: None,
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
@@ -2666,7 +2669,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         health_map: &Map<String, Value>,
         owod_online: bool,
     ) -> (bool, bool, bool) {
-        let (daemons, speak_online) = map_service_health_to_daemons(health_map, owod_online);
+        let (daemons, speak_online) = map_service_health_to_daemons_with_sampler(
+            health_map,
+            owod_online,
+            Some(&mut self.daemon_sampler),
+            Instant::now(),
+        );
         let auth_online = daemons.iter().any(|d| d.name == "owo-authd" && d.online);
         let ptyd_online = daemons.iter().any(|d| d.name == "owo-ptyd" && d.online);
         let is_live = self.shell.is_live_workspace();
@@ -3664,6 +3672,7 @@ enum PendingMuxReq {
     ComponentList,
     ServiceDiscover,
     LogSubscribe,
+    LogUnsubscribe,
     ServiceHealth,
     AuthList,
     AuthSwitch,
@@ -3685,6 +3694,37 @@ enum PendingMuxReq {
     PtySessionResize,
     PtySessionClose,
     PluginLaunch,
+}
+
+struct InFlightMuxReq {
+    kind: PendingMuxReq,
+    method: String,
+    dst: String,
+    sent_at: Instant,
+    req_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireLogSubAction {
+    None,
+    Subscribe,
+    Unsubscribe,
+}
+
+#[must_use]
+const fn next_wire_log_sub_action(
+    wire_inspector_open: bool,
+    subscribed: bool,
+    in_flight: bool,
+) -> WireLogSubAction {
+    if in_flight {
+        return WireLogSubAction::None;
+    }
+    match (wire_inspector_open, subscribed) {
+        (true, false) => WireLogSubAction::Subscribe,
+        (false, true) => WireLogSubAction::Unsubscribe,
+        _ => WireLogSubAction::None,
+    }
 }
 
 fn connect_config_client(
@@ -3978,7 +4018,7 @@ impl ConfigSyncState {
 fn send_req<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     method: &str,
     params: Map<String, Value>,
@@ -3986,22 +4026,40 @@ fn send_req<W: io::Write>(
 ) -> Result<(), CtlError> {
     let id = *next_req_id;
     *next_req_id = next_req_id.saturating_add(2);
-    pending.insert(id, kind);
-    write_frame(
-        stream,
-        &Envelope::Req {
-            id,
+    let dst = if method == "service.call" {
+        params
+            .get("service_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("owod")
+            .to_owned()
+    } else {
+        "owod".to_owned()
+    };
+    let env = Envelope::Req {
+        id,
+        method: method.to_owned(),
+        params,
+    };
+    let req_bytes = serde_json::to_vec(&env).map_or(0, |buf| buf.len());
+    write_frame(stream, &env, max_frame_bytes)?;
+    pending.insert(
+        id,
+        InFlightMuxReq {
+            kind,
             method: method.to_owned(),
-            params,
+            dst,
+            sent_at: Instant::now(),
+            req_bytes,
         },
-        max_frame_bytes,
-    )
+    );
+    Ok(())
 }
 
 fn send_config_get<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
 ) -> Result<(), CtlError> {
     send_req(
@@ -4018,7 +4076,7 @@ fn send_config_get<W: io::Write>(
 fn request_buddy_shm<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     shm_pending: &mut bool,
 ) -> Result<(), CtlError> {
@@ -4069,7 +4127,7 @@ struct PtyCreateSpec<'a> {
 fn request_pty_session_create<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     spec: PtyCreateSpec<'_>,
 ) -> Result<(), CtlError> {
@@ -4132,7 +4190,7 @@ fn request_pty_session_create<W: io::Write>(
 fn request_plugin_launch<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     service_id: &str,
     action: Option<&str>,
@@ -4165,7 +4223,7 @@ fn request_plugin_launch<W: io::Write>(
 fn request_service_call_empty<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     service_id: &str,
     action: &str,
@@ -4248,7 +4306,7 @@ pub fn encode_auth_shell_action(action: &AuthShellAction) -> (&'static str, Map<
 fn request_auth_shell_action<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     action: &AuthShellAction,
 ) -> Result<(), CtlError> {
@@ -4311,7 +4369,7 @@ fn parse_pending_handoff_from_authd(
 fn request_pty_stream_open<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     ui_session_id: &str,
     pty_session_id: &str,
@@ -4350,7 +4408,7 @@ fn request_pty_stream_open<W: io::Write>(
 fn request_pty_session_resize<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     session_id: &str,
     cols: u16,
@@ -4380,7 +4438,7 @@ fn request_pty_session_resize<W: io::Write>(
 fn request_pty_session_close<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
-    pending: &mut HashMap<u64, PendingMuxReq>,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     session_id: &str,
 ) -> Result<(), CtlError> {
@@ -4635,7 +4693,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         &mut queued_notifies,
     )?;
 
-    let mut pending: HashMap<u64, PendingMuxReq> = HashMap::new();
+    let mut pending: HashMap<u64, InFlightMuxReq> = HashMap::new();
+    let mut log_subscribed = false;
+    let mut log_sub_pending = false;
+    let mut log_sub_retry_after: Option<Instant> = None;
     let mut shm_pending = false;
     let mut shm_stream_id: Option<u32> = None;
     let mut shm_retry_after: Option<Instant> = None;
@@ -4653,19 +4714,6 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut speak_online = false;
     let mut speak_pending = false;
     let mut last_speak_at: Option<Instant> = None;
-
-    // Best-effort live `log.subscribe` so `metric.*` spans & control-plane logs stream into Wire Inspector.
-    if let Err(err) = send_req(
-        &mut stream,
-        &mut next_req_id,
-        &mut pending,
-        max_frame_bytes,
-        "log.subscribe",
-        Map::new(),
-        PendingMuxReq::LogSubscribe,
-    ) {
-        eprintln!("owo-mux log.subscribe send warning: {err}");
-    }
 
     for (method, params) in queued_notifies {
         if method == "hub.draining" {
@@ -4734,6 +4782,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             actions,
             auth_actions,
             force_owod_refresh,
+            wire_inspector_open,
             display_snapshot,
             workspace_snapshot,
         ) = {
@@ -4761,6 +4810,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let actions = guard.shell_mut().take_pty_actions();
             let auth_actions = guard.shell_mut().take_auth_actions();
             let force_owod_refresh = guard.take_owod_refresh_requested();
+            let wire_inspector_open =
+                guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector;
             let display_snapshot = guard.persisted_display_state();
             let workspace_ready = !is_live_ws || !ptyd_seen || pty_list_checked;
             let workspace_snapshot = workspace_ready.then(|| guard.persisted_workspace_state());
@@ -4779,6 +4830,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 actions,
                 auth_actions,
                 force_owod_refresh,
+                wire_inspector_open,
                 display_snapshot,
                 workspace_snapshot,
             )
@@ -4787,6 +4839,40 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let now_cfg = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
         config_sync.flush_if_due(socket_path, now_cfg, false);
+
+        // Lazy `log.subscribe` / `log.unsubscribe` gated strictly on Wire Inspector visibility.
+        if !wire_inspector_open {
+            log_sub_retry_after = None;
+        }
+        let log_sub_retry_ready = log_sub_retry_after.is_none_or(|t| now_cfg >= t);
+        let log_sub_req = match next_wire_log_sub_action(
+            wire_inspector_open,
+            log_subscribed,
+            log_sub_pending,
+        ) {
+            WireLogSubAction::Subscribe if log_sub_retry_ready => {
+                Some(("log.subscribe", PendingMuxReq::LogSubscribe))
+            }
+            WireLogSubAction::Unsubscribe => {
+                Some(("log.unsubscribe", PendingMuxReq::LogUnsubscribe))
+            }
+            _ => None,
+        };
+        if let Some((method, kind)) = log_sub_req {
+            if send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                method,
+                Map::new(),
+                kind,
+            )
+            .is_ok()
+            {
+                log_sub_pending = true;
+            }
+        }
 
         if force_owod_refresh {
             last_health_at = None;
@@ -5257,14 +5343,15 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                     if let Ok(mut guard) = runtime.lock() {
                         let ts = guard.clock.now_ms();
+                        let wire_bytes = serde_json::to_vec(&params).map_or(0, |buf| buf.len());
                         guard.apply_state_delta(svc_id, key, removed, payload);
                         guard.shell_mut().monitor_wire_mut().record_wire_frame(
                             ts,
                             svc_id.unwrap_or("owod"),
                             "owo-mux",
                             "state.delta",
-                            24,
-                            128,
+                            0,
+                            wire_bytes,
                             json!({ "service_id": svc_id, "key": key, "removed": removed }),
                         );
                     }
@@ -5282,14 +5369,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             false
                         } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
                             let ts = guard.clock.now_ms();
+                            let event_payload = Value::Object(p.clone());
+                            let wire_bytes = serde_json::to_vec(&params).map_or_else(
+                                |_| serde_json::to_vec(&event_payload).map_or(0, |buf| buf.len()),
+                                |buf| buf.len(),
+                            );
                             guard.shell_mut().monitor_wire_mut().record_wire_frame(
                                 ts,
                                 "owod",
                                 "owo-mux",
                                 topic,
-                                18,
-                                96,
-                                Value::Object(p.clone()),
+                                0,
+                                wire_bytes,
+                                event_payload,
                             );
                             guard.apply_event(topic, p)
                         } else {
@@ -5350,323 +5442,379 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     )?;
                 }
             }
-            Envelope::ResOk { id, result } => match pending.remove(&id) {
-                Some(PendingMuxReq::ConfigGet) => {
-                    let rev = result.get("config_rev").and_then(Value::as_u64);
-                    if let Some(Value::Object(cfg_map)) = result.get("config") {
-                        if let Ok(mut guard) = runtime.lock() {
-                            let _ = guard.apply_config_map_with_rev(cfg_map, rev);
-                            config_sync.on_remote_config_applied(
-                                cfg_map,
-                                guard.persisted_display_state(),
-                                guard.persisted_workspace_state(),
-                            );
-                        }
-                    }
-                }
-                Some(PendingMuxReq::ConfigSchema) => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        let _ = guard.apply_config_schema(&result);
-                    }
-                }
-                Some(PendingMuxReq::ComponentList) => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        let _ = guard.apply_component_list(&result);
-                    }
-                }
-                Some(PendingMuxReq::ServiceDiscover) => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        let _ = guard.apply_service_discover(&result);
-                    }
-                }
-                Some(PendingMuxReq::PtyBoxStatus) => {
-                    box_status_checked = true;
-                    box_status_pending = false;
-                    if let Ok(mut guard) = runtime.lock() {
-                        let _ = guard.apply_ptyd_boxes(&result);
-                    }
-                }
-                Some(PendingMuxReq::PluginLaunch) => {
-                    let _ = send_req(
-                        &mut stream,
-                        &mut next_req_id,
-                        &mut pending,
-                        max_frame_bytes,
-                        "service.component.list",
-                        Map::new(),
-                        PendingMuxReq::ComponentList,
+            Envelope::ResOk { id, result } => {
+                let Some(entry) = pending.remove(&id) else {
+                    continue;
+                };
+                let latency_us =
+                    u32::try_from(entry.sent_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+                let payload_val = Value::Object(result.clone());
+                let resp_bytes = serde_json::to_vec(&payload_val).map_or(0, |buf| buf.len());
+                if let Ok(mut guard) = runtime.lock() {
+                    let ts = guard.clock.now_ms();
+                    guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                        ts,
+                        "owo-mux",
+                        &entry.dst,
+                        &entry.method,
+                        latency_us,
+                        entry.req_bytes.saturating_add(resp_bytes),
+                        payload_val,
                     );
                 }
-                Some(
-                    PendingMuxReq::LogSubscribe
-                    | PendingMuxReq::PtySessionResize
-                    | PendingMuxReq::PtySessionClose,
-                ) => {}
-                Some(PendingMuxReq::ServiceHealth) => {
-                    health_pending = false;
-                    if let Ok(mut guard) = runtime.lock() {
-                        let (auth_on, speak_on, ptyd_on) =
-                            guard.apply_service_health(&result, true);
-                        auth_online = auth_on;
-                        speak_online = speak_on;
-                        if ptyd_on {
-                            ptyd_seen = true;
+                match entry.kind {
+                    PendingMuxReq::ConfigGet => {
+                        let rev = result.get("config_rev").and_then(Value::as_u64);
+                        if let Some(Value::Object(cfg_map)) = result.get("config") {
+                            if let Ok(mut guard) = runtime.lock() {
+                                let _ = guard.apply_config_map_with_rev(cfg_map, rev);
+                                config_sync.on_remote_config_applied(
+                                    cfg_map,
+                                    guard.persisted_display_state(),
+                                    guard.persisted_workspace_state(),
+                                );
+                            }
                         }
                     }
-                }
-                Some(PendingMuxReq::AuthList) => {
-                    auth_pending = false;
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_auth_list(&result);
-                    }
-                }
-                Some(PendingMuxReq::AuthSwitch) => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_auth_switch_result(&result);
-                    }
-                    if !auth_pending
-                        && request_service_call_empty(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "auth",
-                            "list",
-                            PendingMuxReq::AuthList,
-                        )
-                        .is_ok()
-                    {
-                        auth_pending = true;
-                        last_auth_at = Some(Instant::now());
-                    }
-                }
-                Some(PendingMuxReq::AuthSwitchConfirm) => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_auth_switch_confirm_result(&result);
-                    }
-                    if !auth_pending
-                        && request_service_call_empty(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "auth",
-                            "list",
-                            PendingMuxReq::AuthList,
-                        )
-                        .is_ok()
-                    {
-                        auth_pending = true;
-                        last_auth_at = Some(Instant::now());
-                    }
-                }
-                Some(
-                    PendingMuxReq::AuthLogin | PendingMuxReq::AuthLogout | PendingMuxReq::AuthProbe,
-                ) => {
-                    if !auth_pending
-                        && request_service_call_empty(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "auth",
-                            "list",
-                            PendingMuxReq::AuthList,
-                        )
-                        .is_ok()
-                    {
-                        auth_pending = true;
-                        last_auth_at = Some(Instant::now());
-                    }
-                }
-                Some(PendingMuxReq::SpeakDictationList) => {
-                    speak_pending = false;
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_speak_dictations(&result);
-                    }
-                }
-                Some(PendingMuxReq::PtySessionList) => {
-                    let first_list = !pty_list_checked;
-                    pty_list_checked = true;
-                    pty_list_pending = false;
-                    pty_bootstrap_pending = false;
-                    let attach_active = if let Ok(mut guard) = runtime.lock() {
-                        let had_live = guard.apply_live_ptyd_sessions(&result);
-                        if first_list {
-                            config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
+                    PendingMuxReq::ConfigSchema => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_config_schema(&result);
                         }
-                        if had_live && !guard.shell().terminal().is_attached() {
-                            Some(guard.shell().left_rail().active_session_id().to_owned())
+                    }
+                    PendingMuxReq::ComponentList => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_component_list(&result);
+                        }
+                    }
+                    PendingMuxReq::ServiceDiscover => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_service_discover(&result);
+                        }
+                    }
+                    PendingMuxReq::PtyBoxStatus => {
+                        box_status_checked = true;
+                        box_status_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_ptyd_boxes(&result);
+                        }
+                    }
+                    PendingMuxReq::PluginLaunch => {
+                        let _ = send_req(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "service.component.list",
+                            Map::new(),
+                            PendingMuxReq::ComponentList,
+                        );
+                    }
+                    PendingMuxReq::LogSubscribe => {
+                        log_sub_pending = false;
+                        log_subscribed = true;
+                        log_sub_retry_after = None;
+                    }
+                    PendingMuxReq::LogUnsubscribe => {
+                        log_sub_pending = false;
+                        log_subscribed = false;
+                        log_sub_retry_after = None;
+                    }
+                    PendingMuxReq::PtySessionResize | PendingMuxReq::PtySessionClose => {}
+                    PendingMuxReq::ServiceHealth => {
+                        health_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            let (auth_on, speak_on, ptyd_on) =
+                                guard.apply_service_health(&result, true);
+                            auth_online = auth_on;
+                            speak_online = speak_on;
+                            if ptyd_on {
+                                ptyd_seen = true;
+                            }
+                        }
+                    }
+                    PendingMuxReq::AuthList => {
+                        auth_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_auth_list(&result);
+                        }
+                    }
+                    PendingMuxReq::AuthSwitch => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_auth_switch_result(&result);
+                        }
+                        if !auth_pending
+                            && request_service_call_empty(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                "auth",
+                                "list",
+                                PendingMuxReq::AuthList,
+                            )
+                            .is_ok()
+                        {
+                            auth_pending = true;
+                            last_auth_at = Some(Instant::now());
+                        }
+                    }
+                    PendingMuxReq::AuthSwitchConfirm => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_auth_switch_confirm_result(&result);
+                        }
+                        if !auth_pending
+                            && request_service_call_empty(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                "auth",
+                                "list",
+                                PendingMuxReq::AuthList,
+                            )
+                            .is_ok()
+                        {
+                            auth_pending = true;
+                            last_auth_at = Some(Instant::now());
+                        }
+                    }
+                    PendingMuxReq::AuthLogin
+                    | PendingMuxReq::AuthLogout
+                    | PendingMuxReq::AuthProbe => {
+                        if !auth_pending
+                            && request_service_call_empty(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                "auth",
+                                "list",
+                                PendingMuxReq::AuthList,
+                            )
+                            .is_ok()
+                        {
+                            auth_pending = true;
+                            last_auth_at = Some(Instant::now());
+                        }
+                    }
+                    PendingMuxReq::SpeakDictationList => {
+                        speak_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_speak_dictations(&result);
+                        }
+                    }
+                    PendingMuxReq::PtySessionList => {
+                        let first_list = !pty_list_checked;
+                        pty_list_checked = true;
+                        pty_list_pending = false;
+                        pty_bootstrap_pending = false;
+                        let attach_active = if let Ok(mut guard) = runtime.lock() {
+                            let had_live = guard.apply_live_ptyd_sessions(&result);
+                            if first_list {
+                                config_sync
+                                    .arm_workspace_baseline(guard.persisted_workspace_state());
+                            }
+                            if had_live && !guard.shell().terminal().is_attached() {
+                                Some(guard.shell().left_rail().active_session_id().to_owned())
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(sid) = attach_active {
-                        if request_pty_stream_open(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            &sid,
-                            &sid,
-                        )
-                        .is_ok()
-                        {
-                            pty_bootstrap_pending = true;
+                        };
+                        if let Some(sid) = attach_active {
+                            if request_pty_stream_open(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                &sid,
+                                &sid,
+                            )
+                            .is_ok()
+                            {
+                                pty_bootstrap_pending = true;
+                            }
                         }
                     }
-                }
-                Some(PendingMuxReq::StreamOpenBuddyShm) => {
-                    shm_pending = false;
-                    let transport = result.get("transport").and_then(Value::as_str);
-                    let stream_id = result
-                        .get("stream_id")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok());
-                    let mut attached = false;
-                    if transport == Some("shm") {
-                        if let Some(sid) = stream_id {
-                            let mut tag = [0u8; 4];
-                            if let Ok((n, fd)) =
-                                recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)
-                            {
-                                if n == 4 && u32::from_be_bytes(tag) == sid {
-                                    if let Ok(mut guard) = runtime.lock() {
-                                        attached = guard.attach_shm_fd(&fd).is_ok();
+                    PendingMuxReq::StreamOpenBuddyShm => {
+                        shm_pending = false;
+                        let transport = result.get("transport").and_then(Value::as_str);
+                        let stream_id = result
+                            .get("stream_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        let mut attached = false;
+                        if transport == Some("shm") {
+                            if let Some(sid) = stream_id {
+                                let mut tag = [0u8; 4];
+                                if let Ok((n, fd)) =
+                                    recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)
+                                {
+                                    if n == 4 && u32::from_be_bytes(tag) == sid {
+                                        if let Ok(mut guard) = runtime.lock() {
+                                            attached = guard.attach_shm_fd(&fd).is_ok();
+                                        }
                                     }
                                 }
                             }
                         }
+                        shm_stream_id = if attached { stream_id } else { None };
+                        shm_retry_after = if attached {
+                            None
+                        } else {
+                            Some(Instant::now() + Duration::from_millis(500))
+                        };
                     }
-                    shm_stream_id = if attached { stream_id } else { None };
-                    shm_retry_after = if attached {
-                        None
-                    } else {
-                        Some(Instant::now() + Duration::from_millis(500))
-                    };
-                }
-                Some(PendingMuxReq::PtySessionCreate { ui_session_id }) => {
-                    let created_id = result
-                        .get("session")
-                        .and_then(|s| s.get("session_id"))
-                        .or_else(|| result.get("session_id"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    if let Some(sid) = created_id {
-                        if request_pty_stream_open(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            &ui_session_id,
-                            &sid,
-                        )
-                        .is_err()
-                        {
+                    PendingMuxReq::PtySessionCreate { ui_session_id } => {
+                        let created_id = result
+                            .get("session")
+                            .and_then(|s| s.get("session_id"))
+                            .or_else(|| result.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        if let Some(sid) = created_id {
+                            if request_pty_stream_open(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                &ui_session_id,
+                                &sid,
+                            )
+                            .is_err()
+                            {
+                                pty_bootstrap_pending = false;
+                                pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                        } else {
                             pty_bootstrap_pending = false;
                             pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
                         }
-                    } else {
-                        pty_bootstrap_pending = false;
-                        pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
                     }
-                }
-                Some(PendingMuxReq::PtyStreamOpen {
-                    ui_session_id,
-                    pty_session_id,
-                }) => {
-                    pty_bootstrap_pending = false;
-                    let transport = result.get("transport").and_then(Value::as_str);
-                    let stream_id = result
-                        .get("stream_id")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok());
-                    let mut attached = false;
-                    if transport == Some("fd") {
-                        if let Some(sid) = stream_id {
-                            let mut tag = [0u8; 4];
-                            if let Ok((n, fd)) =
-                                recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Socket)
-                            {
-                                if n == 4 && u32::from_be_bytes(tag) == sid {
-                                    let unix_stream = UnixStream::from(fd);
-                                    if let Ok(mut guard) = runtime.lock() {
-                                        attached = guard
-                                            .attach_live_pty_for_session(
-                                                &ui_session_id,
-                                                pty_session_id,
-                                                unix_stream,
-                                            )
-                                            .is_ok();
+                    PendingMuxReq::PtyStreamOpen {
+                        ui_session_id,
+                        pty_session_id,
+                    } => {
+                        pty_bootstrap_pending = false;
+                        let transport = result.get("transport").and_then(Value::as_str);
+                        let stream_id = result
+                            .get("stream_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        let mut attached = false;
+                        if transport == Some("fd") {
+                            if let Some(sid) = stream_id {
+                                let mut tag = [0u8; 4];
+                                if let Ok((n, fd)) = recv_stream_fd(
+                                    stream.as_raw_fd(),
+                                    &mut tag,
+                                    StreamFdKind::Socket,
+                                ) {
+                                    if n == 4 && u32::from_be_bytes(tag) == sid {
+                                        let unix_stream = UnixStream::from(fd);
+                                        if let Ok(mut guard) = runtime.lock() {
+                                            attached = guard
+                                                .attach_live_pty_for_session(
+                                                    &ui_session_id,
+                                                    pty_session_id,
+                                                    unix_stream,
+                                                )
+                                                .is_ok();
+                                        }
                                     }
                                 }
                             }
                         }
+                        pty_retry_after = if attached {
+                            None
+                        } else {
+                            Some(Instant::now() + Duration::from_secs(1))
+                        };
                     }
-                    pty_retry_after = if attached {
-                        None
-                    } else {
-                        Some(Instant::now() + Duration::from_secs(1))
-                    };
                 }
-                None => {}
-            },
-            Envelope::ResErr { id, .. } => match pending.remove(&id) {
-                Some(PendingMuxReq::StreamOpenBuddyShm) => {
-                    shm_pending = false;
-                    shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
+            }
+            Envelope::ResErr { id, error } => {
+                let Some(entry) = pending.remove(&id) else {
+                    continue;
+                };
+                let latency_us =
+                    u32::try_from(entry.sent_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+                let err_payload = json!({ "error": error });
+                let err_bytes = serde_json::to_vec(&err_payload).map_or(0, |buf| buf.len());
+                if let Ok(mut guard) = runtime.lock() {
+                    let ts = guard.clock.now_ms();
+                    guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                        ts,
+                        "owo-mux",
+                        &entry.dst,
+                        &entry.method,
+                        latency_us,
+                        entry.req_bytes.saturating_add(err_bytes),
+                        err_payload,
+                    );
                 }
-                Some(PendingMuxReq::ServiceHealth) => {
-                    health_pending = false;
-                }
-                Some(PendingMuxReq::AuthList) => {
-                    auth_pending = false;
-                }
-                Some(
+                match entry.kind {
+                    PendingMuxReq::LogSubscribe => {
+                        log_sub_pending = false;
+                        log_sub_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    PendingMuxReq::LogUnsubscribe => {
+                        log_sub_pending = false;
+                        log_subscribed = false;
+                        log_sub_retry_after = None;
+                    }
+                    PendingMuxReq::StreamOpenBuddyShm => {
+                        shm_pending = false;
+                        shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                    PendingMuxReq::ServiceHealth => {
+                        health_pending = false;
+                    }
+                    PendingMuxReq::AuthList => {
+                        auth_pending = false;
+                    }
                     PendingMuxReq::AuthSwitch
                     | PendingMuxReq::AuthSwitchConfirm
                     | PendingMuxReq::AuthLogin
                     | PendingMuxReq::AuthLogout
-                    | PendingMuxReq::AuthProbe,
-                ) => {
-                    if !auth_pending
-                        && request_service_call_empty(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "auth",
-                            "list",
-                            PendingMuxReq::AuthList,
-                        )
-                        .is_ok()
-                    {
-                        auth_pending = true;
-                        last_auth_at = Some(Instant::now());
+                    | PendingMuxReq::AuthProbe => {
+                        if !auth_pending
+                            && request_service_call_empty(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                "auth",
+                                "list",
+                                PendingMuxReq::AuthList,
+                            )
+                            .is_ok()
+                        {
+                            auth_pending = true;
+                            last_auth_at = Some(Instant::now());
+                        }
                     }
+                    PendingMuxReq::SpeakDictationList => {
+                        speak_pending = false;
+                    }
+                    PendingMuxReq::PtySessionList => {
+                        pty_list_checked = true;
+                        pty_list_pending = false;
+                        pty_bootstrap_pending = false;
+                    }
+                    PendingMuxReq::PtyBoxStatus => {
+                        box_status_checked = true;
+                        box_status_pending = false;
+                    }
+                    PendingMuxReq::PtySessionCreate { .. }
+                    | PendingMuxReq::PtyStreamOpen { .. } => {
+                        pty_bootstrap_pending = false;
+                        pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    _ => {}
                 }
-                Some(PendingMuxReq::SpeakDictationList) => {
-                    speak_pending = false;
-                }
-                Some(PendingMuxReq::PtySessionList) => {
-                    pty_list_checked = true;
-                    pty_list_pending = false;
-                    pty_bootstrap_pending = false;
-                }
-                Some(PendingMuxReq::PtyBoxStatus) => {
-                    box_status_checked = true;
-                    box_status_pending = false;
-                }
-                Some(
-                    PendingMuxReq::PtySessionCreate { .. } | PendingMuxReq::PtyStreamOpen { .. },
-                ) => {
-                    pty_bootstrap_pending = false;
-                    pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
