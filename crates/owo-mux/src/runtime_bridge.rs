@@ -3838,6 +3838,37 @@ fn diff_persisted_entries(
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DisplayStartupOverrides {
+    mode: bool,
+    palette: bool,
+    biome: bool,
+}
+
+impl DisplayStartupOverrides {
+    fn from_pre_startup(display: &PersistedDisplayState) -> Self {
+        Self {
+            mode: display.mode == DisplayMode::Fun.as_str(),
+            palette: display.palette != DEFAULT_BORING_PALETTE,
+            biome: display.biome != DEFAULT_FUN_BIOME,
+        }
+    }
+
+    fn filter_startup_cfg(self, cfg_map: &Map<String, Value>) -> Map<String, Value> {
+        let mut filtered = cfg_map.clone();
+        if self.mode {
+            filtered.remove("display.mode");
+        }
+        if self.palette {
+            filtered.remove("display.palette");
+        }
+        if self.biome {
+            filtered.remove("display.biome");
+        }
+        filtered
+    }
+}
+
 struct ConfigSyncState {
     origin_client_id: String,
     last_display: Option<PersistedDisplayState>,
@@ -3867,6 +3898,38 @@ impl ConfigSyncState {
 
     fn arm_display_baseline(&mut self, display: PersistedDisplayState) {
         self.last_display = Some(display);
+    }
+
+    fn arm_display_baseline_and_seed(
+        &mut self,
+        display: PersistedDisplayState,
+        startup_cfg: Option<&Map<String, Value>>,
+        overrides: DisplayStartupOverrides,
+        now: Instant,
+    ) {
+        if let Some(cfg_map) = startup_cfg {
+            let seeds = [
+                ("display.mode", display.mode.as_str(), overrides.mode),
+                (
+                    "display.palette",
+                    display.palette.as_str(),
+                    overrides.palette,
+                ),
+                ("display.biome", display.biome.as_str(), overrides.biome),
+            ];
+            for (key, value, overridden) in seeds {
+                let stored = cfg_map.get(key).and_then(Value::as_str);
+                if stored.is_none() || (overridden && stored != Some(value)) {
+                    self.pending_entries
+                        .insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+            if !self.pending_entries.is_empty() {
+                self.first_dirty_at.get_or_insert(now);
+                self.last_dirty_at = Some(now);
+            }
+        }
+        self.arm_display_baseline(display);
     }
 
     fn arm_workspace_baseline(&mut self, ws: PersistedMuxWorkspace) {
@@ -4662,10 +4725,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         if let Some(ref disc_map) = startup_discover {
             let _ = guard.apply_service_discover(disc_map);
         }
+        let startup_overrides =
+            DisplayStartupOverrides::from_pre_startup(&guard.persisted_display_state());
         if let Some(ref cfg_map) = startup_cfg {
-            let _ = guard.apply_config_map_with_rev(cfg_map, startup_cfg_rev)?;
+            let effective_cfg = startup_overrides.filter_startup_cfg(cfg_map);
+            let _ = guard.apply_config_map_with_rev(&effective_cfg, startup_cfg_rev)?;
         }
-        config_sync.arm_display_baseline(guard.persisted_display_state());
+        config_sync.arm_display_baseline_and_seed(
+            guard.persisted_display_state(),
+            startup_cfg.as_ref(),
+            startup_overrides,
+            Instant::now(),
+        );
         if !guard.shell().is_live_workspace() || !ptyd_seen {
             config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
         }
@@ -6227,6 +6298,142 @@ mod tests {
             sync.pending_entries.get("display.reduce_motion"),
             Some(&json!(true))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn config_sync_startup_seeding_respects_missing_and_overrides(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = Instant::now();
+        let fun_display = PersistedDisplayState {
+            mode: "fun".into(),
+            palette: DEFAULT_BORING_PALETTE.into(),
+            biome: DEFAULT_FUN_BIOME.into(),
+            audio: false,
+            reduce_motion: false,
+        };
+
+        // 1. Empty startup config seeds mode, palette, and biome.
+        let mut sync = ConfigSyncState::new();
+        let empty = Map::new();
+        sync.arm_display_baseline_and_seed(
+            fun_display.clone(),
+            Some(&empty),
+            DisplayStartupOverrides::from_pre_startup(&fun_display),
+            t0,
+        );
+        assert_eq!(sync.pending_entries.get("display.mode"), Some(&json!("fun")));
+        assert_eq!(
+            sync.pending_entries.get("display.biome"),
+            Some(&json!(DEFAULT_FUN_BIOME))
+        );
+        assert_eq!(
+            sync.pending_entries.get("display.palette"),
+            Some(&json!(DEFAULT_BORING_PALETTE))
+        );
+        assert_eq!(sync.first_dirty_at, Some(t0));
+        assert_eq!(sync.last_dirty_at, Some(t0));
+
+        // 2. Complete matching startup config queues nothing.
+        let mut sync_clean = ConfigSyncState::new();
+        let full_cfg = json!({
+            "display.mode": "fun",
+            "display.biome": DEFAULT_FUN_BIOME,
+            "display.palette": DEFAULT_BORING_PALETTE,
+        });
+        sync_clean.arm_display_baseline_and_seed(
+            fun_display.clone(),
+            full_cfg.as_object(),
+            DisplayStartupOverrides::default(),
+            t0,
+        );
+        assert!(sync_clean.pending_entries.is_empty());
+
+        // 3. Explicit --fun override over stored boring queues only display.mode.
+        let mut sync_override = ConfigSyncState::new();
+        let stored_boring = json!({
+            "display.mode": "boring",
+            "display.biome": "sakura-shrine",
+            "display.palette": "nord-clean",
+        });
+        let stored_map = stored_boring.as_object().ok_or("stored_boring obj")?;
+        let overrides = DisplayStartupOverrides::from_pre_startup(&fun_display);
+        let filtered = overrides.filter_startup_cfg(stored_map);
+        assert!(!filtered.contains_key("display.mode"));
+        assert_eq!(filtered.get("display.biome"), Some(&json!("sakura-shrine")));
+        assert_eq!(filtered.get("display.palette"), Some(&json!("nord-clean")));
+        let restored_with_fun = PersistedDisplayState {
+            mode: "fun".into(),
+            palette: "nord-clean".into(),
+            biome: "sakura-shrine".into(),
+            audio: false,
+            reduce_motion: false,
+        };
+        sync_override.arm_display_baseline_and_seed(
+            restored_with_fun,
+            Some(stored_map),
+            overrides,
+            t0,
+        );
+        assert_eq!(sync_override.pending_entries.len(), 1);
+        assert_eq!(
+            sync_override.pending_entries.get("display.mode"),
+            Some(&json!("fun"))
+        );
+
+        // 4. Buddy-less fallback (no explicit override) never clobbers persisted fun mode.
+        let mut sync_no_buddy = ConfigSyncState::new();
+        let boring_fallback = PersistedDisplayState {
+            mode: "boring".into(),
+            palette: DEFAULT_BORING_PALETTE.into(),
+            biome: DEFAULT_FUN_BIOME.into(),
+            audio: false,
+            reduce_motion: false,
+        };
+        sync_no_buddy.arm_display_baseline_and_seed(
+            boring_fallback,
+            full_cfg.as_object(),
+            DisplayStartupOverrides::default(),
+            t0,
+        );
+        assert!(sync_no_buddy.pending_entries.is_empty());
+
+        // 5. Partial startup config seeds only missing keys.
+        let mut sync_partial = ConfigSyncState::new();
+        let partial = json!({ "display.palette": "nord-clean" });
+        let partial_display = PersistedDisplayState {
+            mode: "boring".into(),
+            palette: "nord-clean".into(),
+            biome: DEFAULT_FUN_BIOME.into(),
+            audio: false,
+            reduce_motion: false,
+        };
+        sync_partial.arm_display_baseline_and_seed(
+            partial_display,
+            partial.as_object(),
+            DisplayStartupOverrides::default(),
+            t0,
+        );
+        assert_eq!(sync_partial.pending_entries.len(), 2);
+        assert_eq!(
+            sync_partial.pending_entries.get("display.mode"),
+            Some(&json!("boring"))
+        );
+        assert_eq!(
+            sync_partial.pending_entries.get("display.biome"),
+            Some(&json!(DEFAULT_FUN_BIOME))
+        );
+        assert!(!sync_partial.pending_entries.contains_key("display.palette"));
+
+        // 6. Missing startup config object queues nothing.
+        let mut sync_none = ConfigSyncState::new();
+        sync_none.arm_display_baseline_and_seed(
+            fun_display,
+            None,
+            DisplayStartupOverrides::default(),
+            t0,
+        );
+        assert!(sync_none.pending_entries.is_empty());
         Ok(())
     }
 

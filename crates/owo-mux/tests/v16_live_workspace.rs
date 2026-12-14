@@ -4264,3 +4264,293 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
 
     Ok(())
 }
+
+#[test]
+fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use owo_ctl::{
+        read_frame, ClientIdentity, ConfigSetEntry, CtlClient, Envelope, EventSubscribeParams,
+        HelloParams, PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+        MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+    use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
+    use owo_mux::DisplayMode;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    let tmp = make_temp_dir("owo-197-seed")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let open_client =
+        |instance: &str| -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+            let mut c = CtlClient::connect_with_policy(
+                &sock_path,
+                Duration::from_secs(3),
+                &PeerAuthPolicy::default(),
+            )?;
+            let _ = c.handshake(&HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: MIN_PROTOCOL_VERSION,
+                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Client,
+                client: ClientIdentity {
+                    service_id: None,
+                    version: "2.0.0".into(),
+                    pid: std::process::id().max(1),
+                    instance_id: instance.to_owned(),
+                },
+                capabilities: vec!["config.get".into(), "config.set".into(), "events".into()],
+                features: vec![FEATURE_SCM_RIGHTS.into()],
+                required_features: Vec::new(),
+            })?;
+            Ok(c)
+        };
+
+    // Companion subscriber (e.g. OwO Speak) listening for `config.changed` before mux boots.
+    let mut companion = open_client("owo-speak-197-listener")?;
+    let sub_params = EventSubscribeParams {
+        topics: vec!["config.changed".to_owned()],
+        hub_epoch: None,
+        since_seq: None,
+        extra: Map::new(),
+    };
+    let sub_map = match serde_json::to_value(&sub_params)? {
+        Value::Object(m) => m,
+        _ => return Err("serialize events.subscribe params failed".into()),
+    };
+    let _ = companion.call("events.subscribe", sub_map)?;
+    let mut companion_stream = companion.into_inner();
+    companion_stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+
+    let mut inspector = open_client("owo-197-inspector")?;
+    let initial_cfg_res = inspector.call("config.get", Map::new())?;
+    let initial_cfg = initial_cfg_res
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or("missing config object")?;
+    assert!(
+        initial_cfg.is_empty(),
+        "fresh owod config_kv must start empty"
+    );
+
+    // 1. Boot Mux #1 with `--fun` (`display.mode = "fun"`) against an empty owod config_kv.
+    let mut rt1_raw = MuxRuntime::new_live(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let mut fun_cfg = Map::new();
+    fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
+    let _ = rt1_raw.apply_config_map(&fun_cfg)?;
+    assert_eq!(rt1_raw.display_mode(), DisplayMode::Fun);
+
+    let rt1 = Arc::new(Mutex::new(rt1_raw));
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let loop1 = {
+        let sock = sock_path.clone();
+        let rt = Arc::clone(&rt1);
+        let stop = Arc::clone(&stop1);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
+    };
+
+    let seed_deadline = Instant::now() + Duration::from_secs(3);
+    let mut seeded = false;
+    while Instant::now() < seed_deadline {
+        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
+            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
+                if cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
+                    && cfg.get("display.biome").and_then(Value::as_str) == Some(DEFAULT_FUN_BIOME)
+                    && cfg.get("display.palette").and_then(Value::as_str)
+                        == Some(DEFAULT_BORING_PALETTE)
+                {
+                    seeded = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        seeded,
+        "owo-mux --fun startup against empty owod config_kv must seed display.mode, display.biome, and display.palette"
+    );
+
+    // Companion app must receive `config.changed` broadcast immediately on startup.
+    let mut saw_config_changed = false;
+    let notify_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < notify_deadline {
+        match read_frame(&mut companion_stream, MAX_FRAME_BYTES) {
+            Ok(Envelope::Notify { method, params, .. })
+                if matches!(method.as_str(), "event.emit" | "events.emit")
+                    && params.get("topic").and_then(Value::as_str) == Some("config.changed") =>
+            {
+                saw_config_changed = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(
+        saw_config_changed,
+        "companion subscriber must receive config.changed after mux seeds display.* keys"
+    );
+
+    stop1.store(true, Ordering::Release);
+    let loop1_res = loop1.join().map_err(|_| "loop1 panicked")?;
+    assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
+
+    // 2. Explicit `--fun` overrides stored `display.mode = "boring"` while preserving persisted palette/biome.
+    let persisted_biome = if cfg!(feature = "embedded-fun-assets") {
+        "sakura-shrine"
+    } else {
+        DEFAULT_FUN_BIOME
+    };
+    let _ = write_owod_global_config(
+        &sock_path,
+        "owo-197-setup",
+        vec![
+            ConfigSetEntry {
+                key: "display.mode".into(),
+                value: json!("boring"),
+                extra: Map::new(),
+            },
+            ConfigSetEntry {
+                key: "display.palette".into(),
+                value: json!("nord-clean"),
+                extra: Map::new(),
+            },
+            ConfigSetEntry {
+                key: "display.biome".into(),
+                value: json!(persisted_biome),
+                extra: Map::new(),
+            },
+        ],
+    )?;
+
+    let mut rt2_raw = MuxRuntime::new_live(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = rt2_raw.apply_config_map(&fun_cfg)?;
+    let rt2 = Arc::new(Mutex::new(rt2_raw));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let loop2 = {
+        let sock = sock_path.clone();
+        let rt = Arc::clone(&rt2);
+        let stop = Arc::clone(&stop2);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
+    };
+
+    let override_deadline = Instant::now() + Duration::from_secs(3);
+    let mut override_persisted = false;
+    while Instant::now() < override_deadline {
+        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
+            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
+                if cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
+                    && cfg.get("display.palette").and_then(Value::as_str) == Some("nord-clean")
+                    && cfg.get("display.biome").and_then(Value::as_str) == Some(persisted_biome)
+                {
+                    override_persisted = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        override_persisted,
+        "explicit --fun startup must override stored boring display.mode without clobbering persisted biome/palette"
+    );
+    {
+        let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
+        assert_eq!(guard.display_mode(), DisplayMode::Fun);
+        assert_eq!(guard.shell().boring_palette_id(), "nord-clean");
+        assert_eq!(guard.shell().fun_biome_id(), persisted_biome);
+    }
+
+    stop2.store(true, Ordering::Release);
+    let loop2_res = loop2.join().map_err(|_| "loop2 panicked")?;
+    assert!(loop2_res.is_ok(), "Mux #2 loop failed: {loop2_res:?}");
+
+    // 3. Normal restart without `--fun` restores persisted Fun/palette/biome with zero redundant writes (#118).
+    let rev_before_restart = inspector
+        .call("config.get", Map::new())?
+        .get("config_rev")
+        .and_then(Value::as_u64)
+        .ok_or("missing config_rev")?;
+
+    let rt3 = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop3 = Arc::new(AtomicBool::new(false));
+    let loop3 = {
+        let sock = sock_path.clone();
+        let rt = Arc::clone(&rt3);
+        let stop = Arc::clone(&stop3);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
+    };
+
+    let restore_deadline = Instant::now() + Duration::from_secs(3);
+    let mut restored = false;
+    while Instant::now() < restore_deadline {
+        if let Ok(guard) = rt3.lock() {
+            if guard.display_mode() == DisplayMode::Fun
+                && guard.shell().boring_palette_id() == "nord-clean"
+                && guard.shell().fun_biome_id() == persisted_biome
+            {
+                restored = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        restored,
+        "normal restart without --fun must restore persisted Fun mode, palette, and biome"
+    );
+    // Allow > CONFIG_WRITE_DEBOUNCE (120ms) to prove zero redundant config.set writes occur.
+    thread::sleep(Duration::from_millis(200));
+    let rev_after_restart = inspector
+        .call("config.get", Map::new())?
+        .get("config_rev")
+        .and_then(Value::as_u64)
+        .ok_or("missing config_rev after restart")?;
+    assert_eq!(
+        rev_before_restart, rev_after_restart,
+        "normal restart with matching display.* config must not emit redundant config.set writes"
+    );
+
+    stop3.store(true, Ordering::Release);
+    let loop3_res = loop3.join().map_err(|_| "loop3 panicked")?;
+    assert!(loop3_res.is_ok(), "Mux #3 loop failed: {loop3_res:?}");
+
+    drop(companion_stream);
+    drop(inspector);
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
