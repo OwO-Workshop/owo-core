@@ -1118,7 +1118,7 @@ pub fn append_biome_frame_texture(
             }
         }
         "sakura-shrine" => {
-            let mut y = inner.y + 32.0;
+            let mut y = inner.y + 20.0;
             let mut yi = 0usize;
             while y < inner.bottom() {
                 scene.push_quad(
@@ -1133,10 +1133,10 @@ pub fn append_biome_frame_texture(
                     )
                     .with_z_layer(z_layer),
                 );
-                y += 32.0;
+                y += 20.0;
                 yi += 1;
             }
-            let mut x = inner.x + 32.0;
+            let mut x = inner.x + 20.0;
             let mut xi = 0usize;
             while x < inner.right() {
                 scene.push_quad(
@@ -1151,7 +1151,7 @@ pub fn append_biome_frame_texture(
                     )
                     .with_z_layer(z_layer),
                 );
-                x += 32.0;
+                x += 20.0;
                 xi += 1;
             }
         }
@@ -1345,17 +1345,17 @@ pub fn append_primary_frame_ornaments(
             push_kelp(
                 scene,
                 "orn_kelp_left",
-                left.x - 10.0,
-                left.bottom() - 82.0,
-                false,
+                (left.x - 10.0, left.bottom() - 82.0, false),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_coral_cluster(
                 scene,
                 "orn_coral_left",
-                left.right() - 58.0,
-                left.bottom() - 34.0,
-                true,
+                (left.right() - 58.0, left.bottom() - 34.0, true),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_sonar_beacon(
@@ -1370,18 +1370,18 @@ pub fn append_primary_frame_ornaments(
             push_coral_cluster(
                 scene,
                 "orn_coral_main",
-                main.x + 10.0,
-                main.bottom() - 34.0,
-                false,
+                (main.x + 10.0, main.bottom() - 34.0, false),
+                now_ms,
+                reduce_motion,
                 z,
             );
             if let Some(rp) = right {
                 push_kelp(
                     scene,
                     "orn_kelp_right",
-                    rp.right() - 18.0,
-                    rp.bottom() - 82.0,
-                    true,
+                    (rp.right() - 18.0, rp.bottom() - 82.0, true),
+                    now_ms,
+                    reduce_motion,
                     z,
                 );
             }
@@ -1500,9 +1500,9 @@ pub fn append_primary_frame_ornaments(
             push_forest_roots(
                 scene,
                 "orn_roots_left",
-                left.x - 4.0,
-                left.y + 56.0,
-                false,
+                (left.x - 4.0, left.y + 56.0, false),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_mushroom_cluster(
@@ -1525,9 +1525,9 @@ pub fn append_primary_frame_ornaments(
                 push_forest_roots(
                     scene,
                     "orn_roots_right",
-                    rp.right() - 14.0,
-                    rp.bottom() - 122.0,
-                    true,
+                    (rp.right() - 14.0, rp.bottom() - 122.0, true),
+                    now_ms,
+                    reduce_motion,
                     z,
                 );
             }
@@ -1752,25 +1752,25 @@ pub fn append_modal_ornaments(
             push_kelp(
                 scene,
                 "morn_kelp_bl",
-                m.x - 10.0,
-                m.bottom() - 82.0,
-                false,
+                (m.x - 10.0, m.bottom() - 82.0, false),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_kelp(
                 scene,
                 "morn_kelp_br",
-                m.right() - 18.0,
-                m.bottom() - 82.0,
-                true,
+                (m.right() - 18.0, m.bottom() - 82.0, true),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_coral_cluster(
                 scene,
                 "morn_coral_bl",
-                m.x + 10.0,
-                m.bottom() - 34.0,
-                false,
+                (m.x + 10.0, m.bottom() - 34.0, false),
+                now_ms,
+                reduce_motion,
                 z,
             );
             push_sonar_beacon(
@@ -1861,13 +1861,20 @@ pub fn append_modal_ornaments(
                 reduce_motion,
                 z,
             );
-            push_forest_roots(scene, "morn_roots_l", m.x - 4.0, m.y + 56.0, false, z);
+            push_forest_roots(
+                scene,
+                "morn_roots_l",
+                (m.x - 4.0, m.y + 56.0, false),
+                now_ms,
+                reduce_motion,
+                z,
+            );
             push_forest_roots(
                 scene,
                 "morn_roots_r",
-                m.right() - 14.0,
-                m.bottom() - 122.0,
-                true,
+                (m.right() - 14.0, m.bottom() - 122.0, true),
+                now_ms,
+                reduce_motion,
                 z,
             );
         }
@@ -2327,11 +2334,25 @@ fn push_keycap_charms(
     }
 }
 
-fn push_kelp(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
+fn push_kelp(
+    scene: &mut RenderScene,
+    id: &str,
+    pos: (f64, f64, bool),
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let (x, y, flip_x) = pos;
+    let phase = seeded_step_phase(now_ms, scene.anim_seed, id, 2_400, 4, reduce_motion);
+    let sway_x = if reduce_motion {
+        0.0
+    } else {
+        (phase * std::f64::consts::TAU).sin() * 1.5
+    };
     scene.push_sprite(
         SceneSprite::new(
             id,
-            Rect::new(x, y, 28.0, 84.0),
+            Rect::new(x + sway_x, y, 28.0, 84.0),
             16,
             48,
             Arc::clone(kelp_sprite()),
@@ -2341,7 +2362,30 @@ fn push_kelp(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z:
     );
 }
 
-fn push_coral_cluster(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
+fn push_coral_cluster(
+    scene: &mut RenderScene,
+    id: &str,
+    pos: (f64, f64, bool),
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let (x, y, flip_x) = pos;
+    let phase = seeded_step_phase(now_ms, scene.anim_seed, id, 2_200, 6, reduce_motion);
+    let wave = 0.5 + 0.5 * (phase * std::f64::consts::TAU).sin();
+    let pulse = (22.0 + wave * 42.0).round() as u8;
+    scene.push_glow(SceneGlow::new(
+        format!("{id}_glow"),
+        x + 24.0,
+        y + 18.0,
+        24.0,
+        [
+            rgba(0xfb, 0x71, 0x85, pulse),
+            rgba(0xf4, 0x3f, 0x5e, pulse / 2),
+            rgba(0xf4, 0x3f, 0x5e, 0),
+        ],
+        z,
+    ));
     scene.push_sprite(
         SceneSprite::new(
             id,
@@ -2631,7 +2675,30 @@ fn push_mushroom_cluster(
     );
 }
 
-fn push_forest_roots(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip_x: bool, z: u8) {
+fn push_forest_roots(
+    scene: &mut RenderScene,
+    id: &str,
+    pos: (f64, f64, bool),
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let (x, y, flip_x) = pos;
+    let phase = seeded_step_phase(now_ms, scene.anim_seed, id, 2_600, 6, reduce_motion);
+    let wave = 0.5 + 0.5 * (phase * std::f64::consts::TAU).sin();
+    let pulse = (18.0 + wave * 38.0).round() as u8;
+    scene.push_glow(SceneGlow::new(
+        format!("{id}_glow"),
+        x + 9.0,
+        y + 42.0,
+        18.0,
+        [
+            rgba(0xa3, 0xe6, 0x35, pulse),
+            rgba(0x4a, 0xde, 0x80, pulse / 2),
+            rgba(0x4a, 0xde, 0x80, 0),
+        ],
+        z,
+    ));
     scene.push_sprite(
         SceneSprite::new(
             id,
@@ -3787,7 +3854,7 @@ fn build_habitat_ground_sprite(biome_id: &str) -> Arc<Vec<u8>> {
     c.into_arc()
 }
 
-fn habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<Vec<u8>>) {
+pub fn habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<Vec<u8>>) {
     type PropTable = [((Arc<Vec<u8>>, Arc<Vec<u8>>), (Arc<Vec<u8>>, Arc<Vec<u8>>)); 10];
     static PROPS: OnceLock<PropTable> = OnceLock::new();
     let table = PROPS.get_or_init(|| {
@@ -3897,10 +3964,31 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             r.rect(5, 18, 6, 2, rgb(0x78, 0x35, 0x0f));
         }
         "cozy-studio" => {
-            // Left: Brass Desk Lamp.
+            // Left: Brass Desk Lamp (warm shade pulse on alt).
             l.rect(5, 3, 7, 3, rgb(0xd9, 0x77, 0x06));
             l.rect(4, 6, 9, 2, rgb(0xf5, 0x9e, 0x0b));
-            l.rect(5, 8, 7, 2, rgb(0xfe, 0xf3, 0xc7));
+            l.rect(
+                5,
+                8,
+                7,
+                2,
+                if alt {
+                    rgb(0xff, 0xfb, 0xeb)
+                } else {
+                    rgb(0xfe, 0xf3, 0xc7)
+                },
+            );
+            l.rect(
+                7,
+                8,
+                3,
+                1,
+                if alt {
+                    rgb(0xff, 0xff, 0xff)
+                } else {
+                    rgb(0xfd, 0xe6, 0x8a)
+                },
+            );
             l.rect(4, 5, 2, 12, rgb(0xb4, 0x53, 0x09));
             l.rect(3, 17, 8, 3, rgb(0x92, 0x40, 0x0e));
             l.rect(4, 17, 6, 1, rgb(0xfb, 0xbf, 0x24));
@@ -3915,34 +4003,61 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             r.rect(10, 14, 4, 6, rgb(0xc2, 0x41, 0x0c));
         }
         "deep-ocean" => {
-            // Left: Swaying Kelp.
+            // Left: Swaying Kelp (1px frond sway on alt).
+            let sway = if alt { 1 } else { 0 };
             l.rect(4, 3, 2, 17, rgb(0x0d, 0x94, 0x88));
-            l.rect(2, 5, 2, 3, rgb(0x2d, 0xd4, 0xbf));
-            l.rect(6, 8, 2, 3, rgb(0x14, 0xb8, 0xa6));
+            l.rect(2 + sway, 5, 2, 3, rgb(0x2d, 0xd4, 0xbf));
+            l.rect(6 + sway, 8, 2, 3, rgb(0x14, 0xb8, 0xa6));
             l.rect(2, 12, 2, 3, rgb(0x2d, 0xd4, 0xbf));
             l.rect(10, 6, 2, 14, rgb(0x11, 0x5e, 0x59));
-            l.rect(8, 9, 2, 3, rgb(0x14, 0xb8, 0xa6));
-            l.rect(12, 13, 2, 3, rgb(0x2d, 0xd4, 0xbf));
-            // Right: Glowing Coral Anemone.
+            l.rect(8 - sway, 9, 2, 3, rgb(0x14, 0xb8, 0xa6));
+            l.rect(12 - sway, 13, 2, 3, rgb(0x2d, 0xd4, 0xbf));
+            // Right: Glowing Coral Anemone (bioluminescent tip pulse on alt).
+            let tip = if alt {
+                rgb(0xff, 0xff, 0xff)
+            } else {
+                rgb(0xff, 0xe4, 0xe6)
+            };
             r.rect(4, 15, 8, 5, rgb(0xbe, 0x18, 0x5d));
             r.rect(3, 8, 2, 7, rgb(0xfb, 0x71, 0x85));
             r.rect(6, 6, 2, 9, rgb(0xf4, 0x3f, 0x5e));
             r.rect(9, 7, 2, 8, rgb(0xfb, 0x71, 0x85));
             r.rect(12, 9, 2, 6, rgb(0xfd, 0xa4, 0xaf));
-            r.rect(3, 7, 2, 1, rgb(0xff, 0xe4, 0xe6));
-            r.rect(6, 5, 2, 1, rgb(0xff, 0xe4, 0xe6));
-            r.rect(9, 6, 2, 1, rgb(0xff, 0xe4, 0xe6));
+            r.rect(3, if alt { 6 } else { 7 }, 2, 1, tip);
+            r.rect(6, 5, 2, 1, tip);
+            r.rect(9, if alt { 5 } else { 6 }, 2, 1, tip);
         }
         "sakura-shrine" => {
-            // Left: Paper Lantern.
+            // Left: Paper Lantern (warm candle flicker on alt).
             l.rect(5, 2, 6, 2, rgb(0x3f, 0x3f, 0x46));
             l.rect(4, 4, 8, 8, rgb(0xfb, 0x71, 0x85));
-            l.rect(5, 5, 6, 6, rgb(0xfe, 0xf0, 0x8a));
+            l.rect(
+                5,
+                5,
+                6,
+                6,
+                if alt {
+                    rgb(0xff, 0xfb, 0xeb)
+                } else {
+                    rgb(0xfe, 0xf0, 0x8a)
+                },
+            );
+            l.rect(
+                7,
+                if alt { 6 } else { 5 },
+                2,
+                3,
+                if alt {
+                    rgb(0xff, 0xff, 0xff)
+                } else {
+                    rgb(0xfd, 0xe0, 0x47)
+                },
+            );
             l.rect(4, 7, 8, 1, rgb(0xbe, 0x12, 0x3c));
             l.rect(5, 12, 6, 2, rgb(0x3f, 0x3f, 0x46));
             l.rect(7, 14, 2, 4, rgb(0x71, 0x71, 0x7a));
             l.rect(4, 18, 8, 2, rgb(0x52, 0x52, 0x5b));
-            // Right: Blooming Bonsai.
+            // Right: Blooming Bonsai (drifting blossom petal glint on alt).
             r.rect(3, 4, 6, 4, rgb(0xf4, 0x72, 0xb6));
             r.rect(8, 3, 6, 4, rgb(0xf9, 0xa8, 0xd4));
             r.rect(5, 6, 6, 3, rgb(0xfb, 0xcf, 0xe8));
@@ -3950,42 +4065,124 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             r.rect(5, 11, 3, 2, rgb(0x78, 0x35, 0x0f));
             r.rect(4, 15, 8, 5, rgb(0x44, 0x40, 0x3c));
             r.rect(3, 15, 10, 1, rgb(0x78, 0x71, 0x6c));
+            r.rect(
+                if alt { 11 } else { 10 },
+                if alt { 11 } else { 9 },
+                2,
+                1,
+                rgb(0xfd, 0xf2, 0xf8),
+            );
         }
         "cyber-arcade" => {
-            // Left: Mini Arcade Cabinet.
+            // Left: Mini Arcade Cabinet (CRT pixel & LED blink on alt).
             l.rect(3, 2, 10, 18, rgb(0x31, 0x2e, 0x81));
-            l.rect(4, 3, 8, 2, rgb(0xe8, 0x79, 0xf9));
+            l.rect(
+                4,
+                3,
+                8,
+                2,
+                if alt {
+                    rgb(0xf0, 0xab, 0xfc)
+                } else {
+                    rgb(0xe8, 0x79, 0xf9)
+                },
+            );
             l.rect(4, 6, 8, 6, rgb(0x0f, 0x17, 0x2a));
-            l.rect(5, 7, 3, 2, rgb(0x22, 0xd3, 0xee));
-            l.rect(9, 9, 2, 2, rgb(0xfa, 0xcc, 0x15));
+            l.rect(if alt { 6 } else { 5 }, 7, 3, 2, rgb(0x22, 0xd3, 0xee));
+            l.rect(if alt { 8 } else { 9 }, 9, 2, 2, rgb(0xfa, 0xcc, 0x15));
             l.rect(3, 13, 10, 2, rgb(0x4f, 0x46, 0xe5));
-            l.rect(5, 13, 1, 1, rgb(0xf4, 0x3f, 0x5e));
-            l.rect(8, 13, 2, 1, rgb(0x4a, 0xde, 0x80));
+            l.rect(
+                5,
+                13,
+                1,
+                1,
+                if alt {
+                    rgb(0x4a, 0xde, 0x80)
+                } else {
+                    rgb(0xf4, 0x3f, 0x5e)
+                },
+            );
+            l.rect(
+                8,
+                13,
+                2,
+                1,
+                if alt {
+                    rgb(0xf4, 0x3f, 0x5e)
+                } else {
+                    rgb(0x4a, 0xde, 0x80)
+                },
+            );
             l.rect(5, 16, 6, 2, rgb(0x1e, 0x1b, 0x4b));
-            // Right: Coin Dispenser.
+            // Right: Coin Dispenser (marquee pulse & coin glint on alt).
             r.rect(4, 5, 8, 15, rgb(0x4c, 0x1d, 0x95));
-            r.rect(5, 6, 6, 3, rgb(0x22, 0xd3, 0xee));
+            r.rect(
+                5,
+                6,
+                6,
+                3,
+                if alt {
+                    rgb(0xe8, 0x79, 0xf9)
+                } else {
+                    rgb(0x22, 0xd3, 0xee)
+                },
+            );
             r.rect(6, 7, 4, 1, rgb(0x0f, 0x17, 0x2a));
             r.rect(6, 11, 4, 3, rgb(0x1e, 0x1b, 0x4b));
-            r.rect(7, 12, 2, 1, rgb(0xfa, 0xcc, 0x15));
+            r.rect(
+                7,
+                12,
+                2,
+                1,
+                if alt {
+                    rgb(0xff, 0xff, 0xff)
+                } else {
+                    rgb(0xfa, 0xcc, 0x15)
+                },
+            );
             r.rect(5, 16, 6, 2, rgb(0x0f, 0x17, 0x2a));
             r.rect(7, 16, 2, 2, rgb(0xfd, 0xe0, 0x47));
         }
         "enchanted-forest" => {
-            // Left: Glowing Mushrooms.
+            // Left: Glowing Mushrooms (bioluminescent spot pulse on alt).
+            let spot = if alt {
+                rgb(0xff, 0xff, 0xff)
+            } else {
+                rgb(0xfe, 0xf0, 0x8a)
+            };
             l.rect(3, 8, 7, 3, rgb(0x84, 0xcc, 0x16));
             l.rect(2, 10, 9, 2, rgb(0x4a, 0xde, 0x80));
-            l.rect(4, 9, 2, 1, rgb(0xfe, 0xf0, 0x8a));
-            l.rect(8, 10, 1, 1, rgb(0xfe, 0xf0, 0x8a));
+            l.rect(4, 9, 2, 1, spot);
+            l.rect(8, 10, 1, 1, spot);
             l.rect(5, 12, 3, 8, rgb(0xfe, 0xf3, 0xc7));
-            l.rect(10, 13, 5, 2, rgb(0xa3, 0xe6, 0x35));
+            l.rect(
+                10,
+                13,
+                5,
+                2,
+                if alt {
+                    rgb(0xbe, 0xf2, 0x64)
+                } else {
+                    rgb(0xa3, 0xe6, 0x35)
+                },
+            );
             l.rect(11, 15, 2, 5, rgb(0xfd, 0xe6, 0x8a));
-            // Right: Fairy Tree Hollow.
+            // Right: Fairy Tree Hollow (firefly bob/glow inside hollow on alt).
             r.rect(3, 2, 10, 18, rgb(0x45, 0x1a, 0x03));
             r.rect(4, 3, 8, 17, rgb(0x78, 0x35, 0x0f));
             r.rect(2, 2, 12, 3, rgb(0x3f, 0x62, 0x12));
             r.rect(5, 9, 6, 7, rgb(0x1c, 0x19, 0x17));
-            r.rect(7, 11, 2, 2, rgb(0xfe, 0xf0, 0x8a));
+            r.rect(
+                if alt { 8 } else { 7 },
+                if alt { 10 } else { 11 },
+                2,
+                2,
+                if alt {
+                    rgb(0xff, 0xff, 0xff)
+                } else {
+                    rgb(0xfe, 0xf0, 0x8a)
+                },
+            );
             r.rect(6, 13, 4, 2, rgb(0xbe, 0xf2, 0x64));
         }
         "fourth-of-july" => {
@@ -4004,18 +4201,25 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             l.rect(5, 10, 6, 2, rgb(0xef, 0x44, 0x44));
             l.rect(5, 13, 6, 1, rgb(0xf8, 0xfa, 0xfc));
             l.rect(3, 18, 10, 2, rgb(0x78, 0x35, 0x0f));
-            // Right: Festive Flag Post.
+            // Right: Festive Flag Post (gentle tail wave on alt).
+            let wy = if alt { 1 } else { 0 };
             r.rect(3, 2, 2, 18, rgb(0xcb, 0xd5, 0xe1));
             r.rect(3, 1, 2, 1, rgb(0xfb, 0xbf, 0x24));
             r.rect(5, 3, 4, 4, rgb(0x1d, 0x4e, 0xd8));
             r.rect(6, 4, 1, 1, rgb(0xff, 0xff, 0xff));
             r.rect(7, 5, 1, 1, rgb(0xfe, 0xf0, 0x8a));
-            r.rect(9, 3, 6, 1, rgb(0xef, 0x44, 0x44));
-            r.rect(9, 4, 6, 1, rgb(0xf8, 0xfa, 0xfc));
-            r.rect(9, 5, 6, 1, rgb(0xef, 0x44, 0x44));
-            r.rect(9, 6, 6, 1, rgb(0xf8, 0xfa, 0xfc));
-            r.rect(5, 7, 10, 1, rgb(0xef, 0x44, 0x44));
-            r.rect(5, 8, 10, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(9, 3, 3, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(12, 3 + wy, 3, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(9, 4, 3, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(12, 4 + wy, 3, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(9, 5, 3, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(12, 5 + wy, 3, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(9, 6, 3, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(12, 6 + wy, 3, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(5, 7, 7, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(12, 7 + wy, 3, 1, rgb(0xef, 0x44, 0x44));
+            r.rect(5, 8, 7, 1, rgb(0xf8, 0xfa, 0xfc));
+            r.rect(12, 8 + wy, 3, 1, rgb(0xf8, 0xfa, 0xfc));
             r.rect(2, 18, 4, 2, rgb(0x47, 0x55, 0x69));
         }
         "halloween" => {
@@ -4034,15 +4238,21 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             l.rect(4, 13, 2, 2, eye);
             l.rect(10, 13, 2, 2, eye);
             l.rect(4, 17, 8, 2, mouth);
-            // Right: Haunted Tombstone.
+            // Right: Haunted Tombstone (spectral cross pulse & floating wisp on alt).
             r.rect(10, 2, 2, 16, rgb(0x3b, 0x07, 0x64));
             r.rect(12, 5, 3, 2, rgb(0x3b, 0x07, 0x64));
             r.rect(8, 6, 2, 2, rgb(0x3b, 0x07, 0x64));
             r.rect(4, 8, 8, 10, rgb(0x64, 0x74, 0x8b));
             r.rect(5, 7, 6, 1, rgb(0x94, 0xa3, 0xb8));
             r.rect(5, 9, 6, 8, rgb(0x47, 0x55, 0x69));
-            r.rect(7, 11, 2, 4, rgb(0xa3, 0xe6, 0x35));
-            r.rect(6, 12, 4, 1, rgb(0xa3, 0xe6, 0x35));
+            let rune = if alt {
+                rgb(0xd9, 0xf9, 0x9d)
+            } else {
+                rgb(0xa3, 0xe6, 0x35)
+            };
+            r.rect(7, 11, 2, 4, rune);
+            r.rect(6, 12, 4, 1, rune);
+            r.rect(if alt { 6 } else { 5 }, if alt { 4 } else { 5 }, 2, 1, rune);
             r.rect(2, 18, 12, 2, rgb(0x33, 0x41, 0x55));
         }
         _ => {
@@ -4062,15 +4272,25 @@ fn build_habitat_prop_sprites(biome_id: &str, alt: bool) -> (Arc<Vec<u8>>, Arc<V
             l.rect(4, 11, 8, 2, rgb(0x52, 0x52, 0x5b));
             l.rect(6, 13, 4, 5, rgb(0x3f, 0x3f, 0x46));
             l.rect(4, 18, 8, 2, rgb(0x52, 0x52, 0x5b));
-            // Right: Mossy Rune Totem.
+            // Right: Mossy Rune Totem (carved rune glint on alt).
+            let rune_hi = if alt {
+                rgb(0xff, 0xf7, 0xc2)
+            } else {
+                rgb(0xfb, 0xbf, 0x24)
+            };
+            let rune_mid = if alt {
+                rgb(0xfd, 0xe0, 0x47)
+            } else {
+                rgb(0xf5, 0x9e, 0x0b)
+            };
             r.rect(4, 2, 8, 16, rgb(0x57, 0x53, 0x4e));
             r.rect(5, 3, 6, 14, rgb(0x44, 0x40, 0x3c));
             r.rect(3, 18, 10, 2, rgb(0x3f, 0x3a, 0x34));
             r.rect(4, 2, 5, 2, rgb(0x65, 0xa3, 0x0d));
             r.rect(4, 4, 2, 2, rgb(0x4d, 0x7c, 0x0f));
-            r.rect(6, 6, 4, 1, rgb(0xfb, 0xbf, 0x24));
-            r.rect(7, 7, 2, 4, rgb(0xf5, 0x9e, 0x0b));
-            r.rect(6, 11, 4, 1, rgb(0xfb, 0xbf, 0x24));
+            r.rect(6, 6, 4, 1, rune_hi);
+            r.rect(7, 7, 2, 4, rune_mid);
+            r.rect(6, 11, 4, 1, rune_hi);
             r.rect(9, 14, 3, 2, rgb(0x65, 0xa3, 0x0d));
         }
     }

@@ -8,6 +8,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use crate::render_target::{ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign};
+use crate::DisplayMode;
 
 /// Fixed ring-buffer capacity (60 most recent rendered frames).
 pub const FPS_HISTORY_CAPACITY: usize = 60;
@@ -419,7 +420,8 @@ pub fn append_fps_overlay(
     height_pt: f64,
     history: &FpsHistory,
 ) {
-    append_fps_overlay_with_usage(scene, width_pt, height_pt, history, None, None);
+    let mode = scene.display_mode;
+    append_fps_overlay_with_usage(scene, width_pt, height_pt, history, None, None, mode);
 }
 
 /// Appends the temporary floating bottom-right FPS counter, process CPU%/RAM/GPU% telemetry strip,
@@ -431,12 +433,17 @@ pub fn append_fps_overlay_with_usage(
     history: &FpsHistory,
     process_usage: Option<ProcessResourceUsage>,
     gpu_ms: Option<f32>,
+    display_mode: DisplayMode,
 ) {
     if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
         return;
     }
 
     let card = card_rect(width_pt, height_pt);
+    let card_radius = match display_mode {
+        DisplayMode::Fun => 0.0,
+        DisplayMode::Boring => 4.0,
+    };
 
     // 1. Floating translucent slate card with 1px border and subtle drop shadow.
     scene.push_quad(
@@ -450,7 +457,7 @@ pub fn append_fps_overlay_with_usage(
             COLOR_CARD_BG,
         )
         .with_border(COLOR_CARD_BORDER, 1.0)
-        .with_radius(4.0)
+        .with_radius(card_radius)
         .with_shadow(0.0, 2.0, 72)
         .with_z_layer(Z_DEBUG_OVERLAY),
     );
@@ -1021,6 +1028,7 @@ mod tests {
                 phys_footprint_bytes: 48 * 1024 * 1024,
             }),
             Some(0.6),
+            DisplayMode::Boring,
         );
 
         let card = card_rect(
@@ -1105,6 +1113,7 @@ mod tests {
             &history,
             sample_usage,
             Some(0.6),
+            DisplayMode::Boring,
         );
 
         let mut target = SceneRasterTarget::new().map_err(|e| e.to_string())?;
@@ -1177,6 +1186,7 @@ mod tests {
                 &history,
                 sample_usage,
                 Some(0.6),
+                DisplayMode::Boring,
             );
             let _ = target
                 .render_frame_into(&s, &mut overlay_buf)

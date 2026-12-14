@@ -30,7 +30,7 @@ use crate::render_target::{
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
 /// Canonical double-tap timing window in milliseconds (`CHARTER.md` §9, Variant `#16`).
-pub const DOUBLE_TAP_WINDOW_MS: u64 = 260;
+pub const DOUBLE_TAP_WINDOW_MS: u64 = 300;
 
 /// Canonical hold-to-delete duration threshold in milliseconds (`CHARTER.md` §9).
 pub const HOLD_DELETE_THRESHOLD_MS: u64 = 1_600;

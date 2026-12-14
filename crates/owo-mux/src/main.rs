@@ -955,6 +955,7 @@ mod macos_window {
                     &self.fps_history,
                     process_usage,
                     gpu_ms,
+                    scene.display_mode,
                 );
                 Some(debug_scene)
             } else {
@@ -1160,6 +1161,9 @@ mod macos_window {
                     let was_right_open = rt.shell().right_panel().is_open;
                     if let Err(err) = rt.inject_in_viewport(&batch, w, h) {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
+                    }
+                    if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
+                        let _ = write_clipboard_string(&clip_text);
                     }
                     if rt.shell().right_panel().is_open != was_right_open {
                         let (cols, rows) =

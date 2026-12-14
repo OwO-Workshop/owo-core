@@ -947,6 +947,7 @@ pub fn status_pip_sprite(
             c.rect(6, 3, 2, 2, fg);
             if !is_hollow {
                 c.rect(2, 2, 4, 4, fg);
+                c.rect(3, 3, 2, 2, rgb(0xfd, 0xf2, 0xf8));
             }
             rgb(0x17, 0x0d, 0x12)
         }
@@ -1009,6 +1010,43 @@ pub fn status_pip_sprite(
             }
             rgb(0x12, 0x0c, 0x1a)
         }
+        "space" => {
+            // Orbital beacon silhouette with diagonal solar wings.
+            c.rect(3, 0, 2, 1, fg);
+            c.rect(2, 2, 4, 4, fg);
+            c.rect(1, 3, 6, 2, fg);
+            c.rect(0, 5, 2, 2, with_alpha(fg, 185));
+            c.rect(6, 1, 2, 2, with_alpha(fg, 185));
+            rgb(0x06, 0x0b, 0x16)
+        }
+        "christmas" => {
+            // Holiday bauble ornament with brass hanger cap.
+            c.rect(3, 0, 2, 1, rgb(0xfb, 0xbf, 0x24));
+            c.rect(2, 1, 4, 1, fg);
+            c.rect(1, 2, 6, 4, fg);
+            c.rect(2, 6, 4, 2, fg);
+            c.rect(2, 3, 1, 2, with_alpha(glint, 160));
+            rgb(0x0d, 0x17, 0x12)
+        }
+        "cozy-studio" => {
+            // Sculpted desk-lamp shade / keycap silhouette.
+            c.rect(2, 0, 4, 1, fg);
+            c.rect(1, 1, 6, 4, fg);
+            c.rect(0, 5, 8, 2, with_alpha(fg, 200));
+            c.rect(2, 7, 4, 1, dim_fg);
+            c.rect(2, 2, 2, 1, with_alpha(glint, 128));
+            rgb(0x1b, 0x14, 0x0f)
+        }
+        "enchanted-forest" => {
+            // Glowing toadstool mushroom cap + pale stem.
+            c.rect(2, 0, 4, 1, fg);
+            c.rect(1, 1, 6, 2, fg);
+            c.rect(0, 3, 8, 2, fg);
+            c.rect(2, 2, 1, 1, with_alpha(glint, 190));
+            c.rect(5, 1, 1, 1, with_alpha(glint, 190));
+            c.rect(3, 5, 2, 3, rgb(0xfe, 0xf3, 0xc7));
+            rgb(0x0a, 0x16, 0x0e)
+        }
         _ => {
             match kind {
                 StatusPipKind::Ok => {
@@ -1055,9 +1093,13 @@ pub fn status_pip_sprite(
     let is_named_biome = matches!(
         biome_id,
         "ancient-temple"
+            | "space"
+            | "christmas"
+            | "cozy-studio"
             | "sakura-shrine"
             | "cyber-arcade"
             | "deep-ocean"
+            | "enchanted-forest"
             | "fourth-of-july"
             | "halloween"
     );

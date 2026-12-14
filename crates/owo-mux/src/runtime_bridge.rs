@@ -1685,6 +1685,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     helper_agent_pref: HelperAgentPreference,
     helper_agent_timeout: Duration,
     helper_agent_worker: Option<HelperAgentWorker>,
+    last_tickets_updated_label: Option<String>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -1803,6 +1804,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             helper_agent_pref: HelperAgentPreference::Auto,
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
             helper_agent_worker: None,
+            last_tickets_updated_label: None,
         };
         runtime.sync_helper_agent_badge();
         Ok(runtime)
@@ -2667,13 +2669,61 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         changed
     }
 
+    /// Applies a single [`LiveDataUpdate`] immediately onto shell state (also used by tests).
+    pub fn apply_live_data_update(&mut self, update: LiveDataUpdate) {
+        match update {
+            LiveDataUpdate::SystemMetrics {
+                cpu,
+                memory,
+                volumes,
+            } => self.apply_system_metrics(cpu, memory, volumes),
+            LiveDataUpdate::WorkspaceFiles { files, .. } => {
+                self.polled_artifacts = files;
+                self.sync_live_artifacts();
+            }
+            LiveDataUpdate::GithubIssues {
+                refresh,
+                updated_unix_ms,
+                ..
+            } => {
+                let rp = self.shell.right_panel_mut();
+                rp.tickets = refresh.tickets;
+                rp.tickets_updated_unix_ms = Some(updated_unix_ms);
+                rp.tickets_empty_reason = if refresh.empty_message.is_empty() {
+                    None
+                } else {
+                    Some(refresh.empty_message)
+                };
+                if let Some(idx) = rp.open_ticket_idx {
+                    if idx >= rp.tickets.len() {
+                        rp.open_ticket_idx = None;
+                    }
+                }
+                self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+            }
+            LiveDataUpdate::CliAuthProviders(providers) => {
+                self.apply_cli_auth_providers(providers);
+            }
+        }
+    }
+
     /// Non-blocking drain of background [`LiveDataPoller`] updates into shell state.
     /// Returns `true` if any metric, file list, issue list, Helper reply, or live session status changed.
     pub fn poll_live_data(&mut self) -> bool {
         let helper_changed = self.poll_helper_agent();
-        let status_changed = self.sync_live_session_statuses(0)
+        let mut status_changed = self.sync_live_session_statuses(0)
             | std::mem::take(&mut self.pending_session_status_dirty)
             | helper_changed;
+        let tickets_visible = self.shell.right_panel().open_ticket_idx.is_some()
+            || (self.shell.right_panel().is_open
+                && self.shell.right_panel().active_tab == crate::right_panel::RightPanelTab::Tickets);
+        if tickets_visible && self.shell.right_panel().tickets_updated_unix_ms.is_some() {
+            let label = self.shell.right_panel().tickets_updated_label();
+            if self.last_tickets_updated_label.as_deref() != Some(label.as_str()) {
+                self.last_tickets_updated_label = Some(label);
+                status_changed = true;
+            }
+        }
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
         let updates = if let Some(ref poller) = self.live_poller {
             poller.set_active_cwd(active_cwd);
@@ -2685,34 +2735,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return status_changed;
         }
         for update in updates {
-            match update {
-                LiveDataUpdate::SystemMetrics {
-                    cpu,
-                    memory,
-                    volumes,
-                } => self.apply_system_metrics(cpu, memory, volumes),
-                LiveDataUpdate::WorkspaceFiles { files, .. } => {
-                    self.polled_artifacts = files;
-                    self.sync_live_artifacts();
-                }
-                LiveDataUpdate::GithubIssues { refresh, .. } => {
-                    let rp = self.shell.right_panel_mut();
-                    rp.tickets = refresh.tickets;
-                    rp.tickets_empty_reason = if refresh.empty_message.is_empty() {
-                        None
-                    } else {
-                        Some(refresh.empty_message)
-                    };
-                    if let Some(idx) = rp.open_ticket_idx {
-                        if idx >= rp.tickets.len() {
-                            rp.open_ticket_idx = None;
-                        }
-                    }
-                }
-                LiveDataUpdate::CliAuthProviders(providers) => {
-                    self.apply_cli_auth_providers(providers);
-                }
-            }
+            self.apply_live_data_update(update);
         }
         true
     }
