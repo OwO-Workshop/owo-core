@@ -722,6 +722,45 @@ const LIVE_AGENT_PRESETS: [LiveAgentPreset; 5] = [
 
 const PANEL_SCROLL_PX_PER_LINE: f64 = 24.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeftRailContextTarget {
+    Session(String),
+    Folder(String),
+    EmptyRail,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LeftRailContextMenu {
+    target: LeftRailContextTarget,
+    anchor_x: f64,
+    anchor_y: f64,
+}
+
+#[derive(Debug, Clone)]
+enum ContextMenuAction {
+    RenameSession(String),
+    CustomizeBuddy(String),
+    MoveSessionToFolder { session_id: String, folder: String },
+    UngroupSession(String),
+    CloseSession(String),
+    NewSessionInFolder(String),
+    ToggleFolderCollapsed(String),
+    RenameFolder(String),
+    DeleteFolder(String),
+    NewAgent,
+    NewFolder,
+    OpenStudio(String),
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuItem {
+    id: String,
+    label: String,
+    danger: bool,
+    separator_before: bool,
+    action: ContextMenuAction,
+}
+
 #[inline]
 fn point_in_v16_rect(r: [f64; 4], x: f64, y: f64) -> bool {
     x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
@@ -776,6 +815,7 @@ pub struct BoringShell {
     buddy_picker_target: Option<BuddyPickerTarget>,
     buddy_picker_tab: BuddyPickerTab,
     buddy_picker_idx: usize,
+    left_rail_context_menu: Option<LeftRailContextMenu>,
     focused_id: Option<String>,
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
@@ -920,6 +960,7 @@ impl BoringShell {
             buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
+            left_rail_context_menu: None,
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
@@ -1039,6 +1080,7 @@ impl BoringShell {
             buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
+            left_rail_context_menu: None,
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
@@ -1962,6 +2004,9 @@ impl BoringShell {
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
         self.pending_arrow_undo = None;
+        if self.left_rail_context_menu.take().is_some() {
+            changed = true;
+        }
         if self.clear_hover() {
             changed = true;
         }
@@ -2039,9 +2084,15 @@ impl BoringShell {
         expired
     }
 
+    #[must_use]
+    pub const fn left_rail_context_menu_open(&self) -> bool {
+        self.left_rail_context_menu.is_some()
+    }
+
     fn any_overlay_open(&self) -> bool {
         self.top_bar.auth_popover_open
             || self.top_bar.palette_popover_open
+            || self.left_rail_context_menu.is_some()
             || self.settings.is_open
             || self.command_palette_open
             || self.helper_modal_open
@@ -2117,7 +2168,10 @@ impl BoringShell {
             || self.settings.is_open
         {
             Z_MODAL
-        } else if self.top_bar.auth_popover_open || self.top_bar.palette_popover_open {
+        } else if self.top_bar.auth_popover_open
+            || self.top_bar.palette_popover_open
+            || self.left_rail_context_menu.is_some()
+        {
             if is_popover_target(hit_id) {
                 Z_POPOVER
             } else {
@@ -4297,6 +4351,11 @@ impl BoringShell {
         self.top_bar
             .append_popover_scene(tx, pop_y, tw, pop_h, theme, scene, hit_rects);
 
+        // Left Rail Right-Click Context Menu (`Z_POPOVER`)
+        if let Some(ref menu) = self.left_rail_context_menu {
+            self.append_left_rail_context_menu(w, h, theme, menu, scene, hit_rects);
+        }
+
         let any_modal_open = self.command_palette_open
             || self.helper_modal_open
             || self.session_picker_open
@@ -4340,6 +4399,402 @@ impl BoringShell {
         // 7. Centered 780px Unified OwO Settings (Cmd+/)
         self.settings
             .append_settings_modal_scene(w, h, theme, scene, hit_rects);
+    }
+
+    fn resolve_left_rail_context_target(
+        &self,
+        hit_id: Option<&str>,
+    ) -> Option<LeftRailContextTarget> {
+        let tid = hit_id?;
+        if let Some(sid) = tid
+            .strip_prefix("session_tile_")
+            .or_else(|| tid.strip_prefix("session_avatar_"))
+            .or_else(|| tid.strip_prefix("session_close_"))
+            .or_else(|| tid.strip_prefix("session_reconnect_"))
+        {
+            if self.left_rail.sessions().iter().any(|s| s.id == sid) {
+                return Some(LeftRailContextTarget::Session(sid.to_owned()));
+            }
+        }
+        if let Some(folder) = tid
+            .strip_prefix("folder_hdr_")
+            .or_else(|| tid.strip_prefix("folder_delete_"))
+            .or_else(|| tid.strip_prefix("folder_del_"))
+            .or_else(|| tid.strip_prefix("folder_empty_"))
+        {
+            if self.left_rail.folders().iter().any(|f| f.name == folder) {
+                return Some(LeftRailContextTarget::Folder(folder.to_owned()));
+            }
+        }
+        if tid == "left_rail" {
+            return Some(LeftRailContextTarget::EmptyRail);
+        }
+        None
+    }
+
+    fn left_rail_context_menu_items(&self, menu: &LeftRailContextMenu) -> Vec<ContextMenuItem> {
+        let mut items = Vec::new();
+        match &menu.target {
+            LeftRailContextTarget::Session(sid) => {
+                let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == *sid) else {
+                    return items;
+                };
+                let current_folder = sess.folder.as_str();
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_rename_session".into(),
+                    label: "Rename Session".into(),
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::RenameSession(sid.clone()),
+                });
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    items.push(ContextMenuItem {
+                        id: "ctx_menu_customize_buddy".into(),
+                        label: "Customize Buddy".into(),
+                        danger: false,
+                        separator_before: false,
+                        action: ContextMenuAction::CustomizeBuddy(sid.clone()),
+                    });
+                }
+                let mut added_move_group = false;
+                for folder in self.left_rail.folders() {
+                    if folder.name != current_folder {
+                        items.push(ContextMenuItem {
+                            id: format!("ctx_menu_move_{}", folder.name),
+                            label: format!("Move to {}", folder.name),
+                            danger: false,
+                            separator_before: !added_move_group,
+                            action: ContextMenuAction::MoveSessionToFolder {
+                                session_id: sid.clone(),
+                                folder: folder.name.clone(),
+                            },
+                        });
+                        added_move_group = true;
+                    }
+                }
+                if self.left_rail.optional_folders() && !current_folder.is_empty() {
+                    items.push(ContextMenuItem {
+                        id: "ctx_menu_ungroup_session".into(),
+                        label: "Ungroup Session".into(),
+                        danger: false,
+                        separator_before: !added_move_group,
+                        action: ContextMenuAction::UngroupSession(sid.clone()),
+                    });
+                    added_move_group = true;
+                }
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_new_folder".into(),
+                    label: "New Folder".into(),
+                    danger: false,
+                    separator_before: !added_move_group,
+                    action: ContextMenuAction::NewFolder,
+                });
+                if self.left_rail.sessions().len() > 1 {
+                    items.push(ContextMenuItem {
+                        id: "ctx_menu_close_session".into(),
+                        label: "Close Session".into(),
+                        danger: true,
+                        separator_before: true,
+                        action: ContextMenuAction::CloseSession(sid.clone()),
+                    });
+                }
+            }
+            LeftRailContextTarget::Folder(folder_name) => {
+                let Some(folder) = self
+                    .left_rail
+                    .folders()
+                    .iter()
+                    .find(|f| f.name == *folder_name)
+                else {
+                    return items;
+                };
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_folder_new_session".into(),
+                    label: "New Session Here".into(),
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::NewSessionInFolder(folder_name.clone()),
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_folder_toggle_collapse".into(),
+                    label: if folder.collapsed {
+                        "Expand Folder".into()
+                    } else {
+                        "Collapse Folder".into()
+                    },
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::ToggleFolderCollapsed(folder_name.clone()),
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_folder_rename".into(),
+                    label: "Rename Folder".into(),
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::RenameFolder(folder_name.clone()),
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_new_folder".into(),
+                    label: "New Folder".into(),
+                    danger: false,
+                    separator_before: true,
+                    action: ContextMenuAction::NewFolder,
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_folder_delete".into(),
+                    label: "Delete Folder".into(),
+                    danger: true,
+                    separator_before: true,
+                    action: ContextMenuAction::DeleteFolder(folder_name.clone()),
+                });
+            }
+            LeftRailContextTarget::EmptyRail => {
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_new_agent".into(),
+                    label: "New Agent".into(),
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::NewAgent,
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx_menu_new_folder".into(),
+                    label: "New Folder".into(),
+                    danger: false,
+                    separator_before: false,
+                    action: ContextMenuAction::NewFolder,
+                });
+                if self.live_workspace {
+                    for (idx, preset) in LIVE_AGENT_PRESETS.iter().enumerate() {
+                        items.push(ContextMenuItem {
+                            id: format!("ctx_menu_studio_{}", preset.id),
+                            label: preset.name.to_owned(),
+                            danger: false,
+                            separator_before: idx == 0,
+                            action: ContextMenuAction::OpenStudio(preset.id.to_owned()),
+                        });
+                    }
+                } else {
+                    for (idx, tpl) in CORE_V2_SESSIONS.iter().enumerate() {
+                        items.push(ContextMenuItem {
+                            id: format!("ctx_menu_studio_{}", tpl.id),
+                            label: tpl.name.to_owned(),
+                            danger: false,
+                            separator_before: idx == 0,
+                            action: ContextMenuAction::OpenStudio(tpl.id.to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    fn execute_left_rail_context_action(
+        &mut self,
+        action: ContextMenuAction,
+        now_ms: u64,
+    ) -> String {
+        match action {
+            ContextMenuAction::RenameSession(sid) => {
+                let _ = self.left_rail.start_rename_session(&sid);
+                format!("ctx_menu:rename_session:{sid}")
+            }
+            ContextMenuAction::CustomizeBuddy(sid) => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    self.close_all_overlays();
+                    self.buddy_picker_target = Some(BuddyPickerTarget::Session(sid.clone()));
+                    self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                    self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                }
+                format!("ctx_menu:customize_buddy:{sid}")
+            }
+            ContextMenuAction::MoveSessionToFolder { session_id, folder } => {
+                let _ = self.left_rail.move_session_to_folder(&session_id, &folder);
+                format!("ctx_menu:move_session:{session_id}->{folder}")
+            }
+            ContextMenuAction::UngroupSession(sid) => {
+                let ungrouped_count = self
+                    .left_rail
+                    .sessions()
+                    .iter()
+                    .filter(|s| s.folder_id().is_none())
+                    .count();
+                let _ = self.left_rail.ungroup_session(&sid, ungrouped_count);
+                format!("ctx_menu:ungroup_session:{sid}")
+            }
+            ContextMenuAction::CloseSession(sid) => {
+                let _ = self.delete_session_and_sync(&sid);
+                format!("ctx_menu:close_session:{sid}")
+            }
+            ContextMenuAction::NewSessionInFolder(folder) => {
+                let id = self.spawn_quick_session(now_ms);
+                let _ = self.left_rail.move_session_to_folder(&id, &folder);
+                format!("ctx_menu:folder_new_session:{folder}->{id}")
+            }
+            ContextMenuAction::ToggleFolderCollapsed(folder) => {
+                let _ = self.left_rail.toggle_folder_collapsed(&folder);
+                format!("ctx_menu:folder_toggle:{folder}")
+            }
+            ContextMenuAction::RenameFolder(folder) => {
+                let _ = self.left_rail.start_rename_folder(&folder);
+                format!("ctx_menu:folder_rename:{folder}")
+            }
+            ContextMenuAction::DeleteFolder(folder) => {
+                if let Some(outcome) = self.left_rail.delete_folder_safe(&folder) {
+                    if !self.live_workspace {
+                        self.monitor_wire.record_wire_frame(
+                            now_ms,
+                            "owo-mux",
+                            "owod",
+                            "service.call",
+                            44,
+                            88,
+                            json!({
+                                "service_id": "ptyd",
+                                "action": "folder_delete",
+                                "folder": outcome.deleted_folder,
+                                "delete_mode": "safe_ungroup",
+                                "moved_to": outcome.fallback_folder,
+                                "moved_count": outcome.moved_session_ids.len(),
+                            }),
+                        );
+                    }
+                }
+                format!("ctx_menu:folder_delete:{folder}")
+            }
+            ContextMenuAction::NewAgent => {
+                let id = self.spawn_quick_session(now_ms);
+                format!("ctx_menu:new_agent:{id}")
+            }
+            ContextMenuAction::NewFolder => {
+                let name = self.left_rail.create_folder(None);
+                format!("ctx_menu:new_folder:{name}")
+            }
+            ContextMenuAction::OpenStudio(tpl_id) => self.open_core_v2_session(&tpl_id, now_ms),
+        }
+    }
+
+    fn append_left_rail_context_menu(
+        &self,
+        viewport_w: f64,
+        viewport_h: f64,
+        theme: &ResolvedTheme,
+        menu: &LeftRailContextMenu,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let items = self.left_rail_context_menu_items(menu);
+        if items.is_empty() {
+            return;
+        }
+        let t = &theme.tokens;
+        let is_fun = theme.mode == DisplayMode::Fun;
+        let pad = 6.0;
+        let row_h = 26.0;
+        let sep_h = 7.0;
+        let sep_count = items.iter().filter(|item| item.separator_before).count();
+        let raw_h = pad * 2.0 + (items.len() as f64) * row_h + (sep_count as f64) * sep_h;
+        let menu_w = 196.0_f64.min((viewport_w - 16.0).max(120.0));
+        let menu_h = raw_h.min((viewport_h - 16.0).max(40.0));
+        let edge = 8.0;
+        let max_x = (viewport_w - menu_w - edge).max(edge);
+        let max_y = (viewport_h - menu_h - edge).max(edge);
+        let mx = menu.anchor_x.clamp(edge, max_x).floor();
+        let my = menu.anchor_y.clamp(edge, max_y).floor();
+        let card_rect = Rect::new(mx, my, menu_w, menu_h);
+
+        let mut frame = SceneQuad::v16_frame(
+            "left_rail_context_menu",
+            card_rect,
+            t.panel,
+            t.border_hi,
+            is_fun,
+        )
+        .with_z_layer(Z_POPOVER);
+        frame.kind = "popover".to_owned();
+        let frame = if is_fun {
+            frame.with_shadow(6.0, 6.0, 184)
+        } else {
+            frame
+                .with_border(t.border_hi, 2.0)
+                .with_soft_shadow(24.0, ColorRgba::rgba(0, 0, 0, 92))
+                .with_shadow(0.0, 4.0, 72)
+        };
+        hit_rects.push(frame.to_layout_rect());
+        scene.push_quad(frame);
+
+        let inner_w = (menu_w - pad * 2.0).max(20.0);
+        let mut cursor_y = my + pad;
+        for (idx, item) in items.iter().enumerate() {
+            if item.separator_before {
+                if cursor_y + sep_h + row_h > my + menu_h - pad + 1.0 {
+                    break;
+                }
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("ctx_menu_sep_{idx}"),
+                        "decoration",
+                        mx + pad,
+                        cursor_y + 3.0,
+                        inner_w,
+                        1.0,
+                        t.border,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+                cursor_y += sep_h;
+            }
+            if cursor_y + row_h > my + menu_h - pad + 1.0 {
+                break;
+            }
+            let hovered = self.hovered_id.as_deref() == Some(item.id.as_str());
+            let row_bg = if hovered {
+                if item.danger {
+                    ColorRgba::rgba(248, 113, 113, 36)
+                } else {
+                    t.panel_2
+                }
+            } else {
+                t.panel
+            };
+            let mut row_quad = SceneQuad::new(
+                &item.id,
+                "popover_item",
+                mx + pad,
+                cursor_y,
+                inner_w,
+                row_h,
+                row_bg,
+            )
+            .with_z_layer(Z_POPOVER);
+            if hovered {
+                row_quad = row_quad.with_border(if item.danger { t.err } else { t.accent }, 1.0);
+            }
+            hit_rects.push(row_quad.to_layout_rect());
+            scene.push_quad(row_quad);
+
+            let text_color = if item.danger {
+                t.err
+            } else if hovered {
+                t.accent
+            } else {
+                t.text
+            };
+            scene.push_text(SceneText {
+                id: format!("{}_label", item.id),
+                x: mx + pad + 8.0,
+                y: cursor_y + 5.0,
+                width: (inner_w - 16.0).max(12.0),
+                height: 16.0,
+                text: truncate_ellipsis(&item.label, 24),
+                font_size: 11.0,
+                bold: hovered,
+                color: text_color,
+                align: TextAlign::Left,
+                z_layer: Z_POPOVER,
+            });
+            cursor_y += row_h;
+        }
     }
 
     fn append_command_palette_modal(
@@ -7024,6 +7479,7 @@ impl BoringShell {
             InjectEvent::KeyUp { key, modifiers } => {
                 let norm = normalize_mods(modifiers);
                 let key_lower = key.to_ascii_lowercase();
+                let now = clock.now_ms();
                 if norm.iter().any(|m| m == "cmd") || key_lower == "cmd" {
                     self.left_rail.cmd_held = false;
                 }
@@ -7039,9 +7495,13 @@ impl BoringShell {
                     self.active_hold_delete = None;
                     self.anim_dirty = true;
                 }
-                self.release_keycap_depress();
+                // Preserve the 220ms keycap tap flash across quick KeyUp; only release held
+                // depresses that have no active flash window remaining.
+                if self.keycap_flash_until_ms.is_none_or(|until| now >= until) {
+                    self.release_keycap_depress();
+                }
                 Ok(DispatchedInput {
-                    timestamp_ms: clock.now_ms(),
+                    timestamp_ms: now,
                     action: format!("key_up:{key_lower}"),
                     hit_target_id: self.focused_id.clone(),
                     point: None,
@@ -7146,14 +7606,52 @@ impl BoringShell {
                 )?;
                 let hit = hit_test_interactive(active_rects, pt.0, pt.1).map(|r| r.id.clone());
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
+                let is_secondary = matches!(button.as_deref(), Some("right"));
                 let now = clock.now_ms();
                 let _ = self.poll_pending_chords(now);
                 let mut action = format!("pointer_click:x{count}");
-                if is_primary {
+                if is_secondary {
+                    self.set_focused_panel(None);
+                    self.top_bar.close_popovers();
+                    if let Some(ctx_target) = self.resolve_left_rail_context_target(hit.as_deref())
+                    {
+                        let _ = self.left_rail.cancel_inline_edit();
+                        self.left_rail_context_menu = Some(LeftRailContextMenu {
+                            target: ctx_target,
+                            anchor_x: pt.0,
+                            anchor_y: pt.1,
+                        });
+                        action = "pointer_click:right->context_menu".to_owned();
+                    } else {
+                        self.left_rail_context_menu = None;
+                        action = "pointer_click:right->dismiss".to_owned();
+                    }
+                } else if is_primary {
                     // Mouse click clears keyboard panel focus ring per Variant #16 spec.
                     self.set_focused_panel(None);
                     self.focused_id.clone_from(&hit);
-                    if let Some(ref target) = hit {
+                    if let Some(menu) = self.left_rail_context_menu.clone() {
+                        if let Some(ref target) = hit {
+                            if let Some(item) = self
+                                .left_rail_context_menu_items(&menu)
+                                .into_iter()
+                                .find(|i| i.id == *target)
+                            {
+                                self.left_rail_context_menu = None;
+                                action = self.execute_left_rail_context_action(item.action, now);
+                            } else if target == "left_rail_context_menu" {
+                                action = "click:context_menu_frame".to_owned();
+                            } else {
+                                self.left_rail_context_menu = None;
+                                self.top_bar.close_popovers();
+                                action = "click:context_menu->dismiss".to_owned();
+                            }
+                        } else {
+                            self.left_rail_context_menu = None;
+                            self.top_bar.close_popovers();
+                            action = "click:context_menu->dismiss".to_owned();
+                        }
+                    } else if let Some(ref target) = hit {
                         self.record_click_bounce(target, active_rects, now);
                         if !is_popover_target(target) {
                             self.top_bar.close_popovers();
@@ -7308,7 +7806,9 @@ impl BoringShell {
                                 });
                             }
                         } else if let Some(sid) = tid.strip_prefix("session_tile_") {
-                            self.drag_origin = Some((sid.to_owned(), pt.0, pt.1));
+                            if !self.any_overlay_open() {
+                                self.drag_origin = Some((sid.to_owned(), pt.0, pt.1));
+                            }
                         } else if tid == "wire_replay_track"
                             && self.monitor_wire.mode() == MonitorOverlay::WireInspector
                         {
@@ -7882,6 +8382,7 @@ impl BoringShell {
         self.right_panel.ctx_agent_focused = false;
         self.session_picker_open = false;
         self.buddy_picker_target = None;
+        self.left_rail_context_menu = None;
         self.right_panel.close_ticket();
         self.monitor_wire.close();
         self.wire_scrub_dragging = false;
@@ -10638,10 +11139,12 @@ fn is_popover_target(target_id: &str) -> bool {
             | "top_bar_palette_picker"
             | "palette_picker"
             | "palette_popover"
+            | "left_rail_context_menu"
     ) || target_id.starts_with("auth_tab_")
         || target_id.starts_with("auth_provider_")
         || target_id.starts_with("auth_profile_")
         || target_id.starts_with("palette_opt_")
+        || target_id.starts_with("ctx_menu_")
 }
 
 fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {

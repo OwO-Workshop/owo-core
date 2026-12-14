@@ -327,6 +327,11 @@ mod macos_window {
             types: *const c_char,
         ) -> i8;
         fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
+        #[cfg(test)]
+        fn class_getMethodImplementation(
+            cls: NonNull<c_void>,
+            name: NonNull<c_void>,
+        ) -> *const c_void;
         fn objc_msgSend();
         #[cfg(target_arch = "x86_64")]
         fn objc_msgSend_stret();
@@ -1613,6 +1618,37 @@ mod macos_window {
         );
     }
 
+    unsafe extern "C" fn view_right_mouse_down(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        if let (Ok(sel_win), Ok(sel_fr)) = (get_sel(c"window"), get_sel(c"makeFirstResponder:")) {
+            // SAFETY: Ensures view owns keyboard focus on secondary click so Escape dismisses menus.
+            unsafe {
+                if let Some(win) = msg_send!(this, sel_win => Option<NonNull<c_void>>) {
+                    let _: i8 = msg_send!(win, sel_fr, (Some(this), Option<NonNull<c_void>>) => i8);
+                }
+            }
+        }
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        dispatch_ui_events(
+            vec![InjectEvent::PointerClick {
+                x: pt.x,
+                y: pt.y,
+                button: Some("right".into()),
+                count: 1,
+                target_id: None,
+            }],
+            true,
+        );
+    }
+
     unsafe extern "C" fn view_mouse_moved(
         this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -2254,6 +2290,12 @@ mod macos_window {
             )?;
             add_objc_method(
                 cls,
+                c"rightMouseDown:",
+                view_right_mouse_down as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
                 c"mouseMoved:",
                 view_mouse_moved as *const c_void,
                 c"v@:@",
@@ -2310,6 +2352,15 @@ mod macos_window {
                 .ok_or_else(|| RenderError::CommandExecution("null OwoMuxView class".into())),
             Err(msg) => Err(RenderError::CommandExecution(msg.clone())),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn view_class_registers_right_mouse_down() -> Result<bool, RenderError> {
+        let cls = ensure_view_class()?;
+        let sel = get_sel(c"rightMouseDown:")?;
+        // SAFETY: `cls` is registered by `ensure_view_class` and `sel` is a valid Objective-C selector.
+        let imp = unsafe { class_getMethodImplementation(cls, sel) };
+        Ok(imp == view_right_mouse_down as *const c_void)
     }
 
     /// RAII guard guaranteeing `window.setDelegate(nil)` and `timer.invalidate()` run even on early `?`.
@@ -3300,6 +3351,16 @@ mod tests {
         assert!(
             !macos_window::should_intercept_cmd_key_equivalent(4, "h", true),
             "Cmd+H must pass through to macOS app hide"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn view_class_registers_right_mouse_down_selector() {
+        assert_eq!(
+            macos_window::view_class_registers_right_mouse_down().ok(),
+            Some(true),
+            "OwoMuxView must register rightMouseDown: selector"
         );
     }
 }
