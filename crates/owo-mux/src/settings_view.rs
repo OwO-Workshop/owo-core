@@ -234,6 +234,7 @@ pub struct SettingsViewState {
     categories: Vec<SettingCategory>,
     entries: Vec<SettingEntry>,
     history: Vec<ConfigHistoryEntry>,
+    pub(crate) caffeine_request: Option<std::sync::mpsc::Sender<Value>>,
     focus_in_cards: bool,
     focused_card_idx: usize,
     active_edit: Option<SettingEditDraft>,
@@ -262,6 +263,7 @@ impl SettingsViewState {
             categories: Vec::new(),
             entries: Vec::new(),
             history: Vec::new(),
+            caffeine_request: None,
             focus_in_cards: false,
             focused_card_idx: 0,
             active_edit: None,
@@ -338,6 +340,13 @@ impl SettingsViewState {
                     "default_value": "1/3 viewport",
                     "description": "Mux-owned auto-growing textarea cap with Enter send, Cmd+Enter newline, and file drop.",
                     "readOnly": true
+                },
+                {
+                    "key": crate::caffeine::KEY,
+                    "title": "Caffeine",
+                    "value_type": { "enum": ["Always", "AC only", "Battery only", "Off"] },
+                    "default_value": "Always",
+                    "description": "Keep your Mac awake while Mux runs. Uses more battery."
                 },
                 {
                     "key": "mux.buddy_gear",
@@ -1649,6 +1658,14 @@ impl SettingsViewState {
         }
         validate_entry_value(entry, &value)?;
 
+        if key == crate::caffeine::KEY {
+            if let Some(request) = &self.caffeine_request {
+                if request.send(value.clone()).is_err() {
+                    entry.description = "Control unavailable. Reopen Mux and retry.".into();
+                    return Err(SettingsError::InvalidSchema("Control unavailable".into()));
+                }
+            }
+        }
         let old_value = std::mem::replace(&mut entry.current_value, value.clone());
         if key == "display.buddy_installed" {
             if let Some(installed) = value.as_bool() {
@@ -1672,6 +1689,15 @@ impl SettingsViewState {
         self.active_edit = None;
         let last = self.history.pop()?;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == last.key) {
+            if last.key == crate::caffeine::KEY {
+                if let Some(request) = &self.caffeine_request {
+                    if request.send(last.old_value.clone()).is_err() {
+                        entry.description = "Control unavailable. Reopen Mux and retry.".into();
+                        self.history.push(last);
+                        return None;
+                    }
+                }
+            }
             entry.current_value = last.old_value.clone();
         }
         if last.key == "display.buddy_installed" {
@@ -1684,6 +1710,17 @@ impl SettingsViewState {
         }
         self.config_rev = self.config_rev.saturating_add(1);
         Some(last)
+    }
+
+    pub(crate) fn show_caffeine(&mut self, mode: crate::caffeine::Mode, description: String) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == crate::caffeine::KEY)
+        {
+            entry.current_value = json!(mode);
+            entry.description = description;
+        }
     }
 
     fn ensure_category(&mut self, id: &str, label: &str, order: u32) {

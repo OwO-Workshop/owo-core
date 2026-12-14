@@ -66,9 +66,10 @@
     {
       "service": "mux",
       "source": "core",
-      "human": "OwO Mux session navigation, terminal link activation and input",
-      "observable": "Selected session, native opener count, capture and input events",
+      "human": "OwO Mux settings, session navigation, terminal link activation and input",
+      "observable": "Caffeine policy and assertion, selected session, native opener count, capture and input events",
       "actions": [
+        "mux.caffeine",
         "mux.capture",
         "mux.inject",
         "mux.open_link",
