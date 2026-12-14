@@ -10015,6 +10015,24 @@ impl BoringShell {
         self.focused_id = Some("session_picker_name_input".to_owned());
     }
 
+    /// Cycles the active left-rail session by `delta` (`+1` next, `-1` previous),
+    /// scrolls the newly selected session into view, and synchronizes the terminal pane.
+    pub fn cycle_session(&mut self, delta: isize) -> Option<String> {
+        let was_composer_focused = self.terminal.composer_focused();
+        let next_id = self.left_rail.cycle_session(delta)?;
+        let (w, h) = self.last_viewport;
+        let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
+        let list_rect = LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
+        self.left_rail
+            .ensure_active_session_visible(list_rect.height);
+        self.sync_terminal_session();
+        if was_composer_focused {
+            self.terminal.set_composer_focused(true);
+        }
+        self.anim_dirty = true;
+        Some(next_id)
+    }
+
     fn sync_terminal_session(&mut self) {
         let active = self.left_rail.active_session_id().to_owned();
         if active.is_empty() {
@@ -11278,38 +11296,19 @@ impl BoringShell {
                             return format!("key_tap:tab->composer_slash:{cmd}");
                         }
                     }
-                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
-                        if let Some(next_panel) = match self.focused_panel {
-                            Some(PanelFocus::LeftRail) => Some(PanelFocus::RightPanel),
-                            Some(PanelFocus::RightPanel) => Some(PanelFocus::LeftRail),
-                            Some(PanelFocus::Center)
-                                if !self.terminal_pty_input_active()
-                                    && !self.terminal.composer_focused() =>
-                            {
-                                Some(if has_shift {
-                                    PanelFocus::LeftRail
-                                } else {
-                                    PanelFocus::RightPanel
-                                })
-                            }
-                            _ => None,
-                        } {
-                            if next_panel == PanelFocus::RightPanel && !self.right_panel.is_open {
-                                self.right_panel.is_open = true;
-                            }
-                            self.set_focused_panel(Some(next_panel));
-                            let label = if has_shift { "shift+tab" } else { "tab" };
-                            return format!("key_tap:{label}->panel:{:?}", self.focused_panel);
-                        }
-                    }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
                         self.write_pty_or_mark_offline(b"\t");
                         return "key_tap:tab->pty".to_owned();
                     }
-                    if self.composer_shortcut_active() {
-                        self.terminal.composer_insert_tab();
-                        return "key_tap:tab->composer".to_owned();
+                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                        let delta = if has_shift { -1 } else { 1 };
+                        let _ = self.cycle_session(delta);
+                        return if has_shift {
+                            "key_tap:shift+tab->session_prev".to_owned()
+                        } else {
+                            "key_tap:tab->session_next".to_owned()
+                        };
                     }
                 }
                 "arrowup" | "up" | "arrowdown" | "down" | "arrowright" | "right" | "arrowleft"

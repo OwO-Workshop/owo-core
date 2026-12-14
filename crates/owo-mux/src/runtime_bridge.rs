@@ -4311,6 +4311,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(rects)
     }
 
+    /// Cycles the active left-rail session by `delta` (`+1` next, `-1` previous) and refreshes
+    /// right-panel scope, live session statuses, and skin state.
+    pub fn cycle_session(&mut self, delta: isize) -> Option<String> {
+        let active_id = self.shell.cycle_session(delta)?;
+        let _ = self.sync_active_session_scope();
+        let _ = self.sync_live_session_statuses(0);
+        self.sync_skin_from_shell();
+        Some(active_id)
+    }
+
     /// Serializes read-only telemetry returned by `mux.status`.
     #[must_use]
     pub fn status(&self) -> Map<String, Value> {
@@ -4488,6 +4498,18 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
             cmd(
                 "inject",
                 "Inject strictly in-process keyboard/pointer events into the Variant #16 shell.",
+                RiskTier::Write,
+                false,
+            ),
+            cmd(
+                "session_next",
+                "Cycle OwO Mux to the next active left-rail session.",
+                RiskTier::Write,
+                false,
+            ),
+            cmd(
+                "session_prev",
+                "Cycle OwO Mux to the previous active left-rail session.",
                 RiskTier::Write,
                 false,
             ),
@@ -7322,6 +7344,17 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             );
             Ok(out)
         }
+        "session_next" | "session_prev" => {
+            let delta = if action == "session_prev" { -1 } else { 1 };
+            let active_id = guard.cycle_session(delta);
+            let mut out = Map::new();
+            out.insert("ok".into(), Value::Bool(true));
+            out.insert(
+                "active_session_id".into(),
+                active_id.map_or(Value::Null, Value::String),
+            );
+            Ok(out)
+        }
         other => Err((
             ErrorCode::MethodNotFound,
             format!("unknown mux action '{other}'"),
@@ -8257,6 +8290,82 @@ mod tests {
         assert_eq!(paused_hits, resumed_hits);
 
         let _ = std::fs::remove_dir_all(&tmp_home);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_230_mux_ability_manifest_and_session_cycle_rpc(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = build_mux_ability_manifest();
+        for expected in ["mux.session_next", "mux.session_prev"] {
+            let spec = manifest
+                .commands
+                .iter()
+                .find(|c| c.name == expected)
+                .ok_or_else(|| format!("missing {expected} in AbilityManifest"))?;
+            assert_eq!(spec.risk_tier, RiskTier::Write);
+            assert!(!spec.idempotent);
+        }
+
+        let target = MetalOffscreenTarget::new()?;
+        let rt = Arc::new(Mutex::new(MuxRuntime::new(
+            ManualClock::new(5_000),
+            target,
+            MockAudioBackend::new(),
+            true,
+        )?));
+
+        let session_ids: Vec<String> = {
+            let guard = rt.lock().map_err(|_| "rt lock")?;
+            guard
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        assert!(session_ids.len() >= 3);
+        let initial_id = {
+            let guard = rt.lock().map_err(|_| "rt lock")?;
+            guard.shell().left_rail().active_session_id().to_owned()
+        };
+        let initial_idx = session_ids
+            .iter()
+            .position(|id| id == &initial_id)
+            .ok_or("initial session missing")?;
+        let next_id = &session_ids[(initial_idx + 1) % session_ids.len()];
+
+        let next_res = handle_mux_service_call(&rt, "session_next", None)
+            .map_err(|(code, msg)| format!("session_next failed: {code:?} {msg}"))?;
+        assert_eq!(next_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            next_res.get("active_session_id").and_then(Value::as_str),
+            Some(next_id.as_str())
+        );
+        {
+            let mut guard = rt.lock().map_err(|_| "rt lock")?;
+            assert_eq!(guard.shell().left_rail().active_session_id(), next_id);
+            assert_eq!(guard.shell().terminal().session_id(), next_id);
+            assert!(
+                guard.shell_mut().take_animation_dirty(),
+                "session_next RPC must mark shell dirty so idle UI repaints immediately"
+            );
+        }
+
+        let prev_res = handle_mux_service_call(&rt, "session_prev", None)
+            .map_err(|(code, msg)| format!("session_prev failed: {code:?} {msg}"))?;
+        assert_eq!(prev_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            prev_res.get("active_session_id").and_then(Value::as_str),
+            Some(initial_id.as_str())
+        );
+        {
+            let guard = rt.lock().map_err(|_| "rt lock")?;
+            assert_eq!(guard.shell().left_rail().active_session_id(), initial_id);
+            assert_eq!(guard.shell().terminal().session_id(), initial_id);
+        }
+
         Ok(())
     }
 }
