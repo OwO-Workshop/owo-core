@@ -70,7 +70,20 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
     parse_args_with_env(args, None)
 }
 
+#[cfg(test)]
 fn parse_args_with_env(args: &[String], show_fps_env: Option<&str>) -> Result<CliOpts, String> {
+    parse_args_with_context(None, args, show_fps_env)
+}
+
+fn is_app_bundle_argv0(argv0: Option<&str>) -> bool {
+    argv0.is_some_and(|p| p.contains(".app/Contents/MacOS/"))
+}
+
+fn parse_args_with_context(
+    argv0: Option<&str>,
+    args: &[String],
+    show_fps_env: Option<&str>,
+) -> Result<CliOpts, String> {
     let mut opts = CliOpts {
         show_fps_overlay: show_fps_env.map(str::trim) == Some("1"),
         ..CliOpts::default()
@@ -186,7 +199,10 @@ fn parse_args_with_env(args: &[String], show_fps_env: Option<&str>) -> Result<Cl
                 idx += 1;
             }
             other => {
-                if let Some(val) = other.strip_prefix("--renderer=") {
+                if other.starts_with("-psn_") {
+                    // macOS LaunchServices passes `-psn_*` process serial arguments to `.app` bundles.
+                    idx += 1;
+                } else if let Some(val) = other.strip_prefix("--renderer=") {
                     opts.renderer = RendererPreference::parse(val)?;
                     idx += 1;
                 } else {
@@ -197,6 +213,14 @@ fn parse_args_with_env(args: &[String], show_fps_env: Option<&str>) -> Result<Cl
     }
     if opts.headless && opts.window {
         return Err("--headless and --window cannot be combined".to_owned());
+    }
+    if is_app_bundle_argv0(argv0)
+        && !opts.headless
+        && opts.headless_capture.is_none()
+        && !opts.show_help
+        && !opts.show_version
+    {
+        opts.window = true;
     }
     if opts.verify_parity {
         if opts.headless_capture.is_none() {
@@ -2968,13 +2992,15 @@ fn exec_replacement_binary(target: &Path, raw_args: &[OsString]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut raw_iter = std::env::args_os();
+    let argv0 = raw_iter.next().map(|s| s.to_string_lossy().into_owned());
+    let raw_args: Vec<OsString> = raw_iter.collect();
     let args: Vec<String> = raw_args
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     let show_fps_env = std::env::var("OWO_SHOW_FPS").ok();
-    let opts = match parse_args_with_env(&args, show_fps_env.as_deref()) {
+    let opts = match parse_args_with_context(argv0.as_deref(), &args, show_fps_env.as_deref()) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("owo-mux: {msg}");
@@ -3167,7 +3193,15 @@ fn main() -> ExitCode {
             return match res {
                 Ok(macos_window::WindowExit::Quit) => ExitCode::SUCCESS,
                 Ok(macos_window::WindowExit::ReloadBinary(target)) => {
-                    exec_replacement_binary(&target, &raw_args)
+                    let mut reload_args: Vec<OsString> = raw_args
+                        .iter()
+                        .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
+                        .cloned()
+                        .collect();
+                    if !reload_args.iter().any(|a| a == "--window") {
+                        reload_args.push(OsString::from("--window"));
+                    }
+                    exec_replacement_binary(&target, &reload_args)
                 }
                 Err(err) => {
                     eprintln!("owo-mux window error: {err}");
@@ -3411,6 +3445,58 @@ mod tests {
                 "OWO_SHOW_FPS={disabled_val:?} must keep show_fps_overlay disabled"
             );
         }
+    }
+
+    #[test]
+    fn parse_args_auto_enables_window_for_app_bundle_and_ignores_psn() {
+        let bundle_argv0 = Some("/Applications/OwO Mux.app/Contents/MacOS/owo-mux");
+
+        let bare_launch = parse_args_with_context(bundle_argv0, &[], None);
+        assert!(matches!(bare_launch, Ok(o) if o.window && !o.headless));
+
+        let psn_launch = parse_args_with_context(bundle_argv0, &["-psn_0_123456".to_owned()], None);
+        assert!(matches!(psn_launch, Ok(o) if o.window && !o.headless));
+
+        let psn_with_fun = parse_args_with_context(
+            bundle_argv0,
+            &["-psn_0_987654".to_owned(), "--fun".to_owned()],
+            None,
+        );
+        assert!(matches!(psn_with_fun, Ok(o) if o.window && o.fun_mode));
+
+        let explicit_headless =
+            parse_args_with_context(bundle_argv0, &["--headless".to_owned()], None);
+        assert!(matches!(explicit_headless, Ok(o) if o.headless && !o.window));
+
+        let explicit_capture = parse_args_with_context(
+            bundle_argv0,
+            &["--headless-capture".to_owned(), "/tmp/cap.png".to_owned()],
+            None,
+        );
+        assert!(matches!(
+            explicit_capture,
+            Ok(o) if o.headless_capture.is_some() && !o.window
+        ));
+
+        for flag in ["--version", "-V", "--help", "-h"] {
+            let parsed = parse_args_with_context(bundle_argv0, &[flag.to_owned()], None);
+            assert!(
+                matches!(parsed, Ok(o) if !o.window && (o.show_version || o.show_help)),
+                "bundle launch with {flag} must not auto-enable --window"
+            );
+        }
+
+        let cli_bare = parse_args_with_context(Some("/usr/local/libexec/owo-mux"), &[], None);
+        assert!(matches!(cli_bare, Ok(o) if !o.window && !o.headless));
+
+        let cli_psn = parse_args_with_context(
+            Some("/usr/local/libexec/owo-mux"),
+            &["-psn_0_42".to_owned()],
+            None,
+        );
+        assert!(matches!(cli_psn, Ok(o) if !o.window));
+
+        assert!(parse_args_with_context(bundle_argv0, &["-psn".to_owned()], None).is_err());
     }
 
     #[cfg(target_os = "macos")]

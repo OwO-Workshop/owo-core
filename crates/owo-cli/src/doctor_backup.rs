@@ -501,7 +501,22 @@ fn scan_verified_app_bundles_dir(
     Ok(Some(entries))
 }
 
+fn is_system_applications_bundle(app_path: &Path) -> bool {
+    app_path.parent() == Some(Path::new("/Applications")) && app_path.file_name().is_some()
+}
+
+const fn is_trusted_bundle_owner_and_mode(
+    uid: u32,
+    mode: u32,
+    expected_uid: u32,
+    allow_root_owner: bool,
+) -> bool {
+    let owner_ok = uid == expected_uid || (allow_root_owner && uid == 0);
+    owner_ok && (mode & 0o022) == 0
+}
+
 fn verify_bundle_chain(app_path: &Path, expected_uid: u32) -> Result<(), RpcError> {
+    let allow_root_owner = is_system_applications_bundle(app_path);
     let contents = app_path.join("Contents");
     let resources = contents.join("Resources");
     for dir in [app_path, contents.as_path(), resources.as_path()] {
@@ -515,13 +530,18 @@ fn verify_bundle_chain(app_path: &Path, expected_uid: u32) -> Result<(), RpcErro
             )));
         }
         let mode = meta.permissions().mode() & 0o7777;
-        if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+        if !is_trusted_bundle_owner_and_mode(meta.uid(), mode, expected_uid, allow_root_owner) {
             return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
                 path: dir.to_path_buf(),
                 mode,
                 uid: meta.uid(),
                 expected_uid,
-                reason: "app bundle directory must be same-UID and not group/world writable".into(),
+                reason: if allow_root_owner {
+                    "system /Applications bundle directory must be same-UID or root-owned and not group/world writable"
+                } else {
+                    "app bundle directory must be same-UID and not group/world writable"
+                }
+                .into(),
             }));
         }
     }
@@ -738,7 +758,7 @@ pub fn run_doctor_with_options(
                     });
                     run_component_checks(
                         owo_home,
-                        &install_prefix,
+                        &manifest.owning_root,
                         socket_path,
                         &manifest,
                         fix,
@@ -1487,13 +1507,21 @@ fn load_component_manifest(
         )
     })?;
     let mode = meta.permissions().mode() & 0o7777;
-    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+    let allow_root_owner = app_bundle_path
+        .as_deref()
+        .is_some_and(is_system_applications_bundle);
+    if !is_trusted_bundle_owner_and_mode(meta.uid(), mode, expected_uid, allow_root_owner) {
         return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
             path: path.to_path_buf(),
             mode,
             uid: meta.uid(),
             expected_uid,
-            reason: "component manifest must be same-UID and not group/world writable".into(),
+            reason: if allow_root_owner {
+                "system /Applications bundle manifest must be same-UID or root-owned and not group/world writable"
+            } else {
+                "component manifest must be same-UID and not group/world writable"
+            }
+            .into(),
         }));
     }
     let mut buf = Vec::new();
@@ -2309,6 +2337,7 @@ fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> b
         || rel.starts_with("bin/")
         || rel.starts_with("share/")
         || rel.starts_with("Applications/")
+        || rel.starts_with("Contents/")
         || manifest.executable_rel.as_deref() == Some(rel)
         || manifest.launch_bin_rel.as_deref() == Some(rel)
         || manifest.launch_executable_rel.as_deref() == Some(rel)
@@ -2750,4 +2779,192 @@ fn backup_records_to_json(records: &[BackupDbRecord]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Result<Self, io::Error> {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "owo-cli-doctor-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn system_applications_bundle_predicate_matches_only_system_applications() {
+        assert!(is_system_applications_bundle(Path::new(
+            "/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/home/dev/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/tmp/Applications/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/Applications/Sub/OwO Mux.app"
+        )));
+        assert!(!is_system_applications_bundle(Path::new(
+            "/Applications/.."
+        )));
+    }
+
+    #[test]
+    fn trusted_bundle_owner_and_mode_allows_root_0755_only_under_system_applications() {
+        let user_uid = 501;
+
+        assert!(is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, true));
+        assert!(is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, true));
+        assert!(is_trusted_bundle_owner_and_mode(
+            user_uid, 0o755, user_uid, true
+        ));
+
+        // Reject group/world writable 0775 / 0757 / 0664 even when owned by root.
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o775, user_uid, true));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o757, user_uid, true));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o664, user_uid, true));
+
+        // Reject non-root foreign UID even under /Applications.
+        assert!(!is_trusted_bundle_owner_and_mode(
+            999, 0o755, user_uid, true
+        ));
+
+        // Preserve strict same-UID on ~/Applications and $OWO_HOME.
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, false));
+        assert!(!is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, false));
+        assert!(is_trusted_bundle_owner_and_mode(
+            user_uid, 0o755, user_uid, false
+        ));
+    }
+
+    #[test]
+    fn verify_bundle_chain_rejects_group_writable_symlink_and_foreign_uid(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = ScopedTempDir::new("bundle-chain")?;
+        let app = tmp.0.join("OwO Mux.app");
+        let contents = app.join("Contents");
+        let resources = contents.join("Resources");
+        fs::create_dir_all(&resources)?;
+        for dir in [&app, &contents, &resources] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+        }
+        let uid = owo_ctl::transport::current_euid();
+
+        assert!(verify_bundle_chain(&app, uid).is_ok());
+
+        // Foreign UID rejected for non-/Applications bundles.
+        let foreign_uid = uid.wrapping_add(1);
+        assert!(matches!(
+            verify_bundle_chain(&app, foreign_uid),
+            Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions { .. }))
+        ));
+
+        // Group-writable 0775 rejected.
+        fs::set_permissions(&contents, fs::Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            verify_bundle_chain(&app, uid),
+            Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions { .. }))
+        ));
+        fs::set_permissions(&contents, fs::Permissions::from_mode(0o755))?;
+
+        // Symlink inside bundle chain rejected.
+        let target_res = tmp.0.join("target-res");
+        fs::create_dir_all(&target_res)?;
+        fs::remove_dir(&resources)?;
+        symlink(&target_res, &resources)?;
+        assert!(matches!(
+            verify_bundle_chain(&app, uid),
+            Err(RpcError::Ctl(owo_ctl::CtlError::SymlinkRefused(_)))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_doctor_probe_resolves_contents_macos_against_app_bundle_root(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = ScopedTempDir::new("bundle-probe")?;
+        let owo_home = tmp.0.join("owo-home");
+        fs::create_dir_all(&owo_home)?;
+        let app = tmp.0.join("OwO Mux.app");
+        let macos = app.join("Contents").join("MacOS");
+        let resources = app.join("Contents").join("Resources");
+        fs::create_dir_all(&macos)?;
+        fs::create_dir_all(&resources)?;
+        let bin = macos.join("owo-mux");
+        fs::write(&bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+
+        let manifest_path = resources.join("owo-component.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "service_id": "mux",
+                "version": "2.0.0",
+                "executable_rel": "Contents/MacOS/owo-mux",
+                "bundle_name": "OwO Mux.app",
+                "launch": {
+                    "bin_rel": "Contents/MacOS/owo-mux",
+                    "bundle_name": "OwO Mux.app",
+                    "label": "dev.owo.mux",
+                    "on_demand": true
+                },
+                "doctor": {
+                    "supports_fix": false,
+                    "checks": [{
+                        "id": "mux-bin",
+                        "kind": "path_exists",
+                        "target_rel": "Contents/MacOS/owo-mux",
+                        "fix_hint": "Reinstall OwO Mux.app"
+                    }]
+                }
+            }))?,
+        )?;
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644))?;
+
+        let uid = owo_ctl::transport::current_euid();
+        let manifest = load_component_manifest(&manifest_path, &app, Some(app.clone()), uid)?;
+        let mut checked_dbs = BTreeSet::new();
+        let mut checks = Vec::new();
+        run_component_checks(
+            &owo_home,
+            &manifest.owning_root,
+            &owo_home.join("global/run/owod.sock"),
+            &manifest,
+            false,
+            &mut checked_dbs,
+            &mut checks,
+        );
+        let probe = checks
+            .iter()
+            .find(|c| c.id == "component.mux.probe.mux-bin")
+            .ok_or("missing mux-bin probe")?;
+        assert_eq!(probe.status, "ok", "unexpected probe result: {probe:?}");
+        assert_eq!(
+            probe.target.as_deref(),
+            Some(bin.to_string_lossy().as_ref())
+        );
+
+        Ok(())
+    }
 }

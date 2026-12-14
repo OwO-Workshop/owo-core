@@ -7,6 +7,7 @@ MANIFEST_PATH="$ROOT_DIR/crates/owo-mux/owo-component.json"
 MODE="package"
 OUT_DIR=""
 BINARY_PATH=""
+VERSION_OVERRIDE=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -30,8 +31,16 @@ while [ "$#" -gt 0 ]; do
       BINARY_PATH="$2"
       shift 2
       ;;
+    --version)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "package-mux-app.sh: --version requires a version string" >&2
+        exit 2
+      fi
+      VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>]]"
+      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>] [--version <ver>]]"
       exit 0
       ;;
     *)
@@ -57,7 +66,8 @@ elif [ -z "$OUT_DIR" ]; then
   exit 2
 fi
 
-python3 - "$MANIFEST_PATH" "$OUT_DIR" "$BINARY_PATH" "$MODE" <<'PY'
+python3 - "$ROOT_DIR" "$MANIFEST_PATH" "$OUT_DIR" "$BINARY_PATH" "$VERSION_OVERRIDE" "$MODE" <<'PY'
+import copy
 import json
 import os
 import plistlib
@@ -67,10 +77,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-manifest_path = Path(sys.argv[1])
-out_dir = Path(sys.argv[2])
-binary_arg = sys.argv[3]
-mode = sys.argv[4]
+root_dir = Path(sys.argv[1])
+manifest_path = Path(sys.argv[2])
+out_dir = Path(sys.argv[3])
+binary_arg = sys.argv[4]
+version_arg = sys.argv[5]
+mode = sys.argv[6]
 
 with manifest_path.open("r", encoding="utf-8") as fh:
     manifest = json.load(fh)
@@ -82,18 +94,23 @@ bundle_name = manifest.get("bundle_name") or manifest.get("launch", {}).get("bun
 if not isinstance(bundle_name, str) or not bundle_name.endswith(".app"):
     raise SystemExit("manifest missing valid .app bundle_name")
 
-version = manifest.get("version")
+version = version_arg or manifest.get("version") or "2.0.0"
+if not isinstance(version, str) or not version.strip() or any(ch.isspace() for ch in version):
+    raise SystemExit(f"invalid version string: {version!r}")
 name = manifest.get("name", "OwO Mux")
 bundle_id = manifest.get("launch", {}).get("label", "dev.owo.mux")
 exec_rel = manifest.get("executable_rel") or manifest.get("launch", {}).get("bin_rel")
 if not isinstance(exec_rel, str) or not exec_rel:
     raise SystemExit("manifest missing executable_rel / launch.bin_rel")
 exec_name = Path(exec_rel).name
+bundle_exec_rel = f"Contents/MacOS/{exec_name}"
 
 app_dir = out_dir / bundle_name
 contents_dir = app_dir / "Contents"
 macos_dir = contents_dir / "MacOS"
+resources_dir = contents_dir / "Resources"
 macos_dir.mkdir(parents=True, exist_ok=True)
+resources_dir.mkdir(parents=True, exist_ok=True)
 
 plist_path = contents_dir / "Info.plist"
 plist_data = {
@@ -106,7 +123,7 @@ plist_data = {
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": version,
     "CFBundleVersion": version,
-    "LSMinimumSystemVersion": "14.0",
+    "LSMinimumSystemVersion": "15.0",
     "NSHighResolutionCapable": True,
 }
 with plist_path.open("wb") as fh:
@@ -120,9 +137,69 @@ if binary_arg:
     shutil.copy2(src_bin, dest_bin)
 else:
     dest_bin.write_text("#!/bin/sh\nexec owo-mux \"$@\"\n", encoding="utf-8")
-dest_bin.chmod(0o755)
 
-# Validate generated bundle structure and Info.plist against owo-component.json.
+# Emit bundle-relative Contents/Resources/owo-component.json pointing at Contents/MacOS/owo-mux.
+bundle_manifest = copy.deepcopy(manifest)
+bundle_manifest["version"] = version
+bundle_manifest["executable_rel"] = bundle_exec_rel
+launch = bundle_manifest.setdefault("launch", {})
+if isinstance(launch, dict):
+    launch["bin_rel"] = bundle_exec_rel
+doctor = bundle_manifest.get("doctor")
+if isinstance(doctor, dict):
+    checks = doctor.get("checks")
+    if isinstance(checks, list):
+        for chk in checks:
+            if isinstance(chk, dict) and chk.get("target_rel") == exec_rel:
+                chk["target_rel"] = bundle_exec_rel
+                hint = chk.get("fix_hint")
+                if isinstance(hint, str) and exec_rel in hint:
+                    chk["fix_hint"] = hint.replace(exec_rel, bundle_exec_rel)
+
+dest_manifest = resources_dir / "owo-component.json"
+dest_manifest.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
+
+# Bundle spec/fonts/* into Contents/Resources/fonts/ when present.
+copied_fonts = []
+fonts_src = root_dir / "spec" / "fonts"
+if fonts_src.is_dir():
+    font_entries = sorted(
+        p for p in fonts_src.iterdir()
+        if not p.name.startswith(".") and not p.is_symlink() and p.is_file()
+    )
+    if font_entries:
+        fonts_dest = resources_dir / "fonts"
+        fonts_dest.mkdir(parents=True, exist_ok=True)
+        for src_font in font_entries:
+            dst_font = fonts_dest / src_font.name
+            shutil.copy2(src_font, dst_font)
+            copied_fonts.append(dst_font)
+
+# Enforce chmod -R go-w (0755 dirs/executables, 0644 data files) with zero symlinks.
+def normalize_permissions(root: Path, executable: Path) -> None:
+    exec_resolved = executable.resolve()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        if dp.is_symlink():
+            raise SystemExit(f"symlink disallowed in bundle: {dp}")
+        os.chmod(dp, 0o755)
+        for dname in dirnames:
+            sub = dp / dname
+            if sub.is_symlink():
+                raise SystemExit(f"symlink disallowed in bundle: {sub}")
+            os.chmod(sub, 0o755)
+        for fname in filenames:
+            fp = dp / fname
+            if fp.is_symlink():
+                raise SystemExit(f"symlink disallowed in bundle: {fp}")
+            if fp.resolve() == exec_resolved:
+                os.chmod(fp, 0o755)
+            else:
+                os.chmod(fp, 0o644)
+
+normalize_permissions(app_dir, dest_bin)
+
+# Validate generated bundle structure, Info.plist, owo-component.json, fonts, and modes.
 with plist_path.open("rb") as fh:
     loaded = plistlib.load(fh)
 
@@ -133,16 +210,48 @@ assert loaded["CFBundleExecutable"] == exec_name
 assert loaded["CFBundleVersion"] == version
 assert loaded["CFBundleShortVersionString"] == version
 assert loaded["CFBundlePackageType"] == "APPL"
+assert loaded["LSMinimumSystemVersion"] == "15.0"
 assert loaded["NSHighResolutionCapable"] is True
 
-st = dest_bin.stat()
+with dest_manifest.open("r", encoding="utf-8") as fh:
+    loaded_manifest = json.load(fh)
+assert loaded_manifest["schema_version"] == 2
+assert loaded_manifest["service_id"] == "mux"
+assert loaded_manifest["version"] == version
+assert loaded_manifest["executable_rel"] == bundle_exec_rel
+assert loaded_manifest["launch"]["bin_rel"] == bundle_exec_rel
+assert (app_dir / loaded_manifest["executable_rel"]).is_file()
+
+for font_path in copied_fonts:
+    assert font_path.is_file() and not font_path.is_symlink()
+
+st = dest_bin.lstat()
 if not stat.S_ISREG(st.st_mode) or (st.st_mode & stat.S_IXUSR) == 0:
     raise SystemExit(f"bundle binary is not executable: {dest_bin}")
+
+for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False):
+    dp = Path(dirpath)
+    for item in [dp, *(dp / d for d in dirnames), *(dp / f for f in filenames)]:
+        lst = item.lstat()
+        if stat.S_ISLNK(lst.st_mode):
+            raise SystemExit(f"symlink found in bundle: {item}")
+        perm = stat.S_IMODE(lst.st_mode)
+        if (perm & 0o022) != 0:
+            raise SystemExit(f"group/world writable entry in bundle: {item} ({oct(perm)})")
+        if stat.S_ISDIR(lst.st_mode) and perm != 0o755:
+            raise SystemExit(f"bundle directory mode must be 0755: {item} ({oct(perm)})")
+        if stat.S_ISREG(lst.st_mode):
+            expected_mode = 0o755 if item == dest_bin else 0o644
+            if perm != expected_mode:
+                raise SystemExit(
+                    f"bundle file mode mismatch: {item} ({oct(perm)} != {oct(expected_mode)})"
+                )
 
 if sys.platform == "darwin" and shutil.which("plutil"):
     subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
 
 print(
-    f"ok: validated {bundle_name} ({bundle_id} v{version}, exec={exec_name}, mode={mode})"
+    f"ok: validated {bundle_name} ({bundle_id} v{version}, exec={bundle_exec_rel}, "
+    f"fonts={len(copied_fonts)}, mode={mode})"
 )
 PY
