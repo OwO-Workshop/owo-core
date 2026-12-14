@@ -12,15 +12,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::agent_profile::{
-    canonical_profile_id, detect_agent_profile, parse_agy_usage_json, parse_usage_txt,
-    probe_local_ctx_for_profile, profile_by_id, read_tail_bounded_nofollow, split_command_line,
-    AgentProfile, LocalSessionProbe, ProviderQuotaReading, MAX_LOCAL_TELEMETRY_READ_BYTES,
+    canonical_profile_id, detect_agent_profile, probe_local_ctx_for_profile, profile_by_id,
+    split_command_line, AgentProfile, LocalSessionProbe, ProviderQuotaReading,
 };
 use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
@@ -37,8 +35,7 @@ const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
 const CLI_AUTH_INTERVAL: Duration = Duration::from_secs(30);
 const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
-const PROVIDER_QUOTA_INTERVAL: Duration = Duration::from_secs(30);
-/// Background polling interval for live GitHub issues (`OwO-Workshop/owo-core-v2#120`).
+/// Poll interval for injected ticket fixtures and cached owner snapshots (`OwO-Workshop/owo-core-v2#120`).
 pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
@@ -133,7 +130,7 @@ pub struct VolumesSample {
     pub ext_ssd_total_tb: f32,
 }
 
-/// Result of a background `gh issue list` refresh.
+/// Result of an owner-projected ticket read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuesRefresh {
     pub tickets: Vec<TicketEntry>,
@@ -795,60 +792,6 @@ pub fn resolve_workspace_root(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
-/// Executes `gh issue list --state open --limit 25 --json number,title,state,labels,body,url`
-/// inside the enclosing git repository root of `cwd` (intended for background thread execution,
-/// never the UI thread). Fails closed cleanly when `cwd` is outside a git repository.
-#[must_use]
-pub fn fetch_github_issues(cwd: &Path) -> IssuesRefresh {
-    let Some(repo_root) = resolve_git_repo_root(cwd) else {
-        return IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
-        };
-    };
-    let output = Command::new("gh")
-        .args([
-            "issue",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            "25",
-            "--json",
-            "number,title,state,labels,body,url",
-        ])
-        .current_dir(&repo_root)
-        .output();
-
-    let Ok(out) = output else {
-        return IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
-        };
-    };
-    if !out.status.success() {
-        return IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
-        };
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    match parse_gh_issues_json(&stdout, None) {
-        Ok(tickets) if tickets.is_empty() => IssuesRefresh {
-            tickets,
-            empty_message: "No open issues".to_owned(),
-        },
-        Ok(tickets) => IssuesRefresh {
-            tickets,
-            empty_message: String::new(),
-        },
-        Err(_) => IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
-        },
-    }
-}
-
 /// Resolves the OwO artifacts directory (`$OWO_HOME/artifacts`, defaulting to `$HOME/.owo/artifacts`).
 #[must_use]
 pub fn resolve_artifacts_dir(owo_home_override: Option<&Path>) -> Option<PathBuf> {
@@ -1477,16 +1420,6 @@ fn run_readonly_cli(program: &str, args: &[&str]) -> (bool, String, String) {
     }
 }
 
-fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
-    if stderr.is_empty() {
-        stdout.to_owned()
-    } else if stdout.is_empty() {
-        stderr.to_owned()
-    } else {
-        format!("{stdout}\n{stderr}")
-    }
-}
-
 /// Parses `ps -Ao pid=,ppid=,args=` stdout into structured [`PsProcEntry`] rows.
 #[must_use]
 pub fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
@@ -1688,58 +1621,6 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
         claude_dir.as_deref(),
         current_unix_ms(),
     )
-}
-
-/// Polls read-only `agy usage --json` (Gate 7 clean direct argv, zero credentials) and optional
-/// `$OWO_HOME/cache/usage.txt` (bounded `<= 64 KiB` `O_NOFOLLOW`) off the render thread.
-#[must_use]
-pub fn probe_provider_quotas(owo_home_override: Option<&Path>) -> Vec<ProviderQuotaReading> {
-    let now_ms = current_unix_ms();
-    let mut out = Vec::new();
-
-    let (agy_ok, agy_out, _agy_err) = run_readonly_cli("agy", &["usage", "--json"]);
-    if agy_ok {
-        if let Some(reading) = parse_agy_usage_json(&agy_out, now_ms) {
-            out.push(reading);
-        }
-    }
-
-    let owo_base = owo_home_override
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("OWO_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| user_home_dir().map(|h| h.join(".owo")));
-    if let Some(base) = owo_base {
-        let usage_path = base.join("cache").join("usage.txt");
-        if let Some(bytes) = read_tail_bounded_nofollow(&usage_path, MAX_LOCAL_TELEMETRY_READ_BYTES)
-        {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(reading) = parse_usage_txt(&text, now_ms) {
-                out.push(reading);
-            }
-        }
-    }
-
-    out
-}
-
-/// Probes read-only CLI auth status for Gemini (`agy`), GitHub (`gh`), and Tailscale (`tailscale`).
-/// Intended for background thread execution inside [`LiveDataPoller`], never the UI thread.
-#[must_use]
-pub fn probe_cli_auth_providers() -> Vec<AuthProviderSummary> {
-    let (agy_ok, agy_out, agy_err) = run_readonly_cli("agy", &["login", "--status"]);
-    let gemini = parse_agy_auth_status(agy_ok, &combine_stdout_stderr(&agy_out, &agy_err));
-
-    let (gh_ok, gh_out, gh_err) = run_readonly_cli("gh", &["auth", "status"]);
-    let github = parse_gh_auth_status(gh_ok, &combine_stdout_stderr(&gh_out, &gh_err));
-
-    let (ts_ok, ts_out, _ts_err) = run_readonly_cli("tailscale", &["status", "--json"]);
-    let tailscale = parse_tailscale_auth_status(ts_ok, &ts_out);
-
-    vec![gemini, github, tailscale]
 }
 
 fn parse_auth_status(raw: &str) -> AuthProviderStatus {
@@ -2072,10 +1953,10 @@ pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
 /// Injected file fixture callback for [`LiveDataPoller`].
 pub type FilesProbe = Box<dyn FnMut(&Path) -> Vec<ArtifactEntry> + Send>;
 
-/// CLI Fleet Auth probe callback for [`LiveDataPoller`].
+/// Fixture-only Fleet Auth probe callback for [`LiveDataPoller`].
 pub type AuthProbe = Box<dyn FnMut() -> Vec<AuthProviderSummary> + Send>;
 
-/// GitHub issues fetcher callback for [`LiveDataPoller`].
+/// Fixture-only ticket fetcher callback for [`LiveDataPoller`].
 pub type IssuesProbe = Box<dyn FnMut(&Path) -> IssuesRefresh + Send>;
 
 /// Sampling hooks injected into [`LiveDataPoller`] (real host samplers in prod; fast fakes in tests).
@@ -2092,17 +1973,14 @@ type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUp
 struct InternalLiveDataProbes {
     sample_metrics: MetricsProbe,
     scan_files: Option<SessionFilesProbe>,
-    probe_auth: AuthProbe,
-    fetch_issues: IssuesProbe,
+    probe_auth: Option<AuthProbe>,
+    fetch_issues: Option<IssuesProbe>,
     probe_agent_telemetry: AgentTelemetryProbe,
-    enable_quota_probe: bool,
-    quota_owo_home: Option<PathBuf>,
 }
 
 impl InternalLiveDataProbes {
-    fn system_default_with_owo_home(owo_home: Option<PathBuf>) -> Self {
+    fn system_default() -> Self {
         let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
-        let quota_owo_home = owo_home.clone();
         Self {
             sample_metrics: Box::new(move || {
                 (
@@ -2112,11 +1990,9 @@ impl InternalLiveDataProbes {
                 )
             }),
             scan_files: None,
-            probe_auth: Box::new(probe_cli_auth_providers),
-            fetch_issues: Box::new(fetch_github_issues),
+            probe_auth: None,
+            fetch_issues: None,
             probe_agent_telemetry: Box::new(probe_sessions_agent_telemetry),
-            enable_quota_probe: true,
-            quota_owo_home,
         }
     }
 
@@ -2124,11 +2000,9 @@ impl InternalLiveDataProbes {
         Self {
             sample_metrics: probes.sample_metrics,
             scan_files: Some(Box::new(move |_session_id, cwd| (probes.scan_files)(cwd))),
-            probe_auth: probes.probe_auth,
-            fetch_issues: probes.fetch_issues,
+            probe_auth: Some(probes.probe_auth),
+            fetch_issues: Some(probes.fetch_issues),
             probe_agent_telemetry: Box::new(|_| Vec::new()),
-            enable_quota_probe: false,
-            quota_owo_home: None,
         }
     }
 }
@@ -2156,8 +2030,8 @@ struct PollerSignal {
     cwd_gen: u64,
 }
 
-/// Non-blocking background sampler thread feeding live macOS metrics,
-/// CLI Fleet Auth status, and GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without
+/// Only metrics and local telemetry run here in production. Control supplies
+/// artifacts, auth and tickets to [`crate::runtime_bridge::MuxRuntime`] without
 /// ever stalling the render loop.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
@@ -2174,31 +2048,31 @@ impl LiveDataPoller {
         Self::spawn_with_owo_home(initial_cwd, None)
     }
 
-    /// Spawns the background live-data sampler rooted at `initial_cwd` and `$OWO_HOME` override.
+    /// Compatibility entry point. The owner services now resolve all product storage.
     #[must_use]
-    pub fn spawn_with_owo_home(initial_cwd: PathBuf, owo_home: Option<PathBuf>) -> Self {
+    pub fn spawn_with_owo_home(initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
         Self::spawn_internal(
             ActivePollTarget {
                 session_id: None,
                 cwd: initial_cwd,
             },
-            InternalLiveDataProbes::system_default_with_owo_home(owo_home),
+            InternalLiveDataProbes::system_default(),
         )
     }
 
-    /// Spawns the background live-data sampler scoped to `(session_id, initial_cwd)` and `$OWO_HOME`.
+    /// Session-scoped sampler. The owner services now resolve all product storage.
     #[must_use]
     pub fn spawn_with_session_and_owo_home(
         session_id: String,
         initial_cwd: PathBuf,
-        owo_home: Option<PathBuf>,
+        _owo_home: Option<PathBuf>,
     ) -> Self {
         Self::spawn_internal(
             ActivePollTarget {
                 session_id: normalize_session_id(session_id),
                 cwd: initial_cwd,
             },
-            InternalLiveDataProbes::system_default_with_owo_home(owo_home),
+            InternalLiveDataProbes::system_default(),
         )
     }
 
@@ -2272,8 +2146,7 @@ impl LiveDataPoller {
         }
     }
 
-    /// Wakes the background poller immediately to re-fetch metrics, workspace files, CLI auth,
-    /// and GitHub issues without waiting for their periodic intervals (non-blocking).
+    /// Request immediate local sampling. The Control bridge handles explicit owner refreshes.
     pub fn trigger_refresh(&self) {
         let (lock, cvar) = &*self.signal;
         if let Ok(mut guard) = lock.lock() {
@@ -2282,7 +2155,7 @@ impl LiveDataPoller {
         }
     }
 
-    /// Updates the watched working directory (triggers immediate files + GitHub issues refresh).
+    /// Updates the watched working directory and triggers local sampling.
     pub fn set_active_cwd(&self, cwd: PathBuf) {
         let changed = self.active_target.lock().ok().is_some_and(|mut guard| {
             if guard.cwd != cwd {
@@ -2301,8 +2174,7 @@ impl LiveDataPoller {
         }
     }
 
-    /// Updates the active `(session_id, cwd)` pair and immediately triggers an issues
-    /// refresh whenever either the active session or its working directory changes.
+    /// Update the active session and directory, waking the sampler when either changes.
     pub fn set_active_session(&self, session_id: String, cwd: PathBuf) {
         let next = ActivePollTarget {
             session_id: normalize_session_id(session_id),
@@ -2373,10 +2245,6 @@ fn run_live_data_loop(
     let mut last_auth_at: Option<Instant> = None;
     let mut last_issues_at: Option<Instant> = None;
     let mut last_agent_telemetry_at: Option<Instant> = None;
-    let mut last_quota_at: Option<Instant> = None;
-    let quota_in_flight = Arc::new(AtomicBool::new(false));
-    let enable_quota_probe = probes.enable_quota_probe;
-    let quota_owo_home = probes.quota_owo_home.clone();
     let mut last_target: Option<ActivePollTarget> = None;
     let mut seen_refresh_gen: u64 = 0;
 
@@ -2456,8 +2324,8 @@ fn run_live_data_loop(
 
         let need_auth = force_refresh
             || last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
-        if need_auth {
-            let providers = (probes.probe_auth)();
+        if let (true, Some(probe)) = (need_auth, &mut probes.probe_auth) {
+            let providers = probe();
             if tx
                 .send(LiveDataUpdate::CliAuthProviders(providers))
                 .is_err()
@@ -2498,45 +2366,12 @@ fn run_live_data_loop(
             continue;
         }
 
-        let need_quota = enable_quota_probe
-            && (force_refresh
-                || last_quota_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= PROVIDER_QUOTA_INTERVAL));
-        if need_quota {
-            let in_flight = Arc::clone(&quota_in_flight);
-            if !in_flight.swap(true, Ordering::AcqRel) {
-                let quota_tx = tx.clone();
-                let owo_home_for_quota = quota_owo_home.clone();
-                let spawned = thread::Builder::new()
-                    .name("owo-mux-quota-probe".to_owned())
-                    .spawn(move || {
-                        for quota in probe_provider_quotas(owo_home_for_quota.as_deref()) {
-                            if quota_tx.send(LiveDataUpdate::ProviderQuota(quota)).is_err() {
-                                break;
-                            }
-                        }
-                        in_flight.store(false, Ordering::Release);
-                    });
-                if spawned.is_err() {
-                    quota_in_flight.store(false, Ordering::Release);
-                }
-            }
-            last_quota_at = Some(Instant::now());
-        }
-
-        if poller_is_shutdown(&signal) {
-            break;
-        }
-        if poller_target_changed(&signal, seen_cwd_gen) {
-            continue;
-        }
-
         let need_issues = force_refresh
             || target_changed
             || last_issues_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
-        if need_issues {
-            let refresh = (probes.fetch_issues)(&target.cwd);
+        if let (true, Some(probe)) = (need_issues, &mut probes.fetch_issues) {
+            let refresh = probe(&target.cwd);
             let updated_unix_ms = current_unix_ms();
             let update = match target.session_id {
                 Some(ref sid) => LiveDataUpdate::SessionGithubIssues {
@@ -2895,8 +2730,10 @@ mod daemon_health_tests {
             .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json" | "global-unrelated.md")));
 
         // Poller immediately wakes and tags updates when active session changes.
-        let mut probes =
-            InternalLiveDataProbes::system_default_with_owo_home(Some(owo_home.clone()));
+        let mut probes = InternalLiveDataProbes::system_default();
+        assert!(probes.scan_files.is_none());
+        assert!(probes.probe_auth.is_none());
+        assert!(probes.fetch_issues.is_none());
         probes.scan_files = Some(Box::new(move |id, dir| {
             scan_session_artifacts(id.unwrap_or_default(), dir, Some(&owo_home), 25)
         }));

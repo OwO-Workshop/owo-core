@@ -326,12 +326,17 @@ fn compare_actions(declared: &BTreeSet<String>, compiled: &BTreeSet<String>) -> 
     Ok(())
 }
 
+#[path = "control_parity/workspace.rs"]
+mod workspace;
+
 // Frozen at the pre-gate commit. Editing inventory.json cannot extend this
 // exception. A case function must complete a real replay before returning Ok.
 type Case = (&'static str, fn() -> Result);
 const CASES: &[Case] = &[
     ("mux.caffeine", caffeine_parity),
     ("hw.inject", hw_inject_k1_parity),
+    ("auth.workspace_status", workspace::status),
+    ("auth.workspace_refresh", workspace::refresh),
     ("ptyd.preset", presets::catalog),
     ("ptyd.session_create", presets::launch),
     ("ptyd.artifact_list", artifacts::list),

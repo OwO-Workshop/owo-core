@@ -11,6 +11,7 @@ pub mod probe;
 pub mod secret_guard;
 pub mod service;
 pub mod store;
+mod workspace;
 
 /// Embedded `owo-component.json` manifest for schema self-validation.
 pub const COMPONENT_MANIFEST_JSON: &str = include_str!("../owo-component.json");

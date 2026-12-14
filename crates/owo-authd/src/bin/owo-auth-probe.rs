@@ -96,7 +96,70 @@ fn collect_observations(
     out
 }
 
+/// Separate one-shot process. Never pass raw provider output through Control.
+fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Value, String> {
+    let enabled = |p: AuthProvider| providers.iter().any(|name| name == p.as_str());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as u64;
+    let mut issues = None;
+    if enabled(AuthProvider::Gh)
+        && std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .ancestors()
+            .any(|dir| dir.join(".git").exists())
+    {
+        let output = executor.run_probe(
+            "gh",
+            &[
+                "issue",
+                "list",
+                "--state",
+                "open",
+                "--limit",
+                "25",
+                "--json",
+                "number,title,state,labels,body,url",
+            ],
+        );
+        if output.exit_ok {
+            if let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&output.stdout) {
+                for row in &mut rows {
+                    if let Some(body) = row.get("body").and_then(Value::as_str) {
+                        row["body"] = Value::String(body.chars().take(1024).collect());
+                    }
+                }
+                issues = Some(rows);
+            }
+        }
+    }
+    let profiles = [AuthProvider::Gh, AuthProvider::Agy, AuthProvider::Tailscale]
+        .into_iter()
+        .filter(|p| enabled(*p))
+        .flat_map(|p| probe_provider_with_executor(executor, p, &[], now))
+        .collect::<Vec<_>>();
+    let quota = if enabled(AuthProvider::Agy) {
+        let usage = executor.run_probe("agy", &["usage", "--json"]);
+        usage
+            .exit_ok
+            .then(|| owo_ctl::agent_profile::parse_agy_usage_json(&usage.stdout, now))
+            .flatten()
+    } else {
+        None
+    };
+    Ok(serde_json::json!({"profiles":profiles,"issues":issues,"quota":quota}))
+}
+
 fn run() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("--workspace") {
+        let report = workspace(
+            &std::env::args().skip(2).collect::<Vec<_>>(),
+            &SystemCliProbeExecutor,
+        )?;
+        println!("{report}");
+        return Ok(());
+    }
     let cli = parse_args(std::env::args())?;
     if cli.version {
         println!(
@@ -186,6 +249,40 @@ mod tests {
     fn synthetic_gh_token() -> String {
         let prefix = ["g", "h", "o", "_"].concat();
         format!("{prefix}FakeTokenShouldNeverLeak1234567890")
+    }
+
+    #[test]
+    fn workspace_filters_disabled_providers_and_caps_issue_previews() -> Result<(), String> {
+        struct Fixture;
+        impl CliProbeExecutor for Fixture {
+            fn run_probe(&self, program: &str, args: &[&str]) -> CliProbeOutput {
+                assert_eq!(program, "gh");
+                if args.starts_with(&["issue", "list"]) {
+                    return CliProbeOutput{exit_ok:true,stdout:serde_json::json!([{"number":1,"title":"Issue","body":"æ".repeat(4000)}]).to_string(),stderr:String::new()};
+                }
+                MockProbeExecutor.run_probe(program, args)
+            }
+        }
+        let report = workspace(&["gh".to_owned()], &Fixture)?;
+        assert_eq!(report["profiles"][0]["profile"], "octocat");
+        assert!(!report.to_string().contains(&synthetic_gh_token()));
+        // A source archive may be tested without a Git checkout.
+        if std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .ancestors()
+            .any(|dir| dir.join(".git").exists())
+        {
+            assert_eq!(
+                report["issues"][0]["body"]
+                    .as_str()
+                    .map(|s| s.chars().count()),
+                Some(1024)
+            );
+        }
+        let disabled = workspace(&[], &Fixture)?;
+        assert_eq!(disabled["profiles"], serde_json::json!([]));
+        assert!(disabled["issues"].is_null());
+        Ok(())
     }
 
     struct MockProbeExecutor;
