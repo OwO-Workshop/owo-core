@@ -11,7 +11,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +26,11 @@ use owo_ctl::stream::{
 use owo_ctl::{CtlError, ErrorCode, MAX_FRAME_BYTES};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+// On Darwin, overlapping other descriptor fixtures with the socket round trip
+// intermittently yields EOF before the payload. Keep that single handoff
+// exclusive while the other descriptor fixtures run together.
+static SOCKET_HANDOFF: RwLock<()> = RwLock::new(());
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -318,6 +323,7 @@ fn stream_transport_accepts_fd_shm_inband_and_rejects_legacy_paths() -> TestResu
 
 #[test]
 fn scm_rights_round_trip_socket_sets_cloexec_and_transfers_data() -> TestResult {
+    let _handoff = SOCKET_HANDOFF.write()?;
     let (ctl_tx, ctl_rx) = UnixStream::pair()?;
     let (mut data_a, data_b) = UnixStream::pair()?;
 
@@ -350,6 +356,7 @@ fn scm_rights_round_trip_socket_sets_cloexec_and_transfers_data() -> TestResult 
 
 #[test]
 fn scm_rights_blob_and_fstat_kind_mismatch_fail_closed() -> TestResult {
+    let _handoff = SOCKET_HANDOFF.read()?;
     let tmp = TempTestDir::create("stream-blob")?;
     let blob_path = tmp.path().join("drop.bin");
     fs::write(&blob_path, b"owo-blob-data")?;
@@ -451,6 +458,7 @@ fn scm_rights_blob_and_fstat_kind_mismatch_fail_closed() -> TestResult {
 
 #[test]
 fn scm_rights_rejects_eof_zero_fds_and_more_than_one_fd_without_leaking() -> TestResult {
+    let _handoff = SOCKET_HANDOFF.read()?;
     let (mut ctl_tx, ctl_rx) = UnixStream::pair()?;
     let mut marker = [0u8; 4];
 
@@ -486,6 +494,7 @@ fn scm_rights_rejects_eof_zero_fds_and_more_than_one_fd_without_leaking() -> Tes
 
 #[test]
 fn scm_rights_msg_ctrunc_fails_closed_without_leaking_fds() -> TestResult {
+    let _handoff = SOCKET_HANDOFF.read()?;
     let (ctl_tx, ctl_rx) = UnixStream::pair()?;
     let excess = MAX_RECV_CMSG_FDS + 4;
     let mut readers = Vec::with_capacity(excess);
@@ -665,6 +674,7 @@ fn inband_msb_frame_round_trip_and_cbor_bit_30_reserved() -> TestResult {
 
 #[test]
 fn shm_seqlock_header_unlinked_and_scm_rights_handoff() -> TestResult {
+    let _handoff = SOCKET_HANDOFF.read()?;
     assert_eq!(SHM_HEADER_BYTES, 16);
     assert_eq!(size_of::<ShmSeqlockHeader>(), 16);
     assert_eq!(align_of::<ShmSeqlockHeader>(), 16);
