@@ -37,9 +37,9 @@ use crate::headless::{
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    DropTarget, FolderGroup, KeybarKeyId, LeftRailRenderOptions, LeftRailState, SessionDropOutcome,
-    SessionItem, SessionKind, SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP,
-    KEYCAP_HEIGHT,
+    resolve_habitat_hat, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
+    LeftRailRenderOptions, LeftRailState, SessionDropOutcome, SessionItem, SessionKind,
+    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
@@ -342,6 +342,12 @@ pub enum AuthShellAction {
         provider: Option<String>,
         profile: Option<String>,
     },
+}
+
+/// Queued `owo-buddyd` RPC action drained by `runtime_bridge.rs` for `owod` `service.call`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuddyShellAction {
+    PropEvent { prop_id: String, event: String },
 }
 
 const fn persisted_workspace_version() -> u32 {
@@ -848,6 +854,8 @@ pub struct BoringShell {
     live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
     pending_auth_actions: Vec<AuthShellAction>,
+    pending_buddy_actions: Vec<BuddyShellAction>,
+    last_prop_click: Option<(HabitatPropSide, u64)>,
     pending_refresh: Option<RefreshRequest>,
     pending_workspace_restore: Option<PersistedMuxWorkspace>,
     slots: [Box<dyn MuxSlotBridge>; 6],
@@ -993,6 +1001,8 @@ impl BoringShell {
             live_pty_enabled: true,
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
+            pending_buddy_actions: Vec::new(),
+            last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
             slots: [
@@ -1113,6 +1123,8 @@ impl BoringShell {
             live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
+            pending_buddy_actions: Vec::new(),
+            last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
             slots: [
@@ -1139,6 +1151,16 @@ impl BoringShell {
     #[must_use]
     pub fn reduce_motion(&self) -> bool {
         self.settings.reduce_motion()
+    }
+
+    #[must_use]
+    pub fn mux_buddy_gear(&self) -> bool {
+        self.settings.mux_buddy_gear()
+    }
+
+    #[must_use]
+    pub fn buddy_roaming(&self) -> bool {
+        self.settings.buddy_roaming()
     }
 
     pub fn set_reduce_motion(&mut self, reduce: bool, ts_ms: u64) {
@@ -2349,7 +2371,8 @@ impl BoringShell {
         let reduce = self.reduce_motion();
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
         if is_fun {
-            self.left_rail.tick_habitat(now_ms, reduce);
+            let roaming = self.buddy_roaming();
+            self.left_rail.tick_habitat(now_ms, reduce, roaming);
         }
 
         let _ = self.expire_keycap_flash(now_ms);
@@ -2458,6 +2481,11 @@ impl BoringShell {
     /// for `owod` `service.call` dispatch to `owo-authd`.
     pub fn take_auth_actions(&mut self) -> Vec<AuthShellAction> {
         std::mem::take(&mut self.pending_auth_actions)
+    }
+
+    /// Drains queued `owo-buddyd` RPC actions (`prop_event`) for `owod` `service.call` dispatch.
+    pub fn take_buddy_actions(&mut self) -> Vec<BuddyShellAction> {
+        std::mem::take(&mut self.pending_buddy_actions)
     }
 
     /// Returns whether Tier 2/3 profile switching requires confirmation (`auth.switch_confirm`,
@@ -2902,7 +2930,7 @@ impl BoringShell {
             folders,
             sessions,
             habitat_buddy_id: Some(habitat.helper_buddy_id().to_owned()),
-            habitat_hat: (habitat.hat != BuddyHat::None).then(|| habitat.hat.id().to_owned()),
+            habitat_hat: (habitat.hat != BuddyHat::Auto).then(|| habitat.hat.id().to_owned()),
             habitat_accessory: (habitat.accessory != BuddyAccessory::None)
                 .then(|| habitat.accessory.id().to_owned()),
         }
@@ -4282,7 +4310,8 @@ impl BoringShell {
             )
             .with_hovered_id(self.hovered_id.as_deref())
             .with_hold_delete(hold_delete_arg)
-            .with_buddy_catalog(&self.buddy_catalog);
+            .with_buddy_catalog(&self.buddy_catalog)
+            .with_buddy_gear(self.mux_buddy_gear());
 
         self.left_rail.append_v16_left_rail_scene(
             Rect::new(lx, ly, lw, lh),
@@ -5481,7 +5510,7 @@ impl BoringShell {
                 Rect::new(buddy_x, buddy_y, 40.0, 40.0),
                 BuddyStyle {
                     flip_x: !self.helper_facing_right,
-                    hat: hab.effective_hat(&theme.palette_id),
+                    hat: hab.effective_hat_with_gear(&theme.palette_id, self.mux_buddy_gear()),
                     accessory: hab.accessory,
                     badge,
                     biome_id: &theme.palette_id,
@@ -6579,15 +6608,8 @@ impl BoringShell {
         let preview_anim = OrganicAnim::new(preview_pose.frame_duration_ms().saturating_mul(8), 10);
         let preview_seed = derive_anim_seed(scene.anim_seed, "buddy_customizer_preview");
         let col = preview_anim.step(now_ms, preview_seed, 8, self.reduce_motion()) as u32;
-        let resolved_hat = if active_hat == BuddyHat::None {
-            match theme.palette_id.as_str() {
-                "christmas" => BuddyHat::Santa,
-                "deep-ocean" => BuddyHat::Scuba,
-                _ => BuddyHat::None,
-            }
-        } else {
-            active_hat
-        };
+        let resolved_hat =
+            resolve_habitat_hat(active_hat, &theme.palette_id, self.mux_buddy_gear());
         self.buddy_catalog.push_buddy_composite(
             scene,
             "buddy_picker_spotlight_sprite",
@@ -7252,6 +7274,7 @@ impl BoringShell {
         );
 
         // Layer 2 (`Z_CHROME_ORNAMENT`): Chrome & Habitat slots + Fun-mode biome frame ornaments.
+        let buddy_gear = self.mux_buddy_gear();
         for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
             if let Some(mut desc) = slot.sync_frame(now_ms, theme.mode)? {
                 let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
@@ -7326,7 +7349,7 @@ impl BoringShell {
                             ambient_rect,
                             BuddyStyle {
                                 flip_x: !hab.facing_right,
-                                hat: hab.effective_hat(&theme.palette_id),
+                                hat: hab.effective_hat_with_gear(&theme.palette_id, buddy_gear),
                                 accessory: hab.accessory,
                                 badge: if has_alert {
                                     BuddyBadge::AlertBang
@@ -10490,7 +10513,6 @@ impl BoringShell {
             }
             "habitat_buddy" => {
                 if self.effective_display_mode() == DisplayMode::Fun {
-                    self.left_rail.habitat_click_buddy();
                     self.close_all_overlays();
                     self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
                     self.buddy_picker_tab = BuddyPickerTab::Buddy;
@@ -10502,7 +10524,33 @@ impl BoringShell {
                 }
                 "click:habitat_buddy".to_owned()
             }
-            "habitat_stage" | "habitat_prop_left" | "habitat_prop_right" => {
+            "habitat_prop_left" | "habitat_prop_right" => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    let side = if target_id == "habitat_prop_left" {
+                        HabitatPropSide::Left
+                    } else {
+                        HabitatPropSide::Right
+                    };
+                    let is_double = count >= 2
+                        || self.last_prop_click.is_some_and(|(prev_side, prev_ms)| {
+                            prev_side == side && now_ms.saturating_sub(prev_ms) <= 450
+                        });
+                    self.last_prop_click = if is_double {
+                        None
+                    } else {
+                        Some((side, now_ms))
+                    };
+                    let event = if is_double { "double_tap" } else { "tap" };
+                    let meta = self.left_rail.habitat_click_prop(side);
+                    self.pending_buddy_actions.push(BuddyShellAction::PropEvent {
+                        prop_id: meta.prop_id.to_owned(),
+                        event: event.to_owned(),
+                    });
+                    return format!("click:{target_id}->{event}:{}", meta.prop_id);
+                }
+                format!("click:{target_id}")
+            }
+            "habitat_stage" => {
                 if self.effective_display_mode() == DisplayMode::Fun {
                     let layout =
                         compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
@@ -11988,5 +12036,151 @@ mod helper_intent_tests {
         let capped = wrap_helper_reply_lines(&many_lines, 40, 3);
         assert_eq!(capped.len(), 3);
         assert!(capped[2].ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn ticket_148_habitat_buddy_click_opens_picker_without_cycling_species() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_buddy_installed(true);
+        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let before_id = shell.left_rail.habitat().helper_buddy_id().to_owned();
+        let expected_idx = shell
+            .buddy_catalog
+            .all_entries()
+            .iter()
+            .position(|e| e.id == before_id)
+            .unwrap_or(0);
+        let _ = shell.apply_pointer_click("habitat_buddy", 1, (80.0, 80.0), &[], (1440, 900), 100);
+        assert_eq!(shell.buddy_picker_target, Some(BuddyPickerTarget::Helper));
+        assert_eq!(shell.left_rail.habitat().helper_buddy_id(), before_id);
+        assert_eq!(shell.buddy_picker_idx, expected_idx);
+        #[cfg(feature = "embedded-fun-assets")]
+        assert_eq!(
+            shell.buddy_picker_idx,
+            shell.left_rail.habitat().helper_buddy_idx
+        );
+    }
+
+    #[test]
+    fn ticket_148_buddy_hat_none_is_respected_in_christmas_and_deep_ocean() {
+        let mut hab = crate::left_rail::HabitatState::default();
+        assert_eq!(hab.hat, BuddyHat::Auto);
+        assert_eq!(hab.effective_hat("christmas"), BuddyHat::Santa);
+        assert_eq!(hab.effective_hat("deep-ocean"), BuddyHat::Scuba);
+        hab.hat = BuddyHat::None;
+        assert_eq!(hab.effective_hat("christmas"), BuddyHat::None);
+        assert_eq!(hab.effective_hat("deep-ocean"), BuddyHat::None);
+
+        // PersistedMuxWorkspace preserves explicit BuddyHat::None across reload.
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.left_rail.habitat_mut().hat = BuddyHat::None;
+        let ws = shell.persisted_workspace_state();
+        assert_eq!(ws.habitat_hat.as_deref(), Some("none"));
+        let mut restored = BoringShell::with_v16_demo_workspace();
+        assert_eq!(restored.left_rail.habitat().hat, BuddyHat::Auto);
+        restored.apply_persisted_workspace(ws);
+        assert_eq!(restored.left_rail.habitat().hat, BuddyHat::None);
+    }
+
+    #[test]
+    fn ticket_148_habitat_prop_clicks_walk_set_quip_and_queue_prop_event() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_buddy_installed(true);
+        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let mut sessions = shell.left_rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        shell
+            .left_rail
+            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
+        shell.left_rail.tick_habitat(0, false, false);
+        shell.left_rail.set_habitat_biome("ancient-temple");
+
+        let _ = shell.apply_pointer_click(
+            "habitat_prop_left",
+            1,
+            (30.0, 80.0),
+            &[],
+            (1440, 900),
+            1_000,
+        );
+        assert_eq!(shell.left_rail.habitat().thought, "warming by the torch");
+        assert!(
+            (shell.left_rail.habitat().target_x - crate::left_rail::HABITAT_STAGE_MIN_X).abs()
+                < f64::EPSILON
+        );
+        assert!(shell.left_rail.habitat().left_prop.active);
+
+        // Second rapid click within 450ms emits double_tap.
+        let _ = shell.apply_pointer_click(
+            "habitat_prop_left",
+            1,
+            (30.0, 80.0),
+            &[],
+            (1440, 900),
+            1_200,
+        );
+        // Right prop click walks right and queues right prop_id.
+        let _ = shell.apply_pointer_click(
+            "habitat_prop_right",
+            1,
+            (250.0, 80.0),
+            &[],
+            (1440, 900),
+            2_000,
+        );
+        assert_eq!(shell.left_rail.habitat().thought, "reading rune totem");
+        assert!(
+            (shell.left_rail.habitat().target_x - crate::left_rail::HABITAT_STAGE_MAX_X).abs()
+                < f64::EPSILON
+        );
+        assert!(shell.left_rail.habitat().right_prop.active);
+
+        let actions = shell.take_buddy_actions();
+        assert_eq!(
+            actions,
+            vec![
+                BuddyShellAction::PropEvent {
+                    prop_id: "temple-brazier".to_owned(),
+                    event: "tap".to_owned(),
+                },
+                BuddyShellAction::PropEvent {
+                    prop_id: "temple-brazier".to_owned(),
+                    event: "double_tap".to_owned(),
+                },
+                BuddyShellAction::PropEvent {
+                    prop_id: "mossy-rune-totem".to_owned(),
+                    event: "tap".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ticket_148_buddy_roaming_setting_controls_tick_animations() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_buddy_installed(true);
+        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let mut sessions = shell.left_rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        shell
+            .left_rail
+            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
+        let _ = shell
+            .settings
+            .set_value("buddy.roaming", json!(false), 100);
+        assert!(!shell.buddy_roaming());
+        let start_x = shell.left_rail.habitat().x;
+        let past_wander = shell.left_rail.habitat().next_wander_ms.saturating_add(5_000);
+        let _ = shell.tick_animations(past_wander);
+        assert!((shell.left_rail.habitat().x - start_x).abs() < f64::EPSILON);
+        assert!((shell.left_rail.habitat().target_x - start_x).abs() < f64::EPSILON);
     }
 }

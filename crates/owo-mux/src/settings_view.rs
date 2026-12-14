@@ -443,6 +443,27 @@ impl SettingsViewState {
             .unwrap_or(false)
     }
 
+    /// Returns whether `mux.buddy_gear` (biome-matched auto hats on the habitat helper buddy) is
+    /// enabled (default `true`).
+    #[must_use]
+    pub fn mux_buddy_gear(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.buddy_gear")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// Returns whether `buddy.roaming` (autonomous habitat patrol) is enabled (default `true`).
+    #[must_use]
+    pub fn buddy_roaming(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "buddy.roaming")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true)
+    }
+
     #[must_use]
     pub fn search_query(&self) -> &str {
         &self.search_query
