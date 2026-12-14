@@ -345,6 +345,7 @@ pub struct SimWindowBridge {
     frame_state: Mutex<FrameState>,
     pending_keys: Mutex<VecDeque<SimKeyAction>>,
     pressed_mask: AtomicU8,
+    available: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -366,7 +367,35 @@ impl SimWindowBridge {
             }),
             pending_keys: Mutex::new(VecDeque::new()),
             pressed_mask: AtomicU8::new(0),
+            available: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
+        }
+    }
+
+    /// A shipped window accepts input only after the owner responds to hw.status.
+    #[must_use]
+    pub fn new_client() -> Self {
+        Self {
+            available: AtomicBool::new(false),
+            ..Self::new()
+        }
+    }
+
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_available(&self, available: bool) {
+        if available == self.is_available() {
+            return;
+        }
+        if let Ok(mut q) = self.pending_keys.lock() {
+            self.available.store(available, Ordering::Release);
+            if !available {
+                q.clear();
+                self.pressed_mask.store(0, Ordering::Release);
+            }
         }
     }
 
@@ -420,6 +449,12 @@ impl SimWindowBridge {
     /// Queues a real-time press or release edge for `key`, updating `pressed_mask` and
     /// suppressing redundant repeat press/release edges. Returns `true` if state changed.
     pub fn push_key_event(&self, key: PadKey, pressed: bool) -> bool {
+        let Ok(mut q) = self.pending_keys.lock() else {
+            return false;
+        };
+        if !self.is_available() || q.len() >= 128 {
+            return false;
+        }
         let bit = key.bit();
         let changed = if pressed {
             (self.pressed_mask.fetch_or(bit, Ordering::AcqRel) & bit) == 0
@@ -429,11 +464,7 @@ impl SimWindowBridge {
         if !changed {
             return false;
         }
-        if let Ok(mut q) = self.pending_keys.lock() {
-            if q.len() < 128 {
-                q.push_back(SimKeyAction { key, pressed });
-            }
-        }
+        q.push_back(SimKeyAction { key, pressed });
         true
     }
 
@@ -441,7 +472,7 @@ impl SimWindowBridge {
     pub fn push_key_click(&self, key: PadKey) {
         self.pressed_mask.fetch_and(!key.bit(), Ordering::AcqRel);
         if let Ok(mut q) = self.pending_keys.lock() {
-            if q.len() < 128 {
+            if self.is_available() && q.len() <= 126 {
                 q.push_back(SimKeyAction { key, pressed: true });
                 q.push_back(SimKeyAction {
                     key,
@@ -667,7 +698,17 @@ mod macos_appkit {
         is_accent: bool,
     }
 
+    fn window_title(available: bool) -> &'static str {
+        if available {
+            "OwO Virtual Hardware Simulator (600x450 + Pad)"
+        } else {
+            "OwO Simulator — Hardware unavailable · Retrying…"
+        }
+    }
+
     struct ActiveSimUi {
+        window_ptr: usize,
+        available: bool,
         bridge: Arc<SimWindowBridge>,
         content_view_ptr: usize,
         image_view_ptr: usize,
@@ -883,6 +924,14 @@ mod macos_appkit {
             let Some(ref mut ui) = *guard else {
                 return;
             };
+            if !ui.available || !ui.bridge.is_available() {
+                return;
+            }
+            // A disconnect and reconnect can both occur between AppKit timer ticks.
+            // Never synthesize an old held key from cached mouse or keyboard state.
+            let held = ui.bridge.pressed_mask();
+            ui.mouse_mask &= held;
+            ui.keyboard_mask &= held;
             update(ui);
             let combined = ui.mouse_mask | ui.keyboard_mask;
             for key in [PadKey::K1, PadKey::K2, PadKey::K3] {
@@ -1194,6 +1243,7 @@ mod macos_appkit {
         let Some(slot) = ACTIVE_UI.get() else {
             return;
         };
+        let mut title_update = None;
         let (stop_pair, frame_update, keycap_update) = {
             let Ok(mut guard) = slot.lock() else {
                 return;
@@ -1211,6 +1261,13 @@ mod macos_appkit {
                     None,
                 )
             } else {
+                let available = ui.bridge.is_available();
+                if ui.available != available {
+                    ui.available = available;
+                    ui.mouse_mask = 0;
+                    ui.keyboard_mask = 0;
+                    title_update = Some((ui.window_ptr, available));
+                }
                 let frame_update = if ui.bridge.frame_seq() != ui.last_seq.load(Ordering::Acquire) {
                     ui.bridge.snapshot_with_seq().and_then(|(seq, rgba)| {
                         ui.last_seq.store(seq, Ordering::Release);
@@ -1234,6 +1291,16 @@ mod macos_appkit {
         if let Some((Some(app), timer)) = stop_pair {
             stop_app_runloop(app, timer);
         } else {
+            if let Some((ptr, available)) = title_update {
+                if let (Some(window), Ok(selector), Ok(title)) = (
+                    NonNull::new(ptr as *mut c_void),
+                    get_sel(c"setTitle:"),
+                    rust_to_nsstring(window_title(available)),
+                ) {
+                    // SAFETY: The live window owns this refresh timer on the AppKit thread.
+                    unsafe { msg_send!(window, selector, (title, NonNull<c_void>) => ()) };
+                }
+            }
             if let Some((iv, rgba)) = frame_update {
                 update_image_view(iv, rgba);
             }
@@ -1510,7 +1577,8 @@ mod macos_appkit {
 
         let palette = SimChassisPalette::canonical();
         let layout = SimWindowLayout::canonical();
-        let title = rust_to_nsstring("OwO Virtual Hardware Simulator (600x450 + Pad)")?;
+        let available = bridge.is_available();
+        let title = rust_to_nsstring(window_title(available))?;
         let chassis_bg = rgb8_to_nscolor(palette.chassis_bg_rgb8)?;
         let sel_set_bg = get_sel(c"setBackgroundColor:")?;
         let sel_set_titlebar_trans = get_sel(c"setTitlebarAppearsTransparent:")?;
@@ -1780,6 +1848,8 @@ mod macos_appkit {
         let ui_slot = ACTIVE_UI.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = ui_slot.lock() {
             *guard = Some(ActiveSimUi {
+                window_ptr: window.as_non_null().as_ptr() as usize,
+                available,
                 bridge: Arc::clone(&bridge),
                 content_view_ptr: content_view.as_non_null().as_ptr() as usize,
                 image_view_ptr: image_view.as_non_null().as_ptr() as usize,
