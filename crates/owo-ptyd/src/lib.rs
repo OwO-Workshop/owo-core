@@ -17,9 +17,11 @@ pub mod ring;
 pub mod service;
 
 pub use agent_profile::{
-    builtin_agent_profiles, detect_agent_profile, probe_foreground_process_name, profile_by_id,
-    split_command_line, AgentCapabilities, AgentProfile, AgyProfile, ArtifactStorageKind,
-    ClaudeProfile, CodexProfile, GenericShellProfile, GrokProfile, KimiProfile,
+    builtin_agent_profiles, detect_agent_profile, detect_busy_state_for_profile,
+    parse_ctx_pct_for_profile, probe_foreground_process_name, profile_by_id, split_command_line,
+    strip_ansi_text, AgentActivitySignal, AgentCapabilities, AgentProfile, AgyProfile,
+    ArtifactStorageKind, ClaudeProfile, CodexProfile, GenericShellProfile, GrokProfile,
+    KimiProfile,
 };
 
 pub use db::{

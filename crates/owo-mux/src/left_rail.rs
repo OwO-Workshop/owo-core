@@ -1415,6 +1415,20 @@ impl LeftRailState {
         true
     }
 
+    /// Updates a session's latest observed context-window percentage (`0..=100`) in place.
+    /// Returns `true` if the stored value changed.
+    pub fn set_session_ctx_pct(&mut self, session_id: &str, ctx_pct: Option<u8>) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let clamped = ctx_pct.map(|v| v.min(100));
+        if sess.ctx_pct == clamped {
+            return false;
+        }
+        sess.ctx_pct = clamped;
+        true
+    }
+
     #[must_use]
     pub const fn optional_folders(&self) -> bool {
         self.optional_folders

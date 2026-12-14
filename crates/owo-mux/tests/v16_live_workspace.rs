@@ -31,8 +31,10 @@ use owo_mux::render_target::{
 };
 use owo_mux::right_panel::{RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::{
-    build_helper_agent_argv, format_helper_agent_prompt, HelperAgentKind, HelperAgentPreference,
-    HelperAgentRunner, MuxRuntime, DEFAULT_HELPER_AGENT_TIMEOUT, PTY_IDLE_TIMEOUT_MS,
+    build_helper_agent_argv, detect_busy_state_for_profile, format_helper_agent_prompt,
+    parse_ctx_pct_for_profile, AgentActivitySignal, HelperAgentKind, HelperAgentPreference,
+    HelperAgentRunner, MuxRuntime, DEFAULT_HELPER_AGENT_TIMEOUT, PTY_IDLE_PROMPT_SETTLE_MS,
+    PTY_IDLE_TIMEOUT_MS,
 };
 use owo_mux::shell::{
     AuthShellAction, BoringShell, HelperAgentRequest, HelperLogKind, PtyShellAction, RefreshRequest,
@@ -2347,7 +2349,8 @@ fn gh_issues_labels_map_runbook_wip_working_and_blocked_with_10s_poll_interval()
 
 #[test]
 fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -> TestResult {
-    assert_eq!(PTY_IDLE_TIMEOUT_MS, 4_000);
+    assert_eq!(PTY_IDLE_TIMEOUT_MS, 12_000);
+    assert_eq!(PTY_IDLE_PROMPT_SETTLE_MS, 1_500);
 
     let clock = ManualClock::new(1_000);
     let target = MetalOffscreenTarget::new()?;
@@ -3954,5 +3957,289 @@ fn ticket_189_helper_agent_error_timeout_and_offline_fail_closed() -> TestResult
     );
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_192_agent_profile_parser_parity_between_ptyd_and_mux() {
+    let ctx_cases: &[(&str, &str, Option<u8>)] = &[
+        ("agy", "42% ctx", Some(42)),
+        ("agy", "ctx: 42%", Some(42)),
+        ("agy", "ctx 42%", Some(42)),
+        ("agy", "gemini-2.5-pro (92% context left)", Some(8)),
+        ("agy", "45k/1M", Some(5)),
+        ("claude", "Context: 42%", Some(42)),
+        ("claude", "Context left until auto-compact: 18%", Some(82)),
+        ("claude", "84.5k / 200k", Some(42)),
+        ("codex", "42% context", Some(42)),
+        ("codex", "73% context left", Some(27)),
+        ("codex", "120,000/200,000 tokens", Some(60)),
+        ("kimi", "42% of context", Some(42)),
+        ("kimi", "42% remaining", Some(58)),
+        ("grok", "context window: 42%", Some(42)),
+        ("grok", "120k/200k", Some(60)),
+        ("generic_shell", "\x1b[36mctx:\x1b[0m 67%", Some(67)),
+        ("generic_shell", "CPU 45% RAM 60% SSD 55%", None),
+        ("agy", "battery 42% left", None),
+        ("codex", "120k/0k", None),
+    ];
+
+    for &(profile_id, sample, expected) in ctx_cases {
+        let ptyd_profile = owo_ptyd::profile_by_id(profile_id);
+        assert!(ptyd_profile.is_some());
+        if let Some(p) = ptyd_profile {
+            assert_eq!(p.parse_ctx_pct(sample), expected);
+        }
+        assert_eq!(
+            owo_ptyd::parse_ctx_pct_for_profile(profile_id, sample),
+            expected
+        );
+        assert_eq!(parse_ctx_pct_for_profile(profile_id, sample), expected);
+    }
+
+    let busy_cases: &[(&str, &[&str], owo_ptyd::AgentActivitySignal, AgentActivitySignal)] = &[
+        (
+            "agy",
+            &["⠋ Thinking... (8s · esc to interrupt)", "> ", "42% ctx"],
+            owo_ptyd::AgentActivitySignal::Busy,
+            AgentActivitySignal::Busy,
+        ),
+        (
+            "claude",
+            &["Working...", "Esc to cancel"],
+            owo_ptyd::AgentActivitySignal::Busy,
+            AgentActivitySignal::Busy,
+        ),
+        (
+            "agy",
+            &["Done editing.", "────────", "> ", "42% ctx · agy"],
+            owo_ptyd::AgentActivitySignal::IdlePrompt,
+            AgentActivitySignal::IdlePrompt,
+        ),
+        (
+            "generic_shell",
+            &["cargo test", "test result: ok.", "user@mbp ~/repo $ "],
+            owo_ptyd::AgentActivitySignal::IdlePrompt,
+            AgentActivitySignal::IdlePrompt,
+        ),
+        (
+            "generic_shell",
+            &["cargo test", "running 42 tests"],
+            owo_ptyd::AgentActivitySignal::Neutral,
+            AgentActivitySignal::Neutral,
+        ),
+    ];
+
+    for &(profile_id, lines, expected_ptyd, expected_mux) in busy_cases {
+        assert_eq!(
+            owo_ptyd::detect_busy_state_for_profile(profile_id, lines),
+            expected_ptyd
+        );
+        assert_eq!(
+            detect_busy_state_for_profile(profile_id, lines),
+            expected_mux
+        );
+    }
+}
+
+#[test]
+fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor() -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), true, None)?;
+
+    let s1 = rt.shell().left_rail().active_session_id().to_owned();
+    let s2 = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "plain-shell",
+        "mbp",
+        "plain-ws",
+    );
+    assert!(rt.shell_mut().left_rail_mut().select_session(&s1));
+
+    let (client_1, mut peer_1) = UnixStream::pair()?;
+    let (client_2, mut peer_2) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&s1, "pty-agy-1".into(), client_1)?;
+    rt.attach_live_pty_for_session(&s2, "pty-shell-2".into(), client_2)?;
+
+    let status_of = |rt: &MuxRuntime<_, _, _>, id: &str| {
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.status)
+    };
+
+    // 1. Before any real context output: Pillar 6 omits CTX from bottom strip & System Monitor.
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+    let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let (init_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(!init_scene.texts.iter().any(|t| t.id == "telemetry_label_ctx"));
+    assert!(all_scene_text(&init_scene).contains("No active agent telemetry"));
+    rt.shell_mut().monitor_wire_mut().close();
+
+    // 2. Neutral agy output + 5s..8s silent pause MUST NOT flicker to Idle (12s sustained window).
+    peer_1.write_all(b"Inspecting workspace files...\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
+
+    clock.advance_ms(5_000);
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        status_of(&rt, &s1),
+        Some(SessionStatus::Running),
+        "5s pause during active turn must stay working"
+    );
+
+    clock.advance_ms(3_000); // 8s total
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        status_of(&rt, &s1),
+        Some(SessionStatus::Running),
+        "8s pause during active turn must stay working"
+    );
+
+    // 3. Active spinner + live ANSI ctx_pct keeps status Running EVEN past 12s quiet pause!
+    peer_1.write_all(
+        b"\x1b[2J\x1b[H\xe2\xa0\x8b Thinking... (esc to interrupt)\r\n\x1b[36mctx:\x1b[0m 42%\r\n",
+    )?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(42));
+    assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
+
+    clock.advance_ms(20_000);
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        status_of(&rt, &s1),
+        Some(SessionStatus::Running),
+        "active spinner / Thinking indicator must keep working even past 12s silence"
+    );
+
+    // 4. Token-ratio update (`120k/200k` -> 60%) + idle prompt settles cleanly after 1_500ms
+    //    (not before!), and retains latest observed ctx_pct across non-context lines.
+    peer_1.write_all(b"\x1b[2J\x1b[HAll edits applied.\r\n> \r\n120k/200k \xc2\xb7 agy\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(60));
+    assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
+
+    clock.advance_ms(1_000);
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        status_of(&rt, &s1),
+        Some(SessionStatus::Running),
+        "IdlePrompt must not flicker before 1_500ms settle window"
+    );
+
+    clock.advance_ms(500); // 1_500ms total quiet at idle prompt
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        status_of(&rt, &s1),
+        Some(SessionStatus::Idle),
+        "IdlePrompt must transition cleanly to Idle after 1_500ms settle window"
+    );
+
+    // Subsequent non-context output retains latest real ctx_pct (60%) without clobbering.
+    peer_1.write_all(b"\x1b[2J\x1b[Hrunning build...\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(60));
+    assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
+
+    // 5. Render verification: bottom telemetry strip & System Monitor both show CTX 60%.
+    let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let (live_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        live_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_label_ctx" && t.text == "CTX"),
+        "bottom telemetry strip must render CTX label when live ctx_pct is observed"
+    );
+    assert!(
+        live_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_value_ctx" && t.text == "60%"),
+        "bottom telemetry strip must render parsed CTX 60%"
+    );
+    assert!(
+        live_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "monitor_pace_lbl_0" && t.text == "CTX"),
+        "System Monitor must render CTX label when live ctx_pct is observed"
+    );
+    assert!(
+        live_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "monitor_pace_pct_0" && t.text == "60%"),
+        "System Monitor must render parsed CTX 60%"
+    );
+    rt.shell_mut().monitor_wire_mut().close();
+
+    // 6. Switching to plain shell session s2 (no context telemetry) omits CTX cleanly (Pillar 6).
+    peer_2.write_all(b"hello shell\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    let click_s2 = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("session_tile_{s2}")),
+        }],
+        surface: Some("mux".into()),
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_s2)?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+    let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let (shell_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        !shell_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_label_ctx"),
+        "plain shell session without context telemetry must omit CTX from bottom strip"
+    );
+    assert!(
+        all_scene_text(&shell_scene).contains("No active agent telemetry"),
+        "System Monitor must omit agent telemetry on plain shell session"
+    );
+    rt.shell_mut().monitor_wire_mut().close();
+
+    // Switching back to s1 restores its retained live ctx_pct (60%) cleanly.
+    let click_s1 = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("session_tile_{s1}")),
+        }],
+        surface: Some("mux".into()),
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_s1)?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(60));
+    let _ = rt.inject(&click_s2)?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+
+    // 7. Configurable timeout seam transitions neutral output cleanly at configured duration.
+    rt.set_pty_idle_timeout_ms(2_500);
+    rt.set_pty_prompt_settle_ms(400);
+    assert_eq!(rt.pty_idle_timeout_ms(), 2_500);
+    assert_eq!(rt.pty_prompt_settle_ms(), 400);
+    peer_2.write_all(b"still compiling...\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(status_of(&rt, &s2), Some(SessionStatus::Running));
+    clock.advance_ms(2_499);
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(status_of(&rt, &s2), Some(SessionStatus::Running));
+    clock.advance_ms(1);
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(status_of(&rt, &s2), Some(SessionStatus::Idle));
+
     Ok(())
 }

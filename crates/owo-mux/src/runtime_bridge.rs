@@ -67,8 +67,703 @@ use crate::DisplayMode;
 /// Canonical `owod` service identifier for `OwO Mux`.
 pub const MUX_SERVICE_ID: &str = "mux";
 
-/// Quiet PTY duration before a live session transitions from `Running` (`working`) to `Idle`.
-pub const PTY_IDLE_TIMEOUT_MS: u64 = 4_000;
+/// Sustained quiet PTY duration before a neutral live session transitions from `Running`
+/// (`working`) to `Idle` (`OwO-Workshop/owo-core-v2#192`).
+pub const PTY_IDLE_TIMEOUT_MS: u64 = 12_000;
+
+/// Quiet settle duration after an idle prompt is observed before transitioning `Running -> Idle`,
+/// preventing flicker from echoed prompts mid-output.
+pub const PTY_IDLE_PROMPT_SETTLE_MS: u64 = 1_500;
+
+/// Activity signal inferred from visible terminal lines for anti-flicker `working`/`idle` tracking.
+///
+/// Mirrors `owo_ptyd::AgentActivitySignal` so live `owo-mux` hot-swap works immediately without
+/// waiting for `owo-ptyd` restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentActivitySignal {
+    /// Active spinner, thinking/working/streaming status, or interrupt hint is visible.
+    Busy,
+    /// Clear idle shell or agent input prompt is visible with no active busy indicator.
+    IdlePrompt,
+    /// Neither definitively busy nor at an idle prompt.
+    Neutral,
+}
+
+/// Strips ANSI CSI/OSC/DCS/ESC sequences and normalizes carriage returns for telemetry parsing.
+#[must_use]
+pub fn strip_ansi_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => skip_ansi_escape(&mut chars),
+            '\r' => out.push('\n'),
+            '\t' => out.push(' '),
+            c if c < ' ' && c != '\n' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn strip_ansi_single_line(input: &str) -> String {
+    let mut best = String::new();
+    let mut current = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => skip_ansi_escape(&mut chars),
+            '\r' => {
+                if !current.trim().is_empty() {
+                    best = std::mem::take(&mut current);
+                } else {
+                    current.clear();
+                }
+            }
+            '\t' => current.push(' '),
+            c if c < ' ' => {}
+            c => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() || best.is_empty() {
+        current
+    } else {
+        best
+    }
+}
+
+fn skip_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let Some(&next) = chars.peek() else {
+        return;
+    };
+    match next {
+        '[' => {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+        }
+        ']' => {
+            let _ = chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\x07' {
+                    break;
+                }
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        }
+        'P' | 'X' | '^' | '_' => {
+            let _ = chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        }
+        '(' | ')' | '*' | '+' => {
+            let _ = chars.next();
+            let _ = chars.next();
+        }
+        _ => {
+            let _ = chars.next();
+        }
+    }
+}
+
+fn canonical_agent_profile_id(profile_id: &str) -> &'static str {
+    match profile_id.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "claude",
+        "codex" | "codex-cli" => "codex",
+        "agy" | "antigravity" | "gemini" | "gemini-cli" => "agy",
+        "kimi" | "kimi-cli" => "kimi",
+        "grok" | "grok-cli" => "grok",
+        _ => "generic_shell",
+    }
+}
+
+/// Parses a live context-window usage percentage (`0..=100`) from raw or ANSI-stripped
+/// agent TUI status/footer/output text for `profile_id`.
+///
+/// Strictly Pillar 6 truthful: returns `None` whenever no real context reading is present.
+#[must_use]
+pub fn parse_ctx_pct_for_profile(profile_id: &str, text: &str) -> Option<u8> {
+    let canonical = canonical_agent_profile_id(profile_id);
+    let clean = strip_ansi_text(text);
+    for line in clean.lines().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(pct) = parse_ctx_pct_from_line(canonical, line) {
+            return Some(pct);
+        }
+    }
+    None
+}
+
+fn parse_ctx_pct_from_line(canonical_profile: &str, line: &str) -> Option<u8> {
+    for (pct_idx, _) in line.rmatch_indices('%') {
+        if let Some(v) = parse_pct_at(canonical_profile, line, pct_idx) {
+            return Some(v);
+        }
+    }
+    for (slash_idx, _) in line.rmatch_indices('/') {
+        if let Some(v) = parse_token_ratio_at(line, slash_idx) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_pct_at(canonical_profile: &str, line: &str, pct_idx: usize) -> Option<u8> {
+    let before = line.get(..pct_idx)?;
+    let after = line.get(pct_idx.checked_add(1)?..)?;
+    let bytes = before.as_bytes();
+    let mut num_start = bytes.len();
+    let mut dot_count = 0usize;
+    while num_start > 0 {
+        let b = bytes[num_start - 1];
+        if b.is_ascii_digit() {
+            num_start -= 1;
+        } else if b == b'.' && dot_count == 0 {
+            dot_count += 1;
+            num_start -= 1;
+        } else {
+            break;
+        }
+    }
+    if num_start == bytes.len() {
+        return None;
+    }
+    let prefix = before.get(..num_start)?;
+    if let Some(prev) = prefix.chars().next_back() {
+        if prev.is_alphanumeric() || matches!(prev, '_' | '.' | '/') {
+            return None;
+        }
+    }
+    let num_str = before.get(num_start..)?;
+    if !num_str.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return None;
+    }
+    let rounded = val.round().clamp(0.0, 100.0) as u8;
+
+    let before_words = segment_words_before(prefix);
+    let after_words = segment_words_after(after);
+
+    let a0 = after_words.first().map(String::as_str);
+    let a1 = after_words.get(1).map(String::as_str);
+    let a2 = after_words.get(2).map(String::as_str);
+
+    let after_explicit_ctx_left = matches!(
+        (a0, a1, a2),
+        (Some("context" | "ctx"), Some("left" | "remaining"), _)
+            | (
+                Some("of"),
+                Some("context" | "ctx"),
+                Some("left" | "remaining")
+            )
+            | (
+                Some("context" | "ctx"),
+                Some("window"),
+                Some("left" | "remaining")
+            )
+    );
+    if after_explicit_ctx_left {
+        return Some(100u8.saturating_sub(rounded));
+    }
+
+    if matches!(a0, Some("left" | "remaining")) {
+        let mentions_ctx = before_words
+            .iter()
+            .any(|w| matches!(w.as_str(), "ctx" | "context"));
+        if mentions_ctx || !before_words.iter().any(|w| is_excluded_metric_word(w)) {
+            return Some(100u8.saturating_sub(rounded));
+        }
+        return None;
+    }
+
+    let after_explicit_ctx_used = matches!(
+        (a0, a1),
+        (Some("ctx" | "context"), _) | (Some("of"), Some("ctx" | "context"))
+    );
+    if after_explicit_ctx_used {
+        return Some(rounded);
+    }
+
+    if let Some(last_ctx_idx) = before_words
+        .iter()
+        .rposition(|w| matches!(w.as_str(), "ctx" | "context"))
+    {
+        let tail = &before_words[last_ctx_idx..];
+        if tail.len() <= 5
+            && !tail
+                .iter()
+                .skip(1)
+                .any(|w| is_excluded_metric_word(w.as_str()))
+        {
+            if tail
+                .iter()
+                .any(|w| matches!(w.as_str(), "left" | "remaining"))
+            {
+                return Some(100u8.saturating_sub(rounded));
+            }
+            if is_ctx_used_tail(tail) {
+                return Some(rounded);
+            }
+        }
+    }
+
+    if before_words
+        .iter()
+        .any(|w| matches!(w.as_str(), "auto-compact" | "autocompact"))
+        || (canonical_profile == "claude"
+            && before_words.len() >= 2
+            && before_words[before_words.len() - 2] == "auto"
+            && before_words[before_words.len() - 1] == "compact")
+    {
+        return Some(100u8.saturating_sub(rounded));
+    }
+
+    None
+}
+
+fn is_ctx_used_tail(tail: &[String]) -> bool {
+    let words: Vec<&str> = tail.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["ctx" | "context"]
+            | ["ctx" | "context", "used" | "usage" | "window"]
+            | ["ctx" | "context", "window", "used" | "usage"]
+    )
+}
+
+fn is_excluded_metric_word(word: &str) -> bool {
+    matches!(
+        word,
+        "battery"
+            | "disk"
+            | "ssd"
+            | "cpu"
+            | "ram"
+            | "mem"
+            | "memory"
+            | "download"
+            | "downloading"
+            | "upload"
+            | "uploading"
+            | "progress"
+            | "storage"
+            | "quota"
+            | "5h"
+            | "7d"
+            | "rate"
+            | "limit"
+            | "credits"
+            | "budget"
+            | "time"
+            | "charge"
+            | "transfer"
+    )
+}
+
+fn segment_words_before(prefix: &str) -> Vec<String> {
+    let seg = prefix
+        .rsplit(['|', '·', '•', ';', ',', '(', '['])
+        .next()
+        .unwrap_or(prefix);
+    let mut words = extract_words(seg);
+    if words.len() > 6 {
+        let start = words.len() - 6;
+        words.drain(..start);
+    }
+    words
+}
+
+fn segment_words_after(suffix: &str) -> Vec<String> {
+    let seg = suffix
+        .split(['|', '·', '•', ';', ',', ')', ']'])
+        .next()
+        .unwrap_or(suffix);
+    let mut words = extract_words(seg);
+    words.truncate(4);
+    words
+}
+
+fn extract_words(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in segment.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let trimmed = cur.trim_matches('-');
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        let trimmed = cur.trim_matches('-');
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_token_ratio_at(line: &str, slash_idx: usize) -> Option<u8> {
+    let before = line.get(..slash_idx)?;
+    let after = line.get(slash_idx.checked_add(1)?..)?;
+    if before.ends_with('/') || after.starts_with('/') {
+        return None;
+    }
+
+    let left = before.trim_end_matches(' ');
+    let (num_body, num_scale) = match left.chars().next_back() {
+        Some('k' | 'K') => (left.get(..left.len() - 1)?, 1_000.0_f64),
+        Some('m' | 'M') => (left.get(..left.len() - 1)?, 1_000_000.0_f64),
+        Some(_) => (left, 1.0_f64),
+        None => return None,
+    };
+
+    let num_bytes = num_body.as_bytes();
+    let mut num_start = num_bytes.len();
+    let mut num_dots = 0usize;
+    while num_start > 0 {
+        let b = num_bytes[num_start - 1];
+        if b.is_ascii_digit() || b == b',' {
+            num_start -= 1;
+        } else if b == b'.' && num_dots == 0 {
+            num_dots += 1;
+            num_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let num_str = num_body.get(num_start..)?;
+    if !num_str.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num_prefix = num_body.get(..num_start)?;
+    if let Some(prev) = num_prefix.chars().next_back() {
+        if !(prev.is_whitespace() || matches!(prev, '(' | '[' | ':' | '=' | '·' | '•' | '|' | ','))
+        {
+            return None;
+        }
+    }
+
+    let right = after.trim_start_matches(' ');
+    let right_bytes = right.as_bytes();
+    let mut den_num_end = 0usize;
+    let mut den_dots = 0usize;
+    while den_num_end < right_bytes.len() {
+        let b = right_bytes[den_num_end];
+        if b.is_ascii_digit() || b == b',' {
+            den_num_end += 1;
+        } else if b == b'.' && den_dots == 0 {
+            den_dots += 1;
+            den_num_end += 1;
+        } else {
+            break;
+        }
+    }
+    let den_str = right.get(..den_num_end)?;
+    if !den_str.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rem = right.get(den_num_end..)?;
+    let (den_scale, den_has_unit, after_den) = match rem.chars().next() {
+        Some('k' | 'K') => (1_000.0_f64, true, rem.get(1..)?),
+        Some('m' | 'M') => (1_000_000.0_f64, true, rem.get(1..)?),
+        _ => (1.0_f64, false, rem),
+    };
+    if let Some(next_ch) = after_den.chars().next() {
+        let ok_boundary = next_ch.is_whitespace()
+            || matches!(next_ch, ')' | ']' | ',' | ';' | '|' | '·' | '•')
+            || (next_ch == '.'
+                && after_den
+                    .get(1..)
+                    .is_none_or(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)));
+        if !ok_boundary {
+            return None;
+        }
+    }
+
+    let num_val: f64 = num_str.replace(',', "").parse().ok()?;
+    let den_val: f64 = den_str.replace(',', "").parse().ok()?;
+    let num_scaled = num_val * num_scale;
+    let den_scaled = den_val * den_scale;
+    if !num_scaled.is_finite()
+        || !den_scaled.is_finite()
+        || num_scaled < 0.0
+        || den_scaled <= 0.0
+    {
+        return None;
+    }
+
+    if den_scaled < 1_000.0 {
+        return None;
+    }
+    if !den_has_unit && !line_has_token_or_ctx_hint(line) {
+        return None;
+    }
+    let before_words = segment_words_before(num_prefix);
+    if before_words
+        .iter()
+        .any(|w| is_excluded_metric_word(w.as_str()))
+    {
+        return None;
+    }
+
+    let pct = ((num_scaled / den_scaled) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    Some(pct)
+}
+
+fn line_has_token_or_ctx_hint(line: &str) -> bool {
+    extract_words(line)
+        .iter()
+        .any(|w| matches!(w.as_str(), "token" | "tokens" | "tok" | "ctx" | "context"))
+}
+
+/// Classifies visible terminal lines into [`AgentActivitySignal`] (`Busy`, `IdlePrompt`, or
+/// `Neutral`) for `profile_id`.
+#[must_use]
+pub fn detect_busy_state_for_profile(profile_id: &str, lines: &[&str]) -> AgentActivitySignal {
+    let _canonical = canonical_agent_profile_id(profile_id);
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| strip_ansi_single_line(l))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return AgentActivitySignal::Neutral;
+    }
+
+    let bottom_start = cleaned.len().saturating_sub(12);
+    let active_window = &cleaned[bottom_start..];
+
+    for line in active_window {
+        if has_braille_spinner(line) || has_interrupt_hint(line) {
+            return AgentActivitySignal::Busy;
+        }
+    }
+
+    let last_line = &cleaned[cleaned.len() - 1];
+    if is_shell_prompt_line(last_line) {
+        return AgentActivitySignal::IdlePrompt;
+    }
+
+    let status_start = cleaned.len().saturating_sub(6);
+    for line in &cleaned[status_start..] {
+        if is_busy_status_line(line) {
+            return AgentActivitySignal::Busy;
+        }
+    }
+
+    if is_bare_idle_prompt(last_line) {
+        return AgentActivitySignal::IdlePrompt;
+    }
+    if cleaned.len() >= 2 && is_tui_footer_or_divider(last_line) {
+        let above = &cleaned[cleaned.len() - 2];
+        if is_bare_idle_prompt(above)
+            || (cleaned.len() >= 3
+                && is_tui_footer_or_divider(above)
+                && is_bare_idle_prompt(&cleaned[cleaned.len() - 3]))
+        {
+            return AgentActivitySignal::IdlePrompt;
+        }
+    }
+
+    AgentActivitySignal::Neutral
+}
+
+fn has_braille_spinner(line: &str) -> bool {
+    line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
+fn has_interrupt_hint(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("ctrl+c to cancel")
+        || lower.contains("press esc to cancel")
+}
+
+fn is_busy_status_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut had_glyph = false;
+    let mut rest = trimmed;
+    while let Some(first) = rest.chars().next() {
+        if matches!(
+            first,
+            '●' | '•'
+                | '◦'
+                | '▸'
+                | '▹'
+                | '⚡'
+                | '✦'
+                | '✧'
+                | '✳'
+                | '✻'
+                | '✽'
+                | '✢'
+                | '✶'
+                | '◐'
+                | '◓'
+                | '◑'
+                | '◒'
+                | '⏳'
+                | '🔄'
+        ) {
+            had_glyph = true;
+            rest = rest[first.len_utf8()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let lower = rest.to_ascii_lowercase();
+    for verb in [
+        "thinking",
+        "working",
+        "streaming",
+        "searching",
+        "editing",
+        "executing",
+        "generating",
+        "compacting",
+        "reasoning",
+        "analyzing",
+    ] {
+        if let Some(after) = lower.strip_prefix(verb) {
+            if after.is_empty() || after.starts_with([' ', '.', '…', ':', '(', '·', '-', '!']) {
+                return true;
+            }
+        }
+    }
+    if let Some(after) = lower.strip_prefix("running") {
+        if had_glyph
+            || after.is_empty()
+            || after.starts_with("...")
+            || after.starts_with(['…', ':', '('])
+            || after.starts_with(" tool")
+            || after.starts_with(" command")
+            || after.starts_with(" bash")
+            || after.starts_with(" shell")
+            || after.starts_with(" agent")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shell_prompt_line(line: &str) -> bool {
+    let trimmed_end = line.trim_end();
+    let trimmed = trimmed_end.trim_start();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return false;
+    }
+    if matches!(trimmed, "$" | "%" | "#" | "➜" | "λ") {
+        return true;
+    }
+    if trimmed_end.ends_with(" $")
+        || trimmed_end.ends_with(" ➜")
+        || trimmed_end.ends_with(" λ")
+        || trimmed_end.ends_with(":~$")
+        || trimmed_end.ends_with(":/$")
+        || trimmed_end.ends_with(")$")
+        || trimmed_end.ends_with("]$")
+    {
+        return true;
+    }
+    if let Some(before_pct) = trimmed_end.strip_suffix('%') {
+        if before_pct.ends_with(' ') {
+            return true;
+        }
+        if line.ends_with("% ") {
+            if let Some(prev) = before_pct.chars().next_back() {
+                if !prev.is_ascii_digit() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_idle_prompt(line: &str) -> bool {
+    if is_shell_prompt_line(line) {
+        return true;
+    }
+    let trimmed_end = line.trim_end();
+    let trimmed = trimmed_end.trim_start();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return false;
+    }
+    let inner = trimmed.trim_matches(|c| matches!(c, '│' | '┃')).trim();
+    matches!(inner, ">" | "❯" | "›")
+        || trimmed_end.ends_with(" ❯")
+        || trimmed_end.ends_with(" ›")
+}
+
+fn is_tui_footer_or_divider(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .all(|c| matches!(c, '─' | '━' | '═' | '-' | '_' | ' ' | '╭' | '╮' | '╰' | '╯' | '│'))
+    {
+        return true;
+    }
+    parse_ctx_pct_from_line("generic_shell", trimmed).is_some()
+}
+
+fn inspect_screen_telemetry(
+    profile_id: &str,
+    screen: &Vt100Screen,
+) -> (AgentActivitySignal, Option<u8>) {
+    let visible = screen.visible_lines();
+    let line_refs: Vec<&str> = visible.iter().map(String::as_str).collect();
+    let signal = detect_busy_state_for_profile(profile_id, &line_refs);
+    let canonical = canonical_agent_profile_id(profile_id);
+    let mut ctx_pct = None;
+    for line in visible.iter().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(v) = parse_ctx_pct_from_line(canonical, line) {
+            ctx_pct = Some(v);
+            break;
+        }
+    }
+    if ctx_pct.is_none() {
+        for line in screen.scrollback().iter().rev().take(8) {
+            if let Some(v) = parse_ctx_pct_for_profile(canonical, line) {
+                ctx_pct = Some(v);
+                break;
+            }
+        }
+    }
+    (signal, ctx_pct)
+}
 
 /// Default bounded wall-clock timeout for one Master OwO Helper local agent CLI turn.
 pub const DEFAULT_HELPER_AGENT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -433,6 +1128,8 @@ struct SessionPtyActivity {
     ever_attached: bool,
     needs_attention: bool,
     pty_error: bool,
+    activity_signal: AgentActivitySignal,
+    last_ctx_pct: Option<u8>,
 }
 
 fn screen_activity_hash(screen: &Vt100Screen) -> u64 {
@@ -952,6 +1649,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     live_pty_session_id: Option<String>,
     pty_id_by_session: HashMap<String, String>,
     session_activity: HashMap<String, SessionPtyActivity>,
+    pty_idle_timeout_ms: u64,
+    pty_prompt_settle_ms: u64,
     pending_session_status_dirty: bool,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
@@ -1072,6 +1771,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             live_pty_session_id: None,
             pty_id_by_session: HashMap::new(),
             session_activity: HashMap::new(),
+            pty_idle_timeout_ms: PTY_IDLE_TIMEOUT_MS,
+            pty_prompt_settle_ms: PTY_IDLE_PROMPT_SETTLE_MS,
             pending_session_status_dirty: false,
             minigame_active: false,
             skin_fallback_notice: None,
@@ -1213,6 +1914,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     #[must_use]
+    pub const fn pty_idle_timeout_ms(&self) -> u64 {
+        self.pty_idle_timeout_ms
+    }
+
+    pub fn set_pty_idle_timeout_ms(&mut self, timeout_ms: u64) {
+        self.pty_idle_timeout_ms = timeout_ms;
+    }
+
+    #[must_use]
+    pub const fn pty_prompt_settle_ms(&self) -> u64 {
+        self.pty_prompt_settle_ms
+    }
+
+    pub fn set_pty_prompt_settle_ms(&mut self, settle_ms: u64) {
+        self.pty_prompt_settle_ms = settle_ms;
+    }
+
+    #[must_use]
     pub fn pty_id_for_session(&self, ui_session_id: &str) -> Option<&str> {
         self.pty_id_by_session
             .get(ui_session_id)
@@ -1246,9 +1965,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .attach_pty_stream_for_session(&key, stream)
             .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
         let now_ms = self.clock.now_ms();
-        let (bell_count, screen_hash) = self.shell.terminal_for_session(&key).map_or((0, 0), |t| {
-            (t.screen().bell_count(), screen_activity_hash(t.screen()))
-        });
+        let agent_type = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == key)
+            .map(|s| s.agent_type.clone())
+            .unwrap_or_default();
+        let (bell_count, screen_hash, activity_signal, parsed_ctx) =
+            self.shell.terminal_for_session(&key).map_or(
+                (0, 0, AgentActivitySignal::Neutral, None),
+                |t| {
+                    let (sig, ctx) = inspect_screen_telemetry(&agent_type, t.screen());
+                    (
+                        t.screen().bell_count(),
+                        screen_activity_hash(t.screen()),
+                        sig,
+                        ctx,
+                    )
+                },
+            );
+        if let Some(pct) = parsed_ctx {
+            let _ = self.shell.set_session_ctx_pct(&key, pct);
+        }
         self.session_activity.insert(
             key,
             SessionPtyActivity {
@@ -1258,6 +1998,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 ever_attached: true,
                 needs_attention: false,
                 pty_error: false,
+                activity_signal,
+                last_ctx_pct: parsed_ctx,
             },
         );
         let _ = self.sync_live_session_statuses(0);
@@ -1265,41 +2007,59 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
-    /// from activity timestamps, unfocused BEL (`0x07`), focus changes, and link/disconnect state.
-    /// Returns `true` if any session's rendered status or link state changed.
+    /// and live parsed `ctx_pct` telemetry from visible terminal lines, activity timestamps,
+    /// anti-flicker hysteresis, unfocused BEL (`0x07`), focus changes, and link/disconnect state.
+    /// Returns `true` if any session's rendered status, link state, or `ctx_pct` changed.
     fn sync_live_session_statuses(&mut self, polled_bytes: usize) -> bool {
         let now_ms = self.clock.now_ms();
         let active_id = self.shell.left_rail().active_session_id().to_owned();
-        let sessions: Vec<(String, bool)> = self
+        let sessions: Vec<(String, bool, String)> = self
             .shell
             .left_rail()
             .sessions()
             .iter()
-            .map(|s| (s.id.clone(), s.is_disconnected()))
+            .map(|s| (s.id.clone(), s.is_disconnected(), s.agent_type.clone()))
             .collect();
 
         self.session_activity
-            .retain(|sid, _| sessions.iter().any(|(id, _)| id == sid));
+            .retain(|sid, _| sessions.iter().any(|(id, _, _)| id == sid));
 
         let mut any_output_attributed = false;
         let mut attached_tracked: Vec<String> = Vec::new();
+        let mut ctx_updates: Vec<(String, u8)> = Vec::new();
 
-        for (sid, item_disconnected) in &sessions {
+        for (sid, item_disconnected, agent_type) in &sessions {
             let term = self.shell.terminal_for_session(sid);
             if !self.session_activity.contains_key(sid) {
                 let should_track = term.is_some_and(|t| {
                     t.is_attached() || t.link_state() == SessionLinkState::Disconnected
                 });
                 if should_track {
-                    let (bell_count, screen_hash, attached, disconnected) =
-                        term.map_or((0, 0, false, *item_disconnected), |t| {
+                    let (bell_count, screen_hash, attached, disconnected, signal, parsed_ctx) =
+                        term.map_or(
                             (
-                                t.screen().bell_count(),
-                                screen_activity_hash(t.screen()),
-                                t.is_attached(),
-                                t.link_state() == SessionLinkState::Disconnected,
-                            )
-                        });
+                                0,
+                                0,
+                                false,
+                                *item_disconnected,
+                                AgentActivitySignal::Neutral,
+                                None,
+                            ),
+                            |t| {
+                                let (sig, ctx) = inspect_screen_telemetry(agent_type, t.screen());
+                                (
+                                    t.screen().bell_count(),
+                                    screen_activity_hash(t.screen()),
+                                    t.is_attached(),
+                                    t.link_state() == SessionLinkState::Disconnected,
+                                    sig,
+                                    ctx,
+                                )
+                            },
+                        );
+                    if let Some(pct) = parsed_ctx {
+                        ctx_updates.push((sid.clone(), pct));
+                    }
                     self.session_activity.insert(
                         sid.clone(),
                         SessionPtyActivity {
@@ -1309,6 +2069,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             ever_attached: attached,
                             needs_attention: false,
                             pty_error: disconnected,
+                            activity_signal: signal,
+                            last_ctx_pct: parsed_ctx,
                         },
                     );
                 }
@@ -1353,23 +2115,53 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         act.last_screen_hash = next_hash;
                         act.last_output_ms = now_ms;
                         any_output_attributed = true;
+                        let (sig, parsed_ctx) = inspect_screen_telemetry(agent_type, t.screen());
+                        act.activity_signal = sig;
+                        if let Some(pct) = parsed_ctx {
+                            act.last_ctx_pct = Some(pct);
+                            ctx_updates.push((sid.clone(), pct));
+                        }
                     }
                 }
             }
         }
 
-        // Control-only output (e.g., SGR/cursor no-op) still counts as live PTY activity.
+        // Control-only output (e.g., SGR/cursor no-op) or live updates while scrolled up still
+        // count as live PTY activity and refresh active telemetry when scrolled above bottom.
         if polled_bytes > 0 && !any_output_attributed {
-            if let Some(act) = self
+            let target_sid = if self
                 .session_activity
-                .get_mut(&active_id)
-                .filter(|a| !a.pty_error && attached_tracked.iter().any(|id| id == &active_id))
+                .get(&active_id)
+                .is_some_and(|a| !a.pty_error && attached_tracked.iter().any(|id| id == &active_id))
             {
-                act.last_output_ms = now_ms;
+                Some(active_id.clone())
             } else if attached_tracked.len() == 1 {
-                if let Some(act) = self.session_activity.get_mut(&attached_tracked[0]) {
+                Some(attached_tracked[0].clone())
+            } else {
+                None
+            };
+            if let Some(target) = target_sid {
+                let scrolled_update = self
+                    .shell
+                    .terminal_for_session(&target)
+                    .filter(|t| t.screen().scroll_offset() > 0)
+                    .map(|t| {
+                        let agent = sessions
+                            .iter()
+                            .find(|(id, _, _)| id == &target)
+                            .map_or("", |(_, _, a)| a.as_str());
+                        inspect_screen_telemetry(agent, t.screen())
+                    });
+                if let Some(act) = self.session_activity.get_mut(&target) {
                     if !act.pty_error {
                         act.last_output_ms = now_ms;
+                        if let Some((sig, parsed_ctx)) = scrolled_update {
+                            act.activity_signal = sig;
+                            if let Some(pct) = parsed_ctx {
+                                act.last_ctx_pct = Some(pct);
+                                ctx_updates.push((target, pct));
+                            }
+                        }
                     }
                 }
             }
@@ -1377,10 +2169,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         let mut updates: Vec<(String, SessionStatus, SessionLinkState, bool)> =
             Vec::with_capacity(self.session_activity.len());
+        let idle_timeout_ms = self.pty_idle_timeout_ms;
+        let prompt_settle_ms = self.pty_prompt_settle_ms;
         for (sid, act) in &mut self.session_activity {
             if sid == &active_id {
                 act.needs_attention = false;
             }
+            let quiet_ms = now_ms.saturating_sub(act.last_output_ms);
             let (status, link_state, disconnected) = if act.pty_error {
                 (SessionStatus::Error, SessionLinkState::Disconnected, true)
             } else if act.needs_attention {
@@ -1389,7 +2184,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     SessionLinkState::Connected,
                     false,
                 )
-            } else if now_ms.saturating_sub(act.last_output_ms) < PTY_IDLE_TIMEOUT_MS {
+            } else if act.activity_signal == AgentActivitySignal::Busy {
+                (SessionStatus::Running, SessionLinkState::Connected, false)
+            } else if act.activity_signal == AgentActivitySignal::IdlePrompt {
+                if quiet_ms >= prompt_settle_ms {
+                    (SessionStatus::Idle, SessionLinkState::Connected, false)
+                } else {
+                    (SessionStatus::Running, SessionLinkState::Connected, false)
+                }
+            } else if quiet_ms < idle_timeout_ms {
                 (SessionStatus::Running, SessionLinkState::Connected, false)
             } else {
                 (SessionStatus::Idle, SessionLinkState::Connected, false)
@@ -1398,6 +2201,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         let mut changed = false;
+        for (sid, pct) in ctx_updates {
+            if self.shell.set_session_ctx_pct(&sid, pct) {
+                changed = true;
+            }
+        }
         let rail = self.shell.left_rail_mut();
         for (sid, status, link_state, disconnected) in updates {
             if rail.set_session_live_status(&sid, status, link_state, disconnected) {
@@ -2023,6 +2831,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         ever_attached: false,
                         needs_attention: false,
                         pty_error: false,
+                        activity_signal: AgentActivitySignal::Neutral,
+                        last_ctx_pct: None,
                     });
             if s.disconnected || !s.live {
                 entry.pty_error = true;
@@ -5385,5 +6195,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn ticket_192_provider_ctx_pct_and_busy_signal_parsers() {
+        // Direct percentage & left/remaining inversion across providers.
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% ctx"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("agy", "ctx: 42%"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("agy", "ctx 42%"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("claude", "context: 42%"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("codex", "42% context"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("kimi", "42% of context"), Some(42));
+        assert_eq!(
+            parse_ctx_pct_for_profile("grok", "context window: 42%"),
+            Some(42)
+        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% left"), Some(58));
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% remaining"), Some(58));
+        assert_eq!(
+            parse_ctx_pct_for_profile("claude", "Context left until auto-compact: 18%"),
+            Some(82)
+        );
+        assert_eq!(
+            parse_ctx_pct_for_profile("codex", "73% context left"),
+            Some(27)
+        );
+
+        // Token ratios & ANSI stripping.
+        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/200k"), Some(60));
+        assert_eq!(parse_ctx_pct_for_profile("claude", "84.5k / 200k"), Some(42));
+        assert_eq!(
+            parse_ctx_pct_for_profile("codex", "120,000/200,000 tokens"),
+            Some(60)
+        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "45k/1M"), Some(5));
+        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/0k"), None);
+        assert_eq!(
+            parse_ctx_pct_for_profile("agy", "\x1b[32mContext:\x1b[0m 42%"),
+            Some(42)
+        );
+
+        // Pillar 6 truthfulness.
+        assert_eq!(parse_ctx_pct_for_profile("shell", "CPU 45% RAM 60%"), None);
+        assert_eq!(parse_ctx_pct_for_profile("agy", "battery 42% left"), None);
+        assert_eq!(parse_ctx_pct_for_profile("shell", "test result: ok. 10/10"), None);
+
+        // Activity signal detection.
+        assert_eq!(
+            detect_busy_state_for_profile("agy", &["⠋ Thinking...", "> ", "42% ctx"]),
+            AgentActivitySignal::Busy
+        );
+        assert_eq!(
+            detect_busy_state_for_profile("agy", &["Done.", "> ", "42% ctx"]),
+            AgentActivitySignal::IdlePrompt
+        );
+        assert_eq!(
+            detect_busy_state_for_profile("shell", &["cargo test", "running 42 tests"]),
+            AgentActivitySignal::Neutral
+        );
     }
 }

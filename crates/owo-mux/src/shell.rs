@@ -2644,6 +2644,29 @@ impl BoringShell {
         }
     }
 
+    /// Updates a session's live observed `ctx_pct` (`0..=100`) on both its terminal telemetry
+    /// strip and its left-rail metadata. Returns `true` if the stored value changed.
+    pub fn set_session_ctx_pct(&mut self, session_id: &str, ctx_pct: u8) -> bool {
+        let clamped = ctx_pct.min(100);
+        let mut changed = self
+            .left_rail
+            .set_session_ctx_pct(session_id, Some(clamped));
+        let term = if self.terminal.session_id() == session_id {
+            Some(&mut self.terminal)
+        } else {
+            self.session_terminals.get_mut(session_id)
+        };
+        if let Some(term) = term {
+            let mut tele = *term.telemetry();
+            if tele.ctx_pct != Some(clamped) {
+                tele.ctx_pct = Some(clamped);
+                term.set_telemetry(tele);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     #[must_use]
     pub const fn right_panel(&self) -> &RightPanelState {
         &self.right_panel
@@ -7133,14 +7156,24 @@ impl BoringShell {
         {
             let tele = *self.terminal.telemetry();
             let snap = self.monitor_wire.snapshot_mut();
-            if let Some(c) = tele.ctx_pct {
-                snap.ctx_pct = c;
-            }
-            if let Some(h5) = tele.five_h_pct {
-                snap.pace_5h_pct = h5;
-            }
-            if let Some(d7) = tele.seven_d_pct {
-                snap.pace_7d_pct = d7;
+            if self.live_workspace {
+                let has_any = tele.ctx_pct.is_some()
+                    || tele.five_h_pct.is_some()
+                    || tele.seven_d_pct.is_some();
+                snap.has_agent_telemetry = has_any;
+                snap.ctx_pct = tele.ctx_pct.unwrap_or(0);
+                snap.pace_5h_pct = tele.five_h_pct.unwrap_or(0);
+                snap.pace_7d_pct = tele.seven_d_pct.unwrap_or(0);
+            } else {
+                if let Some(c) = tele.ctx_pct {
+                    snap.ctx_pct = c;
+                }
+                if let Some(h5) = tele.five_h_pct {
+                    snap.pace_5h_pct = h5;
+                }
+                if let Some(d7) = tele.seven_d_pct {
+                    snap.pace_7d_pct = d7;
+                }
             }
             snap.ssd_used_pct = tele.ssd_pct;
             if let Some(sess) = self.left_rail.active_session() {
