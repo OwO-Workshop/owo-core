@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::audio::{AudioController, AudioStatus};
-use crate::brain::{BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction, BUDDY_SERVICE_ID};
+use crate::brain::{
+    BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction, LocalLlmBrain, BUDDY_SERVICE_ID,
+    KNOWN_BIOMES,
+};
 use crate::care::{CareAction, TamagotchiStats, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS};
 use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
@@ -34,6 +37,7 @@ use crate::hw_push::{
     decode_png_rgba8, extract_pose_frame_rgb565, resolve_oled_biome_palette, DecodedPng,
     HwDisplayPusher, HwPushStatus, OutboundHwCall, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
 };
+use crate::llm_worker::MODELS_SUBDIR;
 use crate::minigame::{
     create_minigame, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, CRABBY_JUMP_ID,
 };
@@ -72,6 +76,12 @@ const TRANSIENT_POSE_DURATION_MS: u64 = 2_500;
 
 /// Hold window for the `CrabbyJump` `GAME OVER` banner before releasing Tier 2 -> Tier 1.
 const MINIGAME_GAME_OVER_HOLD_MS: u64 = 3_000;
+
+/// Interval between passive macOS battery checks when `buddy.brain == "local_llm"` (`30 s`).
+const BATTERY_CHECK_INTERVAL_MS: u64 = 30_000;
+
+/// Maximum accepted `buddy.ask` prompt length in Unicode scalar characters.
+const MAX_ASK_PROMPT_CHARS: usize = 1_000;
 
 /// Pure display-only gate: `owo-buddyd` self-exits cleanly to `0 MB` RAM in Boring mode.
 #[must_use]
@@ -138,6 +148,14 @@ pub struct AmbientBuddyState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quip: Option<String>,
     pub brain: BrainKind,
+    pub model_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    pub inference_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_latency_ms: Option<u64>,
     pub stats: TamagotchiStats,
     pub sleeping: bool,
     pub audio_muted: bool,
@@ -184,6 +202,11 @@ pub struct BuddyStatusResult {
     pub display_biome: String,
     pub active_buddy_id: String,
     pub brain: BrainKind,
+    pub model_loaded: bool,
+    pub model_name: Option<String>,
+    pub inference_device: String,
+    pub fallback_reason: Option<String>,
+    pub last_latency_ms: Option<u64>,
     pub suppressed_self_logs: u64,
     pub rejected_cycles: u64,
     pub pack_index: PackIndexSummary,
@@ -322,6 +345,12 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 true,
             ),
+            cmd(
+                "ask",
+                "Ask the active buddy a question or workspace intent; returns reply, pose, quip, and optional action.",
+                RiskTier::ReadOnly,
+                false,
+            ),
         ],
         events: vec![
             EventSpec {
@@ -396,6 +425,7 @@ pub struct BuddyService {
     stats: TamagotchiStats,
     sleeping: bool,
     last_care_tick_ms: u64,
+    last_battery_check_ms: u64,
     props: BTreeMap<String, PropFsm>,
     active_minigame: Option<Box<dyn MiniGame>>,
     last_minigame_tick_ms: u64,
@@ -438,12 +468,18 @@ impl BuddyService {
                 .unwrap_or_else(|| FALLBACK_BUDDY_ID.to_owned()),
         };
 
+        let models_dir = config.buddy_root.join(MODELS_SUBDIR);
+        let mut brain = BuddyBrainRuntime::new_with_models_dir(config.initial_brain, models_dir);
+        if boring_exit_requested {
+            brain.unload_for_boring_mode();
+        }
+
         let mut svc = Self {
             clock,
             buddy_root: config.buddy_root,
             db: Some(db),
             watcher,
-            brain: BuddyBrainRuntime::new(config.initial_brain),
+            brain,
             audio,
             hw: HwDisplayPusher::default(),
             cached_sheet: None,
@@ -464,6 +500,7 @@ impl BuddyService {
             stats: TamagotchiStats::default(),
             sleeping: false,
             last_care_tick_ms: now_ms,
+            last_battery_check_ms: now_ms,
             props: BTreeMap::new(),
             active_minigame: None,
             last_minigame_tick_ms: now_ms,
@@ -518,6 +555,16 @@ impl BuddyService {
     #[must_use]
     pub const fn brain_kind(&self) -> BrainKind {
         self.brain.kind()
+    }
+
+    /// Replaces the underlying [`LocalLlmBrain`] instance (for deterministic backend tests).
+    pub fn set_local_llm(&mut self, llm: LocalLlmBrain) {
+        self.brain.set_local_llm(llm);
+    }
+
+    /// Sets an explicit low-battery fallback flag on the active `LocalLlm` worker.
+    pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
+        self.brain.set_low_battery_fallback(low_battery);
     }
 
     #[must_use]
@@ -669,6 +716,7 @@ impl BuddyService {
             boring_exit: true,
             ..BuddyEffects::default()
         };
+        self.brain.unload_for_boring_mode();
         effects.audio_cmds.extend(self.audio.dispose());
         if let Some(rel) = self.hw.plan_lease_release() {
             effects.hw_calls.push(rel);
@@ -698,12 +746,33 @@ impl BuddyService {
         let now_ms = self.clock.now_ms();
         let mut ambient_visual_dirty = false;
 
-        // 1. Sole FSEvents watcher debounced scan.
+        // 1. Sole FSEvents watcher debounced scan (packs + `~/.owo/buddy/models/`).
         if self.watcher.poll()?.is_some() {
             self.sync_from_pack_snapshot(now_ms)?;
             effects.pack_updated = true;
             effects.state_dirty = true;
             ambient_visual_dirty = true;
+        }
+        if self.watcher.take_models_changed() {
+            self.brain.reload_models();
+            effects.state_dirty = true;
+        }
+
+        // 1b. Non-blocking drain of any completed background `LocalLlm` ambient quip + battery check.
+        if let Some(llm_quip) = self.brain.poll_ambient_quip(now_ms) {
+            self.quip = Some(llm_quip.quip);
+            effects.state_dirty = true;
+            ambient_visual_dirty = true;
+        }
+        if self.brain.kind() == BrainKind::LocalLlm
+            && now_ms.saturating_sub(self.last_battery_check_ms) >= BATTERY_CHECK_INTERVAL_MS
+        {
+            self.last_battery_check_ms = now_ms;
+            let prev_loaded = self.brain.llm_status().model_loaded;
+            self.brain.refresh_battery_status();
+            if self.brain.llm_status().model_loaded != prev_loaded {
+                effects.state_dirty = true;
+            }
         }
 
         // 2. Declarative prop FSM `auto_next` timers.
@@ -844,7 +913,8 @@ impl BuddyService {
         if !self.buddy_enabled || self.boring_exit_requested {
             return Ok((None, effects));
         }
-        let reaction = self.brain.evaluate(event)?;
+        let now_ms = self.clock.now_ms();
+        let reaction = self.brain.evaluate_at(event, now_ms)?;
         let Some(react) = reaction else {
             return Ok((None, effects));
         };
@@ -913,6 +983,7 @@ impl BuddyService {
     #[must_use]
     pub fn ambient_state(&self) -> AmbientBuddyState {
         let snap = self.watcher.snapshot();
+        let llm = self.brain.llm_status();
         let props: Vec<PropStateSnapshot> =
             self.props.values().take(8).map(PropFsm::snapshot).collect();
         AmbientBuddyState {
@@ -928,6 +999,11 @@ impl BuddyService {
             marker: self.marker.clone(),
             quip: self.quip.as_ref().map(|q| q.chars().take(64).collect()),
             brain: self.brain.kind(),
+            model_loaded: llm.model_loaded,
+            model_name: llm.model_name.map(|s| s.chars().take(64).collect()),
+            inference_device: llm.inference_device.as_str().to_owned(),
+            fallback_reason: llm.fallback_reason.map(|s| s.chars().take(80).collect()),
+            last_latency_ms: llm.last_latency_ms,
             stats: self.stats,
             sleeping: self.sleeping,
             audio_muted: self.audio.is_effectively_muted(),
@@ -951,6 +1027,8 @@ impl BuddyService {
             }
             if !state.prop_states.is_empty() {
                 state.prop_states.pop();
+            } else if state.fallback_reason.is_some() {
+                state.fallback_reason = None;
             } else if state.quip.is_some() {
                 state.quip = None;
             } else {
@@ -1028,6 +1106,7 @@ impl BuddyService {
     /// Builds the full `buddy.status` response.
     #[must_use]
     pub fn status(&self) -> BuddyStatusResult {
+        let llm = self.brain.llm_status();
         BuddyStatusResult {
             service_id: BUDDY_SERVICE_ID.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1037,6 +1116,11 @@ impl BuddyService {
             display_biome: self.display_biome.clone(),
             active_buddy_id: self.active_buddy_id.clone(),
             brain: self.brain.kind(),
+            model_loaded: llm.model_loaded,
+            model_name: llm.model_name,
+            inference_device: llm.inference_device.as_str().to_owned(),
+            fallback_reason: llm.fallback_reason,
+            last_latency_ms: llm.last_latency_ms,
             suppressed_self_logs: self.brain.suppressed_self_logs(),
             rejected_cycles: self.brain.rejected_cycles(),
             pack_index: self.pack_index_summary(),
@@ -1075,6 +1159,7 @@ impl BuddyService {
             "list" => self.action_list(),
             "select" => self.action_select(arguments),
             "equip" => self.action_equip(arguments),
+            "ask" => self.action_ask(arguments),
             other => Err(BuddyError::NotFound(format!(
                 "unknown buddy action '{other}'"
             ))),
@@ -1245,11 +1330,21 @@ impl BuddyService {
         self.cached_sheet = None;
         self.ambient_frame_idx = 0;
         if let Some(buddy) = loaded_buddy {
-            self.active_buddy_label = buddy.label;
-            self.brain.set_voice_prompt(buddy.voice_prompt)?;
+            self.active_buddy_label.clone_from(&buddy.label);
+            self.brain.set_buddy_persona(
+                buddy.id,
+                buddy.label,
+                buddy.voice_prompt,
+                Some(buddy.quips),
+            )?;
         } else {
             self.active_buddy_label = "OwO Bot".to_owned();
-            self.brain.set_voice_prompt(None)?;
+            self.brain.set_buddy_persona(
+                FALLBACK_BUDDY_ID.to_owned(),
+                "OwO Bot".to_owned(),
+                None,
+                None,
+            )?;
         }
         self.load_or_init_profile()?;
         if let Some(ref db) = self.db {
@@ -1364,6 +1459,79 @@ impl BuddyService {
         Ok(BuddyActionOutcome { result, effects })
     }
 
+    fn action_ask(&mut self, args: &Map<String, Value>) -> Result<BuddyActionOutcome, BuddyError> {
+        let raw_prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BuddyError::InvalidParams("missing string 'prompt'".into()))?;
+        let trimmed = raw_prompt.trim();
+        let prompt_chars = trimmed.chars().count();
+        if prompt_chars == 0 || prompt_chars > MAX_ASK_PROMPT_CHARS {
+            return Err(BuddyError::InvalidParams(format!(
+                "prompt length {prompt_chars} must be 1..={MAX_ASK_PROMPT_CHARS} chars"
+            )));
+        }
+
+        let workspace_context = match args.get("workspace_context") {
+            None | Some(Value::Null) => None,
+            Some(v @ Value::Object(_)) => Some(v),
+            Some(_) => {
+                return Err(BuddyError::InvalidParams(
+                    "workspace_context must be a JSON object or null".into(),
+                ));
+            }
+        };
+
+        let mut available_biomes: Vec<String> = KNOWN_BIOMES
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        for bid in self.watcher.snapshot().biomes.keys() {
+            if !available_biomes.iter().any(|b| b == bid) {
+                available_biomes.push(bid.clone());
+            }
+        }
+        let available_buddies: Vec<String> = self
+            .watcher
+            .snapshot()
+            .buddies
+            .keys()
+            .cloned()
+            .collect();
+
+        let ask_res =
+            self.brain
+                .ask(trimmed, workspace_context, &available_biomes, &available_buddies);
+
+        let now_ms = self.clock.now_ms();
+        self.pose.clone_from(&ask_res.pose);
+        let target_anim = match ask_res.pose.as_str() {
+            "snoozing" => "snoozing",
+            "alarmed" => "alarmed",
+            "working" | "thinking" => "typing",
+            _ => "waving",
+        };
+        self.animation = self.resolve_animation_slug(target_anim);
+        self.quip = Some(ask_res.quip.clone());
+        self.marker = None;
+        self.ambient_frame_idx = 0;
+        self.last_ambient_draw_ms = now_ms;
+        self.transient_pose_until_ms = Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+
+        let mut effects = BuddyEffects {
+            state_dirty: true,
+            ..BuddyEffects::default()
+        };
+        if self.active_minigame.is_none() {
+            self.ensure_ambient_lease_and_push(&mut effects)?;
+        }
+
+        Ok(BuddyActionOutcome {
+            result: to_json_map(&ask_res)?,
+            effects,
+        })
+    }
+
     fn action_set_brain(
         &mut self,
         args: &Map<String, Value>,
@@ -1374,6 +1542,9 @@ impl BuddyService {
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'brain'".into()))?;
         let kind = BrainKind::parse(raw)?;
         self.brain.set_kind(kind);
+        if self.boring_exit_requested || !self.buddy_enabled {
+            self.brain.unload_for_boring_mode();
+        }
         if let Some(ref db) = self.db {
             db.kv_set("buddy.brain", &Value::String(kind.as_str().to_owned()))?;
         }
@@ -1727,14 +1898,18 @@ impl BuddyService {
     fn action_pack_reload(&mut self) -> Result<BuddyActionOutcome, BuddyError> {
         let now_ms = self.clock.now_ms();
         let bumped = self.watcher.force_rescan()?;
+        let models_changed = self.watcher.take_models_changed();
         if bumped.is_some() {
             self.sync_from_pack_snapshot(now_ms)?;
+        }
+        if models_changed || self.brain.kind() == BrainKind::LocalLlm {
+            self.brain.reload_models_sync();
         }
         let summary = self.pack_index_summary();
         Ok(BuddyActionOutcome {
             result: to_json_map(&summary)?,
             effects: BuddyEffects {
-                state_dirty: bumped.is_some(),
+                state_dirty: bumped.is_some() || models_changed,
                 pack_updated: bumped.is_some(),
                 ..BuddyEffects::default()
             },
@@ -1820,6 +1995,7 @@ impl BuddyService {
             }
             if should_self_exit(mode) {
                 self.boring_exit_requested = true;
+                self.brain.unload_for_boring_mode();
                 effects.boring_exit = true;
                 effects.audio_cmds.extend(self.audio.dispose());
                 if let Some(rel) = self.hw.plan_lease_release() {
@@ -1849,15 +2025,21 @@ impl BuddyService {
                 effects.state_dirty = true;
             }
             if !enabled {
+                self.brain.unload_for_boring_mode();
                 if let Some(rel) = self.hw.plan_lease_release() {
                     effects.hw_calls.push(rel);
                 }
+            } else if enabled_changed && self.brain.kind() == BrainKind::LocalLlm {
+                self.brain.reload_models();
             }
         }
         if let Some(brain_str) = cfg.get("buddy.brain").and_then(Value::as_str) {
             let parsed = BrainKind::parse(brain_str)?;
             if self.brain.kind() != parsed {
                 self.brain.set_kind(parsed);
+                if self.boring_exit_requested || !self.buddy_enabled {
+                    self.brain.unload_for_boring_mode();
+                }
                 brain_changed = true;
                 effects.state_dirty = true;
             }
@@ -2254,11 +2436,21 @@ impl BuddyService {
         {
             self.active_buddy_id.clone_from(&buddy.id);
             self.active_buddy_label.clone_from(&buddy.label);
-            self.brain.set_voice_prompt(buddy.voice_prompt.clone())?;
+            self.brain.set_buddy_persona(
+                buddy.id.clone(),
+                buddy.label.clone(),
+                buddy.voice_prompt.clone(),
+                Some(buddy.quips.clone()),
+            )?;
         } else {
             self.active_buddy_id = FALLBACK_BUDDY_ID.to_owned();
             self.active_buddy_label = "OwO Bot".to_owned();
-            self.brain.set_voice_prompt(None)?;
+            self.brain.set_buddy_persona(
+                FALLBACK_BUDDY_ID.to_owned(),
+                "OwO Bot".to_owned(),
+                None,
+                None,
+            )?;
         }
 
         // Rebuild PropFsm when a prop pack is new or its definition changed; preserve state otherwise.

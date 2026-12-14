@@ -2,20 +2,58 @@
 //! - Self-log suppression (`service == "buddy"` ignored; `exclude_service: "buddy"` on `log.subscribe`)
 //! - `reaction_depth == 0` (`ErrorCode::CycleDetected` on `> 0`)
 //! - `CodeBrain` exhaustive wildcard `_ => None` (unmatched events never synthesize mutations)
-//! - `LocalLlmBrain` respects strictly validated `voice_prompt <= 280` chars (Zone B1 zero-network)
+//! - `CodeBrain` wired to active buddy's `buddy.json` `quips.{idle,work,react,alert}` pools
+//! - `LocalLlmBrain` backed by pure-Rust non-blocking `LlmWorker` (`candle` Metal/CPU GGUF)
+//! - Interactive `buddy.ask` structured `WorkspaceAction` planner with fail-closed validation
 
 use std::path::PathBuf;
+use std::time::Instant;
 
+use owo_packs::BuddyQuips;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::BuddyError;
+use crate::llm_worker::{
+    AmbientLlmRequest, AmbientLlmResult, AskLlmRequest, InferenceDevice, LlmBackend,
+    LlmStatusSnapshot, LlmWorker, MODELS_SUBDIR, sanitize_quip, sanitize_reply,
+};
 
 /// Canonical service identifier for self-log suppression (`CHARTER.md` §6).
 pub const BUDDY_SERVICE_ID: &str = "buddy";
 
 /// Hard upper bound on `voice_prompt` character length (`v2-master.md` §4.4).
 pub const MAX_VOICE_PROMPT_CHARS: usize = 280;
+
+/// Canonical Variant `#16` + default biome IDs recognized by `buddy.ask` and `WorkspaceAction`.
+pub const KNOWN_BIOMES: &[&str] = &[
+    "clean-studio",
+    "ancient-temple",
+    "space",
+    "christmas",
+    "cozy-studio",
+    "deep-ocean",
+    "sakura-shrine",
+    "cyber-arcade",
+    "enchanted-forest",
+    "fourth-of-july",
+    "halloween",
+];
+
+/// Built-in buddy roster IDs for fallback `select_buddy` intent resolution.
+const KNOWN_BUDDIES: &[&str] = &[
+    "bolt", "byte", "clack", "cloud", "hex", "hoot", "moth", "neko", "owo_bot", "pincer", "pip",
+    "shell", "spark", "sprout", "squid", "wisp",
+];
+
+/// Allowed buddy poses returned by `buddy.ask` (fail-closed validation).
+const VALID_POSES: &[&str] = &[
+    "cozy", "working", "thinking", "reacting", "happy", "excited", "watching", "alarmed",
+    "snoozing",
+];
+
+/// Allowed care actions for `WorkspaceAction::Care`.
+const VALID_CARE_ACTIONS: &[&str] = &["pet", "feed", "play", "nap", "wake"];
 
 /// Active Buddy brain mode (`buddy.brain = "code" | "local_llm" | "off"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +139,42 @@ pub struct BuddyReaction {
     pub happiness_delta: i32,
 }
 
+/// Safe workspace intent action returned by `buddy.ask` (tagged JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    SetBiome { biome: String },
+    SetMode { mode: String },
+    SelectBuddy { buddy_id: String },
+    Care { action: String },
+    OpenSettings,
+    ShowTickets,
+    ShowArtifacts,
+    NewSession,
+}
+
+/// Structured output returned by `buddy.ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuddyAskResult {
+    pub reply: String,
+    pub pose: String,
+    pub quip: String,
+    pub action: Option<WorkspaceAction>,
+    pub brain_used: String,
+    pub latency_ms: u64,
+}
+
+/// Active buddy + workspace metadata supplied to `CodeBrain::ask` and `LocalLlmBrain::ask`.
+#[derive(Debug, Clone, Default)]
+pub struct BuddyAskContext {
+    pub buddy_id: String,
+    pub buddy_label: String,
+    pub voice_prompt: Option<String>,
+    pub quips: Option<BuddyQuips>,
+    pub available_biomes: Vec<String>,
+    pub available_buddies: Vec<String>,
+}
+
 /// Control-plane Buddy brain contract (`code | local_llm | off`).
 pub trait BuddyBrain: Send + Sync {
     fn kind(&self) -> BrainKind;
@@ -124,99 +198,349 @@ pub fn validate_voice_prompt(prompt: &str) -> Result<(), BuddyError> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CodeBrain;
 
+impl CodeBrain {
+    /// Deterministic reaction using the active buddy's `buddy.json` `quips` pools (`idle`, `work`,
+    /// `react`, `alert`) with seeded rotation (`<= 40` chars, single-line).
+    #[must_use]
+    pub fn react_with_quips(
+        event: &BrainEvent,
+        quips: Option<&BuddyQuips>,
+        seed: u64,
+    ) -> Option<BuddyReaction> {
+        if event.service == BUDDY_SERVICE_ID || event.reaction_depth > 0 {
+            return None;
+        }
+        match event.kind.as_str() {
+            "error" | "build_fail" => {
+                let quip = quips
+                    .and_then(|q| q.alert.as_deref())
+                    .and_then(|pool| pick_sanitized_quip(pool, seed))
+                    .or_else(|| Some("snag detected!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "alarmed".to_owned(),
+                    animation: "alarmed".to_owned(),
+                    marker: Some("?".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.alert".to_owned()),
+                    xp_delta: 0,
+                    happiness_delta: -2,
+                })
+            }
+            "build_green" => {
+                let quip = quips
+                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                    .or_else(|| Some("all checks green!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "reacting".to_owned(),
+                    animation: "waving".to_owned(),
+                    marker: Some("ok!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.cheer".to_owned()),
+                    xp_delta: 15,
+                    happiness_delta: 6,
+                })
+            }
+            "macro.fired" => {
+                let quip = quips
+                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                    .or_else(|| Some("macro fired!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "reacting".to_owned(),
+                    animation: "waving".to_owned(),
+                    marker: Some("!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.blip".to_owned()),
+                    xp_delta: 5,
+                    happiness_delta: 2,
+                })
+            }
+            "needs_attention" => {
+                let quip = quips
+                    .and_then(|q| q.alert.as_deref())
+                    .and_then(|pool| pick_sanitized_quip(pool, seed))
+                    .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
+                    .or_else(|| Some("agent needs you!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "watching".to_owned(),
+                    animation: "waving".to_owned(),
+                    marker: Some("!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.ping".to_owned()),
+                    xp_delta: 0,
+                    happiness_delta: 0,
+                })
+            }
+            "pty_out" => {
+                let quip = quips.and_then(|q| pick_sanitized_quip(&q.work, seed));
+                Some(BuddyReaction {
+                    pose: "working".to_owned(),
+                    animation: "typing".to_owned(),
+                    marker: None,
+                    quip,
+                    audio_cue: None,
+                    xp_delta: 1,
+                    happiness_delta: 0,
+                })
+            }
+            "state" => {
+                let quip = quips.and_then(|q| pick_sanitized_quip(&q.idle, seed));
+                Some(BuddyReaction {
+                    pose: "thinking".to_owned(),
+                    animation: "typing".to_owned(),
+                    marker: Some("...".to_owned()),
+                    quip,
+                    audio_cue: None,
+                    xp_delta: 0,
+                    happiness_delta: 0,
+                })
+            }
+            // Infinite-Loop Guardrail #3: unknown or unrecognized events ALWAYS return `None`.
+            _ => None,
+        }
+    }
+
+    /// Deterministic interactive `buddy.ask` fallback with fuzzy/synonym biome & intent matching.
+    #[must_use]
+    pub fn ask(
+        prompt: &str,
+        _workspace_context: Option<&Value>,
+        ctx: &BuddyAskContext,
+        seed: u64,
+    ) -> BuddyAskResult {
+        let start = Instant::now();
+        let lower = prompt.to_ascii_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let buddy_name = if ctx.buddy_label.is_empty() {
+            "OwO Bot"
+        } else {
+            ctx.buddy_label.as_str()
+        };
+
+        let react_quip = ctx
+            .quips
+            .as_ref()
+            .and_then(|q| pick_sanitized_quip(&q.react, seed));
+        let idle_quip = ctx
+            .quips
+            .as_ref()
+            .and_then(|q| pick_sanitized_quip(&q.idle, seed));
+
+        // 1. Display mode switches (`fun` | `boring`).
+        if let Some(mode) = match_mode_intent(&lower, &words) {
+            let reply = if mode == "boring" {
+                format!("{buddy_name}: Switching to clean Boring focus mode.")
+            } else {
+                format!("{buddy_name}: Switching to playful Fun mode!")
+            };
+            let quip = react_quip.unwrap_or_else(|| {
+                if mode == "boring" {
+                    "focus mode armed!".to_owned()
+                } else {
+                    "fun mode activated!".to_owned()
+                }
+            });
+            return BuddyAskResult {
+                reply,
+                pose: if mode == "boring" {
+                    "cozy".to_owned()
+                } else {
+                    "excited".to_owned()
+                },
+                quip,
+                action: Some(WorkspaceAction::SetMode {
+                    mode: mode.to_owned(),
+                }),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 2. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
+        if let Some(buddy_id) = match_select_buddy_intent(&lower, &words, &ctx.available_buddies) {
+            let reply = format!("{buddy_name}: Calling in {buddy_id} to take the helm!");
+            let quip = react_quip
+                .or_else(|| sanitize_quip(&format!("summoning {buddy_id}!")))
+                .unwrap_or_else(|| "switching buddies!".to_owned());
+            return BuddyAskResult {
+                reply,
+                pose: "reacting".to_owned(),
+                quip,
+                action: Some(WorkspaceAction::SelectBuddy { buddy_id }),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 3. Biome switches with fuzzy/synonym resolution (e.g., "spooky"/"spoky" -> "halloween").
+        if let Some(biome) = match_biome_intent(&lower, &words, &ctx.available_biomes) {
+            let reply = format!("{buddy_name}: Setting the workspace biome to {biome}!");
+            let quip = react_quip
+                .or_else(|| sanitize_quip(&format!("biome -> {biome}!")))
+                .unwrap_or_else(|| "new biome incoming!".to_owned());
+            return BuddyAskResult {
+                reply,
+                pose: "excited".to_owned(),
+                quip,
+                action: Some(WorkspaceAction::SetBiome { biome }),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 4. Tamagotchi care actions (`pet` | `feed` | `play` | `nap` | `wake`).
+        if let Some(care) = match_care_intent(&words) {
+            let (reply, pose, default_quip) = match care {
+                "pet" => (format!("{buddy_name}: *purr* Thanks for the pets!"), "happy", "*purr* thanks!"),
+                "feed" => (format!("{buddy_name}: Crunchy snack received! +energy."), "reacting", "snack time!"),
+                "play" => (format!("{buddy_name}: Let's play! Ready for action."), "excited", "playtime!"),
+                "nap" => (format!("{buddy_name}: Curling up for a quick recharge..."), "snoozing", "zzz..."),
+                _ => (format!("{buddy_name}: Wide awake and back on watch!"), "cozy", "wide awake!"),
+            };
+            let quip = if care == "nap" {
+                "zzz...".to_owned()
+            } else {
+                react_quip.unwrap_or_else(|| default_quip.to_owned())
+            };
+            return BuddyAskResult {
+                reply,
+                pose: pose.to_owned(),
+                quip,
+                action: Some(WorkspaceAction::Care {
+                    action: care.to_owned(),
+                }),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 5. Workspace UI navigation intents (`open_settings`, `show_tickets`, `show_artifacts`, `new_session`).
+        if let Some((action, reply, default_quip)) = match_workspace_ui_intent(&lower, &words, buddy_name) {
+            let quip = react_quip.unwrap_or_else(|| default_quip.to_owned());
+            return BuddyAskResult {
+                reply,
+                pose: "reacting".to_owned(),
+                quip,
+                action: Some(action),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 6. General conversational response in buddy's own voice.
+        let quip = idle_quip
+            .or(react_quip)
+            .unwrap_or_else(|| "ready when you are!".to_owned());
+        let reply = format!("{buddy_name}: {quip} Ask me to change biomes, open tickets/settings, or start a new session.");
+        BuddyAskResult {
+            reply: sanitize_reply(&reply),
+            pose: "cozy".to_owned(),
+            quip,
+            action: None,
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        }
+    }
+}
+
 impl BuddyBrain for CodeBrain {
     fn kind(&self) -> BrainKind {
         BrainKind::Code
     }
 
     fn react(&self, event: &BrainEvent) -> Option<BuddyReaction> {
-        if event.service == BUDDY_SERVICE_ID || event.reaction_depth > 0 {
-            return None;
-        }
-        match event.kind.as_str() {
-            "error" | "build_fail" => Some(BuddyReaction {
-                pose: "alarmed".to_owned(),
-                animation: "alarmed".to_owned(),
-                marker: Some("?".to_owned()),
-                quip: Some("snag detected!".to_owned()),
-                audio_cue: Some("buddy.alert".to_owned()),
-                xp_delta: 0,
-                happiness_delta: -2,
-            }),
-            "build_green" => Some(BuddyReaction {
-                pose: "reacting".to_owned(),
-                animation: "waving".to_owned(),
-                marker: Some("ok!".to_owned()),
-                quip: Some("all checks green!".to_owned()),
-                audio_cue: Some("buddy.cheer".to_owned()),
-                xp_delta: 15,
-                happiness_delta: 6,
-            }),
-            "macro.fired" => Some(BuddyReaction {
-                pose: "reacting".to_owned(),
-                animation: "waving".to_owned(),
-                marker: Some("!".to_owned()),
-                quip: Some("macro fired!".to_owned()),
-                audio_cue: Some("buddy.blip".to_owned()),
-                xp_delta: 5,
-                happiness_delta: 2,
-            }),
-            "needs_attention" => Some(BuddyReaction {
-                pose: "watching".to_owned(),
-                animation: "waving".to_owned(),
-                marker: Some("!".to_owned()),
-                quip: Some("agent needs you!".to_owned()),
-                audio_cue: Some("buddy.ping".to_owned()),
-                xp_delta: 0,
-                happiness_delta: 0,
-            }),
-            "pty_out" => Some(BuddyReaction {
-                pose: "working".to_owned(),
-                animation: "typing".to_owned(),
-                marker: None,
-                quip: None,
-                audio_cue: None,
-                xp_delta: 1,
-                happiness_delta: 0,
-            }),
-            "state" => Some(BuddyReaction {
-                pose: "thinking".to_owned(),
-                animation: "typing".to_owned(),
-                marker: Some("...".to_owned()),
-                quip: None,
-                audio_cue: None,
-                xp_delta: 0,
-                happiness_delta: 0,
-            }),
-            // Infinite-Loop Guardrail #3: unknown or unrecognized events ALWAYS return `None`.
-            _ => None,
+        Self::react_with_quips(event, None, 0)
+    }
+}
+
+/// Optional local-only LLM brain (`< 1.25 GB` weights in `~/.owo/buddy/models/`, zero network).
+///
+/// Backed by a dedicated non-blocking [`LlmWorker`] running `candle` quantized Qwen2.5 GGUF on
+/// Apple Silicon Metal (or CPU fallback). Falls back cleanly to [`CodeBrain`] when no valid model
+/// is present, on corrupt GGUF, on timeout, or on low battery (`< 20%` discharging).
+#[derive(Debug)]
+pub struct LocalLlmBrain {
+    worker: LlmWorker,
+    voice_prompt: Option<String>,
+}
+
+impl Default for LocalLlmBrain {
+    fn default() -> Self {
+        Self {
+            worker: LlmWorker::new(PathBuf::from(MODELS_SUBDIR)),
+            voice_prompt: None,
         }
     }
 }
 
-/// Optional local-only LLM brain (`< 1 GB` weights in `~/.owo/buddy/models/`, zero network).
-///
-/// Injects the active buddy's validated `voice_prompt` (`<= 280` chars) and seamlessly falls back
-/// to [`CodeBrain`] when no local model file is loaded or when on low battery.
-#[derive(Debug, Clone, Default)]
-pub struct LocalLlmBrain {
-    model_path: Option<PathBuf>,
-    voice_prompt: Option<String>,
-    low_battery_fallback: bool,
-}
-
 impl LocalLlmBrain {
-    pub fn new(
-        model_path: Option<PathBuf>,
+    /// Constructs a [`LocalLlmBrain`] targeting a `models_dir` directory (non-blocking worker).
+    pub fn in_models_dir(
+        models_dir: PathBuf,
         voice_prompt: Option<String>,
     ) -> Result<Self, BuddyError> {
         if let Some(ref prompt) = voice_prompt {
             validate_voice_prompt(prompt)?;
         }
         Ok(Self {
-            model_path,
+            worker: LlmWorker::new(models_dir),
             voice_prompt,
-            low_battery_fallback: false,
+        })
+    }
+
+    /// Constructs a [`LocalLlmBrain`] from an explicit model path or directory (backwards-compatible
+    /// helper; validates fail-closed via the real Candle backend).
+    pub fn new(
+        model_path: Option<PathBuf>,
+        voice_prompt: Option<String>,
+    ) -> Result<Self, BuddyError> {
+        let models_dir = match model_path {
+            Some(ref p) if p.is_dir() => p.clone(),
+            Some(ref p) => p
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(MODELS_SUBDIR)),
+            None => PathBuf::from(MODELS_SUBDIR),
+        };
+        Self::in_models_dir(models_dir, voice_prompt)
+    }
+
+    /// Constructs a [`LocalLlmBrain`] with an explicit [`LlmWorker`] (for deterministic tests).
+    pub fn with_worker(
+        worker: LlmWorker,
+        voice_prompt: Option<String>,
+    ) -> Result<Self, BuddyError> {
+        if let Some(ref prompt) = voice_prompt {
+            validate_voice_prompt(prompt)?;
+        }
+        Ok(Self {
+            worker,
+            voice_prompt,
+        })
+    }
+
+    /// Constructs a [`LocalLlmBrain`] with a custom [`LlmBackend`] (for deterministic tests).
+    pub fn with_backend(
+        models_dir: PathBuf,
+        voice_prompt: Option<String>,
+        backend: Box<dyn LlmBackend>,
+    ) -> Result<Self, BuddyError> {
+        if let Some(ref prompt) = voice_prompt {
+            validate_voice_prompt(prompt)?;
+        }
+        let worker = LlmWorker::with_backend(
+            models_dir,
+            crate::llm_worker::DEFAULT_MAX_MODEL_BYTES,
+            crate::llm_worker::AMBIENT_COOLDOWN_MS,
+            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_AMBIENT_TIMEOUT_MS),
+            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_ASK_TIMEOUT_MS),
+            backend,
+        );
+        Ok(Self {
+            worker,
+            voice_prompt,
         })
     }
 
@@ -228,39 +552,97 @@ impl LocalLlmBrain {
         Ok(())
     }
 
+    #[must_use]
+    pub fn voice_prompt(&self) -> Option<&str> {
+        self.voice_prompt.as_deref()
+    }
+
+    /// Enables or disables local LLM weight loading (disabling drops weights to `0 MB` RAM).
+    pub fn set_active(&mut self, active: bool) {
+        self.worker.set_enabled(active);
+    }
+
+    /// Triggers a non-blocking model rescan/load if `LocalLlm` is active.
+    pub fn reload_models(&mut self) {
+        self.worker.reload_models();
+    }
+
+    /// Synchronously rescans and loads models (used on explicit reload or tests).
+    pub fn reload_models_sync(&mut self) {
+        self.worker.reload_models_sync();
+    }
+
+    /// Synchronously unloads Metal/CPU weights (`0 MB` RAM) with an explicit `fallback_reason`.
+    pub fn unload_sync(&mut self, reason: &str) {
+        self.worker.unload_sync(reason);
+    }
+
     pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
-        self.low_battery_fallback = low_battery;
+        self.worker.set_low_battery_fallback(low_battery);
+    }
+
+    pub fn refresh_battery_status(&mut self) {
+        self.worker.refresh_battery_status();
     }
 
     #[must_use]
     pub fn model_loaded(&self) -> bool {
-        !self.low_battery_fallback
-            && self
-                .model_path
-                .as_ref()
-                .is_some_and(|p| p.is_file())
-    }
-}
-
-impl BuddyBrain for LocalLlmBrain {
-    fn kind(&self) -> BrainKind {
-        BrainKind::LocalLlm
+        self.worker.model_loaded()
     }
 
-    fn react(&self, event: &BrainEvent) -> Option<BuddyReaction> {
-        if event.service == BUDDY_SERVICE_ID || event.reaction_depth > 0 {
-            return None;
-        }
-        let mut base = CodeBrain.react(event)?;
-        if self.model_loaded() {
-            if let Some(ref vp) = self.voice_prompt {
-                // Keep synthesized local-model quip bounded and deterministic without network I/O.
-                let prefix: String = vp.chars().take(24).collect();
-                let snippet = format!("{}: {}", prefix.trim(), base.pose);
-                base.quip = Some(snippet.chars().take(40).collect());
-            }
-        }
-        Some(base)
+    #[must_use]
+    pub fn status(&self) -> LlmStatusSnapshot {
+        self.worker.status()
+    }
+
+    /// Submits a coalesced, non-blocking ambient quip request to the background worker.
+    pub fn submit_ambient(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
+        self.worker.submit_ambient(req, now_ms)
+    }
+
+    /// Polls any completed ambient quip from the background worker without blocking.
+    pub fn poll_ambient(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
+        self.worker.poll_ambient(now_ms)
+    }
+
+    /// Executes an interactive `buddy.ask` prompt via the background worker and validates JSON
+    /// fail-closed. Returns `Err(reason)` when weights are unavailable, timed out, or unparseable
+    /// so the caller can fall back seamlessly to [`CodeBrain::ask`].
+    pub fn ask(
+        &mut self,
+        prompt: &str,
+        workspace_context: Option<&Value>,
+        ctx: &BuddyAskContext,
+        seed: u64,
+    ) -> Result<BuddyAskResult, String> {
+        let req = AskLlmRequest {
+            prompt: prompt.to_owned(),
+            workspace_context: workspace_context.cloned(),
+            buddy_id: ctx.buddy_id.clone(),
+            buddy_label: ctx.buddy_label.clone(),
+            voice_prompt: self.voice_prompt.clone().or_else(|| ctx.voice_prompt.clone()),
+            available_biomes: ctx.available_biomes.clone(),
+            available_buddies: ctx.available_buddies.clone(),
+        };
+        let resp = self.worker.ask(req)?;
+        let fallback_quip = ctx
+            .quips
+            .as_ref()
+            .and_then(|q| pick_sanitized_quip(&q.react, seed))
+            .unwrap_or_else(|| "on it!".to_owned());
+        let (reply, pose, quip, action) = parse_and_validate_ask_json(
+            &resp.raw_text,
+            &ctx.available_biomes,
+            &fallback_quip,
+        )?;
+        Ok(BuddyAskResult {
+            reply,
+            pose,
+            quip,
+            action,
+            brain_used: "local_llm".to_owned(),
+            latency_ms: resp.latency_ms,
+        })
     }
 }
 
@@ -278,12 +660,17 @@ impl BuddyBrain for OffBrain {
     }
 }
 
-/// Runtime wrapper managing active brain switching (`code | local_llm | off`) and enforcing
-/// self-log suppression and `reaction_depth == 0` (`ErrorCode::CycleDetected`).
+/// Runtime wrapper managing active brain switching (`code | local_llm | off`), `buddy.json`
+/// personality quip pools, non-blocking Metal GGUF inference, self-log suppression, and
+/// `reaction_depth == 0` (`ErrorCode::CycleDetected`).
 #[derive(Debug)]
 pub struct BuddyBrainRuntime {
     kind: BrainKind,
     local_llm: LocalLlmBrain,
+    active_buddy_id: String,
+    active_buddy_label: String,
+    active_quips: Option<BuddyQuips>,
+    quip_seq: u64,
     suppressed_self_logs: u64,
     rejected_cycles: u64,
 }
@@ -297,9 +684,25 @@ impl Default for BuddyBrainRuntime {
 impl BuddyBrainRuntime {
     #[must_use]
     pub fn new(kind: BrainKind) -> Self {
+        Self::new_with_models_dir(kind, PathBuf::from(MODELS_SUBDIR))
+    }
+
+    #[must_use]
+    pub fn new_with_models_dir(kind: BrainKind, models_dir: PathBuf) -> Self {
+        let mut local_llm = LocalLlmBrain {
+            worker: LlmWorker::new(models_dir),
+            voice_prompt: None,
+        };
+        if kind == BrainKind::LocalLlm {
+            local_llm.set_active(true);
+        }
         Self {
             kind,
-            local_llm: LocalLlmBrain::default(),
+            local_llm,
+            active_buddy_id: "owo_bot".to_owned(),
+            active_buddy_label: "OwO Bot".to_owned(),
+            active_quips: None,
+            quip_seq: 0,
             suppressed_self_logs: 0,
             rejected_cycles: 0,
         }
@@ -310,16 +713,74 @@ impl BuddyBrainRuntime {
         self.kind
     }
 
+    /// Switches active brain mode. Switching away from `LocalLlm` immediately unloads weights to
+    /// `0 MB` RAM; switching to `LocalLlm` triggers model discovery & load.
     pub fn set_kind(&mut self, kind: BrainKind) {
         self.kind = kind;
+        self.local_llm.set_active(kind == BrainKind::LocalLlm);
     }
 
-    pub fn set_local_llm(&mut self, brain: LocalLlmBrain) {
+    pub fn set_local_llm(&mut self, mut brain: LocalLlmBrain) {
+        brain.set_active(self.kind == BrainKind::LocalLlm);
         self.local_llm = brain;
     }
 
     pub fn set_voice_prompt(&mut self, prompt: Option<String>) -> Result<(), BuddyError> {
         self.local_llm.set_voice_prompt(prompt)
+    }
+
+    /// Updates the active buddy's identity and `buddy.json` `quips` pools for `CodeBrain` & `ask`.
+    pub fn set_buddy_persona(
+        &mut self,
+        buddy_id: String,
+        buddy_label: String,
+        voice_prompt: Option<String>,
+        quips: Option<BuddyQuips>,
+    ) -> Result<(), BuddyError> {
+        self.local_llm.set_voice_prompt(voice_prompt)?;
+        self.active_buddy_id = buddy_id;
+        self.active_buddy_label = buddy_label;
+        self.active_quips = quips;
+        Ok(())
+    }
+
+    pub fn set_buddy_quips(&mut self, quips: Option<BuddyQuips>) {
+        self.active_quips = quips;
+    }
+
+    pub fn reload_models(&mut self) {
+        self.local_llm.reload_models();
+    }
+
+    pub fn reload_models_sync(&mut self) {
+        self.local_llm.reload_models_sync();
+    }
+
+    pub fn unload_for_boring_mode(&mut self) {
+        self.local_llm.unload_sync("boring mode");
+    }
+
+    pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
+        self.local_llm.set_low_battery_fallback(low_battery);
+    }
+
+    pub fn refresh_battery_status(&mut self) {
+        if self.kind == BrainKind::LocalLlm {
+            self.local_llm.refresh_battery_status();
+        }
+    }
+
+    #[must_use]
+    pub fn llm_status(&self) -> LlmStatusSnapshot {
+        let mut snap = self.local_llm.status();
+        if self.kind != BrainKind::LocalLlm {
+            snap.model_loaded = false;
+            snap.inference_device = InferenceDevice::None;
+            if snap.fallback_reason.is_none() {
+                snap.fallback_reason = Some(format!("brain mode is {}", self.kind.as_str()));
+            }
+        }
+        snap
     }
 
     #[must_use]
@@ -337,6 +798,17 @@ impl BuddyBrainRuntime {
     /// - `event.service == "buddy"` -> self-log suppressed (`Ok(None)`)
     /// - unknown event kind -> `Ok(None)` (`_ => None`)
     pub fn evaluate(&mut self, event: &BrainEvent) -> Result<Option<BuddyReaction>, BuddyError> {
+        self.evaluate_at(event, 0)
+    }
+
+    /// Evaluates `event` at monotonic timestamp `now_ms`, returning an immediate non-blocking
+    /// reaction (seeded from `buddy.json` `quips`) and queuing coalesced background LLM enrichment
+    /// when `LocalLlm` is active and loaded.
+    pub fn evaluate_at(
+        &mut self,
+        event: &BrainEvent,
+        now_ms: u64,
+    ) -> Result<Option<BuddyReaction>, BuddyError> {
         if event.reaction_depth > 0 {
             self.rejected_cycles = self.rejected_cycles.saturating_add(1);
             return Err(BuddyError::CycleDetected(format!(
@@ -348,11 +820,481 @@ impl BuddyBrainRuntime {
             self.suppressed_self_logs = self.suppressed_self_logs.saturating_add(1);
             return Ok(None);
         }
+
+        let seed = self.quip_seq;
         let reaction = match self.kind {
-            BrainKind::Code => CodeBrain.react(event),
-            BrainKind::LocalLlm => self.local_llm.react(event),
             BrainKind::Off => OffBrain.react(event),
+            BrainKind::Code => CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed),
+            BrainKind::LocalLlm => {
+                let base = CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed);
+                if let Some(ref react) = base {
+                    if self.local_llm.model_loaded() {
+                        let req = AmbientLlmRequest {
+                            service: event.service.clone(),
+                            event_kind: event.kind.clone(),
+                            message: event.message.clone(),
+                            buddy_label: self.active_buddy_label.clone(),
+                            voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
+                            base_pose: react.pose.clone(),
+                        };
+                        let _ = self.local_llm.submit_ambient(req, now_ms);
+                    }
+                }
+                base
+            }
         };
+
+        if reaction.is_some() {
+            self.quip_seq = self.quip_seq.wrapping_add(1);
+        }
         Ok(reaction)
     }
+
+    /// Polls for any asynchronously completed ambient quip from the `LocalLlm` worker.
+    pub fn poll_ambient_quip(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
+        if self.kind != BrainKind::LocalLlm {
+            return None;
+        }
+        self.local_llm.poll_ambient(now_ms)
+    }
+
+    /// Handles an interactive `buddy.ask` prompt via `LocalLlm` when loaded, seamlessly falling
+    /// back to deterministic `CodeBrain::ask` when weights are absent, degraded, or timed out.
+    pub fn ask(
+        &mut self,
+        prompt: &str,
+        workspace_context: Option<&Value>,
+        available_biomes: &[String],
+        available_buddies: &[String],
+    ) -> BuddyAskResult {
+        let seed = self.quip_seq;
+        self.quip_seq = self.quip_seq.wrapping_add(1);
+
+        let ctx = BuddyAskContext {
+            buddy_id: self.active_buddy_id.clone(),
+            buddy_label: self.active_buddy_label.clone(),
+            voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
+            quips: self.active_quips.clone(),
+            available_biomes: available_biomes.to_vec(),
+            available_buddies: available_buddies.to_vec(),
+        };
+
+        if self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded() {
+            if let Ok(llm_res) = self.local_llm.ask(prompt, workspace_context, &ctx, seed) {
+                return llm_res;
+            }
+        }
+        CodeBrain::ask(prompt, workspace_context, &ctx, seed)
+    }
+}
+
+/// Picks a deterministic, sanitized single-line `<= 40`-char quip from a `buddy.json` pool.
+#[must_use]
+pub fn pick_sanitized_quip(pool: &[String], seed: u64) -> Option<String> {
+    if pool.is_empty() {
+        return None;
+    }
+    let start = usize::try_from(seed % (pool.len() as u64)).unwrap_or(0);
+    for offset in 0..pool.len() {
+        let idx = (start + offset) % pool.len();
+        if let Some(raw) = pool.get(idx) {
+            if let Some(clean) = sanitize_quip(raw) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// Fail-closed parser & validator for structured JSON emitted by `LocalLlm` during `buddy.ask`.
+pub fn parse_and_validate_ask_json(
+    raw: &str,
+    available_biomes: &[String],
+    fallback_quip: &str,
+) -> Result<(String, String, String, Option<WorkspaceAction>), String> {
+    let json_slice = extract_first_json_object(raw)
+        .ok_or_else(|| "LLM output did not contain a JSON object".to_owned())?;
+    let val: Value =
+        serde_json::from_str(json_slice).map_err(|err| format!("invalid LLM JSON: {err}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "LLM JSON root must be an object".to_owned())?;
+
+    let reply_raw = obj
+        .get("reply")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "LLM JSON missing string 'reply'".to_owned())?;
+    let reply = sanitize_reply(reply_raw);
+    if reply.is_empty() {
+        return Err("LLM JSON 'reply' was empty after sanitization".to_owned());
+    }
+
+    let pose = obj
+        .get("pose")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .filter(|p| VALID_POSES.contains(&p.as_str()))
+        .unwrap_or_else(|| "reacting".to_owned());
+
+    let quip = obj
+        .get("quip")
+        .and_then(Value::as_str)
+        .and_then(sanitize_quip)
+        .or_else(|| sanitize_quip(fallback_quip))
+        .unwrap_or_else(|| "ready to help!".to_owned());
+
+    let action = match obj.get("action") {
+        None | Some(Value::Null) => None,
+        Some(action_val) => serde_json::from_value::<WorkspaceAction>(action_val.clone())
+            .ok()
+            .and_then(|act| validate_workspace_action(act, available_biomes)),
+    };
+
+    Ok((reply, pose, quip, action))
+}
+
+/// Validates a parsed [`WorkspaceAction`] fail-closed against OwO allowlists.
+#[must_use]
+pub fn validate_workspace_action(
+    action: WorkspaceAction,
+    available_biomes: &[String],
+) -> Option<WorkspaceAction> {
+    match action {
+        WorkspaceAction::SetBiome { biome } => {
+            let norm = biome.trim().to_ascii_lowercase();
+            let valid = KNOWN_BIOMES.contains(&norm.as_str())
+                || available_biomes.iter().any(|b| b.eq_ignore_ascii_case(&norm));
+            valid.then_some(WorkspaceAction::SetBiome { biome: norm })
+        }
+        WorkspaceAction::SetMode { mode } => {
+            let norm = mode.trim().to_ascii_lowercase();
+            matches!(norm.as_str(), "fun" | "boring")
+                .then_some(WorkspaceAction::SetMode { mode: norm })
+        }
+        WorkspaceAction::SelectBuddy { buddy_id } => {
+            let norm = buddy_id.trim().to_ascii_lowercase();
+            is_valid_slug(&norm).then_some(WorkspaceAction::SelectBuddy { buddy_id: norm })
+        }
+        WorkspaceAction::Care { action } => {
+            let norm = action.trim().to_ascii_lowercase();
+            VALID_CARE_ACTIONS
+                .contains(&norm.as_str())
+                .then_some(WorkspaceAction::Care { action: norm })
+        }
+        other @ (WorkspaceAction::OpenSettings
+        | WorkspaceAction::ShowTickets
+        | WorkspaceAction::ShowArtifacts
+        | WorkspaceAction::NewSession) => Some(other),
+    }
+}
+
+fn extract_first_json_object(raw: &str) -> Option<&str> {
+    let start = raw.find('{')?;
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel_idx, ch) in raw[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = start + rel_idx + ch.len_utf8();
+                    return Some(&raw[start..end]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn match_mode_intent(lower: &str, words: &[&str]) -> Option<&'static str> {
+    let mentions_mode = words.contains(&"mode")
+        || lower.contains("distraction")
+        || lower.contains("hide buddy")
+        || lower.contains("bring buddy")
+        || lower.contains("go boring")
+        || lower.contains("go fun");
+    if !mentions_mode {
+        return None;
+    }
+    if words.iter().any(|w| matches_fuzzy(w, &["boring", "focus", "quiet", "minimal"]))
+        || lower.contains("hide buddy")
+        || lower.contains("distraction free")
+    {
+        return Some("boring");
+    }
+    if words.iter().any(|w| matches_fuzzy(w, &["fun", "playful", "pixel"]))
+        || lower.contains("bring buddy")
+    {
+        return Some("fun");
+    }
+    None
+}
+
+fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) -> Option<String> {
+    // Check explicit/dynamic loaded biomes first by exact slug match.
+    for biome in available_biomes {
+        let b_lower = biome.to_ascii_lowercase();
+        let spaced = b_lower.replace('-', " ");
+        if lower.contains(&b_lower) || lower.contains(&spaced) {
+            return Some(b_lower);
+        }
+    }
+
+    const BIOME_SYNONYMS: &[(&str, &[&str])] = &[
+        (
+            "halloween",
+            &[
+                "halloween",
+                "spooky",
+                "spoky",
+                "scary",
+                "pumpkin",
+                "ghost",
+                "witch",
+                "haunted",
+                "goth",
+            ],
+        ),
+        (
+            "space",
+            &["space", "cosmic", "stars", "galaxy", "nebula", "orbit", "astronaut"],
+        ),
+        (
+            "ancient-temple",
+            &["temple", "ancient", "ruins", "brazier", "stone", "torch"],
+        ),
+        (
+            "christmas",
+            &["christmas", "xmas", "holiday", "winter", "snow", "festive", "santa"],
+        ),
+        ("cozy-studio", &["cozy", "warm", "cabin", "lofi", "lo-fi", "amber"]),
+        ("clean-studio", &["clean-studio", "clean", "studio"]),
+        (
+            "deep-ocean",
+            &["ocean", "sea", "underwater", "aquarium", "reef", "aqua", "deep"],
+        ),
+        (
+            "sakura-shrine",
+            &["sakura", "cherry", "blossom", "shrine", "pink", "zen", "japan"],
+        ),
+        (
+            "cyber-arcade",
+            &["cyber", "arcade", "neon", "retro", "synthwave", "cyberpunk"],
+        ),
+        (
+            "enchanted-forest",
+            &["forest", "woods", "nature", "moss", "enchanted", "trees"],
+        ),
+        (
+            "fourth-of-july",
+            &["july", "fourth", "4th", "fireworks", "patriotic"],
+        ),
+    ];
+
+    for (biome_id, synonyms) in BIOME_SYNONYMS {
+        if words.iter().any(|w| matches_fuzzy(w, synonyms)) {
+            return Some((*biome_id).to_owned());
+        }
+    }
+
+    // Fuzzy match against dynamic biome IDs when user mentions theme/biome/vibe.
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["biome", "theme", "vibe", "background", "room"]))
+    {
+        for biome in available_biomes {
+            let b_lower = biome.to_ascii_lowercase();
+            for part in b_lower.split('-') {
+                if part.len() >= 4 && words.iter().any(|w| levenshtein(w, part) <= 2) {
+                    return Some(b_lower);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_select_buddy_intent(
+    lower: &str,
+    words: &[&str],
+    available_buddies: &[String],
+) -> Option<String> {
+    let asks_switch = words.iter().any(|w| {
+        matches!(
+            *w,
+            "buddy" | "switch" | "select" | "pick" | "summon" | "swap" | "choose" | "companion"
+        )
+    }) || lower.contains("use ");
+    if !asks_switch {
+        return None;
+    }
+    for bid in available_buddies {
+        let norm = bid.to_ascii_lowercase();
+        if words.iter().any(|w| *w == norm) {
+            return Some(norm);
+        }
+    }
+    for &bid in KNOWN_BUDDIES {
+        if words.contains(&bid) {
+            return Some(bid.to_owned());
+        }
+    }
+    None
+}
+
+fn match_care_intent(words: &[&str]) -> Option<&'static str> {
+    if words.iter().any(|w| matches!(*w, "pet" | "pat" | "boop" | "scratch")) {
+        return Some("pet");
+    }
+    if words
+        .iter()
+        .any(|w| matches!(*w, "feed" | "snack" | "treat" | "food" | "hungry" | "eat"))
+    {
+        return Some("feed");
+    }
+    if words
+        .iter()
+        .any(|w| matches!(*w, "nap" | "sleep" | "snooze" | "bedtime" | "rest"))
+    {
+        return Some("nap");
+    }
+    if words.iter().any(|w| matches!(*w, "wake" | "awake" | "morning")) {
+        return Some("wake");
+    }
+    if words
+        .iter()
+        .any(|w| matches!(*w, "play" | "playtime" | "minigame"))
+    {
+        return Some("play");
+    }
+    None
+}
+
+fn match_workspace_ui_intent(
+    lower: &str,
+    words: &[&str],
+    buddy_name: &str,
+) -> Option<(WorkspaceAction, String, &'static str)> {
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["settings", "preferences", "config", "configure"]))
+    {
+        return Some((
+            WorkspaceAction::OpenSettings,
+            format!("{buddy_name}: Opening workspace settings."),
+            "opening settings!",
+        ));
+    }
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["tickets", "issues", "backlog", "tasks"]))
+    {
+        return Some((
+            WorkspaceAction::ShowTickets,
+            format!("{buddy_name}: Pulling up your tickets board."),
+            "showing tickets!",
+        ));
+    }
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["artifacts", "reports", "plans"]))
+    {
+        return Some((
+            WorkspaceAction::ShowArtifacts,
+            format!("{buddy_name}: Opening your artifacts drawer."),
+            "showing artifacts!",
+        ));
+    }
+    if lower.contains("new session")
+        || lower.contains("new terminal")
+        || lower.contains("new tab")
+        || lower.contains("open terminal")
+        || lower.contains("spawn shell")
+    {
+        return Some((
+            WorkspaceAction::NewSession,
+            format!("{buddy_name}: Starting a fresh terminal session!"),
+            "fresh terminal ready!",
+        ));
+    }
+    None
+}
+
+fn matches_fuzzy(word: &str, candidates: &[&str]) -> bool {
+    const STOP_WORDS: &[&str] = &[
+        "switch", "change", "select", "please", "make", "this", "that", "with", "from", "into",
+        "open", "show", "mode", "buddy", "theme", "biome", "start", "turn",
+    ];
+    for &cand in candidates {
+        if word == cand {
+            return true;
+        }
+        if STOP_WORDS.contains(&word) {
+            continue;
+        }
+        // Allow edit distance <= 1 for 5..6 char words (e.g. "spoky" -> "spooky") and <= 2 for >= 7 char words.
+        let w_len = word.chars().count();
+        let c_len = cand.chars().count();
+        let max_dist = if w_len >= 7 && c_len >= 7 {
+            2
+        } else if w_len >= 5 && c_len >= 5 {
+            1
+        } else {
+            0
+        };
+        if max_dist > 0 && levenshtein(word, cand) <= max_dist {
+            return true;
+        }
+    }
+    false
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let del = prev[j + 1] + 1;
+            let ins = curr[j] + 1;
+            let sub = prev[j] + cost;
+            curr[j + 1] = del.min(ins).min(sub);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn is_valid_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }

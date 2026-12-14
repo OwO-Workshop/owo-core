@@ -503,6 +503,8 @@ pub struct PackWatcher {
     debouncer: TwoStageDebouncer,
     lkg: PackIndexSnapshot,
     lkg_fallback_count: u64,
+    models_fingerprint: String,
+    models_changed: bool,
 }
 
 impl PackWatcher {
@@ -512,6 +514,7 @@ impl PackWatcher {
         clock: Arc<dyn Clock + Send + Sync>,
         source: Box<dyn FsEventSource>,
     ) -> Result<Self, BuddyError> {
+        let initial_models_fp = scan_models_fingerprint(&buddy_root);
         let mut watcher = Self {
             buddy_root,
             clock,
@@ -519,8 +522,11 @@ impl PackWatcher {
             debouncer: TwoStageDebouncer::default(),
             lkg: PackIndexSnapshot::default(),
             lkg_fallback_count: 0,
+            models_fingerprint: initial_models_fp,
+            models_changed: false,
         };
         let _ = watcher.force_rescan()?;
+        watcher.models_changed = false;
         Ok(watcher)
     }
 
@@ -544,6 +550,11 @@ impl PackWatcher {
         self.debouncer.is_pending()
     }
 
+    /// Returns `true` (and clears the flag) if `<buddy_root>/models/` changed since the last check.
+    pub fn take_models_changed(&mut self) -> bool {
+        std::mem::take(&mut self.models_changed)
+    }
+
     /// Drains pending filesystem events (ignoring `buddy.db*`, `db-versions.json`, `*.tmp`, and
     /// `*.bak` so SQLite writes never self-trigger rescans) and runs an atomic rescan once the
     /// `80 ms + 120 ms` debounce window completes.
@@ -561,9 +572,15 @@ impl PackWatcher {
 
     /// Immediately scans `~/.owo/buddy/`, validates every pack fail-closed (PNG `IEND`, strictly
     /// 1-file `buddy.json` with `voice_prompt <= 280` chars, zero symlinks/remote URLs), preserves
-    /// LKG entries for any invalid pack update, and bumps `pack_rev` monotonically when valid
-    /// content changes.
+    /// LKG entries for any invalid pack update, checks `<buddy_root>/models/` metadata for hot model
+    /// availability updates, and bumps `pack_rev` monotonically when valid pack content changes.
     pub fn force_rescan(&mut self) -> Result<Option<u64>, BuddyError> {
+        let next_models_fp = scan_models_fingerprint(&self.buddy_root);
+        if next_models_fp != self.models_fingerprint {
+            self.models_fingerprint = next_models_fp;
+            self.models_changed = true;
+        }
+
         let scan = scan_buddy_root(&self.buddy_root, &self.lkg)?;
         if scan.lkg_fallbacks > 0 {
             self.lkg_fallback_count = self.lkg_fallback_count.saturating_add(scan.lkg_fallbacks);
@@ -600,8 +617,8 @@ impl PackWatcher {
     }
 }
 
-/// Returns `true` iff `path` targets a pack subtree (`global/` or `products/`) and is not a
-/// SQLite database, WAL/SHM sidecar, version ledger, backup, or atomic temp file.
+/// Returns `true` iff `path` targets a watched buddy subtree (`global/`, `products/`, or `models/`)
+/// and is not a SQLite database, WAL/SHM sidecar, version ledger, backup, or atomic temp file.
 #[must_use]
 pub fn is_pack_watch_path(buddy_root: &Path, path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -617,9 +634,54 @@ pub fn is_pack_watch_path(buddy_root: &Path, path: &Path) -> bool {
     }
     if let Ok(rel) = path.strip_prefix(buddy_root) {
         let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
-        return matches!(first, Some("global" | "products") | None);
+        return matches!(first, Some("global" | "products" | "models") | None);
     }
     true
+}
+
+/// Returns `true` iff `path` targets a non-temp entry inside `<buddy_root>/models/`.
+#[must_use]
+pub fn is_model_watch_path(buddy_root: &Path, path: &Path) -> bool {
+    if !is_pack_watch_path(buddy_root, path) {
+        return false;
+    }
+    path.strip_prefix(buddy_root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        == Some("models")
+}
+
+/// Computes a fast metadata-only fingerprint of `<buddy_root>/models/` (no multi-GB file reads).
+fn scan_models_fingerprint(buddy_root: &Path) -> String {
+    let models_dir = buddy_root.join(crate::llm_worker::MODELS_SUBDIR);
+    let Ok(rd) = fs::read_dir(&models_dir) else {
+        return String::new();
+    };
+    let mut rows = Vec::new();
+    for entry_res in rd.flatten() {
+        let Ok(name) = entry_res.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".bak") {
+            continue;
+        }
+        let path = entry_res.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            rows.push(format!(
+                "{name}:{}:{}:{mtime_ns}",
+                meta.file_type().is_symlink(),
+                meta.len()
+            ));
+        }
+    }
+    rows.sort();
+    blake3_hex(rows.join("\n").as_bytes())
 }
 
 struct ScanAccumulator {
