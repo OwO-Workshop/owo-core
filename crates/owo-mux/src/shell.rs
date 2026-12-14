@@ -376,6 +376,93 @@ pub enum BuddyShellAction {
     Animate {
         animation: String,
     },
+    Ask {
+        request_id: u64,
+        prompt: String,
+        workspace_context: Value,
+    },
+}
+
+/// Active Master OwO Helper brain selector (`auto | buddy | agy | claude | codex | off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperBrainSelection {
+    #[default]
+    Auto,
+    Buddy,
+    Agy,
+    Claude,
+    Codex,
+    Off,
+}
+
+impl HelperBrainSelection {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "buddy" | "local" | "local_llm" => Some(Self::Buddy),
+            "agy" | "gemini" => Some(Self::Agy),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "off" | "none" | "disabled" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Buddy => "buddy",
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Off => "off",
+        }
+    }
+
+    #[must_use]
+    pub const fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::Buddy => Some("BUDDY"),
+            Self::Agy => Some("AGY"),
+            Self::Claude => Some("CLAUDE"),
+            Self::Codex => Some("CODEX"),
+            Self::Auto | Self::Off => None,
+        }
+    }
+}
+
+/// Structured workspace action returned by `owo-buddyd` `buddy.ask`
+/// (wire-compatible with `owo_buddyd::brain::WorkspaceAction`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HelperWorkspaceAction {
+    SetBiome { biome: String },
+    SetMode { mode: String },
+    SelectBuddy { buddy_id: String },
+    Care { action: String },
+    OpenSettings,
+    ShowTickets,
+    ShowArtifacts,
+    NewSession,
+}
+
+/// Decoded `buddy.ask` response returned by `owo-buddyd`
+/// (wire-compatible with `owo_buddyd::brain::BuddyAskResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuddyAskPayload {
+    pub reply: String,
+    #[serde(default)]
+    pub pose: String,
+    #[serde(default)]
+    pub quip: String,
+    #[serde(default)]
+    pub action: Option<HelperWorkspaceAction>,
+    #[serde(default)]
+    pub brain_used: String,
+    #[serde(default)]
+    pub latency_ms: u64,
 }
 
 const fn persisted_workspace_version() -> u32 {
@@ -835,6 +922,8 @@ pub struct BoringShell {
     helper_ambient_bubble_until_ms: Option<u64>,
     helper_named_anim: Option<(String, u64)>,
     helper_focused_chip: Option<usize>,
+    helper_brain_selection: HelperBrainSelection,
+    helper_brain_selection_dirty: bool,
     helper_agent_badge: Option<String>,
     helper_thinking_request_id: Option<u64>,
     next_helper_request_id: u64,
@@ -988,6 +1077,8 @@ impl BoringShell {
             helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
+            helper_brain_selection: HelperBrainSelection::Auto,
+            helper_brain_selection_dirty: false,
             helper_agent_badge: None,
             helper_thinking_request_id: None,
             next_helper_request_id: 1,
@@ -1116,6 +1207,8 @@ impl BoringShell {
             helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
+            helper_brain_selection: HelperBrainSelection::Auto,
+            helper_brain_selection_dirty: false,
             helper_agent_badge: None,
             helper_thinking_request_id: None,
             next_helper_request_id: 1,
@@ -1596,10 +1689,7 @@ impl BoringShell {
                     }
                 }
                 CaptureModal::Picker => {
-                    self.session_picker_open = true;
-                    self.session_picker_idx = 0;
-                    self.session_picker_name_editor.clear();
-                    self.session_picker_name_selecting = false;
+                    self.open_session_picker();
                 }
                 CaptureModal::Sysmon => {
                     self.monitor_wire.close();
@@ -2598,6 +2688,256 @@ impl BoringShell {
     #[must_use]
     pub fn helper_agent_badge(&self) -> Option<&str> {
         self.helper_agent_badge.as_deref()
+    }
+
+    #[must_use]
+    pub const fn helper_brain_selection(&self) -> HelperBrainSelection {
+        self.helper_brain_selection
+    }
+
+    /// Applies a `helper.agent` brain policy synced from `owod` config without re-marking dirty.
+    pub fn set_helper_brain_selection(&mut self, selection: HelperBrainSelection) {
+        if self.helper_brain_selection != selection {
+            self.helper_brain_selection = selection;
+            self.anim_dirty = true;
+        }
+    }
+
+    /// Drains any user-initiated `/brain` or `BRAIN:` pill change so `MuxRuntime` can sync
+    /// `helper_agent_pref`.
+    pub fn take_helper_brain_selection_change(&mut self) -> Option<HelperBrainSelection> {
+        if self.helper_brain_selection_dirty {
+            self.helper_brain_selection_dirty = false;
+            Some(self.helper_brain_selection)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `owo-buddyd` reports `buddy.brain == "local_llm"` and `model_loaded == true`.
+    #[must_use]
+    pub fn is_buddy_local_llm_ready(&self) -> bool {
+        let amb = self.left_rail.habitat().ambient();
+        let brain = amb
+            .brain
+            .as_deref()
+            .unwrap_or_else(|| self.settings.buddy_brain());
+        brain == "local_llm" && amb.model_loaded == Some(true)
+    }
+
+    /// Returns `true` when Master OwO Helper should dispatch NL prompts to `owo-buddyd` `buddy.ask`.
+    #[must_use]
+    pub fn is_helper_brain_buddy_active(&self) -> bool {
+        match self.helper_brain_selection {
+            HelperBrainSelection::Buddy => true,
+            HelperBrainSelection::Auto => self.is_buddy_local_llm_ready(),
+            HelperBrainSelection::Agy
+            | HelperBrainSelection::Claude
+            | HelperBrainSelection::Codex
+            | HelperBrainSelection::Off => false,
+        }
+    }
+
+    fn effective_helper_brain_badge(&self) -> String {
+        match self.helper_brain_selection {
+            HelperBrainSelection::Buddy => "BRAIN: BUDDY".to_owned(),
+            HelperBrainSelection::Agy => "BRAIN: AGY".to_owned(),
+            HelperBrainSelection::Claude => "BRAIN: CLAUDE".to_owned(),
+            HelperBrainSelection::Codex => "BRAIN: CODEX".to_owned(),
+            HelperBrainSelection::Off => {
+                let (brain_upper, _) = self.current_helper_brain_label();
+                format!("BRAIN: {brain_upper}")
+            }
+            HelperBrainSelection::Auto => {
+                if self.is_buddy_local_llm_ready() {
+                    "BRAIN: BUDDY".to_owned()
+                } else if let Some(ref badge) = self.helper_agent_badge {
+                    format!("BRAIN: {badge}")
+                } else {
+                    let (brain_upper, _) = self.current_helper_brain_label();
+                    format!("BRAIN: {brain_upper}")
+                }
+            }
+        }
+    }
+
+    fn can_route_to_helper_brain(&self) -> bool {
+        self.is_helper_brain_buddy_active()
+            || self.live_workspace
+            || self.helper_agent_badge.is_some()
+            || matches!(
+                self.helper_brain_selection,
+                HelperBrainSelection::Agy
+                    | HelperBrainSelection::Claude
+                    | HelperBrainSelection::Codex
+            )
+    }
+
+    fn select_helper_brain_from_ui(&mut self, next: HelperBrainSelection) {
+        self.helper_brain_selection = next;
+        self.helper_brain_selection_dirty = true;
+        self.anim_dirty = true;
+    }
+
+    fn cycle_helper_brain_selection(&mut self) -> &'static str {
+        let effective = self.effective_helper_brain_badge();
+        let next = match effective.as_str() {
+            "BRAIN: BUDDY" => HelperBrainSelection::Agy,
+            "BRAIN: AGY" => HelperBrainSelection::Claude,
+            "BRAIN: CLAUDE" => HelperBrainSelection::Codex,
+            _ => HelperBrainSelection::Buddy,
+        };
+        self.select_helper_brain_from_ui(next);
+        next.as_str()
+    }
+
+    /// Applies an async `owo-buddyd` `buddy.ask` response, updating reply transcript, buddy pose,
+    /// hallway quip bubble, and executing any returned structured [`HelperWorkspaceAction`].
+    pub fn apply_buddy_ask_response(
+        &mut self,
+        request_id: u64,
+        result: Result<BuddyAskPayload, String>,
+        now_ms: u64,
+    ) -> bool {
+        if request_id <= self.helper_cleared_through_request_id {
+            return false;
+        }
+        if self
+            .helper_thinking_request_id
+            .is_some_and(|active_id| active_id > request_id)
+        {
+            return false;
+        }
+        if self.helper_thinking_request_id == Some(request_id) {
+            self.helper_thinking_request_id = None;
+        }
+        if self
+            .helper_lines
+            .last()
+            .is_some_and(|l| l.kind == HelperLogKind::Sys && l.text == HELPER_THINKING_LINE)
+        {
+            self.helper_lines.pop();
+        }
+        match result {
+            Ok(payload) => {
+                let trimmed_reply = payload.reply.trim();
+                let brain_tag = if payload.brain_used == "local_llm" {
+                    format!(" [buddy · {}ms]", payload.latency_ms)
+                } else if !payload.brain_used.is_empty() {
+                    format!(" [buddy:{} · {}ms]", payload.brain_used, payload.latency_ms)
+                } else {
+                    String::new()
+                };
+                if trimmed_reply.is_empty() {
+                    self.push_helper_line(
+                        HelperLogKind::Err,
+                        "[ERR] buddy returned an empty reply",
+                    );
+                } else {
+                    let full_reply = format!("{trimmed_reply}{brain_tag}");
+                    let wrapped = wrap_helper_reply_lines(
+                        &full_reply,
+                        HELPER_REPLY_WRAP_COLS,
+                        HELPER_REPLY_MAX_LINES,
+                    );
+                    for line in wrapped {
+                        self.push_helper_line(HelperLogKind::Ok, line);
+                    }
+                }
+                if let Some(action) = payload.action {
+                    self.execute_helper_workspace_action(action, now_ms);
+                }
+                let pose = payload.pose.trim();
+                if !pose.is_empty() {
+                    let amb = self.left_rail.habitat_mut().ambient_mut();
+                    amb.pose = Some(pose.to_ascii_lowercase());
+                    amb.sleeping = pose.eq_ignore_ascii_case("snoozing");
+                }
+                let quip = payload.quip.trim();
+                let bubble = if quip.is_empty() {
+                    "ready when you are!".to_owned()
+                } else {
+                    quip.to_owned()
+                };
+                self.helper_bubble_text = bubble.clone();
+                self.left_rail.habitat_mut().thought = bubble;
+                self.helper_ambient_bubble_until_ms =
+                    Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+            }
+            Err(err) => {
+                let err_lines =
+                    wrap_helper_reply_lines(&format!("[ERR] {err}"), HELPER_REPLY_WRAP_COLS, 6);
+                for line in err_lines {
+                    self.push_helper_line(HelperLogKind::Err, line);
+                }
+                self.helper_bubble_text = "buddy error!".to_owned();
+            }
+        }
+        self.anim_dirty = true;
+        true
+    }
+
+    fn execute_helper_workspace_action(&mut self, action: HelperWorkspaceAction, now_ms: u64) {
+        match action {
+            HelperWorkspaceAction::SetBiome { biome } => {
+                if !self.buddy_installed {
+                    return;
+                }
+                if let Some(found) = self.resolve_fun_biome_id(&biome) {
+                    if self.effective_display_mode() != DisplayMode::Fun {
+                        let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
+                    }
+                    let _ = self.select_fun_biome(&found);
+                    self.record_palette_or_biome_in_settings(now_ms);
+                }
+            }
+            HelperWorkspaceAction::SetMode { mode } => {
+                let target = match mode.trim().to_ascii_lowercase().as_str() {
+                    "boring" => Some(DisplayMode::Boring),
+                    "fun" if self.buddy_installed => Some(DisplayMode::Fun),
+                    _ => None,
+                };
+                if let Some(mode_val) = target {
+                    let _ = self.set_display_mode_recorded(mode_val, now_ms);
+                }
+            }
+            HelperWorkspaceAction::SelectBuddy { buddy_id } => {
+                let norm = buddy_id.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    return;
+                }
+                let resolved = self
+                    .buddy_catalog
+                    .all_entries()
+                    .into_iter()
+                    .find(|s| {
+                        s.id == norm
+                            || s.id.contains(&norm)
+                            || s.title.to_ascii_lowercase().contains(&norm)
+                    })
+                    .map(|s| s.id)
+                    .unwrap_or(norm);
+                self.left_rail.habitat_mut().set_helper_buddy_id(&resolved);
+                self.pending_buddy_actions
+                    .push(BuddyShellAction::Select { buddy_id: resolved });
+            }
+            HelperWorkspaceAction::Care { action } => {
+                self.trigger_buddy_care(&action, now_ms);
+            }
+            HelperWorkspaceAction::OpenSettings => {
+                self.close_all_overlays();
+                self.settings.is_open = true;
+            }
+            HelperWorkspaceAction::ShowTickets => {
+                self.open_right_panel_tab(RightPanelTab::Tickets);
+            }
+            HelperWorkspaceAction::ShowArtifacts => {
+                self.open_right_panel_tab(RightPanelTab::Files);
+            }
+            HelperWorkspaceAction::NewSession => {
+                let _ = self.spawn_quick_session(now_ms);
+            }
+        }
     }
 
     /// Updates the active Helper agent header badge (e.g. `Some("AGY")`, `Some("CLAUDE")`,
@@ -3912,6 +4252,7 @@ impl BoringShell {
         if cmd.is_empty() {
             return;
         }
+        let is_slash = cmd.starts_with('/');
         self.push_helper_line(HelperLogKind::Cmd, format!("> {cmd}"));
         match parse_helper_intent(cmd) {
             HelperIntent::Clear => {
@@ -3921,6 +4262,8 @@ impl BoringShell {
                     .max(self.next_helper_request_id.saturating_sub(1));
                 self.helper_thinking_request_id = None;
                 self.pending_helper_agent_requests.clear();
+                self.pending_buddy_actions
+                    .retain(|a| !matches!(a, BuddyShellAction::Ask { .. }));
                 self.helper_bubble_text = "ready when you are!".to_owned();
                 self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
             }
@@ -3932,13 +4275,14 @@ impl BoringShell {
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] /status · /tickets · /artifacts · /speak · /settings · /new [name] · /refresh · /clear · /help",
+                    "[OK] /brain <auto|buddy|agy|claude|codex|off> · /status · /tickets · /artifacts · /speak · /settings",
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] celebrate · coffee_sip · or plain English (e.g. 'change biome to space', 'show tickets')",
+                    "[OK] /new [name] · /refresh · /clear · /help · celebrate · coffee_sip · or ask in plain English",
                 );
             }
+            HelperIntent::Brain(arg) => self.execute_helper_brain(arg.as_deref()),
             HelperIntent::Status => self.execute_helper_status(),
             HelperIntent::Tickets => self.execute_helper_tickets(),
             HelperIntent::Artifacts => {
@@ -3976,10 +4320,18 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, "[OK] live refresh triggered");
             }
             HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
-            HelperIntent::Mode(arg) => self.execute_helper_mode(arg.as_deref(), now_ms),
-            HelperIntent::Palette(arg) => self.execute_helper_palette(arg.as_deref(), now_ms),
-            HelperIntent::Biome(arg) => self.execute_helper_biome(arg.as_deref(), now_ms),
-            HelperIntent::Buddy(arg) => self.execute_helper_buddy(arg.as_deref(), now_ms),
+            HelperIntent::Mode(arg) => {
+                self.execute_helper_mode(arg.as_deref(), is_slash, cmd, now_ms)
+            }
+            HelperIntent::Palette(arg) => {
+                self.execute_helper_palette(arg.as_deref(), is_slash, cmd, now_ms)
+            }
+            HelperIntent::Biome(arg) => {
+                self.execute_helper_biome(arg.as_deref(), is_slash, cmd, now_ms)
+            }
+            HelperIntent::Buddy(arg) => {
+                self.execute_helper_buddy(arg.as_deref(), is_slash, cmd, now_ms)
+            }
             HelperIntent::Animate(anim) => {
                 self.trigger_named_buddy_anim(anim, now_ms);
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.animate -> {anim}"));
@@ -3990,27 +4342,61 @@ impl BoringShell {
             }
             HelperIntent::SlashShorthand(slug) => {
                 if self.resolve_fun_biome_id(&slug).is_some() || is_known_biome_shorthand(&slug) {
-                    self.execute_helper_biome(Some(&slug), now_ms);
+                    self.execute_helper_biome(Some(&slug), true, cmd, now_ms);
                 } else {
                     self.execute_helper_unknown(cmd);
                 }
             }
             HelperIntent::AgentPrompt(prompt) => {
-                if self.live_workspace || self.helper_agent_badge.is_some() {
+                if self.can_route_to_helper_brain() {
                     self.queue_helper_agent_request(&prompt);
                 } else {
                     self.execute_helper_unknown(cmd);
                 }
             }
             HelperIntent::Unknown(_) => {
-                if (self.live_workspace || self.helper_agent_badge.is_some())
-                    && !cmd.starts_with('/')
-                {
+                if self.can_route_to_helper_brain() && !is_slash {
                     self.queue_helper_agent_request(cmd);
                 } else {
                     self.execute_helper_unknown(cmd);
                 }
             }
+        }
+    }
+
+    fn execute_helper_brain(&mut self, arg: Option<&str>) {
+        match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                let badge = self.effective_helper_brain_badge();
+                self.helper_bubble_text = badge.to_ascii_lowercase();
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!(
+                        "[OK] {badge} (mode: {} — use /brain auto|buddy|agy|claude|codex|off)",
+                        self.helper_brain_selection.as_str()
+                    ),
+                );
+            }
+            Some(raw) => match HelperBrainSelection::parse(raw) {
+                Some(sel) => {
+                    self.select_helper_brain_from_ui(sel);
+                    let badge = self.effective_helper_brain_badge();
+                    self.helper_bubble_text = format!("brain: {}!", sel.as_str());
+                    self.push_helper_line(
+                        HelperLogKind::Ok,
+                        format!("[OK] helper brain -> {} ({badge})", sel.as_str()),
+                    );
+                }
+                None => {
+                    self.helper_bubble_text = "unknown brain!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        format!(
+                            "[?] Unknown brain '{raw}' — use /brain auto|buddy|agy|claude|codex|off"
+                        ),
+                    );
+                }
+            },
         }
     }
 
@@ -4147,7 +4533,13 @@ impl BoringShell {
         );
     }
 
-    fn execute_helper_mode(&mut self, arg: Option<&str>, now_ms: u64) {
+    fn execute_helper_mode(
+        &mut self,
+        arg: Option<&str>,
+        is_slash: bool,
+        raw_cmd: &str,
+        now_ms: u64,
+    ) {
         let target = match arg.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 if self.effective_display_mode() == DisplayMode::Fun {
@@ -4176,6 +4568,10 @@ impl BoringShell {
                 DisplayMode::Fun
             }
             Some(other) => {
+                if !is_slash && self.can_route_to_helper_brain() {
+                    self.queue_helper_agent_request(raw_cmd);
+                    return;
+                }
                 self.helper_bubble_text = "fun or boring?".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Sys,
@@ -4193,7 +4589,13 @@ impl BoringShell {
         );
     }
 
-    fn execute_helper_palette(&mut self, arg: Option<&str>, now_ms: u64) {
+    fn execute_helper_palette(
+        &mut self,
+        arg: Option<&str>,
+        is_slash: bool,
+        raw_cmd: &str,
+        now_ms: u64,
+    ) {
         let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 if self.effective_display_mode() != DisplayMode::Boring {
@@ -4209,6 +4611,10 @@ impl BoringShell {
                     let _ = self.select_boring_palette(&found);
                     found
                 } else {
+                    if !is_slash && self.can_route_to_helper_brain() {
+                        self.queue_helper_agent_request(raw_cmd);
+                        return;
+                    }
                     let loaded = self
                         .palette_registry
                         .boring_palettes()
@@ -4230,7 +4636,13 @@ impl BoringShell {
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] palette -> {chosen}"));
     }
 
-    fn execute_helper_biome(&mut self, arg: Option<&str>, now_ms: u64) {
+    fn execute_helper_biome(
+        &mut self,
+        arg: Option<&str>,
+        is_slash: bool,
+        raw_cmd: &str,
+        now_ms: u64,
+    ) {
         let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 let id = self.step_palette(1);
@@ -4262,6 +4674,10 @@ impl BoringShell {
                     let _ = self.select_fun_biome(&found);
                     found
                 } else {
+                    if !is_slash && self.can_route_to_helper_brain() {
+                        self.queue_helper_agent_request(raw_cmd);
+                        return;
+                    }
                     let loaded_biomes: Vec<&str> = self
                         .palette_registry
                         .fun_biomes()
@@ -4287,7 +4703,13 @@ impl BoringShell {
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
     }
 
-    fn execute_helper_buddy(&mut self, arg: Option<&str>, now_ms: u64) {
+    fn execute_helper_buddy(
+        &mut self,
+        arg: Option<&str>,
+        is_slash: bool,
+        raw_cmd: &str,
+        now_ms: u64,
+    ) {
         let query = arg.map(str::trim).filter(|s| !s.is_empty());
         match query {
             None => {
@@ -4322,6 +4744,10 @@ impl BoringShell {
                     self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
                     self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
                 } else {
+                    if !is_slash && self.can_route_to_helper_brain() {
+                        self.queue_helper_agent_request(raw_cmd);
+                        return;
+                    }
                     let loaded: Vec<String> = self
                         .buddy_catalog
                         .all_entries()
@@ -4392,12 +4818,6 @@ impl BoringShell {
     fn queue_helper_agent_request(&mut self, prompt: &str) {
         let request_id = self.next_helper_request_id;
         self.next_helper_request_id = self.next_helper_request_id.saturating_add(1);
-        let req = HelperAgentRequest {
-            request_id,
-            prompt: prompt.to_owned(),
-            cwd: self.active_session_cwd().to_path_buf(),
-            workspace_summary: self.build_helper_workspace_summary(),
-        };
         if self
             .helper_lines
             .last()
@@ -4408,7 +4828,34 @@ impl BoringShell {
         self.helper_thinking_request_id = Some(request_id);
         self.helper_bubble_text = "thinking...".to_owned();
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
-        self.pending_helper_agent_requests.push(req);
+        if self.is_helper_brain_buddy_active() {
+            let sessions: Vec<Value> = self
+                .left_rail
+                .sessions()
+                .iter()
+                .take(12)
+                .map(|s| Value::String(s.name.clone()))
+                .collect();
+            let workspace_context = json!({
+                "biome": self.fun_biome_id(),
+                "mode": self.effective_display_mode().as_str(),
+                "active_buddy": self.left_rail.habitat().helper_buddy_id(),
+                "sessions": sessions,
+            });
+            self.pending_buddy_actions.push(BuddyShellAction::Ask {
+                request_id,
+                prompt: prompt.to_owned(),
+                workspace_context,
+            });
+        } else {
+            let req = HelperAgentRequest {
+                request_id,
+                prompt: prompt.to_owned(),
+                cwd: self.active_session_cwd().to_path_buf(),
+                workspace_summary: self.build_helper_workspace_summary(),
+            };
+            self.pending_helper_agent_requests.push(req);
+        }
         self.anim_dirty = true;
     }
 
@@ -4433,31 +4880,55 @@ impl BoringShell {
         }) {
             return Some(exact.id.clone());
         }
-        for alias in biome_alias_candidates(&norm_slug) {
-            if let Some(found) = biomes.iter().find(|b| {
-                b.id == *alias
-                    || b.id.contains(alias)
-                    || b.short_label.to_ascii_lowercase().contains(alias)
-                    || b.label.to_ascii_lowercase().contains(alias)
-            }) {
-                return Some(found.id.clone());
+        let query_words: Vec<&str> = norm_space
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .filter(|w| !w.is_empty())
+            .collect();
+        for candidate in std::iter::once(norm_slug.as_str()).chain(query_words.iter().copied()) {
+            for alias in biome_alias_candidates(candidate) {
+                if let Some(found) = biomes.iter().find(|b| {
+                    b.id == *alias
+                        || b.id.contains(alias)
+                        || b.short_label.to_ascii_lowercase().contains(alias)
+                        || b.label.to_ascii_lowercase().contains(alias)
+                }) {
+                    return Some(found.id.clone());
+                }
             }
         }
-        let query_words: Vec<&str> = norm_space.split_whitespace().collect();
-        biomes
-            .iter()
-            .find(|b| {
-                let label_low = b.label.to_ascii_lowercase();
-                let short_low = b.short_label.to_ascii_lowercase();
-                b.id.contains(&norm_slug)
-                    || short_low.contains(&norm_space)
-                    || label_low.contains(&norm_space)
-                    || (!query_words.is_empty()
-                        && query_words
-                            .iter()
-                            .all(|w| b.id.contains(w) || label_low.contains(w)))
-            })
-            .map(|b| b.id.clone())
+        if let Some(found) = biomes.iter().find(|b| {
+            let label_low = b.label.to_ascii_lowercase();
+            let short_low = b.short_label.to_ascii_lowercase();
+            b.id.contains(&norm_slug)
+                || short_low.contains(&norm_space)
+                || label_low.contains(&norm_space)
+                || (!query_words.is_empty()
+                    && query_words
+                        .iter()
+                        .all(|w| b.id.contains(w) || label_low.contains(w)))
+        }) {
+            return Some(found.id.clone());
+        }
+        // Fuzzy typo tolerance across all 10 biome synonyms & loaded biome slug segments
+        // (e.g., "spoky" -> "spooky" -> "halloween", "pumkin" -> "pumpkin" -> "halloween").
+        for &word in &query_words {
+            if let Some(target_slug) = fuzzy_biome_alias_match(word) {
+                if let Some(found) = biomes
+                    .iter()
+                    .find(|b| b.id == target_slug || b.id.contains(target_slug))
+                {
+                    return Some(found.id.clone());
+                }
+            }
+            for biome in &biomes {
+                for part in biome.id.split('-') {
+                    if is_fuzzy_word_match(word, part) {
+                        return Some(biome.id.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn resolve_boring_palette_id(&self, raw_query: &str) -> Option<String> {
@@ -5936,27 +6407,29 @@ impl BoringShell {
             z_layer: Z_MODAL,
         });
 
-        let brain_txt = if let Some(ref badge) = self.helper_agent_badge {
-            format!("BRAIN: {badge}")
-        } else {
-            let (brain_upper, _) = self.current_helper_brain_label();
-            format!("BRAIN: {brain_upper}")
-        };
+        let brain_txt = self.effective_helper_brain_badge();
         let brain_w = ((brain_txt.len() as f64) * 5.8 + 14.0).clamp(90.0, 152.0);
         let brain_x = mx + 180.0;
-        scene.push_quad(
-            SceneQuad::new(
-                "helper_brain_pill",
-                "decoration",
-                brain_x,
-                my + 11.0,
-                brain_w,
-                18.0,
-                ColorRgba::rgba(0, 0, 0, 96),
-            )
-            .with_border(t.border, 1.0)
-            .with_z_layer(Z_MODAL),
-        );
+        let brain_pill = SceneQuad::new(
+            "helper_brain_pill",
+            "modal_action",
+            brain_x,
+            my + 11.0,
+            brain_w,
+            18.0,
+            ColorRgba::rgba(0, 0, 0, 96),
+        )
+        .with_border(
+            if self.is_helper_brain_buddy_active() {
+                t.accent
+            } else {
+                t.border
+            },
+            1.0,
+        )
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(brain_pill.to_layout_rect());
+        scene.push_quad(brain_pill);
         scene.push_text(SceneText {
             id: "helper_brain_txt".into(),
             x: brain_x,
@@ -5966,7 +6439,11 @@ impl BoringShell {
             text: brain_txt,
             font_size: 8.5,
             bold: true,
-            color: t.muted,
+            color: if self.is_helper_brain_buddy_active() {
+                t.accent
+            } else {
+                t.muted
+            },
             align: TextAlign::Center,
             z_layer: Z_MODAL,
         });
@@ -6042,7 +6519,12 @@ impl BoringShell {
                     _ if (self.helper_target_x - self.helper_walk_x).abs() > 0.01 => {
                         (BuddyPose::Typing, BuddyBadge::None)
                     }
-                    _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
+                    _ => match hab.ambient().pose.as_deref() {
+                        Some("snoozing") => (BuddyPose::Snoozing, BuddyBadge::SleepZz),
+                        Some("alarmed") => (BuddyPose::Alarmed, BuddyBadge::AlertBang),
+                        Some("working" | "thinking") => (BuddyPose::Typing, BuddyBadge::None),
+                        _ => (BuddyPose::Waving, BuddyBadge::AlertBang),
+                    },
                 }
             };
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
@@ -6310,15 +6792,28 @@ impl BoringShell {
         );
         let line_h = 18.0;
         let max_lines = ((log_h - 16.0) / line_h).floor().max(1.0) as usize;
-        let start = self.helper_lines.len().saturating_sub(max_lines);
+        let log_text_w = (modal_w - 28.0).max(40.0);
+        let log_max_cols = ((log_text_w / (11.0 * 0.65)).floor() as usize).max(16);
+        let mut visual_rows: Vec<(HelperLogKind, String)> = Vec::new();
+        for line in &self.helper_lines {
+            let wrapped = wrap_helper_log_lines(&line.text, log_max_cols);
+            if wrapped.is_empty() {
+                visual_rows.push((line.kind, String::new()));
+            } else {
+                for row in wrapped {
+                    visual_rows.push((line.kind, row));
+                }
+            }
+        }
+        let start = visual_rows.len().saturating_sub(max_lines);
         let ok_color = if theme.palette_id == "paper-light" {
             ColorRgba::rgb(0x15, 0x80, 0x3d)
         } else {
             ColorRgba::rgb(0x86, 0xef, 0xac)
         };
         let mut ly = cursor_y + 10.0;
-        for (idx, line) in self.helper_lines[start..].iter().enumerate() {
-            let (col, bold) = match line.kind {
+        for (idx, (kind, text)) in visual_rows[start..].iter().enumerate() {
+            let (col, bold) = match kind {
                 HelperLogKind::Sys => (t.muted, false),
                 HelperLogKind::Cmd => (t.accent, true),
                 HelperLogKind::Ok => (ok_color, false),
@@ -6328,9 +6823,9 @@ impl BoringShell {
                 id: format!("helper_log_line_{idx}"),
                 x: mx + 14.0,
                 y: ly,
-                width: (modal_w - 28.0).max(40.0),
+                width: log_text_w,
                 height: line_h,
-                text: line.text.clone(),
+                text: text.clone(),
                 font_size: 11.0,
                 bold,
                 color: col,
@@ -9192,12 +9687,25 @@ impl BoringShell {
         self.session_picker_open = false;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
+        if self.focused_id.as_deref() == Some("session_picker_name_input") {
+            self.focused_id = None;
+        }
         self.buddy_picker_target = None;
         self.left_rail_context_menu = None;
         self.right_panel.close_ticket();
         self.monitor_wire.close();
         self.wire_scrub_dragging = false;
         self.clear_keycap_flash();
+    }
+
+    fn open_session_picker(&mut self) {
+        let _ = self.left_rail.cancel_inline_edit();
+        self.close_all_overlays();
+        self.session_picker_open = true;
+        self.session_picker_idx = 0;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
+        self.focused_id = Some("session_picker_name_input".to_owned());
     }
 
     fn sync_terminal_session(&mut self) {
@@ -9686,10 +10194,10 @@ impl BoringShell {
                         // Cancel deferred tap-1 cleanly (zero orphan session / zero stray PTY!).
                         self.pending_cmd_n_deadline = None;
                         let was_open = self.session_picker_open;
-                        self.close_all_overlays();
-                        self.session_picker_open = !was_open;
-                        self.session_picker_idx = 0;
-                        if self.session_picker_open {
+                        if was_open {
+                            self.close_all_overlays();
+                        } else {
+                            self.open_session_picker();
                             self.flash_keycap_tap(
                                 KeybarKeyId::CmdN,
                                 2,
@@ -9757,9 +10265,11 @@ impl BoringShell {
                 }
                 "p" => {
                     let was = self.session_picker_open;
-                    self.close_all_overlays();
-                    self.session_picker_open = !was;
-                    self.session_picker_idx = 0;
+                    if was {
+                        self.close_all_overlays();
+                    } else {
+                        self.open_session_picker();
+                    }
                     return format!("chord:cmd+p->picker:{}", self.session_picker_open);
                 }
                 "m" => {
@@ -10450,10 +10960,7 @@ impl BoringShell {
                     }
                     if self.session_picker_open
                         && matches!(dir, "left" | "right")
-                        && (!self.session_picker_name_editor.is_empty()
-                            || has_shift
-                            || has_alt
-                            || self.focused_id.as_deref() == Some("session_picker_name_input"))
+                        && (!self.session_picker_name_editor.is_empty() || has_shift || has_alt)
                     {
                         return apply_single_line_editor_arrow(
                             &mut self.session_picker_name_editor,
@@ -11452,6 +11959,10 @@ impl BoringShell {
                 self.helper_bubble_text = "walking over!".to_owned();
                 format!("click:helper_hallway->walk:{frac:.2}")
             }
+            "helper_brain_pill" => {
+                let next = self.cycle_helper_brain_selection();
+                format!("click:helper_brain->{next}")
+            }
             "helper_chip_status" => {
                 self.run_helper_command("/status", now_ms);
                 "click:helper_chip:/status".to_owned()
@@ -11602,6 +12113,12 @@ impl BoringShell {
                 self.pending_pty_actions
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
+            }
+            "session_picker" => {
+                if self.session_picker_open {
+                    self.focused_id = Some("session_picker_name_input".to_owned());
+                }
+                "click:session_picker".to_owned()
             }
             "session_picker_name_input" => {
                 if self.session_picker_open {
@@ -11886,6 +12403,9 @@ impl BoringShell {
         }
         if let Some(agent_slug) = other.strip_prefix("session_picker_agent_") {
             if self.set_selected_picker_agent(agent_slug) {
+                if self.session_picker_open {
+                    self.focused_id = Some("session_picker_name_input".to_owned());
+                }
                 return format!("click:session_picker_agent:{agent_slug}");
             }
         }
@@ -12648,6 +13168,7 @@ enum HelperIntent {
     Clear,
     Help,
     Status,
+    Brain(Option<String>),
     Tickets,
     Artifacts,
     Speak,
@@ -12679,6 +13200,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "clear" => HelperIntent::Clear,
             "help" => HelperIntent::Help,
             "status" => HelperIntent::Status,
+            "brain" => HelperIntent::Brain(opt_arg()),
             "tickets" | "ticket" => HelperIntent::Tickets,
             "artifacts" | "artifact" | "files" | "file" => HelperIntent::Artifacts,
             "speak" | "voice" | "dictation" => HelperIntent::Speak,
@@ -12872,22 +13394,32 @@ fn extract_nl_target(words: &[&str], noun: &str) -> Option<String> {
 
 fn biome_alias_candidates(slug: &str) -> &'static [&'static str] {
     match slug {
-        "space" | "cosmos" | "stars" | "pcb" | "scifi" | "sci-fi" => &["space"],
-        "temple" | "ancient" | "ruins" | "moss" | "torch" => &["ancient-temple", "temple"],
-        "forest" | "enchanted" | "woods" | "shroom" | "mushroom" | "grove" => {
-            &["enchanted-forest", "forest"]
+        "space" | "cosmos" | "cosmic" | "stars" | "orbit" | "galaxy" | "nebula" | "astronaut"
+        | "pcb" | "scifi" | "sci-fi" => &["space"],
+        "temple" | "ancient" | "ruins" | "brazier" | "stone" | "torch" => {
+            &["ancient-temple", "temple"]
         }
-        "ocean" | "sea" | "water" | "underwater" | "aqua" | "kelp" | "deep" => {
-            &["deep-ocean", "ocean"]
+        "forest" | "enchanted" | "woods" | "trees" | "shroom" | "mushroom" | "grove" | "moss"
+        | "nature" => &["enchanted-forest", "forest"],
+        "ocean" | "sea" | "water" | "underwater" | "aqua" | "kelp" | "deep" | "reef"
+        | "aquarium" => &["deep-ocean", "ocean"],
+        "cyber" | "arcade" | "neon" | "cyberpunk" | "crt" | "synth" | "synthwave" | "retro" => {
+            &["cyber-arcade", "cyber", "arcade"]
         }
-        "cyber" | "arcade" | "neon" | "crt" | "synth" => &["cyber-arcade", "cyber", "arcade"],
-        "studio" | "cozy" | "pegboard" | "warm" => &["cozy-studio", "studio", "cozy"],
-        "sakura" | "shrine" | "cherry" | "blossom" | "lantern" => {
+        "studio" | "cozy" | "pegboard" | "warm" | "cabin" | "lofi" | "lo-fi" | "amber" => {
+            &["cozy-studio", "studio", "cozy"]
+        }
+        "sakura" | "shrine" | "cherry" | "blossom" | "pink" | "lantern" | "zen" | "japan" => {
             &["sakura-shrine", "sakura", "shrine"]
         }
-        "christmas" | "xmas" | "snow" | "pine" | "holiday" => &["christmas", "xmas"],
-        "halloween" | "spooky" | "pumpkin" | "bats" => &["halloween", "spooky"],
-        "july" | "fourth" | "4th" | "july4" | "fireworks" => &["fourth-of-july", "july"],
+        "christmas" | "xmas" | "snow" | "pine" | "holiday" | "winter" | "festive" | "santa" => {
+            &["christmas", "xmas"]
+        }
+        "halloween" | "spooky" | "spoky" | "scary" | "pumpkin" | "ghost" | "witch" | "haunted"
+        | "goth" | "bats" => &["halloween", "spooky"],
+        "july" | "fourth" | "4th" | "july4" | "fireworks" | "patriot" | "patriotic" => {
+            &["fourth-of-july", "july"]
+        }
         "desert" | "dunes" | "sand" | "oasis" => &["desert", "dunes"],
         "tundra" | "arctic" | "ice" | "glacier" | "frost" => &["tundra", "arctic", "ice"],
         "volcano" | "lava" | "magma" | "ember" | "caldera" => &["volcano", "lava"],
@@ -12897,13 +13429,129 @@ fn biome_alias_candidates(slug: &str) -> &'static [&'static str] {
     }
 }
 
+fn fuzzy_biome_alias_match(word: &str) -> Option<&'static str> {
+    const BIOME_FUZZY_TABLE: &[(&str, &[&str])] = &[
+        (
+            "halloween",
+            &[
+                "halloween",
+                "spooky",
+                "scary",
+                "pumpkin",
+                "ghost",
+                "witch",
+                "haunted",
+            ],
+        ),
+        (
+            "deep-ocean",
+            &["ocean", "underwater", "aquarium", "water", "reef"],
+        ),
+        (
+            "sakura-shrine",
+            &["sakura", "cherry", "blossom", "shrine", "lantern"],
+        ),
+        (
+            "cyber-arcade",
+            &["cyber", "arcade", "cyberpunk", "synthwave", "retro"],
+        ),
+        (
+            "christmas",
+            &["christmas", "holiday", "winter", "festive", "santa"],
+        ),
+        (
+            "enchanted-forest",
+            &["enchanted", "forest", "woods", "trees", "mushroom", "nature"],
+        ),
+        (
+            "fourth-of-july",
+            &["fourth", "fireworks", "patriot", "patriotic"],
+        ),
+        ("cozy-studio", &["studio", "cabin", "pegboard", "amber"]),
+        (
+            "ancient-temple",
+            &["ancient", "temple", "ruins", "brazier", "stone", "torch"],
+        ),
+        (
+            "space",
+            &["space", "cosmos", "cosmic", "stars", "orbit", "galaxy", "nebula"],
+        ),
+    ];
+
+    for (biome_id, synonyms) in BIOME_FUZZY_TABLE {
+        if synonyms.iter().any(|cand| is_fuzzy_word_match(word, cand)) {
+            return Some(biome_id);
+        }
+    }
+    None
+}
+
+fn is_fuzzy_word_match(word: &str, candidate: &str) -> bool {
+    const STOP_WORDS: &[&str] = &[
+        "switch", "change", "select", "please", "make", "this", "that", "with", "from", "into",
+        "open", "show", "mode", "buddy", "theme", "biome", "start", "turn",
+    ];
+    if word == candidate {
+        return true;
+    }
+    if STOP_WORDS.contains(&word) {
+        return false;
+    }
+    let w_len = word.chars().count();
+    let c_len = candidate.chars().count();
+    let max_dist = if w_len >= 7 && c_len >= 7 {
+        2
+    } else if w_len >= 5 && c_len >= 5 {
+        1
+    } else {
+        0
+    };
+    max_dist > 0 && levenshtein(word, candidate) <= max_dist
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let del = prev[j + 1] + 1;
+            let ins = curr[j] + 1;
+            let sub = prev[j] + cost;
+            curr[j + 1] = del.min(ins).min(sub);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn wrap_helper_log_lines(raw: &str, max_cols: usize) -> Vec<String> {
+    wrap_helper_lines_bounded(raw, max_cols, None)
+}
+
 fn is_known_biome_shorthand(slug: &str) -> bool {
     !biome_alias_candidates(slug).is_empty()
 }
 
 fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    wrap_helper_lines_bounded(raw, max_cols, Some(max_lines.max(1)))
+}
+
+fn wrap_helper_lines_bounded(
+    raw: &str,
+    max_cols: usize,
+    max_lines: Option<usize>,
+) -> Vec<String> {
     let limit = max_cols.max(16);
-    let cap = max_lines.max(1);
     let mut out: Vec<String> = Vec::new();
     let mut truncated = false;
 
@@ -12917,7 +13565,7 @@ fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<
         for word in trimmed_end.split_whitespace() {
             let word_len = word.chars().count();
             if cur_len > 0 && cur_len.saturating_add(1).saturating_add(word_len) > limit {
-                if out.len() >= cap {
+                if max_lines.is_some_and(|cap| out.len() >= cap) {
                     truncated = true;
                     break 'outer;
                 }
@@ -12926,7 +13574,7 @@ fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<
             }
             if word_len > limit {
                 if cur_len > 0 {
-                    if out.len() >= cap {
+                    if max_lines.is_some_and(|cap| out.len() >= cap) {
                         truncated = true;
                         break 'outer;
                     }
@@ -12937,7 +13585,7 @@ fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<
                 let mut chunk_len = 0usize;
                 for ch in word.chars() {
                     if chunk_len >= limit {
-                        if out.len() >= cap {
+                        if max_lines.is_some_and(|cap| out.len() >= cap) {
                             truncated = true;
                             break 'outer;
                         }
@@ -12961,7 +13609,7 @@ fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<
             }
         }
         if !current.is_empty() {
-            if out.len() >= cap {
+            if max_lines.is_some_and(|cap| out.len() >= cap) {
                 truncated = true;
                 break;
             }
@@ -13046,6 +13694,15 @@ mod helper_intent_tests {
         assert_eq!(
             parse_helper_intent("/ask summarize open tickets"),
             HelperIntent::AgentPrompt("summarize open tickets".into())
+        );
+        assert_eq!(
+            parse_helper_intent("/brain buddy"),
+            HelperIntent::Brain(Some("buddy".into()))
+        );
+        assert_eq!(parse_helper_intent("/brain"), HelperIntent::Brain(None));
+        assert_eq!(
+            parse_helper_intent("turn biome to spoky"),
+            HelperIntent::Biome(Some("spoky".into()))
         );
         assert_eq!(
             parse_helper_intent("what is a biome?"),

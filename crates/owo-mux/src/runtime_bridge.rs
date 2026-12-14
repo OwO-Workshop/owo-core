@@ -52,10 +52,10 @@ use crate::render_target::{
 };
 use crate::right_panel::{ArtifactEntry, TicketEntry};
 use crate::shell::{
-    load_buddy_sprite_sheet, AuthShellAction, BoringShell, BuddyShellAction, HelperAgentRequest,
-    HelperAgentResponse, LivePluginSlot, LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace,
-    PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS,
-    BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction,
+    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, LivePluginSlot,
+    LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace, PtyShellAction, RefreshRequest,
+    ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -772,19 +772,21 @@ pub const DEFAULT_HELPER_AGENT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HELPER_AGENT_OUTPUT_BYTES: u64 = 64 * 1024;
 const HELPER_AGENT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Supported local agent CLI backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
+/// Supported local agent backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`, `#213`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperAgentKind {
+    Buddy,
     Agy,
     Claude,
     Codex,
 }
 
 impl HelperAgentKind {
-    /// Canonical executable name searched in `PATH`.
+    /// Canonical executable or service name (`buddy` routes via `owod.sock` `buddy.ask`).
     #[must_use]
     pub const fn program(self) -> &'static str {
         match self {
+            Self::Buddy => "buddy",
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -795,6 +797,7 @@ impl HelperAgentKind {
     #[must_use]
     pub const fn badge_label(self) -> &'static str {
         match self {
+            Self::Buddy => "BUDDY",
             Self::Agy => "AGY",
             Self::Claude => "CLAUDE",
             Self::Codex => "CODEX",
@@ -802,7 +805,7 @@ impl HelperAgentKind {
     }
 }
 
-/// Configured `helper.agent` setting from `owod` global config (`auto | agy | claude | codex | off`).
+/// Configured `helper.agent` setting from `owod` global config (`auto | buddy | agy | claude | codex | off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HelperAgentPreference {
     #[default]
@@ -816,11 +819,36 @@ impl HelperAgentPreference {
     #[must_use]
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "buddy" | "local" | "local_llm" => Self::Force(HelperAgentKind::Buddy),
             "agy" | "gemini" => Self::Force(HelperAgentKind::Agy),
             "claude" => Self::Force(HelperAgentKind::Claude),
             "codex" => Self::Force(HelperAgentKind::Codex),
             "off" | "none" | "disabled" => Self::Off,
             _ => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_brain_selection(self) -> HelperBrainSelection {
+        match self {
+            Self::Auto => HelperBrainSelection::Auto,
+            Self::Force(HelperAgentKind::Buddy) => HelperBrainSelection::Buddy,
+            Self::Force(HelperAgentKind::Agy) => HelperBrainSelection::Agy,
+            Self::Force(HelperAgentKind::Claude) => HelperBrainSelection::Claude,
+            Self::Force(HelperAgentKind::Codex) => HelperBrainSelection::Codex,
+            Self::Off => HelperBrainSelection::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_brain_selection(sel: HelperBrainSelection) -> Self {
+        match sel {
+            HelperBrainSelection::Auto => Self::Auto,
+            HelperBrainSelection::Buddy => Self::Force(HelperAgentKind::Buddy),
+            HelperBrainSelection::Agy => Self::Force(HelperAgentKind::Agy),
+            HelperBrainSelection::Claude => Self::Force(HelperAgentKind::Claude),
+            HelperBrainSelection::Codex => Self::Force(HelperAgentKind::Codex),
+            HelperBrainSelection::Off => Self::Off,
         }
     }
 }
@@ -844,6 +872,7 @@ pub fn build_helper_agent_argv(
     timeout: Duration,
 ) -> (&'static str, Vec<String>) {
     match kind {
+        HelperAgentKind::Buddy => (kind.program(), vec![prompt_with_context.to_owned()]),
         HelperAgentKind::Agy => {
             let timeout_secs = timeout.as_secs().max(1);
             let mut args = vec![
@@ -920,7 +949,7 @@ pub fn detect_helper_agent_in_path(
     path_var: Option<&OsStr>,
 ) -> Option<(HelperAgentKind, PathBuf)> {
     match preference {
-        HelperAgentPreference::Off => None,
+        HelperAgentPreference::Off | HelperAgentPreference::Force(HelperAgentKind::Buddy) => None,
         HelperAgentPreference::Force(kind) => {
             find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))
         }
@@ -2756,8 +2785,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.helper_agent_pref
     }
 
+    fn sync_helper_brain_selection_from_shell(&mut self) {
+        if let Some(sel) = self.shell.take_helper_brain_selection_change() {
+            self.helper_agent_pref = HelperAgentPreference::from_brain_selection(sel);
+            self.sync_helper_agent_badge();
+        }
+    }
+
     fn sync_helper_agent_badge(&mut self) {
-        let badge = if self.shell.is_live_workspace() {
+        let badge = if self.shell.is_helper_brain_buddy_active() {
+            Some(HelperAgentKind::Buddy.badge_label())
+        } else if self.shell.is_live_workspace() {
             self.helper_agent_runner
                 .resolve_agent(self.helper_agent_pref)
                 .map(HelperAgentKind::badge_label)
@@ -2768,6 +2806,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn dispatch_pending_helper_requests(&mut self) {
+        self.sync_helper_brain_selection_from_shell();
         let pending = self.shell.take_helper_agent_requests();
         if pending.is_empty() {
             return;
@@ -3794,6 +3833,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some(agent_raw) = cfg.get("helper.agent").and_then(Value::as_str) {
             self.helper_agent_pref = HelperAgentPreference::parse(agent_raw);
+            self.shell
+                .set_helper_brain_selection(self.helper_agent_pref.to_brain_selection());
         }
 
         let _ = self
@@ -3839,6 +3880,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         self.minigame_active = active;
                     }
                     self.shell.apply_buddy_ambient(obj, now_ms);
+                    self.sync_helper_agent_badge();
                 }
             } else if key == "buddy.pack_index" {
                 if let Some(rev) = payload
@@ -4331,6 +4373,9 @@ enum PendingMuxReq {
     AuthLogout,
     AuthProbe,
     BuddyAction,
+    BuddyAsk {
+        request_id: u64,
+    },
     SpeakDictationList,
     PtySessionList,
     PtyBoxStatus,
@@ -5119,6 +5164,15 @@ pub fn encode_buddy_shell_action(action: &BuddyShellAction) -> (&'static str, Ma
             args.insert("animation".into(), Value::String(animation.clone()));
             ("animate", args)
         }
+        BuddyShellAction::Ask {
+            prompt,
+            workspace_context,
+            ..
+        } => {
+            args.insert("prompt".into(), Value::String(prompt.clone()));
+            args.insert("workspace_context".into(), workspace_context.clone());
+            ("ask", args)
+        }
     }
 }
 
@@ -5134,6 +5188,12 @@ fn request_buddy_shell_action<W: io::Write>(
     params.insert("service_id".into(), Value::String("buddy".to_owned()));
     params.insert("action".into(), Value::String(action_name.to_owned()));
     params.insert("arguments".into(), Value::Object(args));
+    let kind = match action {
+        BuddyShellAction::Ask { request_id, .. } => PendingMuxReq::BuddyAsk {
+            request_id: *request_id,
+        },
+        _ => PendingMuxReq::BuddyAction,
+    };
     send_req(
         stream,
         next_req_id,
@@ -5141,7 +5201,7 @@ fn request_buddy_shell_action<W: io::Write>(
         max_frame_bytes,
         "service.call",
         params,
-        PendingMuxReq::BuddyAction,
+        kind,
     )
 }
 
@@ -6686,6 +6746,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             }
                         }
                     }
+                    PendingMuxReq::BuddyAsk { request_id } => {
+                        let decoded = serde_json::from_value::<BuddyAskPayload>(Value::Object(
+                            result.clone(),
+                        ))
+                        .map_err(|err| format!("invalid buddy.ask response: {err}"));
+                        if let Ok(mut guard) = runtime.lock() {
+                            let now_ms = guard.clock.now_ms();
+                            let ok = decoded.is_ok();
+                            let _ = guard
+                                .shell_mut()
+                                .apply_buddy_ask_response(request_id, decoded, now_ms);
+                            if ok {
+                                guard.sync_skin_from_shell();
+                            }
+                        }
+                    }
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
@@ -6885,6 +6961,16 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                     PendingMuxReq::BuddyAction => {}
+                    PendingMuxReq::BuddyAsk { request_id } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let now_ms = guard.clock.now_ms();
+                            let _ = guard.shell_mut().apply_buddy_ask_response(
+                                request_id,
+                                Err(error.message),
+                                now_ms,
+                            );
+                        }
+                    }
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                     }
@@ -7501,6 +7587,19 @@ mod tests {
             HelperAgentPreference::parse("auto"),
             HelperAgentPreference::Auto
         );
+        assert_eq!(
+            HelperAgentPreference::parse("buddy"),
+            HelperAgentPreference::Force(HelperAgentKind::Buddy)
+        );
+        assert_eq!(
+            HelperAgentPreference::parse("local_llm"),
+            HelperAgentPreference::Force(HelperAgentKind::Buddy)
+        );
+        assert!(detect_helper_agent_in_path(
+            HelperAgentPreference::Force(HelperAgentKind::Buddy),
+            None
+        )
+        .is_none());
         assert_eq!(
             HelperAgentPreference::parse("AGY"),
             HelperAgentPreference::Force(HelperAgentKind::Agy)
