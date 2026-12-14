@@ -684,7 +684,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
             "Control Plane / owod",
         ]
     );
-    assert_eq!(settings.visible_entries().len(), 21);
+    assert_eq!(settings.visible_entries().len(), 23);
     assert!(!settings.reduce_motion());
 
     // Segmented button clicks: mode, palette, biome cycle, reduce_motion -> 4 revisions.
@@ -3535,5 +3535,393 @@ fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> Te
     );
     assert!(!shell.settings().is_open);
 
+    Ok(())
+}
+
+#[test]
+fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> TestResult {
+    let parent_dir = std::env::temp_dir().join(format!(
+        "owo-mux-245-modal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&parent_dir)?;
+    let parent_str = parent_dir.to_string_lossy().into_owned();
+
+    let mut shell = BoringShell::with_v16_live_workspace(Some(parent_dir.clone()), None);
+    let clock = ManualClock::new(1_770_000_010_000);
+
+    // 1. Double-tap Cmd+N opens Session Picker without spawning a stray session.
+    let open = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(open.session_picker_open);
+    assert!(shell.take_pty_actions().is_empty());
+
+    // 2. Click "+ New Preset", fill out preset fields, cycle to New Folder, set as Cmd+N default, Save.
+    let click = |id: &str| InjectEvent::PointerClick {
+        x: 0.0,
+        y: 0.0,
+        button: Some("left".into()),
+        count: 1,
+        target_id: Some(id.to_owned()),
+    };
+    let text = |s: &str| InjectEvent::Text { text: s.to_owned() };
+    let cmd_a_bs = |_: ()| {
+        vec![
+            InjectEvent::KeyTap {
+                key: "a".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            },
+            InjectEvent::KeyTap {
+                key: "backspace".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ]
+    };
+
+    let mut create_events = vec![
+        click("session_picker_new_preset"),
+        text("Agy + Matt Pocock Skills"),
+        click("session_picker_preset_cmd"),
+    ];
+    create_events.extend(cmd_a_bs(()));
+    create_events.push(text("agy --dangerously-skip-permissions"));
+    create_events.push(click("session_picker_preset_ws_mode")); // Current -> New Folder
+    create_events.push(click("session_picker_preset_ws_path"));
+    create_events.extend(cmd_a_bs(()));
+    create_events.push(text(&parent_str));
+    create_events.push(click("session_picker_preset_ws_prefix"));
+    create_events.extend(cmd_a_bs(()));
+    create_events.push(text("agy-ws"));
+    create_events.push(click("session_picker_preset_setup"));
+    create_events.push(text("mkdir -p .skills && echo ready > .skills/ok"));
+    create_events.push(click("session_picker_preset_default_toggle"));
+    create_events.push(click("session_picker_preset_save"));
+
+    let saved = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: create_events,
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(saved.session_picker_open);
+    assert!(!shell.session_picker_creating_preset());
+    assert_eq!(shell.custom_session_presets().len(), 1);
+    let preset_id = shell.custom_session_presets()[0].id.clone();
+    assert_eq!(preset_id, "agy-matt-pocock-skills");
+    assert_eq!(shell.default_session_preset(), Some(preset_id.as_str()));
+
+    // Verify custom preset card, ★ default button, and × delete button render inside modal bounds.
+    let (scene, hits) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_770_000_010_100)?;
+    let modal_rect = find_rect(&hits, "session_picker").ok_or("missing session_picker")?;
+    for id in [
+        format!("session_picker_custom_{preset_id}"),
+        format!("session_picker_custom_default_{preset_id}"),
+        format!("session_picker_custom_del_{preset_id}"),
+    ] {
+        let r = find_rect(&hits, &id).ok_or_else(|| format!("missing hit rect {id}"))?;
+        assert!(
+            r.x >= modal_rect.x
+                && r.y >= modal_rect.y
+                && r.x + r.width <= modal_rect.x + modal_rect.width + 0.5
+                && r.y + r.height <= modal_rect.y + modal_rect.height + 0.5,
+            "hit rect {id} overflowed modal bounds"
+        );
+    }
+    assert!(scene.texts.iter().any(|t| t.text == "CUSTOM PRESETS"));
+    assert!(scene.texts.iter().any(|t| t.text == "★ ⌘N"));
+
+    // 3. Type optional name override and launch the custom preset directly from Cmd+N x2 modal.
+    let launch_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                text("Sprint 42"),
+                click(&format!("session_picker_custom_{preset_id}")),
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(!launch_res.session_picker_open);
+    let modal_actions = shell.take_pty_actions();
+    let first_dir = modal_actions
+        .iter()
+        .find_map(|a| match a {
+            PtyShellAction::CreateSession {
+                title,
+                cwd,
+                agent,
+                program,
+                args,
+                ..
+            } => {
+                assert_eq!(title, "Sprint 42");
+                assert_eq!(agent.as_deref(), Some("agy"));
+                assert_eq!(program.as_deref(), Some("/bin/zsh"));
+                assert_eq!(
+                    args,
+                    &vec![
+                        "-ilc".to_owned(),
+                        "mkdir -p .skills && echo ready > .skills/ok; exec 'agy' '--dangerously-skip-permissions'".to_owned()
+                    ]
+                );
+                cwd.clone()
+            }
+            _ => None,
+        })
+        .ok_or("missing CreateSession from custom preset click")?;
+    let first_path = std::path::PathBuf::from(&first_dir);
+    assert!(first_path.is_dir());
+    assert!(
+        first_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("sprint-42-")),
+        "expected folder prefix from name override, got {first_dir}"
+    );
+
+    // 4. Single-tap Cmd+N fires the default preset, creating a second distinct folder.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.has_pending_chords());
+    assert!(shell.poll_pending_chords(1_770_000_010_000 + owo_mux::headless::DOUBLE_TAP_WINDOW_MS));
+    let quick_actions = shell.take_pty_actions();
+    let second_dir = quick_actions
+        .iter()
+        .find_map(|a| match a {
+            PtyShellAction::CreateSession {
+                title,
+                cwd,
+                agent,
+                program,
+                ..
+            } => {
+                assert_eq!(title, "Agy + Matt Pocock Skills");
+                assert_eq!(agent.as_deref(), Some("agy"));
+                assert_eq!(program.as_deref(), Some("/bin/zsh"));
+                cwd.clone()
+            }
+            _ => None,
+        })
+        .ok_or("missing CreateSession from single-tap Cmd+N")?;
+    let second_path = std::path::PathBuf::from(&second_dir);
+    assert!(second_path.is_dir());
+    assert_ne!(first_path, second_path);
+
+    // 5. Reopen Cmd+N x2 and delete the custom preset; default resets cleanly to shell.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "n".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 2,
+                },
+                click(&format!("session_picker_custom_del_{preset_id}")),
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.custom_session_presets().is_empty());
+    assert_eq!(shell.default_session_preset(), None);
+
+    let _ = std::fs::remove_dir_all(&parent_dir);
+    Ok(())
+}
+
+#[test]
+fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "owo-mux-245-settings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+
+    let mut shell = BoringShell::with_v16_live_workspace(Some(dir.clone()), None);
+    let clock = ManualClock::new(20_000);
+
+    let custom = owo_mux::session_presets::CustomSessionPreset {
+        id: "agy-fast".into(),
+        name: "Agy Fast".into(),
+        agent_kind: "agy".into(),
+        workspace_mode: owo_mux::session_presets::SessionWorkspaceMode::Current,
+        setup_commands: Vec::new(),
+        command: "agy".into(),
+        args: vec!["--dangerously-skip-permissions".into()],
+    };
+    shell.upsert_custom_session_preset(custom, false, 20_000)?;
+    assert_eq!(shell.default_session_preset(), None);
+
+    // Open Global Settings (Cmd+,) and select OwO Mux category.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: ",".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_cat_mux".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.settings().is_open);
+
+    // Scroll to ensure both preset cards are visible and inspect hitboxes.
+    shell.settings_mut().set_scroll_offset(2);
+    let (_scene, hits) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 20_100)?;
+    for expected_id in [
+        "settings_val_mux.default_session_preset_cycle",
+        "settings_preset_default_agy-fast",
+        "settings_preset_delete_agy-fast",
+    ] {
+        assert!(
+            find_rect(&hits, expected_id).is_some(),
+            "missing settings control hitbox {expected_id}"
+        );
+    }
+
+    // One-click Set Default in Settings immediately drives subsequent single-tap Cmd+N.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_preset_default_agy-fast".into()),
+                },
+                InjectEvent::KeyTap {
+                    key: "escape".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.settings().is_open);
+    assert_eq!(shell.default_session_preset(), Some("agy-fast"));
+
+    let _ = shell.take_pty_actions();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.poll_pending_chords(20_000 + owo_mux::headless::DOUBLE_TAP_WINDOW_MS));
+    let actions = shell.take_pty_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                title,
+                agent: Some(ag),
+                program: Some(prog),
+                args,
+                ..
+            } if title == "Agy Fast"
+                && ag == "agy"
+                && prog == "agy"
+                && args == &vec!["--dangerously-skip-permissions".to_owned()]
+        )),
+        "expected Cmd+N to execute Settings-chosen Agy Fast preset, got {actions:?}"
+    );
+
+    // Cycle Default Cmd+N Action in Settings & delete custom preset.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: ",".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_val_mux.default_session_preset_cycle".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    // Cycling past last custom preset wraps back to "shell" (None).
+    assert_eq!(shell.default_session_preset(), None);
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("settings_preset_delete_agy-fast".into()),
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.custom_session_presets().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
