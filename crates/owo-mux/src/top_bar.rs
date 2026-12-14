@@ -632,11 +632,12 @@ impl TopBarState {
             t.border
         };
 
-        let mut bar_frame = SceneQuad::v16_frame(
+        let mut bar_frame = SceneQuad::v16_frame_for_biome(
             "top_bar",
             Rect::new(0.0, 0.0, width, TOP_BAR_HEIGHT),
             t.panel,
             t.border,
+            &theme.palette_id,
             is_fun,
         )
         .with_z_layer(Z_PANEL);
@@ -936,8 +937,15 @@ impl TopBarState {
         // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
         // outer outline, TL/BR inset bevels & shadows in Fun; clean 1px border in Boring.
         let bar_rect = Rect::new(x, y, width, height);
-        let mut bar_quad = SceneQuad::v16_frame("top_bar", bar_rect, t.panel, t.border, is_fun)
-            .with_z_layer(Z_PANEL);
+        let mut bar_quad = SceneQuad::v16_frame_for_biome(
+            "top_bar",
+            bar_rect,
+            t.panel,
+            t.border,
+            &theme.palette_id,
+            is_fun,
+        )
+        .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
         let is_space_fun = is_fun && theme.palette_id == "space";
@@ -2447,8 +2455,15 @@ struct ViewportRect {
 
 fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_fun: bool) -> SceneQuad {
     let t = &theme.tokens;
-    let mut frame =
-        SceneQuad::v16_frame(id, rect, t.panel, t.border_hi, is_fun).with_z_layer(Z_POPOVER);
+    let mut frame = SceneQuad::v16_frame_for_biome(
+        id,
+        rect,
+        t.panel,
+        t.border_hi,
+        &theme.palette_id,
+        is_fun,
+    )
+    .with_z_layer(Z_POPOVER);
     frame.kind = "popover".to_owned();
     if is_fun {
         frame.with_shadow(6.0, 6.0, 184)

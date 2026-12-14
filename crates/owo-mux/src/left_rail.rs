@@ -16,13 +16,13 @@ use crate::px_icon::{
     push_px_icon, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
 };
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign, Z_PANEL,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
+    SceneSprite, SceneText, TextAlign, Z_PANEL,
 };
 use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
 /// Canonical `4x2` keybar geometry constants.
-const LEFT_RAIL_SCROLLBAR_W: f64 = 6.0;
 const LEFT_RAIL_SCROLLBAR_GUTTER: f64 = 10.0;
 const LEFT_RAIL_FOLDER_HDR_H: f64 = 24.0;
 const LEFT_RAIL_FOLDER_EMPTY_H: f64 = 28.0;
@@ -214,13 +214,16 @@ impl HabitatState {
     }
 }
 
-/// Session execution health pip state.
+/// Session execution health pip state (6 semantic lamp states + Idle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Running,
+    Thinking,
+    Happy,
     NeedsAttention,
     Idle,
+    Sleeping,
     Error,
 }
 
@@ -229,9 +232,17 @@ impl SessionStatus {
     pub const fn pip_color(self, theme: &ResolvedTheme) -> ColorRgba {
         match self {
             Self::Running => theme.tokens.ok,
+            Self::Thinking => theme.tokens.accent_2,
+            Self::Happy => theme.tokens.accent,
             Self::NeedsAttention => theme.tokens.warn,
             Self::Error => theme.tokens.err,
             Self::Idle => theme.tokens.idle,
+            Self::Sleeping => ColorRgba::rgba(
+                theme.tokens.idle.r,
+                theme.tokens.idle.g,
+                theme.tokens.idle.b,
+                158,
+            ),
         }
     }
 
@@ -239,18 +250,24 @@ impl SessionStatus {
     pub const fn pip_kind(self) -> StatusPipKind {
         match self {
             Self::Running => StatusPipKind::Ok,
+            Self::Thinking => StatusPipKind::Thinking,
+            Self::Happy => StatusPipKind::Happy,
             Self::NeedsAttention => StatusPipKind::Warn,
             Self::Idle => StatusPipKind::Idle,
+            Self::Sleeping => StatusPipKind::Sleeping,
             Self::Error => StatusPipKind::Err,
         }
     }
 
-    /// Compact status word rendered on Variant `#16` session cards (`working`/`idle`/`attn`/`error`).
+    /// Compact status word rendered on Variant `#16` session cards.
     #[must_use]
     pub const fn status_tag(self) -> &'static str {
         match self {
             Self::Running => "working",
+            Self::Thinking => "thinking",
+            Self::Happy => "done",
             Self::Idle => "idle",
+            Self::Sleeping => "sleep",
             Self::NeedsAttention => "attn",
             Self::Error => "error",
         }
@@ -320,7 +337,9 @@ impl SessionItem {
             (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion)
         } else if matches!(self.status, SessionStatus::NeedsAttention) || self.is_disconnected() {
             (BuddyPose::Waving, BuddyBadge::AlertBang)
-        } else if matches!(self.status, SessionStatus::Idle) {
+        } else if matches!(self.status, SessionStatus::Happy) {
+            (BuddyPose::Waving, BuddyBadge::None)
+        } else if matches!(self.status, SessionStatus::Idle | SessionStatus::Sleeping) {
             (BuddyPose::Snoozing, BuddyBadge::SleepZz)
         } else {
             (BuddyPose::Typing, BuddyBadge::None)
@@ -1148,9 +1167,36 @@ impl LeftRailState {
     #[must_use]
     pub fn has_blinking_pip(&self) -> bool {
         self.sessions.iter().any(|s| {
-            s.status == SessionStatus::NeedsAttention
-                || (s.is_disconnected() && s.status != SessionStatus::Error)
+            matches!(
+                s.status,
+                SessionStatus::NeedsAttention | SessionStatus::Thinking
+            ) || (s.is_disconnected() && s.status != SessionStatus::Error)
         })
+    }
+
+    /// Computes the active habitat buddy's `(BuddyPose, frame_col)` matching
+    /// [`Self::append_v16_habitat_diorama`] so ambient slot overlays stay in exact bob lockstep.
+    #[must_use]
+    pub fn habitat_buddy_pose_and_col(
+        &self,
+        now_ms: u64,
+        anim_seed: u64,
+        reduce_motion: bool,
+    ) -> (BuddyPose, u32) {
+        let is_alert = self.habitat.is_alert
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
+        let pose = if is_alert || self.habitat.react_ticks > 0 {
+            BuddyPose::Waving
+        } else {
+            BuddyPose::Typing
+        };
+        let hab_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
+        let hab_seed = derive_anim_seed(anim_seed, "habitat_buddy");
+        let frame_col = hab_anim.step(now_ms, hab_seed, 8, reduce_motion) as u32;
+        (pose, frame_col)
     }
 
     #[must_use]
@@ -3333,8 +3379,15 @@ impl LeftRailState {
         let t = &theme.tokens;
 
         scene.push_quad(
-            SceneQuad::v16_frame("left_rail", bounds, t.panel, t.border, is_fun)
-                .with_z_layer(Z_PANEL),
+            SceneQuad::v16_frame_for_biome(
+                "left_rail",
+                bounds,
+                t.panel,
+                t.border,
+                &theme.palette_id,
+                is_fun,
+            )
+            .with_z_layer(Z_PANEL),
         );
         if is_fun {
             append_biome_frame_texture(scene, &theme.palette_id, bounds, Z_PANEL);
@@ -3436,16 +3489,13 @@ impl LeftRailState {
             .with_z_layer(Z_PANEL),
         );
 
-        let (pose, badge) = if is_alert {
-            (BuddyPose::Waving, BuddyBadge::AlertBang)
-        } else if self.habitat.react_ticks > 0 {
-            (BuddyPose::Waving, BuddyBadge::None)
+        let (pose, frame_col) =
+            self.habitat_buddy_pose_and_col(opts.now_ms, scene.anim_seed, opts.reduce_motion);
+        let badge = if is_alert {
+            BuddyBadge::AlertBang
         } else {
-            (BuddyPose::Typing, BuddyBadge::None)
+            BuddyBadge::None
         };
-        let hab_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
-        let hab_seed = derive_anim_seed(scene.anim_seed, "habitat_buddy");
-        let frame_col = hab_anim.step(opts.now_ms, hab_seed, 8, opts.reduce_motion) as u32;
         let effective_hat = self.habitat.effective_hat(&theme.palette_id);
         let buddy_rect = Rect::new(buddy_x, buddy_y, 40.0, 40.0);
 
@@ -4328,19 +4378,40 @@ impl LeftRailState {
         };
         let is_warn_pip = sess.status == SessionStatus::NeedsAttention
             || (sess.is_disconnected() && sess.status != SessionStatus::Error);
-        let pip_anim = OrganicAnim::new(1_000, 10);
+        let pip_kind = if is_warn_pip {
+            StatusPipKind::Warn
+        } else {
+            sess.status.pip_kind()
+        };
         let pip_seed = derive_anim_seed(scene.anim_seed, &format!("session_pip_{}", sess.id));
-        let blink_on =
-            !is_warn_pip || pip_anim.step(opts.now_ms, pip_seed, 2, opts.reduce_motion) == 0;
         let base_pip_color = if is_warn_pip {
             theme.tokens.warn
         } else {
             sess.status.pip_color(theme)
         };
-        let pip_color = if blink_on {
-            base_pip_color
+        let (blink_on, pip_color) = if is_warn_pip {
+            let pip_anim = OrganicAnim::new(1_000, 10);
+            let on = pip_anim.step(opts.now_ms, pip_seed, 2, opts.reduce_motion) == 0;
+            let color = if on {
+                base_pip_color
+            } else {
+                ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 76)
+            };
+            (on, color)
+        } else if pip_kind == StatusPipKind::Thinking {
+            let think_anim = OrganicAnim::new(900, 10);
+            let step = think_anim.step(opts.now_ms, pip_seed, 3, opts.reduce_motion);
+            let alpha = match step {
+                1 => 180,
+                2 => 120,
+                _ => 255,
+            };
+            (
+                true,
+                ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, alpha),
+            )
         } else {
-            ColorRgba::rgba(base_pip_color.r, base_pip_color.g, base_pip_color.b, 76)
+            (true, base_pip_color)
         };
         let pip_rect = Rect::new(card_x + 54.0, card_y + 15.0, 9.0, 9.0);
         let pip_z = if is_warn_pip { Z_PANEL + 1 } else { Z_PANEL };
@@ -4361,11 +4432,7 @@ impl LeftRailState {
         scene.push_sprite(status_pip_sprite(
             &format!("session_pip_{}", sess.id),
             pip_biome,
-            if is_warn_pip {
-                StatusPipKind::Warn
-            } else {
-                sess.status.pip_kind()
-            },
+            pip_kind,
             pip_rect,
             pip_color,
             pip_z,
@@ -4995,45 +5062,20 @@ fn append_v16_left_scrollbar(
     theme: &ResolvedTheme,
     is_fun: bool,
 ) {
-    let viewport_h = list_rect.height;
-    let max_scroll = (content_h - viewport_h).max(0.0);
-    if max_scroll <= 0.0 || viewport_h <= 8.0 || content_h <= 0.0 {
-        return;
-    }
     let t = &theme.tokens;
-    let track_x = list_rect.right() - LEFT_RAIL_SCROLLBAR_W;
-    let radius = if is_fun { 0.0 } else { 3.0 };
-    let track_bg = ColorRgba::rgba(t.border.r, t.border.g, t.border.b, 56);
-    scene.push_quad(
-        SceneQuad::new(
-            "left_rail_scrollbar_track",
-            "scrollbar_track",
-            track_x,
-            list_rect.y,
-            LEFT_RAIL_SCROLLBAR_W,
-            viewport_h,
-            track_bg,
-        )
-        .with_radius(radius)
-        .with_z_layer(Z_PANEL),
-    );
-    let min_thumb = 24.0_f64.min(viewport_h);
-    let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(min_thumb, viewport_h);
-    let ratio = (effective_scroll / max_scroll).clamp(0.0, 1.0);
-    let thumb_y = list_rect.y + ratio * (viewport_h - thumb_h);
-    let thumb_bg = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 200);
-    scene.push_quad(
-        SceneQuad::new(
-            "left_rail_scrollbar_thumb",
-            "scrollbar_thumb",
-            track_x,
-            thumb_y,
-            LEFT_RAIL_SCROLLBAR_W,
-            thumb_h,
-            thumb_bg,
-        )
-        .with_radius(radius)
-        .with_z_layer(Z_PANEL),
+    let _ = push_pixel_scrollbar(
+        scene,
+        "left_rail_scrollbar",
+        PixelScrollbarParams {
+            track_rect: list_rect,
+            total: content_h,
+            visible: list_rect.height,
+            offset: effective_scroll,
+            border: t.border,
+            thumb: t.accent,
+            is_fun,
+            z_layer: Z_PANEL,
+        },
     );
 }
 

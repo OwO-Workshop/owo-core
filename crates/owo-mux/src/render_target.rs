@@ -41,6 +41,200 @@ pub const Z_MODAL_SCRIM: u8 = 40;
 pub const Z_MODAL: u8 = 50;
 pub const Z_MODAL_ORNAMENT: u8 = 60;
 
+/// Canonical Variant `#16` square pixel scrollbar width in logical points (`6px`).
+pub const PIXEL_SCROLLBAR_WIDTH: f64 = 6.0;
+
+/// Per-biome `.v16-frame` chrome tokens matching `prototype-16.html:433-507`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BiomeFrameChrome {
+    border_width: f64,
+    outer_outline: ColorRgba,
+    bevel_top_left: ColorRgba,
+    bevel_bottom_right: ColorRgba,
+    soft_shadow_blur: f64,
+    soft_shadow_color: ColorRgba,
+}
+
+const fn biome_frame_chrome(biome_id: &str) -> BiomeFrameChrome {
+    let b = biome_id.as_bytes();
+    if matches!(b, b"cyber-arcade") {
+        BiomeFrameChrome {
+            border_width: 3.0,
+            outer_outline: ColorRgba::rgb(0x0b, 0x06, 0x14),
+            bevel_top_left: ColorRgba::rgba(34, 211, 238, 64),
+            bevel_bottom_right: ColorRgba::rgba(232, 121, 249, 46),
+            soft_shadow_blur: 14.0,
+            soft_shadow_color: ColorRgba::rgba(232, 121, 249, 54),
+        }
+    } else if matches!(b, b"space") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x06, 0x0a, 0x12),
+            bevel_top_left: ColorRgba::rgba(56, 189, 248, 71),
+            bevel_bottom_right: ColorRgba::rgba(14, 165, 233, 41),
+            soft_shadow_blur: 14.0,
+            soft_shadow_color: ColorRgba::rgba(14, 165, 233, 46),
+        }
+    } else if matches!(b, b"christmas") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x12, 0x0e, 0x0c),
+            bevel_top_left: ColorRgba::rgba(255, 255, 255, 18),
+            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
+            soft_shadow_blur: 16.0,
+            soft_shadow_color: ColorRgba::rgba(248, 113, 113, 38),
+        }
+    } else if matches!(b, b"cozy-studio") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x14, 0x12, 0x10),
+            bevel_top_left: ColorRgba::rgba(245, 158, 11, 28),
+            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 108),
+            soft_shadow_blur: 16.0,
+            soft_shadow_color: ColorRgba::rgba(245, 158, 11, 36),
+        }
+    } else if matches!(b, b"deep-ocean") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x04, 0x10, 0x16),
+            bevel_top_left: ColorRgba::rgba(45, 212, 191, 41),
+            bevel_bottom_right: ColorRgba::rgba(13, 148, 136, 36),
+            soft_shadow_blur: 14.0,
+            soft_shadow_color: ColorRgba::rgba(45, 212, 191, 42),
+        }
+    } else if matches!(b, b"sakura-shrine") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x1a, 0x0b, 0x11),
+            bevel_top_left: ColorRgba::rgba(251, 113, 133, 56),
+            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 105),
+            soft_shadow_blur: 16.0,
+            soft_shadow_color: ColorRgba::rgba(244, 114, 182, 42),
+        }
+    } else if matches!(b, b"enchanted-forest") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x09, 0x10, 0x0b),
+            bevel_top_left: ColorRgba::rgba(163, 230, 53, 31),
+            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
+            soft_shadow_blur: 16.0,
+            soft_shadow_color: ColorRgba::rgba(163, 230, 53, 36),
+        }
+    } else if matches!(b, b"fourth-of-july") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x08, 0x0d, 0x1c),
+            bevel_top_left: ColorRgba::rgba(251, 191, 36, 46),
+            bevel_bottom_right: ColorRgba::rgba(244, 63, 94, 36),
+            soft_shadow_blur: 12.0,
+            soft_shadow_color: ColorRgba::rgba(96, 165, 250, 42),
+        }
+    } else if matches!(b, b"halloween") {
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x0d, 0x08, 0x14),
+            bevel_top_left: ColorRgba::rgba(251, 146, 60, 51),
+            bevel_bottom_right: ColorRgba::rgba(163, 230, 53, 31),
+            soft_shadow_blur: 12.0,
+            soft_shadow_color: ColorRgba::rgba(168, 85, 247, 48),
+        }
+    } else {
+        // Canonical Ancient Temple stone frame (`prototype-16.html:433-440`).
+        BiomeFrameChrome {
+            border_width: 2.0,
+            outer_outline: ColorRgba::rgb(0x12, 0x0d, 0x0a),
+            bevel_top_left: ColorRgba::rgba(255, 224, 178, 26),
+            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
+            soft_shadow_blur: 16.0,
+            soft_shadow_color: ColorRgba::rgba(0, 0, 0, 122),
+        }
+    }
+}
+
+/// Geometry and style parameters for [`push_pixel_scrollbar`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelScrollbarParams {
+    pub track_rect: Rect,
+    pub total: f64,
+    pub visible: f64,
+    pub offset: f64,
+    pub border: ColorRgba,
+    pub thumb: ColorRgba,
+    pub is_fun: bool,
+    pub z_layer: u8,
+}
+
+/// Pushes a `6px`-wide pixel scrollbar track + proportional thumb (clamped min thumb height)
+/// into `scene` when `total > visible`. Returns `true` when emitted, `false` when content fits.
+pub fn push_pixel_scrollbar(
+    scene: &mut RenderScene,
+    id_prefix: &str,
+    params: PixelScrollbarParams,
+) -> bool {
+    let PixelScrollbarParams {
+        track_rect,
+        total,
+        visible,
+        offset,
+        border,
+        thumb: thumb_color,
+        is_fun,
+        z_layer,
+    } = params;
+    if !track_rect.x.is_finite()
+        || !track_rect.y.is_finite()
+        || !track_rect.width.is_finite()
+        || !track_rect.height.is_finite()
+        || !total.is_finite()
+        || !visible.is_finite()
+        || !offset.is_finite()
+    {
+        return false;
+    }
+    let max_scroll = total - visible;
+    if max_scroll <= 0.0 || visible <= 0.0 || total <= 0.0 || track_rect.height <= 8.0 {
+        return false;
+    }
+    let width = PIXEL_SCROLLBAR_WIDTH;
+    let track_x = track_rect.right() - width;
+    let radius = if is_fun { 0.0 } else { 3.0 };
+    let track_bg = ColorRgba::rgba(border.r, border.g, border.b, 56);
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id_prefix}_track"),
+            "scrollbar_track",
+            track_x,
+            track_rect.y,
+            width,
+            track_rect.height,
+            track_bg,
+        )
+        .with_radius(radius)
+        .with_z_layer(z_layer),
+    );
+    let min_thumb = 24.0_f64.min(track_rect.height);
+    let thumb_h = ((visible / total) * track_rect.height).clamp(min_thumb, track_rect.height);
+    let ratio = (offset / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track_rect.y + ratio * (track_rect.height - thumb_h);
+    let thumb_bg = ColorRgba::rgba(thumb_color.r, thumb_color.g, thumb_color.b, 200);
+    let mut thumb = SceneQuad::new(
+        format!("{id_prefix}_thumb"),
+        "scrollbar_thumb",
+        track_x,
+        thumb_y,
+        width,
+        thumb_h,
+        thumb_bg,
+    )
+    .with_radius(radius)
+    .with_z_layer(z_layer);
+    if is_fun {
+        thumb = thumb.with_bevel(Some(ColorRgba::rgba(255, 255, 255, 36)), None);
+    }
+    scene.push_quad(thumb);
+    true
+}
+
 /// Lightweight logical-point rectangle used by chrome/biome scene builders.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -204,9 +398,34 @@ impl SceneQuad {
         }
     }
 
-    /// Builds a Variant `#16` `.v16-frame` panel/modal quad with double-border chrome in Fun mode
-    /// (`2px` border + `2px` outer `#120d0a` outline + `2px` TL/BR inset bevels + soft drop shadow
-    /// + `3px,3px` hard pixel offset shadow) and clean `1px` border + subtle shadow in Boring mode.
+    /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
+    /// bevels, and rim glow in Fun mode (`prototype-16.html:433-507`), or clean `1px` border
+    /// + subtle shadow in Boring mode.
+    #[must_use]
+    pub fn v16_frame_for_biome(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        biome_id: &str,
+        is_fun: bool,
+    ) -> Self {
+        let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
+        if is_fun {
+            let chrome = biome_frame_chrome(biome_id);
+            base.with_border(border, chrome.border_width)
+                .with_outer_outline(chrome.outer_outline, 2.0)
+                .with_bevel(Some(chrome.bevel_top_left), Some(chrome.bevel_bottom_right))
+                .with_soft_shadow(chrome.soft_shadow_blur, chrome.soft_shadow_color)
+                .with_shadow(3.0, 3.0, 140)
+        } else {
+            base.with_border(border, 1.0)
+                .with_soft_shadow(4.0, ColorRgba::rgba(0, 0, 0, 48))
+                .with_shadow(0.0, 2.0, 60)
+        }
+    }
+
+    /// Builds a Variant `#16` `.v16-frame` panel quad using the default Ancient Temple Fun chrome.
     #[must_use]
     pub fn v16_frame(
         id: impl Into<String>,
@@ -215,20 +434,33 @@ impl SceneQuad {
         border: ColorRgba,
         is_fun: bool,
     ) -> Self {
-        let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
+        Self::v16_frame_for_biome(id, rect, fill, border, "ancient-temple", is_fun)
+    }
+
+    /// Builds a centered Variant `#16` modal `.v16-frame` quad with `8px` hard pixel offset shadow
+    /// (`8px 8px 0 rgba(0,0,0,0.78)`) + `3px` accent border + per-biome bevel/glow in Fun mode,
+    /// or elevated `32px` soft drop shadow in Boring mode (`prototype-16.html:2008-2021,3506-3510`).
+    #[must_use]
+    pub fn v16_modal_frame(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        biome_id: &str,
+        is_fun: bool,
+    ) -> Self {
+        let frame = Self::v16_frame_for_biome(id, rect, fill, border, biome_id, is_fun)
+            .with_z_layer(Z_MODAL);
         if is_fun {
-            base.with_border(border, 2.0)
-                .with_outer_outline(ColorRgba::rgb(0x12, 0x0d, 0x0a), 2.0)
-                .with_bevel(
-                    Some(ColorRgba::rgba(255, 224, 178, 26)),
-                    Some(ColorRgba::rgba(0, 0, 0, 115)),
-                )
-                .with_soft_shadow(16.0, ColorRgba::rgba(0, 0, 0, 122))
-                .with_shadow(3.0, 3.0, 140)
+            frame
+                .with_border(border, 3.0)
+                .with_outer_outline(ColorRgba::rgb(0x09, 0x0b, 0x10), 2.0)
+                .with_shadow(8.0, 8.0, 199)
         } else {
-            base.with_border(border, 1.0)
-                .with_soft_shadow(4.0, ColorRgba::rgba(0, 0, 0, 48))
-                .with_shadow(0.0, 2.0, 60)
+            frame
+                .with_border(border, 2.0)
+                .with_soft_shadow(32.0, ColorRgba::rgba(0, 0, 0, 92))
+                .with_shadow(0.0, 4.0, 72)
         }
     }
 

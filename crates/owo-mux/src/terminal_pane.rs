@@ -17,8 +17,9 @@ use owo_ctl::LayoutRect;
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{
-    classify_glyph_fallback, render_glyph_fallback, ColorRgba, GlyphFallback, Rect, RenderScene,
-    SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
+    classify_glyph_fallback, push_pixel_scrollbar, render_glyph_fallback, ColorRgba, GlyphFallback,
+    PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
+    PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::text_editor::{TextEditor, WrappedLayout};
 use crate::DisplayMode;
@@ -2529,11 +2530,12 @@ impl PtyStreamTerminal {
         });
 
         if main_rect.height > 0.0 {
-            let main_frame = SceneQuad::v16_frame(
+            let main_frame = SceneQuad::v16_frame_for_biome(
                 "terminal_main_frame",
                 main_rect,
                 t.term_bg,
                 t.border,
+                &theme.palette_id,
                 is_fun,
             )
             .with_z_layer(Z_PANEL);
@@ -2590,6 +2592,33 @@ impl PtyStreamTerminal {
                     scene,
                     hit_rects,
                 );
+            }
+            if !self.screen.in_alternate_screen() {
+                let total_sb = self.screen.scrollback_cells.len();
+                let visible_rows = self.screen.cells.len();
+                if total_sb > 0 && visible_rows > 0 && viewport_rect.height > 16.0 {
+                    let top_offset = total_sb.saturating_sub(self.screen.scroll_offset());
+                    let track_rect = Rect::new(
+                        viewport_rect.right() - PIXEL_SCROLLBAR_WIDTH - 2.0,
+                        viewport_rect.y + 4.0,
+                        PIXEL_SCROLLBAR_WIDTH,
+                        (viewport_rect.height - 8.0).max(0.0),
+                    );
+                    let _ = push_pixel_scrollbar(
+                        scene,
+                        "terminal_scrollbar",
+                        PixelScrollbarParams {
+                            track_rect,
+                            total: (total_sb + visible_rows) as f64,
+                            visible: visible_rows as f64,
+                            offset: top_offset as f64,
+                            border: t.border,
+                            thumb: t.border_hi,
+                            is_fun,
+                            z_layer: Z_PANEL,
+                        },
+                    );
+                }
             }
 
             append_composer(
@@ -3846,8 +3875,15 @@ fn append_telemetry_strip(
         return;
     }
     let t = &theme.tokens;
-    let mut bar_quad = SceneQuad::v16_frame("telemetry_bar", rect, t.panel, t.border, is_fun)
-        .with_z_layer(Z_PANEL);
+    let mut bar_quad = SceneQuad::v16_frame_for_biome(
+        "telemetry_bar",
+        rect,
+        t.panel,
+        t.border,
+        &theme.palette_id,
+        is_fun,
+    )
+    .with_z_layer(Z_PANEL);
     bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);

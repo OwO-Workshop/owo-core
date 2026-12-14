@@ -21,8 +21,8 @@ use crate::px_icon::{
     push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
 };
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign, Z_MODAL,
-    Z_MODAL_SCRIM, Z_PANEL,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
+    SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::terminal_pane::{
     append_text_editor_visuals, text_editor_point_to_visual, TextEditorRenderSpec,
@@ -184,7 +184,6 @@ impl ContextualAgentState {
     }
 }
 
-const RIGHT_PANEL_SCROLLBAR_W: f64 = 6.0;
 const RIGHT_PANEL_SCROLLBAR_GUTTER: f64 = 10.0;
 const RIGHT_PANEL_PAD: f64 = 10.0;
 const RIGHT_PANEL_TAB_H: f64 = 26.0;
@@ -736,7 +735,15 @@ impl RightPanelState {
             && self.tickets.iter().any(|t| {
                 matches!(
                     t.status.trim().to_ascii_lowercase().as_str(),
-                    "in_progress" | "in progress" | "active"
+                    "in_progress"
+                        | "in progress"
+                        | "active"
+                        | "thinking"
+                        | "reasoning"
+                        | "planning"
+                        | "blocked"
+                        | "warn"
+                        | "alert"
                 )
             })
     }
@@ -874,11 +881,12 @@ impl RightPanelState {
         }
         let is_fun = theme.mode == DisplayMode::Fun;
         let panel_border = if self.is_focused { t.accent } else { t.border };
-        let panel_quad = SceneQuad::v16_frame(
+        let panel_quad = SceneQuad::v16_frame_for_biome(
             "right_panel",
             Rect::new(x, y, width, height),
             t.panel,
             panel_border,
+            &theme.palette_id,
             is_fun,
         )
         .with_z_layer(Z_PANEL);
@@ -1073,15 +1081,14 @@ impl RightPanelState {
         scene.push_quad(scrim_quad);
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let modal_quad = SceneQuad::v16_frame(
+        let modal_quad = SceneQuad::v16_modal_frame(
             "ticket_detail_modal",
             modal_rect,
             t.panel,
             modal_border,
+            &theme.palette_id,
             is_fun,
-        )
-        .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-        .with_z_layer(Z_MODAL);
+        );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 
@@ -1446,14 +1453,32 @@ impl RightPanelState {
                 Z_PANEL,
             );
             let is_blinking_pip = pip_kind == StatusPipKind::Warn;
-            let pip_anim = OrganicAnim::new(1_000, 10);
             let pip_seed = derive_anim_seed(sink.scene.anim_seed, &format!("ticket_pip_{slug}"));
-            let blink_on = !is_blinking_pip
-                || pip_anim.step(sink.scene.frame_time_ms, pip_seed, 2, self.reduce_motion) == 0;
-            let effective_pip_color = if blink_on {
-                pip_color
+            let (blink_on, effective_pip_color) = if is_blinking_pip {
+                let pip_anim = OrganicAnim::new(1_000, 10);
+                let on = pip_anim.step(sink.scene.frame_time_ms, pip_seed, 2, self.reduce_motion)
+                    == 0;
+                let color = if on {
+                    pip_color
+                } else {
+                    ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 76)
+                };
+                (on, color)
+            } else if pip_kind == StatusPipKind::Thinking {
+                let think_anim = OrganicAnim::new(900, 10);
+                let step =
+                    think_anim.step(sink.scene.frame_time_ms, pip_seed, 3, self.reduce_motion);
+                let alpha = match step {
+                    1 => 180,
+                    2 => 120,
+                    _ => 255,
+                };
+                (
+                    true,
+                    ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, alpha),
+                )
             } else {
-                ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 76)
+                (true, pip_color)
             };
             let pip_z = if is_blinking_pip {
                 Z_PANEL + 1
@@ -2676,45 +2701,30 @@ fn clamped_visible_y(draw_y: f64, item_h: f64, list_top: f64, list_bottom: f64) 
 }
 
 fn append_right_scrollbar(sink: &mut SceneSink<'_>, right_edge: f64, scroll: RightTabScrollLayout) {
-    if !scroll.scrollable || scroll.max_scroll <= 0.0 || scroll.content_h <= 0.0 {
+    if !scroll.scrollable {
         return;
     }
     let t = &sink.theme.tokens;
     let is_fun = sink.theme.mode == DisplayMode::Fun;
-    let radius = if is_fun { 0.0 } else { 3.0 };
-    let track_x = right_edge - RIGHT_PANEL_SCROLLBAR_W;
-    let track_bg = ColorRgba::rgba(t.border.r, t.border.g, t.border.b, 56);
-    sink.scene.push_quad(
-        SceneQuad::new(
-            "right_panel_scrollbar_track",
-            "scrollbar_track",
-            track_x,
-            scroll.list_top,
-            RIGHT_PANEL_SCROLLBAR_W,
-            scroll.viewport_h,
-            track_bg,
-        )
-        .with_radius(radius)
-        .with_z_layer(Z_PANEL),
+    let track_rect = Rect::new(
+        right_edge - PIXEL_SCROLLBAR_WIDTH,
+        scroll.list_top,
+        PIXEL_SCROLLBAR_WIDTH,
+        scroll.viewport_h,
     );
-    let min_thumb = 24.0_f64.min(scroll.viewport_h);
-    let thumb_h = ((scroll.viewport_h / scroll.content_h) * scroll.viewport_h)
-        .clamp(min_thumb, scroll.viewport_h);
-    let ratio = (scroll.effective_scroll / scroll.max_scroll).clamp(0.0, 1.0);
-    let thumb_y = scroll.list_top + ratio * (scroll.viewport_h - thumb_h);
-    let thumb_bg = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 200);
-    sink.scene.push_quad(
-        SceneQuad::new(
-            "right_panel_scrollbar_thumb",
-            "scrollbar_thumb",
-            track_x,
-            thumb_y,
-            RIGHT_PANEL_SCROLLBAR_W,
-            thumb_h,
-            thumb_bg,
-        )
-        .with_radius(radius)
-        .with_z_layer(Z_PANEL),
+    let _ = push_pixel_scrollbar(
+        sink.scene,
+        "right_panel_scrollbar",
+        PixelScrollbarParams {
+            track_rect,
+            total: scroll.content_h,
+            visible: scroll.viewport_h,
+            offset: scroll.effective_scroll,
+            border: t.border,
+            thumb: t.accent,
+            is_fun,
+            z_layer: Z_PANEL,
+        },
     );
 }
 
@@ -2761,7 +2771,21 @@ fn ticket_status_meta<'a>(
             StatusPipKind::Ok,
             theme.tokens.ok,
         ),
-        "in_progress" | "in progress" | "active" => (
+        "happy" | "shipped" | "celebrating" => (
+            if trimmed.is_empty() { "happy" } else { trimmed },
+            StatusPipKind::Happy,
+            theme.tokens.accent,
+        ),
+        "thinking" | "reasoning" | "planning" => (
+            if trimmed.is_empty() {
+                "thinking"
+            } else {
+                trimmed
+            },
+            StatusPipKind::Thinking,
+            theme.tokens.accent_2,
+        ),
+        "in_progress" | "in progress" | "active" | "blocked" | "warn" | "alert" => (
             if trimmed.is_empty() {
                 "in_progress"
             } else {
@@ -2769,6 +2793,25 @@ fn ticket_status_meta<'a>(
             },
             StatusPipKind::Warn,
             theme.tokens.warn,
+        ),
+        "sleeping" | "snoozing" | "paused" => (
+            if trimmed.is_empty() {
+                "sleeping"
+            } else {
+                trimmed
+            },
+            StatusPipKind::Sleeping,
+            ColorRgba::rgba(
+                theme.tokens.idle.r,
+                theme.tokens.idle.g,
+                theme.tokens.idle.b,
+                158,
+            ),
+        ),
+        "error" | "failed" | "err" => (
+            if trimmed.is_empty() { "error" } else { trimmed },
+            StatusPipKind::Err,
+            theme.tokens.err,
         ),
         _ => (
             if trimmed.is_empty() { "todo" } else { trimmed },

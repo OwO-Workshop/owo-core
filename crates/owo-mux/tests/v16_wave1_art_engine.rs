@@ -647,9 +647,14 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
             z_layer: Z_PANEL,
         },
     );
-    // Expect buddy sprite + hat sprite + accessory sprite + zZ badge sprite.
-    assert_eq!(scene.sprites.len(), 4);
-    assert!(scene.sprites[0].flip_x);
+    // Expect 2px shadow + buddy sprite + accessory sprite + hat sprite + zZ badge sprite,
+    // plus biome rim glow.
+    assert_eq!(scene.sprites.len(), 5);
+    assert_eq!(scene.sprites[0].id, "neko_preview_shadow");
+    assert!((scene.sprites[0].y - 42.0).abs() < f64::EPSILON);
+    assert_eq!(scene.sprites[1].id, "neko_preview");
+    assert!(scene.sprites[1].flip_x);
+    assert!(scene.glows.iter().any(|g| g.id == "neko_preview_rim_glow"));
 
     // Ensure SceneSprite::new works with flip_x and z_layer.
     let raw_sprite = SceneSprite::new(

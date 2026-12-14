@@ -4731,11 +4731,12 @@ impl BoringShell {
         let my = menu.anchor_y.clamp(edge, max_y).floor();
         let card_rect = Rect::new(mx, my, menu_w, menu_h);
 
-        let mut frame = SceneQuad::v16_frame(
+        let mut frame = SceneQuad::v16_frame_for_biome(
             "left_rail_context_menu",
             card_rect,
             t.panel,
             t.border_hi,
+            &theme.palette_id,
             is_fun,
         )
         .with_z_layer(Z_POPOVER);
@@ -4871,10 +4872,14 @@ impl BoringShell {
         );
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let mut modal =
-            SceneQuad::v16_frame("command_palette", modal_rect, t.panel, modal_border, is_fun)
-                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-                .with_z_layer(Z_MODAL);
+        let mut modal = SceneQuad::v16_modal_frame(
+            "command_palette",
+            modal_rect,
+            t.panel,
+            modal_border,
+            &theme.palette_id,
+            is_fun,
+        );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
@@ -5295,10 +5300,14 @@ impl BoringShell {
         );
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let mut modal =
-            SceneQuad::v16_frame("helper_modal", modal_rect, t.panel, modal_border, is_fun)
-                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-                .with_z_layer(Z_MODAL);
+        let mut modal = SceneQuad::v16_modal_frame(
+            "helper_modal",
+            modal_rect,
+            t.panel,
+            modal_border,
+            &theme.palette_id,
+            is_fun,
+        );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
@@ -5875,10 +5884,14 @@ impl BoringShell {
         );
 
         let modal_border = if is_fun { t.accent } else { t.border };
-        let mut modal =
-            SceneQuad::v16_frame("session_picker", modal_rect, t.panel, modal_border, is_fun)
-                .with_border(modal_border, if is_fun { 3.0 } else { 2.0 })
-                .with_z_layer(Z_MODAL);
+        let mut modal = SceneQuad::v16_modal_frame(
+            "session_picker",
+            modal_rect,
+            t.panel,
+            modal_border,
+            &theme.palette_id,
+            is_fun,
+        );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
@@ -6452,9 +6465,14 @@ impl BoringShell {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let mut modal = SceneQuad::v16_frame("buddy_picker", modal_rect, t.panel, t.accent, true)
-            .with_border(t.accent, 3.0)
-            .with_z_layer(Z_MODAL);
+        let mut modal = SceneQuad::v16_modal_frame(
+            "buddy_picker",
+            modal_rect,
+            t.panel,
+            t.accent,
+            &theme.palette_id,
+            true,
+        );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
         scene.push_quad(modal);
@@ -7248,6 +7266,11 @@ impl BoringShell {
                         .iter()
                         .find(|s| s.id == "habitat_buddy_sprite")
                         .cloned();
+                    let live_shadow = scene
+                        .sprites
+                        .iter()
+                        .find(|s| s.id == "habitat_buddy_sprite_shadow")
+                        .cloned();
                     let mut ambient_buddy_rect: Option<(Rect, u8)> = None;
                     if let Some(live) = live_hab {
                         if let Some(amb) = desc
@@ -7263,12 +7286,24 @@ impl BoringShell {
                             amb.tex_w = live.tex_w;
                             amb.tex_h = live.tex_h;
                             amb.rgba_pixels = live.rgba_pixels;
+                            let amb_z = amb.z_layer;
                             ambient_buddy_rect =
-                                Some((Rect::new(amb.x, amb.y, amb.width, amb.height), amb.z_layer));
+                                Some((Rect::new(amb.x, amb.y, amb.width, amb.height), amb_z));
                             scene.sprites.retain(|s| {
                                 s.id != "habitat_buddy_sprite"
                                     && !s.id.starts_with("habitat_buddy_sprite_")
                             });
+                            if let Some(glow) = scene
+                                .glows
+                                .iter_mut()
+                                .find(|g| g.id == "habitat_buddy_sprite_rim_glow")
+                            {
+                                glow.z_layer = amb_z;
+                            }
+                            if let Some(mut shadow) = live_shadow {
+                                shadow.z_layer = amb_z;
+                                scene.sprites.push(shadow);
+                            }
                         }
                     }
                     scene.quads.extend(desc.quads);
@@ -7279,9 +7314,15 @@ impl BoringShell {
                             || self.left_rail.sessions().iter().any(|s| {
                                 s.status == SessionStatus::NeedsAttention || s.is_disconnected()
                             });
+                        let hab_pose_frame = self.left_rail.habitat_buddy_pose_and_col(
+                            now_ms,
+                            scene.anim_seed,
+                            reduce,
+                        );
                         self.buddy_catalog.push_buddy_overlays(
                             &mut scene,
                             "habitat_buddy_sprite",
+                            hab_pose_frame,
                             ambient_rect,
                             BuddyStyle {
                                 flip_x: !hab.facing_right,
