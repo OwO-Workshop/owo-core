@@ -79,8 +79,8 @@
     {
       "service": "ptyd",
       "source": "core",
-      "human": "OwO Mux folders, boxes and terminals",
-      "observable": "Session tree, scrollback, files and PTY writes",
+      "human": "OwO Mux named session tiles, folders, boxes and terminals",
+      "observable": "Preset catalog, session tree, scrollback, files and PTY writes",
       "actions": [
         "ptyd.artifact_pull",
         "ptyd.auth_handoff",
@@ -93,6 +93,7 @@
         "ptyd.folder_delete",
         "ptyd.folder_list",
         "ptyd.folder_rename",
+        "ptyd.preset",
         "ptyd.reconnect",
         "ptyd.session_close",
         "ptyd.session_create",

@@ -1037,6 +1037,7 @@ name = "owo-ptyd"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-cli",
  "owo-ctl",
  "owod",
  "rusqlite",

@@ -1,21 +1,18 @@
 //! Named Session Launch Presets for configurable `⌘N` single-tap and `⌘N×2` modal workflows
 //! (`OwO-Workshop/owo-core#245`).
 //!
-//! Pure data model, validation, POSIX shell quoting, safe unique workspace folder creation, and
+//! Pure data model, validation, POSIX shell quoting, and
 //! PTY launch argv construction. Zero panics/unwraps (`RULE-025`).
 
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Maximum number of user-defined custom session presets stored in `owod` config.
+/// Maximum number of user-defined custom session presets managed by `ptyd`.
 pub const MAX_CUSTOM_SESSION_PRESETS: usize = 32;
 /// Maximum number of sequential setup commands permitted per preset.
 pub const MAX_PRESET_SETUP_COMMANDS: usize = 8;
@@ -54,7 +51,7 @@ pub enum SessionWorkspaceMode {
     NewFolder { parent_dir: String, prefix: String },
 }
 
-/// User-defined named session launch preset persisted under `owod` key `"mux.session_presets"`.
+/// User-defined named session launch preset shared by the PTY owner and clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSessionPreset {
     /// Stable lowercase slug identifier (e.g. `"agy-matt-pocock"`).
@@ -386,10 +383,10 @@ pub fn parse_presets_json(val: &Value) -> Vec<CustomSessionPreset> {
         if out.len() >= MAX_CUSTOM_SESSION_PRESETS {
             break;
         }
-        if let Ok(preset) = serde_json::from_value::<CustomSessionPreset>(item.clone()) {
-            if preset.validate().is_ok() && seen.insert(preset.id.clone()) {
-                out.push(preset);
-            }
+        if let Ok(preset) = serde_json::from_value::<CustomSessionPreset>(item.clone())
+            && preset.validate().is_ok() && seen.insert(preset.id.clone())
+        {
+            out.push(preset);
         }
     }
     out
@@ -542,107 +539,6 @@ pub fn expand_tilde_path(raw: &str, home_dir: Option<&Path>) -> Result<PathBuf, 
     Ok(PathBuf::from(trimmed))
 }
 
-fn utc_stamp_from_ms(now_ms: u64) -> String {
-    let secs = if now_ms >= 946_684_800_000 {
-        now_ms / 1000
-    } else {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(now_ms / 1000)
-    };
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (UTC, zero external chrono dep).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
-}
-
-/// Atomically creates a unique non-symlink workspace directory under `parent_dir`.
-///
-/// - Creates `parent_dir` if absent, then canonicalizes it and verifies it is a directory.
-/// - Refuses symlinks at the final parent leaf (`symlink_metadata` check when `parent_dir`
-///   already existed as a symlink).
-/// - Uses atomic `fs::create_dir` (`mkdir(2)`) so existing directories or symlinks are never
-///   clobbered, appending `-2`, `-3`, ... on collision.
-pub fn create_unique_workspace_dir(
-    parent_dir: &Path,
-    prefix: &str,
-    now_ms: u64,
-) -> Result<PathBuf, SessionPresetError> {
-    let clean_prefix = validate_folder_prefix(prefix)?;
-    if let Ok(meta) = fs::symlink_metadata(parent_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(SessionPresetError::PathRejected(
-                "parent workspace directory cannot be a symlink".into(),
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(SessionPresetError::PathRejected(
-                "parent workspace path exists and is not a directory".into(),
-            ));
-        }
-    } else {
-        fs::create_dir_all(parent_dir)
-            .map_err(|err| SessionPresetError::IoFailed(format!("create parent dir: {err}")))?;
-    }
-
-    let canon_parent = fs::canonicalize(parent_dir)
-        .map_err(|err| SessionPresetError::IoFailed(format!("canonicalize parent dir: {err}")))?;
-    let canon_meta = fs::symlink_metadata(&canon_parent)
-        .map_err(|err| SessionPresetError::IoFailed(format!("stat parent dir: {err}")))?;
-    if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
-        return Err(SessionPresetError::PathRejected(
-            "canonical parent path is not a real directory".into(),
-        ));
-    }
-
-    let stamp = utc_stamp_from_ms(now_ms);
-    for attempt in 0u32..1000 {
-        let leaf = if attempt == 0 {
-            format!("{clean_prefix}-{stamp}")
-        } else {
-            format!("{clean_prefix}-{stamp}-{}", attempt + 1)
-        };
-        let candidate = canon_parent.join(leaf);
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                let created_meta = fs::symlink_metadata(&candidate).map_err(|err| {
-                    SessionPresetError::IoFailed(format!("stat created workspace dir: {err}"))
-                })?;
-                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
-                    return Err(SessionPresetError::PathRejected(
-                        "created workspace target is not a real directory".into(),
-                    ));
-                }
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(SessionPresetError::IoFailed(format!(
-                    "create workspace dir: {err}"
-                )));
-            }
-        }
-    }
-    Err(SessionPresetError::IoFailed(
-        "exhausted unique workspace folder attempts".into(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,44 +671,6 @@ mod tests {
         );
         assert!(expand_tilde_path("~other/dir", Some(&home)).is_err());
         assert!(expand_tilde_path("", Some(&home)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn create_unique_workspace_dir_never_clobbers_and_refuses_symlinks() -> TestResult {
-        let root = std::env::temp_dir().join(format!(
-            "owo-preset-ws-test-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        fs::create_dir_all(&root)?;
-
-        // Same timestamp creates two distinct directories without clobbering.
-        let ts_ms = 1_770_000_000_000_u64;
-        let d1 = create_unique_workspace_dir(&root, "agy-ws", ts_ms)?;
-        let d2 = create_unique_workspace_dir(&root, "agy-ws", ts_ms)?;
-        assert!(d1.is_dir());
-        assert!(d2.is_dir());
-        assert_ne!(d1, d2);
-
-        // Pre-existing symlink as parent_dir is rejected.
-        let link_parent = root.join("symlink-parent");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&d1, &link_parent)?;
-            assert!(create_unique_workspace_dir(&link_parent, "agy-ws", ts_ms).is_err());
-
-            // Pre-existing symlink at the next candidate leaf is never followed/clobbered.
-            let next_stamp = utc_stamp_from_ms(ts_ms + 5_000);
-            let trap_leaf = fs::canonicalize(&root)?.join(format!("trap-{next_stamp}"));
-            std::os::unix::fs::symlink(&d1, &trap_leaf)?;
-            let d3 = create_unique_workspace_dir(&root, "trap", ts_ms + 5_000)?;
-            assert_ne!(d3, trap_leaf);
-            assert!(d3.is_dir());
-            assert!(!fs::symlink_metadata(&d3)?.file_type().is_symlink());
-        }
-
-        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

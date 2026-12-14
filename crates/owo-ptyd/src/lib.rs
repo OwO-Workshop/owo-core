@@ -14,6 +14,7 @@ pub mod db;
 pub mod multibox;
 pub mod pty;
 pub mod ring;
+mod presets;
 pub mod service;
 
 pub use agent_profile::{

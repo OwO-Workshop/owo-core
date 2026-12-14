@@ -28,6 +28,8 @@ The reference case presses K1 through the production simulator event bridge and 
 
 Success requires one delivery and one emitted key event, an active display and matching CLI/MCP typed results. A transport conflict requires one delivery, zero emitted events, unchanged retained state and equivalent CLI/MCP errors. The simulator has no returned RPC body. Its observable outcome comes from the owner state and transport. The comparator must reject a synthetic extra effect. The inventory test also rejects an extra command and a missing case.
 
+The session tile cases start a Mux bridge and a real PTY owner with one attached session per client. They use the production Mux save handler, read the visible catalog and inject picker actions for delete and launch. A separate subscriber checks catalog changes and retained session counts. A child process writes a marker to the selected directory so a duplicate launch or split argument is observable. A resolver returns a timeout on the launch after resolving the seed session. The replay waits past the bootstrap retry interval and checks that no second launch attempt or effect occurred. These tests cover the current-folder preset, without native window hit testing or packet loss.
+
 ## Adding a product or action
 
 1. Record the exact gesture, service action, payload, initial fixture and owner observables in the ticket. Update inventory and the product manifest. Run the failing test before implementation.
