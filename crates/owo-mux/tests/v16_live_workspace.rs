@@ -6422,3 +6422,481 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() -> TestResult {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use owo_ctl::{
+        read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
+        CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
+        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+        PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::DisplayMode;
+    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
+    use owo_mux::shell::{
+        BuddyAskPayload, BuddyShellAction, HelperBrainSelection, HelperWorkspaceAction,
+    };
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    // 1. Verify exact buddy.ask RPC encoding matches owo-buddyd/src/service.rs.
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Ask {
+        request_id: 7,
+        prompt: "make it cozy".into(),
+        workspace_context: json!({
+            "biome": "space",
+            "mode": "fun",
+            "active_buddy": "owo_bot",
+            "sessions": ["main"]
+        }),
+    });
+    assert_eq!(act, "ask");
+    assert_eq!(args.get("prompt").and_then(Value::as_str), Some("make it cozy"));
+    assert_eq!(
+        args.get("workspace_context")
+            .and_then(|v| v.get("biome"))
+            .and_then(Value::as_str),
+        Some("space")
+    );
+
+    // 2. End-to-end dispatch over real owod HubServer to mock `buddy` service handling `buddy.ask`.
+    let tmp = make_temp_dir("owo-213-buddy-ask")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let mut server =
+        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+    let recorded_asks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let buddy_stop = Arc::new(AtomicBool::new(false));
+    let buddy_ready = Arc::new(AtomicBool::new(false));
+    let buddy_handle = {
+        let sock = sock_path.clone();
+        let asks = Arc::clone(&recorded_asks);
+        let stop = Arc::clone(&buddy_stop);
+        let ready = Arc::clone(&buddy_ready);
+        thread::spawn(move || -> Result<(), String> {
+            let mut client =
+                CtlClient::connect(&sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            let hello = HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
+                spec_version: None,
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Product,
+                client: ClientIdentity {
+                    instance_id: "mock-buddyd-213".into(),
+                    version: "2.0.0".into(),
+                    pid: std::process::id(),
+                    service_id: Some("buddy".into()),
+                },
+                capabilities: vec!["state".into()],
+                features: vec![FEATURE_SCM_RIGHTS.into()],
+                required_features: Vec::new(),
+            };
+            let _ = client.handshake(&hello).map_err(|e| e.to_string())?;
+            let mut empty_obj = Map::new();
+            empty_obj.insert("type".into(), Value::String("object".into()));
+            let mk_cmd = |name: &str| CommandSpec {
+                name: format!("buddy.{name}"),
+                description: name.into(),
+                input_schema: empty_obj.clone(),
+                output_schema: empty_obj.clone(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: Some(Reversibility::Reversible),
+                extra: Map::new(),
+            };
+            let reg = RegisterParams {
+                service_id: "buddy".into(),
+                version: "2.0.0".into(),
+                pid: std::process::id(),
+                host_id: None,
+                capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                abilities: AbilityManifest {
+                    commands: vec![mk_cmd("ask"), mk_cmd("select"), mk_cmd("care")],
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            };
+            let reg_map = match serde_json::to_value(&reg).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("serialize register failed".into()),
+            };
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::SeqCst);
+
+            let mut stream = client.into_inner();
+            let raw_fd = stream.as_raw_fd();
+            while !stop.load(Ordering::Relaxed) {
+                match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(25)) {
+                    Ok(r) if r.readable || r.hangup => {}
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let env = match read_frame(&mut stream, MAX_FRAME_BYTES) {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Notify { method, .. } if method == "stream.open" => {
+                        let mut tag = [0u8; 4];
+                        let _ = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Shm);
+                    }
+                    Envelope::Req { id, method, params } => {
+                        let res = if method == "service.call" {
+                            let action = params
+                                .get("action")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+                            if action == "ask" {
+                                if let Ok(mut guard) = asks.lock() {
+                                    guard.push(arguments);
+                                }
+                                let mut out = Map::new();
+                                out.insert(
+                                    "reply".into(),
+                                    Value::String(
+                                        "OwO Bot: Summoning spooky Halloween pumpkins for you!"
+                                            .into(),
+                                    ),
+                                );
+                                out.insert("pose".into(), Value::String("excited".into()));
+                                out.insert("quip".into(), Value::String("spooky vibes!".into()));
+                                out.insert(
+                                    "action".into(),
+                                    json!({ "type": "set_biome", "biome": "halloween" }),
+                                );
+                                out.insert("brain_used".into(), Value::String("local_llm".into()));
+                                out.insert("latency_ms".into(), json!(42));
+                                out
+                            } else {
+                                let mut out = Map::new();
+                                out.insert("ok".into(), Value::Bool(true));
+                                out
+                            }
+                        } else {
+                            Map::new()
+                        };
+                        let _ = write_frame(
+                            &mut stream,
+                            &Envelope::ResOk { id, result: res },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while !buddy_ready.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(buddy_ready.load(Ordering::SeqCst), "mock buddy peer must register");
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        UptimeClock::new(),
+        target,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.clone()),
+    )?;
+    let base_tokens = rt.shell().resolved_theme().tokens;
+    for (id, short_label, label) in [
+        ("halloween", "Halloween", "Halloween"),
+        ("space", "Space", "Space"),
+    ] {
+        rt.shell_mut()
+            .palette_registry_mut()
+            .register_descriptor(PaletteDescriptor {
+                id: id.into(),
+                short_label: short_label.into(),
+                label: label.into(),
+                tag: "TEST PACK".into(),
+                kind: PaletteKind::Fun,
+                tokens: base_tokens,
+            });
+    }
+    let _ = rt.shell_mut().set_display_mode(DisplayMode::Fun);
+    let _ = rt.shell_mut().select_fun_biome("space");
+
+    // Simulate buddy.ambient announcing local_llm loaded -> Auto mode auto-selects BRAIN: BUDDY!
+    let ambient_obj = json!({
+        "brain": "local_llm",
+        "model_loaded": true,
+        "inference_device": "metal",
+        "pose": "cozy"
+    })
+    .as_object()
+    .cloned()
+    .ok_or("ambient obj")?;
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, Some(&ambient_obj));
+    assert_eq!(rt.shell().helper_brain_selection(), HelperBrainSelection::Auto);
+    assert!(rt.shell().is_helper_brain_buddy_active());
+
+    let shared_rt = Arc::new(Mutex::new(rt));
+    let stop_mux = Arc::new(AtomicBool::new(false));
+    let mux_handle = {
+        let sock = sock_path.clone();
+        let rt_ref = Arc::clone(&shared_rt);
+        let stop = Arc::clone(&stop_mux);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop))
+    };
+
+    thread::sleep(Duration::from_millis(150));
+
+    // Open Helper, verify auto-selected BRAIN: BUDDY, submit unknown NL prompt.
+    {
+        let mut guard = shared_rt.lock().map_err(|_| "rt lock")?;
+        let open_res = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Map::new(),
+        })?;
+        assert!(open_res.helper_modal_open);
+        let (sc, _) = guard.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        assert_eq!(
+            sc.texts
+                .iter()
+                .find(|t| t.id == "helper_brain_txt")
+                .map(|t| t.text.as_str()),
+            Some("BRAIN: BUDDY")
+        );
+
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::Text {
+                    text: "give me haunted pumpkin vibes".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        })?;
+        assert!(guard.shell().is_helper_thinking());
+    }
+
+    // Wait for non-blocking buddy.ask RPC to complete and execute set_biome -> halloween.
+    let done_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < done_deadline {
+        let done = shared_rt
+            .lock()
+            .ok()
+            .is_some_and(|g| !g.shell().is_helper_thinking() && g.shell().fun_biome_id() == "halloween");
+        if done {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    {
+        let guard = shared_rt.lock().map_err(|_| "rt lock")?;
+        assert!(
+            !guard.shell().is_helper_thinking(),
+            "buddy.ask response must clear thinking state"
+        );
+        assert_eq!(
+            guard.shell().fun_biome_id(),
+            "halloween",
+            "buddy.ask WorkspaceAction::SetBiome must switch biome to halloween"
+        );
+        assert_eq!(guard.shell().helper_bubble_text(), "spooky vibes!");
+        assert_eq!(
+            guard.shell().left_rail().habitat().ambient().pose.as_deref(),
+            Some("excited")
+        );
+        assert!(
+            guard
+                .shell()
+                .helper_lines()
+                .iter()
+                .any(|l| l.text.contains("Summoning spooky Halloween pumpkins")),
+            "buddy.ask reply must appear in Helper log"
+        );
+    }
+
+    let seen_asks = recorded_asks.lock().map_err(|_| "asks lock")?.clone();
+    assert_eq!(seen_asks.len(), 1);
+    assert_eq!(
+        seen_asks[0].get("prompt").and_then(Value::as_str),
+        Some("give me haunted pumpkin vibes")
+    );
+    assert_eq!(
+        seen_asks[0]
+            .get("workspace_context")
+            .and_then(|v| v.get("biome"))
+            .and_then(Value::as_str),
+        Some("space")
+    );
+
+    // 3. Verify all remaining HelperWorkspaceAction variants execute directly in BoringShell.
+    {
+        let mut guard = shared_rt.lock().map_err(|_| "rt lock")?;
+        let shell = guard.shell_mut();
+
+        // select_buddy
+        assert!(shell.apply_buddy_ask_response(
+            900,
+            Ok(BuddyAskPayload {
+                reply: "Calling in neko!".into(),
+                pose: "reacting".into(),
+                quip: "hi neko!".into(),
+                action: Some(HelperWorkspaceAction::SelectBuddy {
+                    buddy_id: "neko".into(),
+                }),
+                brain_used: "local_llm".into(),
+                latency_ms: 15,
+            }),
+            50_000,
+        ));
+        assert_eq!(shell.left_rail().habitat().helper_buddy_id(), "neko");
+        assert_eq!(shell.helper_bubble_text(), "hi neko!");
+
+        // show_tickets
+        shell.right_panel_mut().is_open = false;
+        assert!(shell.apply_buddy_ask_response(
+            901,
+            Ok(BuddyAskPayload {
+                reply: "Tickets ready!".into(),
+                pose: "reacting".into(),
+                quip: "tickets open!".into(),
+                action: Some(HelperWorkspaceAction::ShowTickets),
+                brain_used: "code".into(),
+                latency_ms: 2,
+            }),
+            50_100,
+        ));
+        assert!(shell.right_panel().is_open);
+        assert_eq!(
+            shell.right_panel().active_tab,
+            owo_mux::right_panel::RightPanelTab::Tickets
+        );
+
+        // show_artifacts
+        assert!(shell.apply_buddy_ask_response(
+            902,
+            Ok(BuddyAskPayload {
+                reply: "Artifacts ready!".into(),
+                pose: "reacting".into(),
+                quip: "artifacts open!".into(),
+                action: Some(HelperWorkspaceAction::ShowArtifacts),
+                brain_used: "code".into(),
+                latency_ms: 2,
+            }),
+            50_200,
+        ));
+        assert_eq!(
+            shell.right_panel().active_tab,
+            owo_mux::right_panel::RightPanelTab::Files
+        );
+
+        // care
+        let _ = shell.take_buddy_actions();
+        assert!(shell.apply_buddy_ask_response(
+            903,
+            Ok(BuddyAskPayload {
+                reply: "Thanks for the snack!".into(),
+                pose: "happy".into(),
+                quip: "yum!".into(),
+                action: Some(HelperWorkspaceAction::Care {
+                    action: "feed".into(),
+                }),
+                brain_used: "local_llm".into(),
+                latency_ms: 11,
+            }),
+            50_300,
+        ));
+        assert!(shell
+            .take_buddy_actions()
+            .iter()
+            .any(|a| matches!(a, BuddyShellAction::Care { action } if action == "feed")));
+        assert_eq!(shell.helper_bubble_text(), "yum!");
+
+        // new_session
+        let sess_before = shell.left_rail().sessions().len();
+        assert!(shell.apply_buddy_ask_response(
+            904,
+            Ok(BuddyAskPayload {
+                reply: "Opening a new shell!".into(),
+                pose: "excited".into(),
+                quip: "fresh tab!".into(),
+                action: Some(HelperWorkspaceAction::NewSession),
+                brain_used: "local_llm".into(),
+                latency_ms: 9,
+            }),
+            50_400,
+        ));
+        assert_eq!(shell.left_rail().sessions().len(), sess_before + 1);
+
+        // set_mode -> boring
+        assert!(shell.apply_buddy_ask_response(
+            905,
+            Ok(BuddyAskPayload {
+                reply: "Focus mode armed.".into(),
+                pose: "cozy".into(),
+                quip: "boring mode!".into(),
+                action: Some(HelperWorkspaceAction::SetMode {
+                    mode: "boring".into(),
+                }),
+                brain_used: "local_llm".into(),
+                latency_ms: 8,
+            }),
+            50_500,
+        ));
+        assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+
+        // open_settings
+        assert!(shell.apply_buddy_ask_response(
+            906,
+            Ok(BuddyAskPayload {
+                reply: "Opening Settings.".into(),
+                pose: "reacting".into(),
+                quip: "settings!".into(),
+                action: Some(HelperWorkspaceAction::OpenSettings),
+                brain_used: "local_llm".into(),
+                latency_ms: 5,
+            }),
+            50_600,
+        ));
+        assert!(shell.settings().is_open);
+    }
+
+    stop_mux.store(true, Ordering::SeqCst);
+    buddy_stop.store(true, Ordering::SeqCst);
+    let _ = mux_handle.join();
+    let _ = buddy_handle.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

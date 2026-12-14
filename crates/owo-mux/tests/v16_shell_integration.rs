@@ -7073,3 +7073,316 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
 
     Ok(())
 }
+
+#[test]
+fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
+    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::shell::{BuddyShellAction, HelperBrainSelection};
+
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let clock = ManualClock::new(410_000);
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+
+    // Register all 10 Fun biomes so this test works under BOTH --no-default-features and --all-features.
+    let base_tokens = shell.resolved_theme().tokens;
+    for (id, short_label, label) in [
+        ("halloween", "Halloween", "Halloween"),
+        ("deep-ocean", "Ocean", "Deep Ocean"),
+        ("sakura-shrine", "Sakura", "Sakura Shrine"),
+        ("cyber-arcade", "Cyber", "Cyber Arcade"),
+        ("christmas", "Xmas", "Christmas"),
+        ("enchanted-forest", "Forest", "Enchanted Forest"),
+        ("fourth-of-july", "July 4", "Fourth of July"),
+        ("cozy-studio", "Cozy", "Cozy Studio"),
+        ("ancient-temple", "Temple", "Ancient Temple"),
+        ("space", "Space", "Space"),
+    ] {
+        shell
+            .palette_registry_mut()
+            .register_descriptor(PaletteDescriptor {
+                id: id.into(),
+                short_label: short_label.into(),
+                label: label.into(),
+                tag: "TEST PACK".into(),
+                kind: PaletteKind::Fun,
+                tokens: base_tokens,
+            });
+    }
+
+    let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert!(opened.helper_modal_open);
+
+    let submit_helper =
+        |shell: &mut BoringShell,
+         text: &str,
+         clock: &ManualClock|
+         -> Result<owo_mux::shell::ShellInjectOutcome, Box<dyn std::error::Error>> {
+            let outcome = shell.inject_batch(
+                &batch(vec![
+                    InjectEvent::Text {
+                        text: text.to_owned(),
+                    },
+                    key_tap("Enter", &[], 1),
+                ]),
+                clock,
+            )?;
+            Ok(outcome)
+        };
+
+    // 1. Exact dogfooding repro + all 10 biome fuzzy/synonym matches.
+    for (prompt, expected_biome) in [
+        ("turn biome to spoky", "halloween"),
+        ("change biome to pumpkin", "halloween"),
+        ("switch biome to ghost", "halloween"),
+        ("change biome to underwater", "deep-ocean"),
+        ("switch biome to sea", "deep-ocean"),
+        ("turn biome to cherry", "sakura-shrine"),
+        ("set biome pink", "sakura-shrine"),
+        ("biome blossom", "sakura-shrine"),
+        ("change biome to neon", "cyber-arcade"),
+        ("turn biome to cyberpunk", "cyber-arcade"),
+        ("set biome xmas", "christmas"),
+        ("change biome to holiday", "christmas"),
+        ("switch biome to snow", "christmas"),
+        ("turn biome to woods", "enchanted-forest"),
+        ("change biome to trees", "enchanted-forest"),
+        ("switch biome to fireworks", "fourth-of-july"),
+        ("set biome patriot", "fourth-of-july"),
+        ("change biome to cabin", "cozy-studio"),
+        ("turn biome to warm", "cozy-studio"),
+        ("switch biome to ruins", "ancient-temple"),
+        ("change biome to stars", "space"),
+        ("turn biome to orbit", "space"),
+        ("set biome galaxy", "space"),
+    ] {
+        let _ = submit_helper(&mut shell, prompt, &clock)?;
+        assert_eq!(
+            shell.fun_biome_id(),
+            expected_biome,
+            "prompt '{prompt}' must fuzzy-match biome '{expected_biome}'"
+        );
+    }
+
+    // 2. Explicit slash `/biome <unknown>` STILL reports `[?] Unknown biome '...'`.
+    let _ = submit_helper(&mut shell, "/biome zzzunknownbiome", &clock)?;
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Unknown biome 'zzzunknownbiome'")),
+        "explicit /biome <unknown> must retain exact error feedback"
+    );
+
+    // 3. `/brain buddy` selects BRAIN: BUDDY, and clicking helper_brain_pill cycles brains cleanly.
+    let _ = submit_helper(&mut shell, "/brain buddy", &clock)?;
+    assert_eq!(shell.helper_brain_selection(), HelperBrainSelection::Buddy);
+    let (sc_buddy, hits_buddy) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        find_rect(&hits_buddy, "helper_brain_pill").is_some(),
+        "helper_brain_pill must be a clickable hit target"
+    );
+    assert_eq!(
+        sc_buddy
+            .texts
+            .iter()
+            .find(|t| t.id == "helper_brain_txt")
+            .map(|t| t.text.as_str()),
+        Some("BRAIN: BUDDY")
+    );
+
+    // Clicking BRAIN pill cycles BUDDY -> AGY -> CLAUDE -> CODEX -> BUDDY.
+    for expected in ["BRAIN: AGY", "BRAIN: CLAUDE", "BRAIN: CODEX", "BRAIN: BUDDY"] {
+        let _ = shell.inject_batch(&batch(vec![click_target("helper_brain_pill")]), &clock)?;
+        let (sc, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        assert_eq!(
+            sc.texts
+                .iter()
+                .find(|t| t.id == "helper_brain_txt")
+                .map(|t| t.text.as_str()),
+            Some(expected)
+        );
+    }
+
+    // 4. Non-slash NL biome prompt that deterministic parser can't resolve NEVER hard-rejects
+    //    with `Unknown biome` — falls through to active Helper brain (`buddy.ask`).
+    let _ = shell.take_buddy_actions();
+    let _ = submit_helper(&mut shell, "turn biome to zzzmysteriousvibe", &clock)?;
+    assert!(
+        !shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Unknown biome 'zzzmysteriousvibe'")),
+        "non-slash NL prompt must NEVER hard-reject with Unknown biome"
+    );
+    assert!(
+        shell.is_helper_thinking(),
+        "NL fallthrough with BRAIN: BUDDY must enter thinking state"
+    );
+    let actions = shell.take_buddy_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            BuddyShellAction::Ask { prompt, .. } if prompt == "turn biome to zzzmysteriousvibe"
+        )),
+        "NL fallthrough with BRAIN: BUDDY must queue BuddyShellAction::Ask"
+    );
+
+    // `/brain auto` resets back to Auto cleanly.
+    let _ = submit_helper(&mut shell, "/brain auto", &clock)?;
+    assert_eq!(shell.helper_brain_selection(), HelperBrainSelection::Auto);
+
+    Ok(())
+}
+
+#[test]
+fn ticket_213_helper_log_word_wraps_long_lines_without_right_edge_clipping() -> TestResult {
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let clock = ManualClock::new(420_000);
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+
+    let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert!(opened.helper_modal_open);
+
+    // Inject a long slash command that triggers a long status/help/error line (140+ chars).
+    let long_unknown = "/biome super-long-unknown-biome-name-that-would-otherwise-overflow-past-the-helper-modal-right-edge-without-wrapping";
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: long_unknown.into(),
+            },
+            key_tap("Enter", &[], 1),
+        ]),
+        &clock,
+    )?;
+
+    for (vp_w, vp_h) in [(1_440u32, 900u32), (480u32, 700u32)] {
+        let (scene, hits) = shell.build_scene(vp_w, vp_h, 1.0, clock.now_ms())?;
+        let modal = find_rect(&hits, "helper_modal").ok_or("missing helper_modal rect")?;
+        let log_texts: Vec<_> = scene
+            .texts
+            .iter()
+            .filter(|t| t.id.starts_with("helper_log_line_"))
+            .collect();
+        assert!(
+            log_texts.len() >= 4,
+            "long Helper log entries must wrap into multiple visible rows at {vp_w}x{vp_h}, got {}",
+            log_texts.len()
+        );
+        let max_allowed_chars = (((modal.width - 28.0).max(40.0) / (11.0 * 0.62)).floor() as usize)
+            .max(16);
+        for row in &log_texts {
+            assert!(
+                row.x >= modal.x && row.x + row.width <= modal.x + modal.width + 0.5,
+                "row '{}' bounds [{}, {}] exceed modal [{}, {}]",
+                row.id,
+                row.x,
+                row.x + row.width,
+                modal.x,
+                modal.x + modal.width
+            );
+            assert!(
+                row.text.chars().count() <= max_allowed_chars,
+                "wrapped Helper log row '{}' ({} chars) exceeds modal column budget ({max_allowed_chars}) at {vp_w}x{vp_h}: '{}'",
+                row.id,
+                row.text.chars().count(),
+                row.text
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResult {
+    let clock = ManualClock::new(430_000);
+    let mut shell = BoringShell::with_v16_live_workspace(
+        Some(PathBuf::from("/tmp/demo-ws")),
+        Some("macbook".to_owned()),
+    );
+
+    // 1. Even if an inline rename in the Left Rail was active, Cmd+N x2 opens New Session Picker,
+    //    auto-focuses `session_picker_name_input`, and accepts typing immediately without clicking!
+    let active_id = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.left_rail_mut().start_rename_session(&active_id);
+
+    let open = shell.inject_batch(&batch(vec![key_tap("n", &["cmd"], 2)]), &clock)?;
+    assert!(open.session_picker_open);
+    assert_eq!(
+        open.focused_id.as_deref(),
+        Some("session_picker_name_input"),
+        "opening New Session Picker via Cmd+N x2 must auto-focus session_picker_name_input"
+    );
+
+    // Immediately type WITHOUT clicking session_picker_name_input.
+    let typed = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "deploy-api".into(),
+            },
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("Backspace", &[], 1),
+            InjectEvent::Text { text: "A".into() },
+            key_tap("End", &[], 1),
+            InjectEvent::Text { text: "2".into() },
+        ]),
+        &clock,
+    )?;
+    assert!(typed.session_picker_open);
+    assert_eq!(shell.session_picker_name_draft(), "deploy-Api2");
+
+    // Up/Down navigate slots, Tab cycles agent, Escape closes.
+    let agent_before = shell.selected_picker_agent().to_owned();
+    let nav = shell.inject_batch(
+        &batch(vec![
+            key_tap("Tab", &[], 1),
+            key_tap("ArrowDown", &[], 1),
+            key_tap("ArrowUp", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(nav.session_picker_open);
+    assert_ne!(shell.selected_picker_agent(), agent_before);
+
+    // Enter spawns with the typed custom name.
+    let spawned = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!spawned.session_picker_open);
+    assert_eq!(
+        shell.left_rail().active_session().map(|s| s.name.as_str()),
+        Some("deploy-Api2")
+    );
+
+    // 2. Opening via double-clicking `keycap_n` also auto-focuses `session_picker_name_input`
+    //    and routes immediate typing + Left/Right without clicking the NAME box!
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let click_open = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 2,
+            target_id: Some("keycap_n".into()),
+        }]),
+        &clock,
+    )?;
+    assert!(click_open.session_picker_open);
+    assert_eq!(
+        click_open.focused_id.as_deref(),
+        Some("session_picker_name_input"),
+        "opening New Session Picker via keycap_n must auto-focus session_picker_name_input"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text {
+            text: "worker-1".into(),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.session_picker_name_draft(), "worker-1");
+    let closed = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!closed.session_picker_open);
+
+    Ok(())
+}
