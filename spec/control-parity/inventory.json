@@ -129,8 +129,8 @@
     },
     {
       "service": "speak",
-      "source": "bb2be25",
-      "human": "Speak Studio",
+      "source": "84a5fbaea4fbdfacf5a17460e32c3794324dcfd1",
+      "human": "Speak Studio, pill, menu and hotkeys",
       "observable": "Recording, transcript and preferences",
       "actions": [
         "speak.camera_overlay_set",
@@ -163,9 +163,9 @@
     },
     {
       "service": "macros",
-      "source": "fecfbf2",
-      "human": "Macros panel",
-      "observable": "Bindings and emitted input",
+      "source": "a326194f19d629afddeb5fc2944cfcf03fad79dc",
+      "human": "Macros Studio",
+      "observable": "Bindings, pause state, default preset and emitted input",
       "actions": [
         "macros.capture_start",
         "macros.capture_stop",
@@ -176,6 +176,8 @@
         "macros.list_layers",
         "macros.panel_close",
         "macros.panel_open",
+        "macros.reset_wooting",
+        "macros.set_paused",
         "macros.status",
         "macros.trigger",
         "macros.upsert"
@@ -183,8 +185,8 @@
     },
     {
       "service": "harness",
-      "source": "a60e08a",
-      "human": "Harness tools and control panel",
+      "source": "0eb54ada20e5d0050b0a4bf86effa35889504716",
+      "human": "Harness tools, native setup and Monitor",
       "observable": "Tool result and workspace changes",
       "actions": [
         "harness.artifact",
@@ -209,27 +211,27 @@
   "gaps": [
     {
       "product": "hw",
-      "human": "Physical Pad input and standalone simulator mode",
+      "human": "Physical Pad input",
       "status": "blocked",
-      "reason": "Requires a physical device and separate routing evidence"
+      "reason": "Both simulator flags attach through Control. Virtual K1 replay cannot verify physical input."
     },
     {
       "product": "speak",
-      "human": "Studio vault operations",
+      "human": "Recording and Studio vault controls",
       "status": "blocked",
-      "reason": "Pending owner-path replay in Speak"
+      "reason": "Connected client and fixture audio evidence is partial. Live audio and full gesture replay remain unverified."
     },
     {
       "product": "macros",
-      "human": "Pause and device reset",
-      "status": "missing",
-      "reason": "No matching route at snapshot revision"
+      "human": "Pause, reset to the Wooting preset and physical input",
+      "status": "blocked",
+      "reason": "Pause and reset are declared. Inert pause tests do not cover full reset parity or device effects."
     },
     {
       "product": "harness",
-      "human": "Direct panel and artifact operations",
+      "human": "Native setup, Monitor and local artifact opening",
       "status": "blocked",
-      "reason": "Harness tool names alone do not establish owod routing"
+      "reason": "The web panel is retired. Isolated sync and viewer fixtures leave real upgrades, desktop associations and other tool effects unverified."
     },
     {
       "product": "owo-hardware",

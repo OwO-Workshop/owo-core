@@ -40,3 +40,23 @@ The session tile cases start a Mux bridge and a real PTY owner with one attached
 Swift and other companion repos should export their registered command names in product CI, compare against their own versioned inventory and fail on drift. Run the same scenario in XCTest or the native test framework against a temporary hub. Invoke the actual view action, then use `owo` and `owo mcp` against that same service implementation in equivalent fixtures. Publish the same JSON fields with the ticket evidence. Update Core snapshots after review.
 
 Speak and Macros snapshots come from Swift command declarations in `Sources`. Harness entries are projected from MCP tool names in `tools/mcp/src/tools.rs`. Their source fields identify the reviewed commits. Core CI does not fetch or execute sibling repos. The hardware fixture, site and package tap have separate scope notes in the inventory. The CLI, MCP adapter, broker and SSH transport are infrastructure for the service actions. Review any independent human-facing operation they introduce separately.
+
+## Offline companion comparison
+
+From Core, point the checker at the three local repositories. Use the canonical Harness checkout.
+It reads committed HEADs and ignores uncommitted edits.
+
+```sh
+python3 -B scripts/check_companions.py --speak ../owo-speak --macros ../owo-macros --harness ../owo-harness
+```
+
+The comparison reads literal Swift command and Rust tool declarations from the files named in the script. It fails on a different revision, changed action list, duplicates or an unrecognized name inside a known constructor. Review moved declarations and dynamic registration separately. CI exercises the comparator with fixtures without requiring sibling repositories. When a pin changes, check the declaration diff and rerun the affected product scenarios before updating the full commit and gap notes.
+
+These are historical tests under specific conditions. The comparison itself emits only `declared-only`.
+
+| Product | Evidence and limits |
+| --- | --- |
+| Speak | [Speak #37](https://github.com/OwO-Workshop/owo-speak/pull/37) exercised connected Studio failures and fixture audio through a temporary hub. Live microphone and full UI parity remain unverified. |
+| Macros | [Macros #23](https://github.com/OwO-Workshop/owo-macros/pull/23) exercised pause and resume with inert input. The inventory also includes the Wooting preset reset. Real device behavior and three-way reset parity remain unverified. |
+| Harness | [Broker replay](https://github.com/OwO-Workshop/owo-harness/pull/169) exercised Monitor and reconnect. [Native setup](https://github.com/OwO-Workshop/owo-harness/pull/170) used a sync fixture. [Local HTML](https://github.com/OwO-Workshop/owo-harness/pull/171) used a counting viewer through Core's `ptyd.artifact_open`. Real upgrades and desktop associations remain unverified. |
+| Simulator | [Core #266](https://github.com/OwO-Workshop/owo-core/pull/266) checked both flags and owner recovery with a virtual Pad. Physical Pad and firmware behavior require devices. |

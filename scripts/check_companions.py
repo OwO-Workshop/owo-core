@@ -1,0 +1,70 @@
+"""Compare Tier 5 declarations with committed companion sources, offline."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+SOURCES = {
+    "speak": "Sources/OwoSpeakCore/SpeakController.swift",
+    "macros": "Sources/OwoMacros/Core/MacroDispatcher.swift",
+    "harness": "tools/mcp/src/tools.rs",
+}
+INVENTORY = Path(__file__).resolve().parents[1] / "spec/control-parity/inventory.json"
+
+
+def declarations(service, text):
+    harness = service == "harness"
+    constructor = r"\bServiceToolDef\s*\{" if harness else r"\bCommandSpec\s*\("
+    prefix = "owo_harness_" if harness else service + "."
+    pattern = constructor + r'\s*name:\s*"' + re.escape(prefix) + r'([a-z0-9_]+)"'
+    verbs = re.findall(pattern, text)
+    if not verbs or len(verbs) != len(re.findall(constructor, text)):
+        raise ValueError(f"{service}: inspect changed command declarations in {SOURCES[service]}")
+    return [service + "." + verb for verb in verbs]
+
+
+def compare(snapshot, revision, actions):
+    errors = []
+    if snapshot["source"] != revision:
+        errors.append(f"source changed from {snapshot['source']} to {revision}")
+    expected, found = Counter(snapshot["actions"]), Counter(actions)
+    for name in sorted(expected.keys() | found.keys()):
+        if expected[name] != 1 or found[name] != 1:
+            errors.append(f"{name}: inventory={expected[name]}, declarations={found[name]}")
+    return errors
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for service in SOURCES:
+        parser.add_argument("--" + service, required=True, type=Path)
+    args = parser.parse_args()
+    services = json.loads(INVENTORY.read_text())["services"]
+    failed = False
+    for service, path in SOURCES.items():
+        repo = getattr(args, service)
+        snapshot, = (entry for entry in services if entry["service"] == service)
+        revision = git(repo, "rev-parse", "--verify", "HEAD").strip()
+        actions = declarations(service, git(repo, "show", f"{revision}:{path}"))
+        errors = compare(snapshot, revision, actions)
+        print(f"{service} {revision} {len(actions)} declared-only")
+        for error in errors:
+            print(f"{service}: {error}", file=sys.stderr)
+            failed = True
+    if failed:
+        sys.exit("Review changed routes and replay evidence before updating inventory.json.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Companion comparison failed: {error}")
