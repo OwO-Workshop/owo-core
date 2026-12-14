@@ -1403,6 +1403,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &mut self.shell
     }
 
+    /// Current runtime clock timestamp in milliseconds (same epoch used by input injection).
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
     #[must_use]
     pub fn live_pty_session_id(&self) -> Option<&str> {
         let active_ui = self.shell.left_rail().active_session_id();
@@ -2735,6 +2741,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Hydrates existing live `owo-ptyd` sessions from `session_list` for seamless `owo-mux`
     /// hot-reload without spawning orphan shells. Returns `true` if >= 1 live session was found.
     pub fn apply_live_ptyd_sessions(&mut self, ptyd_map: &Map<String, Value>) -> bool {
+        if let Some(items) = ptyd_map.get("sessions").and_then(Value::as_array) {
+            let all_ids = items.iter().filter_map(|item| {
+                let obj = item.as_object()?;
+                let rec = obj.get("session").and_then(Value::as_object).unwrap_or(obj);
+                rec.get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+            self.shell
+                .left_rail_mut()
+                .bump_next_session_seq_past(all_ids);
+        }
         let sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
         if sessions.is_empty() {
             self.shell.clear_pending_workspace_restore();
@@ -7874,6 +7892,78 @@ mod tests {
             assert_eq!(guard.shell().left_rail().active_session_id(), initial_id);
             assert_eq!(guard.shell().terminal().session_id(), initial_id);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_242_cmd_n_flushes_with_runtime_clock_at_high_uptime_and_ptyd_bumps_detached_seq(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let high_uptime_ms = 700_000_000u64;
+        let clock = ManualClock::new(high_uptime_ms);
+        let target = MetalOffscreenTarget::new()?;
+        let mut rt = MuxRuntime::new_live(
+            clock.clone(),
+            target,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+
+        // Hydrate a ptyd session_list with live local-1 + local-3 and detached (live=false) local-4.
+        let mut ptyd_map = Map::new();
+        ptyd_map.insert(
+            "sessions".into(),
+            json!([
+                { "session": { "session_id": "local-1", "title": "work" }, "live": true },
+                { "session": { "session_id": "local-3", "title": "other" }, "live": true },
+                { "session": { "session_id": "local-4", "title": "detached" }, "live": false }
+            ]),
+        );
+        assert!(rt.apply_live_ptyd_sessions(&ptyd_map));
+        let before_count = rt.shell().left_rail().sessions().len();
+        assert_eq!(before_count, 2);
+
+        // Inject Cmd+N at high uptime (700_000_000 ms).
+        let batch = owo_ctl::InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        };
+        let _ = rt.inject(&batch)?;
+        assert!(
+            rt.shell().has_pending_chords(),
+            "single Cmd+N tap must queue pending_cmd_n_deadline"
+        );
+        assert_eq!(rt.shell().left_rail().sessions().len(), before_count);
+
+        // Polling with a small app-relative timestamp (like the old started_at.elapsed() bug) must NOT flush.
+        assert!(!rt.shell_mut().poll_pending_chords(5_000));
+        assert!(rt.shell().has_pending_chords());
+        assert_eq!(rt.shell().left_rail().sessions().len(), before_count);
+
+        // Advance the shared runtime clock past DOUBLE_TAP_WINDOW_MS and poll with rt.now_ms().
+        let _ = clock.advance_ms(crate::headless::DOUBLE_TAP_WINDOW_MS);
+        let now_ms = rt.now_ms();
+        assert_eq!(
+            now_ms,
+            high_uptime_ms + crate::headless::DOUBLE_TAP_WINDOW_MS
+        );
+        assert!(
+            rt.shell_mut().poll_pending_chords(now_ms),
+            "poll_pending_chords(rt.now_ms()) must flush Cmd+N once DOUBLE_TAP_WINDOW_MS elapses"
+        );
+        assert!(!rt.shell().has_pending_chords());
+        assert_eq!(rt.shell().left_rail().sessions().len(), before_count + 1);
+        assert_eq!(
+            rt.shell().left_rail().active_session_id(),
+            "local-5",
+            "new Cmd+N session must skip detached local-4 and allocate local-5"
+        );
 
         Ok(())
     }

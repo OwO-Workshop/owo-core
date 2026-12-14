@@ -2190,7 +2190,7 @@ mod macos_window {
                             h,
                         );
                         if !reload_triggered {
-                            let now_ms = now_ns / 1_000_000;
+                            let now_ms = rt.now_ms();
                             if rt.shell_mut().poll_pending_chords(now_ms) {
                                 ui.dirty = true;
                             }
