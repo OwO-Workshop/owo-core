@@ -1325,6 +1325,22 @@ impl PresetCreatorDraft {
     }
 }
 
+// Only pure, isolated shell fixtures lack a broker. Live windows wait for Control.
+#[derive(Default)]
+pub(crate) enum SessionControl {
+    #[default]
+    Fixture,
+    AutoRepeat,
+    Offline,
+    Connected(std::sync::mpsc::SyncSender<(std::time::Instant, SessionIntent)>),
+}
+
+pub(crate) enum SessionIntent {
+    Next,
+    Previous,
+    Select(String),
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1428,6 +1444,8 @@ pub struct BoringShell {
     last_prop_click: Option<(HabitatPropSide, u64)>,
     pending_refresh: Option<RefreshRequest>,
     pending_workspace_restore: Option<PersistedMuxWorkspace>,
+    session_selection_initialized: bool,
+    pub(crate) session_control: SessionControl,
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
@@ -1594,6 +1612,8 @@ impl BoringShell {
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
+            session_selection_initialized: false,
+            session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
             slots: [
                 Box::new(BoringSlotBridge),
@@ -1735,6 +1755,8 @@ impl BoringShell {
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
+            session_selection_initialized: false,
+            session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
             slots: [
                 Box::new(BoringSlotBridge),
@@ -4913,7 +4935,10 @@ impl BoringShell {
             .and_then(|ws| ws.active_session_id.as_deref())
             .filter(|id| items.iter().any(|s| s.id == *id))
             .map(ToOwned::to_owned);
+        // A config.get echo can arrive long after the user has selected another
+        // session. Only the initial list may restore focus from disk.
         let active_id = restored_active
+            .filter(|_| !self.session_selection_initialized)
             .or_else(|| {
                 items
                     .iter()
@@ -4932,6 +4957,7 @@ impl BoringShell {
                 false
             }
         });
+        self.session_selection_initialized |= !items.is_empty();
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
@@ -11437,8 +11463,56 @@ impl BoringShell {
     /// Cycles the active left-rail session by `delta` (`+1` next, `-1` previous),
     /// scrolls the newly selected session into view, and synchronizes the terminal pane.
     pub fn cycle_session(&mut self, delta: isize) -> Option<String> {
-        let was_composer_focused = self.terminal.composer_focused();
         let next_id = self.left_rail.cycle_session(delta)?;
+        self.finish_selection();
+        Some(next_id)
+    }
+
+    pub(crate) fn select_session(&mut self, id: &str) -> bool {
+        if !self.left_rail.select_session(id) {
+            return false;
+        }
+        self.finish_selection();
+        true
+    }
+
+    fn request_selection(&mut self, intent: SessionIntent) -> bool {
+        match &self.session_control {
+            SessionControl::Fixture => {
+                return match intent {
+                    SessionIntent::Next => self.cycle_session(1).is_some(),
+                    SessionIntent::Previous => self.cycle_session(-1).is_some(),
+                    SessionIntent::Select(id) => self.select_session(&id),
+                }
+            }
+            SessionControl::Offline => {}
+            SessionControl::AutoRepeat => return false,
+            SessionControl::Connected(sender) => {
+                if sender.try_send((std::time::Instant::now(), intent)).is_ok() {
+                    return true;
+                }
+            }
+        }
+        eprintln!("OwO Control unavailable or busy. Session selection unchanged.");
+        false
+    }
+
+    /// Require a broker even while an interactive window starts offline.
+    pub fn require_selection_control(&mut self) {
+        self.session_control = SessionControl::Offline;
+    }
+
+    fn request_cycle(&mut self, delta: isize) {
+        self.request_selection(if delta < 0 {
+            SessionIntent::Previous
+        } else {
+            SessionIntent::Next
+        });
+    }
+
+    fn finish_selection(&mut self) {
+        self.session_selection_initialized = true;
+        let was_composer_focused = self.terminal.composer_focused();
         let (w, h) = self.last_viewport;
         let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
         let list_rect = LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
@@ -11449,7 +11523,6 @@ impl BoringShell {
             self.terminal.set_composer_focused(true);
         }
         self.anim_dirty = true;
-        Some(next_id)
     }
 
     fn enqueue_dissolved_folder_deletes(&mut self) {
@@ -11976,8 +12049,8 @@ impl BoringShell {
         let Some(tpl) = CORE_V2_SESSIONS.iter().find(|t| t.id == template_id) else {
             return format!("session_picker:unknown:{template_id}");
         };
-        if custom_name.is_none() && self.left_rail.select_session(tpl.id) {
-            self.sync_terminal_session();
+        if custom_name.is_none() && self.left_rail.sessions().iter().any(|s| s.id == tpl.id) {
+            self.request_selection(SessionIntent::Select(tpl.id.to_owned()));
             return format!("session_picker:focus:{}", tpl.id);
         }
 
@@ -12992,7 +13065,7 @@ impl BoringShell {
                     }
                     if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
                         let delta = if has_shift { -1 } else { 1 };
-                        let _ = self.cycle_session(delta);
+                        self.request_cycle(delta);
                         return if has_shift {
                             "key_tap:shift+tab->session_prev".to_owned()
                         } else {
@@ -13549,15 +13622,7 @@ impl BoringShell {
                         return Some(format!("chord:cmd+{dir}->right_item:{idx:?}"));
                     }
                     self.set_focused_panel(Some(PanelFocus::LeftRail));
-                    if self.left_rail.cycle_session(delta).is_some() {
-                        let (w, h) = self.last_viewport;
-                        let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
-                        let list_rect =
-                            LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
-                        self.left_rail
-                            .ensure_active_session_visible(list_rect.height);
-                        self.sync_terminal_session();
-                    }
+                    self.request_cycle(delta);
                     return Some(if delta < 0 {
                         "chord:cmd+up->session_prev".to_owned()
                     } else {
@@ -13593,15 +13658,7 @@ impl BoringShell {
             },
             Some(PanelFocus::LeftRail) => match dir {
                 "up" | "down" => {
-                    if self.left_rail.cycle_session(delta).is_some() {
-                        let (w, h) = self.last_viewport;
-                        let lr = compute_v16_layout(w, h, self.right_panel.is_open).left_rail;
-                        let list_rect =
-                            LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
-                        self.left_rail
-                            .ensure_active_session_visible(list_rect.height);
-                        self.sync_terminal_session();
-                    }
+                    self.request_cycle(delta);
                     Some(format!("nav:{dir}->left_session"))
                 }
                 "left" | "right" => {
@@ -13989,8 +14046,8 @@ impl BoringShell {
                 "click:auth_action_configure->settings".to_owned()
             }
             "habitat_bubble" => {
-                if let Some(sid) = self.left_rail.habitat_click_bubble() {
-                    self.sync_terminal_session();
+                if let Some(sid) = self.left_rail.habitat_bubble_target() {
+                    self.request_selection(SessionIntent::Select(sid.clone()));
                     return format!("click:habitat_bubble->session:{sid}");
                 }
                 if self.effective_display_mode() == DisplayMode::Fun {
@@ -14204,9 +14261,7 @@ impl BoringShell {
                     ARROW_DOUBLE_TAP_WINDOW_MS,
                     now_ms,
                 );
-                if self.left_rail.cycle_session(1).is_some() {
-                    self.sync_terminal_session();
-                }
+                self.request_cycle(1);
                 "click:keycap_nav->cycle".to_owned()
             }
             "keycap_b" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
@@ -14548,10 +14603,10 @@ impl BoringShell {
                 s.disconnected = false;
                 s.link_state = SessionLinkState::Reconnecting;
                 s.status = SessionStatus::Running;
+                let active = self.left_rail.active_session_id().to_owned();
                 self.left_rail
-                    .replace_sessions(folders, sessions, Some(sid));
-                self.sync_terminal_session();
-                self.terminal.set_link_state(SessionLinkState::Reconnecting);
+                    .replace_sessions(folders, sessions, Some(&active));
+                self.apply_session_link_state(sid, SessionLinkState::Reconnecting);
                 self.pending_pty_actions
                     .push(PtyShellAction::ReconnectActive {
                         session_id: sid.to_owned(),
@@ -14663,8 +14718,9 @@ impl BoringShell {
             .strip_prefix("session_tile_")
             .or_else(|| other.strip_prefix("session_picker_item_"))
         {
-            if self.left_rail.select_session(sid) {
-                self.sync_terminal_session();
+            if self.left_rail.sessions().iter().any(|s| s.id == sid)
+                && self.request_selection(SessionIntent::Select(sid.to_owned()))
+            {
                 self.session_picker_open = false;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;

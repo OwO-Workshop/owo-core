@@ -69,7 +69,7 @@
       "service": "mux",
       "source": "core",
       "human": "OwO Mux settings, session navigation, terminal links, Shift-drag, Cmd-C, Cmd-V and input",
-      "observable": "Caffeine policy and assertion, selected session, native opener count, capture, selected text, composer draft and PTY input",
+      "observable": "Caffeine policy and assertion, selected session and PTY, switch revision and action, native opener count, capture, selected text, composer draft and PTY input",
       "actions": [
         "mux.caffeine",
         "mux.capture",
@@ -79,6 +79,7 @@
         "mux.selection",
         "mux.session_next",
         "mux.session_prev",
+        "mux.session_select",
         "mux.status"
       ]
     },

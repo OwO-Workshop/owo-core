@@ -879,6 +879,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     owo_home: Option<PathBuf>,
     loaded_buddy_sheet: Option<(String, u64, bool)>,
     live_pty_session_id: Option<String>,
+    selection_revision: u64,
+    last_selection_action: Option<&'static str>,
     pty_id_by_session: HashMap<String, String>,
     session_activity: HashMap<String, SessionPtyActivity>,
     pty_idle_timeout_ms: u64,
@@ -1065,6 +1067,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             owo_home: None,
             loaded_buddy_sheet: None,
             live_pty_session_id: None,
+            selection_revision: 0,
+            last_selection_action: None,
             pty_id_by_session: HashMap::new(),
             session_activity: HashMap::new(),
             pty_idle_timeout_ms: PTY_IDLE_TIMEOUT_MS,
@@ -2724,7 +2728,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         ptyd_map: &Map<String, Value>,
         clear_if_empty: bool,
     ) -> bool {
-        if let Some(items) = ptyd_map.get("sessions").and_then(Value::as_array) {
+        let Some(items) = ptyd_map.get("sessions").and_then(Value::as_array) else {
+            eprintln!("Ignoring incomplete PTY session list");
+            return false;
+        };
+        {
             let all_ids = items.iter().filter_map(|item| {
                 let obj = item.as_object()?;
                 let rec = obj.get("session").and_then(Value::as_object).unwrap_or(obj);
@@ -3822,6 +3830,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(outcome)
     }
 
+    /// Preserve native key repeat inside terminals and editors. A held shortcut
+    /// must not authorize a second session switch.
+    pub fn inject_window_input(
+        &mut self,
+        batch: &InjectBatchParams,
+        width: u32,
+        height: u32,
+        auto_repeat: bool,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        if !auto_repeat {
+            return self.inject_in_viewport(batch, width, height);
+        }
+        let original = std::mem::replace(
+            &mut self.shell.session_control,
+            crate::shell::SessionControl::AutoRepeat,
+        );
+        let result = self.inject_in_viewport(batch, width, height);
+        self.shell.session_control = original;
+        result
+    }
+
     /// Serves interactive events against an explicit live window `(width, height)` viewport.
     pub fn inject_in_viewport(
         &mut self,
@@ -3915,8 +3944,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "pty_attached".into(),
             Value::Bool(self.shell.terminal().is_attached()),
         );
-        if let Some(ref sid) = self.live_pty_session_id {
-            out.insert("pty_session_id".into(), Value::String(sid.clone()));
+        // A late background stream attachment must never become the status of the active pane.
+        let active = self.shell.left_rail().active_session_id();
+        out.insert(
+            "active_session_id".into(),
+            json!((!active.is_empty()).then_some(active)),
+        );
+        out.insert("selection_revision".into(), json!(self.selection_revision));
+        out.insert(
+            "last_selection_action".into(),
+            json!(self.last_selection_action),
+        );
+        if let Some(sid) = self.pty_id_for_session(active) {
+            out.insert("pty_session_id".into(), Value::String(sid.to_owned()));
         }
         out.insert("layout_invariant".into(), Value::Bool(true));
         if let Some(ref notice) = self.skin_fallback_notice {
@@ -4111,6 +4151,23 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
                 }));
                 spec
             },
+            {
+                let mut spec = cmd(
+                    "session_select",
+                    "Select a Mux session by stable ID.",
+                    RiskTier::Write,
+                    true,
+                );
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({"session_id":{"type":"string","minLength":1}}),
+                );
+                spec.input_schema
+                    .insert("required".into(), json!(["session_id"]));
+                spec.input_schema
+                    .insert("additionalProperties".into(), json!(false));
+                spec
+            },
             cmd(
                 "session_next",
                 "Cycle OwO Mux to the next active left-rail session.",
@@ -4163,7 +4220,9 @@ enum PendingMuxReq {
         request_id: u64,
     },
     SpeakDictationList,
-    PtySessionList,
+    PtySessionList {
+        requested_active: String,
+    },
     PtyFolderList,
     PtyBoxStatus,
     StreamOpenBuddyShm,
@@ -4233,6 +4292,48 @@ const fn next_wire_log_sub_action(
         (false, true) => WireLogSubAction::Unsubscribe,
         _ => WireLogSubAction::None,
     }
+}
+
+fn start_session_client(
+    socket: PathBuf,
+    connected: std::sync::Weak<()>,
+) -> io::Result<mpsc::SyncSender<(Instant, crate::shell::SessionIntent)>> {
+    use crate::shell::SessionIntent;
+    let (tx, rx) = mpsc::sync_channel::<(Instant, SessionIntent)>(32);
+    thread::Builder::new()
+        .name("mux-session-selection".into())
+        .spawn(move || {
+            while let Ok((created, intent)) = rx.recv() {
+                if connected.strong_count() == 0 {
+                    break;
+                }
+                let (action, args) = match intent {
+                    SessionIntent::Next => ("session_next", json!({})),
+                    SessionIntent::Previous => ("session_prev", json!({})),
+                    SessionIntent::Select(id) => ("session_select", json!({"session_id":id})),
+                };
+                // Keep click/key order, discard expired gestures and never retry a relative switch.
+                let result = connect_config_client(&socket, "mux-session-selection").and_then(
+                    |mut client| {
+                        let budget = Duration::from_millis(500).saturating_sub(created.elapsed());
+                        if budget.as_millis() < 100 || connected.strong_count() == 0 {
+                            return Err(CtlError::Timeout("Session switch expired".into()));
+                        }
+                        let params = Map::from_iter([
+                            ("service_id".into(), json!("mux")),
+                            ("action".into(), json!(action)),
+                            ("arguments".into(), args),
+                            ("timeout_ms".into(), json!(budget.as_millis())),
+                        ]);
+                        client.call("service.call", params)
+                    },
+                );
+                if let Err(err) = result {
+                    eprintln!("Mux {action} failed: {err}");
+                }
+            }
+        })?;
+    Ok(tx)
 }
 
 fn connect_config_client(
@@ -5566,9 +5667,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<MuxExitReason, RenderError> {
-    runtime.lock()
-        .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?
-        .helper_agent_runner.bind_control(socket_path);
+    {
+        let mut guard = runtime
+            .lock()
+            .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
+        guard.shell.require_selection_control();
+        guard.helper_agent_runner.bind_control(socket_path);
+    }
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -5762,6 +5867,16 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         reg_map,
         &mut queued_notifies,
     )?;
+
+    // Client and service connections must be distinct. Do not block AppKit or
+    // wait on our own service while holding the Mux lock.
+    let selection_lifetime = Arc::new(());
+    let sender = start_session_client(socket_path.to_owned(), Arc::downgrade(&selection_lifetime))?;
+    runtime
+        .lock()
+        .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?
+        .shell
+        .session_control = crate::shell::SessionControl::Connected(sender);
 
     let mut pending: HashMap<u64, InFlightMuxReq> = HashMap::new();
     let mut log_subscribed = false;
@@ -6111,7 +6226,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     max_frame_bytes,
                     "ptyd",
                     "session_list",
-                    PendingMuxReq::PtySessionList,
+                    PendingMuxReq::PtySessionList {
+                        requested_active: active_ui_id.clone(),
+                    },
                 )
                 .is_ok()
             {
@@ -6159,7 +6276,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 max_frame_bytes,
                 "ptyd",
                 "session_list",
-                PendingMuxReq::PtySessionList,
+                PendingMuxReq::PtySessionList {
+                    requested_active: active_ui_id.clone(),
+                },
             )
             .is_ok()
             {
@@ -6341,7 +6460,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         max_frame_bytes,
                         "ptyd",
                         "session_list",
-                        PendingMuxReq::PtySessionList,
+                        PendingMuxReq::PtySessionList {
+                            requested_active: active_ui_id.clone(),
+                        },
                     ))
                 } else if let Some(ref sid) = live_pty_id {
                     Some(request_pty_stream_open(
@@ -6870,7 +6991,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     let res = if action == "caffeine" {
                         set_caffeine(socket_path, &runtime, arguments)
                     } else {
-                        handle_mux_service_call(&runtime, action, arguments)
+                        handle_mux_service_call(
+                            &runtime,
+                            action,
+                            arguments,
+                            params.get("deadline_unix_ms").and_then(Value::as_u64),
+                        )
                     };
                     match res {
                         Ok(result) => {
@@ -7206,13 +7332,20 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             guard.apply_live_ptyd_folders(&result);
                         }
                     }
-                    PendingMuxReq::PtySessionList => {
+                    PendingMuxReq::PtySessionList { requested_active } => {
                         let first_list = !pty_list_checked;
                         pty_list_checked = true;
                         pty_list_pending = false;
                         pty_bootstrap_pending = false;
                         let clear_if_empty = !first_list || bootstrapped_initial_pty;
                         let (had_live, attach_active) = if let Ok(mut guard) = runtime.lock() {
+                            // A list sent before a switch or launch can lack the
+                            // new target. Re-read rather than applying a stale fallback.
+                            if guard.shell.left_rail().active_session_id() != requested_active {
+                                pty_list_checked = !first_list;
+                                pty_refresh_queued = true;
+                                continue;
+                            }
                             let had_live =
                                 guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
                             if first_list {
@@ -7434,7 +7567,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     PendingMuxReq::PtyFolderList => {
                         pty_folder_list_pending = false;
                     }
-                    PendingMuxReq::PtySessionList => {
+                    PendingMuxReq::PtySessionList { .. } => {
                         pty_list_checked = true;
                         pty_list_pending = false;
                         pty_bootstrap_pending = false;
@@ -7638,6 +7771,7 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
     action: &str,
     arguments: Option<&Map<String, Value>>,
+    deadline_unix_ms: Option<u64>,
 ) -> Result<Map<String, Value>, (ErrorCode, String)> {
     let _metric = owo_ctl::metrics::span("mux", "mux.service_call").with_field("action", action);
     let mut guard = runtime.lock().map_err(|_| {
@@ -7790,9 +7924,35 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             );
             Ok(out)
         }
-        "session_next" | "session_prev" => {
-            let delta = if action == "session_prev" { -1 } else { 1 };
-            let active_id = guard.cycle_session(delta);
+        "session_next" | "session_prev" | "session_select" => {
+            // Check the broker deadline after obtaining the UI lock. A switch
+            // that timed out behind a frame must not run when rendering resumes.
+            if deadline_unix_ms.is_some_and(|deadline| current_unix_ms() >= deadline) {
+                return Err((ErrorCode::Timeout, "Session switch expired".into()));
+            }
+            let before = guard.shell.left_rail().active_session_id().to_owned();
+            let (operation, active_id) = match action {
+                "session_select" => {
+                    let id = arguments
+                        .filter(|a| a.len() == 1)
+                        .and_then(|a| a.get("session_id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| (ErrorCode::InvalidParams, "Expected session_id".into()))?;
+                    if !guard.shell.select_session(id) {
+                        return Err((ErrorCode::InvalidParams, "Unknown Mux session".into()));
+                    }
+                    let _ = guard.sync_active_session_scope();
+                    let _ = guard.sync_live_session_statuses(0);
+                    ("session_select", Some(id.to_owned()))
+                }
+                "session_prev" => ("session_prev", guard.cycle_session(-1)),
+                _ => ("session_next", guard.cycle_session(1)),
+            };
+            if active_id.as_ref().is_some_and(|sid| sid != &before) {
+                guard.selection_revision = guard.selection_revision.saturating_add(1);
+                guard.last_selection_action = Some(operation);
+            }
             let mut out = Map::new();
             out.insert("ok".into(), Value::Bool(true));
             out.insert(
@@ -8773,7 +8933,7 @@ mod tests {
             .ok_or("initial session missing")?;
         let next_id = &session_ids[(initial_idx + 1) % session_ids.len()];
 
-        let next_res = handle_mux_service_call(&rt, "session_next", None)
+        let next_res = handle_mux_service_call(&rt, "session_next", None, None)
             .map_err(|(code, msg)| format!("session_next failed: {code:?} {msg}"))?;
         assert_eq!(next_res.get("ok").and_then(Value::as_bool), Some(true));
         assert_eq!(
@@ -8790,7 +8950,7 @@ mod tests {
             );
         }
 
-        let prev_res = handle_mux_service_call(&rt, "session_prev", None)
+        let prev_res = handle_mux_service_call(&rt, "session_prev", None, None)
             .map_err(|(code, msg)| format!("session_prev failed: {code:?} {msg}"))?;
         assert_eq!(prev_res.get("ok").and_then(Value::as_bool), Some(true));
         assert_eq!(
