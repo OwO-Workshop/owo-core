@@ -4749,3 +4749,324 @@ fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_se
     assert_eq!(shell.left_rail().active_session_id(), initial_session);
     Ok(())
 }
+
+#[test]
+fn ticket_141_vt100_sgr_mouse_forwarding_and_scrollback_restore() -> TestResult {
+    let clock = ManualClock::new(250_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (mux_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+
+    // Seed enough lines to create real scrollback, then enable ?1000 + ?1006 SGR mouse reporting.
+    for i in 0..45 {
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(format!("line-{i:02}\r\n").as_bytes());
+    }
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+    assert!(shell.terminal().screen().mouse_reporting_enabled());
+
+    let (_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let vp = rects
+        .iter()
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing terminal_viewport rect")?;
+    let click_x = vp.x + 24.0;
+    let click_y = vp.y + 24.0;
+
+    // 1. PointerDown + PointerUp over terminal_viewport emit SGR press/release (`\x1b[<0;c;rM/m`).
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: click_x,
+                y: click_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerUp {
+                x: click_x,
+                y: click_y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    let mouse_click_bytes = String::from_utf8(drain_pty_nonblocking(&mut pty_peer)?)?;
+    assert!(
+        mouse_click_bytes.contains("\x1b[<0;")
+            && mouse_click_bytes.contains('M')
+            && mouse_click_bytes.contains('m'),
+        "expected SGR press+release bytes, observed {mouse_click_bytes:?}"
+    );
+
+    // 2. Scroll up/down over terminal_viewport emits SGR wheel (`\x1b[<64;...M` / `\x1b[<65;...M`)
+    //    without modifying local scrollback offset.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Scroll {
+                x: click_x,
+                y: click_y,
+                dx: 0.0,
+                dy: 3.0,
+            },
+            InjectEvent::Scroll {
+                x: click_x,
+                y: click_y,
+                dx: 0.0,
+                dy: -3.0,
+            },
+        ]),
+        &clock,
+    )?;
+    let wheel_bytes = String::from_utf8(drain_pty_nonblocking(&mut pty_peer)?)?;
+    assert!(
+        wheel_bytes.contains("\x1b[<64;") && wheel_bytes.contains("\x1b[<65;"),
+        "expected SGR wheel up+down bytes, observed {wheel_bytes:?}"
+    );
+    assert_eq!(
+        shell.terminal().scroll_offset(),
+        0,
+        "local scrollback must remain untouched while ?1000h is enabled"
+    );
+
+    // 3. Disabling ?1000l restores local scrollback and stops forwarding mouse bytes to PTY.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?1000l");
+    assert!(!shell.terminal().screen().mouse_reporting_enabled());
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: click_x,
+            y: click_y,
+            dx: 0.0,
+            dy: 4.0,
+        }]),
+        &clock,
+    )?;
+    assert!(
+        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
+        "scroll must not write mouse reports once ?1000l is received"
+    );
+    assert!(
+        shell.terminal().scroll_offset() > 0,
+        "local scrollback must work again after ?1000l"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_141_osc8_hyperlink_click_queues_safe_uri_and_rejects_unsafe_schemes() -> TestResult {
+    let clock = ManualClock::new(260_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.terminal_mut().screen_mut().feed_bytes(
+        b"\x1b[2J\x1b[1;1H\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07 \x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07",
+    );
+
+    let (_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let link_rects: Vec<&owo_ctl::LayoutRect> = rects
+        .iter()
+        .filter(|r| r.id.starts_with("term_link_"))
+        .collect();
+    assert_eq!(
+        link_rects.len(),
+        1,
+        "only the validated https:// OSC-8 hyperlink may emit a clickable hit rect"
+    );
+    let link_id = link_rects[0].id.clone();
+
+    let _ = shell.inject_batch(&batch(vec![click_target(&link_id)]), &clock)?;
+    assert_eq!(
+        shell.take_pending_hyperlink_open().as_deref(),
+        Some("https://example.com/docs")
+    );
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    Ok(())
+}
+
+#[test]
+fn ticket_141_composer_slash_popup_renders_and_completes_on_tab_and_click() -> TestResult {
+    let clock = ManualClock::new(270_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+
+    // Focus composer and type `/`.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("terminal_composer"),
+            InjectEvent::Text { text: "/".into() },
+        ]),
+        &clock,
+    )?;
+    let (scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        scene.quads.iter().any(|q| q.id == "composer_slash_popup"),
+        "typing `/` in focused composer must render composer_slash_popup"
+    );
+    assert!(
+        rects.iter().any(|r| r.id == "composer_slash_opt_0")
+            && rects.iter().any(|r| r.id == "composer_slash_opt_4"),
+        "expected all 5 built-in /slash popup hit rects"
+    );
+
+    // Step down to `/help` (index 1) and press Tab to complete it.
+    let _ = shell.inject_batch(
+        &batch(vec![key_tap("ArrowDown", &[], 1), key_tap("Tab", &[], 1)]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().composer_draft(), "/help");
+
+    // Replace draft with `/st` and click `composer_slash_opt_0` to complete `/status`.
+    shell.terminal_mut().set_composer_draft("/st");
+    let _ = shell.inject_batch(&batch(vec![click_target("composer_slash_opt_0")]), &clock)?;
+    assert_eq!(shell.terminal().composer_draft(), "/status");
+    Ok(())
+}
+
+#[test]
+fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
+    let clock = ManualClock::new(280_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+
+    // 1. Open Helper modal via Cmd+Shift+K and exercise full TextEditor operations + file drop.
+    let _ = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "alpha beta".into(),
+            },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "gamma".into(),
+            },
+            // Move left 2 chars and delete one char backward ('g' 'a' 'm' | 'm' 'a' -> "gama").
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("Backspace", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.helper_draft(), "alpha beta\ngama");
+
+    // Multi-line rendering in Helper modal emits wrapped lines (`helper_input_txt` + `_1`).
+    let (hlp_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(hlp_scene.texts.iter().any(|t| t.id == "helper_input_txt"));
+    assert!(hlp_scene.texts.iter().any(|t| t.id == "helper_input_txt_1"));
+
+    // Cmd+A selection + copy_selection + cut_selection work in Helper.
+    let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.copy_selection().as_deref(), Some("alpha beta\ngama"));
+    assert_eq!(
+        shell.composer_cut_selection().as_deref(),
+        Some("alpha beta\ngama")
+    );
+    assert_eq!(shell.helper_draft(), "");
+
+    // Native file drop into Helper formats paths safely via `format_dropped_file_paths`.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text {
+            text: "inspect".into(),
+        }]),
+        &clock,
+    )?;
+    let drop_res =
+        shell.handle_dropped_files(&["/tmp/my report.txt".into()], (720.0, 420.0), 1_440, 900);
+    assert!(
+        drop_res.starts_with("drop_files:helper_input:1"),
+        "expected drop into helper_input, observed {drop_res}"
+    );
+    assert_eq!(shell.helper_draft(), "inspect '/tmp/my report.txt'");
+
+    // Close Helper modal.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // 2. Activate Right Panel Contextual Agent and exercise full TextEditor operations + drop.
+    shell.right_panel_mut().is_open = true;
+    shell.right_panel_mut().ctx_agent = Some(owo_mux::right_panel::ContextualAgentState {
+        session_name: "owo-hardware".into(),
+        monogram: "HW".into(),
+        buddy_id: "owo_bot".into(),
+        readout: "HID 3-key online".into(),
+        draft: owo_mux::text_editor::TextEditor::new(),
+        logs: Vec::new(),
+    });
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("ctx_agent_input"),
+            InjectEvent::Text {
+                text: "flash led".into(),
+            },
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text { text: "now".into() },
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("Backspace", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell
+            .right_panel()
+            .ctx_agent
+            .as_ref()
+            .map(|a| a.draft.text()),
+        Some("flash led\nnw")
+    );
+
+    let (ctx_scene, ctx_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(ctx_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "ctx_agent_input_txt"));
+    assert!(ctx_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "ctx_agent_input_txt_1"));
+
+    // Select all + copy_selection works in Contextual Agent input.
+    let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.copy_selection().as_deref(), Some("flash led\nnw"));
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 1)]), &clock)?;
+
+    // Native file drop over `ctx_agent_input` appends safely quoted file path.
+    let ctx_input_rect = ctx_rects
+        .iter()
+        .find(|r| r.id == "ctx_agent_input")
+        .ok_or("missing ctx_agent_input hit rect")?;
+    let ctx_drop = shell.handle_dropped_files(
+        &["/tmp/key map.json".into()],
+        (
+            ctx_input_rect.x + ctx_input_rect.width * 0.5,
+            ctx_input_rect.y + ctx_input_rect.height * 0.5,
+        ),
+        1_440,
+        900,
+    );
+    assert!(
+        ctx_drop.starts_with("drop_files:ctx_agent_input:1"),
+        "expected drop into ctx_agent_input, observed {ctx_drop}"
+    );
+    assert_eq!(
+        shell
+            .right_panel()
+            .ctx_agent
+            .as_ref()
+            .map(|a| a.draft.text()),
+        Some("flash led\nnw '/tmp/key map.json'")
+    );
+
+    // Enter submits Contextual Agent draft into logs and clears draft.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    let agent = shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .ok_or("missing ctx_agent")?;
+    assert!(agent.draft.is_empty());
+    assert!(agent
+        .logs
+        .iter()
+        .any(|l| l.text.contains("flash led\nnw '/tmp/key map.json'")));
+    Ok(())
+}

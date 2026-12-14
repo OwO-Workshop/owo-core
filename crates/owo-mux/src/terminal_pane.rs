@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
@@ -16,7 +17,8 @@ use owo_ctl::LayoutRect;
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
+    classify_glyph_fallback, render_glyph_fallback, ColorRgba, GlyphFallback, Rect, RenderScene,
+    SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
 };
 use crate::text_editor::{TextEditor, WrappedLayout};
 use crate::DisplayMode;
@@ -30,8 +32,205 @@ pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
 /// Maximum retained composer history entries per terminal pane.
 const MAX_COMPOSER_HISTORY: usize = 256;
 
+/// Maximum retained OSC-8 hyperlink table entries per terminal screen.
+const MAX_HYPERLINKS: usize = 1_024;
+
+/// Maximum OSC payload byte length accepted by the incremental VT100 parser.
+const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
+
 /// Built-in core v2 `/slash` command hints offered by the multi-line composer.
 const COMPOSER_SLASH_COMMANDS: [&str; 5] = ["/clear", "/help", "/reconnect", "/reset", "/status"];
+
+/// Short descriptions shown beside `/slash` popup candidates.
+fn slash_command_hint_desc(cmd: &str) -> &'static str {
+    match cmd {
+        "/clear" => "clear screen",
+        "/help" => "show shortcuts",
+        "/reconnect" => "reattach PTY",
+        "/reset" => "reset terminal",
+        "/status" => "session status",
+        _ => "",
+    }
+}
+
+/// Mouse button kinds encoded into VT100 (`?1000` / `?1006` SGR) mouse reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+/// Mouse press/release transitions encoded into VT100 mouse reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMouseAction {
+    Press,
+    Release,
+}
+
+/// Fail-closed OSC-8 hyperlink URI validator.
+///
+/// Permits only `http://`, `https://`, and `file://` URIs with safe RFC 3986 characters
+/// (zero control characters, whitespace, quotes, backticks, or shell metacharacters).
+#[must_use]
+pub fn validate_hyperlink_uri(uri: &str) -> Option<String> {
+    if uri.is_empty() || uri.len() > MAX_OSC_PAYLOAD_LEN {
+        return None;
+    }
+    if uri.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '`' | '<' | '>' | '"' | '\\' | '{' | '}' | '|' | '^')
+    }) {
+        return None;
+    }
+    let lower = uri.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(uri.to_owned());
+    }
+    if let Some(rest) = lower.strip_prefix("file://") {
+        // Must contain a leading path separator after the (possibly empty) hostname and no NUL escape.
+        if !rest.contains('/') || rest.contains("%00") {
+            return None;
+        }
+        return Some(uri.to_owned());
+    }
+    None
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            i += 1;
+            bytes[i - 1]
+        };
+        if b < 0x20 || b == 0x7f {
+            return None;
+        }
+        out.push(b);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses an OSC-7 `file://host/path` working-directory URI into a decoded local path.
+#[must_use]
+pub fn parse_osc7_cwd(uri: &str) -> Option<String> {
+    if uri.len() < 8 || !uri.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = uri.get(7..)?;
+    let slash_idx = after_scheme.find('/')?;
+    let raw_path = after_scheme.get(slash_idx..)?;
+    percent_decode_path(raw_path)
+}
+
+/// Returns the terminal grid column width (`0`, `1`, or `2`) for a Unicode scalar value
+/// without requiring external crate dependencies.
+#[must_use]
+pub const fn char_display_width(ch: char) -> u16 {
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x000E_0100..=0x000E_01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x0001_F004
+            | 0x0001_F0CF
+            | 0x0001_F18E
+            | 0x0001_F191..=0x0001_F19A
+            | 0x0001_F200..=0x0001_F2FF
+            | 0x0001_F300..=0x0001_F64F
+            | 0x0001_F680..=0x0001_F6FF
+            | 0x0001_F900..=0x0001_F9FF
+            | 0x0001_FA70..=0x0001_FAFF
+            | 0x0002_0000..=0x0002_FFFD
+            | 0x0003_0000..=0x0003_FFFD
+    ) {
+        return 2;
+    }
+    1
+}
 
 fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() {
@@ -146,7 +345,11 @@ pub struct TerminalCell {
     pub fg: Option<TerminalColor>,
     pub bg: Option<TerminalColor>,
     pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
     pub inverse: bool,
+    pub wide_continuation: bool,
+    pub hyperlink_id: Option<NonZeroU32>,
 }
 
 impl Default for TerminalCell {
@@ -156,7 +359,11 @@ impl Default for TerminalCell {
             fg: None,
             bg: None,
             bold: false,
+            italic: false,
+            underline: false,
             inverse: false,
+            wide_continuation: false,
+            hyperlink_id: None,
         }
     }
 }
@@ -234,10 +441,15 @@ struct AlternateBufferSnapshot {
     cursor_row: u16,
     cursor_col: u16,
     saved_cursor: (u16, u16),
+    scroll_top: u16,
+    scroll_bottom: u16,
     active_fg: Option<TerminalColor>,
     active_bg: Option<TerminalColor>,
     active_bold: bool,
+    active_italic: bool,
+    active_underline: bool,
     active_inverse: bool,
+    active_hyperlink: Option<NonZeroU32>,
     scroll_offset: usize,
 }
 
@@ -281,15 +493,24 @@ pub struct Vt100Screen {
     cursor_row: u16,
     cursor_col: u16,
     saved_cursor: (u16, u16),
+    scroll_top: u16,
+    scroll_bottom: u16,
     active_fg: Option<TerminalColor>,
     active_bg: Option<TerminalColor>,
     active_bold: bool,
+    active_italic: bool,
+    active_underline: bool,
     active_inverse: bool,
+    active_hyperlink: Option<NonZeroU32>,
+    hyperlinks: Vec<String>,
     alt_saved: Option<AlternateBufferSnapshot>,
     cursor_visible: bool,
     bracketed_paste: bool,
+    mouse_x10: bool,
+    mouse_sgr: bool,
     selection: Option<TerminalSelection>,
     title: Option<String>,
+    cwd: Option<String>,
     bell_count: u64,
     parser: ParserState,
     utf8_pending: Vec<u8>,
@@ -310,15 +531,24 @@ impl Vt100Screen {
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
+            scroll_top: 0,
+            scroll_bottom: 23,
             active_fg: None,
             active_bg: None,
             active_bold: false,
+            active_italic: false,
+            active_underline: false,
             active_inverse: false,
+            active_hyperlink: None,
+            hyperlinks: Vec::new(),
             alt_saved: None,
             cursor_visible: true,
             bracketed_paste: false,
+            mouse_x10: false,
+            mouse_sgr: false,
             selection: None,
             title: None,
+            cwd: None,
             bell_count: 0,
             parser: ParserState::Ground,
             utf8_pending: Vec::new(),
@@ -341,15 +571,24 @@ impl Vt100Screen {
             cursor_row: 0,
             cursor_col: 0,
             saved_cursor: (0, 0),
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1),
             active_fg: None,
             active_bg: None,
             active_bold: false,
+            active_italic: false,
+            active_underline: false,
             active_inverse: false,
+            active_hyperlink: None,
+            hyperlinks: Vec::new(),
             alt_saved: None,
             cursor_visible: true,
             bracketed_paste: false,
+            mouse_x10: false,
+            mouse_sgr: false,
             selection: None,
             title: None,
+            cwd: None,
             bell_count: 0,
             parser: ParserState::Ground,
             utf8_pending: Vec::new(),
@@ -376,6 +615,40 @@ impl Vt100Screen {
         self.title.as_deref()
     }
 
+    /// Current working directory reported via `OSC 7;file://host/path`.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    /// Resolves an interned OSC-8 hyperlink ID to its validated URI.
+    #[must_use]
+    pub fn hyperlink_uri(&self, id: NonZeroU32) -> Option<&str> {
+        let idx = usize::try_from(id.get().checked_sub(1)?).ok()?;
+        self.hyperlinks.get(idx).map(String::as_str)
+    }
+
+    /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
+    #[must_use]
+    pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<&str> {
+        let id = self
+            .cells
+            .get(usize::from(row))?
+            .get(usize::from(col))?
+            .hyperlink_id?;
+        self.hyperlink_uri(id)
+    }
+
+    /// Returns the validated OSC-8 hyperlink URI attached to visible viewport cell `(vis_row, col)`.
+    #[must_use]
+    pub fn viewport_cell_hyperlink(&self, vis_row: usize, col: u16) -> Option<&str> {
+        let id = self
+            .viewport_row(vis_row)?
+            .get(usize::from(col))?
+            .hyperlink_id?;
+        self.hyperlink_uri(id)
+    }
+
     #[must_use]
     pub const fn bell_count(&self) -> u64 {
         self.bell_count
@@ -397,6 +670,81 @@ impl Vt100Screen {
     #[must_use]
     pub const fn bracketed_paste(&self) -> bool {
         self.bracketed_paste
+    }
+
+    /// Returns `true` when X10/VT200 mouse reporting (`?1000h`) is enabled.
+    #[must_use]
+    pub const fn mouse_x10(&self) -> bool {
+        self.mouse_x10
+    }
+
+    /// Returns `true` when SGR extended mouse coordinate encoding (`?1006h`) is enabled.
+    #[must_use]
+    pub const fn mouse_sgr(&self) -> bool {
+        self.mouse_sgr
+    }
+
+    /// Returns `true` when the active TUI application has requested mouse reporting (`?1000h`).
+    #[must_use]
+    pub const fn mouse_reporting_enabled(&self) -> bool {
+        self.mouse_x10
+    }
+
+    /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
+    #[must_use]
+    pub const fn scroll_region(&self) -> (u16, u16) {
+        (self.scroll_top, self.scroll_bottom)
+    }
+
+    /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when `?1000h` is active.
+    ///
+    /// Emits SGR (`\x1b[<btn;col;rowM/m`) when `?1006h` is also active, or legacy X10/VT200
+    /// (`\x1b[M<cb><cx><cy>`) otherwise. Returns `None` when mouse reporting is disabled.
+    #[must_use]
+    pub fn encode_mouse_event(
+        &self,
+        button: TerminalMouseButton,
+        action: TerminalMouseAction,
+        col_0: u16,
+        row_0: u16,
+    ) -> Option<Vec<u8>> {
+        if !self.mouse_x10 {
+            return None;
+        }
+        let col_1 = col_0.min(self.cols.saturating_sub(1)).saturating_add(1);
+        let row_1 = row_0.min(self.rows.saturating_sub(1)).saturating_add(1);
+        let btn_code: u8 = match button {
+            TerminalMouseButton::Left => 0,
+            TerminalMouseButton::Middle => 1,
+            TerminalMouseButton::Right => 2,
+            TerminalMouseButton::WheelUp => 64,
+            TerminalMouseButton::WheelDown => 65,
+        };
+        if self.mouse_sgr {
+            let suffix = match (button, action) {
+                (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => 'M',
+                (_, TerminalMouseAction::Press) => 'M',
+                (_, TerminalMouseAction::Release) => 'm',
+            };
+            Some(format!("\x1b[<{btn_code};{col_1};{row_1}{suffix}").into_bytes())
+        } else {
+            if col_1 > 223 || row_1 > 223 {
+                return None;
+            }
+            let cb = match (button, action) {
+                (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => btn_code,
+                (_, TerminalMouseAction::Press) => btn_code,
+                (_, TerminalMouseAction::Release) => 3,
+            };
+            Some(vec![
+                0x1b,
+                b'[',
+                b'M',
+                cb.saturating_add(32),
+                (col_1 as u8).saturating_add(32),
+                (row_1 as u8).saturating_add(32),
+            ])
+        }
     }
 
     /// Returns the active viewport cell selection, if any.
@@ -491,7 +839,11 @@ impl Vt100Screen {
                         String::new()
                     } else {
                         let end_excl = (c1 + 1).min(row.len());
-                        let raw: String = row[c0..end_excl].iter().map(|c| c.ch).collect();
+                        let raw: String = row[c0..end_excl]
+                            .iter()
+                            .filter(|c| !c.wide_continuation)
+                            .map(|c| c.ch)
+                            .collect();
                         raw.trim_end().to_owned()
                     }
                 });
@@ -574,7 +926,11 @@ impl Vt100Screen {
     #[must_use]
     pub fn line_text(&self, row: u16) -> Option<String> {
         let cells = self.cells.get(usize::from(row))?;
-        let raw: String = cells.iter().map(|c| c.ch).collect();
+        let raw: String = cells
+            .iter()
+            .filter(|c| !c.wide_continuation)
+            .map(|c| c.ch)
+            .collect();
         Some(raw.trim_end().to_owned())
     }
 
@@ -585,14 +941,22 @@ impl Vt100Screen {
             .iter()
             .enumerate()
             .map(|(row_idx, row)| {
-                let raw: String = row.iter().map(|c| c.ch).collect();
+                let raw: String = row
+                    .iter()
+                    .filter(|c| !c.wide_continuation)
+                    .map(|c| c.ch)
+                    .collect();
                 if row_idx == usize::from(self.cursor_row) {
                     let trimmed = raw.trim_end();
                     let min_len = usize::from(self.cursor_col).min(row.len());
                     if trimmed.chars().count() >= min_len {
                         trimmed.to_owned()
                     } else {
-                        row.iter().take(min_len).map(|c| c.ch).collect()
+                        row.iter()
+                            .take(min_len)
+                            .filter(|c| !c.wide_continuation)
+                            .map(|c| c.ch)
+                            .collect()
                     }
                 } else {
                     raw.trim_end().to_owned()
@@ -609,6 +973,8 @@ impl Vt100Screen {
         self.cells = resize_cell_grid(&self.cells, cols, rows);
         self.cols = cols;
         self.rows = rows;
+        self.scroll_top = 0;
+        self.scroll_bottom = rows.saturating_sub(1);
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         self.saved_cursor = (
@@ -701,6 +1067,7 @@ impl Vt100Screen {
                     self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
                     self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
                 }
+                'M' => self.reverse_index(),
                 _ => {}
             },
             ParserState::Csi {
@@ -738,7 +1105,7 @@ impl Vt100Screen {
                         overflowed,
                     };
                 } else {
-                    if buf.len() < 512 {
+                    if buf.len() < MAX_OSC_PAYLOAD_LEN {
                         buf.push(ch);
                     } else {
                         overflowed = true;
@@ -753,20 +1120,97 @@ impl Vt100Screen {
         }
     }
 
+    fn clear_broken_wide_pair(&mut self, r: usize, c: usize) {
+        let Some(row) = self.cells.get_mut(r) else {
+            return;
+        };
+        if let Some(cell) = row.get(c) {
+            if cell.wide_continuation && c > 0 {
+                if let Some(lead) = row.get_mut(c - 1) {
+                    *lead = TerminalCell::default();
+                }
+            }
+        }
+        if let Some(next) = row.get_mut(c + 1) {
+            if next.wide_continuation {
+                *next = TerminalCell::default();
+            }
+        }
+    }
+
     fn put_char(&mut self, ch: char) {
+        let width = char_display_width(ch);
+        if width == 0 {
+            return;
+        }
+        if width == 2 && self.cols >= 2 {
+            if self.cursor_col >= self.cols {
+                self.cursor_col = 0;
+                self.line_feed();
+            } else if self.cursor_col + 1 >= self.cols {
+                let r = usize::from(self.cursor_row);
+                let c = usize::from(self.cursor_col);
+                self.clear_broken_wide_pair(r, c);
+                if let Some(cell) = self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
+                    *cell = TerminalCell::default();
+                }
+                self.cursor_col = 0;
+                self.line_feed();
+            }
+            let r = usize::from(self.cursor_row);
+            let c = usize::from(self.cursor_col);
+            self.clear_broken_wide_pair(r, c);
+            self.clear_broken_wide_pair(r, c + 1);
+            if let Some(row) = self.cells.get_mut(r) {
+                if let Some(lead) = row.get_mut(c) {
+                    *lead = TerminalCell {
+                        ch,
+                        fg: self.active_fg,
+                        bg: self.active_bg,
+                        bold: self.active_bold,
+                        italic: self.active_italic,
+                        underline: self.active_underline,
+                        inverse: self.active_inverse,
+                        wide_continuation: false,
+                        hyperlink_id: self.active_hyperlink,
+                    };
+                }
+                if let Some(cont) = row.get_mut(c + 1) {
+                    *cont = TerminalCell {
+                        ch: ' ',
+                        fg: self.active_fg,
+                        bg: self.active_bg,
+                        bold: self.active_bold,
+                        italic: self.active_italic,
+                        underline: self.active_underline,
+                        inverse: self.active_inverse,
+                        wide_continuation: true,
+                        hyperlink_id: self.active_hyperlink,
+                    };
+                }
+            }
+            self.cursor_col = self.cursor_col.saturating_add(2);
+            return;
+        }
+
         if self.cursor_col >= self.cols {
             self.cursor_col = 0;
             self.line_feed();
         }
         let r = usize::from(self.cursor_row);
         let c = usize::from(self.cursor_col);
+        self.clear_broken_wide_pair(r, c);
         if let Some(cell) = self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
             *cell = TerminalCell {
                 ch,
                 fg: self.active_fg,
                 bg: self.active_bg,
                 bold: self.active_bold,
+                italic: self.active_italic,
+                underline: self.active_underline,
                 inverse: self.active_inverse,
+                wide_continuation: false,
+                hyperlink_id: self.active_hyperlink,
             };
         }
         self.cursor_col = self.cursor_col.saturating_add(1);
@@ -798,20 +1242,30 @@ impl Vt100Screen {
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
             saved_cursor: self.saved_cursor,
+            scroll_top: self.scroll_top,
+            scroll_bottom: self.scroll_bottom,
             active_fg: self.active_fg,
             active_bg: self.active_bg,
             active_bold: self.active_bold,
+            active_italic: self.active_italic,
+            active_underline: self.active_underline,
             active_inverse: self.active_inverse,
+            active_hyperlink: self.active_hyperlink,
             scroll_offset: self.scroll_offset,
         });
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.saved_cursor = (0, 0);
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
         self.scroll_offset = 0;
         self.active_fg = None;
         self.active_bg = None;
         self.active_bold = false;
+        self.active_italic = false;
+        self.active_underline = false;
         self.active_inverse = false;
+        self.active_hyperlink = None;
     }
 
     fn leave_alternate_screen(&mut self) {
@@ -826,10 +1280,23 @@ impl Vt100Screen {
             snapshot.saved_cursor.0.min(self.rows.saturating_sub(1)),
             snapshot.saved_cursor.1.min(self.cols.saturating_sub(1)),
         );
+        let max_row = self.rows.saturating_sub(1);
+        let top = snapshot.scroll_top.min(max_row);
+        let bot = snapshot.scroll_bottom.min(max_row);
+        if top < bot {
+            self.scroll_top = top;
+            self.scroll_bottom = bot;
+        } else {
+            self.scroll_top = 0;
+            self.scroll_bottom = max_row;
+        }
         self.active_fg = snapshot.active_fg;
         self.active_bg = snapshot.active_bg;
         self.active_bold = snapshot.active_bold;
+        self.active_italic = snapshot.active_italic;
+        self.active_underline = snapshot.active_underline;
         self.active_inverse = snapshot.active_inverse;
+        self.active_hyperlink = snapshot.active_hyperlink;
         self.scroll_offset = snapshot.scroll_offset.min(self.scrollback_cells.len());
     }
 
@@ -847,59 +1314,120 @@ impl Vt100Screen {
                         self.leave_alternate_screen();
                     }
                 }
+                1000 => self.mouse_x10 = enable,
+                1006 => self.mouse_sgr = enable,
                 2004 => self.bracketed_paste = enable,
                 _ => {}
             }
         }
     }
 
-    fn line_feed(&mut self) {
-        if self.cursor_row + 1 < self.rows {
-            self.cursor_row += 1;
-        } else if self.in_alternate_screen() {
-            // Alternate screen suppresses primary scrollback eviction.
-            let _ = self.cells.remove(0);
+    fn push_evicted_to_scrollback(&mut self, mut evicted: Vec<TerminalCell>) {
+        let raw_text: String = evicted
+            .iter()
+            .filter(|c| !c.wide_continuation)
+            .map(|c| c.ch)
+            .collect();
+        let text = raw_text.trim_end().to_owned();
+        let trimmed_len = evicted
+            .iter()
+            .rposition(|c| *c != TerminalCell::default())
+            .map_or(0, |idx| idx + 1);
+        evicted.truncate(trimmed_len);
+        let line_bytes = text.len()
+            + evicted
+                .len()
+                .saturating_mul(std::mem::size_of::<TerminalCell>());
+        self.scrollback.push_back(text);
+        self.scrollback_cells.push_back(evicted);
+        self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
+        while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES
+            || (self.scrollback_bytes > MAX_VIEWER_SCROLLBACK_BYTES && self.scrollback.len() > 1)
+        {
+            let dropped_text = self.scrollback.pop_front();
+            let dropped_cells = self.scrollback_cells.pop_front();
+            let dropped_bytes = dropped_text.map_or(0, |s| s.len())
+                + dropped_cells.map_or(0, |v| {
+                    v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
+                });
+            self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
             self.shift_selection_on_top_evict();
-            self.cells
-                .push(vec![TerminalCell::default(); usize::from(self.cols)]);
-        } else {
-            let mut evicted = self.cells.remove(0);
-            let raw_text: String = evicted.iter().map(|c| c.ch).collect();
-            let text = raw_text.trim_end().to_owned();
-            let trimmed_len = evicted
-                .iter()
-                .rposition(|c| *c != TerminalCell::default())
-                .map_or(0, |idx| idx + 1);
-            evicted.truncate(trimmed_len);
-            let line_bytes = text.len()
-                + evicted
-                    .len()
-                    .saturating_mul(std::mem::size_of::<TerminalCell>());
-            self.scrollback.push_back(text);
-            self.scrollback_cells.push_back(evicted);
-            self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
-            while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES
-                || (self.scrollback_bytes > MAX_VIEWER_SCROLLBACK_BYTES
-                    && self.scrollback.len() > 1)
-            {
-                let dropped_text = self.scrollback.pop_front();
-                let dropped_cells = self.scrollback_cells.pop_front();
-                let dropped_bytes = dropped_text.map_or(0, |s| s.len())
-                    + dropped_cells.map_or(0, |v| {
-                        v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
-                    });
-                self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
-                self.shift_selection_on_top_evict();
-            }
-            if self.scroll_offset > 0 {
-                self.scroll_offset = self
-                    .scroll_offset
-                    .saturating_add(1)
-                    .min(self.scrollback_cells.len());
-            }
-            self.cells
-                .push(vec![TerminalCell::default(); usize::from(self.cols)]);
         }
+        if self.scroll_offset > 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(1)
+                .min(self.scrollback_cells.len());
+        }
+    }
+
+    fn scroll_region_up(&mut self, top: u16, bottom: u16, count: usize, push_scrollback: bool) {
+        let max_row = self.rows.saturating_sub(1);
+        let t = usize::from(top.min(max_row));
+        let b = usize::from(bottom.min(max_row));
+        if t > b || count == 0 || self.cells.is_empty() {
+            return;
+        }
+        let region_h = b - t + 1;
+        let steps = count.min(region_h);
+        let full_screen = t == 0 && b == usize::from(max_row);
+        let cols = usize::from(self.cols);
+        for _ in 0..steps {
+            let evicted = self.cells.remove(t);
+            if full_screen {
+                if self.in_alternate_screen() || !push_scrollback {
+                    self.shift_selection_on_top_evict();
+                } else {
+                    self.push_evicted_to_scrollback(evicted);
+                }
+            }
+            self.cells.insert(b, vec![TerminalCell::default(); cols]);
+        }
+    }
+
+    fn scroll_region_down(&mut self, top: u16, bottom: u16, count: usize) {
+        let max_row = self.rows.saturating_sub(1);
+        let t = usize::from(top.min(max_row));
+        let b = usize::from(bottom.min(max_row));
+        if t > b || count == 0 || self.cells.is_empty() {
+            return;
+        }
+        let region_h = b - t + 1;
+        let steps = count.min(region_h);
+        let cols = usize::from(self.cols);
+        for _ in 0..steps {
+            let _ = self.cells.remove(b);
+            self.cells.insert(t, vec![TerminalCell::default(); cols]);
+        }
+    }
+
+    fn line_feed(&mut self) {
+        if self.cursor_row == self.scroll_bottom {
+            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1, true);
+        } else if self.cursor_row + 1 < self.rows {
+            self.cursor_row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        if self.cursor_row == self.scroll_top {
+            self.scroll_region_down(self.scroll_top, self.scroll_bottom, 1);
+        } else {
+            self.cursor_row = self.cursor_row.saturating_sub(1);
+        }
+    }
+
+    fn intern_hyperlink(&mut self, uri: String) -> Option<NonZeroU32> {
+        if let Some(pos) = self.hyperlinks.iter().position(|existing| existing == &uri) {
+            return u32::try_from(pos + 1).ok().and_then(NonZeroU32::new);
+        }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            return None;
+        }
+        self.hyperlinks.push(uri);
+        u32::try_from(self.hyperlinks.len())
+            .ok()
+            .and_then(NonZeroU32::new)
     }
 
     fn execute_osc(&mut self, payload: &str) {
@@ -908,6 +1436,21 @@ impl Vt100Screen {
             .or_else(|| payload.strip_prefix("2;"))
         {
             self.title = Some(rest.to_owned());
+        } else if let Some(rest) = payload.strip_prefix("7;") {
+            if let Some(path) = parse_osc7_cwd(rest) {
+                self.cwd = Some(path);
+            }
+        } else if let Some(rest) = payload.strip_prefix("8;") {
+            if let Some((_params, uri)) = rest.split_once(';') {
+                if uri.is_empty() {
+                    self.active_hyperlink = None;
+                } else if let Some(validated) = validate_hyperlink_uri(uri) {
+                    self.active_hyperlink = self.intern_hyperlink(validated);
+                } else {
+                    // Fail closed on disallowed schemes or unsafe characters.
+                    self.active_hyperlink = None;
+                }
+            }
         }
     }
 
@@ -1006,6 +1549,61 @@ impl Vt100Screen {
                     }
                 }
             }
+            'r' => {
+                // DECSTBM: 1-based inclusive top/bottom margins; empty params reset to full screen.
+                let top_1 = if p0 == 0 { 1 } else { p0 };
+                let bot_1 = if p1 == 0 { self.rows } else { p1 };
+                let max_row = self.rows.saturating_sub(1);
+                let top = top_1.saturating_sub(1).min(max_row);
+                let bot = bot_1.saturating_sub(1).min(max_row);
+                if top < bot {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bot;
+                } else if p0 == 0 && p1 == 0 {
+                    self.scroll_top = 0;
+                    self.scroll_bottom = max_row;
+                }
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            'S' => {
+                // SU: Scroll Up inside active scroll region.
+                self.scroll_region_up(
+                    self.scroll_top,
+                    self.scroll_bottom,
+                    usize::from(p0.max(1)),
+                    false,
+                );
+            }
+            'T' => {
+                // SD: Scroll Down inside active scroll region.
+                self.scroll_region_down(
+                    self.scroll_top,
+                    self.scroll_bottom,
+                    usize::from(p0.max(1)),
+                );
+            }
+            'L' => {
+                // IL: Insert Lines at cursor row inside active scroll region.
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    self.scroll_region_down(
+                        self.cursor_row,
+                        self.scroll_bottom,
+                        usize::from(p0.max(1)),
+                    );
+                }
+            }
+            'M' => {
+                // DL: Delete Lines at cursor row inside active scroll region.
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    self.scroll_region_up(
+                        self.cursor_row,
+                        self.scroll_bottom,
+                        usize::from(p0.max(1)),
+                        false,
+                    );
+                }
+            }
             's' => self.saved_cursor = (self.cursor_row, self.cursor_col),
             'u' => {
                 self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
@@ -1023,11 +1621,17 @@ impl Vt100Screen {
                             self.active_fg = None;
                             self.active_bg = None;
                             self.active_bold = false;
+                            self.active_italic = false;
+                            self.active_underline = false;
                             self.active_inverse = false;
                         }
                         1 => self.active_bold = true,
+                        3 => self.active_italic = true,
+                        4 => self.active_underline = true,
                         7 => self.active_inverse = true,
                         22 => self.active_bold = false,
+                        23 => self.active_italic = false,
+                        24 => self.active_underline = false,
                         27 => self.active_inverse = false,
                         30..=37 => {
                             self.active_fg = Some(TerminalColor::Indexed((code - 30) as u8));
@@ -1107,6 +1711,8 @@ pub struct PtyStreamTerminal {
     composer_history: Vec<String>,
     composer_history_idx: Option<usize>,
     composer_stashed_draft: Option<String>,
+    composer_slash_selected: usize,
+    composer_slash_dismissed: bool,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
     show_agent_gauges: bool,
@@ -1135,6 +1741,8 @@ impl PtyStreamTerminal {
             composer_history: Vec::new(),
             composer_history_idx: None,
             composer_stashed_draft: None,
+            composer_slash_selected: 0,
+            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1161,6 +1769,8 @@ impl PtyStreamTerminal {
             composer_history: Vec::new(),
             composer_history_idx: None,
             composer_stashed_draft: None,
+            composer_slash_selected: 0,
+            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1183,6 +1793,8 @@ impl PtyStreamTerminal {
             composer_history: Vec::new(),
             composer_history_idx: None,
             composer_stashed_draft: None,
+            composer_slash_selected: 0,
+            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1207,6 +1819,8 @@ impl PtyStreamTerminal {
             composer_history: Vec::new(),
             composer_history_idx: None,
             composer_stashed_draft: None,
+            composer_slash_selected: 0,
+            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1479,6 +2093,64 @@ impl PtyStreamTerminal {
             .collect()
     }
 
+    /// Returns `true` when the `/slash` autocomplete popup should be rendered above the composer.
+    #[must_use]
+    pub fn composer_slash_popup_visible(&self) -> bool {
+        self.composer_focused
+            && !self.composer_slash_dismissed
+            && !self.composer_slash_hints().is_empty()
+    }
+
+    /// Currently highlighted index inside [`Self::composer_slash_hints`].
+    #[must_use]
+    pub fn composer_slash_selected(&self) -> usize {
+        let hints = self.composer_slash_hints();
+        if hints.is_empty() {
+            0
+        } else {
+            self.composer_slash_selected.min(hints.len() - 1)
+        }
+    }
+
+    /// Steps the highlighted `/slash` popup candidate by `delta` (`-1` up, `+1` down).
+    pub fn composer_slash_step(&mut self, delta: isize) -> bool {
+        let hints = self.composer_slash_hints();
+        if !self.composer_slash_popup_visible() || hints.is_empty() {
+            return false;
+        }
+        let len = hints.len() as isize;
+        let cur = self.composer_slash_selected.min(hints.len() - 1) as isize;
+        self.composer_slash_selected = (cur + delta).rem_euclid(len) as usize;
+        true
+    }
+
+    /// Dismisses the `/slash` popup until the next composer text edit.
+    pub fn dismiss_composer_slash_popup(&mut self) -> bool {
+        if self.composer_slash_popup_visible() {
+            self.composer_slash_dismissed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Completes the selected (or explicit `index`) `/slash` hint into the composer buffer.
+    pub fn composer_apply_slash_hint(&mut self, index: Option<usize>) -> Option<&'static str> {
+        let hints = self.composer_slash_hints();
+        if hints.is_empty() {
+            return None;
+        }
+        let idx = index
+            .unwrap_or(self.composer_slash_selected)
+            .min(hints.len() - 1);
+        let cmd = *hints.get(idx)?;
+        self.composer.set_text(cmd);
+        self.composer_clear_history_nav();
+        self.composer_slash_selected = 0;
+        self.composer_slash_dismissed = true;
+        Some(cmd)
+    }
+
     pub fn push_composer_text(&mut self, text: &str) {
         if text.is_empty() && !self.composer.has_selection() {
             return;
@@ -1499,6 +2171,8 @@ impl PtyStreamTerminal {
     fn composer_clear_history_nav(&mut self) {
         self.composer_history_idx = None;
         self.composer_stashed_draft = None;
+        self.composer_slash_selected = 0;
+        self.composer_slash_dismissed = false;
     }
 
     #[must_use]
@@ -1580,10 +2254,10 @@ impl PtyStreamTerminal {
         self.screen.selected_text()
     }
 
-    /// Maps a logical viewport point inside `pane` to `(abs_row, col)` using the exact
-    /// grid geometry of [`append_vt100_grid`].
+    /// Maps a logical viewport point inside `pane` to 0-based visible `(row, col)` grid coordinates
+    /// using the exact cell geometry of [`append_vt100_grid`].
     #[must_use]
-    pub fn viewport_point_to_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
+    pub fn viewport_point_to_grid_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(u16, u16)> {
         if !pt.0.is_finite() || !pt.1.is_finite() {
             return None;
         }
@@ -1615,15 +2289,39 @@ impl PtyStreamTerminal {
         let vis_row = if pt.1 <= grid_y {
             0
         } else {
-            (((pt.1 - grid_y) / TERM_LINE_HEIGHT).floor() as usize).min(vis_rows - 1)
+            (((pt.1 - grid_y) / TERM_LINE_HEIGHT).floor() as usize).min(vis_rows - 1) as u16
         };
         let col = if pt.0 <= grid_x {
             0
         } else {
             (((pt.0 - grid_x) / TERM_CELL_WIDTH).floor() as usize).min(vis_cols - 1) as u16
         };
-        let abs_row = self.screen.visible_row_to_abs(vis_row)?;
+        Some((vis_row, col))
+    }
+
+    /// Maps a logical viewport point inside `pane` to `(abs_row, col)` using the exact
+    /// grid geometry of [`append_vt100_grid`].
+    #[must_use]
+    pub fn viewport_point_to_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
+        let (vis_row, col) = self.viewport_point_to_grid_cell(pane, pt)?;
+        let abs_row = self.screen.visible_row_to_abs(usize::from(vis_row))?;
         Some((abs_row, col))
+    }
+
+    /// Encodes a pointer or scroll event over `pane` into VT100 mouse bytes when `?1000h` is active.
+    #[must_use]
+    pub fn encode_viewport_mouse(
+        &self,
+        pane: Rect,
+        pt: (f64, f64),
+        button: TerminalMouseButton,
+        action: TerminalMouseAction,
+    ) -> Option<Vec<u8>> {
+        if !self.screen.mouse_reporting_enabled() {
+            return None;
+        }
+        let (vis_row, col) = self.viewport_point_to_grid_cell(pane, pt)?;
+        self.screen.encode_mouse_event(button, action, col, vis_row)
     }
 
     /// Writes interactive user keystrokes directly to the attached non-blocking `stream.open` `socketpair`.
@@ -1890,6 +2588,7 @@ impl PtyStreamTerminal {
                     viewport_focused,
                     theme,
                     scene,
+                    hit_rects,
                 );
             }
 
@@ -2228,6 +2927,20 @@ struct ResolvedCellStyle {
     fg: ColorRgba,
     bg: Option<ColorRgba>,
     bold: bool,
+    italic: bool,
+    underline: bool,
+    hyperlink_id: Option<NonZeroU32>,
+}
+
+fn blend_rgba(base: ColorRgba, tint: ColorRgba, weight: f64) -> ColorRgba {
+    let w = weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    ColorRgba::rgba(
+        (f64::from(base.r) * inv + f64::from(tint.r) * w).round() as u8,
+        (f64::from(base.g) * inv + f64::from(tint.g) * w).round() as u8,
+        (f64::from(base.b) * inv + f64::from(tint.b) * w).round() as u8,
+        base.a,
+    )
 }
 
 fn effective_cell_style(
@@ -2241,21 +2954,39 @@ fn effective_cell_style(
             fg: contrast_on(t.accent),
             bg: None,
             bold: cell.bold,
+            italic: cell.italic,
+            underline: cell.underline,
+            hyperlink_id: cell.hyperlink_id,
         };
     }
-    let base_fg = cell.fg.map_or(t.text, |c| resolve_terminal_color(c, theme));
+    let default_fg = if cell.hyperlink_id.is_some() {
+        t.accent
+    } else if cell.italic {
+        blend_rgba(t.text, t.accent_2, 0.32)
+    } else {
+        t.text
+    };
+    let base_fg = cell
+        .fg
+        .map_or(default_fg, |c| resolve_terminal_color(c, theme));
     let base_bg = cell.bg.map(|c| resolve_terminal_color(c, theme));
     if cell.inverse {
         ResolvedCellStyle {
             fg: base_bg.unwrap_or(t.term_bg),
             bg: Some(base_fg),
             bold: cell.bold,
+            italic: cell.italic,
+            underline: cell.underline,
+            hyperlink_id: cell.hyperlink_id,
         }
     } else {
         ResolvedCellStyle {
             fg: base_fg,
             bg: base_bg,
             bold: cell.bold,
+            italic: cell.italic,
+            underline: cell.underline,
+            hyperlink_id: cell.hyperlink_id,
         }
     }
 }
@@ -2304,6 +3035,7 @@ fn append_vt100_grid(
     viewport_focused: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
 ) {
     let Rect {
         x: inner_x,
@@ -2334,7 +3066,14 @@ fn append_vt100_grid(
         && (0..row_count).all(|idx| {
             screen.viewport_row(idx).is_none_or(|row| {
                 row.iter().all(|c| {
-                    c.ch == ' ' && c.fg.is_none() && c.bg.is_none() && !c.bold && !c.inverse
+                    c.ch == ' '
+                        && c.fg.is_none()
+                        && c.bg.is_none()
+                        && !c.bold
+                        && !c.italic
+                        && !c.underline
+                        && !c.inverse
+                        && c.hyperlink_id.is_none()
                 })
             })
         });
@@ -2384,7 +3123,14 @@ fn append_vt100_grid(
         let cursor_col_idx = usize::from(cur_col);
         let last_non_trivial = row_cells
             .iter()
-            .rposition(|c| c.ch != ' ' || c.bg.is_some() || c.inverse)
+            .rposition(|c| {
+                c.ch != ' '
+                    || c.bg.is_some()
+                    || c.inverse
+                    || c.underline
+                    || c.wide_continuation
+                    || c.hyperlink_id.is_some()
+            })
             .map_or(0, |idx| idx + 1);
 
         let mut col = 0usize;
@@ -2396,27 +3142,50 @@ fn append_vt100_grid(
             let first_cursor = viewport_focused && is_cursor_row && col == cursor_col_idx;
             let style = effective_cell_style(&row_cells[col], first_cursor, theme);
             let mut text = String::new();
-            text.push(row_cells[col].ch);
+            let mut fallback_quad_cols: Vec<(usize, char)> = Vec::new();
             let start_col = col;
-            col += 1;
+            let mut break_after_wide = false;
 
             while col < last_non_trivial {
-                let next_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
-                if next_x >= grid_right {
+                let cell_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
+                if cell_x >= grid_right {
                     break;
                 }
-                let next_cursor = viewport_focused && is_cursor_row && col == cursor_col_idx;
-                let next_style = effective_cell_style(&row_cells[col], next_cursor, theme);
-                if next_style != style {
+                let is_cur = viewport_focused && is_cursor_row && col == cursor_col_idx;
+                let cell = &row_cells[col];
+                if col > start_col && effective_cell_style(cell, is_cur, theme) != style {
                     break;
                 }
-                text.push(row_cells[col].ch);
+                if cell.wide_continuation {
+                    col += 1;
+                    if break_after_wide {
+                        break;
+                    }
+                    continue;
+                }
+                if break_after_wide {
+                    break;
+                }
+                match classify_glyph_fallback(cell.ch) {
+                    GlyphFallback::RenderedQuads => {
+                        fallback_quad_cols.push((col, cell.ch));
+                        text.push(' ');
+                    }
+                    GlyphFallback::Substitute(sub) => text.push(sub),
+                    GlyphFallback::Native => {
+                        text.push(cell.ch);
+                        if char_display_width(cell.ch) == 2 {
+                            break_after_wide = true;
+                        }
+                    }
+                }
                 col += 1;
             }
 
+            let raw_w = ((col - start_col) as f64) * TERM_CELL_WIDTH;
+            let clipped_w = raw_w.min((grid_right - run_x).max(0.0));
+
             if let Some(bg_color) = style.bg {
-                let raw_w = ((col - start_col) as f64) * TERM_CELL_WIDTH;
-                let clipped_w = raw_w.min(grid_right - run_x);
                 if clipped_w > 0.0 {
                     scene.push_quad(
                         SceneQuad::new(
@@ -2429,6 +3198,21 @@ fn append_vt100_grid(
                             bg_color,
                         )
                         .with_z_layer(Z_PANEL),
+                    );
+                }
+            }
+
+            for (fcol, fch) in fallback_quad_cols {
+                let fx = grid_x + (fcol as f64) * TERM_CELL_WIDTH;
+                let fw = TERM_CELL_WIDTH.min((grid_right - fx).max(0.0));
+                if fw > 0.0 {
+                    let _ = render_glyph_fallback(
+                        fch,
+                        Rect::new(fx, row_y, fw, TERM_LINE_HEIGHT),
+                        style.fg,
+                        &format!("term_glyph_{row_idx}_{fcol}"),
+                        Z_PANEL,
+                        scene,
                     );
                 }
             }
@@ -2447,6 +3231,44 @@ fn append_vt100_grid(
                     align: TextAlign::Left,
                     z_layer: Z_PANEL,
                 });
+            }
+
+            if (style.underline || style.hyperlink_id.is_some()) && clipped_w > 0.0 {
+                let ul_color = if style.hyperlink_id.is_some() {
+                    t.accent
+                } else {
+                    style.fg
+                };
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("term_ul_{row_idx}_{start_col}"),
+                        "decoration",
+                        run_x,
+                        row_y + TERM_LINE_HEIGHT - 3.0,
+                        clipped_w,
+                        1.0,
+                        ul_color,
+                    )
+                    .with_z_layer(Z_PANEL),
+                );
+            }
+
+            if let Some(link_id) = style.hyperlink_id {
+                if let Some(uri) = screen.hyperlink_uri(link_id) {
+                    if clipped_w > 0.0 {
+                        let mut extra = serde_json::Map::new();
+                        extra.insert("uri".into(), serde_json::Value::String(uri.to_owned()));
+                        hit_rects.push(LayoutRect {
+                            id: format!("term_link_{row_idx}_{start_col}"),
+                            x: run_x,
+                            y: row_y,
+                            width: clipped_w,
+                            height: TERM_LINE_HEIGHT,
+                            kind: Some("hyperlink".into()),
+                            extra,
+                        });
+                    }
+                }
             }
         }
 
@@ -2720,6 +3542,280 @@ fn append_composer(
                     t.accent,
                 )
                 .with_z_layer(Z_PANEL),
+            );
+        }
+    }
+
+    // `/slash` command autocomplete popup anchored directly above the composer textarea.
+    if term.composer_slash_popup_visible() {
+        let hints = term.composer_slash_hints();
+        if !hints.is_empty() {
+            let selected = term.composer_slash_selected();
+            let row_h = 22.0;
+            let pad = 4.0;
+            let popup_w = 248.0_f64.min(ta_w.max(120.0));
+            let popup_h = pad * 2.0 + (hints.len() as f64) * row_h;
+            let popup_x = ta_x;
+            let popup_y = (composer_rect.y - popup_h - 4.0).max(main_rect.y + 4.0);
+            scene.push_quad(
+                SceneQuad::new(
+                    "composer_slash_popup",
+                    "popover",
+                    popup_x,
+                    popup_y,
+                    popup_w,
+                    popup_h,
+                    t.panel,
+                )
+                .with_border(t.accent, 2.0)
+                .with_z_layer(Z_POPOVER),
+            );
+            for (idx, cmd) in hints.iter().enumerate() {
+                let ry = popup_y + pad + (idx as f64) * row_h;
+                let is_sel = idx == selected;
+                let mut row_quad = SceneQuad::new(
+                    format!("composer_slash_opt_{idx}"),
+                    "button",
+                    popup_x + pad,
+                    ry,
+                    (popup_w - pad * 2.0).max(20.0),
+                    row_h - 2.0,
+                    if is_sel { t.panel_2 } else { t.bg },
+                )
+                .with_z_layer(Z_POPOVER);
+                if is_sel {
+                    row_quad = row_quad.with_border(t.accent, 1.0);
+                }
+                hit_rects.push(row_quad.to_layout_rect());
+                scene.push_quad(row_quad);
+
+                let label_w = (popup_w - pad * 2.0 - 16.0).max(20.0);
+                scene.push_text(SceneText {
+                    id: format!("composer_slash_opt_{idx}_txt"),
+                    x: popup_x + pad + 8.0,
+                    y: ry + 2.0,
+                    width: label_w,
+                    height: row_h - 4.0,
+                    text: (*cmd).to_owned(),
+                    font_size: 11.0,
+                    bold: is_sel,
+                    color: if is_sel { t.accent } else { t.text },
+                    align: TextAlign::Left,
+                    z_layer: Z_POPOVER,
+                });
+                let desc = slash_command_hint_desc(cmd);
+                if !desc.is_empty() && popup_w >= 180.0 {
+                    scene.push_text(SceneText {
+                        id: format!("composer_slash_opt_{idx}_desc"),
+                        x: popup_x + pad + 8.0,
+                        y: ry + 2.0,
+                        width: label_w,
+                        height: row_h - 4.0,
+                        text: desc.to_owned(),
+                        font_size: 9.5,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Right,
+                        z_layer: Z_POPOVER,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Layout parameters for rendering a reusable [`TextEditor`] inside modals or side panels.
+#[derive(Debug, Clone, Copy)]
+pub struct TextEditorRenderSpec<'a> {
+    pub id_prefix: &'a str,
+    pub placeholder: &'a str,
+    pub rect: Rect,
+    pub font_size: f64,
+    pub line_height: f64,
+    pub cell_width: f64,
+    pub max_visible_lines: usize,
+    pub focused: bool,
+    pub z_layer: u8,
+}
+
+/// Computes `(start_row, end_row, max_cols)` for a [`TextEditor`] inside `text_w`.
+#[must_use]
+pub fn text_editor_visible_window(
+    editor: &TextEditor,
+    text_w: f64,
+    cell_width: f64,
+    max_visible_lines: usize,
+) -> (WrappedLayout, usize, usize, usize) {
+    let max_cols = ((text_w.max(0.0) / cell_width.max(1.0)).floor() as usize).max(1);
+    let max_lines = max_visible_lines.max(1);
+    let layout = editor.layout(max_cols);
+    let total = layout.line_count();
+    let (caret_row, _) = layout.byte_to_visual(editor.cursor());
+    let end_row = if total <= max_lines {
+        total
+    } else {
+        (caret_row + 1).max(max_lines).min(total)
+    };
+    let start_row = end_row.saturating_sub(max_lines);
+    (layout, start_row, end_row, max_cols)
+}
+
+/// Maps a logical viewport point inside `text_rect` to `(visual_row, visual_col, max_cols)`.
+#[must_use]
+pub fn text_editor_point_to_visual(
+    editor: &TextEditor,
+    text_rect: Rect,
+    line_height: f64,
+    cell_width: f64,
+    max_visible_lines: usize,
+    pt: (f64, f64),
+) -> (usize, usize, usize) {
+    let (layout, start_row, _end_row, max_cols) =
+        text_editor_visible_window(editor, text_rect.width, cell_width, max_visible_lines);
+    let rel_row = if pt.1 <= text_rect.y || line_height <= 0.0 {
+        0
+    } else {
+        ((pt.1 - text_rect.y) / line_height).floor() as usize
+    };
+    let vis_row = (start_row + rel_row).min(layout.line_count().saturating_sub(1));
+    let vis_col = if pt.0 <= text_rect.x || cell_width <= 0.0 {
+        0
+    } else {
+        ((pt.0 - text_rect.x) / cell_width).round() as usize
+    };
+    (vis_row, vis_col, max_cols)
+}
+
+/// Renders wrapped multi-line text, selection highlights, placeholder, and caret for any
+/// [`TextEditor`] (shared by Helper modal and Contextual Agent inputs).
+pub fn append_text_editor_visuals(
+    editor: &TextEditor,
+    spec: &TextEditorRenderSpec<'_>,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+) {
+    let t = &theme.tokens;
+    let text_x = spec.rect.x;
+    let text_y = spec.rect.y;
+    let text_w = spec.rect.width;
+    let text_bottom = spec.rect.bottom();
+    let text_right = spec.rect.right();
+    if text_w < 8.0 || spec.rect.height < 8.0 {
+        return;
+    }
+
+    if editor.is_empty() {
+        scene.push_text(SceneText {
+            id: spec.id_prefix.to_owned(),
+            x: text_x,
+            y: text_y,
+            width: text_w,
+            height: spec.line_height.min(spec.rect.height),
+            text: spec.placeholder.to_owned(),
+            font_size: spec.font_size,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: spec.z_layer,
+        });
+        if spec.focused {
+            let caret_h = (spec.line_height - 3.0).clamp(8.0, spec.rect.height);
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{}_caret", spec.id_prefix),
+                    "decoration",
+                    text_x,
+                    text_y + 1.5,
+                    2.0,
+                    caret_h,
+                    t.accent,
+                )
+                .with_z_layer(spec.z_layer),
+            );
+        }
+        return;
+    }
+
+    let (layout, start_row, end_row, _max_cols) =
+        text_editor_visible_window(editor, text_w, spec.cell_width, spec.max_visible_lines);
+
+    if let Some(sel_range) = editor.selection_range() {
+        let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 90);
+        for (vrow, start_col, end_col) in layout.selection_spans(sel_range) {
+            if vrow < start_row || vrow >= end_row || end_col <= start_col {
+                continue;
+            }
+            let vis_idx = vrow - start_row;
+            let sel_y = text_y + (vis_idx as f64) * spec.line_height + 1.0;
+            if sel_y + 6.0 > text_bottom {
+                break;
+            }
+            let sel_x = text_x + (start_col as f64) * spec.cell_width;
+            let sel_w = (((end_col - start_col) as f64) * spec.cell_width)
+                .min((text_right - sel_x).max(0.0));
+            let sel_h = (spec.line_height - 2.0).min((text_bottom - sel_y).max(0.0));
+            if sel_w > 0.0 && sel_h > 0.0 {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{}_sel_{vis_idx}", spec.id_prefix),
+                        "decoration",
+                        sel_x,
+                        sel_y,
+                        sel_w,
+                        sel_h,
+                        sel_color,
+                    )
+                    .with_z_layer(spec.z_layer),
+                );
+            }
+        }
+    }
+
+    let visible = layout.lines().get(start_row..end_row).unwrap_or_default();
+    for (idx, line) in visible.iter().enumerate() {
+        let line_y = text_y + (idx as f64) * spec.line_height;
+        if line_y + 6.0 > text_bottom {
+            break;
+        }
+        scene.push_text(SceneText {
+            id: if idx == 0 {
+                spec.id_prefix.to_owned()
+            } else {
+                format!("{}_{idx}", spec.id_prefix)
+            },
+            x: text_x,
+            y: line_y,
+            width: text_w,
+            height: spec.line_height,
+            text: line.display.clone(),
+            font_size: spec.font_size,
+            bold: false,
+            color: t.text,
+            align: TextAlign::Left,
+            z_layer: spec.z_layer,
+        });
+    }
+
+    if spec.focused {
+        let (caret_row, caret_col) = layout.byte_to_visual(editor.cursor());
+        let max_vis_idx = spec.max_visible_lines.saturating_sub(1);
+        let vis_row = caret_row.saturating_sub(start_row).min(max_vis_idx);
+        let caret_x =
+            (text_x + (caret_col as f64) * spec.cell_width).min((text_right - 2.0).max(text_x));
+        let caret_y = text_y + (vis_row as f64) * spec.line_height + 1.5;
+        let caret_h = (spec.line_height - 3.0).clamp(8.0, (text_bottom - caret_y).max(0.0));
+        if caret_y + 6.0 <= text_bottom && caret_h > 0.0 {
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{}_caret", spec.id_prefix),
+                    "decoration",
+                    caret_x,
+                    caret_y,
+                    2.0,
+                    caret_h,
+                    t.accent,
+                )
+                .with_z_layer(spec.z_layer),
             );
         }
     }
@@ -3045,6 +4141,254 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vt100_dec_private_mouse_modes_and_sgr_encoding() -> Result<(), TerminalError> {
+        let mut screen = Vt100Screen::new(80, 24)?;
+        assert!(!screen.mouse_x10());
+        assert!(!screen.mouse_sgr());
+        assert!(!screen.mouse_reporting_enabled());
+        assert!(screen
+            .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 4, 2)
+            .is_none());
+
+        // Enable ?1000 (VT200 mouse) and ?1006 (SGR extended format).
+        screen.feed_bytes(b"\x1b[?1000;1006h");
+        assert!(screen.mouse_x10());
+        assert!(screen.mouse_sgr());
+        assert!(screen.mouse_reporting_enabled());
+        assert_eq!(
+            screen.encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 4, 2),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            screen.encode_mouse_event(
+                TerminalMouseButton::Left,
+                TerminalMouseAction::Release,
+                4,
+                2
+            ),
+            Some(b"\x1b[<0;5;3m".to_vec())
+        );
+        assert_eq!(
+            screen.encode_mouse_event(
+                TerminalMouseButton::WheelUp,
+                TerminalMouseAction::Press,
+                0,
+                0
+            ),
+            Some(b"\x1b[<64;1;1M".to_vec())
+        );
+        assert_eq!(
+            screen.encode_mouse_event(
+                TerminalMouseButton::WheelDown,
+                TerminalMouseAction::Press,
+                10,
+                5
+            ),
+            Some(b"\x1b[<65;11;6M".to_vec())
+        );
+
+        // Disable ?1006 -> falls back to legacy X10 encoding while ?1000 remains active.
+        screen.feed_bytes(b"\x1b[?1006l");
+        assert!(screen.mouse_x10());
+        assert!(!screen.mouse_sgr());
+        assert_eq!(
+            screen.encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 0, 0),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+
+        // Disable ?1000 -> stops mouse reporting completely.
+        screen.feed_bytes(b"\x1b[?1000l");
+        assert!(!screen.mouse_reporting_enabled());
+        assert!(screen
+            .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 0, 0)
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn vt100_osc7_cwd_and_osc8_hyperlinks_fail_closed() -> Result<(), TerminalError> {
+        let mut screen = Vt100Screen::new(40, 6)?;
+        assert_eq!(screen.cwd(), None);
+
+        // OSC-7 CWD tracking (BEL and ST terminators + percent decoding).
+        screen.feed_bytes(b"\x1b]7;file://host/tmp/work\x07");
+        assert_eq!(screen.cwd(), Some("/tmp/work"));
+        screen.feed_bytes(b"\x1b]7;file://localhost/tmp/my%20dir\x1b\\");
+        assert_eq!(screen.cwd(), Some("/tmp/my dir"));
+        // Invalid schemes or control characters in OSC-7 are ignored.
+        screen.feed_bytes(b"\x1b]7;https://evil.example/tmp\x07");
+        assert_eq!(screen.cwd(), Some("/tmp/my dir"));
+        screen.feed_bytes(b"\x1b]7;file://host/tmp/%00bad\x07");
+        assert_eq!(screen.cwd(), Some("/tmp/my dir"));
+
+        // OSC-8 valid hyperlink attaches ONLY to cells inside the link span.
+        screen.feed_bytes(b"go \x1b]8;;https://example.com\x07link\x1b]8;;\x07 end");
+        assert_eq!(screen.cell_hyperlink(0, 0), None);
+        assert_eq!(screen.cell_hyperlink(0, 2), None);
+        for col in 3..7 {
+            assert_eq!(
+                screen.cell_hyperlink(0, col),
+                Some("https://example.com"),
+                "col {col} must carry OSC-8 URI"
+            );
+        }
+        assert_eq!(screen.cell_hyperlink(0, 7), None);
+        assert_eq!(screen.cell_hyperlink(0, 8), None);
+
+        // Fail-closed validation: disallowed schemes & unsafe characters never attach.
+        let unsafe_uris = [
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "ssh://host/cmd",
+            "https://example.com/`whoami`",
+            "https://example.com/a b",
+            "http://",
+            "file://no-slash",
+            "file:///tmp/%00nul",
+        ];
+        for bad in unsafe_uris {
+            assert_eq!(
+                validate_hyperlink_uri(bad),
+                None,
+                "unsafe URI must be rejected: {bad}"
+            );
+        }
+        screen.feed_bytes(b"\r\n\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07");
+        assert_eq!(screen.cell_hyperlink(1, 0), None);
+        assert_eq!(screen.cell_hyperlink(1, 1), None);
+        assert_eq!(screen.cell_hyperlink(1, 2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn vt100_decstbm_scroll_regions_su_sd_il_dl() -> Result<(), TerminalError> {
+        let mut screen = Vt100Screen::new(20, 6)?;
+        screen.feed_bytes(b"ROW1\r\nROW2\r\nROW3\r\nROW4\r\nROW5\r\nROW6");
+        assert_eq!(screen.line_text(0).as_deref(), Some("ROW1"));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // Set 1-based scroll region rows 2..=5 (0-based 1..=4).
+        screen.feed_bytes(b"\x1b[2;5r");
+        assert_eq!(screen.scroll_region(), (1, 4));
+        assert_eq!(screen.cursor(), (0, 0));
+
+        // Move to row 5 (bottom of scroll region) and line-feed -> scrolls rows 2..=5 ONLY.
+        screen.feed_bytes(b"\x1b[5;1H\nNEW5");
+        assert_eq!(screen.line_text(0).as_deref(), Some("ROW1"));
+        assert_eq!(screen.line_text(1).as_deref(), Some("ROW3"));
+        assert_eq!(screen.line_text(2).as_deref(), Some("ROW4"));
+        assert_eq!(screen.line_text(3).as_deref(), Some("ROW5"));
+        assert_eq!(screen.line_text(4).as_deref(), Some("NEW5"));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // SD (CSI 1 T): scroll down inside region.
+        screen.feed_bytes(b"\x1b[1T");
+        assert_eq!(screen.line_text(0).as_deref(), Some("ROW1"));
+        assert_eq!(screen.line_text(1).as_deref(), Some(""));
+        assert_eq!(screen.line_text(2).as_deref(), Some("ROW3"));
+        assert_eq!(screen.line_text(4).as_deref(), Some("ROW5"));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // SU (CSI 1 S): scroll up inside region.
+        screen.feed_bytes(b"\x1b[1S");
+        assert_eq!(screen.line_text(1).as_deref(), Some("ROW3"));
+        assert_eq!(screen.line_text(4).as_deref(), Some(""));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // IL (CSI 1 L) at row 3 inserts blank line at row 3 without touching rows outside 2..=5.
+        screen.feed_bytes(b"\x1b[3;1H\x1b[1L");
+        assert_eq!(screen.line_text(1).as_deref(), Some("ROW3"));
+        assert_eq!(screen.line_text(2).as_deref(), Some(""));
+        assert_eq!(screen.line_text(3).as_deref(), Some("ROW4"));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // DL (CSI 1 M) at row 3 deletes the blank line and pulls ROW4 back up.
+        screen.feed_bytes(b"\x1b[3;1H\x1b[1M");
+        assert_eq!(screen.line_text(2).as_deref(), Some("ROW4"));
+        assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
+
+        // Resize resets scroll region to full screen.
+        screen.resize(20, 8)?;
+        assert_eq!(screen.scroll_region(), (0, 7));
+        Ok(())
+    }
+
+    #[test]
+    fn vt100_italic_underline_wide_glyphs_and_fallback_rendering() -> Result<(), TerminalError> {
+        let registry = PaletteRegistry::new();
+        let theme = registry.resolve(
+            DisplayMode::Boring,
+            DEFAULT_BORING_PALETTE,
+            DEFAULT_FUN_BIOME,
+            false,
+        );
+        let mut term = PtyStreamTerminal::new_empty("attr-check", 40, 8)?;
+        term.screen_mut().feed_bytes(
+            "\x1b[3mital\x1b[23m \x1b[4mulin\x1b[24m 你a \u{250C}\u{2500}\u{E0B0} \x1b]8;;https://owo.sh\x07web\x1b]8;;\x07"
+                .as_bytes(),
+        );
+
+        let row0 = term
+            .screen()
+            .viewport_row(0)
+            .ok_or(TerminalError::NotAttached)?;
+        assert!(row0[0].italic && !row0[0].underline);
+        assert!(!row0[5].italic && row0[5].underline);
+        assert!(!row0[9].underline);
+
+        // Wide character '你' occupies cols 10 and 11 (continuation), followed by 'a' at col 12.
+        assert_eq!(row0[10].ch, '你');
+        assert!(!row0[10].wide_continuation);
+        assert!(row0[11].wide_continuation);
+        assert_eq!(row0[12].ch, 'a');
+        assert_eq!(
+            term.screen().line_text(0).as_deref(),
+            Some("ital ulin 你a ┌─\u{E0B0} web")
+        );
+
+        let mut scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.mode,
+        );
+        let mut hits = Vec::new();
+        term.append_terminal_scene_with_focus(
+            Rect::new(304.0, 68.0, 784.0, 820.0),
+            &theme,
+            true,
+            &mut scene,
+            &mut hits,
+        );
+
+        // Underline quads emitted for SGR 4 and OSC-8 hyperlink.
+        assert!(
+            scene.quads.iter().any(|q| q.id.starts_with("term_ul_0_5")),
+            "expected underline quad for SGR 4 run"
+        );
+        // Box-drawing and Powerline glyphs rendered via geometric fallback quads (zero tofu).
+        assert!(
+            scene
+                .quads
+                .iter()
+                .any(|q| q.id.starts_with("term_glyph_0_")),
+            "expected geometric fallback quads for box-drawing & powerline glyphs"
+        );
+        // Hyperlink hit rect carries validated URI metadata.
+        let link_hit = hits.iter().find(|r| r.id.starts_with("term_link_0_"));
+        assert!(link_hit.is_some(), "expected hyperlink hit rect");
+        assert_eq!(
+            link_hit
+                .and_then(|r| r.extra.get("uri"))
+                .and_then(serde_json::Value::as_str),
+            Some("https://owo.sh")
+        );
         Ok(())
     }
 }
