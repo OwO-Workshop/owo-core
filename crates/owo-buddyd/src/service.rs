@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use crate::audio::{AudioController, AudioStatus};
 use crate::brain::{
     BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction, LocalLlmBrain, BUDDY_SERVICE_ID,
-    KNOWN_BIOMES,
+    resolve_available_biomes,
 };
 use crate::care::{CareAction, TamagotchiStats, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS};
 use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
@@ -1527,15 +1527,8 @@ impl BuddyService {
             }
         };
 
-        let mut available_biomes: Vec<String> = KNOWN_BIOMES
-            .iter()
-            .map(|&s| s.to_owned())
-            .collect();
-        for bid in self.watcher.snapshot().biomes.keys() {
-            if !available_biomes.iter().any(|b| b == bid) {
-                available_biomes.push(bid.clone());
-            }
-        }
+        let available_biomes =
+            resolve_available_biomes(self.watcher.snapshot().biomes.keys().map(String::as_str));
         let available_buddies: Vec<String> = self
             .watcher
             .snapshot()

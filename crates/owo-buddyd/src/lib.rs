@@ -29,10 +29,11 @@ pub mod watcher;
 
 pub use audio::{AudioController, AudioStatus};
 pub use brain::{
-    BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyAskContext, BuddyAskResult, BuddyBrain,
-    BuddyBrainRuntime, BuddyReaction, CodeBrain, KNOWN_BIOMES, LocalLlmBrain,
+    BUDDY_SERVICE_ID, BUILTIN_BIOME_IDS, BrainEvent, BrainKind, BuddyAskContext, BuddyAskResult,
+    BuddyBrain, BuddyBrainRuntime, BuddyReaction, CodeBrain, KNOWN_BIOMES, LocalLlmBrain,
     MAX_VOICE_PROMPT_CHARS, OffBrain, WorkspaceAction, parse_and_validate_ask_json,
-    pick_sanitized_quip, validate_voice_prompt, validate_workspace_action,
+    pick_sanitized_quip, resolve_available_biomes, validate_voice_prompt,
+    validate_workspace_action,
 };
 pub use care::{
     CareAction, CareDelta, DECAY_INTERVAL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN,

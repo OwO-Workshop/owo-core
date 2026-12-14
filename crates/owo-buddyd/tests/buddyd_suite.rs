@@ -11,18 +11,19 @@ use std::thread;
 use std::time::Duration;
 
 use owo_buddyd::{
-    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyBrain,
-    BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration, BuddyProfileRow, BuddyService,
-    BuddyServiceConfig, CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME,
-    DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DaemonExitReason, DbVersionRecord, DiscoveredModel,
-    ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, InferenceDevice, LlmBackend, LlmWorker, LocalLlmBrain,
-    MAX_QUIP_CHARS, MiniGameFrame, MiniGameInput, NewLedgerEntry, OffBrain, PackWatcher, PropFsm,
-    TamagotchiStats, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, WorkspaceAction, blake3_hex,
-    buddy_db_migrations, build_ambient_prompt, build_ask_prompt, compute_hw_asset_blake3,
-    create_minigame, discover_model_in_dir, is_model_watch_path, is_pack_watch_path,
-    parse_and_validate_ask_json, parse_pmset_low_battery, pre_migration_backup_path,
-    read_sqlite_header_user_version, run_owod_service_loop, sanitize_quip, should_self_exit,
-    validate_single_file_buddy_dir, verify_png_complete,
+    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BUILTIN_BIOME_IDS, BrainEvent,
+    BrainKind, BuddyBrain, BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration,
+    BuddyProfileRow, BuddyService, BuddyServiceConfig, CRABBY_JUMP_ID, CareAction, CodeBrain,
+    DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DaemonExitReason,
+    DbVersionRecord, DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, InferenceDevice,
+    LlmBackend, LlmWorker, LocalLlmBrain, MAX_QUIP_CHARS, MiniGameFrame, MiniGameInput,
+    NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, UNTRUSTED_CLOSE_TAG,
+    UNTRUSTED_OPEN_TAG, WorkspaceAction, blake3_hex, buddy_db_migrations, build_ambient_prompt,
+    build_ask_prompt, compute_hw_asset_blake3, create_minigame, discover_model_in_dir,
+    is_model_watch_path, is_pack_watch_path, parse_and_validate_ask_json, parse_pmset_low_battery,
+    pre_migration_backup_path, read_sqlite_header_user_version, resolve_available_biomes,
+    run_owod_service_loop, sanitize_quip, should_self_exit, validate_single_file_buddy_dir,
+    validate_workspace_action, verify_png_complete,
 };
 use owo_ctl::{
     AudioCmd, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_RPC_CANCEL,
@@ -1272,6 +1273,7 @@ struct MockLlmBackend {
     unload_calls: Arc<AtomicU64>,
     generate_calls: Arc<AtomicU64>,
     response_text: Arc<Mutex<String>>,
+    last_prompt: Arc<Mutex<Option<String>>>,
     delay_ms: Arc<AtomicU64>,
 }
 
@@ -1283,6 +1285,7 @@ impl MockLlmBackend {
             unload_calls: Arc::new(AtomicU64::new(0)),
             generate_calls: Arc::new(AtomicU64::new(0)),
             response_text: Arc::new(Mutex::new(response.to_owned())),
+            last_prompt: Arc::new(Mutex::new(None)),
             delay_ms: Arc::new(AtomicU64::new(0)),
         };
         let backend = Self {
@@ -1291,6 +1294,7 @@ impl MockLlmBackend {
             unload_calls: Arc::clone(&stats.unload_calls),
             generate_calls: Arc::clone(&stats.generate_calls),
             response_text: Arc::clone(&stats.response_text),
+            last_prompt: Arc::clone(&stats.last_prompt),
             delay_ms: Arc::clone(&stats.delay_ms),
         };
         (backend, stats)
@@ -1303,6 +1307,7 @@ struct MockLlmStats {
     unload_calls: Arc<AtomicU64>,
     generate_calls: Arc<AtomicU64>,
     response_text: Arc<Mutex<String>>,
+    last_prompt: Arc<Mutex<Option<String>>>,
     delay_ms: Arc<AtomicU64>,
 }
 
@@ -1333,12 +1338,15 @@ impl LlmBackend for MockLlmBackend {
 
     fn generate(
         &mut self,
-        _prompt: &str,
+        prompt: &str,
         _max_tokens: usize,
         deadline: std::time::Instant,
         _stop_on_json_close: bool,
     ) -> Result<String, String> {
         self.generate_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.last_prompt.lock() {
+            *guard = Some(prompt.to_owned());
+        }
         let delay = self.delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
@@ -2031,6 +2039,179 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
             .is_some_and(|r| r.contains("JSON")),
         "expected JSON parse fallback_reason, got {:?}",
         svc.status().fallback_reason
+    );
+
+    Ok(())
+}
+
+#[test]
+fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    const EXPECTED_BUILTINS: [&str; 10] = [
+        "ancient-temple",
+        "space",
+        "christmas",
+        "cozy-studio",
+        "deep-ocean",
+        "sakura-shrine",
+        "cyber-arcade",
+        "enchanted-forest",
+        "fourth-of-july",
+        "halloween",
+    ];
+    assert_eq!(BUILTIN_BIOME_IDS, EXPECTED_BUILTINS.as_slice());
+
+    // 1. Empty disk pack_index.biome_ids still resolves all 10 built-ins (sorted, deduped)
+    //    and validates every built-in SetBiome action (including mixed case / whitespace).
+    let empty_resolved = resolve_available_biomes(std::iter::empty());
+    let mut expected_sorted: Vec<String> = EXPECTED_BUILTINS
+        .iter()
+        .map(|&s| s.to_owned())
+        .collect();
+    expected_sorted.sort();
+    assert_eq!(empty_resolved, expected_sorted);
+
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
+                biome: "  Halloween ".into(),
+            },
+            &[],
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "halloween".into(),
+        })
+    );
+    for slug in EXPECTED_BUILTINS {
+        assert_eq!(
+            validate_workspace_action(
+                WorkspaceAction::SetBiome {
+                    biome: slug.into(),
+                },
+                &[],
+            ),
+            Some(WorkspaceAction::SetBiome {
+                biome: slug.into(),
+            }),
+            "built-in biome '{slug}' must validate with empty available_biomes"
+        );
+    }
+
+    // 2. Prompt builder includes all 10 sorted built-ins even when request available_biomes is empty.
+    let empty_req_prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
+        prompt: "turn biome to spoky".into(),
+        workspace_context: None,
+        buddy_id: "pincer".into(),
+        buddy_label: "Pincer".into(),
+        voice_prompt: None,
+        available_biomes: Vec::new(),
+        available_buddies: vec!["pincer".into()],
+    });
+    assert!(
+        empty_req_prompt.contains(&format!("Known biomes: {}.", expected_sorted.join(", "))),
+        "build_ask_prompt must list sorted built-in biomes: {empty_req_prompt}"
+    );
+
+    // 3. Union with custom disk biome packs deduplicates case-insensitively, sorts, and validates both.
+    let custom_union =
+        resolve_available_biomes(["neon-desert", "Halloween", "  ", "arctic-lab", "space"]);
+    let mut expected_with_custom = expected_sorted.clone();
+    expected_with_custom.push("arctic-lab".into());
+    expected_with_custom.push("neon-desert".into());
+    expected_with_custom.sort();
+    assert_eq!(custom_union, expected_with_custom);
+    assert_eq!(custom_union.len(), 12);
+
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
+                biome: "neon-desert".into(),
+            },
+            &custom_union,
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "neon-desert".into(),
+        })
+    );
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
+                biome: "halloween".into(),
+            },
+            &custom_union,
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "halloween".into(),
+        })
+    );
+
+    // 4. Unknown biome slugs like "atlantis" still fail closed to None.
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
+                biome: "atlantis".into(),
+            },
+            &custom_union,
+        ),
+        None
+    );
+    let (_, _, _, parsed_unknown) = parse_and_validate_ask_json(
+        r#"{"reply":"Heading to Atlantis!","pose":"excited","quip":"splash!","action":{"type":"set_biome","biome":"atlantis"}}"#,
+        &custom_union,
+        "fallback",
+    )?;
+    assert_eq!(parsed_unknown, None);
+
+    // 5. End-to-end BuddyService::action_ask with empty pack_index.biome_ids sends sorted
+    //    built-in biomes to LocalLlm and preserves SetBiome { biome: "halloween" }.
+    let tmp = TempDir::new("builtin_biome_allowlist");
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+    let _ = write_pincer_buddy(&buddy_root, 16)?;
+
+    let clock = FakeClock::new(40_000);
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    assert!(
+        svc.pack_index_summary().biome_ids.is_empty(),
+        "test fixture must have empty disk pack_index.biome_ids"
+    );
+
+    let (mock_backend, mock_stats) = MockLlmBackend::new(
+        r#"{"reply":"Switching to the Halloween biome!","pose":"excited","quip":"boo!","action":{"type":"set_biome","biome":"halloween"}}"#,
+    );
+    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
+    svc.set_local_llm(mock_llm);
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.status().model_loaded);
+
+    let mut ask_args = Map::new();
+    ask_args.insert("prompt".into(), json!("turn biome to spoky"));
+    let out = svc.dispatch_action("buddy.ask", &ask_args)?;
+    assert_eq!(out.result["brain_used"], json!("local_llm"));
+    assert_eq!(
+        out.result["action"],
+        json!({"type": "set_biome", "biome": "halloween"})
+    );
+    let captured_prompt = mock_stats
+        .last_prompt
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or("expected mock backend to capture LLM ask prompt")?;
+    assert!(
+        captured_prompt.contains(&format!("Known biomes: {}.", expected_sorted.join(", "))),
+        "action_ask LLM prompt must contain all 10 sorted built-ins: {captured_prompt}"
     );
 
     Ok(())
