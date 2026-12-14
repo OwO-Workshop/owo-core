@@ -3,7 +3,7 @@ name = "owo-mux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure 120Hz GPUI display viewer for The OwO Line v2"
+description = "Pure 120Hz Apple Silicon Metal display viewer for The OwO Line v2"
 publish = false
 
 [features]

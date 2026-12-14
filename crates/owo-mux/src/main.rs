@@ -2966,7 +2966,7 @@ fn main() -> ExitCode {
     }
     if opts.show_version {
         println!(
-            "owo-mux {} ({TARGET_REFRESH_HZ}Hz Metal/GPUI viewer, protocol {})",
+            "owo-mux {} ({TARGET_REFRESH_HZ}Hz Metal viewer, protocol {})",
             env!("CARGO_PKG_VERSION"),
             owo_ctl::PROTOCOL_VERSION
         );
@@ -3160,7 +3160,7 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "owo-mux {} ({TARGET_REFRESH_HZ}Hz Metal/GPUI viewer, protocol {})",
+        "owo-mux {} ({TARGET_REFRESH_HZ}Hz Metal viewer, protocol {})",
         env!("CARGO_PKG_VERSION"),
         owo_ctl::PROTOCOL_VERSION
     );
