@@ -187,3 +187,41 @@ fn window_blur_and_focus_change_cancel_pending_paste() -> Result {
     assert_ne!(shell.paste_destination().as_ref(), Some(&composer));
     Ok(())
 }
+
+#[test]
+fn tile_command_paste_cannot_leak_into_attached_terminal() -> Result {
+    let clock = ManualClock::new(500);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let (mux, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux)?;
+    let click = |id: &str| InjectEvent::PointerClick {
+        x: 0.,
+        y: 0.,
+        button: Some("left".into()),
+        count: 1,
+        target_id: Some(id.to_owned()),
+    };
+    let key = |key: &str, count| InjectEvent::KeyTap {
+        key: key.into(),
+        modifiers: vec!["cmd".into()],
+        count,
+    };
+    shell.inject_batch(
+        &batch(vec![
+            key("n", 2),
+            click("session_picker_new_preset"),
+            click("session_picker_preset_cmd"),
+            key("a", 1),
+        ]),
+        &clock,
+    )?;
+    let command = "editor 'two words'";
+    assert_eq!(
+        shell.paste_clipboard(command)?,
+        "paste:session_picker_preset_draft"
+    );
+    shell.inject_batch(&batch(vec![key("a", 1)]), &clock)?;
+    assert_eq!(shell.copy_selection().as_deref(), Some(command));
+    quiet(&mut peer)
+}
