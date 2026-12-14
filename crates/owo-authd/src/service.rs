@@ -8,6 +8,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use owo_ctl::agent_profile::{canonical_profile_id, ProviderQuotaReading};
 use owo_ctl::{
     AbilityManifest, CommandSpec, Reversibility, RiskTier, StatePublishParams, SummaryState,
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
@@ -393,6 +394,7 @@ pub struct AuthService<K: KeychainBackend> {
     config: AuthConfig,
     probe_runner: Option<Box<dyn ProbeRunner>>,
     switch_executor: Option<Box<dyn SwitchExecutor>>,
+    provider_quotas: BTreeMap<String, ProviderQuotaReading>,
     seq: AtomicU64,
 }
 
@@ -407,8 +409,42 @@ impl<K: KeychainBackend> AuthService<K> {
             config,
             probe_runner: None,
             switch_executor: None,
+            provider_quotas: BTreeMap::new(),
             seq: AtomicU64::new(1),
         }
+    }
+
+    /// Records an ephemeral per-provider quota reading (published on `service_id = "auth"`,
+    /// `key = "quota"` and auto-ingested by both `owo-mux` and `owo-stats`).
+    pub fn set_provider_quota(&mut self, mut quota: ProviderQuotaReading) {
+        let canonical = canonical_profile_id(&quota.provider);
+        let key = if canonical == "generic_shell" {
+            quota.provider.trim().to_ascii_lowercase()
+        } else {
+            canonical.to_owned()
+        };
+        if key.is_empty() {
+            return;
+        }
+        quota.provider = key.clone();
+        self.provider_quotas.insert(key, quota);
+    }
+
+    /// Removes a previously published ephemeral quota reading for `provider`.
+    pub fn clear_provider_quota(&mut self, provider: &str) -> bool {
+        let canonical = canonical_profile_id(provider);
+        let key = if canonical == "generic_shell" {
+            provider.trim().to_ascii_lowercase()
+        } else {
+            canonical.to_owned()
+        };
+        self.provider_quotas.remove(&key).is_some()
+    }
+
+    /// Returns the ephemeral per-provider quota map published under `auth:quota`.
+    #[must_use]
+    pub const fn provider_quotas(&self) -> &BTreeMap<String, ProviderQuotaReading> {
+        &self.provider_quotas
     }
 
     /// Installs a custom [`ProbeRunner`] invoked by `auth.probe` (replaces the default
@@ -1503,6 +1539,41 @@ impl<K: KeychainBackend> AuthService<K> {
         fleet_params.validate()?;
         publications.insert(0, fleet_params);
 
+        if !self.provider_quotas.is_empty() {
+            let mut providers_obj = Map::new();
+            let mut max_5h: Option<u8> = None;
+            let mut max_7d: Option<u8> = None;
+            for (prov, reading) in &self.provider_quotas {
+                if let Some(v) = reading.five_h_pct {
+                    max_5h = Some(max_5h.map_or(v, |cur| cur.max(v)));
+                }
+                if let Some(v) = reading.seven_d_pct {
+                    max_7d = Some(max_7d.map_or(v, |cur| cur.max(v)));
+                }
+                if let Ok(val) = serde_json::to_value(reading) {
+                    providers_obj.insert(prov.clone(), val);
+                }
+            }
+            let mut quota_payload = Map::new();
+            quota_payload.insert("providers".to_owned(), Value::Object(providers_obj));
+            if let Some(v) = max_5h {
+                quota_payload.insert("window_5h_pct".to_owned(), Value::from(v));
+            }
+            if let Some(v) = max_7d {
+                quota_payload.insert("window_7d_pct".to_owned(), Value::from(v));
+            }
+            let quota_params = StatePublishParams {
+                service_id: AUTH_SERVICE_ID.to_owned(),
+                key: "quota".to_owned(),
+                summary_state: Some(SummaryState::Idle),
+                payload: quota_payload,
+                host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+            };
+            if quota_params.validate().is_ok() {
+                publications.push(quota_params);
+            }
+        }
+
         Ok(publications)
     }
 
@@ -1623,6 +1694,11 @@ impl<K: KeychainBackend> AuthService<K> {
                 let mut out = Map::new();
                 out.insert("removed".to_owned(), Value::Bool(removed));
                 Ok((out, false))
+            }
+            "quota_report" => {
+                let reading: ProviderQuotaReading = parse_args(arguments, normalized)?;
+                self.set_provider_quota(reading.clone());
+                Ok((to_json_map(&reading)?, true))
             }
             other => Err(AuthError::InvalidParams(format!(
                 "unknown auth action '{other}'"

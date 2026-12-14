@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
+use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
@@ -327,12 +328,14 @@ pub enum TerminalColor {
 
 /// Telemetry values displayed in the Variant `#16` `#v16Telemetry` strip.
 ///
-/// Missing `ctx_pct`, `five_h_pct`, and `seven_d_pct` are silently omitted per Pillar 6.
+/// Missing `ctx_pct`, `five_h_pct`, `seven_d_pct`, and `pace_delta_pct` are silently omitted
+/// per Pillar 6 (never fabricated as `0%`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TelemetryStripData {
     pub ctx_pct: Option<u8>,
     pub five_h_pct: Option<u8>,
     pub seven_d_pct: Option<u8>,
+    pub pace_delta_pct: Option<i16>,
     pub cpu_pct: u8,
     pub ram_pct: u8,
     pub ssd_pct: u8,
@@ -512,6 +515,7 @@ pub struct Vt100Screen {
     selection: Option<TerminalSelection>,
     title: Option<String>,
     cwd: Option<String>,
+    osc_agent_signal: Option<AgentActivitySignal>,
     bell_count: u64,
     parser: ParserState,
     utf8_pending: Vec<u8>,
@@ -550,6 +554,7 @@ impl Vt100Screen {
             selection: None,
             title: None,
             cwd: None,
+            osc_agent_signal: None,
             bell_count: 0,
             parser: ParserState::Ground,
             utf8_pending: Vec::new(),
@@ -590,6 +595,7 @@ impl Vt100Screen {
             selection: None,
             title: None,
             cwd: None,
+            osc_agent_signal: None,
             bell_count: 0,
             parser: ParserState::Ground,
             utf8_pending: Vec::new(),
@@ -599,6 +605,12 @@ impl Vt100Screen {
     #[must_use]
     pub const fn cols(&self) -> u16 {
         self.cols
+    }
+
+    /// Returns the latest native OSC `21337`/`7501` agent status notification observed on this PTY.
+    #[must_use]
+    pub const fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
+        self.osc_agent_signal
     }
 
     #[must_use]
@@ -1452,6 +1464,8 @@ impl Vt100Screen {
                     self.active_hyperlink = None;
                 }
             }
+        } else if let Some(sig) = parse_osc_agent_payload(payload) {
+            self.osc_agent_signal = Some(sig);
         }
     }
 
@@ -3856,9 +3870,22 @@ enum TelemetryTone {
     Ok,
 }
 
+#[derive(Clone, Copy)]
+enum TelemetryGaugeItem {
+    Percent {
+        label: &'static str,
+        pct: u8,
+        base_tone: TelemetryTone,
+        is_agent: bool,
+    },
+    PaceDelta {
+        delta: i16,
+    },
+}
+
 fn append_telemetry_strip(
     telemetry: &TelemetryStripData,
-    show_agent_gauges: bool,
+    _show_agent_gauges: bool,
     rect: Rect,
     is_fun: bool,
     theme: &ResolvedTheme,
@@ -3891,31 +3918,66 @@ fn append_telemetry_strip(
         crate::biome_art::append_biome_frame_texture(scene, &theme.palette_id, rect, Z_PANEL);
     }
 
-    let mut items: Vec<(&'static str, u8, TelemetryTone)> = Vec::with_capacity(6);
-    if show_agent_gauges {
-        items.push(("CTX", telemetry.ctx_pct.unwrap_or(0), TelemetryTone::Accent));
-        items.push(("5H", telemetry.five_h_pct.unwrap_or(0), TelemetryTone::Ok));
-        items.push(("7D", telemetry.seven_d_pct.unwrap_or(0), TelemetryTone::Ok));
-    } else {
-        if let Some(v) = telemetry.ctx_pct {
-            items.push(("CTX", v, TelemetryTone::Accent));
-        }
-        if let Some(v) = telemetry.five_h_pct {
-            items.push(("5H", v, TelemetryTone::Ok));
-        }
-        if let Some(v) = telemetry.seven_d_pct {
-            items.push(("7D", v, TelemetryTone::Ok));
-        }
+    // Pillar 6 truthful omission: NEVER fabricate `0%` for `None` agent gauges.
+    let mut items: Vec<TelemetryGaugeItem> = Vec::with_capacity(7);
+    if let Some(v) = telemetry.ctx_pct {
+        items.push(TelemetryGaugeItem::Percent {
+            label: "CTX",
+            pct: v,
+            base_tone: TelemetryTone::Accent,
+            is_agent: true,
+        });
     }
-    items.push(("CPU", telemetry.cpu_pct, TelemetryTone::Ok));
-    items.push(("RAM", telemetry.ram_pct, TelemetryTone::Accent));
-    items.push(("SSD", telemetry.ssd_pct, TelemetryTone::Accent));
+    if let Some(v) = telemetry.five_h_pct {
+        items.push(TelemetryGaugeItem::Percent {
+            label: "5H",
+            pct: v,
+            base_tone: TelemetryTone::Ok,
+            is_agent: true,
+        });
+    }
+    if let Some(v) = telemetry.seven_d_pct {
+        items.push(TelemetryGaugeItem::Percent {
+            label: "7D",
+            pct: v,
+            base_tone: TelemetryTone::Ok,
+            is_agent: true,
+        });
+    }
+    if let Some(delta) = telemetry.pace_delta_pct {
+        items.push(TelemetryGaugeItem::PaceDelta { delta });
+    }
+    items.push(TelemetryGaugeItem::Percent {
+        label: "CPU",
+        pct: telemetry.cpu_pct,
+        base_tone: TelemetryTone::Ok,
+        is_agent: false,
+    });
+    items.push(TelemetryGaugeItem::Percent {
+        label: "RAM",
+        pct: telemetry.ram_pct,
+        base_tone: TelemetryTone::Accent,
+        is_agent: false,
+    });
+    items.push(TelemetryGaugeItem::Percent {
+        label: "SSD",
+        pct: telemetry.ssd_pct,
+        base_tone: TelemetryTone::Accent,
+        is_agent: false,
+    });
 
     let pad_x = 12.0;
     let gap = 10.0;
-    let count = items.len() as f64;
-    let usable_w = w - pad_x * 2.0 - gap * (count - 1.0);
-    let col_w = usable_w / count;
+    // Narrow viewport guard: drop optional `PACE` first if 7 columns would become unreadable.
+    let col_width_for = |n: usize| -> f64 {
+        let nf = n.max(1) as f64;
+        (w - pad_x * 2.0 - gap * (nf - 1.0)) / nf
+    };
+    if items.len() > 6 && col_width_for(items.len()) < 54.0 {
+        items.retain(|it| !matches!(it, TelemetryGaugeItem::PaceDelta { .. }));
+    }
+
+    let col_w = col_width_for(items.len());
     if h < 20.0 || col_w < 8.0 {
         return;
     }
@@ -3926,11 +3988,51 @@ fn append_telemetry_strip(
         ColorRgba::rgba(255, 255, 255, 26)
     };
 
-    for (idx, (label, raw_pct, base_tone)) in items.iter().enumerate() {
-        let pct = (*raw_pct).min(100);
+    for (idx, item) in items.iter().enumerate() {
         let col_x = x + pad_x + (idx as f64) * (col_w + gap);
-        let slug = label.to_ascii_lowercase();
         let text_y = y + 5.0;
+        let track_y = (y + h - 10.0).max(text_y + 12.0);
+        let track_h = 3.0;
+
+        let (label, slug, value_text, value_color, fill_frac, fill_color) = match *item {
+            TelemetryGaugeItem::Percent {
+                label,
+                pct: raw_pct,
+                base_tone,
+                is_agent,
+            } => {
+                let pct = raw_pct.min(100);
+                let slug = label.to_ascii_lowercase();
+                let col = if is_agent {
+                    agent_gauge_color(pct, base_tone, theme)
+                } else {
+                    telemetry_gauge_color(pct, base_tone, theme)
+                };
+                (
+                    label,
+                    slug,
+                    format!("{pct}%"),
+                    t.text,
+                    if pct == 0 {
+                        0.0
+                    } else {
+                        f64::from(pct) / 100.0
+                    },
+                    col,
+                )
+            }
+            TelemetryGaugeItem::PaceDelta { delta } => {
+                let clamped = delta.clamp(-100, 100);
+                let val_str = if clamped > 0 {
+                    format!("+{clamped}%")
+                } else {
+                    format!("{clamped}%")
+                };
+                let col = pace_delta_color(clamped, theme);
+                let frac = f64::from((50 + clamped).clamp(0, 100)) / 100.0;
+                ("PACE", "pace".to_owned(), val_str, col, frac, col)
+            }
+        };
 
         scene.push_text(SceneText {
             id: format!("telemetry_label_{slug}"),
@@ -3938,7 +4040,7 @@ fn append_telemetry_strip(
             y: text_y,
             width: col_w,
             height: 12.0,
-            text: (*label).to_owned(),
+            text: label.to_owned(),
             font_size: 10.0,
             bold: true,
             color: t.muted,
@@ -3951,16 +4053,14 @@ fn append_telemetry_strip(
             y: text_y,
             width: col_w,
             height: 12.0,
-            text: format!("{pct}%"),
+            text: value_text,
             font_size: 10.0,
             bold: true,
-            color: t.text,
+            color: value_color,
             align: TextAlign::Right,
             z_layer: Z_PANEL,
         });
 
-        let track_y = (y + h - 10.0).max(text_y + 12.0);
-        let track_h = 3.0;
         scene.push_quad(
             SceneQuad::new(
                 format!("telemetry_track_{slug}"),
@@ -3974,11 +4074,10 @@ fn append_telemetry_strip(
             .with_z_layer(Z_PANEL),
         );
 
-        let frac = f64::from(pct) / 100.0;
-        let fill_w = if pct == 0 {
+        let fill_w = if fill_frac <= 0.0 {
             0.0
         } else {
-            (col_w * frac).max(2.0).min(col_w)
+            (col_w * fill_frac).max(2.0).min(col_w)
         };
         if fill_w > 0.0 {
             scene.push_quad(
@@ -3989,11 +4088,34 @@ fn append_telemetry_strip(
                     track_y,
                     fill_w,
                     track_h,
-                    telemetry_gauge_color(pct, *base_tone, theme),
+                    fill_color,
                 )
                 .with_z_layer(Z_PANEL),
             );
         }
+    }
+}
+
+fn agent_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedTheme) -> ColorRgba {
+    if pct > 85 {
+        theme.tokens.err
+    } else if pct >= 75 {
+        theme.tokens.warn
+    } else {
+        match base_tone {
+            TelemetryTone::Accent => theme.tokens.accent,
+            TelemetryTone::Ok => theme.tokens.ok,
+        }
+    }
+}
+
+fn pace_delta_color(delta: i16, theme: &ResolvedTheme) -> ColorRgba {
+    if delta >= 0 {
+        theme.tokens.ok
+    } else if delta <= -15 {
+        theme.tokens.err
+    } else {
+        theme.tokens.warn
     }
 }
 

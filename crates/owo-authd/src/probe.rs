@@ -499,6 +499,63 @@ pub fn parse_agy_status(
     }]
 }
 
+/// Pure parser for read-only `claude auth status --json` output (falling back to generic CLI text).
+/// Reads only `loggedIn`/`logged_in`/`authenticated`, account/email/org metadata, and optional expiry.
+#[must_use]
+pub fn parse_claude_auth_status(
+    exit_ok: bool,
+    combined: &str,
+    now_ms: u64,
+    fallback_profile: Option<&str>,
+) -> ProbeObservation {
+    let default_prof = fallback_profile
+        .map(|p| sanitize_profile_slug(p, "default"))
+        .unwrap_or_else(|| "default".to_owned());
+
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(combined.trim()) {
+        let logged_in = obj
+            .get("loggedIn")
+            .or_else(|| obj.get("logged_in"))
+            .or_else(|| obj.get("authenticated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(exit_ok);
+        let profile = fallback_profile
+            .map(|p| sanitize_profile_slug(p, "default"))
+            .or_else(|| {
+                ["email", "account", "user", "profile", "orgName"]
+                    .into_iter()
+                    .find_map(|k| obj.get(k).and_then(Value::as_str))
+                    .filter(|v| reject_raw_credentials("profile", v).is_ok())
+                    .map(|v| sanitize_profile_slug(v, "default"))
+            })
+            .unwrap_or(default_prof);
+        let expires_at_unix_ms = obj
+            .get("expires_at_unix_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                obj.get("expiresAt")
+                    .or_else(|| obj.get("expires_at"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_unix_ms)
+            });
+        let status = status_for_expiry(exit_ok && logged_in, expires_at_unix_ms, now_ms);
+        return ProbeObservation {
+            provider: AuthProvider::Claude,
+            profile,
+            status,
+            expires_at_unix_ms,
+        };
+    }
+
+    parse_generic_cli_status(
+        AuthProvider::Claude,
+        &default_prof,
+        exit_ok,
+        combined,
+        now_ms,
+    )
+}
+
 /// Pure parser for read-only CLI status probes for `aws`, `claude`, `codex`, `gemini`, `kimi`, `grok`.
 #[must_use]
 pub fn parse_generic_cli_status(
@@ -589,14 +646,12 @@ pub fn probe_provider_with_executor(
                 .collect()
         }
         AuthProvider::Claude => {
-            let out = executor.run_probe("claude", &["auth", "status"]);
-            let prof = primary.unwrap_or("default");
-            vec![parse_generic_cli_status(
-                AuthProvider::Claude,
-                prof,
+            let out = executor.run_probe("claude", &["auth", "status", "--json"]);
+            vec![parse_claude_auth_status(
                 out.exit_ok,
                 &out.combined(),
                 now_ms,
+                primary,
             )]
         }
         AuthProvider::Codex => {

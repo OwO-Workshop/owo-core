@@ -26,7 +26,10 @@ use owo_ctl::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::agent_profile::{detect_agent_profile, split_command_line, AgentCapabilities};
+use crate::agent_profile::{
+    detect_agent_profile, parse_ctx_pct_for_profile, probe_local_ctx_for_profile,
+    split_command_line, AgentCapabilities, LocalSessionProbe,
+};
 use crate::db::{
     default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
     ensure_hardened_dir, DbError, FolderDeleteReport, FolderRecord, NewSessionRecord, PtydStore,
@@ -549,6 +552,8 @@ pub struct SessionView {
     pub attached_viewers: usize,
     pub agent_profile: String,
     pub agent_capabilities: AgentCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_pct: Option<u8>,
 }
 
 /// Request payload for `session_create`.
@@ -1262,6 +1267,29 @@ impl PtydService {
             let metrics = pty.metrics()?;
             let fg_proc = pty.foreground_process_name();
             let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
+            let ctx_pct = if metrics.alive && profile.capabilities().supports_ctx {
+                let layer_a = pty
+                    .scrollback_tail(24)
+                    .ok()
+                    .and_then(|raw| parse_ctx_pct_for_profile(profile.id(), &String::from_utf8_lossy(&raw)));
+                layer_a.or_else(|| {
+                    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+                    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                    let cwd_path = record.cwd.as_deref().map(PathBuf::from);
+                    let probe = LocalSessionProbe {
+                        cwd: cwd_path.as_deref(),
+                        fg_args: &args,
+                        home_dir: home_dir.as_deref(),
+                        codex_home: codex_home.as_deref(),
+                        claude_config_dir: claude_dir.as_deref(),
+                        now_unix_ms: crate::db::now_unix_ms(),
+                    };
+                    probe_local_ctx_for_profile(profile.id(), &probe).map(|r| r.ctx_pct)
+                })
+            } else {
+                None
+            };
             Ok(SessionView {
                 session: record,
                 live: metrics.alive,
@@ -1272,6 +1300,7 @@ impl PtydService {
                 attached_viewers: metrics.attached_viewers,
                 agent_profile: profile.id().to_owned(),
                 agent_capabilities: profile.capabilities(),
+                ctx_pct,
             })
         } else {
             let profile = detect_agent_profile(&program, &args, None);
@@ -1285,6 +1314,7 @@ impl PtydService {
                 attached_viewers: 0,
                 agent_profile: profile.id().to_owned(),
                 agent_capabilities: profile.capabilities(),
+                ctx_pct: None,
             })
         }
     }
@@ -1994,16 +2024,34 @@ impl PtydService {
         let mut session_items: Vec<Value> = sessions
             .iter()
             .map(|s| {
-                json!({
-                    "id": truncate_chars(&s.session.session_id, 36),
-                    "title": truncate_chars(&s.session.title, 32),
-                    "folder_id": s.session.folder_id.as_deref().map(|f| truncate_chars(f, 24)),
-                    "host_id": truncate_chars(&s.session.host_id, 24),
-                    "live": s.live,
-                    "link_state": s.link_state,
-                    "agent_profile": s.agent_profile,
-                    "agent_capabilities": s.agent_capabilities,
-                })
+                let mut item = Map::new();
+                item.insert(
+                    "id".to_owned(),
+                    Value::String(truncate_chars(&s.session.session_id, 36)),
+                );
+                item.insert(
+                    "title".to_owned(),
+                    Value::String(truncate_chars(&s.session.title, 32)),
+                );
+                item.insert(
+                    "folder_id".to_owned(),
+                    json!(s.session.folder_id.as_deref().map(|f| truncate_chars(f, 24))),
+                );
+                item.insert(
+                    "host_id".to_owned(),
+                    Value::String(truncate_chars(&s.session.host_id, 24)),
+                );
+                item.insert("live".to_owned(), Value::Bool(s.live));
+                item.insert("link_state".to_owned(), json!(s.link_state));
+                item.insert(
+                    "agent_profile".to_owned(),
+                    Value::String(s.agent_profile.clone()),
+                );
+                item.insert("agent_capabilities".to_owned(), json!(s.agent_capabilities));
+                if let Some(ctx) = s.ctx_pct {
+                    item.insert("ctx_pct".to_owned(), Value::from(ctx));
+                }
+                Value::Object(item)
             })
             .collect();
 
