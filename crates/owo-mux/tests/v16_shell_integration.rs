@@ -3339,7 +3339,9 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
             p1_1.color
         );
 
-        // For non-modal keycaps (Cmd+N pending, Cmd+Nav), releasing key while inside window shows bright accent tick #1 on dark surface!
+        // For non-modal keycaps (Cmd+N pending, Cmd+Nav), quick KeyUp preserves the 220ms tactile
+        // flash (#142); once the 220ms flash expires (at +225ms, still inside the 260ms/300ms
+        // double-tap window), armed tick #1 glows bright accent on the unpressed dark surface!
         if matches!(keycap_id, "keycap_n" | "keycap_nav") {
             let _ = shell.inject_batch(
                 &batch(vec![InjectEvent::KeyUp {
@@ -3348,7 +3350,13 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
                 }]),
                 &clock1,
             )?;
-            let (s_armed, _) = shell.build_scene(1_440, 900, 1.0, now + 40)?;
+            let (s_flashing, _) = shell.build_scene(1_440, 900, 1.0, now + 40)?;
+            let (pf0, pf1) = pip_pair(&s_flashing, keycap_id)?;
+            assert!(
+                pf0.color.a > pf1.color.a,
+                "{keycap_id} must keep tick #1 brighter than tick #2 during 220ms flash after KeyUp"
+            );
+            let (s_armed, _) = shell.build_scene(1_440, 900, 1.0, now + 225)?;
             let (pa0, pa1) = pip_pair(&s_armed, keycap_id)?;
             assert_eq!(
                 pa0.color, accent,
@@ -3360,8 +3368,8 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
             );
         }
 
-        // Second tap within double-tap window -> BOTH ticks lit!
-        let t2 = now + 100;
+        // Second tap within double-tap window (240ms <= 260ms/300ms) -> BOTH ticks lit!
+        let t2 = now + 240;
         let clock2 = ManualClock::new(t2);
         let _ = shell.inject_batch(&batch(vec![key_tap(key, &["cmd"], 1)]), &clock2)?;
         let (s2, _) = shell.build_scene(1_440, 900, 1.0, t2)?;
@@ -5329,5 +5337,458 @@ fn ticket_188_helper_embedded_biomes_buddy_and_quick_chips() -> TestResult {
         &clock,
     )?;
     assert!(picker_res.buddy_picker_open);
+    Ok(())
+}
+
+#[test]
+fn ticket_142_keyup_preserves_220ms_keycap_flash_and_releases_held_depress() -> TestResult {
+    use owo_mux::left_rail::KeybarKeyId;
+
+    let clock = ManualClock::new(310_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    // 1. Cmd+B tap sets 220ms pressed_key flash; immediate KeyUp must NOT cancel it prematurely.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "b".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            key_tap("b", &["cmd"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().pressed_key, Some(KeybarKeyId::CmdB));
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyUp {
+                key: "b".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 50 },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        Some(KeybarKeyId::CmdB),
+        "KeyUp + 50ms must preserve the 220ms keycap flash"
+    );
+
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 180 }]), &clock)?;
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        None,
+        "keycap flash must expire cleanly past 220ms"
+    );
+
+    // 2. Double-tap key (Cmd+ArrowDown) preserves BOTH the 220ms flash and 300ms tap tick across KeyUp.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "ArrowDown".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            key_tap("ArrowDown", &["cmd"], 1),
+            InjectEvent::KeyUp {
+                key: "ArrowDown".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::AdvanceMs { ms: 50 },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().pressed_key, Some(KeybarKeyId::CmdNav));
+    assert_eq!(
+        shell.left_rail().keycap_tap_state,
+        Some((KeybarKeyId::CmdNav, 1))
+    );
+
+    // Past 220ms flash but inside 300ms double-tap window: flash expires, armed tick #1 stays lit!
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 180 }]), &clock)?;
+    assert_eq!(shell.left_rail().pressed_key, None);
+    assert_eq!(
+        shell.left_rail().keycap_tap_state,
+        Some((KeybarKeyId::CmdNav, 1))
+    );
+
+    // Past 300ms double-tap window: armed tick expires too.
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 100 }]), &clock)?;
+    assert_eq!(shell.left_rail().keycap_tap_state, None);
+
+    // 3. Held depress with no active flash timer still releases cleanly on KeyUp.
+    shell.left_rail_mut().pressed_key = Some(KeybarKeyId::CmdR);
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "r".into(),
+            modifiers: Vec::new(),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().pressed_key,
+        None,
+        "held depress without an active flash deadline must release cleanly on KeyUp"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus() -> TestResult {
+    use owo_mux::left_rail::InlineEditTarget;
+    use owo_mux::render_target::Z_POPOVER;
+
+    let clock = ManualClock::new(320_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+
+    let right_click_target = |tid: &str| InjectEvent::PointerClick {
+        x: 0.0,
+        y: 0.0,
+        button: Some("right".into()),
+        count: 1,
+        target_id: Some(tid.to_owned()),
+    };
+
+    // 1. Right-click on Session tile in Fun mode opens Z_POPOVER context menu with Session actions.
+    let first_sid = shell
+        .left_rail()
+        .sessions()
+        .first()
+        .map(|s| s.id.clone())
+        .ok_or("missing seeded session")?;
+    let tile_id = format!("session_tile_{first_sid}");
+    let _ = shell.inject_batch(&batch(vec![right_click_target(&tile_id)]), &clock)?;
+    let (scene_s, rects_s) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let card = scene_s
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail_context_menu")
+        .ok_or("missing left_rail_context_menu quad after right-click on session")?;
+    assert_eq!(card.z_layer, Z_POPOVER);
+    assert!(rects_s.iter().any(|r| r.id == "ctx_menu_rename_session"));
+    assert!(rects_s.iter().any(|r| r.id == "ctx_menu_customize_buddy"));
+    assert!(rects_s.iter().any(|r| r.id == "ctx_menu_move_Remote"));
+    assert!(rects_s.iter().any(|r| r.id == "ctx_menu_new_folder"));
+    assert!(rects_s.iter().any(|r| r.id == "ctx_menu_close_session"));
+
+    // Click Rename Session -> enters inline session rename and closes menu.
+    let _ = shell.inject_batch(
+        &batch(vec![click_target("ctx_menu_rename_session")]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().inline_edit().map(|e| &e.target),
+        Some(&InlineEditTarget::Session {
+            id: first_sid.clone(),
+        })
+    );
+    let (after_rename_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        !after_rename_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "left_rail_context_menu"),
+        "context menu must close after clicking Rename Session"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // Click Move to Remote -> moves session to Remote and closes menu.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            right_click_target(&tile_id),
+            click_target("ctx_menu_move_Remote"),
+        ]),
+        &clock,
+    )?;
+    let moved_folder = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == first_sid)
+        .map(|s| s.folder.clone());
+    assert_eq!(moved_folder.as_deref(), Some("Remote"));
+
+    // Click Customize Buddy in Fun mode -> opens buddy picker for that session and closes menu.
+    let buddy_out = shell.inject_batch(
+        &batch(vec![
+            right_click_target(&tile_id),
+            click_target("ctx_menu_customize_buddy"),
+        ]),
+        &clock,
+    )?;
+    assert!(buddy_out.buddy_picker_open);
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // In Boring mode, Customize Buddy MUST be omitted.
+    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.inject_batch(&batch(vec![right_click_target(&tile_id)]), &clock)?;
+    let (_scene_b, rects_b) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(rects_b.iter().any(|r| r.id == "ctx_menu_rename_session"));
+    assert!(
+        !rects_b.iter().any(|r| r.id == "ctx_menu_customize_buddy"),
+        "Customize Buddy must be omitted in Boring mode"
+    );
+
+    // Click Close Session -> closes session and dismisses menu.
+    let count_before_close = shell.left_rail().sessions().len();
+    let _ = shell.inject_batch(&batch(vec![click_target("ctx_menu_close_session")]), &clock)?;
+    assert_eq!(shell.left_rail().sessions().len(), count_before_close - 1);
+    assert!(!shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .any(|s| s.id == first_sid));
+
+    // 2. Right-click on Folder header -> Collapse/Expand, New Session Here (uncollapses), Rename, Delete (safe ungroup).
+    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.inject_batch(
+        &batch(vec![right_click_target("folder_hdr_Remote")]),
+        &clock,
+    )?;
+    let (_scene_f, rects_f) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(rects_f
+        .iter()
+        .any(|r| r.id == "ctx_menu_folder_new_session"));
+    assert!(rects_f
+        .iter()
+        .any(|r| r.id == "ctx_menu_folder_toggle_collapse"));
+    assert!(rects_f.iter().any(|r| r.id == "ctx_menu_folder_rename"));
+    assert!(rects_f.iter().any(|r| r.id == "ctx_menu_new_folder"));
+    assert!(rects_f.iter().any(|r| r.id == "ctx_menu_folder_delete"));
+
+    // Collapse Remote via menu, then New Session Here must create inside Remote and uncollapse it.
+    let _ = shell.inject_batch(
+        &batch(vec![click_target("ctx_menu_folder_toggle_collapse")]),
+        &clock,
+    )?;
+    assert!(shell
+        .left_rail()
+        .folders()
+        .iter()
+        .any(|f| f.name == "Remote" && f.collapsed));
+
+    let remote_before = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .filter(|s| s.folder == "Remote")
+        .count();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            right_click_target("folder_hdr_Remote"),
+            click_target("ctx_menu_folder_new_session"),
+        ]),
+        &clock,
+    )?;
+    assert!(shell
+        .left_rail()
+        .folders()
+        .iter()
+        .any(|f| f.name == "Remote" && !f.collapsed));
+    let remote_after = shell
+        .left_rail()
+        .sessions()
+        .iter()
+        .filter(|s| s.folder == "Remote")
+        .count();
+    assert_eq!(remote_after, remote_before + 1);
+
+    // Rename Folder via menu enters inline folder rename.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            right_click_target("folder_hdr_Remote"),
+            click_target("ctx_menu_folder_rename"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().inline_edit().map(|e| &e.target),
+        Some(&InlineEditTarget::Folder {
+            original_name: "Remote".into()
+        })
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    // Delete Folder via menu calls safe ungroup without killing any sessions.
+    let total_sessions_before_del = shell.left_rail().sessions().len();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            right_click_target("folder_hdr_Remote"),
+            click_target("ctx_menu_folder_delete"),
+        ]),
+        &clock,
+    )?;
+    assert!(!shell
+        .left_rail()
+        .folders()
+        .iter()
+        .any(|f| f.name == "Remote"));
+    assert_eq!(
+        shell.left_rail().sessions().len(),
+        total_sessions_before_del,
+        "Delete Folder must safe-ungroup without destroying sessions"
+    );
+
+    // 3. Right-click on empty Left Rail -> Empty Rail context menu + viewport clamp + click-outside & Esc dismiss.
+    let (_s_base, base_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let rail_rect = base_rects
+        .iter()
+        .find(|r| r.id == "left_rail")
+        .ok_or("missing left_rail rect")?;
+    let empty_x = rail_rect.x + rail_rect.width - 6.0;
+    let empty_y = rail_rect.y + rail_rect.height - 8.0;
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: empty_x,
+            y: empty_y,
+            button: Some("right".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        &clock,
+    )?;
+    let (scene_e, rects_e) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let empty_card = scene_e
+        .quads
+        .iter()
+        .find(|q| q.id == "left_rail_context_menu")
+        .ok_or("missing empty rail context menu")?;
+    assert!(
+        empty_card.x >= 0.0
+            && empty_card.y >= 0.0
+            && empty_card.x + empty_card.width <= 1_440.0
+            && empty_card.y + empty_card.height <= 900.0,
+        "context menu must clamp cleanly inside viewport bounds"
+    );
+    assert!(rects_e.iter().any(|r| r.id == "ctx_menu_new_agent"));
+    assert!(rects_e.iter().any(|r| r.id == "ctx_menu_new_folder"));
+    assert!(rects_e.iter().any(|r| r.id == "ctx_menu_studio_hw-lab"));
+
+    // Click outside dismisses cleanly.
+    assert!(shell.left_rail_context_menu_open());
+    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    assert!(!shell.left_rail_context_menu_open());
+    let (scene_dismiss_click, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(!scene_dismiss_click
+        .quads
+        .iter()
+        .any(|q| q.id == "left_rail_context_menu"));
+
+    // Empty rail actions: New Agent spawns session, New Folder enters inline rename, Core studio opens session.
+    let sessions_before_agent = shell.left_rail().sessions().len();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: empty_x,
+                y: empty_y,
+                button: Some("right".into()),
+                count: 1,
+                target_id: None,
+            },
+            click_target("ctx_menu_new_agent"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().sessions().len(),
+        sessions_before_agent + 1
+    );
+    assert!(!shell.left_rail_context_menu_open());
+
+    let folders_before_new = shell.left_rail().folders().len();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: empty_x,
+                y: empty_y,
+                button: Some("right".into()),
+                count: 1,
+                target_id: None,
+            },
+            click_target("ctx_menu_new_folder"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().folders().len(), folders_before_new + 1);
+    assert!(matches!(
+        shell.left_rail().inline_edit().map(|e| &e.target),
+        Some(InlineEditTarget::Folder { .. })
+    ));
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+
+    let sessions_before_studio = shell.left_rail().sessions().len();
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: empty_x,
+                y: empty_y,
+                button: Some("right".into()),
+                count: 1,
+                target_id: None,
+            },
+            click_target("ctx_menu_studio_hw-lab"),
+        ]),
+        &clock,
+    )?;
+    assert!(shell.left_rail().sessions().len() >= sessions_before_studio);
+    assert!(!shell.left_rail_context_menu_open());
+
+    // Reopen empty rail menu and press Esc -> dismisses cleanly without arming hold-delete.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerClick {
+                x: empty_x,
+                y: empty_y,
+                button: Some("right".into()),
+                count: 1,
+                target_id: None,
+            },
+            key_tap("Escape", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(!shell.left_rail_context_menu_open());
+    let (scene_dismiss_esc, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(!scene_dismiss_esc
+        .quads
+        .iter()
+        .any(|q| q.id == "left_rail_context_menu"));
+
+    // 4. Optional-folders live workspace: Session context menu offers Ungroup Session when in a folder.
+    let mut live_shell =
+        BoringShell::with_v16_live_workspace(Some(PathBuf::from("/tmp")), Some("mbp".into()));
+    let live_sid = live_shell.left_rail().active_session_id().to_owned();
+    assert!(live_shell
+        .left_rail_mut()
+        .move_session_to_folder(&live_sid, "Work"));
+    let _ = live_shell.inject_batch(
+        &batch(vec![right_click_target(&format!(
+            "session_tile_{live_sid}"
+        ))]),
+        &clock,
+    )?;
+    let (_live_scene, live_rects) = live_shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(live_rects
+        .iter()
+        .any(|r| r.id == "ctx_menu_ungroup_session"));
+    let _ = live_shell.inject_batch(
+        &batch(vec![click_target("ctx_menu_ungroup_session")]),
+        &clock,
+    )?;
+    assert_eq!(
+        live_shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == live_sid)
+            .and_then(|s| s.folder_id()),
+        None,
+        "Ungroup Session must move session back to ungrouped list"
+    );
     Ok(())
 }
