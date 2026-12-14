@@ -8,6 +8,8 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 
 ## 1. Six Core Tenets
 
+> **Single Canonical Source:** This section is the sole enforceable list of The OwO Line v2's **Six Core Tenets**. It supersedes the exploratory tenet framing in `design-context/artifacts/v2-master.md` (`#1`–`#6`, lines 50–57); the local-first, Apple Silicon, FOSS, parity, and UX guarantees from that draft remain enforced across §§1–2 below.
+
 1. **One Control Plane, One Interface (Control = Agent = User Parity):** Every capability routes through `owod` (`owo-ctl` over `0600` `AF_UNIX`) and is equally reachable by UI (`OwO Mux`), CLI (`owo`), and coding agents (`owo mcp`).
 2. **Playfully Powerful (Pure Display-Only Fun vs. Boring):** Core daemons are 100% display-blind. `Fun` (biomes + optional `owo-buddyd`) and `Boring` (clean palettes + `stats.card`) are strictly display-layer skins driven by standard `config.*` keys.
 3. **Zero-Friction, Self-Healing Local Software:** Every product "Just Works" out of the box with prefix-relative `owo-component.json` manifests, transparent cold-start, and 3-part plain-English errors (`Error` / `Cause` / `Fix`).
@@ -21,7 +23,7 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 
 1. **Pillar 1 — Free & Open Source Forever:** Zero telemetry, zero analytics, zero phone-home, zero SaaS/account walls, OSI-approved licenses (`Apache-2.0` / `MIT`), no CLA, zero vendor or coding-agent lock-in.
 2. **Pillar 2 — Security-Focused to a Fault (Zone B1 Zero-Network):** Core binaries (`owod`, `owo-ctl`, `owo-buddyd`, `owo-hw-broker`, `owo-mux`) MUST carry **zero** HTTP/network client or server crates (`reqwest`, `hyper`, `ureq`) and zero network entitlements. All local IPC uses `0600` `AF_UNIX` with fail-closed `getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN` (`audit_token_t`) verification. Zero personal or machine paths (`ADR-0002`) in tracked or generated files.
-3. **Pillar 3 — Apple Silicon M-Series Only (`aarch64-apple-darwin`) + Max Performance:** Native Metal/GPUI, Unified Memory zero-copy, CoreML/ANE, and benchmark-gated `aarch64` NEON / `core::arch::asm!` backed by safe Rust reference implementations and equivalence tests.
+3. **Pillar 3 — Apple Silicon M-Series Only (`aarch64-apple-darwin`) + Max Performance:** Native Apple Silicon Metal (`MetalSceneRenderer` + `CAMetalLayer`; see [`docs/adr/metal-gpu-renderer.md`](docs/adr/metal-gpu-renderer.md)), Unified Memory zero-copy, CoreML/ANE, and benchmark-gated `aarch64` NEON / `core::arch::asm!` backed by safe Rust reference implementations and equivalence tests.
 4. **Pillar 4 — Dogfooding via `OwO Harness`:** Test-first development (Unit -> Integration -> Sim/Soak -> Agent Fuzzing), clean-slate discipline, and evidence-backed completion.
 5. **Pillar 5 — Mandatory MCP & 100% Agent-User Action Parity:** Every product exposes an `AbilityManifest` over `owod` -> `owo mcp` (`owo_<service>_<action>`). Zero GUI-only backdoors.
 6. **Pillar 6 — UX First & "Just Works":** Figma-First governance, zero manual setup tax, self-healing `owo doctor --fix`, and zero dead-end errors.
@@ -141,7 +143,7 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 - **Standard Control-Plane Abilities (`service.call` + `owo` CLI + `owo mcp`):** `owod` remains 100% display-blind; each visual surface registers `<surface>.capture` (`mux.capture`, `speak.capture`, `hw.capture` + thin `owo capture <mux|speak|hw|all>` CLI route) and strictly **in-process** `<surface>.inject` + deterministic `Clock` (`advance_ms`).
 - **Full "Agent = Human" In-Process UI Input (`InputEvent[]`, Zero OS-Global Click Synthesis):** `<surface>.inject` accepts batchable `InputEvent` sequences routed directly through each surface's real hit-tester and keyboard/gesture state machine in logical `1440×900` coordinates matching `layout_rects`: full keyboard parity (`key_down`/`key_up`, `key_tap` single & double-tap chords such as `⌘K`, `⌘K ×2`, `⌘M ×2`, `⌘← ×2`, `key_hold` for 1.6s hold-`Esc`, UTF-8/IME `text`), full pointer/drop parity (`pointer_click(x, y)`, `pointer_down`/`move`/`up`, `pointer_hold(x, y, duration_ms)`, `scroll(x, y, dx, dy)`, `drop_files(x, y, paths[])`, optional semantic `target_id` resolved through the same hit-tester), WAV fixtures (`Speak`), synthetic hotkeys (`Macros`), and `advance_ms` clock steps (`<=300ms` double-taps, `1.6s` hold-to-delete). Never posts OS-global `CGEvent` clicks or keystrokes to other macOS apps (zero Accessibility TCC escalation).
 - **Fail-Closed Capture Output & Layout Verification:** `<surface>.capture` writes an atomic `0600` PNG to `~/.owo/global/captures/` (kept outside volatile `run/`, or a validated path rejecting `..` and symlinks) and returns `{ png_path, width, height, scale, sha256, skin, display_mode, render_ms, layout_rects? }` so CI and coding agents mechanically enforce the Strict Layout Invariant (`26px` pills, `62px` tiles, identical hit-targets across `pixel-biome` and `clean-studio`) alongside Figma pixel diffs.
-- **Wave 3 Risk Gate:** Start Wave 3 (`crates/owo-mux`) with a focused GPUI offscreen `MTLTexture` spike verifying zero-window readback on local Apple Silicon and GitHub Actions `macos-15` runners.
+- **Wave 3 Risk Gate (Resolved):** `crates/owo-mux` ships a hand-rolled Apple Silicon `MetalSceneRenderer` (`CAMetalLayer` + offscreen `MTLTexture` + CPU `SceneRasterTarget` fallback, zero `gpui` dependency; see [`docs/adr/metal-gpu-renderer.md`](docs/adr/metal-gpu-renderer.md)) verifying zero-window readback on local Apple Silicon and macOS CI runners.
 
 ---
 
@@ -155,4 +157,19 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 6. **Security, Atomic Undo & 30-Day Battery Ceilings:**
    - **Atomic Config & Secrets:** Multi-key atomic `config.set` (`batch_id`), conflict-safe `owo config undo`, and fail-closed rejection of raw secret values on `secret`-typed keys.
    - **Plugin & Peer Hardening:** Sanitize third-party `AbilityManifest` tools/descriptions in `owo mcp`, require explicit `owo plugin enable` activation, stage hot-reloaded packs in `mkdtemp` before atomic swap, and handle cold `launchd` `pid == 1` activation cleanly in `peer.rs`.
-   - **30-Day Resource & Battery Ceilings:** Cap `owo-log.db` at `64 MiB` with incremental vacuum, per-session PTY scrollback ring at `4 MiB`, and `OwO Mux` `AtlasCache` LRU at `64 MiB`; gate `owo-stats` sampling on `hw.display_active`; default `ping_interval_ms = 0` for macOS App Nap compatibility.
+   - **30-Day Resource & Battery Ceilings:** Cap `owo-log.db` at `64 MiB` (`DEFAULT_LOG_DB_MAX_BYTES = 64 * 1024 * 1024` in `crates/owod/src/log_store.rs`) with incremental vacuum, per-session PTY scrollback ring at `4 MiB`, and `OwO Mux` `AtlasCache` LRU at `64 MiB`; gate `owo-stats` sampling on `hw.display_active`; default `ping_interval_ms = 0` for macOS App Nap compatibility.
+
+---
+
+## 11. Workspace & Repository Topology
+
+`OwO-Workshop/owo-core-v2` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single unified Rust Cargo workspace (`Cargo.toml`) alongside dedicated satellite repos:
+
+| Repo / Scope | Contents / Role |
+|---|---|
+| `OwO-Workshop/owo-core-v2` (`Cargo.toml`) | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) plus `spec/` schemas, fonts, and assets. |
+| `OwO-Workshop/owo-speak-v2` | Native Swift / CoreML / ANE dictation daemon and floating `NSPanel` pill (`service_id = "speak"`). |
+| `OwO-Workshop/owo-hardware-v2` | `OwO Pad` (`RP2040`, `VID 0x1209`) & `OwO Terminal` (`ESP32-S3`, `VID 0x303A`) firmware, CAD/ECAD, and hardware tooling (host broker `owo-hw-broker` with `service_id = "hw"` lives in `owo-core-v2`). |
+| `OwO-Workshop/owo-macros-v2` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`). |
+| `OwO-Workshop/owo-harness-v2` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`). |
+| `OwO-Workshop/homebrew-owo-v2` | Homebrew tap and release bottling for The OwO Line v2. |

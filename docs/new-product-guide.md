@@ -16,6 +16,21 @@ It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 target ex
 
 ---
 
+## Workspace & Satellite Repository Topology
+
+`OwO-Workshop/owo-core-v2` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single Rust Cargo workspace (`Cargo.toml`):
+
+| Scope | Crates / Role |
+|---|---|
+| `OwO-Workshop/owo-core-v2` | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) + `spec/` schemas & assets |
+| `OwO-Workshop/owo-speak-v2` | Native Swift / CoreML / ANE dictation & floating `NSPanel` pill (`service_id = "speak"`) |
+| `OwO-Workshop/owo-hardware-v2` | `OwO Pad` (`RP2040`) & `OwO Terminal` (`ESP32-S3`) firmware & hardware stack |
+| `OwO-Workshop/owo-macros-v2` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`) |
+| `OwO-Workshop/owo-harness-v2` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`) |
+| `OwO-Workshop/homebrew-owo-v2` | Homebrew tap and release bottling |
+
+---
+
 ## Contract 1: `owo-component.json` v2 (Drop-In Manifest)
 
 A product installs its drop-in component manifest under `~/.owo/global/components/<service_id>.json` (`$OWO_HOME/global/components/`) and triggers `service.*` `component.rescan` (or `owo` startup discovery).
@@ -230,7 +245,7 @@ Every control-plane action, state change, and diagnostic record flows through th
 
 1. **Non-blocking `log.emit` hot path:**
    - Daemons emit structured log events via `log.emit` (using `notify` framing into a bounded lock-free MPSC ring, `< 20 us` p99 budget).
-   - `owod` flushes batches every `50 ms` into `~/.owo/global/db/owo-log.db` (`0600`, SQLite FTS5), enforced at a `64 MiB` ceiling with incremental vacuum.
+   - `owod` flushes batches every `50 ms` into `~/.owo/global/db/owo-log.db` (`0600`, SQLite FTS5), enforced at a `64 MiB` ceiling (`DEFAULT_LOG_DB_MAX_BYTES = 64 * 1024 * 1024` in `crates/owod/src/log_store.rs`) with incremental vacuum.
 2. **`log.query` & `log.subscribe`:**
    - Agents, CLI (`owo log`), and UI query historical records over FTS5 via `log.query` or stream live records via `log.subscribe`.
    - Slow subscribers receive `log.lagged` from drop-oldest rings rather than stalling `owod`.

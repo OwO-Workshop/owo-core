@@ -1,4 +1,4 @@
-//! Comprehensive Variant `#16` 100% Boring GPUI Shell integration tests
+//! Comprehensive Variant `#16` 100% Boring Metal Shell integration tests
 //! (`OwO-Workshop/owo-core-v2#10`, `CHARTER.md` §§5, 7, 8, 9, 10).
 //!
 //! Verifies:

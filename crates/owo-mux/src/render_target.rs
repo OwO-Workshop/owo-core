@@ -2,7 +2,7 @@
 //!
 //! Provides:
 //! - [`MuxRenderTarget`]: render target seam (Adapter B offscreen `MTLTexture` here;
-//!   Adapter A live `NSWindow`/`CAMetalLayer` GPUI surface in Wave 5).
+//!   Adapter A live `NSWindow`/`CAMetalLayer` Metal surface via `MetalSceneRenderer`).
 //! - [`MuxSlotBridge`] & [`BoringSlotBridge`]: display-only bridge seam for Wave 5/6
 //!   `SlotCanvas` integration without embedding Fun domain logic in base `owo-mux`.
 //! - [`MetalOffscreenTarget`]: Apple Silicon offscreen `MTLTexture` GPU renderer running

@@ -1,4 +1,4 @@
-//! Variant `#16` GPUI Shell coordinator (`OwO-Workshop/owo-core-v2#10`, `#65`, `#77`).
+//! Variant `#16` Metal Shell coordinator (`OwO-Workshop/owo-core-v2#10`, `#65`, `#77`).
 //!
 //! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`PtyStreamTerminal`]
 //! (multi-session live PTY map), [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
