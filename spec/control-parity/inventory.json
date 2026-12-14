@@ -101,6 +101,7 @@
         "ptyd.folder_delete",
         "ptyd.folder_list",
         "ptyd.folder_rename",
+        "ptyd.helper",
         "ptyd.preset",
         "ptyd.reconnect",
         "ptyd.session_close",
@@ -206,12 +207,6 @@
     }
   ],
   "gaps": [
-    {
-      "product": "mux",
-      "human": "Helper launch",
-      "status": "missing",
-      "reason": "Direct integrations require owner routes and replay"
-    },
     {
       "product": "hw",
       "human": "Physical Pad input and standalone simulator mode",

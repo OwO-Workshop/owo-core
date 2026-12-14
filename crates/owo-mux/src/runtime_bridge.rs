@@ -4,13 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -173,41 +170,9 @@ fn inspect_screen_telemetry(
 /// Default bounded wall-clock timeout for one Master OwO Helper local agent CLI turn.
 pub const DEFAULT_HELPER_AGENT_TIMEOUT: Duration = Duration::from_secs(90);
 
-const MAX_HELPER_AGENT_OUTPUT_BYTES: u64 = 64 * 1024;
-const HELPER_AGENT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Supported local agent backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`, `#213`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelperAgentKind {
-    Buddy,
-    Agy,
-    Claude,
-    Codex,
-}
-
-impl HelperAgentKind {
-    /// Canonical executable or service name (`buddy` routes via `owod.sock` `buddy.ask`).
-    #[must_use]
-    pub const fn program(self) -> &'static str {
-        match self {
-            Self::Buddy => "buddy",
-            Self::Agy => "agy",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        }
-    }
-
-    /// Short uppercase badge shown in the Master OwO Helper header (`BRAIN: <label>`).
-    #[must_use]
-    pub const fn badge_label(self) -> &'static str {
-        match self {
-            Self::Buddy => "BUDDY",
-            Self::Agy => "AGY",
-            Self::Claude => "CLAUDE",
-            Self::Codex => "CODEX",
-        }
-    }
-}
+pub use owo_ctl::helper::{
+    build_helper_agent_argv, find_executable_in_path, format_helper_agent_prompt, HelperAgentKind,
+};
 
 /// Configured `helper.agent` setting from `owod` global config (`auto | buddy | agy | claude | codex | off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,94 +222,6 @@ impl HelperAgentPreference {
     }
 }
 
-/// Formats a [`HelperAgentRequest`] with a concise OwO workspace context prefix so the local agent
-/// can answer workspace questions and invoke `owo` CLI commands safely.
-#[must_use]
-pub fn format_helper_agent_prompt(req: &HelperAgentRequest) -> String {
-    format!(
-        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo config set <key> <value>`, `owo ptyd session_list`, `owo ptyd session_rename`, `owo ptyd session_close`, `owo ptyd session_scrollback --strip-ansi true`, `owo ptyd session_create`, `owo ptyd session_move`, `owo ptyd folder_create`, `owo ptyd folder_rename`, `owo ptyd folder_delete`, `owo ptyd folder_list`, `owo auth list`) to inspect or update OwO state when requested.\n\n[User Request]\n{}",
-        req.workspace_summary, req.prompt
-    )
-}
-
-/// Builds the exact non-interactive CLI `(program, argv)` for a [`HelperAgentKind`].
-#[must_use]
-pub fn build_helper_agent_argv(
-    kind: HelperAgentKind,
-    prompt_with_context: &str,
-    conversation_id: Option<&str>,
-    timeout: Duration,
-) -> (&'static str, Vec<String>) {
-    match kind {
-        HelperAgentKind::Buddy => (kind.program(), vec![prompt_with_context.to_owned()]),
-        HelperAgentKind::Agy => {
-            let timeout_secs = timeout.as_secs().max(1);
-            let mut args = vec![
-                "--output-format".to_owned(),
-                "text".to_owned(),
-                "--effort".to_owned(),
-                "low".to_owned(),
-                "--print-timeout".to_owned(),
-                format!("{timeout_secs}s"),
-            ];
-            if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("--conversation".to_owned());
-                args.push(cid.to_owned());
-            }
-            // `--print` consumes the immediately following argv element as its prompt in `agy`.
-            args.push("--print".to_owned());
-            args.push(prompt_with_context.to_owned());
-            (kind.program(), args)
-        }
-        HelperAgentKind::Claude => (
-            kind.program(),
-            vec![
-                "--output-format".to_owned(),
-                "text".to_owned(),
-                "-p".to_owned(),
-                prompt_with_context.to_owned(),
-            ],
-        ),
-        HelperAgentKind::Codex => (
-            kind.program(),
-            vec!["exec".to_owned(), prompt_with_context.to_owned()],
-        ),
-    }
-}
-
-/// Searches `path_var` for an executable file named `program` without spawning a subprocess.
-#[must_use]
-pub fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    let paths = path_var?;
-    for dir in std::env::split_paths(paths) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 /// Resolves the highest-priority installed local agent CLI (`agy` -> `claude` -> `codex`)
 /// for `preference` using `path_var`.
 #[must_use]
@@ -369,6 +246,9 @@ pub fn detect_helper_agent_in_path(
 
 /// Injectable execution seam for Master OwO Helper's local agent backend (`OwO-Workshop/owo-core-v2#189`).
 pub trait HelperAgentRunner: Send + Sync + 'static {
+    fn bind_control(&self, _socket: &Path) {}
+    fn clear_through(&self, _id: u64) {}
+
     /// Resolves which local agent backend is currently available under `preference`.
     fn resolve_agent(&self, preference: HelperAgentPreference) -> Option<HelperAgentKind>;
 
@@ -381,134 +261,9 @@ pub trait HelperAgentRunner: Send + Sync + 'static {
     ) -> Result<(HelperAgentKind, String), String>;
 }
 
-/// Production local CLI agent runner (`agy` / `claude` / `codex`) with bounded output and timeout.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalCliHelperAgentRunner;
-
-fn read_bounded_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe
-            .by_ref()
-            .take(MAX_HELPER_AGENT_OUTPUT_BYTES)
-            .read_to_end(&mut buf);
-        let _ = io::copy(&mut pipe, &mut io::sink());
-        buf
-    })
-}
-
-fn run_cli_subprocess(
-    program_path: &Path,
-    program_label: &str,
-    args: &[String],
-    cwd: &Path,
-    timeout: Duration,
-) -> Result<String, String> {
-    let mut cmd = Command::new(program_path);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if cwd.is_dir() {
-        cmd.current_dir(cwd);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to launch {program_label}: {err}"))?;
-    let stdout_handle = child.stdout.take().map(read_bounded_pipe);
-    let stderr_handle = child.stderr.take().map(read_bounded_pipe);
-
-    let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(format!(
-                        "{program_label} timed out after {}s",
-                        timeout.as_secs().max(1)
-                    ));
-                }
-                thread::sleep(HELPER_AGENT_WAIT_POLL_INTERVAL);
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed waiting on {program_label}: {err}"));
-            }
-        }
-    };
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-
-    if !status.success() {
-        let code = status
-            .code()
-            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-        let detail = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("no error output");
-        return Err(format!("{program_label} exited ({code}): {detail}"));
-    }
-
-    if stdout.is_empty() {
-        return Err(format!("{program_label} returned an empty reply"));
-    }
-    Ok(stdout)
-}
-
-impl HelperAgentRunner for LocalCliHelperAgentRunner {
-    fn resolve_agent(&self, preference: HelperAgentPreference) -> Option<HelperAgentKind> {
-        let path_var = std::env::var_os("PATH");
-        detect_helper_agent_in_path(preference, path_var.as_deref()).map(|(kind, _)| kind)
-    }
-
-    fn run(
-        &self,
-        req: &HelperAgentRequest,
-        preference: HelperAgentPreference,
-        timeout: Duration,
-    ) -> Result<(HelperAgentKind, String), String> {
-        let path_var = std::env::var_os("PATH");
-        let Some((kind, bin_path)) = detect_helper_agent_in_path(preference, path_var.as_deref())
-        else {
-            return Err(match preference {
-                HelperAgentPreference::Off => {
-                    "Helper agent disabled (helper.agent = off)".to_owned()
-                }
-                HelperAgentPreference::Force(kind) => format!(
-                    "Configured helper.agent '{}' not found in PATH",
-                    kind.program()
-                ),
-                HelperAgentPreference::Auto => {
-                    "No local agent CLI found in PATH (install agy, claude, or codex)".to_owned()
-                }
-            });
-        };
-        let prompt_with_context = format_helper_agent_prompt(req);
-        let (prog_label, args) = build_helper_agent_argv(kind, &prompt_with_context, None, timeout);
-        let reply = run_cli_subprocess(&bin_path, prog_label, &args, &req.cwd, timeout)?;
-        Ok((kind, reply))
-    }
-}
+#[path = "helper_client.rs"]
+mod helper_client;
+use helper_client::ControlHelper;
 
 struct HelperAgentJob {
     request: HelperAgentRequest,
@@ -1342,7 +1097,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             ptyd_session_targets: Vec::new(),
             pulled_artifact_paths: HashMap::new(),
             pending_ptyd_refresh: false,
-            helper_agent_runner: Arc::new(LocalCliHelperAgentRunner),
+            helper_agent_runner: Arc::new(ControlHelper::default()),
             helper_agent_pref: HelperAgentPreference::Auto,
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
             helper_agent_worker: None,
@@ -2469,6 +2224,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn dispatch_pending_helper_requests(&mut self) {
         self.sync_helper_brain_selection_from_shell();
+        self.helper_agent_runner
+            .clear_through(self.shell.cleared_helper_id());
         let pending = self.shell.take_helper_agent_requests();
         if pending.is_empty() {
             return;
@@ -5809,6 +5566,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<MuxExitReason, RenderError> {
+    runtime.lock()
+        .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?
+        .helper_agent_runner.bind_control(socket_path);
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -8534,6 +8294,7 @@ mod tests {
     #[test]
     fn ticket_189_helper_agent_preference_and_path_priority(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             HelperAgentPreference::parse("auto"),
             HelperAgentPreference::Auto
@@ -8617,43 +8378,6 @@ mod tests {
             Some((HelperAgentKind::Claude, claude_p))
         );
         assert!(detect_helper_agent_in_path(HelperAgentPreference::Off, Some(path_os)).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ticket_189_cli_subprocess_handles_reply_error_and_timeout(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("owo_mux_189_subproc_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-
-        let ok_script = dir.join("fake_ok");
-        std::fs::write(&ok_script, "#!/bin/sh\necho \"hello from fake agent\"\n")?;
-        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))?;
-        let reply = run_cli_subprocess(&ok_script, "agy", &[], &dir, Duration::from_secs(5))?;
-        assert_eq!(reply, "hello from fake agent");
-
-        let err_script = dir.join("fake_err");
-        std::fs::write(&err_script, "#!/bin/sh\necho \"boom detail\" >&2\nexit 2\n")?;
-        std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755))?;
-        let err = run_cli_subprocess(&err_script, "claude", &[], &dir, Duration::from_secs(5))
-            .err()
-            .ok_or("expected non-zero exit error")?;
-        assert!(err.contains("exited (2)"));
-        assert!(err.contains("boom detail"));
-
-        let slow_script = dir.join("fake_slow");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n")?;
-        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755))?;
-        let timeout_err =
-            run_cli_subprocess(&slow_script, "codex", &[], &dir, Duration::from_secs(1))
-                .err()
-                .ok_or("expected timeout error")?;
-        assert!(timeout_err.contains("timed out after 1s"));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

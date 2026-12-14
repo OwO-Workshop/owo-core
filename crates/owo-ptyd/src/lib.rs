@@ -11,6 +11,7 @@
 
 pub mod agent_profile;
 pub mod artifacts;
+mod helper;
 pub mod db;
 pub mod multibox;
 pub mod pty;

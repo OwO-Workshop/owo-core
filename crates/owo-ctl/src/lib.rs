@@ -3,6 +3,7 @@
 
 pub mod agent_profile;
 pub mod artifacts;
+pub mod helper;
 pub mod session_presets;
 pub mod client;
 pub mod clock;

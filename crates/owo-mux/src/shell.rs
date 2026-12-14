@@ -804,14 +804,7 @@ pub struct HelperLogLine {
     pub text: String,
 }
 
-/// Queued non-blocking natural-language prompt from Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperAgentRequest {
-    pub request_id: u64,
-    pub prompt: String,
-    pub cwd: PathBuf,
-    pub workspace_summary: String,
-}
+pub use owo_ctl::helper::HelperAgentRequest;
 
 /// Completed async reply from the background Helper agent runner delivered back into [`BoringShell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3261,6 +3254,11 @@ impl BoringShell {
     #[must_use]
     pub fn helper_lines(&self) -> &[HelperLogLine] {
         &self.helper_lines
+    }
+
+    #[must_use]
+    pub(crate) const fn cleared_helper_id(&self) -> u64 {
+        self.helper_cleared_through_request_id
     }
 
     #[must_use]
