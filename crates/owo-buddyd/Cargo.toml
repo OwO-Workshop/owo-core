@@ -15,12 +15,19 @@ name = "owo-buddyd"
 path = "src/main.rs"
 
 [dependencies]
+candle-core = { version = "0.11.1", default-features = false }
+candle-transformers = { version = "0.11.1", default-features = false }
 libc.workspace = true
 owo-ctl.workspace = true
 owo-packs = { path = "../owo-packs" }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11.1", default-features = false, features = ["metal"] }
+candle-transformers = { version = "0.11.1", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 owod = { path = "../owod" }
