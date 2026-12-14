@@ -43,7 +43,7 @@ use crate::left_rail::{
     SessionLinkState, SessionStatus, AMBIENT_QUIP_TTL_MS, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::live_data::{
-    local_hostname, user_home_dir, workspace_name_from_cwd, LivePtySessionMeta,
+    local_hostname, user_home_dir, workspace_name_from_cwd, LivePtyFolderMeta, LivePtySessionMeta,
 };
 use crate::monitor_wire::MonitorWireState;
 use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
@@ -291,6 +291,7 @@ pub enum PtyShellAction {
     CreateSession {
         session_id: String,
         title: String,
+        folder_id: Option<String>,
         cols: u16,
         rows: u16,
         cwd: Option<String>,
@@ -300,6 +301,26 @@ pub enum PtyShellAction {
         agent: Option<String>,
         program: Option<String>,
         args: Vec<String>,
+    },
+    RenameSession {
+        session_id: String,
+        title: String,
+    },
+    MoveSession {
+        session_id: String,
+        folder_id: Option<String>,
+    },
+    CreateFolder {
+        folder_id: String,
+        name: String,
+        sort_order: i64,
+    },
+    RenameFolder {
+        folder_id: String,
+        name: String,
+    },
+    DeleteFolder {
+        folder_id: String,
     },
     ResizeSession {
         session_id: String,
@@ -623,6 +644,8 @@ const fn persisted_workspace_version() -> u32 {
 /// Persisted optional folder state stored inside `owod` `"mux.workspace"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedFolder {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub collapsed: bool,
@@ -1158,6 +1181,7 @@ pub struct BoringShell {
     last_prop_click: Option<(HabitatPropSide, u64)>,
     pending_refresh: Option<RefreshRequest>,
     pending_workspace_restore: Option<PersistedMuxWorkspace>,
+    live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     slots: [Box<dyn MuxSlotBridge>; 6],
 }
 
@@ -1319,6 +1343,7 @@ impl BoringShell {
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
+            live_ptyd_folders: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -1455,6 +1480,7 @@ impl BoringShell {
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
+            live_ptyd_folders: None,
             slots: [
                 Box::new(BoringSlotBridge),
                 Box::new(BoringSlotBridge),
@@ -2797,6 +2823,7 @@ impl BoringShell {
             self.pending_pty_actions.push(PtyShellAction::CloseSession {
                 session_id: sid.to_owned(),
             });
+            self.enqueue_dissolved_folder_deletes();
             self.sync_terminal_session();
             let now_ms = self.last_shell_now_ms;
             self.pulse_buddy_reaction(
@@ -4051,6 +4078,7 @@ impl BoringShell {
             .iter()
             .filter(|f| !f.name.trim().is_empty())
             .map(|f| PersistedFolder {
+                id: Some(f.id.clone()),
                 name: f.name.clone(),
                 collapsed: f.collapsed,
             })
@@ -4123,14 +4151,21 @@ impl BoringShell {
                 .iter()
                 .filter(|f| !f.name.trim().is_empty())
                 .map(|f| FolderGroup {
+                    id: f
+                        .id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| f.name.clone(), ToOwned::to_owned),
                     name: f.name.clone(),
                     collapsed: f.collapsed,
                 })
                 .collect();
             let sessions = self.left_rail.sessions().to_vec();
             let active = self.left_rail.active_session_id().to_owned();
+            let active_opt = (!active.is_empty()).then_some(active.as_str());
             self.left_rail
-                .replace_sessions(folders, sessions, Some(&active));
+                .replace_sessions(folders, sessions, active_opt);
         }
 
         self.pending_workspace_restore = Some(ws);
@@ -4142,13 +4177,77 @@ impl BoringShell {
         self.pending_workspace_restore = None;
     }
 
-    /// Hydrates the left rail from live `owo-ptyd` `session_list` entries during `owo-mux`
-    /// hot-reload or `Cmd+R` refresh so existing user terminals, active selection, and local
-    /// customizations are preserved instead of spawning orphan shells.
-    pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
-        if sessions.is_empty() {
-            return;
+    fn collect_folder_collapsed_map(
+        &self,
+        restored: Option<&PersistedMuxWorkspace>,
+    ) -> HashMap<String, bool> {
+        let mut collapsed = HashMap::new();
+        for f in self.left_rail.folders() {
+            collapsed.insert(f.name.clone(), f.collapsed);
+            collapsed.insert(f.id.clone(), f.collapsed);
         }
+        if let Some(ws) = restored {
+            for f in &ws.folders {
+                let name = f.name.trim();
+                if !name.is_empty() {
+                    collapsed.insert(name.to_owned(), f.collapsed);
+                }
+                if let Some(fid) = f.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    collapsed.insert(fid.to_owned(), f.collapsed);
+                }
+            }
+        }
+        collapsed
+    }
+
+    /// Applies authoritative `owo-ptyd` `folder_list` entries, preserving only UI `collapsed`
+    /// state from existing/persisted workspace snapshots.
+    pub fn apply_live_ptyd_folders(&mut self, ptyd_folders: &[LivePtyFolderMeta]) {
+        self.live_ptyd_folders = Some(ptyd_folders.to_vec());
+        let collapsed_by_key =
+            self.collect_folder_collapsed_map(self.pending_workspace_restore.as_ref());
+        let mut folders: Vec<FolderGroup> = Vec::with_capacity(ptyd_folders.len());
+        for f in ptyd_folders {
+            let fid = f.folder_id.trim();
+            if fid.is_empty() || folders.iter().any(|existing| existing.id == fid) {
+                continue;
+            }
+            let name = if f.name.trim().is_empty() {
+                fid.to_owned()
+            } else {
+                f.name.trim().to_owned()
+            };
+            let collapsed = collapsed_by_key
+                .get(fid)
+                .or_else(|| collapsed_by_key.get(&name))
+                .copied()
+                .unwrap_or(false);
+            folders.push(FolderGroup {
+                id: fid.to_owned(),
+                name,
+                collapsed,
+            });
+        }
+        let mut sessions = self.left_rail.sessions().to_vec();
+        if self.left_rail.optional_folders() {
+            for sess in &mut sessions {
+                if !sess.folder.is_empty() && !folders.iter().any(|f| f.id == sess.folder) {
+                    sess.folder.clear();
+                }
+            }
+        }
+        let active = self.left_rail.active_session_id().to_owned();
+        let active_opt = (!active.is_empty()).then_some(active.as_str());
+        self.left_rail
+            .replace_sessions(folders, sessions, active_opt);
+    }
+
+    /// Hydrates the left rail from live `owo-ptyd` `session_list` entries during `owo-mux`
+    /// hot-reload or live refresh. `owo-ptyd` is authoritative for session titles, folder
+    /// membership (including `None` ungroup), folder names, and 0-session empty state;
+    /// `PersistedMuxWorkspace` contributes only UI presentation (`collapsed`, ordering, buddy
+    /// skin/hat/accessory, active selection).
+    pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
         let restored = self.pending_workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
         let existing_sessions: HashMap<String, SessionItem> = self
@@ -4157,33 +4256,30 @@ impl BoringShell {
             .iter()
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
-        let existing_folders: Vec<FolderGroup> = self.left_rail.folders().to_vec();
-        let mut existing_collapsed: HashMap<String, bool> = existing_folders
-            .iter()
-            .map(|f| (f.name.clone(), f.collapsed))
-            .collect();
+        let existing_collapsed = self.collect_folder_collapsed_map(restored.as_ref());
 
         let mut folders: Vec<FolderGroup> = Vec::new();
-        if let Some(ref ws) = restored {
-            for f in &ws.folders {
-                let name = f.name.trim();
-                if !name.is_empty() && !folders.iter().any(|existing| existing.name == name) {
-                    existing_collapsed.insert(name.to_owned(), f.collapsed);
-                    folders.push(FolderGroup {
-                        name: name.to_owned(),
-                        collapsed: f.collapsed,
-                    });
+        if let Some(ref ptyd_folders) = self.live_ptyd_folders {
+            for f in ptyd_folders {
+                let fid = f.folder_id.trim();
+                if fid.is_empty() || folders.iter().any(|existing| existing.id == fid) {
+                    continue;
                 }
-            }
-        } else {
-            for f in &existing_folders {
-                let name = f.name.trim();
-                if !name.is_empty() && !folders.iter().any(|existing| existing.name == name) {
-                    folders.push(FolderGroup {
-                        name: name.to_owned(),
-                        collapsed: f.collapsed,
-                    });
-                }
+                let name = if f.name.trim().is_empty() {
+                    fid.to_owned()
+                } else {
+                    f.name.trim().to_owned()
+                };
+                let collapsed = existing_collapsed
+                    .get(fid)
+                    .or_else(|| existing_collapsed.get(&name))
+                    .copied()
+                    .unwrap_or(false);
+                folders.push(FolderGroup {
+                    id: fid.to_owned(),
+                    name,
+                    collapsed,
+                });
             }
         }
 
@@ -4206,52 +4302,31 @@ impl BoringShell {
             let persisted = restored_by_id.get(meta.session_id.as_str()).copied();
             let persisted_meta = persisted.map(|(_, m)| m);
 
-            let folder_name = meta
+            let folder_id = meta
                 .folder_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or_else(|| {
-                    persisted_meta
-                        .and_then(|p| p.folder.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-                .or_else(|| {
-                    if restored.is_none() {
-                        prev.and_then(|p| p.folder_id().map(ToOwned::to_owned))
-                    } else {
-                        None
-                    }
-                })
                 .unwrap_or_default();
 
-            if !folder_name.is_empty() && !folders.iter().any(|f| f.name == folder_name) {
+            if !folder_id.is_empty() && !folders.iter().any(|f| f.id == folder_id) {
+                let collapsed = existing_collapsed
+                    .get(&folder_id)
+                    .copied()
+                    .unwrap_or(false);
                 folders.push(FolderGroup {
-                    collapsed: existing_collapsed
-                        .get(&folder_name)
-                        .copied()
-                        .unwrap_or(false),
-                    name: folder_name.clone(),
+                    id: folder_id.clone(),
+                    name: folder_id.clone(),
+                    collapsed,
                 });
             }
 
-            let name = persisted_meta
-                .map(|p| p.name.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    if restored.is_none() {
-                        prev.map(|p| p.name.trim())
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| meta.title.clone());
+            let name = if !meta.title.trim().is_empty() {
+                meta.title.trim().to_owned()
+            } else {
+                meta.workspace.clone()
+            };
 
             let buddy_id = persisted_meta
                 .and_then(|p| p.buddy_id.as_deref())
@@ -4335,7 +4410,7 @@ impl BoringShell {
                 SessionItem {
                     id: meta.session_id.clone(),
                     name,
-                    folder: folder_name,
+                    folder: folder_id,
                     host: meta.host.clone(),
                     workspace: meta.workspace.clone(),
                     agent_type,
@@ -4380,6 +4455,16 @@ impl BoringShell {
             })
             .or_else(|| items.first().map(|s| s.id.clone()));
 
+        let live_ids: std::collections::HashSet<&str> =
+            items.iter().map(|s| s.id.as_str()).collect();
+        self.session_terminals.retain(|id, term| {
+            if live_ids.contains(id.as_str()) {
+                true
+            } else {
+                term.detach_stream();
+                false
+            }
+        });
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
@@ -5975,8 +6060,13 @@ impl BoringShell {
             .or_else(|| tid.strip_prefix("folder_del_"))
             .or_else(|| tid.strip_prefix("folder_empty_"))
         {
-            if self.left_rail.folders().iter().any(|f| f.name == folder) {
-                return Some(LeftRailContextTarget::Folder(folder.to_owned()));
+            if let Some(found) = self
+                .left_rail
+                .folders()
+                .iter()
+                .find(|f| f.id == folder || f.name == folder)
+            {
+                return Some(LeftRailContextTarget::Folder(found.id.clone()));
             }
         }
         if tid == "left_rail" {
@@ -6011,15 +6101,15 @@ impl BoringShell {
                 }
                 let mut added_move_group = false;
                 for folder in self.left_rail.folders() {
-                    if folder.name != current_folder {
+                    if folder.id != current_folder {
                         items.push(ContextMenuItem {
-                            id: format!("ctx_menu_move_{}", folder.name),
+                            id: format!("ctx_menu_move_{}", folder.id),
                             label: format!("Move to {}", folder.name),
                             danger: false,
                             separator_before: !added_move_group,
                             action: ContextMenuAction::MoveSessionToFolder {
                                 session_id: sid.clone(),
-                                folder: folder.name.clone(),
+                                folder: folder.id.clone(),
                             },
                         });
                         added_move_group = true;
@@ -6052,21 +6142,22 @@ impl BoringShell {
                     });
                 }
             }
-            LeftRailContextTarget::Folder(folder_name) => {
+            LeftRailContextTarget::Folder(folder_key) => {
                 let Some(folder) = self
                     .left_rail
                     .folders()
                     .iter()
-                    .find(|f| f.name == *folder_name)
+                    .find(|f| f.id == *folder_key || f.name == *folder_key)
                 else {
                     return items;
                 };
+                let folder_id = folder.id.clone();
                 items.push(ContextMenuItem {
                     id: "ctx_menu_folder_new_session".into(),
                     label: "New Session Here".into(),
                     danger: false,
                     separator_before: false,
-                    action: ContextMenuAction::NewSessionInFolder(folder_name.clone()),
+                    action: ContextMenuAction::NewSessionInFolder(folder_id.clone()),
                 });
                 items.push(ContextMenuItem {
                     id: "ctx_menu_folder_toggle_collapse".into(),
@@ -6077,14 +6168,14 @@ impl BoringShell {
                     },
                     danger: false,
                     separator_before: false,
-                    action: ContextMenuAction::ToggleFolderCollapsed(folder_name.clone()),
+                    action: ContextMenuAction::ToggleFolderCollapsed(folder_id.clone()),
                 });
                 items.push(ContextMenuItem {
                     id: "ctx_menu_folder_rename".into(),
                     label: "Rename Folder".into(),
                     danger: false,
                     separator_before: false,
-                    action: ContextMenuAction::RenameFolder(folder_name.clone()),
+                    action: ContextMenuAction::RenameFolder(folder_id.clone()),
                 });
                 items.push(ContextMenuItem {
                     id: "ctx_menu_new_folder".into(),
@@ -6098,7 +6189,7 @@ impl BoringShell {
                     label: "Delete Folder".into(),
                     danger: true,
                     separator_before: true,
-                    action: ContextMenuAction::DeleteFolder(folder_name.clone()),
+                    action: ContextMenuAction::DeleteFolder(folder_id),
                 });
             }
             LeftRailContextTarget::EmptyRail => {
@@ -6162,7 +6253,19 @@ impl BoringShell {
                 format!("ctx_menu:customize_buddy:{sid}")
             }
             ContextMenuAction::MoveSessionToFolder { session_id, folder } => {
-                let _ = self.left_rail.move_session_to_folder(&session_id, &folder);
+                if self.left_rail.move_session_to_folder(&session_id, &folder) {
+                    let target_fid = self
+                        .left_rail
+                        .sessions()
+                        .iter()
+                        .find(|s| s.id == session_id)
+                        .and_then(|s| s.folder_id().map(ToOwned::to_owned));
+                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                        session_id: session_id.clone(),
+                        folder_id: target_fid,
+                    });
+                    self.enqueue_dissolved_folder_deletes();
+                }
                 format!("ctx_menu:move_session:{session_id}->{folder}")
             }
             ContextMenuAction::UngroupSession(sid) => {
@@ -6172,7 +6275,13 @@ impl BoringShell {
                     .iter()
                     .filter(|s| s.folder_id().is_none())
                     .count();
-                let _ = self.left_rail.ungroup_session(&sid, ungrouped_count);
+                if self.left_rail.ungroup_session(&sid, ungrouped_count) {
+                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                        session_id: sid.clone(),
+                        folder_id: None,
+                    });
+                    self.enqueue_dissolved_folder_deletes();
+                }
                 format!("ctx_menu:ungroup_session:{sid}")
             }
             ContextMenuAction::CloseSession(sid) => {
@@ -6180,8 +6289,7 @@ impl BoringShell {
                 format!("ctx_menu:close_session:{sid}")
             }
             ContextMenuAction::NewSessionInFolder(folder) => {
-                let id = self.spawn_quick_session(now_ms);
-                let _ = self.left_rail.move_session_to_folder(&id, &folder);
+                let id = self.spawn_quick_session_in_folder(Some(&folder), now_ms);
                 format!("ctx_menu:folder_new_session:{folder}->{id}")
             }
             ContextMenuAction::ToggleFolderCollapsed(folder) => {
@@ -6194,6 +6302,9 @@ impl BoringShell {
             }
             ContextMenuAction::DeleteFolder(folder) => {
                 if let Some(outcome) = self.left_rail.delete_folder_safe(&folder) {
+                    self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                        folder_id: outcome.deleted_folder_id.clone(),
+                    });
                     if !self.live_workspace {
                         self.monitor_wire.record_wire_frame(
                             now_ms,
@@ -6220,8 +6331,9 @@ impl BoringShell {
                 format!("ctx_menu:new_agent:{id}")
             }
             ContextMenuAction::NewFolder => {
-                let name = self.left_rail.create_folder(None);
-                format!("ctx_menu:new_folder:{name}")
+                let folder_id = self.left_rail.create_folder(None);
+                self.enqueue_created_folder(&folder_id);
+                format!("ctx_menu:new_folder:{folder_id}")
             }
             ContextMenuAction::OpenStudio(tpl_id) => self.open_core_v2_session(&tpl_id, now_ms),
         }
@@ -9826,25 +9938,68 @@ impl BoringShell {
                     self.active_hold_delete = None;
                     self.anim_dirty = true;
                 }
-                if self.left_rail.dragged_session_id().is_some() {
+                if let Some(dragged_sid) = self.left_rail.dragged_session_id().map(str::to_owned) {
+                    let prev_folder = self
+                        .left_rail
+                        .sessions()
+                        .iter()
+                        .find(|s| s.id == dragged_sid)
+                        .and_then(|s| s.folder_id().map(ToOwned::to_owned));
                     let drop = self.compute_session_drop_target(rects, *x, *y, hit.as_deref());
                     if let Some(target) = drop {
                         if let Some(outcome) = self.left_rail.complete_session_drop(target) {
                             action = match outcome {
                                 SessionDropOutcome::Reordered { folder, index } => {
+                                    let new_folder = self
+                                        .left_rail
+                                        .sessions()
+                                        .iter()
+                                        .find(|s| s.id == dragged_sid)
+                                        .and_then(|s| s.folder_id().map(ToOwned::to_owned));
+                                    if prev_folder != new_folder {
+                                        self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                            session_id: dragged_sid.clone(),
+                                            folder_id: new_folder,
+                                        });
+                                    }
+                                    self.enqueue_dissolved_folder_deletes();
                                     let label = folder.as_deref().unwrap_or("root");
                                     format!("drag_session->folder:{label}:idx:{index}")
                                 }
                                 SessionDropOutcome::MovedToFolder(folder) => {
+                                    let new_folder = self
+                                        .left_rail
+                                        .sessions()
+                                        .iter()
+                                        .find(|s| s.id == dragged_sid)
+                                        .and_then(|s| s.folder_id().map(ToOwned::to_owned))
+                                        .or_else(|| Some(folder.clone()));
+                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                        session_id: dragged_sid.clone(),
+                                        folder_id: new_folder,
+                                    });
+                                    self.enqueue_dissolved_folder_deletes();
                                     format!("drag_session->folder:{folder}")
                                 }
                                 SessionDropOutcome::CreatedFolder {
                                     folder,
                                     target_session_id,
                                     dragged_session_id,
-                                } => format!(
-                                    "drag_session->group:{folder}:{target_session_id}+{dragged_session_id}"
-                                ),
+                                } => {
+                                    self.enqueue_created_folder(&folder);
+                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                        session_id: target_session_id.clone(),
+                                        folder_id: Some(folder.clone()),
+                                    });
+                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                        session_id: dragged_session_id.clone(),
+                                        folder_id: Some(folder.clone()),
+                                    });
+                                    self.enqueue_dissolved_folder_deletes();
+                                    format!(
+                                        "drag_session->group:{folder}:{target_session_id}+{dragged_session_id}"
+                                    )
+                                }
                             };
                         }
                     } else {
@@ -10122,7 +10277,7 @@ impl BoringShell {
             if folder.collapsed {
                 continue;
             }
-            let hdr_id = format!("folder_hdr_{}", folder.name);
+            let hdr_id = format!("folder_hdr_{}", folder.id);
             let Some(hdr_rect) = rects.iter().find(|r| r.id == hdr_id) else {
                 continue;
             };
@@ -10130,7 +10285,7 @@ impl BoringShell {
                 .left_rail
                 .sessions()
                 .iter()
-                .filter(|s| s.folder == folder.name)
+                .filter(|s| s.folder == folder.id)
                 .filter_map(|s| {
                     let tid = format!("session_tile_{}", s.id);
                     rects.iter().find(|r| r.id == tid)
@@ -10145,7 +10300,7 @@ impl BoringShell {
                     .position(|r| pointer_y < r.y + r.height * 0.5)
                     .unwrap_or(tile_rects.len());
                 return Some(DropTarget::ReorderSlot {
-                    folder: Some(folder.name.clone()),
+                    folder: Some(folder.id.clone()),
                     insert_index: slot,
                 });
             }
@@ -10230,6 +10385,29 @@ impl BoringShell {
         Some(next_id)
     }
 
+    fn enqueue_dissolved_folder_deletes(&mut self) {
+        for folder_id in self.left_rail.take_dissolved_folder_ids() {
+            self.pending_pty_actions
+                .push(PtyShellAction::DeleteFolder { folder_id });
+        }
+    }
+
+    fn enqueue_created_folder(&mut self, folder_id: &str) {
+        if let Some((idx, folder)) = self
+            .left_rail
+            .folders()
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.id == folder_id)
+        {
+            self.pending_pty_actions.push(PtyShellAction::CreateFolder {
+                folder_id: folder.id.clone(),
+                name: folder.name.clone(),
+                sort_order: i64::try_from(idx).unwrap_or(0),
+            });
+        }
+    }
+
     fn sync_terminal_session(&mut self) {
         self.sync_terminal_session_inner(true);
     }
@@ -10237,6 +10415,28 @@ impl BoringShell {
     fn sync_terminal_session_inner(&mut self, allow_reconnect: bool) {
         let active = self.left_rail.active_session_id().to_owned();
         if active.is_empty() {
+            self.terminal_select_anchor = None;
+            self.terminal.detach_stream();
+            let cols = self.terminal.screen().cols();
+            let rows = self.terminal.screen().rows();
+            let host_tele = *self.terminal.telemetry();
+            let mut empty_term = PtyStreamTerminal::new_empty("", cols, rows)
+                .unwrap_or_else(|_| PtyStreamTerminal::default_empty_80x24(""));
+            empty_term.set_session_name(String::new());
+            empty_term.set_telemetry(TelemetryStripData {
+                ctx_pct: None,
+                five_h_pct: None,
+                seven_d_pct: None,
+                pace_delta_pct: None,
+                cpu_pct: host_tele.cpu_pct,
+                ram_pct: host_tele.ram_pct,
+                ssd_pct: host_tele.ssd_pct,
+                link_offline: false,
+            });
+            self.terminal = empty_term;
+            if self.live_workspace {
+                self.monitor_wire.set_live_pty_info(None, None);
+            }
             return;
         }
         let (vp_w, vp_h) = self.last_viewport;
@@ -10304,9 +10504,11 @@ impl BoringShell {
             fresh
         };
 
-        let prev_term = std::mem::replace(&mut self.terminal, next_term);
-        if !prev_id.is_empty() {
+        let mut prev_term = std::mem::replace(&mut self.terminal, next_term);
+        if !prev_id.is_empty() && self.left_rail.sessions().iter().any(|s| s.id == prev_id) {
             self.session_terminals.insert(prev_id, prev_term);
+        } else {
+            prev_term.detach_stream();
         }
         if let Some(ref s) = active_meta {
             self.terminal.set_session_name(s.name.clone());
@@ -10332,15 +10534,21 @@ impl BoringShell {
         }
     }
 
-    fn spawn_live_shell_in_dir(&mut self, dir: PathBuf) -> String {
-        self.spawn_live_local_session(dir, "shell", None)
-    }
-
     fn spawn_live_local_session(
         &mut self,
         dir: PathBuf,
         agent: &str,
         custom_name: Option<&str>,
+    ) -> String {
+        self.spawn_live_local_session_in_folder(dir, agent, custom_name, None)
+    }
+
+    fn spawn_live_local_session_in_folder(
+        &mut self,
+        dir: PathBuf,
+        agent: &str,
+        custom_name: Option<&str>,
+        folder: Option<&str>,
     ) -> String {
         let ws = workspace_name_from_cwd(&dir);
         let host = self.local_hostname.clone();
@@ -10358,7 +10566,7 @@ impl BoringShell {
         };
         let id = self
             .left_rail
-            .create_live_shell_session(None, &title, &host, &ws);
+            .create_live_shell_session(folder, &title, &host, &ws);
         if agent_slug != "shell" {
             let folders = self.left_rail.folders().to_vec();
             let mut sessions = self.left_rail.sessions().to_vec();
@@ -10369,6 +10577,12 @@ impl BoringShell {
             self.left_rail
                 .replace_sessions(folders, sessions, Some(&id));
         }
+        let assigned_folder_id = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.folder_id().map(ToOwned::to_owned));
         let cwd_str = dir.to_string_lossy().into_owned();
         self.session_cwds.insert(id.clone(), dir);
         self.sync_terminal_session_inner(false);
@@ -10381,6 +10595,7 @@ impl BoringShell {
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
                 title: title.clone(),
+                folder_id: assigned_folder_id,
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: Some(cwd_str),
@@ -10440,6 +10655,7 @@ impl BoringShell {
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
                 title: title.clone(),
+                folder_id: None,
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -10463,17 +10679,28 @@ impl BoringShell {
     }
 
     fn spawn_quick_session(&mut self, now_ms: u64) -> String {
+        self.spawn_quick_session_in_folder(None, now_ms)
+    }
+
+    fn spawn_quick_session_in_folder(&mut self, folder: Option<&str>, now_ms: u64) -> String {
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
         if self.live_workspace {
             let dir = self.active_session_cwd().to_path_buf();
-            return self.spawn_live_shell_in_dir(dir);
+            return self.spawn_live_local_session_in_folder(dir, "shell", None, folder);
         }
-        let id = self.left_rail.create_quick_session(None);
+        let id = self.left_rail.create_quick_session(folder);
+        let assigned_folder_id = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.folder_id().map(ToOwned::to_owned));
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
                 title: id.clone(),
+                folder_id: assigned_folder_id,
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -10575,12 +10802,19 @@ impl BoringShell {
         }
 
         let mut folders = self.left_rail.folders().to_vec();
-        if !folders.iter().any(|f| f.name == tpl.folder) {
+        let tpl_folder_id = if let Some(existing) = folders
+            .iter()
+            .find(|f| f.id == tpl.folder || f.name == tpl.folder)
+        {
+            existing.id.clone()
+        } else {
             folders.push(FolderGroup {
+                id: tpl.folder.to_owned(),
                 name: tpl.folder.to_owned(),
                 collapsed: false,
             });
-        }
+            tpl.folder.to_owned()
+        };
         let mut sessions = self.left_rail.sessions().to_vec();
         let next_id = if sessions.iter().any(|s| s.id == tpl.id) {
             let mut n = 2usize;
@@ -10598,7 +10832,7 @@ impl BoringShell {
         sessions.push(SessionItem {
             id: next_id.clone(),
             name: display_name.clone(),
-            folder: tpl.folder.to_owned(),
+            folder: tpl_folder_id.clone(),
             host: tpl.host.to_owned(),
             workspace: tpl.workspace.to_owned(),
             agent_type: tpl.agent_type.to_owned(),
@@ -10618,6 +10852,7 @@ impl BoringShell {
             .push(PtyShellAction::CreateSession {
                 session_id: next_id.clone(),
                 title: display_name.clone(),
+                folder_id: Some(tpl_folder_id),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -10747,7 +10982,8 @@ impl BoringShell {
         if has_cmd {
             match key {
                 "n" if has_shift => {
-                    let name = self.left_rail.create_folder(None);
+                    let folder_id = self.left_rail.create_folder(None);
+                    self.enqueue_created_folder(&folder_id);
                     if !self.live_workspace {
                         self.monitor_wire.record_wire_frame(
                             now_ms,
@@ -10756,10 +10992,10 @@ impl BoringShell {
                             "service.call",
                             42,
                             64,
-                            json!({ "service_id": "ptyd", "action": "folder_create", "name": name }),
+                            json!({ "service_id": "ptyd", "action": "folder_create", "name": folder_id }),
                         );
                     }
-                    return format!("chord:cmd+shift+n->folder:{name}");
+                    return format!("chord:cmd+shift+n->folder:{folder_id}");
                 }
                 "n" => {
                     if is_double {
@@ -12127,9 +12363,23 @@ impl BoringShell {
     fn handle_menu_enter(&mut self, has_cmd: bool, has_shift: bool, now_ms: u64) -> Option<String> {
         if self.left_rail.inline_edit().is_some() {
             if let Some(outcome) = self.left_rail.commit_inline_edit() {
-                let action = match outcome {
-                    crate::left_rail::RenameOutcome::Session { .. } => "session_rename",
-                    crate::left_rail::RenameOutcome::Folder { .. } => "folder_rename",
+                let action = match &outcome {
+                    crate::left_rail::RenameOutcome::Session { id, to, .. } => {
+                        self.pending_pty_actions
+                            .push(PtyShellAction::RenameSession {
+                                session_id: id.clone(),
+                                title: to.clone(),
+                            });
+                        "session_rename"
+                    }
+                    crate::left_rail::RenameOutcome::Folder { id, to, .. } => {
+                        self.pending_pty_actions
+                            .push(PtyShellAction::RenameFolder {
+                                folder_id: id.clone(),
+                                name: to.clone(),
+                            });
+                        "folder_rename"
+                    }
                 };
                 self.sync_terminal_session();
                 if !self.live_workspace {
@@ -13036,6 +13286,9 @@ impl BoringShell {
             .or_else(|| other.strip_prefix("folder_del_"))
         {
             if let Some(outcome) = self.left_rail.delete_folder_safe(folder) {
+                self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                    folder_id: outcome.deleted_folder_id.clone(),
+                });
                 if !self.live_workspace {
                     self.monitor_wire.record_wire_frame(
                         now_ms,

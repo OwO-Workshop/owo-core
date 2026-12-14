@@ -1732,3 +1732,170 @@ fn issue_150_file_push_probes_controlmaster_runs_hardened_scp_and_rejects_unsafe
     let _ = fs::remove_dir_all(&ctl_dir);
     Ok(())
 }
+
+#[test]
+fn ticket_243_scrollback_strip_ansi_overview_folders_auto_folder_id_and_manifest_budget(
+) -> TestResult {
+    let dir = ScratchDir::new("t243")?;
+    let mut svc = PtydService::open(PtydConfig::in_dir(dir.path()))?;
+
+    // 1. Auto-generated folder_id when omitted (including collision avoidance on duplicate names).
+    let f1 = svc.dispatch_action(
+        "folder_create",
+        to_map(json!({ "name": "Backend Ops", "sort_order": 1 }))?,
+    )?;
+    let f1_id = f1
+        .get("folder_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing auto-generated folder_id for first folder")?
+        .to_owned();
+    assert_eq!(f1.get("name").and_then(Value::as_str), Some("Backend Ops"));
+    assert_eq!(f1.get("sort_order").and_then(Value::as_i64), Some(1));
+
+    let f2 = svc.dispatch_action(
+        "folder_create",
+        to_map(json!({ "name": "Backend Ops", "sort_order": 2 }))?,
+    )?;
+    let f2_id = f2
+        .get("folder_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing auto-generated folder_id for second folder")?
+        .to_owned();
+    assert_ne!(f1_id, f2_id, "auto-generated folder IDs must be unique");
+
+    // 2. `build_state_projection` includes bounded `folders: [{ folder_id, name, sort_order }]`.
+    let (_summary, overview) = svc.build_state_projection()?;
+    let overview_bytes = serde_json::to_vec(&overview)?;
+    assert!(overview_bytes.len() <= owo_ctl::MAX_STATE_PAYLOAD_BYTES);
+    let folders_arr = overview
+        .get("folders")
+        .and_then(Value::as_array)
+        .ok_or("overview projection must include folders array")?;
+    assert_eq!(folders_arr.len(), 2);
+    assert_eq!(
+        folders_arr[0].get("folder_id").and_then(Value::as_str),
+        Some(f1_id.as_str())
+    );
+    assert_eq!(
+        folders_arr[0].get("name").and_then(Value::as_str),
+        Some("Backend Ops")
+    );
+    assert_eq!(
+        folders_arr[0].get("sort_order").and_then(Value::as_i64),
+        Some(1)
+    );
+
+    // 3. `session_scrollback` supports optional `strip_ansi` (default false).
+    let _ = svc.dispatch_action(
+        "session_create",
+        to_map(json!({
+            "session_id": "s-ansi",
+            "title": "ansi-check",
+            "folder_id": f1_id,
+            "spawn_pty": false
+        }))?,
+    )?;
+    let raw_ansi = "\x1b[32;1mPASS\x1b[0m \x1b]0;Window Title\x07hello plain\n";
+    svc.store()
+        .save_session_scrollback("s-ansi", raw_ansi.as_bytes())?;
+
+    let raw_res = svc.dispatch_action(
+        "session_scrollback",
+        to_map(json!({ "session_id": "s-ansi" }))?,
+    )?;
+    assert_eq!(raw_res.get("text").and_then(Value::as_str), Some(raw_ansi));
+
+    let clean_res = svc.dispatch_action(
+        "session_scrollback",
+        to_map(json!({ "session_id": "s-ansi", "strip_ansi": true }))?,
+    )?;
+    assert_eq!(
+        clean_res.get("text").and_then(Value::as_str),
+        Some("PASS hello plain\n")
+    );
+
+    // 4. Manifest exposes `strip_ansi`, `cwd`/`args`/`spawn_pty`, optional `folder_id`,
+    //    and the full `service.register` frame stays strictly < 8 KiB.
+    let manifest = build_ability_manifest();
+    let create_cmd = manifest
+        .commands
+        .iter()
+        .find(|c| c.name == "ptyd.session_create")
+        .ok_or("missing ptyd.session_create")?;
+    let create_props = create_cmd
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or("missing session_create properties")?;
+    assert!(create_props.contains_key("cwd"));
+    assert!(create_props.contains_key("args"));
+    assert!(create_props.contains_key("spawn_pty"));
+
+    let scroll_cmd = manifest
+        .commands
+        .iter()
+        .find(|c| c.name == "ptyd.session_scrollback")
+        .ok_or("missing ptyd.session_scrollback")?;
+    let scroll_props = scroll_cmd
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or("missing session_scrollback properties")?;
+    assert!(scroll_props.contains_key("strip_ansi"));
+
+    let folder_cmd = manifest
+        .commands
+        .iter()
+        .find(|c| c.name == "ptyd.folder_create")
+        .ok_or("missing ptyd.folder_create")?;
+    let folder_req = folder_cmd
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or("missing folder_create required")?;
+    assert_eq!(folder_req, &vec![Value::String("name".to_owned())]);
+
+    let reg = owo_ctl::RegisterParams {
+        service_id: "ptyd".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        pid: std::process::id(),
+        host_id: None,
+        capabilities: vec!["state".to_owned(), "streams".to_owned()],
+        abilities: manifest,
+        extra: Map::new(),
+    };
+    let reg_map = match serde_json::to_value(&reg)? {
+        Value::Object(m) => m,
+        _ => return Err("register params must serialize as object".into()),
+    };
+    let reg_env = owo_ctl::Envelope::Req {
+        id: 1,
+        method: "service.register".to_owned(),
+        params: reg_map,
+    };
+    let reg_frame_len = serde_json::to_vec(&reg_env)?.len();
+    assert!(
+        reg_frame_len < 8_192,
+        "full service.register frame ({reg_frame_len} B) must stay strictly < 8 KiB"
+    );
+
+    // 5. Many long folders still stay bounded <= MAX_STATE_PAYLOAD_BYTES.
+    for idx in 0..80 {
+        let _ = svc.dispatch_action(
+            "folder_create",
+            to_map(json!({
+                "name": format!("Long Folder Name Number {idx} With Extra Padding"),
+                "sort_order": idx
+            }))?,
+        )?;
+    }
+    let (_summary2, bounded_overview) = svc.build_state_projection()?;
+    let bounded_len = serde_json::to_vec(&bounded_overview)?.len();
+    assert!(
+        bounded_len <= owo_ctl::MAX_STATE_PAYLOAD_BYTES,
+        "bounded overview ({bounded_len} B) exceeded MAX_STATE_PAYLOAD_BYTES"
+    );
+    Ok(())
+}

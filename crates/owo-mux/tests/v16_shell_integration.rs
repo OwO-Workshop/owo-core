@@ -5667,6 +5667,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     assert_eq!(
         shell.left_rail().inline_edit().map(|e| &e.target),
         Some(&InlineEditTarget::Folder {
+            id: "Remote".into(),
             original_name: "Remote".into()
         })
     );

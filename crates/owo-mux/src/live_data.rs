@@ -161,6 +161,14 @@ pub struct LivePtySessionMeta {
     pub agent_profile: Option<String>,
 }
 
+/// Projection of one `owo-ptyd` folder returned by `folder_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePtyFolderMeta {
+    pub folder_id: String,
+    pub name: String,
+    pub sort_order: i64,
+}
+
 /// Session descriptor passed to [`LiveDataPoller`] for 2-second off-thread descendant `ps`
 /// unwrapping and Layer B bounded local transcript CTX discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2280,6 +2288,41 @@ pub fn map_ptyd_sessions(
             child_pid,
             command,
             agent_profile,
+        });
+    }
+    out
+}
+
+/// Parses an `owo-ptyd` `folder_list` JSON result into authoritative [`LivePtyFolderMeta`] entries.
+#[must_use]
+pub fn map_ptyd_folders(result: &Map<String, Value>) -> Vec<LivePtyFolderMeta> {
+    let Some(items) = result.get("folders").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(folder_id) = obj
+            .get("folder_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(folder_id);
+        let sort_order = obj.get("sort_order").and_then(Value::as_i64).unwrap_or(0);
+        out.push(LivePtyFolderMeta {
+            folder_id: folder_id.to_owned(),
+            name: name.to_owned(),
+            sort_order,
         });
     }
     out

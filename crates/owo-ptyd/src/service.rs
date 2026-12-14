@@ -66,6 +66,7 @@ pub const MAX_RPC_SCROLLBACK_BYTES: usize = 192 * 1024;
 const DEFAULT_HANDOFF_GRACE_MS: u64 = 100;
 
 static SESSION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static FOLDER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Unified service-level error type for `owo-ptyd`.
 #[derive(Debug)]
@@ -638,6 +639,8 @@ struct SessionScrollbackParams {
     session_id: String,
     #[serde(default)]
     tail_lines: Option<usize>,
+    #[serde(default)]
+    strip_ansi: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,7 +650,8 @@ struct SessionIdParams {
 
 #[derive(Debug, Deserialize)]
 struct FolderCreateParams {
-    folder_id: String,
+    #[serde(default)]
+    folder_id: Option<String>,
     name: String,
     #[serde(default)]
     sort_order: i64,
@@ -789,10 +793,13 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("host_id", "string"),
                         ("transport", "string"),
                         ("program", "string"),
+                        ("args", "array"),
+                        ("cwd", "string"),
                         ("cols", "integer"),
                         ("rows", "integer"),
                         ("provider", "string"),
                         ("auth_profile", "string"),
+                        ("spawn_pty", "boolean"),
                     ],
                 ),
             ),
@@ -860,7 +867,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 true,
                 schema(
                     &["session_id"],
-                    &[("session_id", "string"), ("tail_lines", "integer")],
+                    &[
+                        ("session_id", "string"),
+                        ("tail_lines", "integer"),
+                        ("strip_ansi", "boolean"),
+                    ],
                 ),
             ),
             cmd(
@@ -878,7 +889,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 Reversibility::Reversible,
                 false,
                 schema(
-                    &["folder_id", "name"],
+                    &["name"],
                     &[
                         ("folder_id", "string"),
                         ("name", "string"),
@@ -1474,6 +1485,35 @@ impl PtydService {
         Ok(self.store.create_folder(folder_id, name, sort_order)?)
     }
 
+    fn allocate_folder_id(&self, name: &str) -> Result<String, PtydError> {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let base = slug.trim_matches('-');
+        let base = if base.is_empty() { "folder" } else { base };
+        if self.store.get_folder(base)?.is_none() {
+            return Ok(base.to_owned());
+        }
+        loop {
+            let seq = FOLDER_ID_SEQ.fetch_add(1, Ordering::AcqRel);
+            let candidate = format!("{base}-{seq}");
+            if self.store.get_folder(&candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+    }
+
     /// Lists folders from `ptyd.db`.
     pub fn list_folders(&self) -> Result<Vec<FolderRecord>, PtydError> {
         Ok(self.store.list_folders()?)
@@ -1900,11 +1940,21 @@ impl PtydService {
                 } else {
                     (bytes.as_slice(), false)
                 };
-                let text = String::from_utf8_lossy(slice).into_owned();
+                let raw_text = String::from_utf8_lossy(slice);
+                let text = if params.strip_ansi {
+                    owo_ctl::strip_ansi(&raw_text)
+                } else {
+                    raw_text.into_owned()
+                };
+                let returned_bytes = if params.strip_ansi {
+                    text.len()
+                } else {
+                    slice.len()
+                };
                 to_map(&json!({
                     "session_id": params.session_id,
                     "byte_len": total_bytes,
-                    "returned_bytes": slice.len(),
+                    "returned_bytes": returned_bytes,
                     "line_count": total_lines,
                     "truncated": truncated,
                     "text": text
@@ -1917,7 +1967,11 @@ impl PtydService {
             }
             "folder_create" => {
                 let params: FolderCreateParams = parse_args(val, action)?;
-                let rec = self.create_folder(&params.folder_id, &params.name, params.sort_order)?;
+                let folder_id = match params.folder_id.as_deref().map(str::trim) {
+                    Some(id) if !id.is_empty() => id.to_owned(),
+                    _ => self.allocate_folder_id(&params.name)?,
+                };
+                let rec = self.create_folder(&folder_id, &params.name, params.sort_order)?;
                 to_map(&rec)
             }
             "folder_list" => {
@@ -2055,6 +2109,17 @@ impl PtydService {
             })
             .collect();
 
+        let mut folder_items: Vec<Value> = folders
+            .iter()
+            .map(|f| {
+                json!({
+                    "folder_id": truncate_chars(&f.folder_id, 36),
+                    "name": truncate_chars(&f.name, 32),
+                    "sort_order": f.sort_order,
+                })
+            })
+            .collect();
+
         let mut box_items: Vec<Value> = links
             .iter()
             .map(|b| {
@@ -2077,6 +2142,7 @@ impl PtydService {
                 "folder_count": folders.len(),
                 "truncated": truncated,
                 "sessions": session_items,
+                "folders": folder_items,
                 "boxes": box_items,
             }))?;
             let encoded_len = serde_json::to_vec(&candidate).map_or(usize::MAX, |v| v.len());
@@ -2087,6 +2153,9 @@ impl PtydService {
             if !session_items.is_empty() {
                 let keep = session_items.len() / 2;
                 session_items.truncate(keep);
+            } else if !folder_items.is_empty() {
+                let keep = folder_items.len() / 2;
+                folder_items.truncate(keep);
             } else if !box_items.is_empty() {
                 let keep = box_items.len() / 2;
                 box_items.truncate(keep);
