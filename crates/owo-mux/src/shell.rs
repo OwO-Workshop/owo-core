@@ -10231,6 +10231,10 @@ impl BoringShell {
     }
 
     fn sync_terminal_session(&mut self) {
+        self.sync_terminal_session_inner(true);
+    }
+
+    fn sync_terminal_session_inner(&mut self, allow_reconnect: bool) {
         let active = self.left_rail.active_session_id().to_owned();
         if active.is_empty() {
             return;
@@ -10318,7 +10322,8 @@ impl BoringShell {
                 self.terminal.attached_fd(),
             );
         }
-        if self.live_pty_enabled
+        if allow_reconnect
+            && self.live_pty_enabled
             && !self.terminal.is_attached()
             && self.terminal.link_state() != SessionLinkState::Disconnected
         {
@@ -10366,7 +10371,7 @@ impl BoringShell {
         }
         let cwd_str = dir.to_string_lossy().into_owned();
         self.session_cwds.insert(id.clone(), dir);
-        self.sync_terminal_session();
+        self.sync_terminal_session_inner(false);
         let program = if agent_slug == "shell" {
             None
         } else {
@@ -10430,7 +10435,7 @@ impl BoringShell {
             self.left_rail
                 .replace_sessions(folders, sessions, Some(&id));
         }
-        self.sync_terminal_session();
+        self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
@@ -10464,7 +10469,7 @@ impl BoringShell {
             return self.spawn_live_shell_in_dir(dir);
         }
         let id = self.left_rail.create_quick_session(None);
-        self.sync_terminal_session();
+        self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
@@ -10608,7 +10613,7 @@ impl BoringShell {
         });
         self.left_rail
             .replace_sessions(folders, sessions, Some(&next_id));
-        self.sync_terminal_session();
+        self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: next_id.clone(),
@@ -14485,5 +14490,125 @@ mod helper_intent_tests {
         let _ = shell.tick_animations(past_wander);
         assert!((shell.left_rail.habitat().x - start_x).abs() < f64::EPSILON);
         assert!((shell.left_rail.habitat().target_x - start_x).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn ticket_242_new_session_spawns_queue_create_without_preceding_reconnect() {
+        let mut live_shell = BoringShell::with_v16_live_workspace(
+            Some(PathBuf::from("/tmp")),
+            Some("test-host".to_owned()),
+        );
+        live_shell.live_pty_enabled = true;
+        let _ = live_shell.take_pty_actions();
+
+        let local_id =
+            live_shell.spawn_live_local_session(PathBuf::from("/tmp"), "claude", Some("my-claude"));
+        let local_actions = live_shell.take_pty_actions();
+        assert!(
+            !local_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "spawn_live_local_session must not emit ReconnectActive before CreateSession: {local_actions:?}"
+        );
+        assert_eq!(local_actions.len(), 1);
+        assert!(matches!(
+            &local_actions[0],
+            PtyShellAction::CreateSession {
+                session_id,
+                title,
+                agent,
+                program,
+                ..
+            } if session_id == &local_id
+                && title == "my-claude"
+                && agent.as_deref() == Some("claude")
+                && program.as_deref() == Some("claude")
+        ));
+
+        let quick_live_id = live_shell.spawn_quick_session(10_000);
+        let quick_live_actions = live_shell.take_pty_actions();
+        assert!(
+            !quick_live_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "live spawn_quick_session must not emit ReconnectActive: {quick_live_actions:?}"
+        );
+        assert_eq!(quick_live_actions.len(), 1);
+        assert!(matches!(
+            &quick_live_actions[0],
+            PtyShellAction::CreateSession { session_id, .. } if session_id == &quick_live_id
+        ));
+
+        let remote_slot = LiveRemoteHostSlot {
+            host_id: "prod-box".to_owned(),
+            transport: "ssh".to_owned(),
+            target: Some("ops@prod-box".to_owned()),
+            link_state: Some("connected".to_owned()),
+        };
+        let remote_id = live_shell.spawn_live_remote_session(&remote_slot, "shell", Some("ops"));
+        let remote_actions = live_shell.take_pty_actions();
+        assert!(
+            !remote_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "spawn_live_remote_session must not emit ReconnectActive: {remote_actions:?}"
+        );
+        assert_eq!(remote_actions.len(), 1);
+        assert!(matches!(
+            &remote_actions[0],
+            PtyShellAction::CreateSession {
+                session_id,
+                host_id,
+                ..
+            } if session_id == &remote_id && host_id.as_deref() == Some("prod-box")
+        ));
+
+        // Demo workspace quick spawn and template spawn must also skip ReconnectActive.
+        let mut demo_shell = BoringShell::with_v16_demo_workspace();
+        demo_shell.live_pty_enabled = true;
+        let _ = demo_shell.take_pty_actions();
+
+        let quick_demo_id = demo_shell.spawn_quick_session(20_000);
+        let quick_demo_actions = demo_shell.take_pty_actions();
+        assert!(
+            !quick_demo_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "demo spawn_quick_session must not emit ReconnectActive: {quick_demo_actions:?}"
+        );
+        assert_eq!(quick_demo_actions.len(), 1);
+        assert!(matches!(
+            &quick_demo_actions[0],
+            PtyShellAction::CreateSession { session_id, .. } if session_id == &quick_demo_id
+        ));
+
+        demo_shell
+            .session_picker_name_editor
+            .set_text("custom-copy");
+        let _ = demo_shell.open_core_v2_session("mux-dev", 21_000);
+        let picker_actions = demo_shell.take_pty_actions();
+        assert!(
+            !picker_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "open_core_v2_session creating a new session must not emit ReconnectActive: {picker_actions:?}"
+        );
+        assert_eq!(picker_actions.len(), 1);
+        assert!(matches!(
+            &picker_actions[0],
+            PtyShellAction::CreateSession { title, .. } if title == "custom-copy"
+        ));
+
+        // Switching to an existing detached session must still emit ReconnectActive.
+        assert!(demo_shell.left_rail.select_session("mux-dev"));
+        demo_shell.sync_terminal_session();
+        let switch_actions = demo_shell.take_pty_actions();
+        assert!(
+            switch_actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::ReconnectActive { session_id } if session_id == "mux-dev"
+            )),
+            "switching to an existing detached session must still queue ReconnectActive: {switch_actions:?}"
+        );
     }
 }

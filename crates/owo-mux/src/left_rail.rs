@@ -1564,14 +1564,12 @@ impl LeftRailState {
         host: &str,
         workspace: &str,
     ) -> String {
-        let seq = self.next_session_seq;
-        self.next_session_seq = self.next_session_seq.saturating_add(1);
+        let (seq, id) = self.alloc_unique_session_id("local");
         let target_folder = folder
             .map(str::trim)
             .filter(|f| !f.is_empty())
             .map(|f| self.ensure_folder_exists(f))
             .unwrap_or_default();
-        let id = format!("local-{seq}");
         let base_name = if name.trim().is_empty() {
             "shell"
         } else {
@@ -2319,6 +2317,25 @@ impl LeftRailState {
         }
     }
 
+    /// Advances `next_session_seq` past the highest numeric suffix of any `local-<n>` or
+    /// `scratch-<n>` session ID in `ids` (including detached `ptyd` rows), preventing collisions.
+    pub fn bump_next_session_seq_past<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        if let Some(max_seq) = max_generated_session_seq(ids) {
+            self.next_session_seq = self.next_session_seq.max(max_seq.saturating_add(1));
+        }
+    }
+
+    fn alloc_unique_session_id(&mut self, prefix: &str) -> (u64, String) {
+        loop {
+            let seq = self.next_session_seq;
+            self.next_session_seq = self.next_session_seq.saturating_add(1);
+            let candidate = format!("{prefix}-{seq}");
+            if !self.sessions.iter().any(|s| s.id == candidate) || seq == u64::MAX {
+                return (seq, candidate);
+            }
+        }
+    }
+
     /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`).
     pub fn replace_sessions(
         &mut self,
@@ -2327,7 +2344,16 @@ impl LeftRailState {
         active_id: Option<&str>,
     ) {
         self.folders = folders;
-        self.sessions = sessions;
+        let mut seen_ids = std::collections::HashSet::with_capacity(sessions.len());
+        self.sessions = sessions
+            .into_iter()
+            .filter(|s| seen_ids.insert(s.id.clone()))
+            .collect();
+        if let Some(max_seq) =
+            max_generated_session_seq(self.sessions.iter().map(|s| s.id.as_str()))
+        {
+            self.next_session_seq = self.next_session_seq.max(max_seq.saturating_add(1));
+        }
         for s in &mut self.sessions {
             if !s.folder.trim().is_empty() || !self.optional_folders {
                 s.folder = ensure_folder_in(&mut self.folders, &s.folder);
@@ -2369,8 +2395,7 @@ impl LeftRailState {
     /// Creates a new quick shell session (`Cmd+N`) in the target or active session's folder
     /// (or top-level ungrouped when `optional_folders` is enabled and no explicit folder is given).
     pub fn create_quick_session(&mut self, folder: Option<&str>) -> String {
-        let seq = self.next_session_seq;
-        self.next_session_seq = self.next_session_seq.saturating_add(1);
+        let (seq, id) = self.alloc_unique_session_id("scratch");
         let target_folder = if self.optional_folders {
             folder
                 .map(str::trim)
@@ -2384,7 +2409,6 @@ impl LeftRailState {
                 .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
             self.ensure_folder_exists(&raw_folder)
         };
-        let id = format!("scratch-{seq}");
         let buddy_id = self.next_unique_buddy_id();
         let item = SessionItem {
             id: id.clone(),
@@ -6228,6 +6252,16 @@ fn ensure_folder_in(folders: &mut Vec<FolderGroup>, folder_name: &str) -> String
     owned
 }
 
+fn parse_generated_session_seq(id: &str) -> Option<u64> {
+    id.strip_prefix("local-")
+        .or_else(|| id.strip_prefix("scratch-"))
+        .and_then(|suffix| suffix.parse::<u64>().ok())
+}
+
+fn max_generated_session_seq<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<u64> {
+    ids.into_iter().filter_map(parse_generated_session_seq).max()
+}
+
 fn prop_state_is_active(state: &str, animation: &str) -> bool {
     let s = state.trim().to_ascii_lowercase();
     let a = animation.trim().to_ascii_lowercase();
@@ -6733,5 +6767,72 @@ mod v16_session_card_layout_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn ticket_242_replace_sessions_dedups_and_bumps_next_session_seq_past_detached() {
+        let mut rail = LeftRailState::live_local("work", "mbp", "work");
+        let make_item = |id: &str, name: &str| SessionItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: String::new(),
+            host: "mbp".to_owned(),
+            workspace: "work".to_owned(),
+            agent_type: "shell".into(),
+            kind: SessionKind::Shell,
+            status: SessionStatus::Running,
+            link_state: SessionLinkState::Connected,
+            disconnected: false,
+            ctx_pct: None,
+            buddy_id: "owo_bot".into(),
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+        };
+
+        rail.replace_sessions(
+            Vec::new(),
+            vec![
+                make_item("local-1", "first-1"),
+                make_item("local-3", "first-3"),
+                make_item("local-3", "duplicate-3"),
+            ],
+            Some("local-3"),
+        );
+
+        let ids: Vec<&str> = rail.sessions().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["local-1", "local-3"]);
+        assert_eq!(rail.sessions()[1].name, "first-3");
+        assert!(
+            rail.next_session_seq >= 4,
+            "next_session_seq must advance past local-3; got {}",
+            rail.next_session_seq
+        );
+
+        rail.bump_next_session_seq_past(["local-4", "scratch-2", "non-numeric"]);
+        assert!(
+            rail.next_session_seq >= 5,
+            "next_session_seq must advance past detached local-4; got {}",
+            rail.next_session_seq
+        );
+
+        let id5 = rail.create_live_shell_session(None, "alpha", "mbp", "alpha");
+        let id6 = rail.create_live_shell_session(None, "beta", "mbp", "beta");
+        let id7 = rail.create_quick_session(None);
+        assert_eq!(id5, "local-5");
+        assert_eq!(id6, "local-6");
+        assert_eq!(id7, "scratch-7");
+
+        // Even if a conflicting ID is already present in self.sessions, creators must skip it.
+        rail.sessions.push(make_item("local-8", "preexisting-8"));
+        let id9 = rail.create_live_shell_session(None, "gamma", "mbp", "gamma");
+        assert_eq!(id9, "local-9");
+
+        rail.sessions.push(make_item("scratch-10", "preexisting-10"));
+        let id11 = rail.create_quick_session(None);
+        assert_eq!(id11, "scratch-11");
+
+        let unique: std::collections::HashSet<&str> =
+            rail.sessions().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(unique.len(), rail.sessions().len());
     }
 }
