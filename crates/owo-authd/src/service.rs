@@ -392,6 +392,7 @@ pub struct AuthService<K: KeychainBackend> {
     store: AuthStore,
     keychain: K,
     config: AuthConfig,
+    workspace: crate::workspace::Workspace,
     probe_runner: Option<Box<dyn ProbeRunner>>,
     switch_executor: Option<Box<dyn SwitchExecutor>>,
     provider_quotas: BTreeMap<String, ProviderQuotaReading>,
@@ -407,11 +408,21 @@ impl<K: KeychainBackend> AuthService<K> {
             store,
             keychain,
             config,
+            workspace: crate::workspace::Workspace::default(),
             probe_runner: None,
             switch_executor: None,
             provider_quotas: BTreeMap::new(),
             seq: AtomicU64::new(1),
         }
+    }
+
+    /// Inject an isolated helper and deadline without consulting the local usage cache.
+    pub fn set_workspace_helper(
+        &mut self,
+        path: std::path::PathBuf,
+        deadline: std::time::Duration,
+    ) {
+        self.workspace.helper = Some((path, deadline));
     }
 
     /// Records an ephemeral per-provider quota reading (published on `service_id = "auth"`,
@@ -1586,6 +1597,14 @@ impl<K: KeychainBackend> AuthService<K> {
     ) -> Result<(Map<String, Value>, bool), AuthError> {
         let normalized = action.strip_prefix("auth.").unwrap_or(action);
         match normalized {
+            "workspace_status" | "workspace_refresh" => {
+                let query = parse_args(arguments, normalized)?;
+                Ok((
+                    self.workspace
+                        .query(query, normalized == "workspace_refresh", &self.config)?,
+                    false,
+                ))
+            }
             "list" => {
                 let args: ListArgs = parse_args(arguments, normalized)?;
                 let res = self.list(args.host_id.as_deref(), args.include_disabled)?;
@@ -1737,10 +1756,34 @@ fn cmd_spec(
     }
 }
 
+fn workspace_command(start: bool) -> CommandSpec {
+    let mut command = if start {
+        cmd_spec(
+            "auth.workspace_refresh",
+            "Start one external ticket and provider refresh. Read workspace_status for completion.",
+            RiskTier::Write,
+            false,
+            false,
+        )
+    } else {
+        cmd_spec("auth.workspace_status","Read cached local tickets, provider observations and usage without running provider tools.",RiskTier::ReadOnly,false,true)
+    };
+    command.input_schema.insert("properties".into(),serde_json::json!({"cwd":{"type":"string","description":"Absolute local workspace directory"}}));
+    command
+        .input_schema
+        .insert("required".into(), serde_json::json!(["cwd"]));
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command
+}
+
 /// Builds the canonical [`AbilityManifest`] advertised by `owo-authd` under `service_id = "auth"`.
 pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
     let manifest = AbilityManifest {
         commands: vec![
+            workspace_command(false),
+            workspace_command(true),
             cmd_spec(
                 "auth.list",
                 "List enabled fleet auth profiles, tunnel states, and pending handoffs scoped by host_id",

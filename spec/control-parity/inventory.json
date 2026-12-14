@@ -3,8 +3,8 @@
     {
       "service": "auth",
       "source": "core",
-      "human": "Account picker and profile commands",
-      "observable": "Selected account, sessions and probe results",
+      "human": "Account picker, workspace tickets, ⌘R and profile commands",
+      "observable": "Selected account, sessions, cached tickets, quotas, probe results and helper invocation count",
       "actions": [
         "auth.list",
         "auth.login",
@@ -17,7 +17,9 @@
         "auth.session_register",
         "auth.session_remove",
         "auth.switch",
-        "auth.switch_confirm"
+        "auth.switch_confirm",
+        "auth.workspace_refresh",
+        "auth.workspace_status"
       ]
     },
     {
@@ -204,7 +206,7 @@
   "gaps": [
     {
       "product": "mux",
-      "human": "Ticket polling, helper launch and artifact scan",
+      "human": "Helper launch",
       "status": "missing",
       "reason": "Direct integrations require owner routes and replay"
     },

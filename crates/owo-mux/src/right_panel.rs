@@ -722,6 +722,9 @@ impl RightPanelState {
         let now_ms = self
             .now_unix_ms_override
             .unwrap_or_else(crate::live_data::current_unix_ms);
+        if !self.tickets.is_empty() && self.tickets_empty_reason.is_some() {
+            return "Cached · retry ⌘R".to_owned();
+        }
         format_tickets_updated_label(self.tickets_updated_unix_ms, now_ms)
     }
 

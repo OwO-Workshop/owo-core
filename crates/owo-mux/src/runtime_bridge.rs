@@ -1096,6 +1096,7 @@ pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> 
 
 #[derive(Debug, Clone, Default)]
 struct CachedSessionTickets {
+    cwd: PathBuf,
     tickets: Vec<TicketEntry>,
     empty_reason: Option<String>,
     updated_unix_ms: Option<u64>,
@@ -1144,6 +1145,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     links: Option<(PathBuf, LinkOpener)>,
     pending_refresh_request: Option<RefreshRequest>,
     pending_owod_refresh: bool,
+    workspace_refresh: Option<(String, String)>,
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
     ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
@@ -1329,6 +1331,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             links: None,
             pending_refresh_request: None,
             pending_owod_refresh: false,
+            workspace_refresh: None,
             discovered_component_plugins: BTreeMap::new(),
             discovered_service_plugins: BTreeMap::new(),
             ptyd_remote_hosts: BTreeMap::new(),
@@ -2261,7 +2264,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(ref poller) = self.live_poller {
             poller.set_active_session(active_sid.clone(), active_cwd.clone());
         }
-        if self.active_right_panel_session_id == active_sid {
+        let changed_cwd = self.session_tickets_cache.get(&active_sid)
+            .is_some_and(|cached| cached.cwd != active_cwd);
+        if changed_cwd {
+            self.session_tickets_cache.remove(&active_sid);
+        }
+        if self.active_right_panel_session_id == active_sid && !changed_cwd {
             if self.shell.is_live_workspace()
                 && self.shell.right_panel().active_workspace_label.is_none()
             {
@@ -2409,6 +2417,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             (_, RefreshRequest::LiveRefresh) => Some(RefreshRequest::LiveRefresh),
         };
         if req == RefreshRequest::LiveRefresh {
+            // Only an explicit user action may start the external probe.
+            self.workspace_refresh = Some((
+                self.shell.left_rail().active_session_id().to_owned(),
+                self.shell
+                    .active_session_cwd()
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
             self.trigger_live_refresh();
         }
     }
@@ -2527,6 +2543,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .map(|c| c.tickets.clone());
         let scope_label = self.scope_label_for_tickets(&target_sid, cwd, &refresh.tickets);
         let cached = CachedSessionTickets {
+            cwd: cwd.to_path_buf(),
             tickets: refresh.tickets,
             empty_reason: (!refresh.empty_message.is_empty()).then_some(refresh.empty_message),
             updated_unix_ms: Some(updated_unix_ms),
@@ -2744,7 +2761,73 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         (auth_online, speak_online, ptyd_online)
     }
 
-    /// Applies background CLI-probed auth providers (`agy`, `gh`, `tailscale`) merged with
+    fn apply_workspace_status(
+        &mut self,
+        sid: String,
+        cwd: &str,
+        result: Option<&Map<String, Value>>,
+    ) {
+        if self.shell.left_rail().active_session_id() != sid
+            || self.shell.active_session_cwd() != Path::new(cwd)
+        {
+            return;
+        }
+        let Some(data) = result else {
+            self.shell.right_panel_mut().tickets_empty_reason =
+                Some("OwO Auth unavailable. Retry with ⌘R.".to_owned());
+            return;
+        };
+        self.apply_cli_auth_providers(map_auth_list_to_providers(data, current_unix_ms()));
+        if let Some(items) = data.get("quotas").and_then(Value::as_array) {
+            for value in items {
+                match serde_json::from_value::<ProviderQuotaReading>(value.clone()) {
+                    Ok(reading) => {
+                        let _ = self.shell.set_provider_quota(reading, false);
+                    }
+                    Err(err) => eprintln!("Invalid owner quota: {err}"),
+                }
+            }
+        }
+        let failed = data.get("failed") == Some(&Value::Bool(true));
+        let Some(updated) = data.get("updated_unix_ms").and_then(Value::as_u64) else {
+            let message = if data.get("refreshing") == Some(&Value::Bool(true)) {
+                "Refreshing issues…"
+            } else if failed {
+                "Refresh failed. Check gh and retry with ⌘R."
+            } else {
+                "Press ⌘R to refresh issues."
+            };
+            self.shell.right_panel_mut().tickets_empty_reason = Some(message.to_owned());
+            return;
+        };
+        if let Some(rows) = data.get("tickets") {
+            match crate::live_data::parse_gh_issues_json(&rows.to_string(), None) {
+                Ok(tickets) => {
+                    let empty_message = if failed {
+                        "Refresh failed. Showing cached issues."
+                    } else if data.get("stale") == Some(&Value::Bool(true)) {
+                        "Cached issues. Refresh with ⌘R."
+                    } else if tickets.is_empty() {
+                        "No open issues"
+                    } else {
+                        ""
+                    };
+                    self.apply_session_tickets_update(
+                        sid,
+                        Path::new(cwd),
+                        IssuesRefresh {
+                            tickets,
+                            empty_message: empty_message.to_owned(),
+                        },
+                        updated,
+                    );
+                }
+                Err(err) => eprintln!("Invalid ticket snapshot: {err}"),
+            }
+        }
+    }
+
+    /// Applies owner-projected auth providers (`agy`, `gh`, `tailscale`) merged with
     /// any live `owo-authd` profiles into the Top Bar & Fleet Auth popover.
     pub fn apply_cli_auth_providers(&mut self, providers: Vec<AuthProviderSummary>) {
         self.cli_auth_providers = providers;
@@ -4283,6 +4366,10 @@ enum PendingMuxReq {
     LogUnsubscribe,
     ServiceHealth,
     AuthList,
+    Workspace {
+        sid: String,
+        cwd: String,
+    },
     AuthSwitch,
     AuthSwitchConfirm,
     AuthLogin,
@@ -5912,6 +5999,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut last_health_at: Option<Instant> = None;
     let mut auth_online = false;
     let mut auth_pending = false;
+    let mut workspace_pending = false;
+    let mut workspace_last = None;
+    let mut workspace_target: Option<(String, String)> = None;
+    let mut workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
     let mut last_auth_at: Option<Instant> = None;
     let mut speak_online = false;
     let mut speak_pending = false;
@@ -5983,7 +6074,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             cols,
             rows,
             (actions, auth_actions, buddy_actions, mux_buddy_events),
-            (force_owod_refresh, ptyd_refresh_requested),
+            (force_owod_refresh, ptyd_refresh_requested, workspace_refresh),
             wire_inspector_open,
             display_snapshot,
             workspace_snapshot,
@@ -6040,7 +6131,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 cols,
                 rows,
                 (actions, auth_actions, buddy_actions, mux_buddy_events),
-                (force_owod_refresh, ptyd_refresh_requested),
+                (
+                    force_owod_refresh,
+                    ptyd_refresh_requested,
+                    guard.workspace_refresh.take(),
+                ),
                 wire_inspector_open,
                 display_snapshot,
                 workspace_snapshot,
@@ -6335,6 +6430,42 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         {
             health_pending = true;
             last_health_at = Some(now_inst);
+        }
+        let changed = workspace_target
+            .as_ref()
+            .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != &active_cwd);
+        if is_live_ws
+            && (workspace_refresh.is_some()
+                || (auth_online
+                    && !workspace_pending
+                    && (changed
+                        || workspace_last.is_none_or(|t| {
+                            now_inst.saturating_duration_since(t) >= workspace_delay
+                        }))))
+        {
+            let action = if workspace_refresh.is_some() {
+                "workspace_refresh"
+            } else {
+                "workspace_status"
+            };
+            let (sid, cwd) =
+                workspace_refresh.unwrap_or_else(|| (active_ui_id.clone(), active_cwd.clone()));
+            let mut params = Map::new();
+            params.insert("service_id".into(), json!("auth"));
+            params.insert("action".into(), json!(action));
+            params.insert("arguments".into(), json!({"cwd":cwd}));
+            workspace_target = Some((sid.clone(), cwd.clone()));
+            workspace_last = Some(now_inst);
+            workspace_pending = send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.call",
+                params,
+                PendingMuxReq::Workspace { sid, cwd },
+            )
+            .is_ok();
         }
         if is_live_ws
             && auth_online
@@ -7169,6 +7300,17 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             }
                         }
                     }
+                    PendingMuxReq::Workspace { sid, cwd } => {
+                        workspace_pending = false;
+                        workspace_delay = if result.get("refreshing") == Some(&Value::Bool(true)) {
+                            Duration::from_millis(250)
+                        } else {
+                            crate::live_data::GITHUB_ISSUES_INTERVAL
+                        };
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_workspace_status(sid, &cwd, Some(&result));
+                        }
+                    }
                     PendingMuxReq::AuthList => {
                         auth_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
@@ -7457,6 +7599,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                     PendingMuxReq::ServiceHealth => {
                         health_pending = false;
+                    }
+                    PendingMuxReq::Workspace { sid, cwd } => {
+                        workspace_pending = false;
+                        workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_workspace_status(sid, &cwd, None);
+                        }
                     }
                     PendingMuxReq::AuthList => {
                         auth_pending = false;
@@ -7859,6 +8008,33 @@ mod tests {
     use crate::clock::ManualClock;
     use crate::render_target::MetalOffscreenTarget;
     use serde_json::json;
+
+    #[test]
+    fn workspace_replies_are_scoped_and_stale_cache_keeps_timestamp(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cwd = std::env::current_dir()?;
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(cwd.clone()),
+        )?;
+        let sid = rt.shell().left_rail().active_session_id().to_owned();
+        let response = json!({"tickets":[{"number":1,"title":"Cached"}],
+            "updated_unix_ms":12, "stale":true});
+        let path = cwd.to_str().ok_or("test directory")?;
+        rt.apply_workspace_status("other".to_owned(), path, response.as_object());
+        rt.apply_workspace_status(sid.clone(), "/other", response.as_object());
+        assert!(rt.shell().right_panel().tickets.is_empty());
+        rt.apply_workspace_status(sid.clone(), path, response.as_object());
+        rt.apply_workspace_status(sid, path, None);
+        let panel = rt.shell().right_panel();
+        assert_eq!(panel.tickets_updated_unix_ms, Some(12));
+        assert_eq!(panel.tickets.len(), 1);
+        assert!(panel.tickets_updated_label().contains("Cached"));
+        Ok(())
+    }
 
     #[test]
     fn wired_slot_bridge_returns_none_in_boring_and_respects_pack_rev_and_layout_invariance(
