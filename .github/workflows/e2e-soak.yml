@@ -18,7 +18,7 @@ jobs:
     name: Headless Dual-Capture E2E & 1000-Cycle Soak
     runs-on: macos-15
     steps:
-      - name: Checkout owo-core-v2
+      - name: Checkout owo-core
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain

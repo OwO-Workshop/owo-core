@@ -92,7 +92,7 @@
         "silhouette_tint": {
           "type": "boolean",
           "default": false,
-          "description": "Optional 2-color silhouette tint mode (false = full RGBA32 default for GPUI & RGB565 AMOLED)."
+          "description": "Optional 2-color silhouette tint mode (false = full RGBA32 default for Metal & RGB565 AMOLED)."
         },
         "sockets": {
           "type": "object",

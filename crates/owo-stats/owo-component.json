@@ -23,7 +23,7 @@
         "id": "stats-bin",
         "kind": "path_exists",
         "target_rel": "libexec/owo-stats",
-        "fix_hint": "Install or rebuild libexec/owo-stats from owo-core-v2."
+        "fix_hint": "Install or rebuild libexec/owo-stats from owo-core."
       }
     ]
   },

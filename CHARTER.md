@@ -1,6 +1,6 @@
 # The OwO Line v2 — Master Charter ("Playfully Powerful")
 
-This charter is the single enforceable specification for **`OwO-Workshop/owo-core-v2`** and **The OwO Line v2**. If a local doc or shortcut conflicts with this charter, this charter wins.
+This charter is the single enforceable specification for **`OwO-Workshop/owo-core`** and **The OwO Line v2**. If a local doc or shortcut conflicts with this charter, this charter wins.
 
 > **Headline:** **Playfully Powerful** — serious Apple Silicon engineering underneath, zero-friction delight on top.
 
@@ -8,7 +8,7 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 
 ## 1. Six Core Tenets
 
-> **Single Canonical Source:** This section is the sole enforceable list of The OwO Line v2's **Six Core Tenets**. It supersedes the exploratory tenet framing in `design-context/artifacts/v2-master.md` (`#1`–`#6`, lines 50–57); the local-first, Apple Silicon, FOSS, parity, and UX guarantees from that draft remain enforced across §§1–2 below.
+> **Single Canonical Source:** This section is the sole enforceable list of The OwO Line v2's **Six Core Tenets**; the local-first, Apple Silicon, FOSS, parity, and UX guarantees are enforced across §§1–2 below.
 
 1. **One Control Plane, One Interface (Control = Agent = User Parity):** Every capability routes through `owod` (`owo-ctl` over `0600` `AF_UNIX`) and is equally reachable by UI (`OwO Mux`), CLI (`owo`), and coding agents (`owo mcp`).
 2. **Playfully Powerful (Pure Display-Only Fun vs. Boring):** Core daemons are 100% display-blind. `Fun` (biomes + optional `owo-buddyd`) and `Boring` (clean palettes + `stats.card`) are strictly display-layer skins driven by standard `config.*` keys.
@@ -163,13 +163,13 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 ## 11. Workspace & Repository Topology
 
-`OwO-Workshop/owo-core-v2` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single unified Rust Cargo workspace (`Cargo.toml`) alongside dedicated satellite repos:
+`OwO-Workshop/owo-core` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single unified Rust Cargo workspace (`Cargo.toml`) alongside dedicated satellite repos:
 
 | Repo / Scope | Contents / Role |
 |---|---|
-| `OwO-Workshop/owo-core-v2` (`Cargo.toml`) | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) plus `spec/` schemas, fonts, and assets. |
-| `OwO-Workshop/owo-speak-v2` | Native Swift / CoreML / ANE dictation daemon and floating `NSPanel` pill (`service_id = "speak"`). |
-| `OwO-Workshop/owo-hardware-v2` | `OwO Pad` (`RP2040`, `VID 0x1209`) & `OwO Terminal` (`ESP32-S3`, `VID 0x303A`) firmware, CAD/ECAD, and hardware tooling (host broker `owo-hw-broker` with `service_id = "hw"` lives in `owo-core-v2`). |
-| `OwO-Workshop/owo-macros-v2` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`). |
-| `OwO-Workshop/owo-harness-v2` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`). |
-| `OwO-Workshop/homebrew-owo-v2` | Homebrew tap and release bottling for The OwO Line v2. |
+| `OwO-Workshop/owo-core` (`Cargo.toml`) | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) plus `spec/` schemas, fonts, and assets. |
+| `OwO-Workshop/owo-speak` | Native Swift / CoreML / ANE dictation daemon and floating `NSPanel` pill (`service_id = "speak"`). |
+| OwO Hardware *(paused — post-MVP)* | `OwO Pad` (`RP2040`, `VID 0x1209`) & `OwO Terminal` (`ESP32-S3`, `VID 0x303A`) firmware, CAD/ECAD, and hardware tooling (host broker `owo-hw-broker` with `service_id = "hw"` ships in `owo-core`). |
+| `OwO-Workshop/owo-macros` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`). |
+| `OwO-Workshop/owo-harness` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`). |
+| `OwO-Workshop/homebrew-owo` | Homebrew tap and release bottling for The OwO Line v2. |

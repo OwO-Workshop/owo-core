@@ -22,7 +22,7 @@
         "id": "hw-broker-bin",
         "kind": "path_exists",
         "target_rel": "libexec/owo-hw-broker",
-        "fix_hint": "Install or rebuild libexec/owo-hw-broker from owo-core-v2."
+        "fix_hint": "Install or rebuild libexec/owo-hw-broker from owo-core."
       }
     ]
   },
