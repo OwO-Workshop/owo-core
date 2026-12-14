@@ -5551,23 +5551,11 @@ impl LeftRailState {
             reconn_rect = Some((reconn_id, r));
         }
 
-        // Muted `<host> · <workspace>` subtitle + compact right status tag (`working`/`idle`/`attn`/`error`)
+        // Compact left status tag (`working`/`idle`/`attn`/`error`) directly under session title,
+        // followed by muted `<host> · <workspace>` subtitle bounded before the `×` close button.
         let status_tag_w = 48.0;
         let status_color = sess.status.pip_color(theme);
-        push_text(
-            scene,
-            format!("session_addr_{}", sess.id),
-            card_x + 54.0,
-            card_y + 34.0,
-            (tile_rect.width - 90.0 - status_tag_w).max(24.0),
-            15.0,
-            sess.address_label(),
-            10.0,
-            false,
-            t.muted,
-            TextAlign::Left,
-        );
-        let tag_x = card_x + tile_rect.width - 34.0 - status_tag_w;
+        let tag_x = card_x + 54.0;
         let tag_y = card_y + 34.0;
         let tag_h = 14.0;
         let tag_bg_alpha = if theme.palette_id == "paper-light" {
@@ -5603,6 +5591,21 @@ impl LeftRailState {
             true,
             status_color,
             TextAlign::Center,
+        );
+        let addr_x = tag_x + status_tag_w + 6.0;
+        let addr_w = (tile_rect.width - 96.0 - status_tag_w).max(24.0);
+        push_text(
+            scene,
+            format!("session_addr_{}", sess.id),
+            addr_x,
+            card_y + 34.0,
+            addr_w,
+            15.0,
+            sess.address_label(),
+            10.0,
+            false,
+            t.muted,
+            TextAlign::Left,
         );
 
         // Crisp right 22x22 pixel `×` close button (`PxIcon::Close`)
@@ -6637,6 +6640,98 @@ mod habitat_bubble_marquee_tests {
             .ok_or("missing habitat_bubble_text in legacy scene at t=mid")?;
         assert_eq!(legacy_mid.align, TextAlign::Left);
         assert_ne!(legacy_start.text, legacy_mid.text);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod v16_session_card_layout_tests {
+    use super::*;
+    use crate::palette::PaletteRegistry;
+
+    #[test]
+    fn v16_session_card_places_status_badge_left_of_addr_without_close_overlap()
+    -> Result<(), &'static str> {
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        let mut sessions = rail.sessions().to_vec();
+        // Exercise both an ungrouped session card and a foldered session card.
+        if let Some(first) = sessions.first_mut() {
+            first.folder.clear();
+        }
+        rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+
+        let reg = PaletteRegistry::new();
+        let modes = [
+            (DisplayMode::Fun, true, "slate-dark", "ancient-temple"),
+            (DisplayMode::Boring, false, "slate-dark", "ancient-temple"),
+        ];
+
+        for (mode, buddy_installed, palette, biome) in modes {
+            let theme = reg.resolve(mode, palette, biome, buddy_installed);
+            let mut scene = RenderScene::new(288, 760, 1.0, theme.tokens.bg, biome, mode);
+            let mut hits = Vec::new();
+            rail.append_v16_left_rail_scene(
+                Rect::new(0.0, 0.0, 288.0, 760.0),
+                &theme,
+                LeftRailRenderOptions::new(mode, buddy_installed),
+                &mut scene,
+                &mut hits,
+            );
+
+            for card_key in ["mux-dev", "mini-shell"] {
+                let tile = scene
+                    .quads
+                    .iter()
+                    .find(|q| q.id == format!("session_tile_{card_key}"))
+                    .ok_or("missing session tile quad")?;
+                let badge = scene
+                    .quads
+                    .iter()
+                    .find(|q| q.id == format!("session_status_badge_{card_key}"))
+                    .ok_or("missing session status badge quad")?;
+                let tag = scene
+                    .texts
+                    .iter()
+                    .find(|t| t.id == format!("session_status_tag_{card_key}"))
+                    .ok_or("missing session status tag text")?;
+                let addr = scene
+                    .texts
+                    .iter()
+                    .find(|t| t.id == format!("session_addr_{card_key}"))
+                    .ok_or("missing session address text")?;
+                let close_btn = scene
+                    .quads
+                    .iter()
+                    .find(|q| q.id == format!("session_close_{card_key}"))
+                    .ok_or("missing session close button quad")?;
+
+                assert!(
+                    (badge.x - (tile.x + 54.0)).abs() < f64::EPSILON,
+                    "status badge must sit directly under title column at card_x + 54.0"
+                );
+                assert!(
+                    (tag.x - (tile.x + 54.0)).abs() < f64::EPSILON,
+                    "status tag text must align with status badge at card_x + 54.0"
+                );
+                assert!(
+                    (badge.y - (tile.y + 34.0)).abs() < f64::EPSILON
+                        && (addr.y - (tile.y + 34.0)).abs() < f64::EPSILON,
+                    "status badge and address subtitle must share row y = card_y + 34.0"
+                );
+                assert!(
+                    badge.x < addr.x,
+                    "status badge must sit left of address subtitle"
+                );
+                assert!(
+                    addr.x >= badge.x + badge.width + 4.0,
+                    "address subtitle must sit at least 4px right of status badge"
+                );
+                assert!(
+                    addr.x + addr.width <= close_btn.x - 4.0,
+                    "address subtitle right edge must not overlap close button"
+                );
+            }
+        }
         Ok(())
     }
 }
