@@ -712,6 +712,7 @@ impl SessionItem {
 /// Collapsible session folder group in the left rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroup {
+    pub id: String,
     pub name: String,
     pub collapsed: bool,
 }
@@ -720,7 +721,7 @@ pub struct FolderGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineEditTarget {
     Session { id: String },
-    Folder { original_name: String },
+    Folder { id: String, original_name: String },
 }
 
 /// Ergonomic V16 inline rename target (`Session(id)` or `Folder(name)`).
@@ -734,7 +735,7 @@ impl From<&InlineEditTarget> for InlineRenameTarget {
     fn from(value: &InlineEditTarget) -> Self {
         match value {
             InlineEditTarget::Session { id } => Self::Session(id.clone()),
-            InlineEditTarget::Folder { original_name } => Self::Folder(original_name.clone()),
+            InlineEditTarget::Folder { id, .. } => Self::Folder(id.clone()),
         }
     }
 }
@@ -842,6 +843,7 @@ pub enum RenameOutcome {
         to: String,
     },
     Folder {
+        id: String,
         from: String,
         to: String,
     },
@@ -850,6 +852,7 @@ pub enum RenameOutcome {
 /// Safe-ungroup folder deletion report proving zero sessions were destroyed or orphaned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderDeleteOutcome {
+    pub deleted_folder_id: String,
     pub deleted_folder: String,
     pub fallback_folder: Option<String>,
     pub moved_session_ids: Vec<String>,
@@ -1131,6 +1134,8 @@ pub struct LeftRailState {
     pub keycap_tap_state: Option<(KeybarKeyId, u8)>,
     scroll_offset_px: f64,
     next_session_seq: u64,
+    next_folder_seq: u64,
+    dissolved_folder_ids: Vec<String>,
 }
 
 impl Default for LeftRailState {
@@ -1147,10 +1152,12 @@ impl LeftRailState {
         Self {
             folders: vec![
                 FolderGroup {
+                    id: DEFAULT_FOLDER_NAME.into(),
                     name: DEFAULT_FOLDER_NAME.into(),
                     collapsed: false,
                 },
                 FolderGroup {
+                    id: "Lab".into(),
                     name: "Lab".into(),
                     collapsed: false,
                 },
@@ -1221,6 +1228,8 @@ impl LeftRailState {
             keycap_tap_state: None,
             scroll_offset_px: 0.0,
             next_session_seq: 1,
+            next_folder_seq: 1,
+            dissolved_folder_ids: Vec::new(),
         }
     }
 
@@ -1231,10 +1240,12 @@ impl LeftRailState {
         Self {
             folders: vec![
                 FolderGroup {
+                    id: DEFAULT_FOLDER_NAME.into(),
                     name: DEFAULT_FOLDER_NAME.into(),
                     collapsed: false,
                 },
                 FolderGroup {
+                    id: "Remote".into(),
                     name: "Remote".into(),
                     collapsed: false,
                 },
@@ -1353,6 +1364,8 @@ impl LeftRailState {
             keycap_tap_state: None,
             scroll_offset_px: 0.0,
             next_session_seq: 1,
+            next_folder_seq: 1,
+            dissolved_folder_ids: Vec::new(),
         }
     }
 
@@ -1406,6 +1419,8 @@ impl LeftRailState {
             keycap_tap_state: None,
             scroll_offset_px: 0.0,
             next_session_seq: 2,
+            next_folder_seq: 1,
+            dissolved_folder_ids: Vec::new(),
         }
     }
 
@@ -1445,7 +1460,7 @@ impl LeftRailState {
                 continue;
             }
             let mut count = 0usize;
-            for sess in self.sessions.iter().filter(|s| s.folder == folder.name) {
+            for sess in self.sessions.iter().filter(|s| s.folder == folder.id) {
                 let _ = sess;
                 last_bottom = virtual_y + SESSION_TILE_HEIGHT;
                 virtual_y += SESSION_TILE_HEIGHT + LEFT_RAIL_ITEM_GAP;
@@ -1513,7 +1528,7 @@ impl LeftRailState {
                     continue;
                 }
                 let mut count = 0usize;
-                for sess in self.sessions.iter().filter(|s| s.folder == folder.name) {
+                for sess in self.sessions.iter().filter(|s| s.folder == folder.id) {
                     if sess.id == self.active_session_id {
                         target_span = Some((virtual_y, virtual_y + SESSION_TILE_HEIGHT));
                         break;
@@ -1570,6 +1585,11 @@ impl LeftRailState {
             .filter(|f| !f.is_empty())
             .map(|f| self.ensure_folder_exists(f))
             .unwrap_or_default();
+        if !target_folder.is_empty() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == target_folder) {
+                f.collapsed = false;
+            }
+        }
         let base_name = if name.trim().is_empty() {
             "shell"
         } else {
@@ -2336,6 +2356,36 @@ impl LeftRailState {
         }
     }
 
+    /// Drains any folder IDs auto-dissolved when their last session was moved or closed.
+    pub fn take_dissolved_folder_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dissolved_folder_ids)
+    }
+
+    fn find_folder_index(&self, key: &str) -> Option<usize> {
+        self.folders
+            .iter()
+            .position(|f| f.id == key)
+            .or_else(|| self.folders.iter().position(|f| f.name == key))
+    }
+
+    fn alloc_unique_folder_id(&mut self, preferred_name: &str) -> String {
+        let trimmed = preferred_name.trim();
+        let valid_preferred = !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && !trimmed.chars().any(|c| c.is_control() || c == '/' || c == '\\');
+        if valid_preferred && !self.folders.iter().any(|f| f.id == trimmed) {
+            return trimmed.to_owned();
+        }
+        loop {
+            let seq = self.next_folder_seq;
+            self.next_folder_seq = self.next_folder_seq.saturating_add(1);
+            let candidate = format!("folder-{seq}");
+            if !self.folders.iter().any(|f| f.id == candidate) || seq == u64::MAX {
+                return candidate;
+            }
+        }
+    }
+
     /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`).
     pub fn replace_sessions(
         &mut self,
@@ -2344,6 +2394,14 @@ impl LeftRailState {
         active_id: Option<&str>,
     ) {
         self.folders = folders;
+        if let Some(max_fseq) = self
+            .folders
+            .iter()
+            .filter_map(|f| f.id.strip_prefix("folder-").and_then(|s| s.parse::<u64>().ok()))
+            .max()
+        {
+            self.next_folder_seq = self.next_folder_seq.max(max_fseq.saturating_add(1));
+        }
         let mut seen_ids = std::collections::HashSet::with_capacity(sessions.len());
         self.sessions = sessions
             .into_iter()
@@ -2363,6 +2421,7 @@ impl LeftRailState {
         }
         if self.folders.is_empty() && !self.optional_folders {
             self.folders.push(FolderGroup {
+                id: DEFAULT_FOLDER_NAME.to_owned(),
                 name: DEFAULT_FOLDER_NAME.to_owned(),
                 collapsed: false,
             });
@@ -2409,6 +2468,11 @@ impl LeftRailState {
                 .unwrap_or_else(|| DEFAULT_FOLDER_NAME.to_owned());
             self.ensure_folder_exists(&raw_folder)
         };
+        if !target_folder.is_empty() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == target_folder) {
+                f.collapsed = false;
+            }
+        }
         let buddy_id = self.next_unique_buddy_id();
         let item = SessionItem {
             id: id.clone(),
@@ -2467,6 +2531,7 @@ impl LeftRailState {
     }
 
     /// Creates a new uniquely named folder (`Cmd+Shift+N`), expands it, and enters inline rename.
+    /// Returns the stable `folder_id` of the created folder.
     pub fn create_folder(&mut self, seed_name: Option<&str>) -> String {
         let base = seed_name
             .map(str::trim)
@@ -2482,22 +2547,25 @@ impl LeftRailState {
             candidate = format!("{base} {suffix}");
             suffix = suffix.saturating_add(1);
         }
+        let folder_id = self.alloc_unique_folder_id(&candidate);
         self.folders.push(FolderGroup {
+            id: folder_id.clone(),
             name: candidate.clone(),
             collapsed: false,
         });
         self.inline_edit = Some(InlineEditState {
             target: InlineEditTarget::Folder {
+                id: folder_id.clone(),
                 original_name: candidate.clone(),
             },
-            editor: TextEditor::with_text(candidate.clone()),
+            editor: TextEditor::with_text(candidate),
         });
-        candidate
+        folder_id
     }
 
-    pub fn toggle_folder_collapsed(&mut self, name: &str) -> bool {
-        if let Some(folder) = self.folders.iter_mut().find(|f| f.name == name) {
-            folder.collapsed = !folder.collapsed;
+    pub fn toggle_folder_collapsed(&mut self, name_or_id: &str) -> bool {
+        if let Some(pos) = self.find_folder_index(name_or_id) {
+            self.folders[pos].collapsed = !self.folders[pos].collapsed;
             true
         } else {
             false
@@ -2505,31 +2573,38 @@ impl LeftRailState {
     }
 
     /// Safe-ungroup folder deletion: NEVER destroys or orphans child sessions!
-    /// Moves any sessions inside `folder_name` to a valid fallback folder (`OwO` if remaining,
-    /// else first remaining folder, else creates `Unfiled`).
-    pub fn delete_folder_safe(&mut self, folder_name: &str) -> Option<FolderDeleteOutcome> {
-        let pos = self.folders.iter().position(|f| f.name == folder_name)?;
-        self.folders.remove(pos);
+    /// Moves any sessions inside `folder_key` (folder ID or name) to a valid fallback folder
+    /// (`OwO` if remaining, else first remaining folder, else creates `Unfiled`), or ungroups them
+    /// in optional-folders live mode.
+    pub fn delete_folder_safe(&mut self, folder_key: &str) -> Option<FolderDeleteOutcome> {
+        let pos = self.find_folder_index(folder_key)?;
+        let removed = self.folders.remove(pos);
+        let folder_id = removed.id;
+        let folder_name = removed.name;
 
         let moved_session_ids: Vec<String> = self
             .sessions
             .iter()
-            .filter(|s| s.folder == folder_name)
+            .filter(|s| s.folder == folder_id)
             .map(|s| s.id.clone())
             .collect();
 
         let fallback_folder = if self.optional_folders {
             for sess in &mut self.sessions {
-                if sess.folder == folder_name {
+                if sess.folder == folder_id {
                     sess.folder.clear();
                 }
             }
             None
         } else if !moved_session_ids.is_empty() {
-            let chosen = if self.folders.iter().any(|f| f.name == DEFAULT_FOLDER_NAME) {
-                DEFAULT_FOLDER_NAME.to_owned()
+            let chosen_id = if let Some(f) = self
+                .folders
+                .iter()
+                .find(|f| f.id == DEFAULT_FOLDER_NAME || f.name == DEFAULT_FOLDER_NAME)
+            {
+                f.id.clone()
             } else if let Some(first) = self.folders.first() {
-                first.name.clone()
+                first.id.clone()
             } else {
                 let fallback = if folder_name == FALLBACK_UNFILED_FOLDER {
                     DEFAULT_FOLDER_NAME.to_owned()
@@ -2539,24 +2614,26 @@ impl LeftRailState {
                 self.folders.insert(
                     0,
                     FolderGroup {
+                        id: fallback.clone(),
                         name: fallback.clone(),
                         collapsed: false,
                     },
                 );
                 fallback
             };
-            if let Some(folder) = self.folders.iter_mut().find(|f| f.name == chosen) {
+            if let Some(folder) = self.folders.iter_mut().find(|f| f.id == chosen_id) {
                 folder.collapsed = false;
             }
             for sess in &mut self.sessions {
-                if sess.folder == folder_name {
-                    sess.folder = chosen.clone();
+                if sess.folder == folder_id {
+                    sess.folder = chosen_id.clone();
                 }
             }
-            Some(chosen)
+            Some(chosen_id)
         } else {
             if self.folders.is_empty() {
                 self.folders.push(FolderGroup {
+                    id: DEFAULT_FOLDER_NAME.to_owned(),
                     name: DEFAULT_FOLDER_NAME.to_owned(),
                     collapsed: false,
                 });
@@ -2564,35 +2641,34 @@ impl LeftRailState {
             None
         };
 
-        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
+        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_id.as_str()) {
             self.drop_target = None;
         }
         if matches!(
             self.inline_edit,
             Some(InlineEditState {
-                target: InlineEditTarget::Folder {
-                    ref original_name
-                },
+                target: InlineEditTarget::Folder { ref id, .. },
                 ..
-            }) if original_name == folder_name
+            }) if id == &folder_id
         ) {
             self.inline_edit = None;
         }
 
         Some(FolderDeleteOutcome {
-            deleted_folder: folder_name.to_owned(),
+            deleted_folder_id: folder_id,
+            deleted_folder: folder_name,
             fallback_folder,
             moved_session_ids,
         })
     }
 
-    pub fn move_session_to_folder(&mut self, session_id: &str, folder_name: &str) -> bool {
+    pub fn move_session_to_folder(&mut self, session_id: &str, folder_key: &str) -> bool {
         let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) else {
             return false;
         };
         let prev_folder = self.sessions[pos].folder.clone();
-        let canonical = self.ensure_folder_exists(folder_name);
-        if let Some(folder) = self.folders.iter_mut().find(|f| f.name == canonical) {
+        let canonical = self.ensure_folder_exists(folder_key);
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.id == canonical) {
             folder.collapsed = false;
         }
         self.sessions[pos].folder = canonical.clone();
@@ -2666,45 +2742,50 @@ impl LeftRailState {
             n = n.saturating_add(1);
         };
 
+        let new_folder_id = self.alloc_unique_folder_id(&new_folder);
         let mut dragged = self.sessions.remove(dragged_pos);
-        let prev_folder = std::mem::replace(&mut dragged.folder, new_folder.clone());
+        let prev_folder = std::mem::replace(&mut dragged.folder, new_folder_id.clone());
         let target_pos = self.sessions.iter().position(|s| s.id == target_id)?;
-        self.sessions[target_pos].folder = new_folder.clone();
+        self.sessions[target_pos].folder = new_folder_id.clone();
         self.sessions.insert(target_pos + 1, dragged);
 
         self.folders.push(FolderGroup {
+            id: new_folder_id.clone(),
             name: new_folder.clone(),
             collapsed: false,
         });
         self.inline_edit = Some(InlineEditState {
             target: InlineEditTarget::Folder {
+                id: new_folder_id.clone(),
                 original_name: new_folder.clone(),
             },
-            editor: TextEditor::with_text(new_folder.clone()),
+            editor: TextEditor::with_text(new_folder),
         });
         self.dissolve_folder_if_empty(&prev_folder);
-        Some(new_folder)
+        Some(new_folder_id)
     }
 
-    fn dissolve_folder_if_empty(&mut self, folder_name: &str) {
-        if !self.optional_folders || folder_name.trim().is_empty() {
+    fn dissolve_folder_if_empty(&mut self, folder_id: &str) {
+        if !self.optional_folders || folder_id.trim().is_empty() {
             return;
         }
-        if self.sessions.iter().any(|s| s.folder == folder_name) {
+        if self.sessions.iter().any(|s| s.folder == folder_id) {
             return;
         }
-        self.folders.retain(|f| f.name != folder_name);
-        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_name) {
+        let existed = self.folders.iter().any(|f| f.id == folder_id);
+        self.folders.retain(|f| f.id != folder_id);
+        if existed && !self.dissolved_folder_ids.iter().any(|id| id == folder_id) {
+            self.dissolved_folder_ids.push(folder_id.to_owned());
+        }
+        if self.drop_target.as_ref().and_then(DropTarget::folder_name) == Some(folder_id) {
             self.drop_target = None;
         }
         if matches!(
             self.inline_edit,
             Some(InlineEditState {
-                target: InlineEditTarget::Folder {
-                    ref original_name
-                },
+                target: InlineEditTarget::Folder { ref id, .. },
                 ..
-            }) if original_name == folder_name
+            }) if id == folder_id
         ) {
             self.inline_edit = None;
         }
@@ -2725,7 +2806,7 @@ impl LeftRailState {
             return false;
         };
         let canonical = self.ensure_folder_exists(target_folder);
-        if let Some(folder) = self.folders.iter_mut().find(|f| f.name == canonical) {
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.id == canonical) {
             folder.collapsed = false;
         }
         let mut item = self.sessions.remove(old_pos);
@@ -2917,15 +2998,17 @@ impl LeftRailState {
         true
     }
 
-    pub fn start_rename_folder(&mut self, name: &str) -> bool {
-        if !self.folders.iter().any(|f| f.name == name) {
+    pub fn start_rename_folder(&mut self, name_or_id: &str) -> bool {
+        let Some(pos) = self.find_folder_index(name_or_id) else {
             return false;
-        }
+        };
+        let folder = &self.folders[pos];
         self.inline_edit = Some(InlineEditState {
             target: InlineEditTarget::Folder {
-                original_name: name.to_owned(),
+                id: folder.id.clone(),
+                original_name: folder.name.clone(),
             },
-            editor: TextEditor::with_text(name.to_owned()),
+            editor: TextEditor::with_text(folder.name.clone()),
         });
         true
     }
@@ -2965,25 +3048,21 @@ impl LeftRailState {
                 let from = std::mem::replace(&mut sess.name, next.clone());
                 Some(RenameOutcome::Session { id, from, to: next })
             }
-            InlineEditTarget::Folder { original_name } => {
+            InlineEditTarget::Folder { id, original_name } => {
                 if original_name == next {
                     return None;
                 }
                 let collides = self
                     .folders
                     .iter()
-                    .any(|f| f.name != original_name && f.name.eq_ignore_ascii_case(&next));
+                    .any(|f| f.id != id && f.name.eq_ignore_ascii_case(&next));
                 if collides {
                     return None;
                 }
-                let folder = self.folders.iter_mut().find(|f| f.name == original_name)?;
+                let folder = self.folders.iter_mut().find(|f| f.id == id)?;
                 folder.name = next.clone();
-                for sess in &mut self.sessions {
-                    if sess.folder == original_name {
-                        sess.folder = next.clone();
-                    }
-                }
                 Some(RenameOutcome::Folder {
+                    id,
                     from: original_name,
                     to: next,
                 })
@@ -3247,13 +3326,13 @@ impl LeftRailState {
             let editing_folder = matches!(
                 self.inline_edit,
                 Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref original_name },
+                    target: InlineEditTarget::Folder { ref id, .. },
                     ..
-                }) if original_name == &folder.name
+                }) if id == &folder.id
             );
             quads.push(
                 SceneQuad::new(
-                    format!("folder_hdr_{}", folder.name),
+                    format!("folder_hdr_{}", folder.id),
                     "folder_header",
                     pad_x,
                     cursor_y,
@@ -3264,7 +3343,7 @@ impl LeftRailState {
                 .with_border(if editing_folder { t.accent } else { t.border }, 1.0),
             );
             quads.push(SceneQuad::new(
-                format!("folder_del_{}", folder.name),
+                format!("folder_del_{}", folder.id),
                 "folder_delete",
                 pad_x + inner_w - 18.0,
                 cursor_y + 3.0,
@@ -3278,7 +3357,7 @@ impl LeftRailState {
                 continue;
             }
 
-            for sess in self.sessions.iter().filter(|s| s.folder == folder.name) {
+            for sess in self.sessions.iter().filter(|s| s.folder == folder.id) {
                 if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
                     break;
                 }
@@ -3710,16 +3789,16 @@ impl LeftRailState {
             let editing_folder = matches!(
                 self.inline_edit,
                 Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref original_name },
+                    target: InlineEditTarget::Folder { ref id, .. },
                     ..
-                }) if original_name == &folder.name
+                }) if id == &folder.id
             );
             let folder_sessions: Vec<&SessionItem> = self
                 .sessions
                 .iter()
-                .filter(|s| s.folder == folder.name)
+                .filter(|s| s.folder == folder.id)
                 .collect();
-            let hdr_id = format!("folder_hdr_{}", folder.name);
+            let hdr_id = format!("folder_hdr_{}", folder.id);
             scene.push_quad(
                 SceneQuad::new(
                     &hdr_id,
@@ -3747,9 +3826,9 @@ impl LeftRailState {
             );
             let folder_editor = match self.inline_edit {
                 Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref original_name },
+                    target: InlineEditTarget::Folder { ref id, .. },
                     ref editor,
-                }) if original_name == &folder.name => Some(editor),
+                }) if id == &folder.id => Some(editor),
                 _ => None,
             };
             let title_text = folder_editor.map_or_else(
@@ -3761,7 +3840,7 @@ impl LeftRailState {
                 append_inline_edit_selection(
                     scene,
                     ed,
-                    format!("folder_edit_sel_{}", folder.name),
+                    format!("folder_edit_sel_{}", folder.id),
                     title_rect,
                     10.0 * 0.62,
                     true,
@@ -3785,7 +3864,7 @@ impl LeftRailState {
                 append_inline_edit_caret(
                     scene,
                     ed,
-                    format!("folder_edit_caret_{}", folder.name),
+                    format!("folder_edit_caret_{}", folder.id),
                     title_rect,
                     10.0 * 0.62,
                     true,
@@ -3836,7 +3915,7 @@ impl LeftRailState {
                 folder_hdr_h,
             );
             if can_delete_folder {
-                let del_id = format!("folder_delete_{}", folder.name);
+                let del_id = format!("folder_delete_{}", folder.id);
                 let del_x = lx + inner_w - 20.0;
                 scene.push_quad(
                     SceneQuad::new(
@@ -4887,7 +4966,7 @@ impl LeftRailState {
             let folder_sessions: Vec<&SessionItem> = self
                 .sessions
                 .iter()
-                .filter(|s| s.folder == folder.name)
+                .filter(|s| s.folder == folder.id)
                 .collect();
             let hdr_draw_y = list_top + virtual_y - effective_scroll;
             if let Some(cursor_y) =
@@ -4896,13 +4975,13 @@ impl LeftRailState {
                 let editing_folder = matches!(
                     self.inline_edit,
                     Some(InlineEditState {
-                        target: InlineEditTarget::Folder { ref original_name },
+                        target: InlineEditTarget::Folder { ref id, .. },
                         ..
-                    }) if original_name == &folder.name
+                    }) if id == &folder.id
                 );
-                let hdr_id = format!("folder_hdr_{}", folder.name);
-                let del_id = format!("folder_delete_{}", folder.name);
-                let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
+                let hdr_id = format!("folder_hdr_{}", folder.id);
+                let del_id = format!("folder_delete_{}", folder.id);
+                let is_drop_target = self.drop_target_folder() == Some(folder.id.as_str());
                 let hdr_hovered = opts.hovered_id == Some(hdr_id.as_str());
                 let show_delete = folder_sessions.is_empty()
                     || hdr_hovered
@@ -4965,9 +5044,9 @@ impl LeftRailState {
 
                 let folder_editor = match self.inline_edit {
                     Some(InlineEditState {
-                        target: InlineEditTarget::Folder { ref original_name },
+                        target: InlineEditTarget::Folder { ref id, .. },
                         ref editor,
-                    }) if original_name == &folder.name => Some(editor),
+                    }) if id == &folder.id => Some(editor),
                     _ => None,
                 };
                 let title_text = folder_editor.map_or_else(
@@ -4985,7 +5064,7 @@ impl LeftRailState {
                     append_inline_edit_selection(
                         scene,
                         ed,
-                        format!("folder_edit_sel_{}", folder.name),
+                        format!("folder_edit_sel_{}", folder.id),
                         title_rect,
                         10.0 * 0.62,
                         true,
@@ -5009,7 +5088,7 @@ impl LeftRailState {
                     append_inline_edit_caret(
                         scene,
                         ed,
-                        format!("folder_edit_caret_{}", folder.name),
+                        format!("folder_edit_caret_{}", folder.id),
                         title_rect,
                         10.0 * 0.62,
                         true,
@@ -5110,14 +5189,14 @@ impl LeftRailState {
                 continue;
             }
 
-            let is_drop_target = self.drop_target_folder() == Some(folder.name.as_str());
+            let is_drop_target = self.drop_target_folder() == Some(folder.id.as_str());
             if folder_sessions.is_empty() {
                 let empty_h = LEFT_RAIL_FOLDER_EMPTY_H;
                 let empty_draw_y = list_top + virtual_y - effective_scroll;
                 if let Some(cursor_y) =
                     clamped_visible_y(empty_draw_y, empty_h, list_top, list_bottom)
                 {
-                    let empty_id = format!("folder_empty_{}", folder.name);
+                    let empty_id = format!("folder_empty_{}", folder.id);
                     scene.push_quad(
                         SceneQuad::new(
                             &empty_id,
@@ -5169,7 +5248,7 @@ impl LeftRailState {
                             Some(DropTarget::ReorderSlot {
                                 folder: Some(ref f),
                                 insert_index,
-                            }) if f == &folder.name && insert_index == sess_idx
+                            }) if f == &folder.id && insert_index == sess_idx
                         )
                     {
                         push_session_drop_line(
@@ -5202,7 +5281,7 @@ impl LeftRailState {
                     Some(DropTarget::ReorderSlot {
                         folder: Some(ref f),
                         insert_index,
-                    }) if f == &folder.name && insert_index >= folder_sessions.len()
+                    }) if f == &folder.id && insert_index >= folder_sessions.len()
                 )
             {
                 let raw_line_y = list_top + virtual_y - effective_scroll - 4.0;
@@ -6234,18 +6313,22 @@ fn push_text(
     });
 }
 
-fn ensure_folder_in(folders: &mut Vec<FolderGroup>, folder_name: &str) -> String {
-    let trimmed = folder_name.trim();
+fn ensure_folder_in(folders: &mut Vec<FolderGroup>, folder_key: &str) -> String {
+    let trimmed = folder_key.trim();
     let target = if trimmed.is_empty() {
         DEFAULT_FOLDER_NAME
     } else {
         trimmed
     };
+    if let Some(existing) = folders.iter().find(|f| f.id == target) {
+        return existing.id.clone();
+    }
     if let Some(existing) = folders.iter().find(|f| f.name.eq_ignore_ascii_case(target)) {
-        return existing.name.clone();
+        return existing.id.clone();
     }
     let owned = target.to_owned();
     folders.push(FolderGroup {
+        id: owned.clone(),
         name: owned.clone(),
         collapsed: false,
     });

@@ -46,11 +46,11 @@ use crate::headless::{
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
-    map_ptyd_sessions, map_service_health_to_daemons_with_sampler, map_speak_dictations,
-    merge_artifacts, merge_auth_providers, open_artifact_externally, parse_ptyd_link_state,
-    resolve_workspace_root, sample_cpu_cores, sample_memory, sample_volumes,
-    workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataProbes,
-    LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
+    map_ptyd_folders, map_ptyd_sessions, map_service_health_to_daemons_with_sampler,
+    map_speak_dictations, merge_artifacts, merge_auth_providers, open_artifact_externally,
+    parse_ptyd_link_state, resolve_workspace_root, sample_cpu_cores, sample_memory,
+    sample_volumes, workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller,
+    LiveDataProbes, LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -260,7 +260,7 @@ impl HelperAgentPreference {
 #[must_use]
 pub fn format_helper_agent_prompt(req: &HelperAgentRequest) -> String {
     format!(
-        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo config set <key> <value>`, `owo pty list`, `owo auth list`) to inspect or update OwO state when requested.\n\n[User Request]\n{}",
+        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo config set <key> <value>`, `owo ptyd session_list`, `owo ptyd session_rename`, `owo ptyd session_close`, `owo ptyd session_scrollback --strip-ansi true`, `owo ptyd session_create`, `owo ptyd session_move`, `owo ptyd folder_create`, `owo ptyd folder_rename`, `owo ptyd folder_delete`, `owo ptyd folder_list`, `owo auth list`) to inspect or update OwO state when requested.\n\n[User Request]\n{}",
         req.workspace_summary, req.prompt
     )
 }
@@ -1412,6 +1412,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn live_pty_session_id(&self) -> Option<&str> {
         let active_ui = self.shell.left_rail().active_session_id();
+        if active_ui.is_empty() && self.shell.left_rail().sessions().is_empty() {
+            return None;
+        }
         self.pty_id_by_session
             .get(active_ui)
             .map(String::as_str)
@@ -1463,6 +1466,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else {
             ui_session_id.to_owned()
         };
+        // Drop stale in-flight `stream.open` attachments if the session was closed while opening.
+        if self.shell.is_live_workspace()
+            && !self.shell.left_rail().sessions().iter().any(|s| s.id == key)
+        {
+            drop(stream);
+            return Ok(());
+        }
         self.pty_id_by_session
             .insert(key.clone(), pty_session_id.clone());
         self.live_pty_session_id = Some(pty_session_id);
@@ -2738,9 +2748,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         rp.dictations = dictations;
     }
 
+    /// Applies authoritative `owo-ptyd` `folder_list` entries into the left rail, preserving only
+    /// UI `collapsed` state.
+    pub fn apply_live_ptyd_folders(&mut self, folder_map: &Map<String, Value>) {
+        let folders = map_ptyd_folders(folder_map);
+        self.shell.apply_live_ptyd_folders(&folders);
+    }
+
     /// Hydrates existing live `owo-ptyd` sessions from `session_list` for seamless `owo-mux`
-    /// hot-reload without spawning orphan shells. Returns `true` if >= 1 live session was found.
+    /// hot-reload and live refresh (including 0-session close-all). Returns `true` if >= 1 live
+    /// session was found.
     pub fn apply_live_ptyd_sessions(&mut self, ptyd_map: &Map<String, Value>) -> bool {
+        self.apply_live_ptyd_sessions_inner(ptyd_map, true)
+    }
+
+    fn apply_live_ptyd_sessions_inner(
+        &mut self,
+        ptyd_map: &Map<String, Value>,
+        clear_if_empty: bool,
+    ) -> bool {
         if let Some(items) = ptyd_map.get("sessions").and_then(Value::as_array) {
             let all_ids = items.iter().filter_map(|item| {
                 let obj = item.as_object()?;
@@ -2754,10 +2780,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .bump_next_session_seq_past(all_ids);
         }
         let sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
-        if sessions.is_empty() {
+        if sessions.is_empty() && !clear_if_empty {
             self.shell.clear_pending_workspace_restore();
             return false;
         }
+        let live_ids: std::collections::HashSet<&str> =
+            sessions.iter().map(|s| s.session_id.as_str()).collect();
+        self.pty_id_by_session
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.session_activity
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.ptyd_session_link_states
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.ptyd_session_hosts
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        if let Some(ref cur_live) = self.live_pty_session_id {
+            if !live_ids.contains(cur_live.as_str()) {
+                self.live_pty_session_id = sessions.first().map(|s| s.session_id.clone());
+            }
+        }
+
         let now_ms = self.clock.now_ms();
         let local_host = self.shell.local_hostname().to_owned();
         for s in &sessions {
@@ -2768,6 +2810,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if !s.host.is_empty() && !s.host.eq_ignore_ascii_case("local") && s.host != local_host {
                 self.ptyd_session_hosts
                     .insert(s.session_id.clone(), s.host.clone());
+            } else {
+                self.ptyd_session_hosts.remove(&s.session_id);
             }
             let entry =
                 self.session_activity
@@ -2811,7 +2855,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.apply_ptyd_link_states();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
-        true
+        !sessions.is_empty()
     }
 
     /// Safely samples local host CPU, RAM, and SSD telemetry into the `#v16Telemetry` strip and
@@ -3692,7 +3736,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else if topic.starts_with("speak.") {
             self.audio
                 .set_speak_listening(is_speak_listening(Some(payload)));
-        } else if topic == "ptyd.link.changed" || topic == "ptyd.session.changed" {
+        } else if topic == "ptyd.link.changed"
+            || topic == "ptyd.session.changed"
+            || topic == "ptyd.folder.changed"
+        {
             self.pending_ptyd_refresh = true;
             if let Some(hid) = payload
                 .get("host_id")
@@ -4077,6 +4124,7 @@ enum PendingMuxReq {
     },
     SpeakDictationList,
     PtySessionList,
+    PtyFolderList,
     PtyBoxStatus,
     StreamOpenBuddyShm,
     PtySessionCreate {
@@ -4087,7 +4135,12 @@ enum PendingMuxReq {
         pty_session_id: String,
     },
     PtySessionResize,
+    PtySessionRename,
+    PtySessionMove,
     PtySessionClose,
+    PtyFolderCreate,
+    PtyFolderRename,
+    PtyFolderDelete,
     PtyReconnect {
         ui_session_id: String,
         pty_session_id: Option<String>,
@@ -4607,6 +4660,7 @@ struct PtyCreateSpec<'a> {
     ui_session_id: &'a str,
     session_id: Option<&'a str>,
     title: &'a str,
+    folder_id: Option<&'a str>,
     cols: u16,
     rows: u16,
     cwd: Option<&'a str>,
@@ -4630,6 +4684,9 @@ fn request_pty_session_create<W: io::Write>(
         args.insert("session_id".into(), Value::String(sid.to_owned()));
     }
     args.insert("title".into(), Value::String(spec.title.to_owned()));
+    if let Some(fid) = spec.folder_id.filter(|s| !s.is_empty()) {
+        args.insert("folder_id".into(), Value::String(fid.to_owned()));
+    }
     let is_remote = matches!(spec.transport, Some("ssh" | "ssm"));
     if let Some(host_id) = spec.host_id.filter(|s| !s.is_empty()) {
         args.insert("host_id".into(), Value::String(host_id.to_owned()));
@@ -5079,6 +5136,152 @@ fn request_pty_session_close<W: io::Write>(
     )
 }
 
+fn request_pty_session_rename<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+    title: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_owned()));
+    args.insert("title".into(), Value::String(title.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_rename".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionRename,
+    )
+}
+
+fn request_pty_session_move<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+    folder_id: Option<&str>,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_owned()));
+    args.insert(
+        "folder_id".into(),
+        folder_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |fid| Value::String(fid.to_owned())),
+    );
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_move".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionMove,
+    )
+}
+
+fn request_pty_folder_create<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    folder_id: &str,
+    name: &str,
+    sort_order: i64,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
+    args.insert("name".into(), Value::String(name.to_owned()));
+    args.insert("sort_order".into(), Value::from(sort_order));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("folder_create".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyFolderCreate,
+    )
+}
+
+fn request_pty_folder_rename<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    folder_id: &str,
+    name: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
+    args.insert("name".into(), Value::String(name.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("folder_rename".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyFolderRename,
+    )
+}
+
+fn request_pty_folder_delete<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    folder_id: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("folder_delete".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyFolderDelete,
+    )
+}
+
 fn request_pty_reconnect<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -5438,9 +5641,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut shm_stream_id: Option<u32> = None;
     let mut shm_retry_after: Option<Instant> = None;
     let mut pty_bootstrap_pending = false;
+    let mut bootstrapped_initial_pty = false;
     let mut pty_retry_after: Option<Instant> = None;
     let mut pty_list_checked = false;
     let mut pty_list_pending = false;
+    let mut pty_folder_list_pending = false;
+    let mut pty_refresh_queued = false;
     let mut box_status_checked = false;
     let mut box_status_pending = false;
     let mut health_pending = false;
@@ -5648,6 +5854,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let _ = send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes);
             if is_live_ws
                 && ptyd_seen
+                && !pty_folder_list_pending
+                && request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "folder_list",
+                    PendingMuxReq::PtyFolderList,
+                )
+                .is_ok()
+            {
+                pty_folder_list_pending = true;
+            }
+            if is_live_ws
+                && ptyd_seen
                 && !pty_list_pending
                 && request_service_call_empty(
                     &mut stream,
@@ -5679,18 +5901,34 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 box_status_pending = true;
             }
         }
-        if ptyd_refresh_requested && ptyd_seen {
-            if !pty_list_pending
-                && request_service_call_empty(
-                    &mut stream,
-                    &mut next_req_id,
-                    &mut pending,
-                    max_frame_bytes,
-                    "ptyd",
-                    "session_list",
-                    PendingMuxReq::PtySessionList,
-                )
-                .is_ok()
+        if ptyd_refresh_requested {
+            pty_refresh_queued = true;
+        }
+        if pty_refresh_queued && ptyd_seen && !pty_list_pending && !pty_folder_list_pending {
+            pty_refresh_queued = false;
+            if request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "ptyd",
+                "folder_list",
+                PendingMuxReq::PtyFolderList,
+            )
+            .is_ok()
+            {
+                pty_folder_list_pending = true;
+            }
+            if request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "ptyd",
+                "session_list",
+                PendingMuxReq::PtySessionList,
+            )
+            .is_ok()
             {
                 pty_list_pending = true;
             }
@@ -5802,15 +6040,31 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             )?;
         }
 
-        // 2. Live `owo-ptyd` attach: in live mode, query `session_list` first so `owo-mux`
-        // hot-reload preserves open user terminals instead of creating orphan shells.
+        // 2. Live `owo-ptyd` attach: in live mode, query `folder_list` + `session_list` first so
+        // `owo-mux` hot-reload preserves open user terminals instead of creating orphan shells,
+        // and gate empty-boot auto-`zsh` spawn with `bootstrapped_initial_pty` so external
+        // close-all stays cleanly at 0 sessions.
         let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
         if ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
             let mut sent_list = false;
-            let res =
+            let bootstrap_res =
                 if is_live_ws && !pty_list_checked && !pty_list_pending && live_pty_id.is_none() {
                     sent_list = true;
-                    request_service_call_empty(
+                    if !pty_folder_list_pending
+                        && request_service_call_empty(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "ptyd",
+                            "folder_list",
+                            PendingMuxReq::PtyFolderList,
+                        )
+                        .is_ok()
+                    {
+                        pty_folder_list_pending = true;
+                    }
+                    Some(request_service_call_empty(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
@@ -5818,18 +6072,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         "ptyd",
                         "session_list",
                         PendingMuxReq::PtySessionList,
-                    )
+                    ))
                 } else if let Some(ref sid) = live_pty_id {
-                    request_pty_stream_open(
+                    Some(request_pty_stream_open(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         &active_ui_id,
                         sid,
-                    )
-                } else {
-                    request_pty_session_create(
+                    ))
+                } else if !is_live_ws || (!bootstrapped_initial_pty && !active_ui_id.is_empty()) {
+                    Some(request_pty_session_create(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
@@ -5842,6 +6096,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 Some(active_ui_id.as_str())
                             },
                             title: "zsh",
+                            folder_id: None,
                             cols,
                             rows,
                             cwd: if is_live_ws {
@@ -5856,18 +6111,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             program: None,
                             args: &[],
                         },
-                    )
+                    ))
+                } else {
+                    None
                 };
-            match res {
-                Ok(()) => {
-                    pty_bootstrap_pending = true;
-                    if sent_list {
-                        pty_list_pending = true;
+            if let Some(res) = bootstrap_res {
+                match res {
+                    Ok(()) => {
+                        pty_bootstrap_pending = true;
+                        if sent_list {
+                            pty_list_pending = true;
+                        }
                     }
-                }
-                Err(err) => {
-                    eprintln!("owo-mux pty bootstrap request failed: {err}");
-                    pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    Err(err) => {
+                        eprintln!("owo-mux pty bootstrap request failed: {err}");
+                        pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
             }
         }
@@ -5905,12 +6164,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             }
         }
 
-        // 3. Forward queued UI PTY actions (`session_create`, `session_resize`, `reconnect`).
+        // 3. Forward queued UI PTY actions (`session_*`, `folder_*`, `reconnect`, file/artifact).
         for action in actions {
             match action {
                 PtyShellAction::CreateSession {
                     session_id,
                     title,
+                    folder_id,
                     cols,
                     rows,
                     cwd,
@@ -5930,6 +6190,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             ui_session_id: &session_id,
                             session_id: Some(&session_id),
                             title: &title,
+                            folder_id: folder_id.as_deref(),
                             cols,
                             rows,
                             cwd: cwd.as_deref(),
@@ -5941,8 +6202,84 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             args: &args,
                         },
                     ) {
-                        Ok(()) => pty_bootstrap_pending = true,
+                        Ok(()) => {
+                            pty_bootstrap_pending = true;
+                            bootstrapped_initial_pty = true;
+                        }
                         Err(err) => eprintln!("owo-mux pty session_create failed: {err}"),
+                    }
+                }
+                PtyShellAction::RenameSession { session_id, title } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_rename(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        &title,
+                    ) {
+                        eprintln!("owo-mux pty session_rename failed: {err}");
+                    }
+                }
+                PtyShellAction::MoveSession {
+                    session_id,
+                    folder_id,
+                } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_move(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        folder_id.as_deref(),
+                    ) {
+                        eprintln!("owo-mux pty session_move failed: {err}");
+                    }
+                }
+                PtyShellAction::CreateFolder {
+                    folder_id,
+                    name,
+                    sort_order,
+                } => {
+                    if let Err(err) = request_pty_folder_create(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                        &name,
+                        sort_order,
+                    ) {
+                        eprintln!("owo-mux pty folder_create failed: {err}");
+                    }
+                }
+                PtyShellAction::RenameFolder { folder_id, name } => {
+                    if let Err(err) = request_pty_folder_rename(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                        &name,
+                    ) {
+                        eprintln!("owo-mux pty folder_rename failed: {err}");
+                    }
+                }
+                PtyShellAction::DeleteFolder { folder_id } => {
+                    if let Err(err) = request_pty_folder_delete(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                    ) {
+                        eprintln!("owo-mux pty folder_delete failed: {err}");
                     }
                 }
                 PtyShellAction::ResizeSession {
@@ -6023,6 +6360,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                     Some(session_id.as_str())
                                 },
                                 title: "zsh",
+                                folder_id: None,
                                 cols,
                                 rows,
                                 cwd: if is_live_ws {
@@ -6359,7 +6697,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         log_subscribed = false;
                         log_sub_retry_after = None;
                     }
-                    PendingMuxReq::PtySessionResize | PendingMuxReq::PtySessionClose => {}
+                    PendingMuxReq::PtySessionResize
+                    | PendingMuxReq::PtySessionRename
+                    | PendingMuxReq::PtySessionMove
+                    | PendingMuxReq::PtySessionClose
+                    | PendingMuxReq::PtyFolderCreate
+                    | PendingMuxReq::PtyFolderRename
+                    | PendingMuxReq::PtyFolderDelete => {}
                     PendingMuxReq::PtyReconnect {
                         ui_session_id,
                         pty_session_id,
@@ -6522,25 +6866,37 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             guard.apply_speak_dictations(&result);
                         }
                     }
+                    PendingMuxReq::PtyFolderList => {
+                        pty_folder_list_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_live_ptyd_folders(&result);
+                        }
+                    }
                     PendingMuxReq::PtySessionList => {
                         let first_list = !pty_list_checked;
                         pty_list_checked = true;
                         pty_list_pending = false;
                         pty_bootstrap_pending = false;
-                        let attach_active = if let Ok(mut guard) = runtime.lock() {
-                            let had_live = guard.apply_live_ptyd_sessions(&result);
+                        let clear_if_empty = !first_list || bootstrapped_initial_pty;
+                        let (had_live, attach_active) = if let Ok(mut guard) = runtime.lock() {
+                            let had_live =
+                                guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
                             if first_list {
                                 config_sync
                                     .arm_workspace_baseline(guard.persisted_workspace_state());
                             }
-                            if had_live && !guard.shell().terminal().is_attached() {
+                            let attach = if had_live && !guard.shell().terminal().is_attached() {
                                 Some(guard.shell().left_rail().active_session_id().to_owned())
                             } else {
                                 None
-                            }
+                            };
+                            (had_live, attach)
                         } else {
-                            None
+                            (false, None)
                         };
+                        if had_live {
+                            bootstrapped_initial_pty = true;
+                        }
                         if let Some(sid) = attach_active {
                             if request_pty_stream_open(
                                 &mut stream,
@@ -6593,6 +6949,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned);
                         if let Some(sid) = created_id {
+                            bootstrapped_initial_pty = true;
                             if request_pty_stream_open(
                                 &mut stream,
                                 &mut next_req_id,
@@ -6728,6 +7085,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                     }
+                    PendingMuxReq::PtyFolderList => {
+                        pty_folder_list_pending = false;
+                    }
                     PendingMuxReq::PtySessionList => {
                         pty_list_checked = true;
                         pty_list_pending = false;
@@ -6772,18 +7132,84 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let pty_map = guard.pty_id_by_session.clone();
         let final_actions = guard.shell_mut().take_pty_actions();
         for action in final_actions {
-            if let PtyShellAction::CloseSession { session_id } = action {
-                let target_pty = pty_map
-                    .get(&session_id)
-                    .map_or(session_id.as_str(), String::as_str);
-                let _ = request_pty_session_close(
-                    &mut stream,
-                    &mut next_req_id,
-                    &mut pending,
-                    max_frame_bytes,
-                    target_pty,
-                );
-                guard.remove_closed_pty_mapping(&session_id, target_pty);
+            match action {
+                PtyShellAction::CloseSession { session_id } => {
+                    let target_pty = pty_map
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    let _ = request_pty_session_close(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                    );
+                    guard.remove_closed_pty_mapping(&session_id, target_pty);
+                }
+                PtyShellAction::RenameSession { session_id, title } => {
+                    let target_pty = pty_map
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    let _ = request_pty_session_rename(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        &title,
+                    );
+                }
+                PtyShellAction::MoveSession {
+                    session_id,
+                    folder_id,
+                } => {
+                    let target_pty = pty_map
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    let _ = request_pty_session_move(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        folder_id.as_deref(),
+                    );
+                }
+                PtyShellAction::CreateFolder {
+                    folder_id,
+                    name,
+                    sort_order,
+                } => {
+                    let _ = request_pty_folder_create(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                        &name,
+                        sort_order,
+                    );
+                }
+                PtyShellAction::RenameFolder { folder_id, name } => {
+                    let _ = request_pty_folder_rename(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                        &name,
+                    );
+                }
+                PtyShellAction::DeleteFolder { folder_id } => {
+                    let _ = request_pty_folder_delete(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &folder_id,
+                    );
+                }
+                _ => {}
             }
         }
         let is_live_ws = guard.shell().is_live_workspace();

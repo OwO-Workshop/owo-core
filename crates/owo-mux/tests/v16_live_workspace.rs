@@ -2847,7 +2847,17 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
     })?;
     assert!(res.settings_open, "Cmd+, must open Unified Settings");
 
-    // Merge with live ptyd.session_list containing ONLY pty-keep + one ungrouped session (pty-closed-gone is absent).
+    // Merge with authoritative ptyd.folder_list + ptyd.session_list containing ONLY pty-keep + one ungrouped session (pty-closed-gone is absent).
+    rt.apply_live_ptyd_folders(
+        json!({
+            "folders": [
+                { "folder_id": "Backend", "name": "Backend", "sort_order": 0 },
+                { "folder_id": "Notes", "name": "Notes", "sort_order": 1 }
+            ]
+        })
+        .as_object()
+        .ok_or("folders obj")?,
+    );
     let live_ptys = json!({
         "sessions": [
             {
@@ -2855,7 +2865,8 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
                 "link_state": "connected",
                 "session": {
                     "session_id": "pty-keep",
-                    "title": "zsh",
+                    "title": "api-server",
+                    "folder_id": "Backend",
                     "host_id": "local",
                     "cwd": "/tmp"
                 }
@@ -3100,21 +3111,72 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         guard.shell_mut().set_reduce_motion(true, 103);
         guard.set_display_audio_enabled(true);
 
-        // Put s1 into user folder "Backend", rename it, customize buddy/hat/accessory.
-        let _ = guard
+        // Put s1 into user folder "Backend", rename it via UI flow (routed to ptyd), and customize buddy/hat/accessory.
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
+        guard
             .shell_mut()
             .left_rail_mut()
-            .create_folder(Some("Backend"));
-        assert!(guard
-            .shell_mut()
-            .left_rail_mut()
-            .move_session_to_folder(&s1, "Backend"));
+            .set_inline_rename_draft("Backend");
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
+        let backend_fid = guard
+            .shell()
+            .left_rail()
+            .folders()
+            .iter()
+            .find(|f| f.name == "Backend")
+            .map(|f| f.id.clone())
+            .ok_or("missing Backend folder")?;
+        let _ = guard.build_scene(1_440, 900, 1.0)?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: Some(format!("session_tile_{s1}")),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some(format!("ctx_menu_move_{backend_fid}")),
+                },
+            ],
+            extra: Map::new(),
+        })?;
         assert!(guard.shell_mut().left_rail_mut().start_rename_session(&s1));
         guard
             .shell_mut()
             .left_rail_mut()
             .set_inline_rename_draft("api-dev");
-        let _ = guard.shell_mut().left_rail_mut().commit_inline_rename();
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
         assert!(guard.shell_mut().left_rail_mut().set_session_buddy(
             &s1,
             "pincer",
@@ -3255,7 +3317,17 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         let restored_s1 = &guard.shell().left_rail().sessions()[0];
         assert_eq!(restored_s1.id, s1);
         assert_eq!(restored_s1.name, "api-dev");
-        assert_eq!(restored_s1.folder_id(), Some("Backend"));
+        assert!(
+            restored_s1.folder_id().is_some_and(|fid| {
+                guard
+                    .shell()
+                    .left_rail()
+                    .folders()
+                    .iter()
+                    .any(|f| f.id == fid && f.name == "Backend")
+            }),
+            "restored session must belong to the Backend folder"
+        );
         assert_eq!(restored_s1.buddy_id, "pincer");
         assert_eq!(restored_s1.hat, BuddyHat::Crown);
         assert_eq!(restored_s1.accessory, BuddyAccessory::Scarf);
@@ -7689,6 +7761,671 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .any(|q| q.id == "monitor_pace_sec"));
     assert!(!runtime.shell().monitor_wire().snapshot().has_agent_telemetry);
 
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_243_helper_agent_prompt_lists_real_owo_ptyd_commands() {
+    let req = HelperAgentRequest {
+        request_id: 243,
+        prompt: "rename all my sessions and summarize them".to_owned(),
+        cwd: PathBuf::from("workspace/demo"),
+        workspace_summary: "mode=fun biome=ancient-temple sessions=2".to_owned(),
+    };
+    let formatted = format_helper_agent_prompt(&req);
+    assert!(
+        !formatted.contains("owo pty list"),
+        "helper prompt must not reference invalid 'owo pty list'"
+    );
+    for cmd in [
+        "owo ptyd session_list",
+        "owo ptyd session_rename",
+        "owo ptyd session_close",
+        "owo ptyd session_scrollback --strip-ansi true",
+        "owo ptyd session_create",
+        "owo ptyd session_move",
+        "owo ptyd folder_create",
+        "owo ptyd folder_rename",
+        "owo ptyd folder_delete",
+        "owo ptyd folder_list",
+    ] {
+        assert!(
+            formatted.contains(cmd),
+            "helper prompt missing real command: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResult {
+    use owo_ctl::Clock;
+
+    let clock = ManualClock::new(20_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, Some("my-mac".into()));
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.take_pty_actions();
+
+    let s1 = shell.left_rail().active_session_id().to_owned();
+
+    // 1. Inline session rename commit -> PtyShellAction::RenameSession.
+    assert!(shell.left_rail_mut().start_rename_session(&s1));
+    shell.left_rail_mut().set_inline_rename_draft("butt 1");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let rename_actions = shell.take_pty_actions();
+    assert!(
+        rename_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::RenameSession { session_id: sid, title }
+                if sid == &s1 && title == "butt 1"
+        )),
+        "inline session rename must emit PtyShellAction::RenameSession"
+    );
+
+    // 2. Cmd+Shift+N -> PtyShellAction::CreateFolder, then Enter inline rename -> RenameFolder.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let create_folder_actions = shell.take_pty_actions();
+    let created_folder_id = create_folder_actions
+        .iter()
+        .find_map(|a| match a {
+            PtyShellAction::CreateFolder { folder_id, .. } => Some(folder_id.clone()),
+            _ => None,
+        })
+        .ok_or("Cmd+Shift+N must emit PtyShellAction::CreateFolder")?;
+
+    shell.left_rail_mut().set_inline_rename_draft("Backend");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let rename_folder_actions = shell.take_pty_actions();
+    assert!(
+        rename_folder_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::RenameFolder { folder_id, name }
+                if folder_id == &created_folder_id && name == "Backend"
+        )),
+        "inline folder rename must emit PtyShellAction::RenameFolder with stable folder_id"
+    );
+
+    // 3. Context menu NewSessionInFolder -> CreateSession with folder_id: Some(created_folder_id).
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: Some(format!("folder_hdr_{created_folder_id}")),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("ctx_menu_folder_new_session".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let new_in_folder_actions = shell.take_pty_actions();
+    let s2 = new_in_folder_actions
+        .iter()
+        .find_map(|a| match a {
+            PtyShellAction::CreateSession {
+                session_id: sid,
+                folder_id: Some(fid),
+                ..
+            } if fid == &created_folder_id => Some(sid.clone()),
+            _ => None,
+        })
+        .ok_or("NewSessionInFolder must emit CreateSession with folder_id")?;
+
+    // 4. Context menu UngroupSession on sole session in folder -> MoveSession(None) + DeleteFolder (auto-dissolve!).
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: Some(format!("session_tile_{s2}")),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("ctx_menu_ungroup_session".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let ungroup_actions = shell.take_pty_actions();
+    assert!(
+        ungroup_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::MoveSession {
+                session_id: sid,
+                folder_id: None
+            } if sid == &s2
+        )),
+        "UngroupSession must emit MoveSession(None)"
+    );
+    assert!(
+        ungroup_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::DeleteFolder { folder_id } if folder_id == &created_folder_id
+        )),
+        "auto-dissolving an emptied folder must emit DeleteFolder"
+    );
+
+    // 5. Drag-drop stack one ungrouped tile onto another -> CreateFolder + 2x MoveSession!
+    let (_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let r1 = rects
+        .iter()
+        .find(|r| r.id == format!("session_tile_{s1}"))
+        .ok_or("missing s1 tile rect")?;
+    let r2 = rects
+        .iter()
+        .find(|r| r.id == format!("session_tile_{s2}"))
+        .ok_or("missing s2 tile rect")?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: r2.x + r2.width * 0.5,
+                    y: r2.y + r2.height * 0.5,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerMove {
+                    x: r1.x + r1.width * 0.5,
+                    y: r1.y + r1.height * 0.5,
+                },
+                InjectEvent::PointerUp {
+                    x: r1.x + r1.width * 0.5,
+                    y: r1.y + r1.height * 0.5,
+                    button: Some("left".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let drop_actions = shell.take_pty_actions();
+    let stacked_fid = drop_actions
+        .iter()
+        .find_map(|a| match a {
+            PtyShellAction::CreateFolder { folder_id, .. } => Some(folder_id.clone()),
+            _ => None,
+        })
+        .ok_or("stacking two tiles must emit CreateFolder")?;
+    assert!(
+        drop_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::MoveSession {
+                session_id: sid,
+                folder_id: Some(fid)
+            } if sid == &s1 && fid == &stacked_fid
+        )),
+        "stacking tiles must emit MoveSession for target tile"
+    );
+    assert!(
+        drop_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::MoveSession {
+                session_id: sid,
+                folder_id: Some(fid)
+            } if sid == &s2 && fid == &stacked_fid
+        )),
+        "stacking tiles must emit MoveSession for dragged tile"
+    );
+    // Cancel inline rename of newly stacked folder, then delete folder via context menu -> DeleteFolder.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "escape".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: Some(format!("folder_hdr_{stacked_fid}")),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("ctx_menu_folder_delete".into()),
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let del_actions = shell.take_pty_actions();
+    assert!(
+        del_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::DeleteFolder { folder_id } if folder_id == &stacked_fid
+        )),
+        "DeleteFolder context action must emit PtyShellAction::DeleteFolder"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "embedded-fun-assets")]
+#[test]
+fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names() -> TestResult {
+    use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(30_000),
+        target,
+        MockAudioBackend::new(),
+        true,
+        None,
+    )?;
+
+    // Seed stale PersistedMuxWorkspace with conflicting names/folders plus UI presentation metadata.
+    let _ = rt.apply_config_map(
+        json!({
+            "mux.workspace": {
+                "version": 1,
+                "active_session_id": "s-1",
+                "folders": [
+                    { "id": "f-ops", "name": "Stale Ops Name", "collapsed": true },
+                    { "id": "f-gone", "name": "Deleted Folder", "collapsed": false }
+                ],
+                "sessions": [
+                    {
+                        "session_id": "s-1",
+                        "name": "stale-local-title",
+                        "folder": "f-gone",
+                        "buddy_id": "pincer",
+                        "hat": "crown",
+                        "accessory": "scarf"
+                    },
+                    {
+                        "session_id": "s-2",
+                        "name": "also-stale",
+                        "folder": "f-ops",
+                        "buddy_id": "neko"
+                    }
+                ]
+            }
+        })
+        .as_object()
+        .ok_or("cfg obj")?,
+    )?;
+
+    // Apply authoritative ptyd.folder_list and ptyd.session_list.
+    rt.apply_live_ptyd_folders(
+        json!({
+            "folders": [
+                { "folder_id": "f-ops", "name": "Ops Live", "sort_order": 0 }
+            ]
+        })
+        .as_object()
+        .ok_or("folders obj")?,
+    );
+    assert!(rt.apply_live_ptyd_sessions(
+        json!({
+            "sessions": [
+                {
+                    "live": true,
+                    "link_state": "connected",
+                    "session": {
+                        "session_id": "s-1",
+                        "title": "butt 1",
+                        "folder_id": "f-ops",
+                        "host_id": "local",
+                        "cwd": "/tmp"
+                    }
+                },
+                {
+                    "live": true,
+                    "link_state": "connected",
+                    "session": {
+                        "session_id": "s-2",
+                        "title": "butt 2",
+                        "folder_id": null,
+                        "host_id": "local",
+                        "cwd": "/tmp"
+                    }
+                }
+            ]
+        })
+        .as_object()
+        .ok_or("sessions obj")?,
+    ));
+
+    // ptyd titles & folder assignments win authoritatively; UI presentation (collapsed, buddy) preserved!
+    assert_eq!(rt.shell().left_rail().folders().len(), 1);
+    let f = &rt.shell().left_rail().folders()[0];
+    assert_eq!(f.id, "f-ops");
+    assert_eq!(f.name, "Ops Live");
+    assert!(f.collapsed, "collapsed UI state must be preserved by folder_id");
+
+    let s1 = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-1")
+        .ok_or("missing s-1")?;
+    assert_eq!(s1.name, "butt 1");
+    assert_eq!(s1.folder_id(), Some("f-ops"));
+    assert_eq!(s1.buddy_id, "pincer");
+    assert_eq!(s1.hat, BuddyHat::Crown);
+    assert_eq!(s1.accessory, BuddyAccessory::Scarf);
+
+    let s2 = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-2")
+        .ok_or("missing s-2")?;
+    assert_eq!(s2.name, "butt 2");
+    assert_eq!(
+        s2.folder_id(),
+        None,
+        "folder_id=null must ungroup session and never resurrect stale local folder"
+    );
+
+    // Subsequent external ptyd rename + ungroup + folder_delete must NOT be clobbered by prev.name/folder.
+    rt.apply_live_ptyd_folders(json!({ "folders": [] }).as_object().ok_or("empty folders")?);
+    assert!(rt.apply_live_ptyd_sessions(
+        json!({
+            "sessions": [
+                {
+                    "live": true,
+                    "link_state": "connected",
+                    "session": {
+                        "session_id": "s-1",
+                        "title": "butt 99",
+                        "folder_id": null,
+                        "host_id": "local",
+                        "cwd": "/tmp"
+                    }
+                }
+            ]
+        })
+        .as_object()
+        .ok_or("updated sessions")?,
+    ));
+    assert!(rt.shell().left_rail().folders().is_empty());
+    assert_eq!(rt.shell().left_rail().sessions().len(), 1);
+    assert_eq!(rt.shell().left_rail().sessions()[0].name, "butt 99");
+    assert_eq!(rt.shell().left_rail().sessions()[0].folder_id(), None);
+
+    // External close of ALL sessions empties left_rail and detaches terminal.
+    assert!(!rt.apply_live_ptyd_sessions(
+        json!({ "sessions": [] })
+            .as_object()
+            .ok_or("zero sessions")?,
+    ));
+    assert!(rt.shell().left_rail().sessions().is_empty());
+    assert!(rt.shell().left_rail().active_session_id().is_empty());
+    assert!(!rt.shell().terminal().is_attached());
+    assert!(rt.live_pty_session_id().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "embedded-fun-assets")]
+#[test]
+fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Instant;
+
+    use owo_ctl::{
+        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, UptimeClock,
+        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    let tmp = make_temp_dir("owo-243-e2e")?;
+    let sock_path = tmp.join("owod.sock");
+
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
+    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
+    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ptyd_daemon.is_connected(), "ptyd must connect to hub");
+
+    let target = MetalOffscreenTarget::new()?;
+    let rt = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            target,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mux_loop = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&rt);
+        let stop_c = Arc::clone(&stop);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
+    };
+
+    // 1. Wait for cold-boot initial PTY session to attach once.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut initial_sid = String::new();
+    while Instant::now() < deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+                initial_sid = guard.shell().left_rail().active_session_id().to_owned();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!initial_sid.is_empty(), "initial live PTY must attach on cold boot");
+
+    // 2. Connect an external agent client and mutate sessions/folders via `ptyd.*`.
+    let mut agent = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(3),
+        &PeerAuthPolicy::default(),
+    )?;
+    let _ = agent.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id().max(1),
+            instance_id: "owo-243-agent".into(),
+        },
+        capabilities: Vec::new(),
+        features: vec![FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
+
+    let call_ptyd = |client: &mut CtlClient<UnixStream>,
+                     action: &str,
+                     args: Value|
+     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let mut p = Map::new();
+        p.insert("service_id".into(), json!("ptyd"));
+        p.insert("action".into(), json!(action));
+        p.insert("arguments".into(), args);
+        Ok(client.call("service.call", p)?)
+    };
+
+    let _ = call_ptyd(
+        &mut agent,
+        "session_rename",
+        json!({ "session_id": initial_sid, "title": "butt 1" }),
+    )?;
+    let created_f = call_ptyd(&mut agent, "folder_create", json!({ "name": "Ops" }))?;
+    let fid = created_f
+        .get("folder_id")
+        .and_then(Value::as_str)
+        .ok_or("missing created folder_id")?
+        .to_owned();
+    let _ = call_ptyd(
+        &mut agent,
+        "session_move",
+        json!({ "session_id": initial_sid, "folder_id": fid }),
+    )?;
+    let _ = call_ptyd(
+        &mut agent,
+        "folder_rename",
+        json!({ "folder_id": fid, "name": "Ops Prime" }),
+    )?;
+
+    // Wait for Mux to live-sync both session rename and folder rename via ptyd.*.changed events!
+    let sync_deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced_rename = false;
+    while Instant::now() < sync_deadline {
+        if let Ok(guard) = rt.lock() {
+            let has_sess = guard
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str()));
+            let has_folder = guard
+                .shell()
+                .left_rail()
+                .folders()
+                .iter()
+                .any(|f| f.id == fid && f.name == "Ops Prime");
+            if has_sess && has_folder {
+                synced_rename = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        synced_rename,
+        "Mux must live-sync external session_rename, session_move, and folder_rename"
+    );
+
+    // 3. External agent closes ALL sessions ("close all my sessions").
+    let _ = call_ptyd(&mut agent, "session_close", json!({ "session_id": initial_sid }))?;
+    let empty_deadline = Instant::now() + Duration::from_secs(5);
+    let mut emptied = false;
+    while Instant::now() < empty_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().left_rail().sessions().is_empty()
+                && guard.shell().left_rail().active_session_id().is_empty()
+                && !guard.shell().terminal().is_attached()
+                && guard.live_pty_session_id().is_none()
+            {
+                emptied = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        emptied,
+        "external close of all sessions must empty left_rail and detach terminal (state: {:?})",
+        rt.lock().ok().map(|g| (
+            g.shell().left_rail().sessions().len(),
+            g.shell().left_rail().active_session_id().to_owned(),
+            g.shell().terminal().is_attached(),
+            g.live_pty_session_id().is_some(),
+        ))
+    );
+
+    // 4. Wait past several loop ticks and prove Mux NEVER auto-respawns a new zsh session!
+    thread::sleep(Duration::from_millis(400));
+    let live_after = call_ptyd(&mut agent, "session_list", json!({}))?;
+    assert!(
+        map_ptyd_sessions(&live_after, "mac").is_empty(),
+        "Mux must never auto-respawn zsh after external close-all"
+    );
+    if let Ok(guard) = rt.lock() {
+        assert!(guard.shell().left_rail().sessions().is_empty());
+        assert!(!guard.shell().terminal().is_attached());
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = mux_loop.join();
+    ptyd_daemon.stop();
+    server.stop();
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

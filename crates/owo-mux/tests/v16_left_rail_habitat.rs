@@ -573,21 +573,26 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
     );
     assert_eq!(rail.sessions()[0].name, "mux-prime");
 
-    // Inline rename: folder commit updates folder & child sessions.
+    // Inline rename: folder commit updates folder display name while keeping stable folder_id.
     assert!(rail.start_inline_rename(InlineRenameTarget::Folder("Remote".into())));
     rail.set_inline_rename_draft("Cloud");
     let folder_outcome = rail.commit_inline_rename();
     assert_eq!(
         folder_outcome,
         Some(RenameOutcome::Folder {
+            id: "Remote".into(),
             from: "Remote".into(),
             to: "Cloud".into(),
         })
     );
     assert!(rail
+        .folders()
+        .iter()
+        .any(|f| f.id == "Remote" && f.name == "Cloud"));
+    assert!(rail
         .sessions()
         .iter()
-        .any(|s| s.id == "prod-api" && s.folder == "Cloud"));
+        .any(|s| s.id == "prod-api" && s.folder == "Remote"));
 
     // Drag-and-drop move session into another folder (and empty folder shows drop zone).
     assert!(rail.begin_session_drag("prod-api"));
@@ -623,8 +628,8 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
         .texts
         .iter()
         .any(|t| t.text == "Drop session here"));
-    assert!(find_hit_pos(&empty_hits, "folder_empty_Cloud").is_some());
-    assert!(find_hit_pos(&empty_hits, "folder_delete_Cloud").is_some());
+    assert!(find_hit_pos(&empty_hits, "folder_empty_Remote").is_some());
+    assert!(find_hit_pos(&empty_hits, "folder_delete_Remote").is_some());
 
     // Direct move_session_to_folder into a collapsed folder expands it automatically.
     assert!(rail.toggle_folder_collapsed("Cloud"));
