@@ -87,7 +87,7 @@ impl SettingWidget {
                 } else {
                     match value_type {
                         "boolean" | "bool" => Self::Toggle,
-                        "integer" | "number" => Self::Number,
+                        "integer" | "number" | "float" => Self::Number,
                         "secret" => Self::Secret,
                         _ => Self::Text,
                     }
@@ -135,11 +135,26 @@ impl SettingEntry {
             Value::Null => "unset".to_owned(),
             Value::Bool(b) => if *b { "ON" } else { "OFF" }.to_owned(),
             Value::Number(n) => n.to_string(),
-            Value::String(s) => s.clone(),
+            Value::String(s) => {
+                if is_valid_secret_ref(s) || looks_like_secret_ref_uri(s) {
+                    "[REDACTED]".to_owned()
+                } else {
+                    s.clone()
+                }
+            }
             Value::Array(items) => format!("[{} items]", items.len()),
             Value::Object(map) => format!("{{{} keys}}", map.len()),
         }
     }
+}
+
+/// Active inline edit draft for editable generic Settings cards (`Slider`, `Number`, `Text`,
+/// `Path`, `Secret`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingEditDraft {
+    pub key: String,
+    pub buffer: String,
+    pub error: Option<String>,
 }
 
 /// Versioned config change entry powering Settings Undo & multi-revision rollback (`config_rev`).
@@ -217,6 +232,7 @@ pub struct SettingsViewState {
     history: Vec<ConfigHistoryEntry>,
     focus_in_cards: bool,
     focused_card_idx: usize,
+    active_edit: Option<SettingEditDraft>,
 }
 
 impl Default for SettingsViewState {
@@ -242,6 +258,7 @@ impl SettingsViewState {
             history: Vec::new(),
             focus_in_cards: false,
             focused_card_idx: 0,
+            active_edit: None,
         };
 
         let core_schema = json!({
@@ -431,11 +448,13 @@ impl SettingsViewState {
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.active_edit = None;
         self.search_query = query.into();
         self.scroll_offset = 0;
     }
 
     pub fn append_search_text(&mut self, text: &str) {
+        self.active_edit = None;
         self.search_query.push_str(text);
         self.scroll_offset = 0;
     }
@@ -446,11 +465,154 @@ impl SettingsViewState {
     }
 
     #[must_use]
+    pub const fn has_active_edit(&self) -> bool {
+        self.active_edit.is_some()
+    }
+
+    #[must_use]
+    pub fn active_edit(&self) -> Option<&SettingEditDraft> {
+        self.active_edit.as_ref()
+    }
+
+    /// Starts inline editing for an editable generic widget (`Slider`, `Number`, `Text`, `Path`,
+    /// `Secret`). Never prefills stored secret URIs into the draft buffer.
+    pub fn begin_edit(&mut self, key: &str) -> bool {
+        let Some(entry) = self.entries.iter().find(|e| e.key == key) else {
+            return false;
+        };
+        if entry.read_only
+            || entry.widget == SettingWidget::ReadOnly
+            || !matches!(
+                entry.widget,
+                SettingWidget::Slider
+                    | SettingWidget::Number
+                    | SettingWidget::Text
+                    | SettingWidget::Path
+                    | SettingWidget::Secret
+            )
+        {
+            return false;
+        }
+        let buffer = if entry.secret || entry.widget == SettingWidget::Secret {
+            String::new()
+        } else {
+            match &entry.current_value {
+                Value::String(s) if !is_valid_secret_ref(s) && !looks_like_secret_ref_uri(s) => {
+                    s.clone()
+                }
+                Value::Number(n) => n.to_string(),
+                Value::Null | Value::String(_) => String::new(),
+                _ => entry.display_value(),
+            }
+        };
+        self.active_edit = Some(SettingEditDraft {
+            key: key.to_owned(),
+            buffer,
+            error: None,
+        });
+        if let Some(vis_idx) = self.visible_entries().iter().position(|e| e.key == key) {
+            self.focus_in_cards = true;
+            self.focused_card_idx = vis_idx;
+        }
+        true
+    }
+
+    pub fn append_edit_text(&mut self, text: &str) {
+        if let Some(ref mut draft) = self.active_edit {
+            for ch in text.chars().filter(|&c| c != '\n' && c != '\r') {
+                draft.buffer.push(ch);
+            }
+            draft.error = None;
+        }
+    }
+
+    pub fn backspace_edit_text(&mut self) {
+        if let Some(ref mut draft) = self.active_edit {
+            draft.buffer.pop();
+            draft.error = None;
+        }
+    }
+
+    pub fn cancel_active_edit(&mut self) -> bool {
+        self.active_edit.take().is_some()
+    }
+
+    /// Parses, validates, and commits the active inline edit through [`Self::set_value`].
+    /// On validation error, keeps the draft open with inline error text and leaves `config_rev`
+    /// unchanged.
+    pub fn commit_active_edit(&mut self, ts_ms: u64) -> Result<Option<String>, SettingsError> {
+        let Some((key, raw)) = self
+            .active_edit
+            .as_ref()
+            .map(|d| (d.key.clone(), d.buffer.clone()))
+        else {
+            return Ok(None);
+        };
+        let Some((widget, value_type, secret)) = self
+            .entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (e.widget, e.value_type.clone(), e.secret))
+        else {
+            self.active_edit = None;
+            return Err(SettingsError::NotFound(key));
+        };
+
+        let parsed: Result<Value, SettingsError> = if secret || widget == SettingWidget::Secret {
+            Ok(Value::String(raw.trim().to_owned()))
+        } else if value_type == "integer" {
+            raw.trim().parse::<i64>().map(|n| json!(n)).map_err(|_| {
+                SettingsError::InvalidValue(format!("'{key}' expects an integer"))
+            })
+        } else if value_type == "number"
+            || value_type == "float"
+            || matches!(widget, SettingWidget::Number | SettingWidget::Slider)
+        {
+            match raw.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() => serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| {
+                        SettingsError::InvalidValue(format!("'{key}' expects a finite number"))
+                    }),
+                _ => Err(SettingsError::InvalidValue(format!(
+                    "'{key}' expects a number"
+                ))),
+            }
+        } else {
+            Ok(Value::String(raw))
+        };
+
+        let next_val = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(ref mut draft) = self.active_edit {
+                    draft.error = Some(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+
+        match self.set_value(&key, next_val, ts_ms) {
+            Ok(_) => {
+                self.active_edit = None;
+                Ok(Some(key))
+            }
+            Err(err) => {
+                if let Some(ref mut draft) = self.active_edit {
+                    draft.error = Some(err.to_string());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[must_use]
     pub fn active_category(&self) -> &str {
         &self.active_category
     }
 
     pub fn select_category(&mut self, category: impl Into<String>) {
+        self.active_edit = None;
         self.search_query.clear();
         self.active_category = category.into().to_ascii_lowercase();
         self.scroll_offset = 0;
@@ -523,21 +685,25 @@ impl SettingsViewState {
         Some(keys[next].clone())
     }
 
-    /// Toggles or cycles the currently focused setting card (`Enter` / `Cmd+Right` on a card).
-    /// Returns `Some(key)` when a setting changed.
+    /// Toggles, cycles, steps, or starts/commits inline editing on the currently focused setting
+    /// card (`Enter` / `Right` on a card). Returns `Some(key)` when activated or changed.
     pub fn activate_focused_card(&mut self, ts_ms: u64) -> Option<String> {
-        let (key, val_type, current_val, options, read_only) = {
+        if self.active_edit.is_some() {
+            return self.commit_active_edit(ts_ms).ok().flatten();
+        }
+        let (key, widget, val_type, current_val, options, read_only) = {
             let entries = self.visible_entries();
             let entry = entries.get(self.focused_card_idx)?;
             (
                 entry.key.clone(),
+                entry.widget,
                 entry.value_type.clone(),
                 entry.current_value.clone(),
                 entry.options.clone(),
                 entry.read_only,
             )
         };
-        if read_only {
+        if read_only || widget == SettingWidget::ReadOnly {
             return None;
         }
         if key == "display.biome" {
@@ -553,7 +719,7 @@ impl SettingsViewState {
             };
             return self.set_value(&key, json!(next), ts_ms).ok().map(|_| key);
         }
-        if val_type == "bool" || current_val.is_boolean() {
+        if widget == SettingWidget::Toggle || val_type == "bool" || current_val.is_boolean() {
             let next = !current_val.as_bool().unwrap_or(false);
             return self.set_value(&key, json!(next), ts_ms).ok().map(|_| key);
         }
@@ -566,6 +732,19 @@ impl SettingsViewState {
                 .ok()
                 .map(|_| key);
         }
+        if matches!(widget, SettingWidget::Slider | SettingWidget::Number) {
+            return if self.step_numeric_entry(&key, 1, ts_ms) == Some(true) {
+                Some(key)
+            } else {
+                None
+            };
+        }
+        if matches!(
+            widget,
+            SettingWidget::Text | SettingWidget::Path | SettingWidget::Secret
+        ) {
+            return self.begin_edit(&key).then_some(key);
+        }
         None
     }
 
@@ -574,6 +753,7 @@ impl SettingsViewState {
         if index_1_based == 0 || index_1_based > 9 {
             return;
         }
+        self.active_edit = None;
         if index_1_based == 9 {
             self.search_query.clear();
             self.active_category = "all".into();
@@ -624,11 +804,15 @@ impl SettingsViewState {
 
     pub fn toggle_open(&mut self) {
         self.is_open = !self.is_open;
+        if !self.is_open {
+            self.active_edit = None;
+        }
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
         self.focus_in_cards = false;
+        self.active_edit = None;
     }
 
     /// Cycles `display.biome` across installed Fun biomes, bumping `config_rev`.
@@ -676,8 +860,99 @@ impl SettingsViewState {
         rolled
     }
 
+    /// Steps a numeric (`Number` / `Slider`) setting by `dir` (`-1` or `+1`), bounded by
+    /// `[min, max]`. Returns `None` if not an editable numeric entry, `Some(true)` if mutated, or
+    /// `Some(false)` if already clamped at the boundary.
+    fn step_numeric_entry(&mut self, key: &str, dir: i8, ts_ms: u64) -> Option<bool> {
+        let (widget, value_type, cur_val, min, max) = {
+            let entry = self.entries.iter().find(|e| e.key == key)?;
+            if entry.read_only
+                || entry.widget == SettingWidget::ReadOnly
+                || !matches!(entry.widget, SettingWidget::Slider | SettingWidget::Number)
+            {
+                return None;
+            }
+            (
+                entry.widget,
+                entry.value_type.clone(),
+                entry.current_value.clone(),
+                entry.min,
+                entry.max,
+            )
+        };
+        let sign = if dir < 0 { -1.0 } else { 1.0 };
+        if value_type == "integer" {
+            let cur = cur_val
+                .as_i64()
+                .or_else(|| min.map(|lo| lo.ceil() as i64))
+                .unwrap_or(0);
+            let mut next = cur.saturating_add(if dir < 0 { -1 } else { 1 });
+            if let Some(lo) = min {
+                next = next.max(lo.ceil() as i64);
+            }
+            if let Some(hi) = max {
+                next = next.min(hi.floor() as i64);
+            }
+            if cur_val.as_i64() == Some(next) {
+                return Some(false);
+            }
+            return Some(self.set_value(key, json!(next), ts_ms).is_ok());
+        }
+        let cur = cur_val.as_f64().or(min).unwrap_or(0.0);
+        let step = if widget == SettingWidget::Slider {
+            match (min, max) {
+                (Some(lo), Some(hi)) if hi > lo && (hi - lo).is_finite() => (hi - lo) * 0.1,
+                _ => 0.1,
+            }
+        } else {
+            0.1
+        };
+        let mut next = cur + sign * step;
+        if let Some(lo) = min {
+            next = next.max(lo);
+        }
+        if let Some(hi) = max {
+            next = next.min(hi);
+        }
+        if !next.is_finite() {
+            return None;
+        }
+        let rounded = (next * 10_000.0).round() / 10_000.0;
+        let clamped = match (min, max) {
+            (Some(lo), Some(hi)) => rounded.clamp(lo, hi),
+            (Some(lo), None) => rounded.max(lo),
+            (None, Some(hi)) => rounded.min(hi),
+            (None, None) => rounded,
+        };
+        if cur_val
+            .as_f64()
+            .is_some_and(|prev| (prev - clamped).abs() < 1e-9)
+        {
+            return Some(false);
+        }
+        let num = serde_json::Number::from_f64(clamped)?;
+        Some(self.set_value(key, Value::Number(num), ts_ms).is_ok())
+    }
+
+    fn format_history_value(&self, h: &ConfigHistoryEntry) -> String {
+        let entry_match = self.entries.iter().find(|e| e.key == h.key);
+        let entry_is_secret =
+            entry_match.is_some_and(|e| e.secret || e.widget == SettingWidget::Secret);
+        let value_type = entry_match.map_or("string", |e| e.value_type.as_str());
+        let val_is_secret_ref = h
+            .new_value
+            .as_str()
+            .is_some_and(|s| is_valid_secret_ref(s) || looks_like_secret_ref_uri(s));
+        if entry_is_secret || val_is_secret_ref || key_looks_secret(&h.key, value_type) {
+            "[REDACTED]".to_owned()
+        } else {
+            format_short_value(&h.new_value)
+        }
+    }
+
     /// Handles clicks on interactive Settings widgets (`settings_val_*`, `settings_toggle_*`,
-    /// `settings_auth_prov_*`, `settings_rev_*`, `settings_undo`, `settings_cat_*`, `settings_close`).
+    /// `settings_select_*`, `settings_dec_*`, `settings_inc_*`, `settings_edit_*`,
+    /// `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`, `settings_close`).
     pub fn apply_click(&mut self, target_id: &str, ts_ms: u64) -> bool {
         match target_id {
             "settings_close" => {
@@ -687,7 +962,11 @@ impl SettingsViewState {
             "settings_undo" => {
                 return self.undo_last().is_some();
             }
+            "settings_search" => {
+                return self.cancel_active_edit();
+            }
             "settings_val_display.biome_cycle" => {
+                self.active_edit = None;
                 return self.cycle_biome(ts_ms).is_ok();
             }
             _ => {}
@@ -698,6 +977,7 @@ impl SettingsViewState {
         }
         if let Some(rev_str) = target_id.strip_prefix("settings_rev_") {
             if let Ok(target_rev) = rev_str.parse::<u64>() {
+                self.active_edit = None;
                 return self.rollback_to_rev(target_rev) > 0;
             }
         }
@@ -705,21 +985,25 @@ impl SettingsViewState {
             if mode_val == "fun" && !self.buddy_installed {
                 return false;
             }
+            self.active_edit = None;
             return self
                 .set_value("display.mode", json!(mode_val), ts_ms)
                 .is_ok();
         }
         if let Some(pal_val) = target_id.strip_prefix("settings_val_display.palette_") {
+            self.active_edit = None;
             return self
                 .set_value("display.palette", json!(pal_val), ts_ms)
                 .is_ok();
         }
         if let Some(brain_val) = target_id.strip_prefix("settings_val_buddy.brain_") {
+            self.active_edit = None;
             return self
                 .set_value("buddy.brain", json!(brain_val), ts_ms)
                 .is_ok();
         }
         if let Some(prov_id) = target_id.strip_prefix("settings_auth_prov_") {
+            self.active_edit = None;
             let mut active = self
                 .entries
                 .iter()
@@ -742,16 +1026,22 @@ impl SettingsViewState {
                 .is_ok();
         }
         if let Some(key) = target_id.strip_prefix("settings_toggle_") {
+            self.active_edit = None;
             if let Some(cur) = self
                 .entries
                 .iter()
-                .find(|e| e.key == key)
-                .and_then(|e| e.current_value.as_bool())
+                .find(|e| {
+                    e.key == key
+                        && !e.read_only
+                        && (e.widget == SettingWidget::Toggle || e.current_value.is_boolean())
+                })
+                .map(|e| e.current_value.as_bool().unwrap_or(false))
             {
                 return self.set_value(key, json!(!cur), ts_ms).is_ok();
             }
         }
         if let Some(key) = target_id.strip_prefix("settings_select_") {
+            self.active_edit = None;
             let next_opt = self
                 .entries
                 .iter()
@@ -764,6 +1054,21 @@ impl SettingsViewState {
             if let Some(next_val) = next_opt {
                 return self.set_value(key, Value::String(next_val), ts_ms).is_ok();
             }
+        }
+        if let Some(key) = target_id.strip_prefix("settings_dec_") {
+            self.active_edit = None;
+            return self.step_numeric_entry(key, -1, ts_ms).is_some();
+        }
+        if let Some(key) = target_id.strip_prefix("settings_inc_") {
+            self.active_edit = None;
+            return self.step_numeric_entry(key, 1, ts_ms).is_some();
+        }
+        if let Some(key) = target_id.strip_prefix("settings_edit_") {
+            if self.active_edit.as_ref().is_some_and(|d| d.key == key) {
+                self.active_edit = None;
+                return true;
+            }
+            return self.begin_edit(key);
         }
         false
     }
@@ -1108,6 +1413,7 @@ impl SettingsViewState {
     /// Undoes the most recent config write and restores the previous value, advancing
     /// `config_rev` monotonically per `CHARTER.md` §7.
     pub fn undo_last(&mut self) -> Option<ConfigHistoryEntry> {
+        self.active_edit = None;
         let last = self.history.pop()?;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == last.key) {
             entry.current_value = last.old_value.clone();
@@ -1657,7 +1963,7 @@ impl SettingsViewState {
                 "Last change (rev #{}): {} -> {}",
                 h.rev,
                 h.key,
-                format_short_value(&h.new_value)
+                self.format_history_value(h)
             ),
             None => "Last change: clean defaults (0 snapshots)".to_owned(),
         };
@@ -2024,12 +2330,26 @@ impl SettingsViewState {
         sink.hit_rects.push(row_quad.to_layout_rect());
         sink.scene.push_quad(row_quad);
 
+        let active_draft = self.active_edit.as_ref().filter(|d| d.key == entry.key);
+        let draft_err = active_draft.and_then(|d| d.error.as_deref());
         let ctrl_reserve = match entry.key.as_str() {
             "display.palette" => (rect.width * 0.60).clamp(160.0, 326.0),
             "buddy.brain" => (rect.width * 0.48).clamp(150.0, 240.0),
             "speak.encrypt" => (rect.width * 0.42).clamp(140.0, 210.0),
             "display.biome" => 154.0,
             "auth.enabled_providers" => 0.0,
+            _ if !entry.read_only
+                && matches!(
+                    entry.widget,
+                    SettingWidget::Slider
+                        | SettingWidget::Number
+                        | SettingWidget::Text
+                        | SettingWidget::Path
+                        | SettingWidget::Secret
+                ) =>
+            {
+                148.0
+            }
             _ => 116.0,
         };
         let text_w = (rect.width - ctrl_reserve - 22.0).max(72.0);
@@ -2062,12 +2382,13 @@ impl SettingsViewState {
             align: TextAlign::Left,
             z_layer: Z_MODAL,
         });
-        // Lines 3-4: wrapped muted description
+        // Lines 3-4: wrapped muted description (clamped to 1 line when an inline validation error
+        // renders on line 4).
         let max_desc_chars = (text_w / 6.0).floor().max(16.0) as usize;
         let desc_lines = wrap_setting_lines(
             &entry.description,
             max_desc_chars,
-            if entry.key == "auth.enabled_providers" {
+            if entry.key == "auth.enabled_providers" || draft_err.is_some() {
                 1
             } else {
                 2
@@ -2088,6 +2409,23 @@ impl SettingsViewState {
                 font_size: 9.5,
                 bold: false,
                 color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+        }
+        if let Some(err_msg) = draft_err {
+            let err_w = (rect.width - 22.0).max(24.0);
+            let max_err_chars = (err_w / 5.4).floor().max(16.0) as usize;
+            sink.scene.push_text(SceneText {
+                id: format!("settings_edit_err_{}", entry.key),
+                x: rect.x + 11.0,
+                y: rect.y + 56.0,
+                width: err_w,
+                height: 14.0,
+                text: truncate_setting_text(err_msg, max_err_chars),
+                font_size: 8.5,
+                bold: true,
+                color: t.err,
                 align: TextAlign::Left,
                 z_layer: Z_MODAL,
             });
@@ -2324,56 +2662,168 @@ impl SettingsViewState {
                 }
             }
             _ => {
-                let (ctrl_label, ctrl_bg, ctrl_border, ctrl_fg) =
-                    setting_widget_style(entry, sink.theme);
-                let ctrl_w = (ctrl_label.len() as f64 * 6.0 + 18.0)
-                    .clamp(54.0, 128.0)
-                    .min((rect.width - 24.0).max(40.0));
-                let ctrl_x = (rect.right() - 11.0 - ctrl_w).max(rect.x + 11.0);
-                let is_toggle = entry.widget == SettingWidget::Toggle && !entry.read_only;
-                let is_select = entry.widget == SettingWidget::Select
-                    && !entry.read_only
-                    && !entry.options.is_empty();
-                let is_interactive = is_toggle || is_select;
-                let ctrl_id = if is_toggle {
-                    format!("settings_toggle_{}", entry.key)
-                } else if is_select {
-                    format!("settings_select_{}", entry.key)
-                } else {
-                    format!("settings_ctrl_{}", entry.key)
-                };
-                let ctrl_quad = SceneQuad::new(
-                    &ctrl_id,
-                    if is_interactive {
-                        "settings_action"
+                if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+                    let (ctrl_label, ctrl_bg, ctrl_border, ctrl_fg) =
+                        setting_widget_style(entry, sink.theme);
+                    let ctrl_w = (ctrl_label.chars().count() as f64 * 6.0 + 18.0)
+                        .clamp(54.0, 128.0)
+                        .min((rect.width - 22.0).max(24.0));
+                    let ctrl_x = (rect.right() - 11.0 - ctrl_w).max(rect.x + 11.0);
+                    let ctrl_quad = SceneQuad::new(
+                        format!("settings_ctrl_{}", entry.key),
+                        "decoration",
+                        ctrl_x,
+                        ctrl_mid_y,
+                        ctrl_w,
+                        25.0,
+                        ctrl_bg,
+                    )
+                    .with_border(ctrl_border, 1.0)
+                    .with_z_layer(Z_MODAL);
+                    sink.scene.push_quad(ctrl_quad);
+                    sink.scene.push_text(SceneText {
+                        id: format!("settings_ctrl_txt_{}", entry.key),
+                        x: ctrl_x + 4.0,
+                        y: ctrl_mid_y + 3.0,
+                        width: (ctrl_w - 8.0).max(16.0),
+                        height: 19.0,
+                        text: truncate_setting_text(&ctrl_label, 18),
+                        font_size: 9.0,
+                        bold: true,
+                        color: ctrl_fg,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                } else if matches!(entry.widget, SettingWidget::Slider | SettingWidget::Number) {
+                    let avail_w = (rect.width - 22.0).max(24.0);
+                    let gap = 3.0;
+                    let step_w = 24.0_f64.min(((avail_w - gap * 2.0) * 0.25).max(8.0));
+                    let val_w = (avail_w - step_w * 2.0 - gap * 2.0).clamp(8.0, 88.0);
+                    let total_w = (step_w * 2.0 + val_w + gap * 2.0).min(avail_w);
+                    let start_x = (rect.right() - 11.0 - total_w).max(rect.x + 11.0);
+                    push_seg_button(
+                        sink,
+                        &format!("settings_dec_{}", entry.key),
+                        Rect::new(start_x, ctrl_mid_y, step_w, 25.0),
+                        "-",
+                        false,
+                    );
+                    let val_x = start_x + step_w + gap;
+                    let (val_txt, val_bg, val_border, val_fg) = if let Some(draft) = active_draft {
+                        (
+                            format!("{}_", tail_truncate_text(&draft.buffer, 12)),
+                            t.term_bg,
+                            if draft.error.is_some() {
+                                t.err
+                            } else {
+                                t.accent
+                            },
+                            t.text,
+                        )
                     } else {
-                        "decoration"
-                    },
-                    ctrl_x,
-                    ctrl_mid_y,
-                    ctrl_w,
-                    25.0,
-                    ctrl_bg,
-                )
-                .with_border(ctrl_border, 1.0)
-                .with_z_layer(Z_MODAL);
-                if is_interactive {
+                        (entry.display_value(), t.panel_2, t.border_hi, t.text)
+                    };
+                    let val_quad = SceneQuad::new(
+                        format!("settings_edit_{}", entry.key),
+                        "settings_action",
+                        val_x,
+                        ctrl_mid_y,
+                        val_w,
+                        25.0,
+                        val_bg,
+                    )
+                    .with_border(val_border, 1.0)
+                    .with_z_layer(Z_MODAL);
+                    sink.hit_rects.push(val_quad.to_layout_rect());
+                    sink.scene.push_quad(val_quad);
+                    sink.scene.push_text(SceneText {
+                        id: format!("settings_ctrl_txt_{}", entry.key),
+                        x: val_x + 3.0,
+                        y: ctrl_mid_y + 3.0,
+                        width: (val_w - 6.0).max(8.0),
+                        height: 19.0,
+                        text: truncate_setting_text(&val_txt, 14),
+                        font_size: 9.0,
+                        bold: true,
+                        color: val_fg,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
+                    push_seg_button(
+                        sink,
+                        &format!("settings_inc_{}", entry.key),
+                        Rect::new(val_x + val_w + gap, ctrl_mid_y, step_w, 25.0),
+                        "+",
+                        false,
+                    );
+                } else {
+                    let (ctrl_label, ctrl_bg, ctrl_border, ctrl_fg) =
+                        if let Some(draft) = active_draft {
+                            let is_secret = entry.secret || entry.widget == SettingWidget::Secret;
+                            let txt = if is_secret {
+                                let count = draft.buffer.chars().count();
+                                if count == 0 {
+                                    "set ref...".to_owned()
+                                } else {
+                                    format!("{}_", "*".repeat(count.min(12)))
+                                }
+                            } else {
+                                format!("{}_", tail_truncate_text(&draft.buffer, 17))
+                            };
+                            (
+                                txt,
+                                t.term_bg,
+                                if draft.error.is_some() {
+                                    t.err
+                                } else {
+                                    t.accent
+                                },
+                                if is_secret { t.warn } else { t.text },
+                            )
+                        } else {
+                            setting_widget_style(entry, sink.theme)
+                        };
+                    let ctrl_id = match entry.widget {
+                        SettingWidget::Toggle => format!("settings_toggle_{}", entry.key),
+                        SettingWidget::Select => format!("settings_select_{}", entry.key),
+                        SettingWidget::Text
+                        | SettingWidget::Path
+                        | SettingWidget::Secret
+                        | SettingWidget::Slider
+                        | SettingWidget::Number
+                        | SettingWidget::ReadOnly => format!("settings_edit_{}", entry.key),
+                    };
+                    let ctrl_w = (ctrl_label.chars().count() as f64 * 6.0 + 18.0)
+                        .clamp(58.0, 144.0)
+                        .min((rect.width - 22.0).max(24.0));
+                    let ctrl_x = (rect.right() - 11.0 - ctrl_w).max(rect.x + 11.0);
+                    let ctrl_quad = SceneQuad::new(
+                        &ctrl_id,
+                        "settings_action",
+                        ctrl_x,
+                        ctrl_mid_y,
+                        ctrl_w,
+                        25.0,
+                        ctrl_bg,
+                    )
+                    .with_border(ctrl_border, 1.0)
+                    .with_z_layer(Z_MODAL);
                     sink.hit_rects.push(ctrl_quad.to_layout_rect());
+                    sink.scene.push_quad(ctrl_quad);
+                    sink.scene.push_text(SceneText {
+                        id: format!("settings_ctrl_txt_{}", entry.key),
+                        x: ctrl_x + 4.0,
+                        y: ctrl_mid_y + 3.0,
+                        width: (ctrl_w - 8.0).max(16.0),
+                        height: 19.0,
+                        text: truncate_setting_text(&ctrl_label, 18),
+                        font_size: 9.0,
+                        bold: true,
+                        color: ctrl_fg,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL,
+                    });
                 }
-                sink.scene.push_quad(ctrl_quad);
-                sink.scene.push_text(SceneText {
-                    id: format!("settings_ctrl_txt_{}", entry.key),
-                    x: ctrl_x + 4.0,
-                    y: ctrl_mid_y + 3.0,
-                    width: (ctrl_w - 8.0).max(16.0),
-                    height: 19.0,
-                    text: truncate_setting_text(&ctrl_label, 18),
-                    font_size: 9.0,
-                    bold: true,
-                    color: ctrl_fg,
-                    align: TextAlign::Center,
-                    z_layer: Z_MODAL,
-                });
             }
         }
     }
@@ -2533,6 +2983,17 @@ fn setting_widget_style(
     }
 }
 
+fn tail_truncate_text(text: &str, max_chars: usize) -> String {
+    let max_c = max_chars.max(4);
+    let count = text.chars().count();
+    if count <= max_c {
+        return text.to_owned();
+    }
+    let skip = count.saturating_sub(max_c.saturating_sub(3));
+    let tail: String = text.chars().skip(skip).collect();
+    format!("...{tail}")
+}
+
 fn truncate_setting_text(text: &str, max_chars: usize) -> String {
     let max_c = max_chars.max(4);
     if text.chars().count() <= max_c {
@@ -2613,7 +3074,7 @@ fn validate_entry_value(entry: &SettingEntry, value: &Value) -> Result<(), Setti
             };
             check_bounds(&entry.key, num as f64, entry.min, entry.max)?;
         }
-        "number" => {
+        "number" | "float" => {
             let Some(num) = value.as_f64() else {
                 return Err(SettingsError::InvalidValue(format!(
                     "'{}' expects a number",
@@ -2730,6 +3191,11 @@ fn parse_config_value_type(raw: Option<&Value>) -> (String, Vec<String>, Option<
         }
         _ => ("string".to_owned(), Vec::new(), None, None),
     }
+}
+
+fn looks_like_secret_ref_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("keychain://") || trimmed.starts_with("x-owo-secret-ref://")
 }
 
 fn is_valid_secret_ref(raw: &str) -> bool {

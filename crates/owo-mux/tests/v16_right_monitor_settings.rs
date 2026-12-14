@@ -26,7 +26,7 @@ use owo_mux::right_panel::{
     AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState, RightPanelTab,
 };
 use owo_mux::runtime_bridge::MuxRuntime;
-use owo_mux::settings_view::SettingsViewState;
+use owo_mux::settings_view::{SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
 use owo_mux::text_editor::TextEditor;
 use owo_mux::DisplayMode;
@@ -2870,5 +2870,669 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
     let _ = loop_handle.join();
     let _ = srv_handle.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+fn ticket_145_schema() -> Value {
+    json!({
+        "fields": [
+            {
+                "key": "custom.enabled",
+                "title": "Custom Enabled",
+                "value_type": "bool",
+                "default_value": false,
+                "description": "Generic toggle widget"
+            },
+            {
+                "key": "custom.log_level",
+                "title": "Custom Log Level",
+                "value_type": { "enum": ["debug", "info", "warn"] },
+                "default_value": "info",
+                "description": "Generic select widget"
+            },
+            {
+                "key": "custom.opacity",
+                "title": "Custom Opacity",
+                "value_type": { "float": { "min": 0.0, "max": 1.0 } },
+                "x-owo-widget": "slider",
+                "default_value": 0.5,
+                "description": "Generic slider widget"
+            },
+            {
+                "key": "custom.max_tabs",
+                "title": "Custom Max Tabs",
+                "value_type": { "integer": { "min": 1, "max": 3 } },
+                "default_value": 2,
+                "description": "Generic number widget"
+            },
+            {
+                "key": "custom.label",
+                "title": "Custom Label",
+                "value_type": "string",
+                "default_value": "alpha",
+                "description": "Generic text widget"
+            },
+            {
+                "key": "custom.work_dir",
+                "title": "Custom Work Dir",
+                "value_type": "string",
+                "x-owo-widget": "path",
+                "default_value": "~/.owo/work",
+                "description": "Generic path widget"
+            },
+            {
+                "key": "custom.provider_credential",
+                "title": "Custom Provider Ref",
+                "value_type": "string",
+                "x-owo-secret-ref": true,
+                "description": "Generic secret widget"
+            },
+            {
+                "key": "custom.build_id",
+                "title": "Custom Build ID",
+                "value_type": "string",
+                "default_value": "v2-locked",
+                "readOnly": true,
+                "description": "Generic read-only widget"
+            }
+        ]
+    })
+}
+
+#[test]
+fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    let mut settings = SettingsViewState::with_core_defaults();
+    let added = settings.ingest_config_schema(&ticket_145_schema())?;
+    assert_eq!(added, 8);
+    settings.toggle_open();
+    settings.select_category("custom");
+    assert_eq!(settings.visible_entries().len(), 8);
+
+    // Verify parsed widget variants.
+    let expected_widgets = [
+        ("custom.enabled", SettingWidget::Toggle),
+        ("custom.log_level", SettingWidget::Select),
+        ("custom.opacity", SettingWidget::Slider),
+        ("custom.max_tabs", SettingWidget::Number),
+        ("custom.label", SettingWidget::Text),
+        ("custom.work_dir", SettingWidget::Path),
+        ("custom.provider_credential", SettingWidget::Secret),
+        ("custom.build_id", SettingWidget::ReadOnly),
+    ];
+    for (key, expected) in expected_widgets {
+        let entry = settings
+            .entries()
+            .iter()
+            .find(|e| e.key == key)
+            .ok_or_else(|| format!("missing entry {key}"))?;
+        assert_eq!(entry.widget, expected, "unexpected widget for {key}");
+    }
+
+    // Collect rendered quads + hit_rects across scroll offsets 0 and 4 so all 8 cards render.
+    let mut all_quad_kinds: Vec<(String, String)> = Vec::new();
+    let mut all_hit_ids: Vec<String> = Vec::new();
+    for offset in [0usize, 4usize] {
+        settings.set_scroll_offset(offset);
+        let mut scene = RenderScene::new(
+            DEFAULT_CAPTURE_WIDTH,
+            DEFAULT_CAPTURE_HEIGHT,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.mode,
+        );
+        let mut hits = Vec::new();
+        settings.append_settings_modal_scene(
+            f64::from(DEFAULT_CAPTURE_WIDTH),
+            f64::from(DEFAULT_CAPTURE_HEIGHT),
+            &theme,
+            &mut scene,
+            &mut hits,
+        );
+        for q in &scene.quads {
+            all_quad_kinds.push((q.id.clone(), q.kind.clone()));
+        }
+        for r in &hits {
+            all_hit_ids.push(r.id.clone());
+        }
+    }
+    settings.set_scroll_offset(0);
+
+    let expected_actions = [
+        "settings_toggle_custom.enabled",
+        "settings_select_custom.log_level",
+        "settings_dec_custom.opacity",
+        "settings_edit_custom.opacity",
+        "settings_inc_custom.opacity",
+        "settings_dec_custom.max_tabs",
+        "settings_edit_custom.max_tabs",
+        "settings_inc_custom.max_tabs",
+        "settings_edit_custom.label",
+        "settings_edit_custom.work_dir",
+        "settings_edit_custom.provider_credential",
+    ];
+    for action_id in expected_actions {
+        assert!(
+            all_quad_kinds
+                .iter()
+                .any(|(id, kind)| id == action_id && kind == "settings_action"),
+            "expected settings_action quad for {action_id}"
+        );
+        assert!(
+            all_hit_ids.iter().any(|id| id == action_id),
+            "expected hit_rect for {action_id}"
+        );
+    }
+
+    // ReadOnly must remain decoration and non-clickable.
+    assert!(
+        all_quad_kinds
+            .iter()
+            .any(|(id, kind)| id == "settings_ctrl_custom.build_id" && kind == "decoration"),
+        "ReadOnly control must stay decoration"
+    );
+    assert!(
+        !all_hit_ids
+            .iter()
+            .any(|id| id == "settings_ctrl_custom.build_id"
+                || id == "settings_edit_custom.build_id"),
+        "ReadOnly control must not emit an interactive hit_rect"
+    );
+
+    // 1. Toggle click flips bool and bumps config_rev.
+    let rev0 = settings.config_rev();
+    assert!(settings.apply_click("settings_toggle_custom.enabled", 100));
+    assert_eq!(settings.config_rev(), rev0 + 1);
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.enabled")
+            .map(|e| &e.current_value),
+        Some(&json!(true))
+    );
+
+    // 2. Select click cycles options and bumps config_rev.
+    assert!(settings.apply_click("settings_select_custom.log_level", 110));
+    assert_eq!(settings.config_rev(), rev0 + 2);
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.log_level")
+            .map(|e| &e.current_value),
+        Some(&json!("warn"))
+    );
+
+    // 3. Slider inc/dec steps within [0.0, 1.0].
+    assert!(settings.apply_click("settings_inc_custom.opacity", 120));
+    let op_inc = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "custom.opacity")
+        .and_then(|e| e.current_value.as_f64())
+        .ok_or("missing custom.opacity")?;
+    assert!((op_inc - 0.6).abs() < 1e-6, "expected 0.6, got {op_inc}");
+    assert!(settings.apply_click("settings_dec_custom.opacity", 130));
+    let op_dec = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "custom.opacity")
+        .and_then(|e| e.current_value.as_f64())
+        .ok_or("missing custom.opacity")?;
+    assert!((op_dec - 0.5).abs() < 1e-6, "expected 0.5, got {op_dec}");
+
+    // 4. Number inc/dec steps and clamps to [1, 3].
+    assert!(settings.apply_click("settings_inc_custom.max_tabs", 140));
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.max_tabs")
+            .map(|e| &e.current_value),
+        Some(&json!(3))
+    );
+    let rev_at_max = settings.config_rev();
+    assert!(settings.apply_click("settings_inc_custom.max_tabs", 150));
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.max_tabs")
+            .map(|e| &e.current_value),
+        Some(&json!(3)),
+        "inc must clamp at max=3"
+    );
+    assert_eq!(settings.config_rev(), rev_at_max);
+    assert!(settings.apply_click("settings_dec_custom.max_tabs", 160));
+    assert!(settings.apply_click("settings_dec_custom.max_tabs", 170));
+    assert!(settings.apply_click("settings_dec_custom.max_tabs", 180));
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.max_tabs")
+            .map(|e| &e.current_value),
+        Some(&json!(1)),
+        "dec must clamp at min=1"
+    );
+
+    // 5. Inline edit for Text, Path, Number (valid & invalid), and Secret (raw rejected + valid ref accepted).
+    assert!(settings.apply_click("settings_edit_custom.label", 200));
+    assert!(settings.has_active_edit());
+    settings.append_edit_text("-beta");
+    let committed = settings.commit_active_edit(210)?;
+    assert_eq!(committed.as_deref(), Some("custom.label"));
+    assert!(!settings.has_active_edit());
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.label")
+            .map(|e| &e.current_value),
+        Some(&json!("alpha-beta"))
+    );
+
+    assert!(settings.apply_click("settings_edit_custom.work_dir", 220));
+    for _ in 0..4 {
+        settings.backspace_edit_text();
+    }
+    settings.append_edit_text("repo");
+    assert_eq!(
+        settings.commit_active_edit(230)?.as_deref(),
+        Some("custom.work_dir")
+    );
+    assert_eq!(
+        settings
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.work_dir")
+            .map(|e| &e.current_value),
+        Some(&json!("~/.owo/repo"))
+    );
+
+    // Number inline edit rejects out-of-bounds value with inline error & no rev bump.
+    assert!(settings.apply_click("settings_edit_custom.max_tabs", 240));
+    settings.backspace_edit_text();
+    settings.append_edit_text("99");
+    let rev_before_bad_num = settings.config_rev();
+    assert!(matches!(
+        settings.commit_active_edit(250),
+        Err(SettingsError::InvalidValue(_))
+    ));
+    assert_eq!(settings.config_rev(), rev_before_bad_num);
+    assert!(settings.active_edit().and_then(|d| d.error.as_ref()).is_some());
+    settings.backspace_edit_text();
+    settings.backspace_edit_text();
+    settings.append_edit_text("2");
+    assert_eq!(
+        settings.commit_active_edit(260)?.as_deref(),
+        Some("custom.max_tabs")
+    );
+    assert_eq!(settings.config_rev(), rev_before_bad_num + 1);
+
+    // Secret inline edit: raw value rejected with inline validation error, masked in rendered card,
+    // no config_rev mutation; valid reference commits cleanly.
+    settings.set_scroll_offset(4);
+    assert!(settings.apply_click("settings_edit_custom.provider_credential", 270));
+    settings.append_edit_text("plain-unwrapped-input-value");
+    let rev_before_bad_ref = settings.config_rev();
+    let bad_res = settings.commit_active_edit(280);
+    assert!(matches!(bad_res, Err(SettingsError::RawSecretRejected(_))));
+    assert_eq!(settings.config_rev(), rev_before_bad_ref);
+    assert!(settings.has_active_edit());
+
+    let mut err_scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.mode,
+    );
+    let mut err_hits = Vec::new();
+    settings.append_settings_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &theme,
+        &mut err_scene,
+        &mut err_hits,
+    );
+    assert!(
+        err_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "settings_edit_err_custom.provider_credential"),
+        "inline validation error must render on the card"
+    );
+    assert!(
+        !err_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("plain-unwrapped-input-value")),
+        "raw typed value on Secret card must stay masked and never render in SceneText"
+    );
+
+    // Cancel and re-open to commit a valid keychain reference.
+    assert!(settings.cancel_active_edit());
+    assert!(!settings.has_active_edit());
+    assert!(settings.apply_click("settings_edit_custom.provider_credential", 290));
+    settings.append_edit_text("keychain://owo/anthropic_api_key");
+    assert_eq!(
+        settings.commit_active_edit(300)?.as_deref(),
+        Some("custom.provider_credential")
+    );
+    assert_eq!(settings.config_rev(), rev_before_bad_ref + 1);
+    assert!(!settings.has_active_edit());
+
+    // Category change and close cancel active edit cleanly.
+    assert!(settings.apply_click("settings_edit_custom.label", 310));
+    assert!(settings.has_active_edit());
+    settings.select_category("display");
+    assert!(!settings.has_active_edit());
+
+    settings.select_category("custom");
+    assert!(settings.apply_click("settings_edit_custom.label", 320));
+    assert!(settings.has_active_edit());
+    settings.close();
+    assert!(!settings.has_active_edit());
+
+    Ok(())
+}
+
+#[test]
+fn ticket_145_history_bar_and_card_preview_redact_secret_uris() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+
+    let mut settings = SettingsViewState::with_core_defaults();
+    let _ = settings.ingest_config_schema(&ticket_145_schema())?;
+    settings.toggle_open();
+    settings.select_category("custom");
+    settings.set_scroll_offset(4);
+
+    for candidate in [
+        "keychain://owo/anthropic_api_key",
+        "x-owo-secret-ref://owo/provider_slot",
+    ] {
+        let _ = settings.set_value("custom.provider_credential", json!(candidate), 400)?;
+        let mut scene = RenderScene::new(
+            DEFAULT_CAPTURE_WIDTH,
+            DEFAULT_CAPTURE_HEIGHT,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.mode,
+        );
+        let mut hits = Vec::new();
+        settings.append_settings_modal_scene(
+            f64::from(DEFAULT_CAPTURE_WIDTH),
+            f64::from(DEFAULT_CAPTURE_HEIGHT),
+            &theme,
+            &mut scene,
+            &mut hits,
+        );
+        let last_change = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "settings_last_change_txt")
+            .ok_or("missing settings_last_change_txt")?;
+        assert!(
+            last_change.text.contains("[REDACTED]"),
+            "history bar must display [REDACTED] for secret change"
+        );
+        assert!(
+            !last_change.text.contains("keychain://")
+                && !last_change.text.contains("x-owo-secret-ref://"),
+            "history bar must never expose raw reference URIs"
+        );
+        assert!(
+            !scene
+                .texts
+                .iter()
+                .any(|t| t.text.contains("keychain://") || t.text.contains("x-owo-secret-ref://")),
+            "no SceneText in Settings modal may expose raw reference URIs"
+        );
+    }
+
+    // Even if a generic Text entry stores a keychain URI string, both card preview and history bar redact it.
+    let _ = settings.set_value("custom.label", json!("keychain://owo/accidental_ref"), 410)?;
+    let label_entry = settings
+        .entries()
+        .iter()
+        .find(|e| e.key == "custom.label")
+        .ok_or("missing custom.label")?;
+    assert_eq!(label_entry.display_value(), "[REDACTED]");
+
+    let mut scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.mode,
+    );
+    let mut hits = Vec::new();
+    settings.append_settings_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &theme,
+        &mut scene,
+        &mut hits,
+    );
+    let last_change = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_last_change_txt")
+        .ok_or("missing settings_last_change_txt")?;
+    assert!(last_change.text.contains("[REDACTED]"));
+    assert!(!last_change.text.contains("keychain://"));
+
+    Ok(())
+}
+
+#[test]
+fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> TestResult {
+    let clock = ManualClock::new(5_000);
+    let mut shell = BoringShell::new();
+    let _ = shell.settings_mut().ingest_config_schema(&ticket_145_schema())?;
+    shell.settings_mut().is_open = true;
+    shell.settings_mut().select_category("custom");
+
+    let send_events = |shell: &mut BoringShell, events: Vec<InjectEvent>| {
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events,
+                extra: Map::new(),
+            },
+            &clock,
+        )
+    };
+    let key_tap = |key: &str| InjectEvent::KeyTap {
+        key: key.into(),
+        modifiers: Vec::new(),
+        count: 1,
+    };
+
+    // 1. Click settings_edit_custom.label via PointerClick on rendered hit rect -> typing mutates
+    //    draft (not search_query), backspace edits draft, Escape cancels edit without closing modal.
+    let (_, hits0) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 5_000)?;
+    let edit_rect = find_rect(&hits0, "settings_edit_custom.label")
+        .ok_or("missing settings_edit_custom.label hit rect")?;
+    let click_res = send_events(
+        &mut shell,
+        vec![InjectEvent::PointerClick {
+            target_id: None,
+            x: edit_rect.x + edit_rect.width * 0.5,
+            y: edit_rect.y + edit_rect.height * 0.5,
+            button: Some("left".into()),
+            count: 1,
+        }],
+    )?;
+    assert_eq!(
+        click_res.dispatched[0].action,
+        "click:settings:settings_edit_custom.label"
+    );
+    assert!(shell.settings().has_active_edit());
+    assert!(shell.settings().search_query().is_empty());
+
+    let text_res = send_events(
+        &mut shell,
+        vec![InjectEvent::Text {
+            text: "-draft".into(),
+        }],
+    )?;
+    assert_eq!(text_res.dispatched[0].action, "text:settings_edit");
+    assert!(
+        shell.settings().search_query().is_empty(),
+        "typing during active edit must NOT mutate search_query"
+    );
+    assert_eq!(
+        shell.settings().active_edit().map(|d| d.buffer.as_str()),
+        Some("alpha-draft")
+    );
+
+    let bs_res = send_events(&mut shell, vec![key_tap("backspace")])?;
+    assert_eq!(bs_res.dispatched[0].action, "key_tap:backspace->settings_edit");
+    assert_eq!(
+        shell.settings().active_edit().map(|d| d.buffer.as_str()),
+        Some("alpha-draf")
+    );
+
+    let esc_res = send_events(&mut shell, vec![key_tap("escape")])?;
+    assert_eq!(
+        esc_res.dispatched[0].action,
+        "key_tap:escape->settings_cancel_edit"
+    );
+    assert!(!shell.settings().has_active_edit());
+    assert!(
+        shell.settings().is_open,
+        "Escape during active edit must cancel edit WITHOUT closing Settings modal"
+    );
+
+    // 2. Focus card list -> Enter on custom.label (index 4) starts edit, type, Enter commits.
+    shell.settings_mut().set_focus_in_cards(true);
+    let rev_before = shell.settings().config_rev();
+    let open_edit = send_events(&mut shell, vec![key_tap("enter")])?;
+    assert_eq!(
+        open_edit.dispatched[0].action,
+        "key_tap:enter->settings_activate:custom.label"
+    );
+    assert!(shell.settings().has_active_edit());
+
+    let commit_res = send_events(
+        &mut shell,
+        vec![
+            InjectEvent::Text {
+                text: "-saved".into(),
+            },
+            key_tap("enter"),
+        ],
+    )?;
+    assert_eq!(
+        commit_res.dispatched[1].action,
+        "key_tap:enter->settings_commit:custom.label"
+    );
+    assert!(!shell.settings().has_active_edit());
+    assert_eq!(shell.settings().config_rev(), rev_before + 1);
+    assert_eq!(
+        shell
+            .settings()
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.label")
+            .map(|e| &e.current_value),
+        Some(&json!("alpha-saved"))
+    );
+
+    // 3. Keyboard Right on focused Number card (custom.max_tabs at index 3) steps value.
+    let _ = shell.settings_mut().step_focused_card(-1);
+    let rev_num = shell.settings().config_rev();
+    let step_res = send_events(&mut shell, vec![key_tap("arrowright")])?;
+    assert_eq!(
+        step_res.dispatched[0].action,
+        "nav:right->settings_cycle:custom.max_tabs"
+    );
+    assert_eq!(shell.settings().config_rev(), rev_num + 1);
+    assert_eq!(
+        shell
+            .settings()
+            .entries()
+            .iter()
+            .find(|e| e.key == "custom.max_tabs")
+            .map(|e| &e.current_value),
+        Some(&json!(3))
+    );
+
+    // 4. Keyboard Enter on Secret card (index 6): invalid raw input stays open with inline error,
+    //    Escape cancels without closing modal, then valid reference commits and renders redacted.
+    for _ in 0..3 {
+        let _ = shell.settings_mut().step_focused_card(1);
+    }
+    let rev_sec = shell.settings().config_rev();
+    let bad_sec = send_events(
+        &mut shell,
+        vec![
+            key_tap("enter"),
+            InjectEvent::Text {
+                text: "not-a-valid-ref".into(),
+            },
+            key_tap("enter"),
+        ],
+    )?;
+    assert_eq!(
+        bad_sec.dispatched[2].action,
+        "key_tap:enter->settings_edit_invalid"
+    );
+    assert!(shell.settings().has_active_edit());
+    assert_eq!(shell.settings().config_rev(), rev_sec);
+
+    let _ = send_events(&mut shell, vec![key_tap("escape")])?;
+    assert!(shell.settings().is_open);
+    assert!(!shell.settings().has_active_edit());
+
+    let good_sec = send_events(
+        &mut shell,
+        vec![
+            key_tap("enter"),
+            InjectEvent::Text {
+                text: "keychain://owo/anthropic_api_key".into(),
+            },
+            key_tap("enter"),
+        ],
+    )?;
+    assert_eq!(
+        good_sec.dispatched[2].action,
+        "key_tap:enter->settings_commit:custom.provider_credential"
+    );
+    assert_eq!(shell.settings().config_rev(), rev_sec + 1);
+    let (sec_scene, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 5_100)?;
+    let last_change = sec_scene
+        .texts
+        .iter()
+        .find(|t| t.id == "settings_last_change_txt")
+        .ok_or("missing settings_last_change_txt")?;
+    assert!(last_change.text.contains("[REDACTED]"));
+    assert!(!last_change.text.contains("keychain://"));
+
+    // 5. Keyboard Enter on ReadOnly card (index 7) is a no-op.
+    let _ = shell.settings_mut().step_focused_card(1);
+    let ro_res = send_events(&mut shell, vec![key_tap("enter")])?;
+    assert_eq!(ro_res.dispatched[0].action, "key_tap:enter->settings_noop");
+    assert!(!shell.settings().has_active_edit());
+
+    // 6. Escape when no active edit closes the Settings modal.
+    let close_res = send_events(&mut shell, vec![key_tap("escape")])?;
+    assert_eq!(
+        close_res.dispatched[0].action,
+        "key_tap:escape->close_overlays"
+    );
+    assert!(!shell.settings().is_open);
+
     Ok(())
 }
