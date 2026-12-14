@@ -759,7 +759,10 @@ pub fn build_ask_prompt(req: &AskLlmRequest) -> String {
         .map(|vp| sanitize_untrusted_text(vp, 280))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
-    let biomes = req.available_biomes.join(", ");
+    let biomes = crate::brain::resolve_available_biomes(
+        req.available_biomes.iter().map(String::as_str),
+    )
+    .join(", ");
     let buddies = req.available_buddies.join(", ");
     let safe_prompt = sanitize_untrusted_text(&req.prompt, 500);
     let safe_ctx = req
@@ -1366,10 +1369,7 @@ mod tests {
             buddy_id: "pincer".to_owned(),
             buddy_label: "Pincer".to_owned(),
             voice_prompt: Some("Snappy crab companion.".to_owned()),
-            available_biomes: crate::brain::KNOWN_BIOMES
-                .iter()
-                .map(|&s| s.to_owned())
-                .collect(),
+            available_biomes: crate::brain::resolve_available_biomes(std::iter::empty()),
             available_buddies: vec!["pincer".to_owned(), "owo_bot".to_owned()],
         };
         let prompt = build_ask_prompt(&ask_req);

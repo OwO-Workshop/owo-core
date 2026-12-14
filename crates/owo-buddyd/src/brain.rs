@@ -6,6 +6,7 @@
 //! - `LocalLlmBrain` backed by pure-Rust non-blocking `LlmWorker` (`candle` Metal/CPU GGUF)
 //! - Interactive `buddy.ask` structured `WorkspaceAction` planner with fail-closed validation
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -25,9 +26,8 @@ pub const BUDDY_SERVICE_ID: &str = "buddy";
 /// Hard upper bound on `voice_prompt` character length (`v2-master.md` §4.4).
 pub const MAX_VOICE_PROMPT_CHARS: usize = 280;
 
-/// Canonical Variant `#16` + default biome IDs recognized by `buddy.ask` and `WorkspaceAction`.
-pub const KNOWN_BIOMES: &[&str] = &[
-    "clean-studio",
+/// Canonical 10 built-in Variant `#16` Fun biome slugs always available in `buddy.ask`.
+pub const BUILTIN_BIOME_IDS: &[&str] = &[
     "ancient-temple",
     "space",
     "christmas",
@@ -39,6 +39,29 @@ pub const KNOWN_BIOMES: &[&str] = &[
     "fourth-of-july",
     "halloween",
 ];
+
+/// Backwards-compatible alias for [`BUILTIN_BIOME_IDS`].
+pub const KNOWN_BIOMES: &[&str] = BUILTIN_BIOME_IDS;
+
+/// Unions [`BUILTIN_BIOME_IDS`] with installed disk biome pack IDs (trimmed, lowercased,
+/// deduplicated, sorted) for `buddy.ask` prompting and fail-closed action validation.
+#[must_use]
+pub fn resolve_available_biomes<'a, I>(disk_biome_ids: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut merged = BTreeSet::new();
+    for &id in BUILTIN_BIOME_IDS {
+        merged.insert(id.to_owned());
+    }
+    for id in disk_biome_ids {
+        let norm = id.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            merged.insert(norm);
+        }
+    }
+    merged.into_iter().collect()
+}
 
 /// Built-in buddy roster IDs for fallback `select_buddy` intent resolution.
 const KNOWN_BUDDIES: &[&str] = &[
@@ -903,7 +926,9 @@ impl BuddyBrainRuntime {
             buddy_label: self.active_buddy_label.clone(),
             voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
             quips: self.active_quips.clone(),
-            available_biomes: available_biomes.to_vec(),
+            available_biomes: resolve_available_biomes(
+                available_biomes.iter().map(String::as_str),
+            ),
             available_buddies: available_buddies.to_vec(),
         };
 
@@ -994,7 +1019,7 @@ pub fn validate_workspace_action(
     match action {
         WorkspaceAction::SetBiome { biome } => {
             let norm = biome.trim().to_ascii_lowercase();
-            let valid = KNOWN_BIOMES.contains(&norm.as_str())
+            let valid = BUILTIN_BIOME_IDS.contains(&norm.as_str())
                 || available_biomes.iter().any(|b| b.eq_ignore_ascii_case(&norm));
             valid.then_some(WorkspaceAction::SetBiome { biome: norm })
         }
