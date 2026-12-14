@@ -2808,10 +2808,46 @@ pub fn append_habitat_room_scene(
     now_ms: u64,
     reduce_motion: bool,
 ) {
+    append_habitat_room_scene_with_props(
+        scene,
+        biome_id,
+        stage_rect,
+        now_ms,
+        reduce_motion,
+        super::HabitatPropRenderState::default(),
+    );
+}
+
+/// Renders the habitat diorama while projecting active Prop FSM states into left/right prop
+/// animation cadence and accent glows (`OwO-Workshop/owo-core-v2#148`).
+pub fn append_habitat_room_scene_with_props(
+    scene: &mut RenderScene,
+    biome_id: &str,
+    stage_rect: Rect,
+    now_ms: u64,
+    reduce_motion: bool,
+    props: super::HabitatPropRenderState,
+) {
     let boot_seed = scene.anim_seed;
     let z = Z_PANEL;
-    let alt_left = seeded_flame_is_b(now_ms, boot_seed, "hab_prop_left", 360, reduce_motion);
-    let alt_right = seeded_flame_is_b(now_ms, boot_seed, "hab_prop_right", 360, reduce_motion);
+    let left_period = if props.left_active { 140 } else { 360 };
+    let right_period = if props.right_active { 140 } else { 360 };
+    let alt_left = if props.left_active && reduce_motion {
+        true
+    } else {
+        seeded_flame_is_b(now_ms, boot_seed, "hab_prop_left", left_period, reduce_motion)
+    };
+    let alt_right = if props.right_active && reduce_motion {
+        true
+    } else {
+        seeded_flame_is_b(
+            now_ms,
+            boot_seed,
+            "hab_prop_right",
+            right_period,
+            reduce_motion,
+        )
+    };
 
     let (sky_top, sky_mid, sky_bot) = habitat_sky_stops(biome_id);
     let sky_h = (stage_rect.height - 20.0).max(1.0);
@@ -2862,6 +2898,36 @@ pub fn append_habitat_room_scene(
     let right_x = stage_rect.right() - 40.0;
     let (left_px, _) = habitat_prop_sprites(biome_id, alt_left);
     let (_, right_px) = habitat_prop_sprites(biome_id, alt_right);
+    let pal = room_palette(biome_id);
+
+    if props.left_active {
+        scene.push_glow(SceneGlow::new(
+            "hab_prop_left_glow",
+            left_x + 16.0,
+            prop_y + 18.0,
+            24.0,
+            [
+                ColorRgba::rgba(pal.acc.r, pal.acc.g, pal.acc.b, 112),
+                ColorRgba::rgba(pal.acc.r, pal.acc.g, pal.acc.b, 44),
+                ColorRgba::rgba(pal.acc.r, pal.acc.g, pal.acc.b, 0),
+            ],
+            z,
+        ));
+    }
+    if props.right_active {
+        scene.push_glow(SceneGlow::new(
+            "hab_prop_right_glow",
+            right_x + 16.0,
+            prop_y + 18.0,
+            24.0,
+            [
+                ColorRgba::rgba(pal.sub.r, pal.sub.g, pal.sub.b, 112),
+                ColorRgba::rgba(pal.sub.r, pal.sub.g, pal.sub.b, 44),
+                ColorRgba::rgba(pal.sub.r, pal.sub.g, pal.sub.b, 0),
+            ],
+            z,
+        ));
+    }
 
     scene.push_sprite(
         SceneSprite::new(

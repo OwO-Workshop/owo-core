@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
 use crate::biome_art::{
-    append_biome_frame_texture, append_habitat_room_scene, build_delete_fx_overlay,
+    append_biome_frame_texture, append_habitat_room_scene_with_props, build_delete_fx_overlay,
+    HabitatPropRenderState,
 };
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
@@ -105,6 +106,53 @@ impl SessionKind {
     }
 }
 
+/// Which alcove prop slot inside the habitat diorama was interacted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HabitatPropSide {
+    Left,
+    Right,
+}
+
+/// Static metadata for one biome habitat alcove prop (`prototype-16.html:6315-6790`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HabitatPropMeta {
+    pub prop_id: &'static str,
+    pub label: &'static str,
+    pub quip: &'static str,
+}
+
+/// Projected FSM state for one habitat alcove prop (local toggle or `owo-buddyd` `prop_states`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HabitatPropFsmView {
+    pub prop_id: String,
+    pub state: String,
+    pub animation: String,
+    pub quip: Option<String>,
+    pub active: bool,
+    pub transitions: u64,
+}
+
+/// Resolves a buddy hat for `biome_id` while honoring `mux.buddy_gear`.
+///
+/// - [`BuddyHat::None`] ALWAYS stays [`BuddyHat::None`] (never overridden by biome auto-hats).
+/// - [`BuddyHat::Auto`] maps `"christmas"` -> [`BuddyHat::Santa`], `"deep-ocean"` ->
+///   [`BuddyHat::Scuba`], and `"halloween"` -> [`BuddyHat::Witch`] ONLY when `buddy_gear_enabled`
+///   is `true`; otherwise resolves to [`BuddyHat::None`].
+/// - Any explicit hat variant is returned unchanged.
+#[must_use]
+pub fn resolve_habitat_hat(hat: BuddyHat, biome_id: &str, buddy_gear_enabled: bool) -> BuddyHat {
+    match hat {
+        BuddyHat::Auto if buddy_gear_enabled => match biome_id {
+            "christmas" => BuddyHat::Santa,
+            "deep-ocean" => BuddyHat::Scuba,
+            "halloween" => BuddyHat::Witch,
+            _ => BuddyHat::None,
+        },
+        BuddyHat::Auto => BuddyHat::None,
+        other => other,
+    }
+}
+
 /// Interactive living Habitat Diorama state (`prototype-16.html` lines 10454-10689).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HabitatState {
@@ -121,6 +169,8 @@ pub struct HabitatState {
     pub alert_session_id: Option<String>,
     pub last_tick_ms: u64,
     pub next_wander_ms: u64,
+    pub left_prop: HabitatPropFsmView,
+    pub right_prop: HabitatPropFsmView,
     biome_id: String,
     step_phase: u8,
     react_ticks: u8,
@@ -138,13 +188,15 @@ impl Default for HabitatState {
             facing_right: true,
             helper_buddy_idx: 1, // owo_bot
             helper_buddy_override: None,
-            hat: BuddyHat::None,
+            hat: BuddyHat::Auto,
             accessory: BuddyAccessory::None,
             thought: Self::biome_thought("ancient-temple").to_owned(),
             is_alert: false,
             alert_session_id: None,
             last_tick_ms: 0,
             next_wander_ms: 1_800,
+            left_prop: HabitatPropFsmView::default(),
+            right_prop: HabitatPropFsmView::default(),
             biome_id: "ancient-temple".to_owned(),
             step_phase: 0,
             react_ticks: 0,
@@ -180,19 +232,164 @@ impl HabitatState {
         }
     }
 
-    /// Resolves effective hat for `biome_id`, automatically equipping `BuddyHat::Santa` in
-    /// `"christmas"` and `BuddyHat::Scuba` in `"deep-ocean"` when `self.hat` is [`BuddyHat::None`]
-    /// (matching `07-biome-christmas.png` and `09-biome-deep-ocean.png`).
+    /// Resolves effective hat for `biome_id` with `mux.buddy_gear` enabled.
+    /// Never overrides an explicit [`BuddyHat::None`].
     #[must_use]
     pub fn effective_hat(&self, biome_id: &str) -> BuddyHat {
-        if self.hat == BuddyHat::None {
-            match biome_id {
-                "christmas" => BuddyHat::Santa,
-                "deep-ocean" => BuddyHat::Scuba,
-                _ => BuddyHat::None,
-            }
-        } else {
-            self.hat
+        self.effective_hat_with_gear(biome_id, true)
+    }
+
+    /// Resolves effective hat for `biome_id`, honoring `mux.buddy_gear` (`buddy_gear_enabled`).
+    /// Never overrides an explicit [`BuddyHat::None`].
+    #[must_use]
+    pub fn effective_hat_with_gear(&self, biome_id: &str, buddy_gear_enabled: bool) -> BuddyHat {
+        resolve_habitat_hat(self.hat, biome_id, buddy_gear_enabled)
+    }
+
+    /// Projected prop FSM render state passed into [`append_habitat_room_scene_with_props`].
+    #[must_use]
+    pub const fn prop_render_state(&self) -> HabitatPropRenderState {
+        HabitatPropRenderState {
+            left_active: self.left_prop.active,
+            right_active: self.right_prop.active,
+        }
+    }
+
+    /// Static `(left, right)` alcove prop metadata across all 10 Variant `#16` biomes
+    /// (`prototype-16.html:6315-6790`).
+    #[must_use]
+    pub fn biome_props(biome_id: &str) -> (HabitatPropMeta, HabitatPropMeta) {
+        match biome_id {
+            "space" => (
+                HabitatPropMeta {
+                    prop_id: "telemetry-console",
+                    label: "Telemetry Console",
+                    quip: "checking console LEDs",
+                },
+                HabitatPropMeta {
+                    prop_id: "power-core",
+                    label: "Power Core",
+                    quip: "tuning power core",
+                },
+            ),
+            "christmas" => (
+                HabitatPropMeta {
+                    prop_id: "twinkling-pine-tree",
+                    label: "Twinkling Pine Tree",
+                    quip: "admiring pine lights",
+                },
+                HabitatPropMeta {
+                    prop_id: "cozy-hearth",
+                    label: "Cozy Hearth",
+                    quip: "toasting by hearth",
+                },
+            ),
+            "cozy-studio" => (
+                HabitatPropMeta {
+                    prop_id: "brass-desk-lamp",
+                    label: "Brass Desk Lamp",
+                    quip: "adjusting desk lamp",
+                },
+                HabitatPropMeta {
+                    prop_id: "coffee-mug-succulent",
+                    label: "Coffee Mug & Succulent",
+                    quip: "sipping pixel brew",
+                },
+            ),
+            "deep-ocean" => (
+                HabitatPropMeta {
+                    prop_id: "swaying-kelp",
+                    label: "Swaying Kelp",
+                    quip: "drifting by kelp",
+                },
+                HabitatPropMeta {
+                    prop_id: "glowing-coral-anemone",
+                    label: "Glowing Coral Anemone",
+                    quip: "poking glowing coral",
+                },
+            ),
+            "sakura-shrine" => (
+                HabitatPropMeta {
+                    prop_id: "paper-lantern",
+                    label: "Paper Lantern",
+                    quip: "watching lantern glow",
+                },
+                HabitatPropMeta {
+                    prop_id: "blooming-bonsai",
+                    label: "Blooming Bonsai",
+                    quip: "sniffing bonsai petals",
+                },
+            ),
+            "cyber-arcade" => (
+                HabitatPropMeta {
+                    prop_id: "mini-arcade-cabinet",
+                    label: "Mini Arcade Cabinet",
+                    quip: "beating high score",
+                },
+                HabitatPropMeta {
+                    prop_id: "coin-dispenser",
+                    label: "Coin Dispenser",
+                    quip: "jiggling coin slot",
+                },
+            ),
+            "enchanted-forest" => (
+                HabitatPropMeta {
+                    prop_id: "glowing-mushrooms",
+                    label: "Glowing Mushrooms",
+                    quip: "poking glowing shroom",
+                },
+                HabitatPropMeta {
+                    prop_id: "fairy-tree-hollow",
+                    label: "Fairy Tree Hollow",
+                    quip: "peeking fairy hollow",
+                },
+            ),
+            "fourth-of-july" => (
+                HabitatPropMeta {
+                    prop_id: "firework-mortar",
+                    label: "Firework Mortar",
+                    quip: "lighting pixel fireworks!",
+                },
+                HabitatPropMeta {
+                    prop_id: "festive-flag-post",
+                    label: "Festive Flag Post",
+                    quip: "waving star-spangled flag!",
+                },
+            ),
+            "halloween" => (
+                HabitatPropMeta {
+                    prop_id: "flickering-jack-o-lantern",
+                    label: "Flickering Jack-o-Lantern",
+                    quip: "boo! cozy pumpkin glow",
+                },
+                HabitatPropMeta {
+                    prop_id: "haunted-tombstone",
+                    label: "Haunted Tombstone",
+                    quip: "spooky bats overhead!",
+                },
+            ),
+            _ => (
+                HabitatPropMeta {
+                    prop_id: "temple-brazier",
+                    label: "Temple Brazier",
+                    quip: "warming by the torch",
+                },
+                HabitatPropMeta {
+                    prop_id: "mossy-rune-totem",
+                    label: "Mossy Rune Totem",
+                    quip: "reading rune totem",
+                },
+            ),
+        }
+    }
+
+    /// Returns static prop metadata for `biome_id` and `side`.
+    #[must_use]
+    pub fn biome_prop(biome_id: &str, side: HabitatPropSide) -> HabitatPropMeta {
+        let (left, right) = Self::biome_props(biome_id);
+        match side {
+            HabitatPropSide::Left => left,
+            HabitatPropSide::Right => right,
         }
     }
 
@@ -578,6 +775,7 @@ pub struct LeftRailRenderOptions<'a> {
     pub hovered_id: Option<&'a str>,
     pub hold_delete: Option<(&'a str, u64)>,
     pub buddy_catalog: Option<&'a BuddyCatalog>,
+    pub buddy_gear_enabled: bool,
 }
 
 impl<'a> LeftRailRenderOptions<'a> {
@@ -601,6 +799,7 @@ impl<'a> LeftRailRenderOptions<'a> {
             hovered_id: None,
             hold_delete: None,
             buddy_catalog: None,
+            buddy_gear_enabled: true,
         }
     }
 
@@ -656,6 +855,12 @@ impl<'a> LeftRailRenderOptions<'a> {
     #[must_use]
     pub const fn with_hold_delete(mut self, hold_delete: Option<(&'a str, u64)>) -> Self {
         self.hold_delete = hold_delete;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_buddy_gear(mut self, buddy_gear_enabled: bool) -> Self {
+        self.buddy_gear_enabled = buddy_gear_enabled;
         self
     }
 
@@ -1210,6 +1415,10 @@ impl LeftRailState {
 
     /// Updates the habitat's active biome context and emits a biome-aware reaction when not alert.
     pub fn set_habitat_biome(&mut self, biome_id: &str) {
+        if self.habitat.biome_id != biome_id {
+            self.habitat.left_prop = HabitatPropFsmView::default();
+            self.habitat.right_prop = HabitatPropFsmView::default();
+        }
         self.habitat.biome_id = biome_id.to_owned();
         if !self.habitat.is_alert {
             self.habitat.thought = HabitatState::biome_thought(biome_id).to_owned();
@@ -1218,8 +1427,10 @@ impl LeftRailState {
     }
 
     /// Advances the living Habitat Diorama walker, hop physics, autonomous wander, and alert sync.
-    /// Completely freezes motion and autonomous wander when `reduce_motion` is `true`.
-    pub fn tick_habitat(&mut self, now_ms: u64, reduce_motion: bool) {
+    /// Completely freezes motion and autonomous wander when `reduce_motion` is `true`, and
+    /// suppresses autonomous waypoint patrol when `roaming` (`buddy.roaming`) is `false` while
+    /// still allowing explicit click-to-walk targets to finish.
+    pub fn tick_habitat(&mut self, now_ms: u64, reduce_motion: bool, roaming: bool) {
         let alert = self
             .sessions
             .iter()
@@ -1303,7 +1514,7 @@ impl LeftRailState {
             } else {
                 self.habitat.x = clamped_target;
                 self.habitat.hop_y = 0.0;
-                if now_ms >= self.habitat.next_wander_ms {
+                if roaming && now_ms >= self.habitat.next_wander_ms {
                     const WAYPOINTS: [f64; 5] = [34.0, 194.0, 110.0, 64.0, 162.0];
                     let mut chosen =
                         WAYPOINTS[(self.habitat.wander_seq as usize) % WAYPOINTS.len()];
@@ -1340,6 +1551,97 @@ impl LeftRailState {
         self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(3_200);
         if !self.habitat.is_alert {
             self.habitat.thought = "on my way!".to_owned();
+        }
+    }
+
+    /// Walks the habitat helper toward the left or right alcove prop, sets the biome-specific prop
+    /// quip, and toggles local prop reaction state while returning the prop metadata for `owo-buddyd`.
+    pub fn habitat_click_prop(&mut self, side: HabitatPropSide) -> HabitatPropMeta {
+        let meta = HabitatState::biome_prop(&self.habitat.biome_id, side);
+        let target = match side {
+            HabitatPropSide::Left => HABITAT_STAGE_MIN_X,
+            HabitatPropSide::Right => HABITAT_STAGE_MAX_X,
+        };
+        self.habitat.facing_right = target >= self.habitat.x;
+        self.habitat.target_x = target;
+        self.habitat.react_ticks = 0;
+        self.habitat.react_accum_ms = 0;
+        self.habitat.hop_y = -3.0;
+        self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(3_200);
+        if !self.habitat.is_alert {
+            self.habitat.thought = meta.quip.to_owned();
+        }
+        let slot = match side {
+            HabitatPropSide::Left => &mut self.habitat.left_prop,
+            HabitatPropSide::Right => &mut self.habitat.right_prop,
+        };
+        slot.prop_id = meta.prop_id.to_owned();
+        slot.active = !slot.active;
+        slot.state = if slot.active {
+            "active".to_owned()
+        } else {
+            "idle".to_owned()
+        };
+        slot.quip = Some(meta.quip.to_owned());
+        slot.transitions = slot.transitions.saturating_add(1);
+        meta
+    }
+
+    /// Projects a single `owo-buddyd` `PropStateSnapshot` into the matching habitat prop slot.
+    pub fn apply_prop_state_snapshot(
+        &mut self,
+        prop_id: &str,
+        state: &str,
+        animation: &str,
+        quip: Option<&str>,
+        transitions: u64,
+    ) {
+        if prop_id.trim().is_empty() {
+            return;
+        }
+        let side = resolve_prop_side_for_biome(&self.habitat.biome_id, prop_id);
+        let active = prop_state_is_active(state, animation);
+        let slot = match side {
+            HabitatPropSide::Left => &mut self.habitat.left_prop,
+            HabitatPropSide::Right => &mut self.habitat.right_prop,
+        };
+        let state_changed = slot.state != state || transitions > slot.transitions;
+        slot.prop_id = prop_id.to_owned();
+        slot.state = state.to_owned();
+        slot.animation = animation.to_owned();
+        slot.quip = quip.filter(|q| !q.trim().is_empty()).map(str::to_owned);
+        slot.active = active;
+        slot.transitions = transitions;
+        if state_changed && !self.habitat.is_alert {
+            if let Some(q) = quip.map(str::trim).filter(|q| !q.is_empty()) {
+                self.habitat.thought = q.to_owned();
+            }
+        }
+    }
+
+    /// Projects `buddy.ambient.prop_states` JSON objects from `owo-buddyd` into habitat prop slots.
+    pub fn apply_ambient_prop_states(&mut self, props: &[serde_json::Value]) {
+        for item in props {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(prop_id) = obj.get("prop_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let state = obj
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let animation = obj
+                .get("animation")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let quip = obj.get("quip").and_then(serde_json::Value::as_str);
+            let transitions = obj
+                .get("transitions")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            self.apply_prop_state_snapshot(prop_id, state, animation, quip, transitions);
         }
     }
 
@@ -3453,12 +3755,13 @@ impl LeftRailState {
             (stage_rect.width - 4.0).max(16.0),
             (stage_rect.height - 4.0).max(16.0),
         );
-        append_habitat_room_scene(
+        append_habitat_room_scene_with_props(
             scene,
             &theme.palette_id,
             inner_stage,
             opts.now_ms,
             opts.reduce_motion,
+            self.habitat.prop_render_state(),
         );
 
         let alert_sess = self
@@ -3496,7 +3799,9 @@ impl LeftRailState {
         } else {
             BuddyBadge::None
         };
-        let effective_hat = self.habitat.effective_hat(&theme.palette_id);
+        let effective_hat = self
+            .habitat
+            .effective_hat_with_gear(&theme.palette_id, opts.buddy_gear_enabled);
         let buddy_rect = Rect::new(buddy_x, buddy_y, 40.0, 40.0);
 
         let catalog: &BuddyCatalog = match opts.buddy_catalog {
@@ -5197,4 +5502,168 @@ fn ensure_folder_in(folders: &mut Vec<FolderGroup>, folder_name: &str) -> String
         collapsed: false,
     });
     owned
+}
+
+fn prop_state_is_active(state: &str, animation: &str) -> bool {
+    let s = state.trim().to_ascii_lowercase();
+    let a = animation.trim().to_ascii_lowercase();
+    if s.is_empty() && a.is_empty() {
+        return false;
+    }
+    !matches!(
+        s.as_str(),
+        "idle" | "smoldering" | "unlit" | "off" | "resting" | "dormant" | "closed" | "calm"
+    )
+}
+
+fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide {
+    let (cur_l, cur_r) = HabitatState::biome_props(biome_id);
+    if prop_id == cur_l.prop_id {
+        return HabitatPropSide::Left;
+    }
+    if prop_id == cur_r.prop_id {
+        return HabitatPropSide::Right;
+    }
+    const KNOWN_BIOMES: [&str; 10] = [
+        "ancient-temple",
+        "space",
+        "christmas",
+        "cozy-studio",
+        "deep-ocean",
+        "sakura-shrine",
+        "cyber-arcade",
+        "enchanted-forest",
+        "fourth-of-july",
+        "halloween",
+    ];
+    for id in KNOWN_BIOMES {
+        let (l, r) = HabitatState::biome_props(id);
+        if prop_id == l.prop_id {
+            return HabitatPropSide::Left;
+        }
+        if prop_id == r.prop_id {
+            return HabitatPropSide::Right;
+        }
+    }
+    if prop_id.to_ascii_lowercase().contains("right") {
+        HabitatPropSide::Right
+    } else {
+        HabitatPropSide::Left
+    }
+}
+
+#[cfg(test)]
+mod habitat_issue_148_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn hat_none_and_buddy_gear_resolution() {
+        let mut hab = HabitatState::default();
+        assert_eq!(hab.hat, BuddyHat::Auto);
+        assert_eq!(hab.effective_hat_with_gear("christmas", true), BuddyHat::Santa);
+        assert_eq!(hab.effective_hat_with_gear("deep-ocean", true), BuddyHat::Scuba);
+        assert_eq!(hab.effective_hat_with_gear("halloween", true), BuddyHat::Witch);
+        assert_eq!(hab.effective_hat_with_gear("ancient-temple", true), BuddyHat::None);
+
+        // Disabling mux.buddy_gear suppresses BuddyHat::Auto biome hats without breaking explicit hats.
+        assert_eq!(hab.effective_hat_with_gear("christmas", false), BuddyHat::None);
+        assert_eq!(hab.effective_hat_with_gear("deep-ocean", false), BuddyHat::None);
+        assert_eq!(hab.effective_hat_with_gear("halloween", false), BuddyHat::None);
+
+        // Explicit BuddyHat::None is NEVER overridden to biome hats even when mux.buddy_gear is true.
+        hab.hat = BuddyHat::None;
+        assert_eq!(hab.effective_hat_with_gear("christmas", true), BuddyHat::None);
+        assert_eq!(hab.effective_hat_with_gear("deep-ocean", true), BuddyHat::None);
+        assert_eq!(hab.effective_hat_with_gear("halloween", true), BuddyHat::None);
+
+        // Explicit custom hat stays equipped regardless of mux.buddy_gear.
+        hab.hat = BuddyHat::Crown;
+        assert_eq!(hab.effective_hat_with_gear("christmas", false), BuddyHat::Crown);
+    }
+
+    #[test]
+    fn roaming_false_stops_autonomous_patrol_but_allows_click_to_walk() {
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        let mut sessions = rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+
+        let start_x = rail.habitat().x;
+        let past_wander = rail.habitat().next_wander_ms.saturating_add(5_000);
+        rail.tick_habitat(past_wander, false, false);
+        assert!(
+            (rail.habitat().x - start_x).abs() < f64::EPSILON
+                && (rail.habitat().target_x - start_x).abs() < f64::EPSILON,
+            "roaming = false must keep x == target_x past next_wander_ms"
+        );
+
+        // Explicit ground click still walks cleanly when roaming = false.
+        rail.habitat_click_ground(200.0);
+        assert!(rail.habitat().target_x > start_x);
+        for step in 1..=35 {
+            rail.tick_habitat(past_wander + step * 120, false, false);
+        }
+        assert!(
+            (rail.habitat().x - rail.habitat().target_x).abs() <= 0.5,
+            "explicit click-to-walk must still arrive when roaming = false"
+        );
+    }
+
+    #[test]
+    fn all_ten_biomes_expose_twenty_distinct_prop_quips_and_fsm_projection() {
+        const BIOMES: [&str; 10] = [
+            "ancient-temple",
+            "space",
+            "christmas",
+            "cozy-studio",
+            "deep-ocean",
+            "sakura-shrine",
+            "cyber-arcade",
+            "enchanted-forest",
+            "fourth-of-july",
+            "halloween",
+        ];
+        let mut quips = HashSet::new();
+        let mut ids = HashSet::new();
+        for biome in BIOMES {
+            let (left, right) = HabitatState::biome_props(biome);
+            for meta in [left, right] {
+                assert!(!meta.prop_id.is_empty());
+                assert!(!meta.label.is_empty());
+                assert!(!meta.quip.is_empty());
+                assert!(quips.insert(meta.quip), "duplicate prop quip for {biome}");
+                assert!(ids.insert(meta.prop_id), "duplicate prop_id for {biome}");
+            }
+        }
+        assert_eq!(quips.len(), 20);
+        assert_eq!(ids.len(), 20);
+
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        rail.habitat_mut().is_alert = false;
+        rail.set_habitat_biome("ancient-temple");
+        rail.apply_ambient_prop_states(&[serde_json::json!({
+            "prop_id": "temple-brazier",
+            "state": "flaring",
+            "animation": "flare",
+            "quip": "torchlight roars!",
+            "transitions": 1
+        })]);
+        assert!(rail.habitat().left_prop.active);
+        assert!(!rail.habitat().right_prop.active);
+        assert_eq!(rail.habitat().thought, "torchlight roars!");
+
+        rail.apply_ambient_prop_states(&[serde_json::json!({
+            "prop_id": "temple-brazier",
+            "state": "smoldering",
+            "animation": "smolder",
+            "quip": "warm sandstone embers...",
+            "transitions": 2
+        })]);
+        assert!(!rail.habitat().left_prop.active);
+    }
 }

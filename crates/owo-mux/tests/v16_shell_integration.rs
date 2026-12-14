@@ -1083,10 +1083,10 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
     shell.set_buddy_installed(true);
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
 
-    // 1. Habitat buddy single-click cycles buddy & opens Buddy Picker; close it, then ground click walks!
+    // 1. Habitat buddy single-click opens Buddy Picker WITHOUT cycling species (#148); close it, then ground click walks!
     let b0 = shell.left_rail().habitat().helper_buddy_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
-    assert_ne!(shell.left_rail().habitat().helper_buddy_id(), b0);
+    assert_eq!(shell.left_rail().habitat().helper_buddy_id(), b0);
     assert!(shell.buddy_picker_open());
     let _ = shell.inject_batch(&batch(vec![click_target("buddy_picker_close")]), &clock)?;
     assert!(!shell.buddy_picker_open());
@@ -1602,7 +1602,8 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     );
     assert!(!amb_walk.flip_x, "walking right must face right");
 
-    // 3. Single-click buddy cycles species, updates rendered pixels, AND opens Buddy Customizer.
+    // 3. Single-click buddy opens Buddy Customizer WITHOUT cycling species; picking a buddy
+    //    option updates species AND rendered `buddy_ambient_sprite` pixels.
     let before_species = rt
         .shell()
         .left_rail()
@@ -1610,12 +1611,17 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
         .helper_buddy_id()
         .to_owned();
     let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
-    let after_species = rt.shell().left_rail().habitat().helper_buddy_id();
-    assert_ne!(before_species, after_species);
+    let after_open_species = rt.shell().left_rail().habitat().helper_buddy_id().to_owned();
+    assert_eq!(
+        before_species, after_open_species,
+        "single-clicking habitat_buddy must open Buddy Customizer without cycling species"
+    );
     assert!(
         rt.shell().buddy_picker_open(),
         "single-clicking habitat_buddy must open Buddy Customizer"
     );
+    let _ = rt.inject_in_viewport(&batch(vec![click_target("buddy_opt_moth")]), 1_440, 900)?;
+    assert_eq!(rt.shell().left_rail().habitat().helper_buddy_id(), "moth");
     let (s_cycled, _) = rt.build_scene(1_440, 900, 1.0)?;
     let amb_cycled = s_cycled
         .sprites
@@ -1624,7 +1630,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
         .ok_or("missing cycled buddy_ambient_sprite")?;
     assert_ne!(
         amb_cycled.rgba_pixels, pixels0,
-        "cycling buddy species must update live buddy_ambient_sprite pixels"
+        "selecting a buddy species must update live buddy_ambient_sprite pixels"
     );
     let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
 
@@ -2556,8 +2562,8 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
         "Boring mode must not mutate habitat helper buddy"
     );
 
-    // 2. In Fun mode, a single click on habitat_buddy runs the click reaction AND opens Buddy Picker
-    //    targeting the habitat helper buddy on the Buddy tab.
+    // 2. In Fun mode, a single click on habitat_buddy opens Buddy Picker targeting the current
+    //    habitat helper buddy on the Buddy tab WITHOUT cycling species (#148).
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
     let before_id = shell.left_rail().habitat().helper_buddy_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
@@ -2566,10 +2572,10 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
         "single-clicking habitat_buddy in Fun mode must immediately open Buddy Picker"
     );
     assert_eq!(shell.buddy_picker_tab(), BuddyPickerTab::Buddy);
-    assert_ne!(
+    assert_eq!(
         shell.left_rail().habitat().helper_buddy_id(),
         before_id,
-        "single-clicking habitat_buddy must still trigger habitat_click_buddy() reaction"
+        "single-clicking habitat_buddy must NOT cycle species (#148)"
     );
 
     let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -6607,5 +6613,144 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             .any(|s| s.id.contains("buddy") || s.id.ends_with("_shadow")),
         "Boring mode must emit 0 Fun buddy/shadow sprites"
     );
+    Ok(())
+}
+
+#[cfg(feature = "embedded-fun-assets")]
+#[test]
+fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResult {
+    let clock = ManualClock::new(148_000);
+    let target = SceneRasterTarget::new()?;
+    let mut rt = MuxRuntime::new_demo(clock.clone(), target, MockAudioBackend::new(), true)?;
+
+    // 1. BuddyHat::Auto respects mux.buddy_gear in both habitat and Buddy Picker spotlight;
+    //    BuddyHat::None NEVER renders a hat in christmas or deep-ocean.
+    for biome in ["christmas", "deep-ocean"] {
+        let _ = rt.apply_config_map(
+            json!({
+                "display.mode": "fun",
+                "display.biome": biome,
+                "mux.buddy_gear": true
+            })
+            .as_object()
+            .ok_or("cfg obj")?,
+        )?;
+        rt.shell_mut().left_rail_mut().habitat_mut().hat = BuddyHat::Auto;
+        let (sc_auto_on, _) = rt.build_scene(1_440, 900, 1.0)?;
+        assert!(
+            sc_auto_on
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_hat"),
+            "{biome} with Auto + mux.buddy_gear=true must render habitat hat"
+        );
+
+        // Open Buddy Picker -> spotlight also renders hat under Auto + gear=true.
+        let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
+        let (sc_pick_on, _) = rt.build_scene(1_440, 900, 1.0)?;
+        assert!(
+            sc_pick_on
+                .sprites
+                .iter()
+                .any(|s| s.id == "buddy_picker_spotlight_sprite_hat"),
+            "{biome} spotlight with Auto + mux.buddy_gear=true must render hat"
+        );
+
+        // Explicit BuddyHat::None removes hat in BOTH habitat and spotlight.
+        let _ = rt.inject_in_viewport(&batch(vec![click_target("buddy_tab_hat")]), 1_440, 900)?;
+        let _ = rt.inject_in_viewport(&batch(vec![click_target("buddy_hat_none")]), 1_440, 900)?;
+        let (sc_none, _) = rt.build_scene(1_440, 900, 1.0)?;
+        assert!(
+            !sc_none
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_hat"),
+            "{biome} habitat must render zero hat when BuddyHat::None is selected"
+        );
+        assert!(
+            !sc_none
+                .sprites
+                .iter()
+                .any(|s| s.id == "buddy_picker_spotlight_sprite_hat"),
+            "{biome} spotlight must render zero hat when BuddyHat::None is selected"
+        );
+
+        // Auto + mux.buddy_gear=false suppresses biome auto-hat in BOTH habitat and spotlight.
+        let _ = rt.inject_in_viewport(&batch(vec![click_target("buddy_hat_auto")]), 1_440, 900)?;
+        let _ = rt.apply_config_map(
+            json!({ "mux.buddy_gear": false })
+                .as_object()
+                .ok_or("gear false obj")?,
+        )?;
+        let (sc_gear_off, _) = rt.build_scene(1_440, 900, 1.0)?;
+        assert!(
+            !sc_gear_off
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_hat"),
+            "{biome} habitat with Auto + mux.buddy_gear=false must render zero hat"
+        );
+        assert!(
+            !sc_gear_off
+                .sprites
+                .iter()
+                .any(|s| s.id == "buddy_picker_spotlight_sprite_hat"),
+            "{biome} spotlight with Auto + mux.buddy_gear=false must render zero hat"
+        );
+        let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
+    }
+
+    // 2. Prop click walks to prop, sets quip, queues BuddyShellAction::PropEvent, and projects
+    //    active glow into biome_art; incoming buddy.ambient.prop_states projects FSM state too.
+    let _ = rt.apply_config_map(
+        json!({
+            "display.mode": "fun",
+            "display.biome": "ancient-temple",
+            "buddy.roaming": false
+        })
+        .as_object()
+        .ok_or("temple cfg")?,
+    )?;
+    let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_prop_left")]), 1_440, 900)?;
+    let queued = rt.shell_mut().take_buddy_actions();
+    assert_eq!(
+        queued,
+        vec![owo_mux::shell::BuddyShellAction::PropEvent {
+            prop_id: "temple-brazier".to_owned(),
+            event: "tap".to_owned(),
+        }]
+    );
+    let (sc_prop_on, _) = rt.build_scene(1_440, 900, 1.0)?;
+    assert!(
+        sc_prop_on
+            .glows
+            .iter()
+            .any(|g| g.id == "hab_prop_left_glow"),
+        "active left prop must project hab_prop_left_glow into biome_art scene"
+    );
+
+    // Incoming buddy.ambient.prop_states returning to smoldering clears the active glow.
+    let cooling = json!({
+        "active_buddy_id": "pincer",
+        "pack_rev": 2,
+        "prop_states": [{
+            "prop_id": "temple-brazier",
+            "state": "smoldering",
+            "animation": "smolder",
+            "quip": "warm sandstone embers...",
+            "transitions": 2
+        }]
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, cooling.as_object());
+    assert_eq!(rt.bridge().active_buddy_id(), "pincer");
+    let (sc_prop_off, _) = rt.build_scene(1_440, 900, 1.0)?;
+    assert!(
+        !sc_prop_off
+            .glows
+            .iter()
+            .any(|g| g.id == "hab_prop_left_glow"),
+        "smoldering prop_states projection must clear hab_prop_left_glow"
+    );
+
     Ok(())
 }

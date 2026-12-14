@@ -45,7 +45,7 @@ fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
         s.disconnected = false;
     }
     rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
-    rail.tick_habitat(100, false);
+    rail.tick_habitat(100, false, true);
 
     // Click right side of ground -> faces right and walks smoothly with hopping.
     rail.habitat_click_ground(200.0);
@@ -57,7 +57,7 @@ fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
     let mut saw_hop = false;
     let mut now = 220u64;
     for _ in 0..40 {
-        rail.tick_habitat(now, false);
+        rail.tick_habitat(now, false, true);
         if rail.habitat().hop_y < 0.0 {
             saw_hop = true;
         }
@@ -90,8 +90,8 @@ fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
 
     // reduce_motion freezes walking, hopping, and autonomous wander completely.
     let frozen_x = rail.habitat().x;
-    rail.tick_habitat(now + 120, true);
-    rail.tick_habitat(now + 10_000, true);
+    rail.tick_habitat(now + 120, true, true);
+    rail.tick_habitat(now + 10_000, true, true);
     assert!(
         (rail.habitat().x - frozen_x).abs() < f64::EPSILON,
         "reduce_motion must freeze buddy position"
@@ -102,7 +102,7 @@ fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
     let arrive_x = rail.habitat().x;
     rail.habitat_mut().target_x = arrive_x;
     let wander_at = rail.habitat().next_wander_ms.max(now + 10_500) + 500;
-    rail.tick_habitat(wander_at, false);
+    rail.tick_habitat(wander_at, false, true);
     assert!(
         (rail.habitat().target_x - arrive_x).abs() > 1.0,
         "autonomous wander must pick a new target_x once idle timer elapses"
@@ -131,7 +131,7 @@ fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult 
     assert_eq!(visited.len(), ALL_BUDDIES.len());
 
     // Clicking bubble when prod-api is disconnected/alert jumps directly to prod-api.
-    rail.tick_habitat(240, false);
+    rail.tick_habitat(240, false, true);
     assert!(rail.habitat().is_alert);
     assert_eq!(rail.habitat().alert_session_id.as_deref(), Some("prod-api"));
     assert_eq!(rail.habitat().thought, "prod-api needs you!");
@@ -149,7 +149,7 @@ fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult 
         s.disconnected = false;
     }
     rail.replace_sessions(rail.folders().to_vec(), clear, Some("mux-dev"));
-    rail.tick_habitat(480, false);
+    rail.tick_habitat(480, false, true);
     assert!(!rail.habitat().is_alert);
     assert!(rail.habitat().alert_session_id.is_none());
     assert_eq!(rail.habitat().thought, "all agents clear!");
@@ -171,9 +171,9 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
     for biome_id in ALL_BIOME_IDS {
         let mut rail = LeftRailState::with_v16_demo_sessions();
         rail.set_habitat_biome(biome_id);
-        rail.habitat_mut().hat = BuddyHat::None;
+        rail.habitat_mut().hat = BuddyHat::Auto;
         rail.habitat_mut().accessory = BuddyAccessory::Scarf;
-        rail.tick_habitat(360, false);
+        rail.tick_habitat(360, false, true);
 
         let theme = reg.resolve(DisplayMode::Fun, "slate-dark", biome_id, true);
         let mut scene = RenderScene::new(
@@ -222,22 +222,48 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
             "missing habitat accessory sprite for {biome_id}"
         );
 
-        // Christmas auto-Santa & Deep Ocean auto-Scuba hat when hat == BuddyHat::None!
+        // Christmas Santa, Deep Ocean Scuba, & Halloween Witch auto-hats when hat == BuddyHat::Auto!
         let has_hat = scene
             .sprites
             .iter()
             .any(|s| s.id == "habitat_buddy_sprite_hat");
-        if matches!(biome_id, "christmas" | "deep-ocean") {
+        if matches!(biome_id, "christmas" | "deep-ocean" | "halloween") {
             assert!(
                 has_hat,
-                "{biome_id} biome must auto-equip its biome hat when habitat.hat == BuddyHat::None"
+                "{biome_id} biome must auto-equip its biome hat when habitat.hat == BuddyHat::Auto"
             );
         } else {
             assert!(
                 !has_hat,
-                "{biome_id} should not auto-equip hat when habitat.hat == BuddyHat::None"
+                "{biome_id} should not auto-equip hat when habitat.hat == BuddyHat::Auto"
             );
         }
+
+        // Explicit BuddyHat::None must NEVER be overridden to a biome auto-hat.
+        rail.habitat_mut().hat = BuddyHat::None;
+        let mut none_scene = RenderScene::new(
+            308,
+            760,
+            1.0,
+            theme.tokens.bg,
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        let mut none_hits = Vec::new();
+        rail.append_v16_left_rail_scene(
+            Rect::new(10.0, 10.0, 288.0, 740.0),
+            &theme,
+            opts,
+            &mut none_scene,
+            &mut none_hits,
+        );
+        assert!(
+            !none_scene
+                .sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_hat"),
+            "{biome_id} must render zero hat when habitat.hat == BuddyHat::None"
+        );
 
         // Hit target ordering for reverse hit-test: habitat_stage < habitat_buddy < habitat_bubble.
         let stage_idx = find_hit_pos(&hits, "habitat_stage").ok_or("missing habitat_stage hit")?;
@@ -853,9 +879,9 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
 
     // 1. Autonomous roaming begins within 1.8s of startup and sets is_moving() + lively hop_y.
     let start_x = rail.habitat().x;
-    rail.tick_habitat(0, false);
+    rail.tick_habitat(0, false, true);
     assert!(!rail.habitat().is_moving());
-    rail.tick_habitat(1_850, false);
+    rail.tick_habitat(1_850, false, true);
     assert!(
         (rail.habitat().target_x - start_x).abs() > 1.0,
         "pet must pick a new autonomous wander target by 1.85s"
@@ -865,7 +891,7 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
     let mut moved = false;
     let mut saw_hop = false;
     for step in 1..=20u64 {
-        rail.tick_habitat(1_850 + step * 50, false);
+        rail.tick_habitat(1_850 + step * 50, false, true);
         if (rail.habitat().x - start_x).abs() > 2.0 {
             moved = true;
         }

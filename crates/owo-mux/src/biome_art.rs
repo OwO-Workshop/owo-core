@@ -7,6 +7,15 @@
 //!   biome artwork is compiled in; all biome render hooks are Boring no-ops and
 //!   [`build_delete_fx_overlay`] renders only the deterministic linear red progress bar.
 
+/// Projected prop FSM state passed into [`append_habitat_room_scene_with_props`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HabitatPropRenderState {
+    /// Whether the left alcove prop is in an active/flaring FSM state.
+    pub left_active: bool,
+    /// Whether the right alcove prop is in an active/flaring FSM state.
+    pub right_active: bool,
+}
+
 #[cfg(feature = "embedded-fun-assets")]
 #[path = "biome_art_embedded.rs"]
 mod embedded;
@@ -112,6 +121,16 @@ mod boring_stub {
         _room_rect: Rect,
         _now_ms: u64,
         _reduce_motion: bool,
+    ) {
+    }
+
+    pub fn append_habitat_room_scene_with_props(
+        _scene: &mut RenderScene,
+        _biome_id: &str,
+        _room_rect: Rect,
+        _now_ms: u64,
+        _reduce_motion: bool,
+        _props: super::HabitatPropRenderState,
     ) {
     }
 

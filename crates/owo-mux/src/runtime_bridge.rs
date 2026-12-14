@@ -53,9 +53,10 @@ use crate::render_target::{
 };
 use crate::right_panel::ArtifactEntry;
 use crate::shell::{
-    load_buddy_sprite_sheet, AuthShellAction, BoringShell, HelperAgentRequest, HelperAgentResponse,
-    LivePluginSlot, LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
-    RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, AuthShellAction, BoringShell, BuddyShellAction, HelperAgentRequest,
+    HelperAgentResponse, LivePluginSlot, LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace,
+    PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS,
+    BUDDY_SHEET_ROWS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -1185,6 +1186,8 @@ pub struct PersistedDisplayState {
     pub biome: String,
     pub audio: bool,
     pub reduce_motion: bool,
+    pub mux_buddy_gear: bool,
+    pub buddy_roaming: bool,
 }
 
 const CONFIG_WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -1537,7 +1540,8 @@ impl WiredHabitatSlotBridge {
         let mut updated_rev = None;
         let mut buddy_changed = false;
         if let Some(bid) = payload
-            .get("buddy_id")
+            .get("active_buddy_id")
+            .or_else(|| payload.get("buddy_id"))
             .or_else(|| payload.get("active_buddy"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -1856,6 +1860,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             biome: self.shell.fun_biome_id().to_owned(),
             audio: self.audio.display_audio_enabled(),
             reduce_motion: self.shell.reduce_motion(),
+            mux_buddy_gear: self.shell.mux_buddy_gear(),
+            buddy_roaming: self.shell.buddy_roaming(),
         }
     }
 
@@ -1877,6 +1883,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let active_ui = self.shell.left_rail().active_session_id().to_owned();
             self.live_pty_session_id = self.pty_id_by_session.get(&active_ui).cloned();
         }
+    }
+
+    #[must_use]
+    pub const fn bridge(&self) -> &WiredHabitatSlotBridge {
+        &self.bridge
     }
 
     #[must_use]
@@ -3080,7 +3091,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Applies `config_kv` keys (`display.mode`, `display.palette`, `display.biome`,
     /// `display.audio`, `display.reduce_motion`/`accessibility.reduce_motion`, `mux.skin`,
-    /// `mux.workspace`, `buddy.enabled`) and hydrates all ingested/unknown keys into `SettingsViewState`.
+    /// `mux.workspace`, `mux.buddy_gear`, `buddy.roaming`, `buddy.enabled`) and hydrates all
+    /// ingested/unknown keys into `SettingsViewState`.
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
@@ -3181,6 +3193,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.set_reduce_motion(reduce, now);
         }
 
+        if let Some(gear) = cfg.get("mux.buddy_gear").and_then(Value::as_bool) {
+            let _ = self
+                .shell
+                .settings_mut()
+                .set_value("mux.buddy_gear", Value::Bool(gear), now);
+        }
+
+        if let Some(roaming) = cfg.get("buddy.roaming").and_then(Value::as_bool) {
+            let _ = self
+                .shell
+                .settings_mut()
+                .set_value("buddy.roaming", Value::Bool(roaming), now);
+        }
+
         if let Some(ws_val) = cfg.get("mux.workspace") {
             if let Ok(ws) = serde_json::from_value::<PersistedMuxWorkspace>(ws_val.clone()) {
                 self.shell.apply_persisted_workspace(ws);
@@ -3252,6 +3278,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     }
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
+                    }
+                    if let Some(prop_states) = obj.get("prop_states").and_then(Value::as_array) {
+                        self.shell
+                            .left_rail_mut()
+                            .apply_ambient_prop_states(prop_states);
                     }
                 }
             } else if key == "buddy.pack_index" {
@@ -3680,6 +3711,7 @@ enum PendingMuxReq {
     AuthLogin,
     AuthLogout,
     AuthProbe,
+    BuddyPropEvent,
     SpeakDictationList,
     PtySessionList,
     PtyBoxStatus,
@@ -3825,6 +3857,18 @@ fn diff_persisted_entries(
             out.push((
                 "display.reduce_motion".to_owned(),
                 Value::Bool(cur_display.reduce_motion),
+            ));
+        }
+        if cur_display.mux_buddy_gear != prev.mux_buddy_gear {
+            out.push((
+                "mux.buddy_gear".to_owned(),
+                Value::Bool(cur_display.mux_buddy_gear),
+            ));
+        }
+        if cur_display.buddy_roaming != prev.buddy_roaming {
+            out.push((
+                "buddy.roaming".to_owned(),
+                Value::Bool(cur_display.buddy_roaming),
             ));
         }
     }
@@ -4396,6 +4440,43 @@ fn request_auth_shell_action<W: io::Write>(
     )
 }
 
+/// Encodes a queued [`BuddyShellAction`] into the `(action, arguments)` payload for an `owod`
+/// `service.call` targeting `service_id = "buddy"`.
+#[must_use]
+pub fn encode_buddy_shell_action(action: &BuddyShellAction) -> (&'static str, Map<String, Value>) {
+    let mut args = Map::new();
+    match action {
+        BuddyShellAction::PropEvent { prop_id, event } => {
+            args.insert("prop_id".into(), Value::String(prop_id.clone()));
+            args.insert("event".into(), Value::String(event.clone()));
+            ("prop_event", args)
+        }
+    }
+}
+
+fn request_buddy_shell_action<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    action: &BuddyShellAction,
+) -> Result<(), CtlError> {
+    let (action_name, args) = encode_buddy_shell_action(action);
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("buddy".to_owned()));
+    params.insert("action".into(), Value::String(action_name.to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::BuddyPropEvent,
+    )
+}
+
 fn parse_pending_handoff_from_authd(
     obj: &Map<String, Value>,
     active_session: &str,
@@ -4850,8 +4931,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             pty_map_snapshot,
             cols,
             rows,
-            actions,
-            auth_actions,
+            (actions, auth_actions, buddy_actions),
             force_owod_refresh,
             wire_inspector_open,
             display_snapshot,
@@ -4880,6 +4960,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
             let auth_actions = guard.shell_mut().take_auth_actions();
+            let buddy_actions = guard.shell_mut().take_buddy_actions();
             let force_owod_refresh = guard.take_owod_refresh_requested();
             let wire_inspector_open =
                 guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector;
@@ -4898,8 +4979,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 pty_map_snapshot,
                 cols,
                 rows,
-                actions,
-                auth_actions,
+                (actions, auth_actions, buddy_actions),
                 force_owod_refresh,
                 wire_inspector_open,
                 display_snapshot,
@@ -5185,6 +5265,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 &auth_action,
             ) {
                 eprintln!("owo-mux auth RPC dispatch failed: {err}");
+            }
+        }
+
+        // 3c. Forward queued habitat prop FSM actions (`buddy` / `prop_event`).
+        for buddy_action in buddy_actions {
+            if let Err(err) = request_buddy_shell_action(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                &buddy_action,
+            ) {
+                eprintln!("owo-mux buddy RPC dispatch failed: {err}");
             }
         }
 
@@ -5668,6 +5761,16 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             last_auth_at = Some(Instant::now());
                         }
                     }
+                    PendingMuxReq::BuddyPropEvent => {
+                        if let Some(snap) = result.get("snapshot") {
+                            if let Ok(mut guard) = runtime.lock() {
+                                guard
+                                    .shell_mut()
+                                    .left_rail_mut()
+                                    .apply_ambient_prop_states(std::slice::from_ref(snap));
+                            }
+                        }
+                    }
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
@@ -5866,6 +5969,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             last_auth_at = Some(Instant::now());
                         }
                     }
+                    PendingMuxReq::BuddyPropEvent => {}
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                     }
@@ -6243,6 +6347,8 @@ mod tests {
             biome: "ancient-temple".into(),
             audio: false,
             reduce_motion: false,
+            mux_buddy_gear: true,
+            buddy_roaming: true,
         };
         let t0 = Instant::now();
         sync.arm_display_baseline(base_display.clone());
@@ -6311,6 +6417,8 @@ mod tests {
             biome: DEFAULT_FUN_BIOME.into(),
             audio: false,
             reduce_motion: false,
+            mux_buddy_gear: true,
+            buddy_roaming: true,
         };
 
         // 1. Empty startup config seeds mode, palette, and biome.
@@ -6368,6 +6476,8 @@ mod tests {
             biome: "sakura-shrine".into(),
             audio: false,
             reduce_motion: false,
+            mux_buddy_gear: true,
+            buddy_roaming: true,
         };
         sync_override.arm_display_baseline_and_seed(
             restored_with_fun,
@@ -6389,6 +6499,8 @@ mod tests {
             biome: DEFAULT_FUN_BIOME.into(),
             audio: false,
             reduce_motion: false,
+            mux_buddy_gear: true,
+            buddy_roaming: true,
         };
         sync_no_buddy.arm_display_baseline_and_seed(
             boring_fallback,
@@ -6407,6 +6519,8 @@ mod tests {
             biome: DEFAULT_FUN_BIOME.into(),
             audio: false,
             reduce_motion: false,
+            mux_buddy_gear: true,
+            buddy_roaming: true,
         };
         sync_partial.arm_display_baseline_and_seed(
             partial_display,
@@ -6608,5 +6722,110 @@ mod tests {
             detect_busy_state_for_profile("shell", &["cargo test", "running 42 tests"]),
             AgentActivitySignal::Neutral
         );
+    }
+
+    #[test]
+    fn ticket_148_ambient_payload_accepts_active_buddy_id_and_fallbacks(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bridge = WiredHabitatSlotBridge::new();
+        let payload = json!({ "active_buddy_id": "pincer", "pack_rev": 2 });
+        let updated = bridge
+            .update_from_ambient_payload(payload.as_object().ok_or("payload obj")?)?;
+        assert_eq!(updated, Some(2));
+        assert_eq!(bridge.active_buddy_id(), "pincer");
+        assert_eq!(bridge.pack_rev(), 2);
+
+        let fallback = json!({ "buddy_id": "moth", "pack_rev": 3 });
+        let updated2 = bridge
+            .update_from_ambient_payload(fallback.as_object().ok_or("fallback obj")?)?;
+        assert_eq!(updated2, Some(3));
+        assert_eq!(bridge.active_buddy_id(), "moth");
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_148_buddy_prop_event_dispatches_service_call_and_projects_prop_states(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let action = BuddyShellAction::PropEvent {
+            prop_id: "temple-brazier".to_owned(),
+            event: "double_tap".to_owned(),
+        };
+        let (action_name, args) = encode_buddy_shell_action(&action);
+        assert_eq!(action_name, "prop_event");
+        assert_eq!(args.get("prop_id"), Some(&json!("temple-brazier")));
+        assert_eq!(args.get("event"), Some(&json!("double_tap")));
+
+        let mut wire = Vec::new();
+        let mut next_req_id = 1u64;
+        let mut pending = HashMap::new();
+        request_buddy_shell_action(&mut wire, &mut next_req_id, &mut pending, 65_536, &action)?;
+        let mut cursor = io::Cursor::new(wire);
+        let frame = owo_ctl::read_frame(&mut cursor, 65_536)?;
+        let (method, params) = match frame {
+            owo_ctl::Envelope::Req { method, params, .. } => (method, params),
+            other => return Err(format!("expected Req envelope, got {other:?}").into()),
+        };
+        assert_eq!(method, "service.call");
+        assert_eq!(params.get("service_id"), Some(&json!("buddy")));
+        assert_eq!(params.get("action"), Some(&json!("prop_event")));
+        let wire_args = params
+            .get("arguments")
+            .and_then(Value::as_object)
+            .ok_or("missing arguments")?;
+        assert_eq!(wire_args.get("prop_id"), Some(&json!("temple-brazier")));
+        assert_eq!(wire_args.get("event"), Some(&json!("double_tap")));
+
+        // apply_config_map syncs mux.buddy_gear and buddy.roaming, and ConfigSyncState diffs them.
+        let target = crate::raster::SceneRasterTarget::new()?;
+        let mut rt = MuxRuntime::new_demo(
+            crate::clock::ManualClock::new(1_000),
+            target,
+            crate::audio_queue::MockAudioBackend::new(),
+            true,
+        )?;
+        assert!(rt.shell().mux_buddy_gear());
+        assert!(rt.shell().buddy_roaming());
+        let cfg = json!({
+            "display.mode": "fun",
+            "mux.buddy_gear": false,
+            "buddy.roaming": false
+        });
+        let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
+        assert!(!rt.shell().mux_buddy_gear());
+        assert!(!rt.shell().buddy_roaming());
+
+        let mut sync = ConfigSyncState::new();
+        let t0 = Instant::now();
+        let base = rt.persisted_display_state();
+        sync.arm_display_baseline(base.clone());
+        let mut updated = base;
+        updated.mux_buddy_gear = true;
+        updated.buddy_roaming = true;
+        sync.observe(updated, None, t0 + Duration::from_millis(10));
+        assert_eq!(sync.pending_entries.get("mux.buddy_gear"), Some(&json!(true)));
+        assert_eq!(sync.pending_entries.get("buddy.roaming"), Some(&json!(true)));
+
+        // apply_state_delta projects buddy.ambient.prop_states into left_rail habitat prop state.
+        let ambient = json!({
+            "active_buddy_id": "pincer",
+            "pack_rev": 2,
+            "prop_states": [
+                {
+                    "prop_id": "temple-brazier",
+                    "state": "flaring",
+                    "animation": "flare",
+                    "quip": "torchlight roars!",
+                    "transitions": 1
+                }
+            ]
+        });
+        rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
+        assert_eq!(rt.bridge().active_buddy_id(), "pincer");
+        assert!(rt.shell().left_rail().habitat().left_prop.active);
+        assert_eq!(
+            rt.shell().left_rail().habitat().left_prop.state,
+            "flaring"
+        );
+        Ok(())
     }
 }
