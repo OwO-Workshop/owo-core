@@ -1060,17 +1060,23 @@ pub(crate) mod tests {
         let fd_flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
         assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
 
-        let accept_handle = thread::spawn(move || {
-            let (_stream, peer) = listener.accept_verified()?;
-            Ok::<VerifiedPeer, CtlError>(peer)
-        });
+        let accept_handle = thread::spawn(move || listener.accept_verified());
 
-        let (_client_stream, client_peer) = connect_verified(&sock_path, Duration::from_secs(2))?;
-        let accepted_peer = accept_handle
+        let (mut client_stream, client_peer) =
+            connect_verified(&sock_path, Duration::from_secs(2))?;
+        let (mut server_stream, accepted_peer) = accept_handle
             .join()
             .map_err(|_| "accept thread panicked")??;
         assert_eq!(client_peer.euid, current_euid());
         assert_eq!(accepted_peer.euid, current_euid());
+
+        // Both ends must survive listener shutdown and client setup.
+        use std::io::{Read, Write};
+        let mut byte = [0];
+        client_stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server_stream.write_all(b"L")?;
+        client_stream.read_exact(&mut byte)?;
+        assert_eq!(byte, *b"L");
 
         // `listener` has now been dropped inside `accept_handle`; launchd socket MUST remain on disk.
         assert!(
