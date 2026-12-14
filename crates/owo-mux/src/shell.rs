@@ -70,8 +70,8 @@ use crate::settings_view::SettingsViewState;
 use crate::terminal_pane::{
     append_text_editor_visuals, composer_geometry_for_pane, composer_max_cols_for_width,
     format_pty_paste, main_frame_rect, terminal_grid_for_pane, text_editor_point_to_visual,
-    validate_hyperlink_uri, PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError,
-    TerminalMouseAction, TerminalMouseButton, TerminalSelection, TextEditorRenderSpec,
+    PtyStreamTerminal, ResizeRequest, TelemetryStripData, TerminalError, TerminalMouseAction,
+    TerminalMouseButton, TerminalSelection, TextEditorRenderSpec,
 };
 use crate::text_editor::{format_dropped_payload, DroppedPayload, FormattedDrop, TextEditor};
 use crate::top_bar::{AuthFocusItem, TopBarState};
@@ -1327,7 +1327,8 @@ pub struct BoringShell {
     pending_helper_agent_requests: Vec<HelperAgentRequest>,
     ctx_agent_selecting: bool,
     terminal_mouse_button_down: Option<TerminalMouseButton>,
-    pending_hyperlink_open: Option<String>,
+    pending_hyperlink_open: Option<crate::terminal_link::Activation>,
+    link_press: Option<crate::terminal_link::Activation>,
     session_picker_open: bool,
     session_picker_idx: usize,
     session_picker_agent_idx: usize,
@@ -1493,6 +1494,7 @@ impl BoringShell {
             ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             pending_hyperlink_open: None,
+            link_press: None,
             session_picker_open: false,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
@@ -1633,6 +1635,7 @@ impl BoringShell {
             ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             pending_hyperlink_open: None,
+            link_press: None,
             session_picker_open: false,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
@@ -2336,8 +2339,12 @@ impl BoringShell {
         }
     }
 
-    /// Consumes the next validated OSC-8 hyperlink URI queued by a user click, if any.
+    /// Consumes the activated terminal text. The owner validates it again before opening.
     pub fn take_pending_hyperlink_open(&mut self) -> Option<String> {
+        self.take_link_activation().map(|a| a.text)
+    }
+
+    pub(crate) fn take_link_activation(&mut self) -> Option<crate::terminal_link::Activation> {
         self.pending_hyperlink_open.take()
     }
 
@@ -2964,6 +2971,8 @@ impl BoringShell {
             changed = true;
         }
         self.shift_held = false;
+        self.link_press = None;
+        self.pending_hyperlink_open = None;
         self.composer_selecting = false;
         self.terminal_select_anchor = None;
         if self.file_drag_hover || self.file_drag_over_composer {
@@ -10483,7 +10492,23 @@ impl BoringShell {
                     matches!(tid, "terminal_viewport" | "terminal_pane")
                         || tid.starts_with("term_link_")
                 });
+                self.pending_hyperlink_open = None;
+                self.link_press = if is_primary
+                    && over_term_vp
+                    && !self.any_overlay_open()
+                    && (!self.terminal.screen().mouse_reporting_enabled() || self.cmd_held())
+                {
+                    self.terminal
+                        .viewport_point_to_grid_cell(
+                            self.terminal_pane_rect((logical_width, logical_height)),
+                            pt,
+                        )
+                        .and_then(|(row, col)| self.link_at(row, col))
+                } else {
+                    None
+                };
                 if over_term_vp
+                    && self.link_press.is_none()
                     && !self.any_overlay_open()
                     && self.terminal.is_attached()
                     && self.terminal.screen().mouse_reporting_enabled()
@@ -10736,6 +10761,25 @@ impl BoringShell {
                 self.helper_selecting = false;
                 self.session_picker_name_selecting = false;
                 self.ctx_agent_selecting = false;
+                self.pending_hyperlink_open = None;
+                let pressed = self.link_press.take();
+                if let Some(ref start) = pressed {
+                    let pane = self.terminal_pane_rect((logical_width, logical_height));
+                    if matches!(button.as_deref(), None | Some("left"))
+                        && !self.any_overlay_open()
+                        && self.terminal.selection().is_none()
+                        && hit.as_deref().is_some_and(|id| {
+                            matches!(id, "terminal_viewport" | "terminal_pane")
+                                || id.starts_with("term_link_")
+                        })
+                        && self.terminal.viewport_point_to_grid_cell(pane, (*x, *y))
+                            == Some((start.row, start.col))
+                        && self.link_at(start.row, start.col).as_ref() == Some(start)
+                    {
+                        self.pending_hyperlink_open = Some(start.clone());
+                        action = "pointer_up:term_link".into();
+                    }
+                }
                 self.terminal_select_anchor = None;
                 self.drag_origin = None;
                 self.drag_cursor = None;
@@ -10745,6 +10789,7 @@ impl BoringShell {
                             || tid.starts_with("term_link_")
                     });
                     if over_term_vp
+                        && pressed.is_none()
                         && !self.any_overlay_open()
                         && self.terminal.is_attached()
                         && self.terminal.screen().mouse_reporting_enabled()
@@ -11293,6 +11338,10 @@ impl BoringShell {
 
     fn sync_terminal_session_inner(&mut self, allow_reconnect: bool) {
         let active = self.left_rail.active_session_id().to_owned();
+        if self.terminal.session_id() != active {
+            self.link_press = None;
+            self.pending_hyperlink_open = None;
+        }
         if active.is_empty() {
             self.terminal_select_anchor = None;
             self.terminal.detach_stream();
@@ -14319,17 +14368,11 @@ impl BoringShell {
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
             }
-            other => self.apply_prefixed_click(other, count, rects, now_ms),
+            other => self.apply_prefixed_click(other, count, now_ms),
         }
     }
 
-    fn apply_prefixed_click(
-        &mut self,
-        other: &str,
-        count: u8,
-        rects: &[LayoutRect],
-        now_ms: u64,
-    ) -> String {
+    fn apply_prefixed_click(&mut self, other: &str, count: u8, now_ms: u64) -> String {
         // Unified Settings Wave 2D direct widgets (`settings_val_*`, `settings_toggle_*`,
         // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`).
         if other.starts_with("settings_") && self.settings.apply_click(other, now_ms) {
@@ -14555,16 +14598,16 @@ impl BoringShell {
             self.terminal.set_composer_focused(false);
             self.composer_selecting = false;
             self.focused_id = Some("terminal_viewport".to_owned());
-            if !self.terminal.screen().mouse_reporting_enabled() {
-                if let Some(uri) = rects
-                    .iter()
-                    .find(|r| r.id == other)
-                    .and_then(|r| r.extra.get("uri"))
-                    .and_then(Value::as_str)
-                    .and_then(validate_hyperlink_uri)
+            // A standalone injected click has no paired down/up events.
+            if self.link_press.is_none() && !self.terminal.screen().mouse_reporting_enabled() {
+                if let Some(link) = other
+                    .strip_prefix("term_link_")
+                    .and_then(|id| id.split_once('_'))
+                    .and_then(|(row, col)| self.link_at(row.parse().ok()?, col.parse().ok()?))
                 {
-                    self.pending_hyperlink_open = Some(uri.clone());
-                    return format!("click:term_link:{uri}");
+                    let action = format!("click:term_link:{}", link.text);
+                    self.pending_hyperlink_open = Some(link);
+                    return action;
                 }
             }
             return format!("click:{other}");

@@ -7536,3 +7536,90 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
 
     Ok(())
 }
+
+#[test]
+fn ticket_258_terminal_activation_only_on_release() -> TestResult {
+    let clock = ManualClock::new(260_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (mux_stream, mut peer) = std::os::unix::net::UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[2J\x1b[Hhttps://example.org/docs.");
+    let (_, rects) = shell.build_scene(1440, 900, 1., clock.now_ms())?;
+    let vp = rects
+        .iter()
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing viewport")?;
+    let (x, y) = (vp.x + 30., vp.y + 12.);
+    let down = InjectEvent::PointerDown {
+        x,
+        y,
+        button: None,
+        target_id: None,
+    };
+    let click = InjectEvent::PointerClick {
+        x,
+        y,
+        button: None,
+        count: 1,
+        target_id: None,
+    };
+    let up = InjectEvent::PointerUp { x, y, button: None };
+    for adapter in owo_ctl::agent_profile::builtin_agent_profiles() {
+        let profile = adapter.id();
+        let id = shell.left_rail().active_session_id().to_owned();
+        shell.set_session_agent_profile(&id, profile);
+        shell.inject_batch(&batch(vec![down.clone(), click.clone()]), &clock)?;
+        assert_eq!(shell.take_pending_hyperlink_open(), None);
+        shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
+        assert_eq!(
+            shell.take_pending_hyperlink_open().as_deref(),
+            Some("https://example.org/docs"),
+            "{profile}"
+        );
+        assert_eq!(shell.take_pending_hyperlink_open(), None);
+    }
+    shell.inject_batch(
+        &batch(vec![
+            down.clone(),
+            click.clone(),
+            InjectEvent::PointerMove { x: x + 40., y },
+            up.clone(),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    assert!(shell.terminal_copy_selection().is_some());
+    shell.inject_batch(&batch(vec![down.clone(), click.clone()]), &clock)?;
+    shell.on_window_blur();
+    shell.on_window_focus();
+    shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    shell.inject_batch(&batch(vec![down.clone(), click.clone()]), &clock)?;
+    let orig = shell.left_rail().active_session_id().to_owned();
+    assert_ne!(shell.cycle_session(1).as_deref(), Some(orig.as_str()));
+    assert_eq!(shell.cycle_session(-1).as_deref(), Some(orig.as_str()));
+    shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+    shell.inject_batch(
+        &batch(vec![down.clone(), click.clone(), up.clone()]),
+        &clock,
+    )?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    assert!(!drain_pty_nonblocking(&mut peer)?.is_empty());
+    shell.set_cmd_held(true);
+    shell.inject_batch(&batch(vec![down, click, up]), &clock)?;
+    assert_eq!(
+        shell.take_pending_hyperlink_open().as_deref(),
+        Some("https://example.org/docs")
+    );
+    assert!(drain_pty_nonblocking(&mut peer)?.is_empty());
+    Ok(())
+}
