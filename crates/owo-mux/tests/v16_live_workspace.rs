@@ -6220,6 +6220,13 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
 
     // 2. End-to-end dispatch over real owod HubServer to a mock `buddy` service peer.
     let tmp = make_temp_dir("owo-212-rpcs")?;
+    // Base builds have no embedded buddies. Install the picker target in this test's home.
+    let neko = tmp.join("buddy/global/buddies/neko");
+    fs::create_dir_all(&neko)?;
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/buddies/neko");
+    for file in ["buddy.json", "sheet.png"] {
+        fs::copy(source.join(file), neko.join(file))?;
+    }
     let sock_path = tmp.join("owod.sock");
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
@@ -6362,13 +6369,16 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
         "mock buddy peer must register"
     );
 
-    let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        true,
-        Some(tmp.clone()),
-    )?));
+    let rt = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
         let mut fun_cfg = Map::new();
