@@ -5696,3 +5696,729 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_readiness(
+) -> TestResult {
+    use owo_ctl::Clock;
+    use owo_mux::atlas_cache::BuddyPose;
+    use owo_mux::left_rail::AMBIENT_QUIP_TTL_MS;
+
+    let clock = ManualClock::new(10_000);
+    let mut rt = MuxRuntime::new_live(
+        clock.clone(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        None,
+    )?;
+    let mut fun_cfg = Map::new();
+    fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
+    let _ = rt.apply_config_map(&fun_cfg)?;
+
+    // 1. Full buddy.ambient delta with quip, marker, animation, stats, and Metal local_llm readiness.
+    let ambient_metal = serde_json::json!({
+        "pack_rev": 3,
+        "display_mode": "fun",
+        "display_biome": "ancient-temple",
+        "buddy_enabled": true,
+        "active_buddy_id": "cat",
+        "pose": "excited",
+        "animation": "celebrate",
+        "marker": "sparkle",
+        "quip": "metal llm online!",
+        "brain": "local_llm",
+        "stats": { "happiness": 92, "energy": 84, "focus_xp": 42 },
+        "sleeping": false,
+        "model_loaded": true,
+        "inference_device": "metal",
+        "fallback_reason": null
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+
+    assert_eq!(rt.shell().left_rail().habitat().helper_buddy_id(), "cat");
+    assert_eq!(rt.shell().left_rail().habitat().thought, "metal llm online!");
+    assert_eq!(rt.shell().helper_bubble_text(), "metal llm online!");
+    let proj = rt.shell().left_rail().habitat().ambient();
+    assert_eq!(proj.marker.as_deref(), Some("sparkle"));
+    assert_eq!(proj.animation.as_deref(), Some("celebrate"));
+    assert!(!proj.sleeping);
+    assert_eq!(proj.model_loaded, Some(true));
+    assert_eq!(proj.inference_device.as_deref(), Some("metal"));
+    let stats = proj.stats.ok_or("missing projected ambient stats")?;
+    assert_eq!(stats.happiness, 92);
+    assert_eq!(stats.energy, 84);
+    assert_eq!(stats.focus_xp, 42);
+
+    // 2. Repeating identical quip half-way through TTL must NOT spam or extend TTL.
+    let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2));
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2 + 100));
+    let _ = rt.shell_mut().tick_animations(clock.now_ms());
+    assert_ne!(
+        rt.shell().left_rail().habitat().thought,
+        "metal llm online!",
+        "habitat ambient quip must expire cleanly after TTL without spam extension"
+    );
+    assert_eq!(
+        rt.shell().helper_bubble_text(),
+        "ready when you are!",
+        "helper hallway bubble must revert cleanly after ambient quip TTL"
+    );
+
+    // 3. Sleeping + marker projects Snoozing pose and suppresses autonomous roaming.
+    let ambient_sleep = serde_json::json!({
+        "pack_rev": 3,
+        "buddy_enabled": true,
+        "active_buddy_id": "cat",
+        "pose": "snoozing",
+        "animation": "snoozing",
+        "marker": "zzz",
+        "quip": "zzz...",
+        "brain": "local_llm",
+        "stats": { "happiness": 94, "energy": 99, "focus_xp": 42 },
+        "sleeping": true,
+        "model_loaded": false,
+        "inference_device": "cpu",
+        "fallback_reason": "model_missing"
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_sleep.as_object());
+    let (pose, _) = rt
+        .shell()
+        .left_rail()
+        .habitat_buddy_pose_and_col(clock.now_ms(), 1, false);
+    assert_eq!(pose, BuddyPose::Snoozing);
+    assert_eq!(rt.shell().left_rail().habitat().thought, "zzz...");
+
+    // Scene renders habitat bubble, sleeping/marker badge, and compact live stats readout.
+    let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.id == "habitat_bubble_text" && t.text == "zzz..."),
+        "habitat_bubble_text must display live buddy.ambient quip"
+    );
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.id == "habitat_ambient_badge_txt" && t.text.contains("ZZZ")),
+        "habitat must render live sleeping/marker badge"
+    );
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.id == "habitat_ambient_stats_txt" && t.text.contains("94") && t.text.contains("99")),
+        "habitat must render compact live stats readout"
+    );
+
+    // 4. Buddy Picker & Settings render live brain readiness: LOCAL_LLM · FALLBACK, LOCAL_LLM · METAL, CODE · 0 MB, OFF.
+    let open_picker = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("habitat_buddy".into()),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&open_picker)?;
+    assert!(rt.shell().buddy_picker_open());
+
+    let (picker_fallback, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        picker_fallback
+            .texts
+            .iter()
+            .any(|t| t.id == "buddy_brain_val" && t.text == "LOCAL_LLM · FALLBACK"),
+        "Buddy Picker must show LOCAL_LLM · FALLBACK when fallback_reason/model_loaded=false"
+    );
+    assert!(
+        picker_fallback
+            .texts
+            .iter()
+            .any(|t| t.id == "buddy_stats_txt" && t.text.contains("94") && t.text.contains("42")),
+        "Buddy Picker must show live Tamagotchi stats"
+    );
+
+    // Switch back to Metal-loaded local_llm -> LOCAL_LLM · METAL.
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    let (picker_metal, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        picker_metal
+            .texts
+            .iter()
+            .any(|t| t.id == "buddy_brain_val" && t.text == "LOCAL_LLM · METAL"),
+        "Buddy Picker must show LOCAL_LLM · METAL when model_loaded=true on metal"
+    );
+
+    // Switch to code -> CODE · 0 MB, and off -> OFF (never falsely claiming EXITED).
+    let ambient_code = serde_json::json!({
+        "pack_rev": 3,
+        "buddy_enabled": true,
+        "active_buddy_id": "cat",
+        "brain": "code",
+        "model_loaded": false
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_code.as_object());
+    let (picker_code, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        picker_code
+            .texts
+            .iter()
+            .any(|t| t.id == "buddy_brain_val" && t.text == "CODE · 0 MB"),
+        "Buddy Picker must show CODE · 0 MB"
+    );
+
+    let ambient_off = serde_json::json!({
+        "pack_rev": 3,
+        "buddy_enabled": true,
+        "active_buddy_id": "cat",
+        "brain": "off"
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_off.as_object());
+    let (picker_off, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        picker_off
+            .texts
+            .iter()
+            .any(|t| t.id == "buddy_brain_val" && t.text == "OFF"),
+        "Buddy Picker must show OFF (not OFF · EXITED)"
+    );
+
+    // Settings renders live brain readiness badge and description must NOT falsely claim `off` exits `owo-buddyd`.
+    let brain_entry = rt
+        .shell()
+        .settings()
+        .entries()
+        .iter()
+        .find(|e| e.key == "buddy.brain")
+        .ok_or("missing buddy.brain setting")?;
+    assert!(
+        !brain_entry
+            .description
+            .to_ascii_lowercase()
+            .contains("exits owo-buddyd"),
+        "buddy.brain description must not falsely claim off exits owo-buddyd"
+    );
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    rt.shell_mut().settings_mut().is_open = true;
+    rt.shell_mut().settings_mut().set_search_query("buddy.brain");
+    let (settings_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        settings_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "settings_buddy_brain_status_txt" && t.text == "LOCAL_LLM · METAL"),
+        "Settings buddy.brain card must render live LOCAL_LLM · METAL badge"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use owo_ctl::{
+        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, UptimeClock,
+        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+        PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    let tmp = make_temp_dir("owo-212-brain")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+
+    let mut server =
+        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+    let mut inspector = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(3),
+        &PeerAuthPolicy::default(),
+    )?;
+    let _ = inspector.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id().max(1),
+            instance_id: "owo-212-inspector".into(),
+        },
+        capabilities: vec!["config.get".into(), "config.set".into()],
+        features: vec![FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
+
+    let rt1 = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        let mut fun_cfg = Map::new();
+        fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
+        let _ = guard.apply_config_map(&fun_cfg)?;
+        assert_eq!(guard.persisted_display_state().buddy_brain, "code");
+    }
+
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let loop1 = {
+        let rt_ref = Arc::clone(&rt1);
+        let stop_ref = Arc::clone(&stop1);
+        let sock = sock_path.clone();
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
+    };
+
+    // Wait briefly for initial config baseline arming, then cycle brain from Buddy Picker.
+    thread::sleep(Duration::from_millis(120));
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        let open_and_cycle = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("habitat_buddy".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_brain_val_pill".into()),
+                },
+            ],
+            extra: Map::new(),
+        };
+        let _ = guard.inject(&open_and_cycle)?;
+        assert_eq!(
+            guard.persisted_display_state().buddy_brain,
+            "local_llm",
+            "clicking buddy_brain_val_pill in Buddy Picker must cycle code -> local_llm"
+        );
+    }
+
+    // Poll owod config.get until buddy.brain == "local_llm" is persisted.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut persisted_brain = None;
+    while Instant::now() < deadline {
+        let res = inspector.call("config.get", Map::new())?;
+        persisted_brain = res
+            .get("config")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("buddy.brain"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if persisted_brain.as_deref() == Some("local_llm") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        persisted_brain.as_deref(),
+        Some("local_llm"),
+        "buddy.brain change must be persisted to owod via config.set"
+    );
+
+    stop1.store(true, Ordering::SeqCst);
+    let _ = loop1.join();
+
+    // Restart a fresh MuxRuntime and prove it restores buddy.brain == "local_llm" on startup.
+    let rt2 = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let loop2 = {
+        let rt_ref = Arc::clone(&rt2);
+        let stop_ref = Arc::clone(&stop2);
+        let sock = sock_path.clone();
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
+    };
+
+    let restore_deadline = Instant::now() + Duration::from_secs(3);
+    let mut restored = String::new();
+    while Instant::now() < restore_deadline {
+        if let Ok(guard) = rt2.lock() {
+            restored = guard.persisted_display_state().buddy_brain;
+            if restored == "local_llm" {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        restored, "local_llm",
+        "restarted owo-mux must restore persisted buddy.brain from owod on startup"
+    );
+
+    stop2.store(true, Ordering::SeqCst);
+    let _ = loop2.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> TestResult {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use owo_ctl::{
+        read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
+        CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
+        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+        PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
+    use owo_mux::shell::BuddyShellAction;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    // 1. Unit-verify exact RPC encodings matching crates/owo-buddyd/src/service.rs.
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Select {
+        buddy_id: "crab".into(),
+    });
+    assert_eq!(act, "select");
+    assert_eq!(args.get("buddy_id").and_then(Value::as_str), Some("crab"));
+
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Equip {
+        buddy_id: "crab".into(),
+        slot: "hat".into(),
+        gear_id: Some("crown".into()),
+    });
+    assert_eq!(act, "equip");
+    assert_eq!(args.get("buddy_id").and_then(Value::as_str), Some("crab"));
+    assert_eq!(args.get("slot").and_then(Value::as_str), Some("hat"));
+    assert_eq!(args.get("gear_id").and_then(Value::as_str), Some("crown"));
+
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Equip {
+        buddy_id: "crab".into(),
+        slot: "hat".into(),
+        gear_id: None,
+    });
+    assert_eq!(act, "equip");
+    assert_eq!(args.get("gear_id"), Some(&Value::Null));
+
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Care {
+        action: "pet".into(),
+    });
+    assert_eq!(act, "care");
+    assert_eq!(args.get("action").and_then(Value::as_str), Some("pet"));
+
+    let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Animate {
+        animation: "celebrate".into(),
+    });
+    assert_eq!(act, "animate");
+    assert_eq!(
+        args.get("animation").and_then(Value::as_str),
+        Some("celebrate")
+    );
+
+    // 2. End-to-end dispatch over real owod HubServer to a mock `buddy` service peer.
+    let tmp = make_temp_dir("owo-212-rpcs")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let mut server =
+        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+    let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let buddy_stop = Arc::new(AtomicBool::new(false));
+    let buddy_ready = Arc::new(AtomicBool::new(false));
+    let buddy_handle = {
+        let sock = sock_path.clone();
+        let calls = Arc::clone(&recorded_calls);
+        let stop = Arc::clone(&buddy_stop);
+        let ready = Arc::clone(&buddy_ready);
+        thread::spawn(move || -> Result<(), String> {
+            let mut client =
+                CtlClient::connect(&sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            let hello = HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
+                spec_version: None,
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Product,
+                client: ClientIdentity {
+                    instance_id: "mock-buddyd-212".into(),
+                    version: "2.0.0".into(),
+                    pid: std::process::id(),
+                    service_id: Some("buddy".into()),
+                },
+                capabilities: vec!["state".into()],
+                features: vec![FEATURE_SCM_RIGHTS.into()],
+                required_features: Vec::new(),
+            };
+            let _ = client.handshake(&hello).map_err(|e| e.to_string())?;
+            let mut empty_obj = Map::new();
+            empty_obj.insert("type".into(), Value::String("object".into()));
+            let mk_cmd = |name: &str| CommandSpec {
+                name: format!("buddy.{name}"),
+                description: name.into(),
+                input_schema: empty_obj.clone(),
+                output_schema: empty_obj.clone(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: Some(Reversibility::Reversible),
+                extra: Map::new(),
+            };
+            let reg = RegisterParams {
+                service_id: "buddy".into(),
+                version: "2.0.0".into(),
+                pid: std::process::id(),
+                host_id: None,
+                capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                abilities: AbilityManifest {
+                    commands: vec![
+                        mk_cmd("select"),
+                        mk_cmd("equip"),
+                        mk_cmd("care"),
+                        mk_cmd("animate"),
+                        mk_cmd("prop_event"),
+                    ],
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            };
+            let reg_map = match serde_json::to_value(&reg).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("serialize register failed".into()),
+            };
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::SeqCst);
+
+            let mut stream = client.into_inner();
+            let raw_fd = stream.as_raw_fd();
+            while !stop.load(Ordering::Relaxed) {
+                match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(25)) {
+                    Ok(r) if r.readable || r.hangup => {}
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let env = match read_frame(&mut stream, MAX_FRAME_BYTES) {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Notify { method, .. } if method == "stream.open" => {
+                        let mut tag = [0u8; 4];
+                        let _ = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Shm);
+                    }
+                    Envelope::Req { id, method, params } => {
+                        let action = if method == "service.call" {
+                            params
+                                .get("action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned()
+                        } else {
+                            method.clone()
+                        };
+                        let args_val = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(params.clone()));
+                        if let Ok(mut g) = calls.lock() {
+                            g.push((action, args_val));
+                        }
+                        let mut result = Map::new();
+                        result.insert("ok".into(), Value::Bool(true));
+                        let _ = write_frame(
+                            &mut stream,
+                            &Envelope::ResOk { id, result },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !buddy_ready.load(Ordering::SeqCst) && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        buddy_ready.load(Ordering::SeqCst),
+        "mock buddy peer must register"
+    );
+
+    let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.clone()),
+    )?));
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let mut fun_cfg = Map::new();
+        fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
+        let _ = guard.apply_config_map(&fun_cfg)?;
+    }
+
+    let stop_mux = Arc::new(AtomicBool::new(false));
+    let mux_handle = {
+        let rt_ref = Arc::clone(&rt);
+        let stop_ref = Arc::clone(&stop_mux);
+        let sock = sock_path.clone();
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
+    };
+
+    thread::sleep(Duration::from_millis(100));
+
+    // Trigger real UI actions: Buddy Picker select + equip hat + care feed + celebrate anim,
+    // plus habitat_bubble pet trigger.
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let interactions = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("habitat_bubble".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("habitat_buddy".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_opt_neko".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_tab_hat".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_hat_crown".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_care_feed".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("buddy_anim_celebrate".into()),
+                },
+            ],
+            extra: Map::new(),
+        };
+        let _ = guard.inject(&interactions)?;
+    }
+
+    let rpc_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < rpc_deadline {
+        let count = recorded_calls.lock().map_err(|_| "calls lock")?.len();
+        if count >= 5 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let calls = recorded_calls.lock().map_err(|_| "calls lock")?.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("pet")),
+        "clicking non-alert habitat_bubble must dispatch buddy.care pet"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(a, args)| a == "select" && args.get("buddy_id").and_then(Value::as_str) == Some("neko")),
+        "selecting buddy in Buddy Picker must dispatch buddy.select"
+    );
+    assert!(
+        calls.iter().any(|(a, args)| a == "equip"
+            && args.get("slot").and_then(Value::as_str) == Some("hat")
+            && args.get("gear_id").and_then(Value::as_str) == Some("crown")),
+        "equipping hat in Buddy Picker must dispatch buddy.equip"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("feed")),
+        "clicking buddy_care_feed must dispatch buddy.care feed"
+    );
+    assert!(
+        calls.iter().any(|(a, args)| a == "animate"
+            && args.get("animation").and_then(Value::as_str) == Some("celebrate")),
+        "clicking buddy_anim_celebrate must dispatch buddy.animate"
+    );
+
+    stop_mux.store(true, Ordering::SeqCst);
+    buddy_stop.store(true, Ordering::SeqCst);
+    let _ = mux_handle.join();
+    let _ = buddy_handle.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

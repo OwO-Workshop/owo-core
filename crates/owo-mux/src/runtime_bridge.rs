@@ -1189,6 +1189,7 @@ pub struct PersistedDisplayState {
     pub mux_buddy_gear: bool,
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
+    pub buddy_brain: String,
 }
 
 const CONFIG_WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -1899,6 +1900,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             mux_buddy_gear: self.shell.mux_buddy_gear(),
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
+            buddy_brain: self.shell.buddy_brain().to_owned(),
         }
     }
 
@@ -3634,8 +3636,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Applies `config_kv` keys (`display.mode`, `display.palette`, `display.biome`,
     /// `display.audio`, `display.reduce_motion`/`accessibility.reduce_motion`, `mux.skin`,
-    /// `mux.workspace`, `mux.buddy_gear`, `buddy.roaming`, `buddy.enabled`) and hydrates all
-    /// ingested/unknown keys into `SettingsViewState`.
+    /// `mux.workspace`, `mux.buddy_gear`, `buddy.roaming`, `buddy.enabled`, `buddy.brain`)
+    /// and hydrates all ingested/unknown keys into `SettingsViewState`.
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
@@ -3756,6 +3758,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_value("buddy.roaming", Value::Bool(roaming), now);
         }
 
+        if let Some(brain) = cfg.get("buddy.brain").and_then(Value::as_str) {
+            let _ = self.shell.set_buddy_brain(brain, now);
+        }
+
         if let Some(ws_val) = cfg.get("mux.workspace") {
             if let Ok(ws) = serde_json::from_value::<PersistedMuxWorkspace>(ws_val.clone()) {
                 self.shell.apply_persisted_workspace(ws);
@@ -3820,6 +3826,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             if key == "buddy.ambient" {
                 if let Some(obj) = payload {
+                    let now_ms = self.clock.now_ms();
                     if let Some(enabled) = obj.get("buddy_enabled").and_then(Value::as_bool) {
                         self.set_buddy_enabled(enabled);
                     }
@@ -3831,11 +3838,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
                     }
-                    if let Some(prop_states) = obj.get("prop_states").and_then(Value::as_array) {
-                        self.shell
-                            .left_rail_mut()
-                            .apply_ambient_prop_states(prop_states);
-                    }
+                    self.shell.apply_buddy_ambient(obj, now_ms);
                 }
             } else if key == "buddy.pack_index" {
                 if let Some(rev) = payload
@@ -4327,7 +4330,7 @@ enum PendingMuxReq {
     AuthLogin,
     AuthLogout,
     AuthProbe,
-    BuddyPropEvent,
+    BuddyAction,
     SpeakDictationList,
     PtySessionList,
     PtyBoxStatus,
@@ -4503,6 +4506,12 @@ fn diff_persisted_entries(
             out.push((
                 "buddy.enabled".to_owned(),
                 Value::Bool(cur_display.buddy_enabled),
+            ));
+        }
+        if cur_display.buddy_brain != prev.buddy_brain {
+            out.push((
+                "buddy.brain".to_owned(),
+                Value::String(cur_display.buddy_brain.clone()),
             ));
         }
     }
@@ -5085,6 +5094,31 @@ pub fn encode_buddy_shell_action(action: &BuddyShellAction) -> (&'static str, Ma
             args.insert("event".into(), Value::String(event.clone()));
             ("prop_event", args)
         }
+        BuddyShellAction::Select { buddy_id } => {
+            args.insert("buddy_id".into(), Value::String(buddy_id.clone()));
+            ("select", args)
+        }
+        BuddyShellAction::Equip {
+            buddy_id,
+            slot,
+            gear_id,
+        } => {
+            args.insert("buddy_id".into(), Value::String(buddy_id.clone()));
+            args.insert("slot".into(), Value::String(slot.clone()));
+            args.insert(
+                "gear_id".into(),
+                gear_id.as_ref().map_or(Value::Null, |g| Value::String(g.clone())),
+            );
+            ("equip", args)
+        }
+        BuddyShellAction::Care { action } => {
+            args.insert("action".into(), Value::String(action.clone()));
+            ("care", args)
+        }
+        BuddyShellAction::Animate { animation } => {
+            args.insert("animation".into(), Value::String(animation.clone()));
+            ("animate", args)
+        }
     }
 }
 
@@ -5107,7 +5141,7 @@ fn request_buddy_shell_action<W: io::Write>(
         max_frame_bytes,
         "service.call",
         params,
-        PendingMuxReq::BuddyPropEvent,
+        PendingMuxReq::BuddyAction,
     )
 }
 
@@ -6636,13 +6670,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             last_auth_at = Some(Instant::now());
                         }
                     }
-                    PendingMuxReq::BuddyPropEvent => {
-                        if let Some(snap) = result.get("snapshot") {
-                            if let Ok(mut guard) = runtime.lock() {
+                    PendingMuxReq::BuddyAction => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            if let Some(snap) = result.get("snapshot") {
                                 guard
                                     .shell_mut()
                                     .left_rail_mut()
                                     .apply_ambient_prop_states(std::slice::from_ref(snap));
+                            }
+                            if let Some(stats) = result.get("stats") {
+                                guard
+                                    .shell_mut()
+                                    .left_rail_mut()
+                                    .apply_ambient_stats_value(stats);
                             }
                         }
                     }
@@ -6844,7 +6884,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             last_auth_at = Some(Instant::now());
                         }
                     }
-                    PendingMuxReq::BuddyPropEvent => {}
+                    PendingMuxReq::BuddyAction => {}
                     PendingMuxReq::SpeakDictationList => {
                         speak_pending = false;
                     }
@@ -7243,6 +7283,7 @@ mod tests {
             mux_buddy_gear: true,
             buddy_roaming: true,
             buddy_enabled: true,
+            buddy_brain: "code".into(),
         };
         let t0 = Instant::now();
         sync.arm_display_baseline(base_display.clone());
@@ -7314,6 +7355,7 @@ mod tests {
             mux_buddy_gear: true,
             buddy_roaming: true,
             buddy_enabled: true,
+            buddy_brain: "code".into(),
         };
 
         // 1. Empty startup config seeds mode, palette, and biome.
@@ -7374,6 +7416,7 @@ mod tests {
             mux_buddy_gear: true,
             buddy_roaming: true,
             buddy_enabled: true,
+            buddy_brain: "code".into(),
         };
         sync_override.arm_display_baseline_and_seed(
             restored_with_fun,
@@ -7398,6 +7441,7 @@ mod tests {
             mux_buddy_gear: true,
             buddy_roaming: true,
             buddy_enabled: true,
+            buddy_brain: "code".into(),
         };
         sync_no_buddy.arm_display_baseline_and_seed(
             boring_fallback,
@@ -7419,6 +7463,7 @@ mod tests {
             mux_buddy_gear: true,
             buddy_roaming: true,
             buddy_enabled: true,
+            buddy_brain: "code".into(),
         };
         sync_partial.arm_display_baseline_and_seed(
             partial_display,

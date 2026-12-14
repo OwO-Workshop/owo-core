@@ -68,6 +68,32 @@ pub const HABITAT_WALK_SPEED_PX_PER_TICK: f64 = 3.5;
 /// Canonical habitat simulation cadence in milliseconds (`prototype-16.html:10689`).
 pub const HABITAT_TICK_MS: u64 = 120;
 
+/// Display TTL for live `owo-buddyd` ambient quips in habitat and Helper hallway bubbles.
+pub const AMBIENT_QUIP_TTL_MS: u64 = 6_000;
+
+/// Live Tamagotchi stats projected from `owo-buddyd` `buddy.ambient.stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuddyAmbientStats {
+    pub happiness: u8,
+    pub energy: u8,
+    pub focus_xp: u64,
+}
+
+/// Live `owo-buddyd` `buddy.ambient` state projected into [`HabitatState`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuddyAmbientProjection {
+    pub pose: Option<String>,
+    pub animation: Option<String>,
+    pub marker: Option<String>,
+    pub quip: Option<String>,
+    pub brain: Option<String>,
+    pub stats: Option<BuddyAmbientStats>,
+    pub sleeping: bool,
+    pub model_loaded: Option<bool>,
+    pub inference_device: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
 /// Canonical session workload kind mapped to Boring `3`-char monograms (`CLA`/`SHE`/`COD`/`AGY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +198,9 @@ pub struct HabitatState {
     pub next_wander_ms: u64,
     pub left_prop: HabitatPropFsmView,
     pub right_prop: HabitatPropFsmView,
+    ambient: BuddyAmbientProjection,
+    ambient_quip_until_ms: Option<u64>,
+    last_ambient_quip: Option<String>,
     biome_id: String,
     step_phase: u8,
     react_ticks: u8,
@@ -198,6 +227,9 @@ impl Default for HabitatState {
             next_wander_ms: 1_800,
             left_prop: HabitatPropFsmView::default(),
             right_prop: HabitatPropFsmView::default(),
+            ambient: BuddyAmbientProjection::default(),
+            ambient_quip_until_ms: None,
+            last_ambient_quip: None,
             biome_id: "ancient-temple".to_owned(),
             step_phase: 0,
             react_ticks: 0,
@@ -213,6 +245,17 @@ impl HabitatState {
     #[must_use]
     pub fn is_moving(&self) -> bool {
         (self.x - self.target_x).abs() > 0.5 || self.hop_y.abs() > 0.1 || self.react_ticks > 0
+    }
+
+    /// Returns the latest live `owo-buddyd` `buddy.ambient` projection.
+    #[must_use]
+    pub const fn ambient(&self) -> &BuddyAmbientProjection {
+        &self.ambient
+    }
+
+    /// Mutable access to the live `buddy.ambient` projection.
+    pub fn ambient_mut(&mut self) -> &mut BuddyAmbientProjection {
+        &mut self.ambient
     }
     /// Returns the slug of the currently active helper buddy (runtime override or canonical).
     #[must_use]
@@ -1491,7 +1534,27 @@ impl LeftRailState {
                 .sessions
                 .iter()
                 .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
-        let pose = if is_alert || self.habitat.react_ticks > 0 {
+        let pose = if is_alert {
+            BuddyPose::Waving
+        } else if self.habitat.ambient.sleeping
+            || self.habitat.ambient.animation.as_deref() == Some("snoozing")
+            || self.habitat.ambient.pose.as_deref() == Some("snoozing")
+        {
+            BuddyPose::Snoozing
+        } else if self.habitat.ambient.animation.as_deref() == Some("alarmed")
+            || self.habitat.ambient.pose.as_deref() == Some("alarmed")
+        {
+            BuddyPose::Alarmed
+        } else if self.habitat.react_ticks > 0
+            || matches!(
+                self.habitat.ambient.animation.as_deref(),
+                Some("waving" | "celebrate")
+            )
+            || matches!(
+                self.habitat.ambient.pose.as_deref(),
+                Some("happy" | "excited" | "reacting")
+            )
+        {
             BuddyPose::Waving
         } else {
             BuddyPose::Typing
@@ -1543,6 +1606,22 @@ impl LeftRailState {
             self.habitat.is_alert = false;
             self.habitat.alert_session_id = None;
             self.habitat.thought = "all agents clear!".to_owned();
+        }
+
+        if let Some(until_ms) = self.habitat.ambient_quip_until_ms {
+            if now_ms >= until_ms {
+                self.habitat.ambient_quip_until_ms = None;
+                if !self.habitat.is_alert
+                    && self.habitat.last_ambient_quip.as_deref()
+                        == Some(self.habitat.thought.as_str())
+                {
+                    self.habitat.thought = if self.habitat.ambient.sleeping {
+                        "zzz...".to_owned()
+                    } else {
+                        HabitatState::biome_thought(&self.habitat.biome_id).to_owned()
+                    };
+                }
+            }
         }
 
         if reduce_motion {
@@ -1612,7 +1691,7 @@ impl LeftRailState {
             } else {
                 self.habitat.x = clamped_target;
                 self.habitat.hop_y = 0.0;
-                if roaming && now_ms >= self.habitat.next_wander_ms {
+                if roaming && !self.habitat.ambient.sleeping && now_ms >= self.habitat.next_wander_ms {
                     const WAYPOINTS: [f64; 5] = [34.0, 194.0, 110.0, 64.0, 162.0];
                     let mut chosen =
                         WAYPOINTS[(self.habitat.wander_seq as usize) % WAYPOINTS.len()];
@@ -1624,7 +1703,11 @@ impl LeftRailState {
                     self.habitat.target_x = chosen;
                     self.habitat.facing_right = chosen >= self.habitat.x;
                     self.habitat.next_wander_ms = now_ms.saturating_add(2_400);
-                    if !self.habitat.is_alert {
+                    let quip_active = self
+                        .habitat
+                        .ambient_quip_until_ms
+                        .is_some_and(|u| now_ms < u);
+                    if !self.habitat.is_alert && !quip_active {
                         self.habitat.thought =
                             HabitatState::biome_thought(&self.habitat.biome_id).to_owned();
                     }
@@ -1741,6 +1824,142 @@ impl LeftRailState {
                 .unwrap_or(0);
             self.apply_prop_state_snapshot(prop_id, state, animation, quip, transitions);
         }
+    }
+
+    /// Parses a `stats` object (`{ happiness, energy, focus_xp }`) into [`HabitatState::ambient`].
+    pub fn apply_ambient_stats_value(&mut self, val: &serde_json::Value) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        let happiness = obj
+            .get("happiness")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.min(100) as u8);
+        let energy = obj
+            .get("energy")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.min(100) as u8);
+        let focus_xp = obj.get("focus_xp").and_then(serde_json::Value::as_u64);
+        if let (Some(h), Some(e), Some(xp)) = (happiness, energy, focus_xp) {
+            self.habitat.ambient.stats = Some(BuddyAmbientStats {
+                happiness: h,
+                energy: e,
+                focus_xp: xp,
+            });
+        }
+    }
+
+    /// Projects a full `owo-buddyd` `buddy.ambient` payload into [`HabitatState`].
+    ///
+    /// Returns `Some(new_quip)` ONLY when a non-empty `quip` changed from the previously projected
+    /// value so callers can surface fresh quips without resetting TTLs on unchanged polls.
+    pub fn apply_buddy_ambient(
+        &mut self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        now_ms: u64,
+    ) -> Option<String> {
+        if let Some(bid) = obj
+            .get("active_buddy_id")
+            .or_else(|| obj.get("buddy_id"))
+            .or_else(|| obj.get("active_buddy"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.habitat.set_helper_buddy_id(bid);
+        }
+
+        if let Some(pose) = obj
+            .get("pose")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.habitat.ambient.pose = Some(pose.to_owned());
+        }
+        if let Some(anim) = obj
+            .get("animation")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.habitat.ambient.animation = Some(anim.to_owned());
+        }
+        if obj.contains_key("marker") {
+            self.habitat.ambient.marker = obj
+                .get("marker")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(brain) = obj
+            .get("brain")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "code" | "local_llm" | "off"))
+        {
+            self.habitat.ambient.brain = Some(brain.to_owned());
+        }
+        if let Some(stats_val) = obj.get("stats") {
+            self.apply_ambient_stats_value(stats_val);
+        }
+        if let Some(sleeping) = obj.get("sleeping").and_then(serde_json::Value::as_bool) {
+            self.habitat.ambient.sleeping = sleeping;
+        }
+        if obj.contains_key("model_loaded") {
+            self.habitat.ambient.model_loaded = obj
+                .get("model_loaded")
+                .and_then(serde_json::Value::as_bool);
+        }
+        if obj.contains_key("inference_device") {
+            self.habitat.ambient.inference_device = obj
+                .get("inference_device")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if obj.contains_key("fallback_reason") {
+            self.habitat.ambient.fallback_reason = obj
+                .get("fallback_reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(prop_states) = obj.get("prop_states").and_then(serde_json::Value::as_array) {
+            self.apply_ambient_prop_states(prop_states);
+        }
+
+        let mut fresh_quip = None;
+        if obj.contains_key("quip") {
+            let next_quip = obj
+                .get("quip")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if next_quip != self.habitat.last_ambient_quip {
+                self.habitat.last_ambient_quip.clone_from(&next_quip);
+                self.habitat.ambient.quip.clone_from(&next_quip);
+                if let Some(q) = next_quip {
+                    self.habitat.ambient_quip_until_ms =
+                        Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+                    if !self.habitat.is_alert {
+                        self.habitat.thought.clone_from(&q);
+                        if !self.habitat.ambient.sleeping {
+                            self.habitat.react_ticks = 4;
+                            self.habitat.react_accum_ms = 0;
+                        }
+                    }
+                    fresh_quip = Some(q);
+                } else {
+                    self.habitat.ambient_quip_until_ms = None;
+                }
+            }
+        }
+        fresh_quip
     }
 
     /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`] with a biome-aware reaction thought.
@@ -3995,8 +4214,17 @@ impl LeftRailState {
             self.habitat_buddy_pose_and_col(opts.now_ms, scene.anim_seed, opts.reduce_motion);
         let badge = if is_alert {
             BuddyBadge::AlertBang
+        } else if self.habitat.ambient.sleeping {
+            BuddyBadge::SleepZz
         } else {
-            BuddyBadge::None
+            match self.habitat.ambient.marker.as_deref() {
+                Some("zzz") => BuddyBadge::SleepZz,
+                Some("alert" | "warn") => BuddyBadge::AlertBang,
+                Some("error" | "question") => BuddyBadge::AlarmQuestion,
+                Some("thinking") => BuddyBadge::ThinkingDots,
+                Some("ok" | "check" | "green") => BuddyBadge::OkCheck,
+                _ => BuddyBadge::None,
+            }
         };
         let effective_hat = self
             .habitat
@@ -4102,6 +4330,93 @@ impl LeftRailState {
             bubble_w,
             bubble_h,
         );
+
+        let marker_lbl = if self.habitat.ambient.sleeping {
+            Some("ZZZ".to_owned())
+        } else {
+            self.habitat
+                .ambient
+                .marker
+                .as_deref()
+                .map(|m| m.to_ascii_uppercase())
+        };
+        if let Some(lbl) = marker_lbl {
+            let bw = ((lbl.len() as f64) * 5.2 + 10.0).clamp(26.0, 74.0);
+            let bx = inner_stage.x + 4.0;
+            let by = inner_stage.bottom() - 13.0;
+            scene.push_quad(
+                SceneQuad::new(
+                    "habitat_ambient_badge",
+                    "decoration",
+                    bx,
+                    by,
+                    bw,
+                    12.0,
+                    ColorRgba::rgba(11, 13, 18, 200),
+                )
+                .with_border(
+                    if self.habitat.ambient.sleeping {
+                        t.idle
+                    } else {
+                        t.accent
+                    },
+                    1.0,
+                )
+                .with_z_layer(Z_PANEL),
+            );
+            push_text(
+                scene,
+                "habitat_ambient_badge_txt",
+                bx + 2.0,
+                by + 1.0,
+                (bw - 4.0).max(8.0),
+                10.0,
+                lbl,
+                7.5,
+                true,
+                if self.habitat.ambient.sleeping {
+                    t.muted
+                } else {
+                    t.accent
+                },
+                TextAlign::Center,
+            );
+        }
+
+        if let Some(stats) = self.habitat.ambient.stats {
+            let stats_lbl = format!("H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp);
+            let sw_pill = ((stats_lbl.len() as f64) * 4.8 + 8.0)
+                .clamp(56.0, 128.0)
+                .min((inner_stage.width * 0.55).max(40.0));
+            let sx_pill = inner_stage.right() - sw_pill - 4.0;
+            let sy_pill = inner_stage.bottom() - 13.0;
+            scene.push_quad(
+                SceneQuad::new(
+                    "habitat_ambient_stats",
+                    "decoration",
+                    sx_pill,
+                    sy_pill,
+                    sw_pill,
+                    12.0,
+                    ColorRgba::rgba(11, 13, 18, 196),
+                )
+                .with_border(t.border, 1.0)
+                .with_z_layer(Z_PANEL),
+            );
+            push_text(
+                scene,
+                "habitat_ambient_stats_txt",
+                sx_pill + 2.0,
+                sy_pill + 1.0,
+                (sw_pill - 4.0).max(8.0),
+                10.0,
+                stats_lbl,
+                7.5,
+                false,
+                t.muted,
+                TextAlign::Center,
+            );
+        }
     }
 
     fn append_v16_workspace_status_strip(
