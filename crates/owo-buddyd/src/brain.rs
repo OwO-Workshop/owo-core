@@ -317,6 +317,94 @@ impl CodeBrain {
                     happiness_delta: 0,
                 })
             }
+            "mux.prompt_submitted" => {
+                let quip = quips
+                    .and_then(|q| pick_sanitized_quip(&q.work, seed))
+                    .or_else(|| Some("on it! let's cook!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "thinking".to_owned(),
+                    animation: "typing".to_owned(),
+                    marker: Some("...".to_owned()),
+                    quip,
+                    audio_cue: None,
+                    xp_delta: 2,
+                    happiness_delta: 1,
+                })
+            }
+            "mux.output_ok" | "pty.command_ok" | "mux.ticket_done" => {
+                let default_quip = if event.kind == "mux.ticket_done" {
+                    "ticket shipped! nice!"
+                } else {
+                    "nice! all green!"
+                };
+                let quip = quips
+                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                    .or_else(|| Some(default_quip.to_owned()));
+                Some(BuddyReaction {
+                    pose: "happy".to_owned(),
+                    animation: "celebrate".to_owned(),
+                    marker: Some("ok!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.cheer".to_owned()),
+                    xp_delta: 15,
+                    happiness_delta: 6,
+                })
+            }
+            "mux.output_error" | "pty.command_error" => {
+                let quip = quips
+                    .and_then(|q| q.alert.as_deref())
+                    .and_then(|pool| pick_sanitized_quip(pool, seed))
+                    .or_else(|| Some("uh oh, spotted an error!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "alarmed".to_owned(),
+                    animation: "alarmed".to_owned(),
+                    marker: Some("?".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.alert".to_owned()),
+                    xp_delta: 0,
+                    happiness_delta: -2,
+                })
+            }
+            "mux.biome_changed" => {
+                let biome_quip = (!event.message.trim().is_empty())
+                    .then(|| sanitize_quip(&format!("ooh, {} vibes!", event.message.trim())))
+                    .flatten();
+                let quip = biome_quip
+                    .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
+                    .or_else(|| Some("fresh biome vibes!".to_owned()));
+                Some(BuddyReaction {
+                    pose: "happy".to_owned(),
+                    animation: "waving".to_owned(),
+                    marker: Some("!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.blip".to_owned()),
+                    xp_delta: 3,
+                    happiness_delta: 3,
+                })
+            }
+            "mux.session_created"
+            | "mux.session_closed"
+            | "mux.action"
+            | "mux.ticket_updated" => {
+                let default_quip = match event.kind.as_str() {
+                    "mux.session_created" => "fresh terminal ready!",
+                    "mux.session_closed" => "wrapping up that tab!",
+                    "mux.ticket_updated" => "ticket updated!",
+                    _ => "nice move!",
+                };
+                let quip = quips
+                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                    .or_else(|| Some(default_quip.to_owned()));
+                Some(BuddyReaction {
+                    pose: "reacting".to_owned(),
+                    animation: "waving".to_owned(),
+                    marker: Some("!".to_owned()),
+                    quip,
+                    audio_cue: Some("buddy.blip".to_owned()),
+                    xp_delta: 2,
+                    happiness_delta: 1,
+                })
+            }
             // Infinite-Loop Guardrail #3: unknown or unrecognized events ALWAYS return `None`.
             _ => None,
         }

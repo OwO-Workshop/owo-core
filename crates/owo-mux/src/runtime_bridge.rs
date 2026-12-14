@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     recv_stream_fd, wait_ready, write_frame, AbilityManifest, ArtifactRef, AudioCmd,
     CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, ConfigSetEntry,
-    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, HelloParams,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventEmitParams,
+    EventSubscribeParams, HelloParams,
     InjectBatchParams, LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, RegisterParams,
     RiskTier, ShmRegion, StateWatchParams, StreamFdKind, StreamOpenParams, StreamTransport,
     SurfaceSpec, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
@@ -52,10 +53,11 @@ use crate::render_target::{
 };
 use crate::right_panel::{ArtifactEntry, TicketEntry};
 use crate::shell::{
-    load_buddy_sprite_sheet, AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction,
-    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, LivePluginSlot,
-    LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace, PtyShellAction, RefreshRequest,
-    ShellInjectOutcome, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    load_buddy_sprite_sheet, sanitize_mux_event_summary, AuthShellAction, BoringShell,
+    BuddyAskPayload, BuddyShellAction, HelperAgentRequest, HelperAgentResponse,
+    HelperBrainSelection, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId,
+    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam,
+    BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -737,6 +739,55 @@ fn is_tui_footer_or_divider(line: &str) -> bool {
     parse_ctx_pct_from_line("generic_shell", trimmed).is_some()
 }
 
+/// Classifies visible terminal lines for clear build/test pass or error signals to trigger
+/// live `mux.output_ok` / `mux.output_error` buddy reactions.
+#[must_use]
+pub fn classify_pty_output_reaction(lines: &[&str]) -> Option<(&'static str, String)> {
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| strip_ansi_single_line(l))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let start = cleaned.len().saturating_sub(16);
+    let recent = &cleaned[start..];
+
+    // Errors take precedence over success phrases if both appear on screen.
+    for line in recent.iter().rev() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_err = trimmed.contains("error[E")
+            || trimmed.contains("FAILED")
+            || lower.contains("panicked at")
+            || lower.contains("panic:")
+            || lower.contains("command not found")
+            || lower.contains("exit status")
+            || lower.contains("build failed")
+            || lower.contains("compilation failed")
+            || lower.starts_with("fatal:");
+        if is_err {
+            return Some(("mux.output_error", sanitize_mux_event_summary(trimmed, 120)));
+        }
+    }
+
+    for line in recent.iter().rev() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_ok = lower.contains("test result: ok")
+            || trimmed.starts_with("Finished ")
+            || lower.contains("all ci checks passed")
+            || lower.contains("build succeeded")
+            || lower.contains("passed; 0 failed");
+        if is_ok {
+            return Some(("mux.output_ok", sanitize_mux_event_summary(trimmed, 120)));
+        }
+    }
+
+    None
+}
+
 fn inspect_screen_telemetry(
     profile_id: &str,
     screen: &Vt100Screen,
@@ -1161,6 +1212,18 @@ struct SessionPtyActivity {
     pty_error: bool,
     activity_signal: AgentActivitySignal,
     last_ctx_pct: Option<u8>,
+    last_emitted_status: Option<SessionStatus>,
+    last_output_reaction_ms: Option<u64>,
+    last_output_reaction_hash: Option<u64>,
+}
+
+fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in topic.bytes().chain(std::iter::once(0xff)).chain(summary.bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 fn screen_activity_hash(screen: &Vt100Screen) -> u64 {
@@ -2082,6 +2145,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 pty_error: false,
                 activity_signal,
                 last_ctx_pct: parsed_ctx,
+                last_emitted_status: None,
+                last_output_reaction_ms: None,
+                last_output_reaction_hash: None,
             },
         );
         let _ = self.sync_live_session_statuses(0);
@@ -2110,6 +2176,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let mut any_output_attributed = false;
         let mut attached_tracked: Vec<String> = Vec::new();
         let mut ctx_updates: Vec<(String, u8)> = Vec::new();
+        let mut output_reactions: Vec<(String, &'static str, String)> = Vec::new();
 
         for (sid, item_disconnected, agent_type) in &sessions {
             let term = self.shell.terminal_for_session(sid);
@@ -2154,6 +2221,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             pty_error: disconnected,
                             activity_signal: signal,
                             last_ctx_pct: parsed_ctx,
+                            last_emitted_status: None,
+                            last_output_reaction_ms: None,
+                            last_output_reaction_hash: None,
                         },
                     );
                 }
@@ -2203,6 +2273,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         if let Some(pct) = parsed_ctx {
                             act.last_ctx_pct = Some(pct);
                             ctx_updates.push((sid.clone(), pct));
+                        }
+                        let visible = t.screen().visible_lines();
+                        let line_refs: Vec<&str> = visible.iter().map(String::as_str).collect();
+                        if let Some((topic, summary)) = classify_pty_output_reaction(&line_refs) {
+                            let cooldown_ok = act.last_output_reaction_ms.is_none_or(|prev| {
+                                now_ms.saturating_sub(prev) >= MUX_OUTPUT_REACTION_COOLDOWN_MS
+                            });
+                            let sig_hash = output_reaction_hash(topic, &summary);
+                            let same_sig = act.last_output_reaction_hash == Some(sig_hash);
+                            if cooldown_ok && !same_sig {
+                                act.last_output_reaction_ms = Some(now_ms);
+                                act.last_output_reaction_hash = Some(sig_hash);
+                                output_reactions.push((sid.clone(), topic, summary));
+                            }
                         }
                     }
                 }
@@ -2321,6 +2405,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } else {
                 (base_status, SessionLinkState::Connected, false)
             };
+            if act.last_emitted_status == Some(SessionStatus::Running)
+                && status == SessionStatus::Idle
+                && !disconnected
+            {
+                let cooldown_ok = act.last_output_reaction_ms.is_none_or(|prev| {
+                    now_ms.saturating_sub(prev) >= MUX_OUTPUT_REACTION_COOLDOWN_MS
+                });
+                if cooldown_ok {
+                    act.last_output_reaction_ms = Some(now_ms);
+                    output_reactions.push((
+                        sid.clone(),
+                        "mux.output_ok",
+                        "command finished".to_owned(),
+                    ));
+                }
+            }
+            act.last_emitted_status = Some(status);
             updates.push((sid.clone(), status, link_state, disconnected));
         }
 
@@ -2335,6 +2436,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if rail.set_session_live_status(&sid, status, link_state, disconnected) {
                 changed = true;
             }
+        }
+        for (sid, topic, summary) in output_reactions {
+            if topic == "mux.output_error" {
+                self.shell.pulse_buddy_reaction(
+                    "alarmed",
+                    "alarmed",
+                    Some("?"),
+                    "uh oh, spotted an error!",
+                    now_ms,
+                );
+            } else {
+                self.shell.pulse_buddy_reaction(
+                    "happy",
+                    "celebrate",
+                    Some("ok!"),
+                    "nice! all green!",
+                    now_ms,
+                );
+            }
+            self.shell
+                .queue_mux_buddy_event(topic, &summary, Some(&sid), None, now_ms);
+            changed = true;
         }
         if changed {
             self.pending_session_status_dirty = true;
@@ -2875,6 +2998,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         refresh: IssuesRefresh,
         updated_unix_ms: u64,
     ) {
+        let prev_tickets = self
+            .session_tickets_cache
+            .get(&target_sid)
+            .map(|c| c.tickets.clone());
         let scope_label = self.scope_label_for_tickets(&target_sid, cwd, &refresh.tickets);
         let cached = CachedSessionTickets {
             tickets: refresh.tickets,
@@ -2887,6 +3014,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .insert(target_sid, cached.clone());
         if is_active {
             self.apply_tickets_cache_to_right_panel(&cached, false);
+            if let Some(prev) = prev_tickets {
+                let newly_done = cached.tickets.iter().find(|next| {
+                    matches!(next.status.as_str(), "done" | "closed")
+                        && prev
+                            .iter()
+                            .find(|p| p.id == next.id)
+                            .is_some_and(|p| !matches!(p.status.as_str(), "done" | "closed"))
+                });
+                let now_ms = self.clock.now_ms();
+                if let Some(done_ticket) = newly_done {
+                    self.shell
+                        .notify_ticket_update(true, &done_ticket.title, now_ms);
+                } else if prev != cached.tickets {
+                    let title = cached
+                        .tickets
+                        .first()
+                        .map_or("tickets updated", |t| t.title.as_str());
+                    self.shell.notify_ticket_update(false, title, now_ms);
+                }
+            }
         }
     }
 
@@ -3198,6 +3345,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         pty_error: false,
                         activity_signal: AgentActivitySignal::Neutral,
                         last_ctx_pct: None,
+                        last_emitted_status: None,
+                        last_output_reaction_ms: None,
+                        last_output_reaction_hash: None,
                     });
             if s.disconnected || !s.live {
                 entry.pty_error = true;
@@ -5176,6 +5326,53 @@ pub fn encode_buddy_shell_action(action: &BuddyShellAction) -> (&'static str, Ma
     }
 }
 
+/// Encodes a queued [`MuxBuddyEvent`] into `owod` `events.emit` parameters (`source_service = "mux"`).
+#[must_use]
+pub fn encode_mux_buddy_event(event: &MuxBuddyEvent) -> EventEmitParams {
+    let mut payload = Map::new();
+    if !event.summary.is_empty() {
+        payload.insert("summary".into(), Value::String(event.summary.clone()));
+    }
+    if let Some(ref biome) = event.biome {
+        payload.insert("biome".into(), Value::String(biome.clone()));
+    }
+    if let Some(ref sid) = event.session_id {
+        payload.insert("session_id".into(), Value::String(sid.clone()));
+    }
+    EventEmitParams {
+        topic: event.topic.clone(),
+        source_service: MUX_SERVICE_ID.to_owned(),
+        payload,
+        hub_epoch: None,
+        seq: None,
+        origin_host: None,
+        hop_count: None,
+    }
+}
+
+fn emit_mux_buddy_event<W: io::Write>(
+    stream: &mut W,
+    max_frame_bytes: usize,
+    event: &MuxBuddyEvent,
+) -> Result<(), CtlError> {
+    let emit = encode_mux_buddy_event(event);
+    let params = match serde_json::to_value(&emit) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return Err(CtlError::InvalidFrame("events.emit params must be object".into())),
+        Err(err) => return Err(CtlError::InvalidFrame(format!("serialize events.emit: {err}"))),
+    };
+    write_frame(
+        stream,
+        &Envelope::Notify {
+            method: "events.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params,
+        },
+        max_frame_bytes,
+    )
+}
+
 fn request_buddy_shell_action<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -5770,7 +5967,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             pty_map_snapshot,
             cols,
             rows,
-            (actions, auth_actions, buddy_actions),
+            (actions, auth_actions, buddy_actions, mux_buddy_events),
             (force_owod_refresh, ptyd_refresh_requested),
             wire_inspector_open,
             display_snapshot,
@@ -5800,6 +5997,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let actions = guard.shell_mut().take_pty_actions();
             let auth_actions = guard.shell_mut().take_auth_actions();
             let buddy_actions = guard.shell_mut().take_buddy_actions();
+            let mux_buddy_events = guard.shell_mut().take_mux_buddy_events();
             let force_owod_refresh = guard.take_owod_refresh_requested();
             let ptyd_refresh_requested = guard.take_ptyd_refresh_requested();
             let wire_inspector_open =
@@ -5819,7 +6017,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 pty_map_snapshot,
                 cols,
                 rows,
-                (actions, auth_actions, buddy_actions),
+                (actions, auth_actions, buddy_actions, mux_buddy_events),
                 (force_owod_refresh, ptyd_refresh_requested),
                 wire_inspector_open,
                 display_snapshot,
@@ -6148,6 +6346,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 &buddy_action,
             ) {
                 eprintln!("owo-mux buddy RPC dispatch failed: {err}");
+            }
+        }
+
+        // 3d. Emit queued workspace/prompt/output buddy reaction events (`events.emit` on `mux.*`).
+        for mux_ev in mux_buddy_events {
+            if let Err(err) = emit_mux_buddy_event(&mut stream, max_frame_bytes, &mux_ev) {
+                eprintln!("owo-mux events.emit dispatch failed: {err}");
             }
         }
 

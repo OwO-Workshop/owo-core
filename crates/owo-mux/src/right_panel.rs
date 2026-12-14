@@ -263,6 +263,12 @@ pub struct RightPanelState {
     pub speak_encrypted: bool,
     /// Buddy species slug shown inside the Fun Speak Floating Pill (`"owo_bot"` default).
     pub speak_buddy_id: String,
+    /// Live reactive pose mirrored from the active session & habitat buddy.
+    pub buddy_pose: BuddyPose,
+    /// Live reactive badge mirrored from the active session & habitat buddy.
+    pub buddy_badge: BuddyBadge,
+    /// Latest live buddy reaction quip surfaced in the Right Panel contextual agent header.
+    pub buddy_quip: Option<String>,
     /// Freezes waveform & modal ornament animations when `display.reduce_motion` is `ON`.
     pub reduce_motion: bool,
     /// Keyboard panel focus outline (`.v16-panel-focused`).
@@ -385,6 +391,9 @@ impl RightPanelState {
             speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
+            buddy_pose: BuddyPose::Typing,
+            buddy_badge: BuddyBadge::None,
+            buddy_quip: None,
             reduce_motion: false,
             is_focused: false,
             focused_item_idx: None,
@@ -418,6 +427,9 @@ impl RightPanelState {
             speak_bars: [16, 16, 16, 16, 16, 16, 16, 16],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
+            buddy_pose: BuddyPose::Typing,
+            buddy_badge: BuddyBadge::None,
+            buddy_quip: None,
             reduce_motion: false,
             is_focused: false,
             focused_item_idx: None,
@@ -1915,9 +1927,14 @@ impl RightPanelState {
                 let pose = if active {
                     BuddyPose::Waving
                 } else {
-                    BuddyPose::Typing
+                    self.buddy_pose
                 };
-                let buddy_anim = OrganicAnim::new(1_440, 10);
+                let badge = if active {
+                    BuddyBadge::None
+                } else {
+                    self.buddy_badge
+                };
+                let buddy_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
                 let buddy_seed = derive_anim_seed(sink.scene.anim_seed, "speak_pill_buddy");
                 let frame_idx =
                     buddy_anim.step(sink.scene.frame_time_ms, buddy_seed, 8, self.reduce_motion)
@@ -1931,7 +1948,7 @@ impl RightPanelState {
                     BuddyStyle {
                         hat: BuddyHat::Auto,
                         accessory: BuddyAccessory::None,
-                        badge: BuddyBadge::None,
+                        badge,
                         biome_id: &theme.palette_id,
                         flip_x: false,
                         z_layer: Z_PANEL,
@@ -2517,7 +2534,8 @@ impl RightPanelState {
         );
 
         if is_fun {
-            let ctx_anim = OrganicAnim::new(1_440, 10);
+            let pose = self.buddy_pose;
+            let ctx_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
             let frame_idx =
                 ctx_anim.step(sink.scene.frame_time_ms, ctx_seed, 8, self.reduce_motion) as u32;
@@ -2525,12 +2543,12 @@ impl RightPanelState {
                 sink.scene,
                 "right_ctx_agent_buddy",
                 &agent.buddy_id,
-                (BuddyPose::Typing, frame_idx),
+                (pose, frame_idx),
                 Rect::new(bounds.x + 10.0, bounds.y + 10.0, 24.0, 24.0),
                 BuddyStyle {
                     hat: BuddyHat::Auto,
                     accessory: BuddyAccessory::None,
-                    badge: BuddyBadge::None,
+                    badge: self.buddy_badge,
                     biome_id: &theme.palette_id,
                     flip_x: false,
                     z_layer: Z_PANEL,
@@ -2578,13 +2596,23 @@ impl RightPanelState {
             align: TextAlign::Left,
             z_layer: Z_PANEL,
         });
+        let readout_line = match self
+            .buddy_quip
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            Some(quip) if agent.readout.trim().is_empty() => quip.to_owned(),
+            Some(quip) => format!("{quip} · {}", agent.readout),
+            None => agent.readout.clone(),
+        };
         sink.scene.push_text(SceneText {
             id: "right_ctx_agent_readout".into(),
             x: bounds.x + 42.0,
             y: bounds.y + 23.0,
             width: (bounds.width - 52.0).max(20.0),
             height: 14.0,
-            text: truncate_single_line(&agent.readout, 36),
+            text: truncate_single_line(&readout_line, 36),
             font_size: 9.5,
             bold: false,
             color: t.muted,

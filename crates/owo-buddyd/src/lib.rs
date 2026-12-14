@@ -55,11 +55,12 @@ pub use llm_worker::{
     AMBIENT_COOLDOWN_MS, AMBIENT_MAX_TOKENS, ASK_MAX_TOKENS, AmbientLlmRequest, AmbientLlmResult,
     AskLlmRequest, AskLlmResponse, CandleQwenBackend, DEFAULT_AMBIENT_TIMEOUT_MS,
     DEFAULT_ASK_TIMEOUT_MS, DEFAULT_MAX_MODEL_BYTES, DiscoveredModel, GGUF_MAGIC, InferenceDevice,
-    LOW_BATTERY_THRESHOLD_PCT, LlmBackend, LlmStatusSnapshot, LlmWorker, MAX_QUIP_CHARS,
-    MAX_REPLY_CHARS, MAX_TOKENIZER_BYTES, MODELS_SUBDIR, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
-    WORKER_QUEUE_CAPACITY, build_ambient_prompt, build_ask_prompt, detect_low_battery,
-    discover_model_in_dir, parse_pmset_low_battery, sanitize_quip, sanitize_reply,
-    sanitize_untrusted_text,
+    LOW_BATTERY_THRESHOLD_PCT, LlmBackend, LlmStatusSnapshot, LlmWorker,
+    MAX_AMBIENT_SUMMARY_CHARS, MAX_QUIP_CHARS, MAX_REPLY_CHARS, MAX_TOKENIZER_BYTES,
+    MODELS_SUBDIR, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, WORKER_QUEUE_CAPACITY,
+    build_ambient_prompt, build_ask_prompt, detect_low_battery, discover_model_in_dir,
+    parse_pmset_low_battery, redact_sensitive_text, sanitize_ambient_summary, sanitize_quip,
+    sanitize_reply, sanitize_untrusted_text,
 };
 pub use minigame::{
     CRABBY_JUMP_ID, CrabbyJump, MiniGame, MiniGameFrame, MiniGameInput, MiniGameObstacle,
