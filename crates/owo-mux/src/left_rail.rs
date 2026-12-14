@@ -71,6 +71,81 @@ pub const HABITAT_TICK_MS: u64 = 120;
 /// Display TTL for live `owo-buddyd` ambient quips in habitat and Helper hallway bubbles.
 pub const AMBIENT_QUIP_TTL_MS: u64 = 6_000;
 
+/// Monospace `0xProto-Bold` advance at `9.0px` (`5.58px`), rounded up to prevent bubble overflow.
+const HABITAT_BUBBLE_CHAR_ADVANCE_PX: f64 = 5.6;
+const HABITAT_BUBBLE_MAX_W: f64 = 160.0;
+const HABITAT_BUBBLE_MAX_FIT_CHARS: usize = 27;
+
+/// Returns the visible character window for a single-line speech bubble that overflows `max_chars`.
+///
+/// Uses Unicode scalar `.chars()` boundaries (never byte slices) so emoji and multi-byte UTF-8
+/// never panic. Under `reduce_motion`, overflowing text freezes on a static prefix plus `'…'`.
+/// Otherwise, it dwells at start (`1400ms`), scrolls (`165ms/char`), dwells at end (`1200ms`),
+/// and loops cleanly back to the start.
+#[must_use]
+pub fn marquee_visible_text(
+    text: &str,
+    max_chars: usize,
+    now_ms: u64,
+    reduce_motion: bool,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_owned();
+    }
+    if reduce_motion {
+        if max_chars == 1 {
+            return chars.into_iter().take(1).collect();
+        }
+        let mut out: String = chars.into_iter().take(max_chars - 1).collect();
+        out.push('…');
+        return out;
+    }
+
+    const START_DWELL_MS: u64 = 1_400;
+    const STEP_MS: u64 = 165;
+    const END_DWELL_MS: u64 = 1_200;
+
+    let overflow = chars.len() - max_chars;
+    let scroll_ms = (overflow as u64).saturating_mul(STEP_MS);
+    let cycle_ms = START_DWELL_MS
+        .saturating_add(scroll_ms)
+        .saturating_add(END_DWELL_MS);
+    let t = now_ms % cycle_ms;
+    let offset = if t < START_DWELL_MS {
+        0
+    } else if t < START_DWELL_MS.saturating_add(scroll_ms) {
+        usize::try_from((t - START_DWELL_MS) / STEP_MS)
+            .unwrap_or(overflow)
+            .saturating_add(1)
+            .min(overflow)
+    } else {
+        overflow
+    };
+
+    chars.into_iter().skip(offset).take(max_chars).collect()
+}
+
+fn habitat_bubble_visible_text_and_align(
+    bubble_text: &str,
+    inner_w: f64,
+    now_ms: u64,
+    reduce_motion: bool,
+) -> (String, TextAlign) {
+    let max_chars = ((inner_w / HABITAT_BUBBLE_CHAR_ADVANCE_PX).floor() as usize).max(4);
+    if bubble_text.chars().count() > max_chars {
+        (
+            marquee_visible_text(bubble_text, max_chars, now_ms, reduce_motion),
+            TextAlign::Left,
+        )
+    } else {
+        (bubble_text.to_owned(), TextAlign::Center)
+    }
+}
+
 /// Live Tamagotchi stats projected from `owo-buddyd` `buddy.ambient.stats`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuddyAmbientStats {
@@ -241,10 +316,14 @@ impl Default for HabitatState {
 }
 
 impl HabitatState {
-    /// Returns `true` while the habitat buddy is actively walking, hopping, or reacting.
+    /// Returns `true` while the habitat buddy is actively walking, hopping, reacting,
+    /// or scrolling an overflowing speech bubble.
     #[must_use]
     pub fn is_moving(&self) -> bool {
-        (self.x - self.target_x).abs() > 0.5 || self.hop_y.abs() > 0.1 || self.react_ticks > 0
+        (self.x - self.target_x).abs() > 0.5
+            || self.hop_y.abs() > 0.1
+            || self.react_ticks > 0
+            || self.thought.chars().count() > HABITAT_BUBBLE_MAX_FIT_CHARS
     }
 
     /// Returns the latest live `owo-buddyd` `buddy.ambient` projection.
@@ -3503,18 +3582,25 @@ impl LeftRailState {
             )
             .with_shadow(2.0, 2.0, 140),
         );
+        let inner_w = (bubble_w - 8.0).max(8.0);
+        let (visible_text, align) = habitat_bubble_visible_text_and_align(
+            &bubble_text,
+            inner_w,
+            self.habitat.last_tick_ms,
+            false,
+        );
         push_text(
             scene,
             "habitat_bubble_text",
             bubble_x + 4.0,
             bubble_y + 2.0,
-            bubble_w - 8.0,
+            inner_w,
             14.0,
-            bubble_text,
+            visible_text,
             9.0,
             true,
             if alert_sess.is_some() { t.warn } else { t.text },
-            TextAlign::Center,
+            align,
         );
         push_hit(
             hit_rects,
@@ -4301,8 +4387,8 @@ impl LeftRailState {
         } else {
             HabitatState::biome_thought(&theme.palette_id).to_owned()
         };
-        let bubble_w = ((bubble_text.len() as f64) * 5.8 + 16.0)
-            .clamp(68.0, 160.0)
+        let bubble_w = ((bubble_text.chars().count() as f64) * 5.8 + 16.0)
+            .clamp(68.0, HABITAT_BUBBLE_MAX_W)
             .min((stage_rect.width - 12.0).max(48.0));
         let bubble_h = 18.0;
         let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
@@ -4341,18 +4427,25 @@ impl LeftRailState {
             .with_shadow(2.0, 2.0, 140)
             .with_z_layer(Z_PANEL),
         );
+        let inner_w = (bubble_w - 8.0).max(8.0);
+        let (visible_text, align) = habitat_bubble_visible_text_and_align(
+            &bubble_text,
+            inner_w,
+            opts.now_ms,
+            opts.reduce_motion,
+        );
         push_text(
             scene,
             "habitat_bubble_text",
             bubble_x + 4.0,
             bubble_y + 2.0,
-            (bubble_w - 8.0).max(8.0),
+            inner_w,
             14.0,
-            bubble_text,
+            visible_text,
             9.0,
             true,
             bubble_fg,
-            TextAlign::Center,
+            align,
         );
 
         push_hit(
@@ -6249,5 +6342,257 @@ mod habitat_issue_148_tests {
             "transitions": 2
         })]);
         assert!(!rail.habitat().left_prop.active);
+    }
+}
+
+#[cfg(test)]
+mod habitat_bubble_marquee_tests {
+    use super::*;
+    use crate::palette::PaletteRegistry;
+
+    #[test]
+    fn short_text_fits_untouched_and_stays_centered() -> Result<(), &'static str> {
+        let short = "Ready to ship!";
+        for t in [0_u64, 1_300, 1_400, 3_500, 10_000] {
+            assert_eq!(marquee_visible_text(short, 20, t, false), short);
+            assert_eq!(marquee_visible_text(short, 20, t, true), short);
+        }
+        assert_eq!(marquee_visible_text("exact!", 6, 2_000, false), "exact!");
+
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        let mut sessions = rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+        rail.habitat_mut().thought = short.to_owned();
+        assert!(!rail.habitat().is_moving());
+
+        let theme = PaletteRegistry::new().resolve(
+            DisplayMode::Fun,
+            "slate-dark",
+            "ancient-temple",
+            true,
+        );
+        let mut scene = RenderScene::new(
+            288,
+            760,
+            1.0,
+            theme.tokens.bg,
+            "ancient-temple",
+            DisplayMode::Fun,
+        );
+        let mut hits = Vec::new();
+        rail.append_v16_left_rail_scene(
+            Rect::new(0.0, 0.0, 288.0, 760.0),
+            &theme,
+            LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(2_000, false),
+            &mut scene,
+            &mut hits,
+        );
+        let item = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "habitat_bubble_text")
+            .ok_or("missing habitat_bubble_text in v16 scene")?;
+        assert_eq!(item.text, short);
+        assert_eq!(item.align, TextAlign::Center);
+        Ok(())
+    }
+
+    #[test]
+    fn long_text_start_dwell_scroll_end_dwell_and_wrap() {
+        let text = "0123456789";
+        let max_chars = 6;
+        // overflow = 4, scroll_ms = 4 * 165 = 660, cycle_ms = 1400 + 660 + 1200 = 3260
+        assert_eq!(marquee_visible_text(text, max_chars, 0, false), "012345");
+        assert_eq!(marquee_visible_text(text, max_chars, 1_300, false), "012345");
+        assert_eq!(marquee_visible_text(text, max_chars, 1_399, false), "012345");
+
+        assert_eq!(marquee_visible_text(text, max_chars, 1_400, false), "123456");
+        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 165, false), "234567");
+        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 2 * 165, false), "345678");
+        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 3 * 165, false), "456789");
+
+        // End dwell holds the tail visible.
+        assert_eq!(marquee_visible_text(text, max_chars, 2_060, false), "456789");
+        assert_eq!(marquee_visible_text(text, max_chars, 2_600, false), "456789");
+        assert_eq!(marquee_visible_text(text, max_chars, 3_259, false), "456789");
+
+        // Clean wrap back to start dwell on next cycle.
+        assert_eq!(marquee_visible_text(text, max_chars, 3_260, false), "012345");
+        assert_eq!(marquee_visible_text(text, max_chars, 3_260 + 1_300, false), "012345");
+        assert_eq!(marquee_visible_text(text, max_chars, 3_260 + 1_400, false), "123456");
+    }
+
+    #[test]
+    fn unicode_and_emoji_are_char_boundary_safe() {
+        let text = "🦀✨日本語テスト🚀🌟!";
+        assert_eq!(marquee_visible_text(text, 0, 500, false), "");
+        assert_eq!(marquee_visible_text(text, 0, 500, true), "");
+        assert_eq!(marquee_visible_text(text, 1, 0, false), "🦀");
+        assert_eq!(marquee_visible_text(text, 1, 1_400, false), "✨");
+        assert_eq!(marquee_visible_text(text, 1, 5_000, true), "🦀");
+
+        for step in 0..40_u64 {
+            let win = marquee_visible_text(text, 5, step * 165, false);
+            assert_eq!(win.chars().count(), 5);
+        }
+        assert_eq!(marquee_visible_text(text, 5, 0, false), "🦀✨日本語");
+        assert_eq!(marquee_visible_text(text, 5, 1_400, false), "✨日本語テ");
+        assert_eq!(marquee_visible_text(text, 5, 1_400 + 4 * 165, false), "テスト🚀🌟");
+        assert_eq!(marquee_visible_text(text, 5, 1_400 + 6 * 165, false), "スト🚀🌟!");
+        assert_eq!(marquee_visible_text(text, 5, 2_000, true), "🦀✨日本…");
+    }
+
+    #[test]
+    fn reduce_motion_freezes_on_static_prefix_ellipsis() {
+        let text = "Deploying production release v2.4.0 across cluster";
+        let expected = "Deploying produ…";
+        assert_eq!(expected.chars().count(), 16);
+        for t in [0_u64, 500, 1_400, 1_565, 3_000, 99_999] {
+            assert_eq!(marquee_visible_text(text, 16, t, true), expected);
+        }
+    }
+
+    #[test]
+    fn habitat_bubbles_scroll_left_aligned_and_signal_is_moving() -> Result<(), &'static str> {
+        let long_thought = "Deploying production microservices across all three regions now!";
+        let mut rail = LeftRailState::with_v16_demo_sessions();
+        let mut sessions = rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
+        rail.habitat_mut().thought = long_thought.to_owned();
+
+        assert_eq!(
+            HABITAT_BUBBLE_MAX_FIT_CHARS,
+            ((HABITAT_BUBBLE_MAX_W - 8.0) / HABITAT_BUBBLE_CHAR_ADVANCE_PX).floor() as usize
+        );
+        assert!(
+            rail.habitat().is_moving(),
+            "overflowing habitat bubble should keep animation loop active"
+        );
+
+        let theme = PaletteRegistry::new().resolve(
+            DisplayMode::Fun,
+            "slate-dark",
+            "ancient-temple",
+            true,
+        );
+
+        let render_v16 = |now_ms: u64, reduce_motion: bool| -> Result<SceneText, &'static str> {
+            let mut scene = RenderScene::new(
+                288,
+                760,
+                1.0,
+                theme.tokens.bg,
+                "ancient-temple",
+                DisplayMode::Fun,
+            );
+            let mut hits = Vec::new();
+            rail.append_v16_left_rail_scene(
+                Rect::new(0.0, 0.0, 288.0, 760.0),
+                &theme,
+                LeftRailRenderOptions::new(DisplayMode::Fun, true)
+                    .with_clock(now_ms, reduce_motion),
+                &mut scene,
+                &mut hits,
+            );
+            scene
+                .texts
+                .into_iter()
+                .find(|t| t.id == "habitat_bubble_text")
+                .ok_or("missing habitat_bubble_text in v16 scene")
+        };
+
+        let at_start = render_v16(0, false)?;
+        let at_mid = render_v16(1_400 + 165 * 6, false)?;
+        let at_reduced_0 = render_v16(0, true)?;
+        let at_reduced_later = render_v16(5_000, true)?;
+
+        assert_eq!(at_start.align, TextAlign::Left);
+        assert_eq!(at_mid.align, TextAlign::Left);
+        assert!(at_start.text.starts_with("Deploying"));
+        assert_ne!(at_start.text, at_mid.text);
+        assert_eq!(at_reduced_0.align, TextAlign::Left);
+        assert!(at_reduced_0.text.ends_with('…'));
+        assert_eq!(at_reduced_0.text, at_reduced_later.text);
+
+        // Legacy `append_left_rail_scene` habitat bubble path also scrolls left-aligned.
+        let mut legacy_sessions = rail.sessions().to_vec();
+        if let Some(first) = legacy_sessions.first_mut() {
+            first.name = "super-long-production-deployment-pipeline".to_owned();
+            first.status = SessionStatus::NeedsAttention;
+        }
+        rail.replace_sessions(rail.folders().to_vec(), legacy_sessions, Some("mux-dev"));
+        rail.tick_habitat(0, false, false);
+        let mut legacy_scene_0 = RenderScene::new(
+            288,
+            760,
+            1.0,
+            theme.tokens.bg,
+            "ancient-temple",
+            DisplayMode::Fun,
+        );
+        let mut legacy_hits_0 = Vec::new();
+        rail.append_left_rail_scene(
+            0.0,
+            0.0,
+            288.0,
+            760.0,
+            &theme,
+            DisplayMode::Fun,
+            true,
+            1,
+            None,
+            false,
+            &mut legacy_scene_0,
+            &mut legacy_hits_0,
+        );
+        let legacy_start = legacy_scene_0
+            .texts
+            .iter()
+            .find(|t| t.id == "habitat_bubble_text")
+            .ok_or("missing habitat_bubble_text in legacy scene at t=0")?;
+        assert_eq!(legacy_start.align, TextAlign::Left);
+
+        rail.tick_habitat(1_400 + 165 * 5, false, false);
+        let mut legacy_scene_1 = RenderScene::new(
+            288,
+            760,
+            1.0,
+            theme.tokens.bg,
+            "ancient-temple",
+            DisplayMode::Fun,
+        );
+        let mut legacy_hits_1 = Vec::new();
+        rail.append_left_rail_scene(
+            0.0,
+            0.0,
+            288.0,
+            760.0,
+            &theme,
+            DisplayMode::Fun,
+            true,
+            1,
+            None,
+            false,
+            &mut legacy_scene_1,
+            &mut legacy_hits_1,
+        );
+        let legacy_mid = legacy_scene_1
+            .texts
+            .iter()
+            .find(|t| t.id == "habitat_bubble_text")
+            .ok_or("missing habitat_bubble_text in legacy scene at t=mid")?;
+        assert_eq!(legacy_mid.align, TextAlign::Left);
+        assert_ne!(legacy_start.text, legacy_mid.text);
+        Ok(())
     }
 }
