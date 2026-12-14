@@ -1654,8 +1654,13 @@ impl BoringShell {
             self.helper_editor.insert_str(text);
             Ok(format!("{prefix}:helper_input"))
         } else if self.settings.is_open {
-            self.settings.append_search_text(text);
-            Ok(format!("{prefix}:settings_search"))
+            if self.settings.has_active_edit() {
+                self.settings.append_edit_text(text);
+                Ok(format!("{prefix}:settings_edit"))
+            } else {
+                self.settings.append_search_text(text);
+                Ok(format!("{prefix}:settings_search"))
+            }
         } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
             let mut next = self.monitor_wire.wire_filter().to_owned();
             next.push_str(text);
@@ -9234,6 +9239,9 @@ impl BoringShell {
                     if self.helper_modal_open && self.helper_editor.clear_selection() {
                         return "key_tap:escape->helper_clear_selection".to_owned();
                     }
+                    if self.settings.is_open && self.settings.cancel_active_edit() {
+                        return "key_tap:escape->settings_cancel_edit".to_owned();
+                    }
                     if self.any_overlay_open() {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
@@ -9349,6 +9357,10 @@ impl BoringShell {
                         return "key_tap:backspace->helper_input".to_owned();
                     }
                     if self.settings.is_open {
+                        if self.settings.has_active_edit() {
+                            self.settings.backspace_edit_text();
+                            return "key_tap:backspace->settings_edit".to_owned();
+                        }
                         self.settings.backspace_search();
                         return "key_tap:backspace->settings_search".to_owned();
                     }
@@ -9849,6 +9861,9 @@ impl BoringShell {
 
         // 6. Unified Settings (`Cmd+/`)
         if self.settings.is_open {
+            if self.settings.has_active_edit() {
+                return Some(format!("nav:{dir}->settings_edit"));
+            }
             if is_double && matches!(dir, "left" | "right") {
                 let in_cards = self.settings.toggle_focus_pane();
                 return Some(format!("nav:dbl_{dir}->settings_cards:{in_cards}"));
@@ -10269,6 +10284,16 @@ impl BoringShell {
             return Some("key_tap:enter->buddy_confirm".to_owned());
         }
         if self.settings.is_open {
+            if self.settings.has_active_edit() {
+                return Some(match self.settings.commit_active_edit(now_ms) {
+                    Ok(Some(key)) => {
+                        self.sync_shell_from_settings();
+                        format!("key_tap:enter->settings_commit:{key}")
+                    }
+                    Ok(None) => "key_tap:enter->settings_noop".to_owned(),
+                    Err(_) => "key_tap:enter->settings_edit_invalid".to_owned(),
+                });
+            }
             if !self.settings.focus_in_cards() {
                 self.settings.set_focus_in_cards(true);
                 return Some("key_tap:enter->settings_enter_cards".to_owned());
