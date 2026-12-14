@@ -20,6 +20,7 @@ use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
     SceneSprite, SceneText, TextAlign, Z_PANEL,
 };
+use crate::text_editor::{clamp_utf8_cursor, TextEditor};
 use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
@@ -593,11 +594,98 @@ impl From<&InlineEditTarget> for InlineRenameTarget {
     }
 }
 
-/// In-flight inline rename state.
+/// In-flight inline rename state backed by the unified [`TextEditor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineEditState {
     pub target: InlineEditTarget,
-    pub draft: String,
+    pub editor: TextEditor,
+}
+
+impl InlineEditState {
+    #[must_use]
+    pub fn draft(&self) -> &str {
+        self.editor.text()
+    }
+}
+
+fn sanitize_inline_single_line(text: &str) -> String {
+    text.chars().filter(|&ch| ch != '\r' && ch != '\n').collect()
+}
+
+fn inline_char_col(text: &str, byte_offset: usize, uppercase: bool) -> usize {
+    let clamped = clamp_utf8_cursor(text, byte_offset);
+    let prefix = text.get(..clamped).unwrap_or("");
+    if uppercase {
+        prefix.chars().flat_map(char::to_uppercase).count()
+    } else {
+        prefix.chars().count()
+    }
+}
+
+fn append_inline_edit_selection(
+    scene: &mut RenderScene,
+    editor: &TextEditor,
+    sel_id: String,
+    text_rect: Rect,
+    cell_w: f64,
+    uppercase: bool,
+    theme: &ResolvedTheme,
+) {
+    let Some(range) = editor.selection_range() else {
+        return;
+    };
+    let start_col = inline_char_col(editor.text(), range.start, uppercase);
+    let end_col = inline_char_col(editor.text(), range.end, uppercase);
+    if end_col <= start_col {
+        return;
+    }
+    let text_right = text_rect.right();
+    let sel_x = (text_rect.x + (start_col as f64) * cell_w).min(text_right);
+    let sel_end_x = (text_rect.x + (end_col as f64) * cell_w).min(text_right);
+    let sel_w = (sel_end_x - sel_x).max(0.0);
+    let sel_h = (text_rect.height - 2.0).max(8.0);
+    if sel_w > 0.0 {
+        let t = &theme.tokens;
+        scene.push_quad(
+            SceneQuad::new(
+                sel_id,
+                "decoration",
+                sel_x,
+                text_rect.y + 1.0,
+                sel_w,
+                sel_h,
+                ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 90),
+            )
+            .with_z_layer(Z_PANEL),
+        );
+    }
+}
+
+fn append_inline_edit_caret(
+    scene: &mut RenderScene,
+    editor: &TextEditor,
+    caret_id: String,
+    text_rect: Rect,
+    cell_w: f64,
+    uppercase: bool,
+    theme: &ResolvedTheme,
+) {
+    let col = inline_char_col(editor.text(), editor.cursor(), uppercase);
+    let caret_x = (text_rect.x + (col as f64) * cell_w)
+        .min((text_rect.right() - 2.0).max(text_rect.x));
+    let caret_h = (text_rect.height - 2.0).max(8.0);
+    scene.push_quad(
+        SceneQuad::new(
+            caret_id,
+            "decoration",
+            caret_x,
+            text_rect.y + 1.0,
+            2.0,
+            caret_h,
+            theme.tokens.accent,
+        )
+        .with_z_layer(Z_PANEL),
+    );
 }
 
 /// Result of committing an inline rename.
@@ -1820,6 +1908,10 @@ impl LeftRailState {
         self.inline_edit.as_ref()
     }
 
+    pub fn inline_edit_mut(&mut self) -> Option<&mut InlineEditState> {
+        self.inline_edit.as_mut()
+    }
+
     pub fn select_session(&mut self, id: &str) -> bool {
         if self.sessions.iter().any(|s| s.id == id) {
             self.active_session_id = id.to_owned();
@@ -1976,7 +2068,7 @@ impl LeftRailState {
             target: InlineEditTarget::Folder {
                 original_name: candidate.clone(),
             },
-            draft: candidate.clone(),
+            editor: TextEditor::with_text(candidate.clone()),
         });
         candidate
     }
@@ -2166,7 +2258,7 @@ impl LeftRailState {
             target: InlineEditTarget::Folder {
                 original_name: new_folder.clone(),
             },
-            draft: new_folder.clone(),
+            editor: TextEditor::with_text(new_folder.clone()),
         });
         self.dissolve_folder_if_empty(&prev_folder);
         Some(new_folder)
@@ -2366,7 +2458,7 @@ impl LeftRailState {
     /// Returns the active inline rename draft text if editing.
     #[must_use]
     pub fn inline_rename_draft(&self) -> Option<&str> {
-        self.inline_edit.as_ref().map(|e| e.draft.as_str())
+        self.inline_edit.as_ref().map(|e| e.editor.text())
     }
 
     /// Begins inline rename for a session or folder target.
@@ -2398,7 +2490,7 @@ impl LeftRailState {
         };
         self.inline_edit = Some(InlineEditState {
             target: InlineEditTarget::Session { id: id.to_owned() },
-            draft: sess.name.clone(),
+            editor: TextEditor::with_text(sess.name.clone()),
         });
         true
     }
@@ -2411,33 +2503,34 @@ impl LeftRailState {
             target: InlineEditTarget::Folder {
                 original_name: name.to_owned(),
             },
-            draft: name.to_owned(),
+            editor: TextEditor::with_text(name.to_owned()),
         });
         true
     }
 
     pub fn set_edit_draft(&mut self, draft: impl Into<String>) {
         if let Some(ref mut edit) = self.inline_edit {
-            edit.draft = draft.into();
+            edit.editor.set_text(draft);
         }
     }
 
     pub fn append_edit_text(&mut self, text: &str) {
         if let Some(ref mut edit) = self.inline_edit {
-            edit.draft.push_str(text);
+            let clean = sanitize_inline_single_line(text);
+            edit.editor.insert_str(&clean);
         }
     }
 
     pub fn backspace_edit_text(&mut self) {
         if let Some(ref mut edit) = self.inline_edit {
-            edit.draft.pop();
+            let _ = edit.editor.backspace();
         }
     }
 
     /// Commits the active inline rename if non-empty and non-colliding; clears inline edit state.
     pub fn commit_inline_edit(&mut self) -> Option<RenameOutcome> {
         let edit = self.inline_edit.take()?;
-        let next = edit.draft.trim().to_owned();
+        let next = edit.editor.text().trim().to_owned();
         if next.is_empty() {
             return None;
         }
@@ -3223,26 +3316,53 @@ impl LeftRailState {
                 t.muted,
                 TextAlign::Left,
             );
-            let title_text = match self.inline_edit {
+            let folder_editor = match self.inline_edit {
                 Some(InlineEditState {
                     target: InlineEditTarget::Folder { ref original_name },
-                    ref draft,
-                }) if original_name == &folder.name => draft.to_uppercase(),
-                _ => folder.name.to_uppercase(),
+                    ref editor,
+                }) if original_name == &folder.name => Some(editor),
+                _ => None,
             };
+            let title_text = folder_editor.map_or_else(
+                || folder.name.to_uppercase(),
+                |ed| ed.text().to_uppercase(),
+            );
+            let title_rect = Rect::new(lx + 20.0, cursor_y + 4.0, (inner_w - 72.0).max(24.0), 16.0);
+            if let Some(ed) = folder_editor {
+                append_inline_edit_selection(
+                    scene,
+                    ed,
+                    format!("folder_edit_sel_{}", folder.name),
+                    title_rect,
+                    10.0 * 0.62,
+                    true,
+                    theme,
+                );
+            }
             push_text(
                 scene,
                 format!("{hdr_id}_title"),
-                lx + 20.0,
-                cursor_y + 4.0,
-                (inner_w - 72.0).max(24.0),
-                16.0,
+                title_rect.x,
+                title_rect.y,
+                title_rect.width,
+                title_rect.height,
                 title_text,
                 10.0,
                 true,
                 if editing_folder { t.text } else { t.muted },
                 TextAlign::Left,
             );
+            if let Some(ed) = folder_editor {
+                append_inline_edit_caret(
+                    scene,
+                    ed,
+                    format!("folder_edit_caret_{}", folder.name),
+                    title_rect,
+                    10.0 * 0.62,
+                    true,
+                    theme,
+                );
+            }
 
             let badge_x = lx + inner_w - 46.0;
             scene.push_quad(
@@ -3418,39 +3538,61 @@ impl LeftRailState {
                     sess.status.pip_color(theme),
                 ));
 
-                // Bold 11px session title
-                let editing_sess = matches!(
-                    self.inline_edit,
+                let sess_editor = match self.inline_edit {
                     Some(InlineEditState {
                         target: InlineEditTarget::Session { ref id },
-                        ..
-                    }) if id == &sess.id
-                );
-                let sess_title = match self.inline_edit {
-                    Some(InlineEditState {
-                        target: InlineEditTarget::Session { ref id },
-                        ref draft,
-                    }) if id == &sess.id => draft.as_str(),
-                    _ => sess.name.as_str(),
+                        ref editor,
+                    }) if id == &sess.id => Some(editor),
+                    _ => None,
                 };
+                let editing_sess = sess_editor.is_some();
+                let sess_title = sess_editor.map_or(sess.name.as_str(), TextEditor::text);
                 let link_badge_w = if sess.link_state == SessionLinkState::Connected {
                     0.0
                 } else {
                     46.0
                 };
-                push_text(
-                    scene,
-                    format!("session_title_{}", sess.id),
+                let title_rect = Rect::new(
                     lx + 68.0,
                     cursor_y + 11.0,
                     (inner_w - 102.0 - link_badge_w).max(24.0),
                     16.0,
+                );
+                if let Some(ed) = sess_editor {
+                    append_inline_edit_selection(
+                        scene,
+                        ed,
+                        format!("session_edit_sel_{}", sess.id),
+                        title_rect,
+                        11.0 * 0.62,
+                        false,
+                        theme,
+                    );
+                }
+                push_text(
+                    scene,
+                    format!("session_title_{}", sess.id),
+                    title_rect.x,
+                    title_rect.y,
+                    title_rect.width,
+                    title_rect.height,
                     sess_title,
                     11.0,
                     true,
                     if editing_sess { t.accent } else { t.text },
                     TextAlign::Left,
                 );
+                if let Some(ed) = sess_editor {
+                    append_inline_edit_caret(
+                        scene,
+                        ed,
+                        format!("session_edit_caret_{}", sess.id),
+                        title_rect,
+                        11.0 * 0.62,
+                        false,
+                        theme,
+                    );
+                }
 
                 // Optional link-state badge
                 if sess.link_state != SessionLinkState::Connected {
@@ -4302,27 +4444,59 @@ impl LeftRailState {
                     Z_PANEL,
                 );
 
-                let title_text = match self.inline_edit {
+                let folder_editor = match self.inline_edit {
                     Some(InlineEditState {
                         target: InlineEditTarget::Folder { ref original_name },
-                        ref draft,
-                    }) if original_name == &folder.name => draft.to_uppercase(),
-                    _ => folder.name.to_uppercase(),
+                        ref editor,
+                    }) if original_name == &folder.name => Some(editor),
+                    _ => None,
                 };
+                let title_text = folder_editor.map_or_else(
+                    || folder.name.to_uppercase(),
+                    |ed| ed.text().to_uppercase(),
+                );
                 let right_reserve = if show_delete { 46.0 } else { 26.0 };
-                push_text(
-                    scene,
-                    format!("{hdr_id}_title"),
+                let title_rect = Rect::new(
                     content_rect.x + 33.0,
                     cursor_y + 4.0,
                     (content_rect.width - 33.0 - right_reserve).max(20.0),
                     16.0,
+                );
+                if let Some(ed) = folder_editor {
+                    append_inline_edit_selection(
+                        scene,
+                        ed,
+                        format!("folder_edit_sel_{}", folder.name),
+                        title_rect,
+                        10.0 * 0.62,
+                        true,
+                        theme,
+                    );
+                }
+                push_text(
+                    scene,
+                    format!("{hdr_id}_title"),
+                    title_rect.x,
+                    title_rect.y,
+                    title_rect.width,
+                    title_rect.height,
                     title_text,
                     10.0,
                     true,
                     if editing_folder { t.text } else { t.muted },
                     TextAlign::Left,
                 );
+                if let Some(ed) = folder_editor {
+                    append_inline_edit_caret(
+                        scene,
+                        ed,
+                        format!("folder_edit_caret_{}", folder.name),
+                        title_rect,
+                        10.0 * 0.62,
+                        true,
+                        theme,
+                    );
+                }
 
                 let cnt_str = folder_sessions.len().to_string();
                 let badge_w = ((cnt_str.len() as f64) * 6.0 + 10.0).max(18.0);
@@ -4773,20 +4947,15 @@ impl LeftRailState {
         ));
 
         // Bold 11px session title or inline rename draft
-        let editing_sess = matches!(
-            self.inline_edit,
+        let sess_editor = match self.inline_edit {
             Some(InlineEditState {
                 target: InlineEditTarget::Session { ref id },
-                ..
-            }) if id == &sess.id
-        );
-        let sess_title = match self.inline_edit {
-            Some(InlineEditState {
-                target: InlineEditTarget::Session { ref id },
-                ref draft,
-            }) if id == &sess.id => draft.as_str(),
-            _ => sess.name.as_str(),
+                ref editor,
+            }) if id == &sess.id => Some(editor),
+            _ => None,
         };
+        let editing_sess = sess_editor.is_some();
+        let sess_title = sess_editor.map_or(sess.name.as_str(), TextEditor::text);
         let link_label = if sess.is_disconnected() {
             Some("DISCONNECTED")
         } else if sess.link_state == SessionLinkState::Reconnecting {
@@ -4795,6 +4964,12 @@ impl LeftRailState {
             None
         };
         let link_badge_w = if link_label.is_some() { 70.0 } else { 0.0 };
+        let title_rect = Rect::new(
+            card_x + 68.0,
+            card_y + 11.0,
+            (tile_rect.width - 104.0 - link_badge_w).max(24.0),
+            16.0,
+        );
         if editing_sess {
             scene.push_quad(
                 SceneQuad::new(
@@ -4809,20 +4984,42 @@ impl LeftRailState {
                 .with_border(t.accent, 1.0)
                 .with_z_layer(Z_PANEL),
             );
+            if let Some(ed) = sess_editor {
+                append_inline_edit_selection(
+                    scene,
+                    ed,
+                    format!("session_edit_sel_{}", sess.id),
+                    title_rect,
+                    11.0 * 0.62,
+                    false,
+                    theme,
+                );
+            }
         }
         push_text(
             scene,
             format!("session_title_{}", sess.id),
-            card_x + 68.0,
-            card_y + 11.0,
-            (tile_rect.width - 104.0 - link_badge_w).max(24.0),
-            16.0,
+            title_rect.x,
+            title_rect.y,
+            title_rect.width,
+            title_rect.height,
             sess_title,
             11.0,
             true,
             if editing_sess { t.accent } else { t.text },
             TextAlign::Left,
         );
+        if let Some(ed) = sess_editor {
+            append_inline_edit_caret(
+                scene,
+                ed,
+                format!("session_edit_caret_{}", sess.id),
+                title_rect,
+                11.0 * 0.62,
+                false,
+                theme,
+            );
+        }
 
         // Optional amber DISCONNECTED / RECONNECTING pill (`session_reconnect_<id>`)
         let mut reconn_rect: Option<(String, Rect)> = None;
