@@ -3,12 +3,12 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    read_frame, write_frame, AbilityManifest, ClientIdentity, CtlClient, CtlError, Envelope,
+    read_frame, write_frame, AbilityManifest, ClientIdentity, Clock, CtlClient, CtlError, Envelope,
     ErrorCode, HelloParams, PeerAuthPolicy, PeerRole, RegisterParams, UptimeClock,
     FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
     PROTOCOL_VERSION_STR,
@@ -788,11 +788,33 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
     fs::create_dir_all(&libexec)?;
     fs::set_permissions(&libexec, fs::Permissions::from_mode(0o700))?;
 
+    // Case 2 tests delivery of an emitted diagnostic. Start its clock only after
+    // the write so process scheduling cannot consume the diagnostic budget.
+    // Case 1 still measures the real timeout. The client has its own wall limit.
+    struct DiagnosticClock {
+        marker: PathBuf,
+        start: OnceLock<u64>,
+    }
+
+    impl Clock for DiagnosticClock {
+        fn now_ms(&self) -> u64 {
+            if self.start.get().is_none() && !self.marker.is_file() {
+                return 0;
+            }
+            let now = UptimeClock::new().now_ms();
+            now.saturating_sub(*self.start.get_or_init(|| now))
+        }
+
+        fn sleep(&self, duration: Duration) {
+            thread::sleep(duration);
+        }
+    }
+
     // Helper prints diagnostic stderr and exits non-zero without ever registering.
     let failing_bin = libexec.join("fail-helper");
     fs::write(
         &failing_bin,
-        "#!/bin/sh\necho 'fatal: missing hardware calibration' >&2\nexit 42\n",
+        "#!/bin/sh\necho 'fatal: missing hardware calibration' >&2 || exit 1\n: > \"$0.ready\" || exit 1\nexit 42\n",
     )?;
     fs::set_permissions(&failing_bin, fs::Permissions::from_mode(0o700))?;
 
@@ -824,7 +846,13 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
 
     // Case 1: Launcher succeeds (simulating slow/wedged launchd job) but service never registers -> Timeout.
     let sock1 = tmp.path().join("owod1.sock");
-    let stall_launcher = Arc::new(MockLauncher::new(|_svc, _spec, _sock| {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let stall_launcher = Arc::new(MockLauncher::new(move |_svc, _spec, _sock| {
+        started_tx.send(()).map_err(|e| LaunchFailure {
+            message: e.to_string(),
+            stderr_tail: None,
+            recovery_cmd: "restart fixture".to_owned(),
+        })?;
         Ok(LaunchOutcome {
             pid: None,
             method: "launchctl_kickstart".to_owned(),
@@ -857,7 +885,7 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
     });
 
     // While cold-start is waiting, service.health MUST remain fast and unblocked (hub.lock() not held!).
-    thread::sleep(Duration::from_millis(50));
+    started_rx.recv_timeout(Duration::from_secs(2))?;
     let health_start = Instant::now();
     let mut health_cli = connect_client(&sock1, PeerRole::Client, "health-probe", None)?;
     let _health = health_cli.call("service.health", Map::new())?;
@@ -888,7 +916,11 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
     let mut cfg2 = HubConfig::in_dir(tmp.path());
     cfg2.boot_reconcile_window_ms = 0;
     cfg2.cold_start_timeout_ms = 500;
-    let hub2 = MicrokernelHub::open(cfg2)?;
+    let clock = DiagnosticClock {
+        marker: failing_bin.with_extension("ready"),
+        start: OnceLock::new(),
+    };
+    let hub2 = MicrokernelHub::open_with_clock(cfg2, Arc::new(clock))?;
     let mut server2 = HubServer::bind(&sock2, hub2)?;
     let mut cli2 = connect_client(&sock2, PeerRole::Client, "broken-caller", None)?;
     let broken_err = cli2
@@ -911,6 +943,7 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
         "unexpected error code: {broken_err:?}"
     );
     if let CtlError::Remote(obj) = &broken_err {
+        assert!(failing_bin.with_extension("ready").is_file());
         let data = obj.data.as_ref().ok_or("expected structured error data")?;
         let stderr_tail = data
             .get("stderr_tail")
@@ -920,6 +953,8 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
             stderr_tail.contains("missing hardware calibration"),
             "expected stderr_tail to include helper stderr, got: {data:?}"
         );
+    } else {
+        return Err(format!("expected remote failure, got {broken_err:?}").into());
     }
     server2.stop();
 
