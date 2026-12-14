@@ -7,6 +7,11 @@ cd "$ROOT_DIR"
 echo "==> [1/8] cargo test --workspace --locked --all-features"
 cargo test --workspace --locked --all-features
 
+echo "==> Tier 5 OwO Control audit and replay evidence"
+# Keep the historical exception list frozen even if the inventory changes.
+echo '8430e890e1e2fe42130e764cc997f8f1d61879bf53b825c17d367be7cdacf88d  spec/control-parity/debt-ed089b7.txt' | shasum -a 256 -c -
+cargo test --locked --all-features -p owo-mux --test control_parity -- --show-output
+
 echo "==> [2/8] cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 

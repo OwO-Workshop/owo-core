@@ -23,6 +23,10 @@ bash scripts/ci.sh
 
 `scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `OwO Mux.app` bundle layout check (`scripts/package-mux-app.sh --check`), the `owo-cli` zero-`rusqlite` boundary check, the 9-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
 
+## Tier 5 — OwO Control parity
+
+Preserve unit, integration, sim/soak and agent fuzzing. Apply the [parity contract](spec/control-parity/README.md) to every new or changed product and human action, including UI-only changes. Update the inventory, exercise the human entry, CLI and MCP via the same owner through `owod`, and provide replayable evidence in the ticket and PR. Never expand the frozen debt list. Missing or blocked coverage must stay visible.
+
 ## Ticket runbook
 
 - Merge level: Free rein. Agents may merge after reviews and checks pass (`RULE-013`).

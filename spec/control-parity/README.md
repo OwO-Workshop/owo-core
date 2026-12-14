@@ -1,0 +1,40 @@
+# Tier 5 — OwO Control parity
+
+Keep unit, integration, simulation/soak and agent fuzzing. For every new or changed product, map each human intent to one owning service through `owod`. Views render published state. They must send mutations through the same Control action available to a person and an agent.
+
+## Replay from Core
+
+```sh
+cargo test --locked -p owo-mux --test control_parity -- --nocapture
+```
+
+The first CI gate also prints this audit and verifies the historical debt checksum. Read the JSON lines for route declarations, gaps and verified cases. A green run only means the registered cases and inventory checks passed.
+
+[Inventory](inventory.json) groups actions by service. Each action inherits the group's human surface, observed result and source. Split a group into finer case evidence when controls have different effects. The runner expands `service.action` into expected `owo service action` and `owo_service_action` names. A generated name makes no claim about availability.
+
+- **declared-only** records a candidate action from compiled Core manifests or a pinned companion snapshot. The human field names the surface to inspect.
+- **verified** applies exclusively to a successful runtime case and revision. Only the test emits it. Other inputs and entry points stay unverified.
+- **missing** identifies an absent owner route or direct bypass.
+- **blocked** records a missing prerequisite or unavailable replay.
+- **non-action** requires a reason explaining why there is no product intent.
+
+The six compiled Core manifests must exactly match the Core action inventory. Component IDs under `crates/*/owo-component.json` must match the inventoried Core services. The 68 unverified actions in [the frozen list](debt-ed089b7.txt) were present at ed089b7. Never add entries. An additional action requires an executable case in `CASES`, even after inventory updates. Register new service manifests in the [runner](../../crates/owo-mux/tests/control_parity.rs) too. Remove retired routes from current inventory and case registration.
+
+Manifest comparison cannot discover a new UI-only bypass, changed semantics of an existing verb or a new use of a historical name. Review the diff against every button, shortcut, preference, file action and alternate entry point. Require a new replay for every changed intent, including legacy routes. Add unresolved gaps explicitly. Keep approval pending on missing or blocked product evidence.
+
+## Runtime evidence
+
+The reference case presses K1 through the production simulator event bridge and attach loop. It replays equivalent input through the CLI parser and dynamic dispatcher, then through MCP stdio JSON-RPC. Each starts a fresh `owod` hub on a private Unix socket, the same hardware service implementation, fixed clock, idle display and virtual Pad. This exercises the simulator event path and in-process command front ends. Physical hardware, window hit testing and executable startup remain outside this case.
+
+Success requires one delivery and one emitted key event, an active display and matching CLI/MCP typed results. A transport conflict requires one delivery, zero emitted events, unchanged retained state and equivalent CLI/MCP errors. The simulator has no returned RPC body. Its observable outcome comes from the owner state and transport. The comparator must reject a synthetic extra effect. The inventory test also rejects an extra command and a missing case.
+
+## Adding a product or action
+
+1. Record the exact gesture, service action, payload, initial fixture and owner observables in the ticket. Update inventory and the product manifest. Run the failing test before implementation.
+2. Write a replay returning `Result<()>` in the runner or a test module and register `("service.action", check)` in `CASES`. Exercise all human entry points, CLI and MCP with equivalent isolated starting states. Drive production handlers. Observe from an independent Control subscriber or a retained-state read and an effect counter.
+3. Compare domain results, error codes, events, retained state and durable effects. Ignore only documented volatile fields. Assert exactly one successful mutation, zero mutations for read-only actions and no duplicate delivery on rejected or timed-out calls. For asynchronous actions wait for completion with a deadline, then check final state including late effects. Include a deliberately divergent observation and show that comparison fails.
+4. Attach the revision, commands, fixture, transcripts and unresolved cases to both ticket and PR. Scope every verified claim to the tested intent and conditions.
+
+Swift and other companion repos should export their registered command names in product CI, compare against their own versioned inventory and fail on drift. Run the same scenario in XCTest or the native test framework against a temporary hub. Invoke the actual view action, then use `owo` and `owo mcp` against that same service implementation in equivalent fixtures. Publish the same JSON fields with the ticket evidence. Update Core snapshots after review.
+
+Speak and Macros snapshots come from Swift command declarations in `Sources`. Harness entries are projected from MCP tool names in `tools/mcp/src/tools.rs`. Their source fields identify the reviewed commits. Core CI does not fetch or execute sibling repos. The hardware fixture, site and package tap have separate scope notes in the inventory. The CLI, MCP adapter, broker and SSH transport are infrastructure for the service actions. Review any independent human-facing operation they introduce separately.

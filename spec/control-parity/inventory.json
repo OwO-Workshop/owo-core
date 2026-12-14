@@ -1,0 +1,249 @@
+{
+  "services": [
+    {
+      "service": "auth",
+      "source": "core",
+      "human": "Account picker and profile commands",
+      "observable": "Selected account, sessions and probe results",
+      "actions": [
+        "auth.list",
+        "auth.login",
+        "auth.logout",
+        "auth.probe",
+        "auth.probe_report",
+        "auth.profile_upsert",
+        "auth.reconnect_complete",
+        "auth.reconnect_fail",
+        "auth.session_register",
+        "auth.session_remove",
+        "auth.switch",
+        "auth.switch_confirm"
+      ]
+    },
+    {
+      "service": "buddy",
+      "source": "core",
+      "human": "Buddy panel and minigame controls",
+      "observable": "Buddy status, care and animation events",
+      "actions": [
+        "buddy.animate",
+        "buddy.ask",
+        "buddy.care",
+        "buddy.config_sync",
+        "buddy.equip",
+        "buddy.list",
+        "buddy.minigame_input",
+        "buddy.minigame_start",
+        "buddy.minigame_stop",
+        "buddy.observe_log",
+        "buddy.pack_reload",
+        "buddy.prop_event",
+        "buddy.select",
+        "buddy.set_brain",
+        "buddy.status"
+      ]
+    },
+    {
+      "service": "hw",
+      "source": "core",
+      "human": "Simulator, display and Pad controls",
+      "observable": "Display state and transport events",
+      "actions": [
+        "hw.asset_upload",
+        "hw.capture",
+        "hw.draw",
+        "hw.inject",
+        "hw.lease_acquire",
+        "hw.lease_release",
+        "hw.led",
+        "hw.sim",
+        "hw.sleep",
+        "hw.status",
+        "hw.tone",
+        "hw.wake"
+      ]
+    },
+    {
+      "service": "mux",
+      "source": "core",
+      "human": "OwO Mux session navigation and input",
+      "observable": "Selected session, capture and input events",
+      "actions": [
+        "mux.capture",
+        "mux.inject",
+        "mux.session_next",
+        "mux.session_prev",
+        "mux.status"
+      ]
+    },
+    {
+      "service": "ptyd",
+      "source": "core",
+      "human": "OwO Mux folders, boxes and terminals",
+      "observable": "Session tree, scrollback, files and PTY writes",
+      "actions": [
+        "ptyd.artifact_pull",
+        "ptyd.auth_handoff",
+        "ptyd.box_probe",
+        "ptyd.box_register",
+        "ptyd.box_status",
+        "ptyd.box_wake",
+        "ptyd.file_push",
+        "ptyd.folder_create",
+        "ptyd.folder_delete",
+        "ptyd.folder_list",
+        "ptyd.folder_rename",
+        "ptyd.reconnect",
+        "ptyd.session_close",
+        "ptyd.session_create",
+        "ptyd.session_list",
+        "ptyd.session_move",
+        "ptyd.session_rename",
+        "ptyd.session_resize",
+        "ptyd.session_scrollback",
+        "ptyd.session_send"
+      ]
+    },
+    {
+      "service": "stats",
+      "source": "core",
+      "human": "Stats panel and cadence controls",
+      "observable": "Published snapshots and cadence",
+      "actions": [
+        "stats.set_cadence",
+        "stats.set_usage",
+        "stats.snapshot",
+        "stats.status",
+        "stats.sync_state"
+      ]
+    },
+    {
+      "service": "speak",
+      "source": "bb2be25",
+      "human": "Speak Studio",
+      "observable": "Recording, transcript and preferences",
+      "actions": [
+        "speak.camera_overlay_set",
+        "speak.camera_status",
+        "speak.capture",
+        "speak.dictation_cancel",
+        "speak.dictation_delete",
+        "speak.dictation_list",
+        "speak.dictation_read",
+        "speak.dictation_start",
+        "speak.dictation_stop",
+        "speak.dictation_toggle",
+        "speak.dictation_write",
+        "speak.inject",
+        "speak.meeting_delete",
+        "speak.meeting_list",
+        "speak.meeting_read",
+        "speak.meeting_start",
+        "speak.meeting_status",
+        "speak.meeting_stop",
+        "speak.panel_close",
+        "speak.panel_open",
+        "speak.skin_set",
+        "speak.snippet_delete",
+        "speak.snippet_list",
+        "speak.snippet_read",
+        "speak.snippet_upsert",
+        "speak.status"
+      ]
+    },
+    {
+      "service": "macros",
+      "source": "fecfbf2",
+      "human": "Macros panel",
+      "observable": "Bindings and emitted input",
+      "actions": [
+        "macros.capture_start",
+        "macros.capture_stop",
+        "macros.delete",
+        "macros.devices",
+        "macros.inject",
+        "macros.list",
+        "macros.list_layers",
+        "macros.panel_close",
+        "macros.panel_open",
+        "macros.status",
+        "macros.trigger",
+        "macros.upsert"
+      ]
+    },
+    {
+      "service": "harness",
+      "source": "a60e08a",
+      "human": "Harness tools and control panel",
+      "observable": "Tool result and workspace changes",
+      "actions": [
+        "harness.artifact",
+        "harness.info",
+        "harness.keep_awake",
+        "harness.list_artifacts",
+        "harness.list_audits",
+        "harness.list_docs",
+        "harness.list_skills",
+        "harness.monitor_snapshot",
+        "harness.new_chat",
+        "harness.new_ticket",
+        "harness.proof",
+        "harness.propose_config_edit",
+        "harness.read_doc",
+        "harness.request_script_action",
+        "harness.sync",
+        "harness.ticket"
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "product": "mux",
+      "human": "Ticket polling, helper launch and artifact scan",
+      "status": "missing",
+      "reason": "Direct integrations require owner routes and replay"
+    },
+    {
+      "product": "hw",
+      "human": "Physical Pad input and standalone simulator mode",
+      "status": "blocked",
+      "reason": "Requires a physical device and separate routing evidence"
+    },
+    {
+      "product": "speak",
+      "human": "Studio vault operations",
+      "status": "blocked",
+      "reason": "Pending owner-path replay in Speak"
+    },
+    {
+      "product": "macros",
+      "human": "Pause and device reset",
+      "status": "missing",
+      "reason": "No matching route at snapshot revision"
+    },
+    {
+      "product": "harness",
+      "human": "Direct panel and artifact operations",
+      "status": "blocked",
+      "reason": "Harness tool names alone do not establish owod routing"
+    },
+    {
+      "product": "owo-hardware",
+      "human": "Firmware buttons and device effects",
+      "status": "blocked",
+      "reason": "Physical fixture required"
+    },
+    {
+      "product": "owo-site",
+      "human": "Static marketing content",
+      "status": "non-action",
+      "reason": "Published content has no product service intent"
+    },
+    {
+      "product": "homebrew-owo",
+      "human": "Package formulas",
+      "status": "non-action",
+      "reason": "Distribution metadata has no product service intent"
+    }
+  ]
+}
