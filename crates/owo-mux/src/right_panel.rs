@@ -124,6 +124,8 @@ pub struct ArtifactEntry {
     pub updated_label: String,
     pub preview: String,
     pub path: Option<PathBuf>,
+    /// Populated for remote-host `ArtifactRef` entries that must be pulled via `ptyd.artifact_pull`.
+    pub remote_ref: Option<owo_ctl::ArtifactRef>,
 }
 
 /// Severity/role of a single line inside Contextual Agent mode.
@@ -225,6 +227,8 @@ pub struct RightPanelState {
     pub preview_artifact_idx: Option<usize>,
     /// Queued external open request for `.html`/`.png`/`.pdf` artifacts clicked by the user.
     pub pending_artifact_open: Option<PathBuf>,
+    /// Queued remote `ptyd.artifact_pull` request when a remote artifact entry is selected.
+    pub pending_artifact_pull: Option<owo_ctl::ArtifactRef>,
     /// 8-bar normalized waveform amplitudes (`0..=100`) rendered in the Speak Floating Pill.
     pub speak_bars: [u8; 8],
     /// Whether `speak.encrypt` (`.owoe · keychain`) is enabled vs `0600 · local`.
@@ -324,6 +328,7 @@ impl RightPanelState {
                     updated_label: "2m ago".into(),
                     preview: "Wave 2D right-panel, overgrown monitor/wire, and unified settings parity plan.".into(),
                     path: None,
+                    remote_ref: None,
                 },
                 ArtifactEntry {
                     title: "critique-digest.md".into(),
@@ -331,6 +336,7 @@ impl RightPanelState {
                     updated_label: "just now".into(),
                     preview: "Variant #16 visual parity audit across Ancient Temple, Space, and 4 Boring palettes.".into(),
                     path: None,
+                    remote_ref: None,
                 },
                 ArtifactEntry {
                     title: "0xProto Font Spec".into(),
@@ -338,11 +344,13 @@ impl RightPanelState {
                     updated_label: "5m ago".into(),
                     preview: "Bundled OFL-1.1 0xProto monospace metrics and tabular numerals specification.".into(),
                     path: None,
+                    remote_ref: None,
                 },
             ],
             open_ticket_idx: None,
             preview_artifact_idx: None,
             pending_artifact_open: None,
+            pending_artifact_pull: None,
             speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
@@ -372,6 +380,7 @@ impl RightPanelState {
             open_ticket_idx: None,
             preview_artifact_idx: None,
             pending_artifact_open: None,
+            pending_artifact_pull: None,
             speak_bars: [16, 16, 16, 16, 16, 16, 16, 16],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
@@ -777,7 +786,12 @@ impl RightPanelState {
                 self.preview_artifact_idx = None;
             } else {
                 if let Some(art) = self.artifacts.get_mut(idx) {
-                    if let Some(ref path) = art.path {
+                    if let Some(remote) = art.remote_ref.clone() {
+                        let host = remote.host_id.as_deref().unwrap_or("remote");
+                        art.preview = format!("Pulling {} from {host}...", art.title);
+                        self.pending_artifact_pull = Some(remote);
+                        self.pending_artifact_open = None;
+                    } else if let Some(ref path) = art.path {
                         if crate::live_data::is_external_open_artifact(path) {
                             art.preview =
                                 format!("Opening {} externally ({})", art.title, art.kind);
@@ -800,14 +814,16 @@ impl RightPanelState {
     /// re-triggering external open actions.
     pub fn refresh_selected_artifact_preview(&mut self, idx: usize) {
         if let Some(art) = self.artifacts.get_mut(idx) {
-            if let Some(ref path) = art.path {
-                if crate::live_data::is_external_open_artifact(path) {
-                    art.preview = format!("External {} artifact ({})", art.kind, art.title);
-                } else {
-                    art.preview = crate::live_data::read_file_preview(
-                        path,
-                        crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
-                    );
+            if art.remote_ref.is_none() {
+                if let Some(ref path) = art.path {
+                    if crate::live_data::is_external_open_artifact(path) {
+                        art.preview = format!("External {} artifact ({})", art.kind, art.title);
+                    } else {
+                        art.preview = crate::live_data::read_file_preview(
+                            path,
+                            crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
+                        );
+                    }
                 }
             }
             self.preview_artifact_idx = Some(idx);
@@ -817,6 +833,51 @@ impl RightPanelState {
     /// Drains any pending external open action queued by clicking an `.html`/`.png`/`.pdf` artifact.
     pub fn take_pending_artifact_open(&mut self) -> Option<PathBuf> {
         self.pending_artifact_open.take()
+    }
+
+    /// Drains any pending remote `ptyd.artifact_pull` request queued by selecting a remote artifact.
+    pub fn take_pending_artifact_pull(&mut self) -> Option<owo_ctl::ArtifactRef> {
+        self.pending_artifact_pull.take()
+    }
+
+    /// Applies a completed `ptyd.artifact_pull` result, updating the entry to its cached local path
+    /// and loading an inline preview or queuing an external open for `.html`/`.png`/`.pdf`.
+    pub fn apply_pulled_artifact(&mut self, artifact_id: &str, local_path: PathBuf) -> bool {
+        let Some((idx, art)) = self.artifacts.iter_mut().enumerate().find(|(_, a)| {
+            a.remote_ref
+                .as_ref()
+                .is_some_and(|r| r.artifact_id == artifact_id)
+        }) else {
+            return false;
+        };
+        art.path = Some(local_path.clone());
+        art.remote_ref = None;
+        if crate::live_data::is_external_open_artifact(&local_path) {
+            art.preview = format!("Opening {} externally ({})", art.title, art.kind);
+            self.pending_artifact_open = Some(local_path);
+        } else {
+            art.preview = crate::live_data::read_file_preview(
+                &local_path,
+                crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
+            );
+            self.pending_artifact_open = None;
+        }
+        self.preview_artifact_idx = Some(idx);
+        true
+    }
+
+    /// Records a remote `ptyd.artifact_pull` error cleanly on the matching artifact preview.
+    pub fn apply_artifact_pull_error(&mut self, artifact_id: &str, reason: &str) -> bool {
+        let Some((idx, art)) = self.artifacts.iter_mut().enumerate().find(|(_, a)| {
+            a.remote_ref
+                .as_ref()
+                .is_some_and(|r| r.artifact_id == artifact_id)
+        }) else {
+            return false;
+        };
+        art.preview = format!("Remote pull failed: {reason}");
+        self.preview_artifact_idx = Some(idx);
+        true
     }
 
     pub fn clear_artifact_preview(&mut self) {

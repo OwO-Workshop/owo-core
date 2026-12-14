@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,15 +28,17 @@ use serde_json::{json, Map, Value};
 
 use crate::agent_profile::{detect_agent_profile, split_command_line, AgentCapabilities};
 use crate::db::{
-    default_ptyd_data_dir, ensure_hardened_dir, DbError, FolderDeleteReport, FolderRecord,
-    NewSessionRecord, PtydStore, SessionRecord,
+    default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
+    ensure_hardened_dir, DbError, FolderDeleteReport, FolderRecord, NewSessionRecord, PtydStore,
+    SessionRecord,
 };
 use crate::multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
-    build_ssh_session_args, build_ssm_session_args, prepare_handoff_markdown_path,
-    provider_profile_env_vars, validate_auth_label, ArtifactPullOutcome, ArtifactPuller,
-    AuthHandoffReport, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
-    CommandRunner, LinkState, MultiBoxError, NoopAuthRotationHook, SystemCommandRunner,
+    build_ssh_control_exit_args, build_ssh_session_args, build_ssm_session_args,
+    prepare_handoff_markdown_path, provider_profile_env_vars, validate_auth_label,
+    validate_control_path_str, ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport,
+    AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker, CommandRunner,
+    FilePushOutcome, LinkState, MultiBoxError, NoopAuthRotationHook, SystemCommandRunner,
     TransportKind,
 };
 use crate::pty::{
@@ -496,12 +499,20 @@ pub struct PtydConfig {
 
 impl PtydConfig {
     /// Creates a [`PtydConfig`] rooted inside `data_dir` (ideal for tests and isolated roots).
+    /// Keeps `ssh_control_dir` inside `data_dir/owo-ctl` when short enough for macOS `SUN_LEN`,
+    /// otherwise falls back to `$DARWIN_USER_TEMP_DIR/owo-ctl`; tests may override the field directly.
     #[must_use]
     pub fn in_dir(data_dir: &Path) -> Self {
+        let candidate_ctl = data_dir.join("owo-ctl");
+        let ssh_control_dir = if validate_control_path_str(&candidate_ctl.join("%C")).is_ok() {
+            candidate_ctl
+        } else {
+            default_ssh_control_dir_path()
+        };
         Self {
             db_path: data_dir.join("ptyd.db"),
             artifact_cache_dir: data_dir.join("artifact-cache"),
-            ssh_control_dir: data_dir.join("ssh-control"),
+            ssh_control_dir,
             handoff_scratch_dir: data_dir.join("handoff"),
             max_ring_bytes: DEFAULT_MAX_RING_BYTES,
             max_ring_lines: DEFAULT_MAX_RING_LINES,
@@ -514,10 +525,13 @@ impl PtydConfig {
         }
     }
 
-    /// Resolves the canonical production configuration under `~/.owo/products/ptyd/`.
+    /// Resolves the canonical production configuration under `~/.owo/products/ptyd/`,
+    /// placing SSH ControlMaster sockets in hardened `$DARWIN_USER_TEMP_DIR/owo-ctl`.
     pub fn default_production() -> Result<Self, PtydError> {
         let dir = default_ptyd_data_dir()?;
-        Ok(Self::in_dir(&dir))
+        let mut cfg = Self::in_dir(&dir);
+        cfg.ssh_control_dir = default_ssh_control_dir()?;
+        Ok(cfg)
     }
 }
 
@@ -671,6 +685,16 @@ struct ReconnectBoxParams {
 #[derive(Debug, Deserialize)]
 struct ArtifactPullParams {
     artifact: ArtifactRef,
+    #[serde(default)]
+    ssh_target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FilePushParams {
+    host_id: String,
+    local_path: String,
+    #[serde(default)]
+    remote_dest: Option<String>,
     #[serde(default)]
     ssh_target: Option<String>,
 }
@@ -940,13 +964,29 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_pull",
-                "Pull a remote ArtifactRef via ssh -O check and (host_id, sha256) cache.",
+                "Pull remote ArtifactRef via ssh -O check and cache.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
                 schema(
                     &["artifact"],
                     &[("artifact", "object"), ("ssh_target", "string")],
+                ),
+            ),
+            cmd(
+                "file_push",
+                "Upload local file to remote SSH host via ControlMaster scp.",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                false,
+                schema(
+                    &["host_id", "local_path"],
+                    &[
+                        ("host_id", "string"),
+                        ("local_path", "string"),
+                        ("remote_dest", "string"),
+                        ("ssh_target", "string"),
+                    ],
                 ),
             ),
             cmd(
@@ -1427,38 +1467,129 @@ impl PtydService {
         Ok(self.store.delete_folder_safe_ungroup(folder_id)?)
     }
 
-    /// Triggers reconnect on a remote box by probing its SSH ControlMaster (for SSH boxes)
-    /// and updating [`BoxLinkTracker`].
+    /// Triggers reconnect on a remote box:
+    /// - For `TransportKind::Ssh`, probes `ssh -O check`; on failure clears stale ControlMasters
+    ///   (`ssh -O exit` + unlinking unconnectable sockets), respawns dead PTYs from `spawn_configs`
+    ///   if present, and transitions [`BoxLinkTracker`] to `Connected` or `Disconnected`/`Offline`.
+    /// - For `TransportKind::Ssm`, checks/respawns active SSM PTYs and always transitions out of
+    ///   `Reconnecting` (`Connected` when a live PTY exists, `Disconnected` otherwise).
     pub fn reconnect_box(&mut self, host_id: &str) -> Result<BoxLinkSnapshot, PtydError> {
         let snap = self.boxes.begin_reconnect(host_id)?;
-        if snap.transport == TransportKind::Ssh {
-            let target = snap
-                .ssh_target
-                .clone()
-                .unwrap_or_else(|| host_id.to_owned());
-            let control_dir = ensure_hardened_dir(&self.config.ssh_control_dir)?;
-            let check_args = build_ssh_control_check_args(&target, &control_dir.join("%C"))?;
-            match self.config.command_runner.run("ssh", &check_args) {
-                Ok(out) if out.success() => {
-                    return Ok(self.boxes.record_probe_success(host_id)?);
+        match snap.transport {
+            TransportKind::Local => Ok(snap),
+            TransportKind::Ssh => {
+                let target = snap
+                    .ssh_target
+                    .clone()
+                    .unwrap_or_else(|| host_id.to_owned());
+                let control_dir = ensure_hardened_dir(&self.config.ssh_control_dir)?;
+                let control_path = control_dir.join("%C");
+                let check_args = build_ssh_control_check_args(&target, &control_path)?;
+                let first_err = match self.config.command_runner.run("ssh", &check_args) {
+                    Ok(out) if out.success() => {
+                        let _ = self.respawn_dead_sessions_for_host(host_id);
+                        return Ok(self.boxes.record_probe_success(host_id)?);
+                    }
+                    Ok(out) => {
+                        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        if msg.is_empty() {
+                            format!("ssh -O check exited with status {}", out.status_code)
+                        } else {
+                            msg
+                        }
+                    }
+                    Err(err) => err.to_string(),
+                };
+
+                // Clear any stale ControlMaster before failing or respawning detached PTYs.
+                if let Ok(exit_args) = build_ssh_control_exit_args(&target, &control_path) {
+                    let _ = self.config.command_runner.run("ssh", &exit_args);
                 }
-                Ok(out) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    let detail = if msg.is_empty() {
-                        format!("ssh -O check exited with status {}", out.status_code)
-                    } else {
-                        msg
-                    };
-                    return Ok(self.boxes.record_probe_failure(host_id, detail, false)?);
+                remove_stale_sockets_in_dir(&control_dir);
+
+                if self.respawn_dead_sessions_for_host(host_id) > 0 {
+                    if let Ok(out) = self.config.command_runner.run("ssh", &check_args) {
+                        if out.success() {
+                            return Ok(self.boxes.record_probe_success(host_id)?);
+                        }
+                    }
                 }
-                Err(err) => {
-                    return Ok(self
-                        .boxes
-                        .record_probe_failure(host_id, err.to_string(), false)?);
+                Ok(self.boxes.record_probe_failure(host_id, first_err, false)?)
+            }
+            TransportKind::Ssm => {
+                let _ = self.respawn_dead_sessions_for_host(host_id);
+                let has_live = self.has_live_session_for_host(host_id)?;
+                if has_live {
+                    Ok(self.boxes.record_probe_success(host_id)?)
+                } else {
+                    Ok(self.boxes.record_probe_failure(
+                        host_id,
+                        "no live SSM session available after reconnect",
+                        false,
+                    )?)
                 }
             }
         }
-        Ok(snap)
+    }
+
+    fn has_live_session_for_host(&self, host_id: &str) -> Result<bool, PtydError> {
+        for rec in self.store.list_sessions()? {
+            if rec.host_id == host_id {
+                if let Some(pty) = self.live_ptys.get(&rec.session_id) {
+                    if pty.metrics().is_ok_and(|m| m.alive) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn respawn_dead_sessions_for_host(&mut self, host_id: &str) -> usize {
+        let Ok(records) = self.store.list_sessions() else {
+            return 0;
+        };
+        let mut respawned = 0usize;
+        for rec in records {
+            if rec.host_id != host_id {
+                continue;
+            }
+            let sid = rec.session_id;
+            let already_alive = self
+                .live_ptys
+                .get(&sid)
+                .is_some_and(|pty| pty.metrics().is_ok_and(|m| m.alive));
+            if already_alive {
+                continue;
+            }
+            let Some(mut cfg) = self.spawn_configs.get(&sid).cloned() else {
+                continue;
+            };
+            if let Some(mut dead) = self.live_ptys.remove(&sid) {
+                if let Ok(snap) = dead.scrollback_snapshot() {
+                    let _ = self.store.save_session_scrollback(&sid, &snap);
+                    cfg.initial_scrollback = snap;
+                }
+                dead.terminate();
+            } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
+                cfg.initial_scrollback = saved;
+            }
+            match LivePtySession::spawn_with_log_sink(
+                sid.clone(),
+                &cfg,
+                Some(self.log_tx.clone()),
+            ) {
+                Ok(live) => {
+                    self.live_ptys.insert(sid.clone(), live);
+                    let _ = self.store.update_session_status(&sid, "running");
+                    respawned = respawned.saturating_add(1);
+                }
+                Err(_) => {
+                    let _ = self.store.update_session_status(&sid, "exited");
+                }
+            }
+        }
+        respawned
     }
 
     /// Pulls a remote (or local) [`ArtifactRef`] using `ssh -O check` ControlMaster probe
@@ -1471,6 +1602,24 @@ impl PtydService {
         Ok(self
             .puller
             .pull(&self.store, &mut self.boxes, artifact, ssh_target)?)
+    }
+
+    /// Uploads a validated local regular file to a remote SSH host over its active ControlMaster
+    /// (`ssh -O check` + hardened `scp -s`) and returns the uploaded remote path.
+    pub fn push_file(
+        &mut self,
+        host_id: &str,
+        local_path: &Path,
+        remote_dest: Option<&str>,
+        ssh_target: Option<&str>,
+    ) -> Result<FilePushOutcome, PtydError> {
+        Ok(self.puller.push_file(
+            &mut self.boxes,
+            host_id,
+            local_path,
+            remote_dest,
+            ssh_target,
+        )?)
     }
 
     /// Executes the Tier 1 / Tier 2 / Tier 3 fleet auth switch handoff across all active sessions
@@ -1795,6 +1944,16 @@ impl PtydService {
                 let outcome = self.pull_artifact(&params.artifact, params.ssh_target.as_deref())?;
                 to_map(&outcome)
             }
+            "file_push" => {
+                let params: FilePushParams = parse_args(val, action)?;
+                let outcome = self.push_file(
+                    &params.host_id,
+                    Path::new(&params.local_path),
+                    params.remote_dest.as_deref(),
+                    params.ssh_target.as_deref(),
+                )?;
+                to_map(&outcome)
+            }
             "auth_handoff" => {
                 let params: AuthHandoffParams = parse_args(val, action)?;
                 let report = self.execute_auth_handoff_with_config_dir(
@@ -1893,6 +2052,29 @@ impl PtydService {
                     "truncated": true
                 }))?;
                 return Ok((summary_state, minimal));
+            }
+        }
+    }
+}
+
+fn remove_stale_sockets_in_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        if let Err(err) = UnixStream::connect(&path) {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }

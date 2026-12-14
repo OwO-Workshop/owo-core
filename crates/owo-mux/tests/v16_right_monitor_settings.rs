@@ -1181,6 +1181,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
             updated_label: "now".into(),
             preview: format!("Preview body for artifact #{i:02}"),
             path: None,
+            remote_ref: None,
         })
         .collect();
 

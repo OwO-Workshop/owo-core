@@ -364,6 +364,25 @@ pub fn default_ptyd_data_dir() -> Result<PathBuf, DbError> {
     Ok(root.join("products").join("ptyd"))
 }
 
+/// Resolves the canonical short SSH ControlMaster socket directory path from
+/// `$DARWIN_USER_TEMP_DIR` (falling back to `std::env::temp_dir()`) + `owo-ctl`,
+/// keeping `%C`-expanded Unix domain socket paths safely below macOS's `104`-byte `SUN_LEN`.
+#[must_use]
+pub fn default_ssh_control_dir_path() -> PathBuf {
+    let base = match std::env::var_os("DARWIN_USER_TEMP_DIR") {
+        Some(dir) if !dir.is_empty() && Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => std::env::temp_dir(),
+    };
+    base.join("owo-ctl")
+}
+
+/// Resolves and hardens (`0700`, `O_NOFOLLOW`, UID-verified) the canonical SSH ControlMaster
+/// socket directory under `$DARWIN_USER_TEMP_DIR/owo-ctl` (falling back to `std::env::temp_dir()`).
+pub fn default_ssh_control_dir() -> Result<PathBuf, DbError> {
+    let dir = default_ssh_control_dir_path();
+    ensure_hardened_dir(&dir)
+}
+
 /// Returns the canonical pre-migration backup path (`<db>.pre-v<N>.bak`).
 #[must_use]
 pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf {
@@ -1893,4 +1912,56 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         created_ts_ms: u64::try_from(created).unwrap_or(0),
         updated_ts_ms: u64::try_from(updated).unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &Path) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn default_ssh_control_dir_uses_darwin_user_temp_dir_and_hardens_0700(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let base = PathBuf::from(format!("/tmp/oc150u-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+        let _guard = EnvVarGuard::set("DARWIN_USER_TEMP_DIR", &base);
+
+        let ctl_dir = default_ssh_control_dir()?;
+        assert_eq!(ctl_dir, base.join("owo-ctl"));
+        let meta = fs::symlink_metadata(&ctl_dir)?;
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        // Expanded %C socket path fits well inside macOS 103-byte SUN_LEN budget.
+        assert!(
+            crate::multibox::validate_control_path_str(&ctl_dir.join("%C")).is_ok(),
+            "default_ssh_control_dir/%C must fit under SUN_LEN"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
 }

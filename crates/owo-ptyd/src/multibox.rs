@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,6 +31,12 @@ pub const OFFLINE_FAILURE_THRESHOLD: u32 = 3;
 
 /// Hard upper bound on a pulled or locally verified artifact (`64 MiB`).
 pub const MAX_ARTIFACT_PULL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum NUL-terminated Unix socket path bytes on macOS (`sockaddr_un.sun_path` is 104 bytes).
+pub const MAX_SSH_CONTROL_PATH_BYTES: usize = 103;
+
+/// OpenSSH `%C` expands to a 40-character hex SHA-1 digest (replaces 2-byte `%C`, net +38 bytes).
+const SSH_CONTROL_TOKEN_C_EXTRA_BYTES: usize = 40 - 2;
 
 static PULL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -518,7 +524,9 @@ fn validate_remote_artifact_path(path: &str) -> Result<(), MultiBoxError> {
     Ok(())
 }
 
-fn validate_control_path_str(control_path: &Path) -> Result<&str, MultiBoxError> {
+/// Validates an OpenSSH `ControlPath` string against shell/control injection and macOS's
+/// `104`-byte `sockaddr_un.sun_path` (`SUN_LEN`) limit after `%C` (40-hex SHA-1) expansion.
+pub fn validate_control_path_str(control_path: &Path) -> Result<&str, MultiBoxError> {
     let cp = control_path
         .to_str()
         .ok_or_else(|| MultiBoxError::InvalidInput("SSH ControlPath must be valid UTF-8".into()))?;
@@ -529,6 +537,15 @@ fn validate_control_path_str(control_path: &Path) -> Result<&str, MultiBoxError>
     {
         return Err(MultiBoxError::InvalidInput(format!(
             "unsafe SSH ControlPath '{cp}'"
+        )));
+    }
+    let token_c_count = cp.matches("%C").count();
+    let expanded_len = cp
+        .len()
+        .saturating_add(token_c_count.saturating_mul(SSH_CONTROL_TOKEN_C_EXTRA_BYTES));
+    if expanded_len > MAX_SSH_CONTROL_PATH_BYTES {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "SSH ControlPath expands to {expanded_len} bytes, exceeding macOS SUN_LEN limit ({MAX_SSH_CONTROL_PATH_BYTES})"
         )));
     }
     Ok(cp)
@@ -579,6 +596,25 @@ pub fn build_ssh_control_check_args(
     Ok(vec![
         "-O".into(),
         "check".into(),
+        "-S".into(),
+        cp.to_owned(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "--".into(),
+        ssh_target.to_owned(),
+    ])
+}
+
+/// Builds hardened OpenSSH ControlMaster teardown argv (`ssh -O exit`) for stale socket cleanup.
+pub fn build_ssh_control_exit_args(
+    ssh_target: &str,
+    control_path: &Path,
+) -> Result<Vec<String>, MultiBoxError> {
+    validate_ssh_target(ssh_target)?;
+    let cp = validate_control_path_str(control_path)?;
+    Ok(vec![
+        "-O".into(),
+        "exit".into(),
         "-S".into(),
         cp.to_owned(),
         "-o".into(),
@@ -645,6 +681,16 @@ pub struct ArtifactPullOutcome {
     pub artifact: ArtifactRef,
     pub local_path: PathBuf,
     pub cache_hit: bool,
+    pub control_master_checked: bool,
+}
+
+/// Result of uploading a validated local file to a remote SSH host via [`ArtifactPuller::push_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePushOutcome {
+    pub host_id: String,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    pub byte_len: u64,
     pub control_master_checked: bool,
 }
 
@@ -877,6 +923,173 @@ impl ArtifactPuller {
             control_master_checked: true,
         })
     }
+
+    /// Validates a local regular file (rejecting symlinks, directories, traversal, and oversized
+    /// files fail-closed), probes `ssh -O check` over the active ControlMaster, and uploads via
+    /// hardened `scp -s` (`ControlMaster=no`, `BatchMode=yes`, `ForwardAgent=no`, `--`) without
+    /// ever shell-interpolating untrusted paths.
+    pub fn push_file(
+        &self,
+        tracker: &mut BoxLinkTracker,
+        host_id: &str,
+        local_path: &Path,
+        remote_dest_override: Option<&str>,
+        ssh_target_override: Option<&str>,
+    ) -> Result<FilePushOutcome, MultiBoxError> {
+        validate_box_host_id(host_id)?;
+        if host_id == RESERVED_HOST_LOCAL {
+            return Err(MultiBoxError::InvalidInput(
+                "file_push requires a remote host_id, not 'local'".into(),
+            ));
+        }
+
+        let (local_str, byte_len, safe_filename) = validate_local_upload_file(local_path)?;
+
+        let remote_path = match remote_dest_override {
+            Some(dest) => {
+                validate_remote_artifact_path(dest)?;
+                dest.to_owned()
+            }
+            None => {
+                let dest = format!("/tmp/{safe_filename}");
+                validate_remote_artifact_path(&dest)?;
+                dest
+            }
+        };
+
+        let ssh_target = match ssh_target_override {
+            Some(t) => t.to_owned(),
+            None => tracker
+                .get(host_id)
+                .and_then(|s| s.ssh_target)
+                .unwrap_or_else(|| host_id.to_owned()),
+        };
+        validate_ssh_target(&ssh_target)?;
+
+        let control_dir = ensure_hardened_dir(&self.control_dir)?;
+        let control_path = control_dir.join("%C");
+        let cp_str = validate_control_path_str(&control_path)?.to_owned();
+        let check_args = build_ssh_control_check_args(&ssh_target, &control_path)?;
+        let check_out = self.runner.run("ssh", &check_args)?;
+        if !check_out.success() {
+            let stderr = String::from_utf8_lossy(&check_out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("ssh -O check exited with status {}", check_out.status_code)
+            } else {
+                stderr
+            };
+            let _ = tracker.record_probe_failure(host_id, detail.clone(), false);
+            return Err(MultiBoxError::ControlMasterUnavailable {
+                host_id: host_id.to_owned(),
+                details: detail,
+            });
+        }
+        let _ = tracker.record_probe_success(host_id);
+
+        let remote_spec = format!("{ssh_target}:{remote_path}");
+        let scp_args = vec![
+            "-s".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            format!("ControlPath={cp_str}"),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            "ForwardAgent=no".into(),
+            "-o".into(),
+            "ConnectTimeout=5".into(),
+            "--".into(),
+            local_str,
+            remote_spec,
+        ];
+        let scp_out = self.runner.run("scp", &scp_args)?;
+        if !scp_out.success() {
+            let stderr = String::from_utf8_lossy(&scp_out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("scp exited with status {}", scp_out.status_code)
+            } else {
+                stderr
+            };
+            return Err(MultiBoxError::TransferFailed {
+                host_id: host_id.to_owned(),
+                details: detail,
+            });
+        }
+
+        Ok(FilePushOutcome {
+            host_id: host_id.to_owned(),
+            local_path: local_path.to_path_buf(),
+            remote_path,
+            byte_len,
+            control_master_checked: true,
+        })
+    }
+}
+
+fn validate_local_upload_file(path: &Path) -> Result<(String, u64, String), MultiBoxError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| MultiBoxError::InvalidInput("local upload path must be valid UTF-8".into()))?;
+    if raw.is_empty()
+        || !path.is_absolute()
+        || raw.bytes().any(|b| b == 0 || b < 0x20)
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "unsafe local upload path '{raw}'"
+        )));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                MultiBoxError::Storage(DbError::SymlinkRefused(path.to_path_buf()))
+            } else {
+                MultiBoxError::io(format!("open upload file '{}'", path.display()), err)
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| MultiBoxError::io(format!("fstat upload file '{}'", path.display()), err))?;
+    if !meta.is_file() {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "upload path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_ARTIFACT_PULL_BYTES {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "upload file '{}' ({} B) exceeds max size {MAX_ARTIFACT_PULL_BYTES} B",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| MultiBoxError::InvalidInput("upload file missing valid filename".into()))?;
+    let sanitized: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_start_matches(['.', '-']);
+    let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "upload".to_owned()
+    } else {
+        trimmed.chars().take(180).collect()
+    };
+    Ok((raw.to_owned(), meta.len(), safe_name))
 }
 
 /// Auth switch tier per `v2-master.md` §8 (`Tier 1` zero-restart vs `Tier 2/3` handoff flow).
