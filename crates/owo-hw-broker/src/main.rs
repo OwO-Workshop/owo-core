@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use owo_ctl::{resolve_socket_path, CtlError, ErrorCode, UptimeClock};
+use owo_ctl::{resolve_socket_path, UptimeClock};
 use owo_hw_broker::{
     run_headless_self_capture, run_owod_service_loop, run_sim_attach_client_loop, run_sim_window,
     HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
@@ -19,7 +19,6 @@ struct CliOpts {
     virtual_pad: bool,
     virtual_terminal: bool,
     sim_window: bool,
-    sim_attach: bool,
     headless_capture: Option<Option<String>>,
     show_version: bool,
     show_help: bool,
@@ -46,17 +45,8 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
                 opts.virtual_terminal = true;
                 idx += 1;
             }
-            "--sim-window" => {
+            "--sim-window" | "--sim-attach" => {
                 opts.sim_window = true;
-                opts.virtual_pad = true;
-                opts.virtual_terminal = true;
-                idx += 1;
-            }
-            "--sim-attach" => {
-                opts.sim_attach = true;
-                opts.sim_window = true;
-                opts.virtual_pad = true;
-                opts.virtual_terminal = true;
                 idx += 1;
             }
             "--socket" => {
@@ -97,8 +87,8 @@ Options:
   --owo-home <path>             Override $OWO_HOME root for ~/.owo/global/captures/
   --virtual-pad                 Enable Adapter 2 virtual OwO Pad (VID 0x1209)
   --virtual-terminal            Enable Adapter 2 virtual OwO Terminal (VID 0x303A)
-  --sim-window                  Launch Adapter 3 live 600x450 + k1..k3 simulator window
-  --sim-attach                  Attach simulator window as a client to an existing hw daemon
+  --sim-window                  Attach simulator to the hw service through owod
+  --sim-attach                  Alias for --sim-window
   --headless-capture [out.png]  Render a one-shot 600x450 RGB565 capture PNG and print JSON
   -V, --version                 Print version and hardware USB IDs
   -h, --help                    Print this help message";
@@ -153,30 +143,7 @@ fn main() -> ExitCode {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     if opts.sim_window {
-        let bridge = Arc::new(SimWindowBridge::new());
-        let broker_opt = if opts.sim_attach {
-            None
-        } else {
-            let cfg = HwBrokerConfig {
-                virtual_pad: opts.virtual_pad,
-                virtual_terminal: opts.virtual_terminal,
-                sim_window: true,
-                owo_home: opts.owo_home,
-                socket_path: Some(socket_path.clone()),
-                psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
-                live_os_proc_watch: true,
-            };
-            let mut broker = match HwBroker::new(cfg, Arc::new(UptimeClock::new())) {
-                Ok(b) => b,
-                Err(err) => {
-                    eprintln!("owo-hw-broker initialization error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            broker.attach_sim_bridge(Arc::clone(&bridge));
-            Some(Arc::new(Mutex::new(broker)))
-        };
-
+        let bridge = Arc::new(SimWindowBridge::new_client());
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_bridge = Arc::clone(&bridge);
         let worker_sock = socket_path.clone();
@@ -186,31 +153,11 @@ fn main() -> ExitCode {
             .spawn(move || {
                 let mut backoff_ms: u64 = 250;
                 while !worker_shutdown.load(Ordering::Acquire) && !worker_bridge.is_shutdown() {
-                    let res = match broker_opt {
-                        None => run_sim_attach_client_loop(
-                            &worker_sock,
-                            Arc::clone(&worker_bridge),
-                            Arc::clone(&worker_shutdown),
-                        ),
-                        Some(ref broker_arc) => match run_owod_service_loop(
-                            &worker_sock,
-                            Arc::clone(broker_arc),
-                            Arc::clone(&worker_shutdown),
-                        ) {
-                            // If another `hw` broker already owns `service_id = "hw"`, attach
-                            // cleanly as a client controller so `owo hw sim` never crashes.
-                            Err(HwError::Ctl(CtlError::Remote(ref remote)))
-                                if remote.code == ErrorCode::Conflict =>
-                            {
-                                run_sim_attach_client_loop(
-                                    &worker_sock,
-                                    Arc::clone(&worker_bridge),
-                                    Arc::clone(&worker_shutdown),
-                                )
-                            }
-                            other => other,
-                        },
-                    };
+                    let res = run_sim_attach_client_loop(
+                        &worker_sock,
+                        Arc::clone(&worker_bridge),
+                        Arc::clone(&worker_shutdown),
+                    );
                     if worker_shutdown.load(Ordering::Acquire) || worker_bridge.is_shutdown() {
                         break;
                     }
@@ -299,5 +246,22 @@ mod tests {
                 ..CliOpts::default()
             })
         );
+    }
+
+    #[test]
+    fn all_window_flags_select_the_same_client() -> Result<(), String> {
+        let expected = CliOpts {
+            sim_window: true,
+            ..CliOpts::default()
+        };
+        for flags in [
+            vec!["--sim-window"],
+            vec!["--sim-attach"],
+            vec!["--sim-window", "--sim-attach"],
+        ] {
+            let args = flags.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(parse_args(&args)?, expected);
+        }
+        Ok(())
     }
 }

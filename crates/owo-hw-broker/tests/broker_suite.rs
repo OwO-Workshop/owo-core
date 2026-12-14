@@ -737,6 +737,25 @@ fn sim_window_layout_hit_tests_k1_k2_k3_and_bridge_is_headless_safe() -> TestRes
 }
 
 #[test]
+fn sim_disconnect_clears_held_keys_and_discards_pending_input() -> TestResult {
+    let tmp = unique_tmp_dir("sim-disconnect")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let bridge = Arc::new(SimWindowBridge::new());
+    assert!(bridge.push_key_event(PadKey::K1, true));
+    assert!(run_sim_attach_client_loop(
+        &tmp.join("missing.sock"),
+        Arc::clone(&bridge),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .is_err());
+    assert!(!bridge.is_available());
+    assert_eq!(bridge.pressed_mask(), 0);
+    bridge.push_key_click(PadKey::K2);
+    assert!(bridge.drain_key_actions().is_empty());
+    Ok(())
+}
+
+#[test]
 fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> TestResult {
     let tmp = unique_tmp_dir("e2e")?;
     let _cleanup = DirCleanup(tmp.clone());
@@ -1062,7 +1081,10 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         Some("sim_window")
     );
 
-    let attach_bridge = Arc::new(SimWindowBridge::new());
+    let attach_bridge = Arc::new(SimWindowBridge::new_client());
+    assert!(!attach_bridge.is_available());
+    assert!(!attach_bridge.push_key_event(PadKey::K1, true));
+    assert!(attach_bridge.drain_key_actions().is_empty());
     let attach_seq_before = attach_bridge.frame_seq();
     let attach_shutdown = Arc::new(AtomicBool::new(false));
     let attach_sock = sock_path.clone();
@@ -1076,6 +1098,13 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         .map_err(|_| "lock poisoned")?
         .pad()
         .events_emitted();
+    for _ in 0..40 {
+        if attach_bridge.is_available() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(attach_bridge.is_available());
     attach_bridge.push_key_click(PadKey::K2);
     let mut attach_delivered = false;
     let mut attach_frame_synced = false;
@@ -1097,7 +1126,18 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         thread::sleep(Duration::from_millis(25));
     }
     attach_shutdown.store(true, Ordering::Release);
-    let _ = attach_thread.join();
+    attach_thread.join().map_err(|_| "attach worker failed")?;
+    assert!(!attach_bridge.is_available());
+    assert!(!attach_bridge.push_key_event(PadKey::K3, true));
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted(),
+        count_before_attach + 2,
+        "one press and one release, with no replay of offline keys"
+    );
     assert!(
         attach_delivered,
         "--sim-attach client must forward K2 clicks through owod without Conflict"

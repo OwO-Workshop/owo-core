@@ -60,7 +60,7 @@ pub enum AdapterMode {
     RealUsb,
     /// Adapter 2: Headless Virtual (`--virtual-pad --virtual-terminal` + `hw.inject`/`hw.capture`).
     HeadlessVirtual,
-    /// Adapter 3: Live Virtual Hardware Simulator Window (`owo hw sim` / `--sim-window`).
+    /// Adapter 3: In-process virtual hardware fixture for simulator tests.
     SimWindow,
 }
 
@@ -1495,6 +1495,14 @@ pub fn run_sim_attach_client_loop(
     bridge: Arc<SimWindowBridge>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), HwError> {
+    // Drop queued input on every disconnect, including handshake failure and clean EOF.
+    struct Connection<'a>(&'a SimWindowBridge);
+    impl Drop for Connection<'_> {
+        fn drop(&mut self) {
+            self.0.set_available(false);
+        }
+    }
+    let _connection = Connection(&bridge);
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -1610,15 +1618,16 @@ pub fn run_sim_attach_client_loop(
                 Ok(SimAttachCall::Ok(map)) => map,
                 Ok(SimAttachCall::Draining) => return Ok(()),
                 Ok(SimAttachCall::RemoteError(err)) => {
-                    eprintln!(
-                        "owo-hw-broker sim-attach hw.status transient error ({:?}): {}",
-                        err.code, err.message
-                    );
+                    if bridge.is_available() {
+                        eprintln!("owo-hw-broker hw unavailable: {}", err.message);
+                        bridge.set_available(false);
+                    }
                     continue;
                 }
                 Err(err) => return Err(err),
             };
 
+            bridge.set_available(true);
             let display_obj = status_obj_field(&status_map, "display_active");
             let frame_seq = display_obj
                 .and_then(|d| d.get("frame_seq"))
