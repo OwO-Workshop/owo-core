@@ -1926,3 +1926,112 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
 
     Ok(())
 }
+
+#[test]
+fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_diagnostics()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Cold-start headroom and `{`-prefilled compact JSON ask prompt.
+    assert_eq!(owo_buddyd::DEFAULT_ASK_TIMEOUT_MS, 12_000);
+    let ask_prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
+        prompt: "turn biome to spoky".into(),
+        workspace_context: Some(json!({"biome": "clean-studio"})),
+        buddy_id: "pincer".into(),
+        buddy_label: "Pincer".into(),
+        voice_prompt: None,
+        available_biomes: vec!["halloween".into(), "space".into()],
+        available_buddies: vec!["pincer".into()],
+    });
+    assert!(
+        ask_prompt.ends_with("<|im_start|>assistant\n{"),
+        "ask prompt must prefill opening brace for reliable JSON: {ask_prompt}"
+    );
+    assert!(ask_prompt.contains("set_biome"));
+    assert!(ask_prompt.contains("halloween"));
+
+    // 2. Startup with `--display-mode fun --brain local_llm` must NEVER stay stuck on
+    //    `fallback_reason: "local_llm inactive"`!
+    let tmp = TempDir::new("local_llm_startup_activation");
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+    let _ = write_pincer_buddy(&buddy_root, 15)?;
+
+    let clock = FakeClock::new(30_000);
+    let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    assert_ne!(
+        svc.status().fallback_reason.as_deref(),
+        Some("local_llm inactive"),
+        "startup with fun + enabled + local_llm must activate immediately"
+    );
+
+    // 3. `apply_config_map` without `buddy.brain` preserves CLI `--brain local_llm`, toggles
+    //    cleanly on `buddy.enabled` false -> true, and `tick()` marks `state_dirty` on load.
+    let (mock_backend, mock_stats) = MockLlmBackend::new("not valid json at all");
+    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
+    svc.set_local_llm(mock_llm);
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.status().model_loaded);
+    let tick_after_load = svc.tick()?;
+    assert!(
+        tick_after_load.state_dirty,
+        "tick() must mark state_dirty when background LLM model_loaded transitions"
+    );
+
+    let mut cfg_without_brain = Map::new();
+    cfg_without_brain.insert("display.mode".into(), json!("fun"));
+    cfg_without_brain.insert("buddy.enabled".into(), json!(true));
+    let _ = svc.apply_config_map(&cfg_without_brain)?;
+    assert_eq!(svc.brain_kind(), BrainKind::LocalLlm);
+    assert!(svc.status().model_loaded);
+
+    let mut disable_cfg = Map::new();
+    disable_cfg.insert("buddy.enabled".into(), json!(false));
+    let _ = svc.apply_config_map(&disable_cfg)?;
+    assert!(!svc.status().model_loaded);
+    assert!(!mock_stats.loaded.load(Ordering::SeqCst));
+
+    let mut reenable_cfg = Map::new();
+    reenable_cfg.insert("buddy.enabled".into(), json!(true));
+    let _ = svc.apply_config_map(&reenable_cfg)?;
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        svc.status().model_loaded,
+        "re-enabling buddy.enabled must reload local_llm automatically without set_brain"
+    );
+
+    // 4. Parse failure falls back to CodeBrain AND records diagnostic `fallback_reason` instead
+    //    of swallowing the error silently.
+    let mut ask_args = Map::new();
+    ask_args.insert("prompt".into(), json!("turn biome to spoky"));
+    let fallback_out = svc.dispatch_action("buddy.ask", &ask_args)?;
+    assert_eq!(fallback_out.result["brain_used"], json!("code"));
+    assert_eq!(
+        fallback_out.result["action"],
+        json!({"type": "set_biome", "biome": "halloween"})
+    );
+    assert!(
+        svc.status()
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("JSON")),
+        "expected JSON parse fallback_reason, got {:?}",
+        svc.status().fallback_reason
+    );
+
+    Ok(())
+}

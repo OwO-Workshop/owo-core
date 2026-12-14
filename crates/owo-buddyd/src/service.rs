@@ -37,7 +37,7 @@ use crate::hw_push::{
     decode_png_rgba8, extract_pose_frame_rgb565, resolve_oled_biome_palette, DecodedPng,
     HwDisplayPusher, HwPushStatus, OutboundHwCall, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
 };
-use crate::llm_worker::MODELS_SUBDIR;
+use crate::llm_worker::{InferenceDevice, MODELS_SUBDIR};
 use crate::minigame::{
     create_minigame, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, CRABBY_JUMP_ID,
 };
@@ -426,6 +426,7 @@ pub struct BuddyService {
     sleeping: bool,
     last_care_tick_ms: u64,
     last_battery_check_ms: u64,
+    last_observed_llm_state: (bool, InferenceDevice, Option<String>),
     props: BTreeMap<String, PropFsm>,
     active_minigame: Option<Box<dyn MiniGame>>,
     last_minigame_tick_ms: u64,
@@ -469,10 +470,25 @@ impl BuddyService {
         };
 
         let models_dir = config.buddy_root.join(MODELS_SUBDIR);
-        let mut brain = BuddyBrainRuntime::new_with_models_dir(config.initial_brain, models_dir);
+        let activate_llm = !boring_exit_requested
+            && config.buddy_enabled
+            && config.initial_brain == BrainKind::LocalLlm;
+        let mut brain = BuddyBrainRuntime::new_with_models_dir_active(
+            config.initial_brain,
+            models_dir,
+            activate_llm,
+        );
         if boring_exit_requested {
             brain.unload_for_boring_mode();
+        } else if !config.buddy_enabled {
+            brain.unload_with_reason("buddy disabled");
         }
+        let initial_llm = brain.llm_status();
+        let last_observed_llm_state = (
+            initial_llm.model_loaded,
+            initial_llm.inference_device,
+            initial_llm.fallback_reason,
+        );
 
         let mut svc = Self {
             clock,
@@ -501,6 +517,7 @@ impl BuddyService {
             sleeping: false,
             last_care_tick_ms: now_ms,
             last_battery_check_ms: now_ms,
+            last_observed_llm_state,
             props: BTreeMap::new(),
             active_minigame: None,
             last_minigame_tick_ms: now_ms,
@@ -560,6 +577,28 @@ impl BuddyService {
     /// Replaces the underlying [`LocalLlmBrain`] instance (for deterministic backend tests).
     pub fn set_local_llm(&mut self, llm: LocalLlmBrain) {
         self.brain.set_local_llm(llm);
+        self.sync_llm_worker();
+    }
+
+    /// Synchronously loads local LLM weights if `LocalLlm` is active (used by `--self-check`).
+    pub fn reload_llm_models_sync(&mut self) {
+        if !self.boring_exit_requested
+            && self.buddy_enabled
+            && self.brain.kind() == BrainKind::LocalLlm
+        {
+            self.brain.reload_models_sync();
+        }
+    }
+
+    fn sync_llm_worker(&mut self) {
+        if self.boring_exit_requested {
+            self.brain.unload_for_boring_mode();
+        } else if !self.buddy_enabled {
+            self.brain.unload_with_reason("buddy disabled");
+        } else {
+            self.brain
+                .set_active(self.brain.kind() == BrainKind::LocalLlm);
+        }
     }
 
     /// Sets an explicit low-battery fallback flag on the active `LocalLlm` worker.
@@ -768,11 +807,17 @@ impl BuddyService {
             && now_ms.saturating_sub(self.last_battery_check_ms) >= BATTERY_CHECK_INTERVAL_MS
         {
             self.last_battery_check_ms = now_ms;
-            let prev_loaded = self.brain.llm_status().model_loaded;
             self.brain.refresh_battery_status();
-            if self.brain.llm_status().model_loaded != prev_loaded {
-                effects.state_dirty = true;
-            }
+        }
+        let llm_snap = self.brain.llm_status();
+        let observed_llm_state = (
+            llm_snap.model_loaded,
+            llm_snap.inference_device,
+            llm_snap.fallback_reason,
+        );
+        if observed_llm_state != self.last_observed_llm_state {
+            self.last_observed_llm_state = observed_llm_state;
+            effects.state_dirty = true;
         }
 
         // 2. Declarative prop FSM `auto_next` timers.
@@ -1541,10 +1586,9 @@ impl BuddyService {
             .and_then(Value::as_str)
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'brain'".into()))?;
         let kind = BrainKind::parse(raw)?;
-        self.brain.set_kind(kind);
-        if self.boring_exit_requested || !self.buddy_enabled {
-            self.brain.unload_for_boring_mode();
-        }
+        let allow_active = !self.boring_exit_requested && self.buddy_enabled;
+        self.brain.set_kind_if_active(kind, allow_active);
+        self.sync_llm_worker();
         if let Some(ref db) = self.db {
             db.kv_set("buddy.brain", &Value::String(kind.as_str().to_owned()))?;
         }
@@ -2025,24 +2069,22 @@ impl BuddyService {
                 effects.state_dirty = true;
             }
             if !enabled {
-                self.brain.unload_for_boring_mode();
                 if let Some(rel) = self.hw.plan_lease_release() {
                     effects.hw_calls.push(rel);
                 }
-            } else if enabled_changed && self.brain.kind() == BrainKind::LocalLlm {
-                self.brain.reload_models();
             }
         }
         if let Some(brain_str) = cfg.get("buddy.brain").and_then(Value::as_str) {
             let parsed = BrainKind::parse(brain_str)?;
             if self.brain.kind() != parsed {
-                self.brain.set_kind(parsed);
-                if self.boring_exit_requested || !self.buddy_enabled {
-                    self.brain.unload_for_boring_mode();
-                }
+                let allow_active = !self.boring_exit_requested && self.buddy_enabled;
+                self.brain.set_kind_if_active(parsed, allow_active);
                 brain_changed = true;
                 effects.state_dirty = true;
             }
+        }
+        if mode_changed || enabled_changed || brain_changed {
+            self.sync_llm_worker();
         }
         if let Some(audio_on) = cfg.get("display.audio").and_then(Value::as_bool) {
             let cmds = self.audio.set_display_audio_enabled(audio_on);
