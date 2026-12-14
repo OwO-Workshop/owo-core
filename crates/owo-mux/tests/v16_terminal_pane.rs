@@ -239,6 +239,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         ctx_pct: Some(34),
         five_h_pct: Some(28),
         seven_d_pct: Some(46),
+        pace_delta_pct: None,
         cpu_pct: 18,
         ram_pct: 44,
         ssd_pct: 62,
@@ -410,6 +411,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         ctx_pct: None,
         five_h_pct: None,
         seven_d_pct: None,
+        pace_delta_pct: None,
         cpu_pct: 18,
         ram_pct: 44,
         ssd_pct: 62,
@@ -499,6 +501,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         ctx_pct: Some(34),
         five_h_pct: Some(28),
         seven_d_pct: Some(46),
+        pace_delta_pct: None,
         cpu_pct: 18,
         ram_pct: 44,
         ssd_pct: 62,
@@ -575,13 +578,14 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         assert!((tr.width - agent_tracks[0].width).abs() < 0.01);
     }
 
-    // 3. Pillar 6 truthful omission: show_agent_gauges=false with only ctx_pct omits 5H/7D
-    //    (never fabricates mock numbers); exact boundaries 70 base / 71 warn / 85 warn / 86 err.
+    // 3. Pillar 6 truthful omission: None for 5H/7D/PACE silently omits them;
+    //    agent gauges warn at >=75% (70 stays accent); host gauges warn at >70 and err at >85.
     term.set_show_agent_gauges(false);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(70),
         five_h_pct: None,
         seven_d_pct: None,
+        pace_delta_pct: None,
         cpu_pct: 71,
         ram_pct: 85,
         ssd_pct: 86,
@@ -629,13 +633,14 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         Some(boring_theme.tokens.err)
     );
 
-    // 4. show_agent_gauges=true renders all 6 gauges with honest 0% fallback (never mock %)
-    //    and >100% values clamp to 100%.
+    // 4. Pillar 6 strict omission even when show_agent_gauges=true: None 5H/7D are NEVER
+    //    fabricated as 0%, >100% values clamp to 100%, and PACE delta renders with sign + color.
     term.set_show_agent_gauges(true);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(150),
         five_h_pct: None,
         seven_d_pct: None,
+        pace_delta_pct: Some(14),
         cpu_pct: 12,
         ram_pct: 76,
         ssd_pct: 94,
@@ -659,14 +664,16 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         &mut scene_thresh,
         &mut hits_thresh,
     );
+    let thresh_labels: Vec<&str> = scene_thresh
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("telemetry_label_"))
+        .map(|t| t.text.as_str())
+        .collect();
     assert_eq!(
-        scene_thresh
-            .texts
-            .iter()
-            .filter(|t| t.id.starts_with("telemetry_label_"))
-            .count(),
-        6,
-        "show_agent_gauges=true must render all 6 gauges"
+        thresh_labels,
+        vec!["CTX", "PACE", "CPU", "RAM", "SSD"],
+        "None 5H/7D must be silently omitted per Pillar 6 (never fake 0%)"
     );
     assert!(scene_thresh
         .texts
@@ -675,11 +682,11 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     assert!(scene_thresh
         .texts
         .iter()
-        .any(|t| t.id == "telemetry_value_5h" && t.text == "0%"));
-    assert!(scene_thresh
-        .texts
-        .iter()
-        .any(|t| t.id == "telemetry_value_7d" && t.text == "0%"));
+        .any(|t| t.id == "telemetry_value_pace" && t.text == "+14%"));
+    assert_eq!(
+        find_color(&scene_thresh, "telemetry_fill_pace"),
+        Some(boring_theme.tokens.ok)
+    );
     assert_eq!(
         find_color(&scene_thresh, "telemetry_fill_cpu"),
         Some(boring_theme.tokens.ok)
@@ -1049,6 +1056,7 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
         ctx_pct: Some(34),
         five_h_pct: Some(28),
         seven_d_pct: Some(46),
+        pace_delta_pct: None,
         cpu_pct: 18,
         ram_pct: 44,
         ssd_pct: 62,

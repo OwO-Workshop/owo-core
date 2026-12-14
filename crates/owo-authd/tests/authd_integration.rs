@@ -2038,3 +2038,65 @@ fn live_owod_auth_switch_dispatches_ptyd_auth_handoff_and_accepts_probe_reports(
     let _ = ptyd_handle.join();
     Ok(())
 }
+
+#[test]
+fn issue_231_claude_json_probe_and_ephemeral_auth_quota_state_publication(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_authd::probe::parse_claude_auth_status;
+    use owo_ctl::agent_profile::ProviderQuotaReading;
+
+    let now_ms = 1_800_000_000_000;
+    let ok_obs = parse_claude_auth_status(
+        true,
+        r#"{"loggedIn":true,"email":"dev@example.com","expiresAt":"2027-01-15T12:30:00Z"}"#,
+        now_ms,
+        None,
+    );
+    assert_eq!(ok_obs.provider, AuthProvider::Claude);
+    assert_eq!(ok_obs.profile, "dev@example.com");
+    assert_eq!(ok_obs.status, ProfileStatus::Fresh);
+    assert!(ok_obs.expires_at_unix_ms.is_some());
+
+    let logged_out = parse_claude_auth_status(true, r#"{"loggedIn":false}"#, now_ms, None);
+    assert_eq!(logged_out.status, ProfileStatus::NeedsLogin);
+
+    let dir = TempDir::new()?;
+    let (store, _) = AuthStore::open(&dir.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    svc.set_provider_quota(ProviderQuotaReading {
+        provider: "agy".into(),
+        five_h_pct: Some(12),
+        seven_d_pct: Some(29),
+        pace_delta_pct: Some(21),
+        five_h_resets_at_unix_ms: Some(now_ms + 7_200_000),
+        seven_d_resets_at_unix_ms: Some(now_ms + 302_400_000),
+        five_h_reset_label: Some("reset 2h 0m".into()),
+        seven_d_reset_label: Some("reset 3d 12h".into()),
+        updated_unix_ms: now_ms,
+    });
+
+    let pubs = svc.build_state_publications()?;
+    let quota_pub = pubs
+        .iter()
+        .find(|p| p.service_id == AUTH_SERVICE_ID && p.key == "quota")
+        .ok_or("expected auth:quota StateTable publication")?;
+    assert_eq!(
+        quota_pub.payload.get("window_5h_pct").and_then(Value::as_u64),
+        Some(12)
+    );
+    assert_eq!(
+        quota_pub.payload.get("window_7d_pct").and_then(Value::as_u64),
+        Some(29)
+    );
+    assert_eq!(
+        quota_pub
+            .payload
+            .get("providers")
+            .and_then(|p| p.get("agy"))
+            .and_then(|a| a.get("pace_delta_pct"))
+            .and_then(Value::as_i64),
+        Some(21)
+    );
+
+    Ok(())
+}

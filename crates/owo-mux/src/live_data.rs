@@ -13,10 +13,16 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use owo_ctl::agent_profile::{
+    canonical_profile_id, detect_agent_profile, parse_agy_usage_json, parse_usage_txt,
+    probe_local_ctx_for_profile, profile_by_id, read_tail_bounded_nofollow, split_command_line,
+    AgentProfile, LocalSessionProbe, ProviderQuotaReading, MAX_LOCAL_TELEMETRY_READ_BYTES,
+};
 use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
 
@@ -34,6 +40,8 @@ pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
 const CLI_AUTH_INTERVAL: Duration = Duration::from_secs(30);
+const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+const PROVIDER_QUOTA_INTERVAL: Duration = Duration::from_secs(30);
 /// Background polling interval for live GitHub issues (`OwO-Workshop/owo-core-v2#120`).
 pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
@@ -148,6 +156,29 @@ pub struct LivePtySessionMeta {
     pub live: bool,
     pub disconnected: bool,
     pub link_state: SessionLinkState,
+    pub child_pid: Option<u32>,
+    pub command: Option<String>,
+    pub agent_profile: Option<String>,
+}
+
+/// Session descriptor passed to [`LiveDataPoller`] for 2-second off-thread descendant `ps`
+/// unwrapping and Layer B bounded local transcript CTX discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPollTarget {
+    pub session_id: String,
+    pub child_pid: Option<u32>,
+    pub cwd: Option<PathBuf>,
+    pub command: Option<String>,
+    pub agent_profile: Option<String>,
+}
+
+/// Parsed single row from `ps -Ao pid=,ppid=,args=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsProcEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub program: String,
+    pub args: Vec<String>,
 }
 
 /// Maps a wire `owo-ptyd` `link_state` string (`connected`/`local`, `reconnecting`/`degraded`,
@@ -195,6 +226,14 @@ pub enum LiveDataUpdate {
         updated_unix_ms: u64,
     },
     CliAuthProviders(Vec<AuthProviderSummary>),
+    SessionAgentTelemetry {
+        session_id: String,
+        agent_profile: String,
+        ctx_pct: Option<u8>,
+        model: Option<String>,
+        quota: Option<ProviderQuotaReading>,
+    },
+    ProviderQuota(ProviderQuotaReading),
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -1709,6 +1748,245 @@ fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
     }
 }
 
+/// Parses `ps -Ao pid=,ppid=,args=` stdout into structured [`PsProcEntry`] rows.
+#[must_use]
+pub fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
+    let mut out = Vec::new();
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(ppid_str) = parts.next() else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid_str.parse::<u32>(), ppid_str.parse::<u32>()) else {
+            continue;
+        };
+        let Some(program) = parts.next() else {
+            continue;
+        };
+        let args: Vec<String> = parts.map(str::to_owned).collect();
+        out.push(PsProcEntry {
+            pid,
+            ppid,
+            program: program.to_owned(),
+            args,
+        });
+    }
+    out
+}
+
+/// Walks `procs` starting at `root_pid` and returns the deepest descendant process matching a
+/// specific coding-agent [`AgentProfile`] (plus its argv for `--resume` / `--conversation`
+/// extraction). Returns `None` when the subtree contains only plain shells/utilities.
+#[must_use]
+pub fn resolve_descendant_agent_process(
+    root_pid: u32,
+    procs: &[PsProcEntry],
+) -> Option<(&'static dyn AgentProfile, Vec<String>)> {
+    if root_pid == 0 {
+        return None;
+    }
+    let mut by_pid: HashMap<u32, &PsProcEntry> = HashMap::with_capacity(procs.len());
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in procs {
+        by_pid.insert(entry.pid, entry);
+        children_by_ppid
+            .entry(entry.ppid)
+            .or_default()
+            .push(entry.pid);
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(root_pid);
+    visited.insert(root_pid);
+
+    let mut matched: Option<(&'static dyn AgentProfile, Vec<String>)> = None;
+    let mut steps = 0usize;
+    while let Some(pid) = queue.pop_front() {
+        steps += 1;
+        if steps > 128 {
+            break;
+        }
+        if let Some(entry) = by_pid.get(&pid) {
+            let profile = detect_agent_profile(&entry.program, &entry.args, None);
+            if profile.id() != "generic_shell" {
+                matched = Some((profile, entry.args.clone()));
+            }
+        }
+        if let Some(kids) = children_by_ppid.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    matched
+}
+
+/// Pure testable Layer B session telemetry probe using a pre-captured `ps` snapshot and explicit
+/// directory overrides (zero subprocesses, zero credentials).
+#[must_use]
+pub fn probe_sessions_agent_telemetry_with_ps(
+    targets: &[SessionPollTarget],
+    ps_procs: &[PsProcEntry],
+    home_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    claude_config_dir: Option<&Path>,
+    now_unix_ms: u64,
+) -> Vec<LiveDataUpdate> {
+    let mut updates = Vec::with_capacity(targets.len());
+    for target in targets {
+        let resolved: Option<(&'static dyn AgentProfile, Vec<String>)> = target
+            .child_pid
+            .and_then(|pid| resolve_descendant_agent_process(pid, ps_procs))
+            .or_else(|| {
+                if target.child_pid.is_some() && !ps_procs.is_empty() {
+                    // Live `ps` snapshot ran and found no agent child under this PTY PID.
+                    let (prog, args) = target
+                        .command
+                        .as_deref()
+                        .map(split_command_line)
+                        .unwrap_or_default();
+                    let p = detect_agent_profile(&prog, &args, None);
+                    if p.id() != "generic_shell" {
+                        Some((p, args))
+                    } else {
+                        None
+                    }
+                } else {
+                    target
+                        .command
+                        .as_deref()
+                        .map(split_command_line)
+                        .and_then(|(prog, args)| {
+                            let p = detect_agent_profile(&prog, &args, None);
+                            (p.id() != "generic_shell").then_some((p, args))
+                        })
+                        .or_else(|| {
+                            target
+                                .agent_profile
+                                .as_deref()
+                                .map(canonical_profile_id)
+                                .filter(|id| *id != "generic_shell")
+                                .and_then(profile_by_id)
+                                .map(|p| (p, Vec::new()))
+                        })
+                }
+            });
+
+        let (profile_id, fg_args, supports_ctx) = match resolved {
+            Some((profile, args)) => (
+                profile.id().to_owned(),
+                args,
+                profile.capabilities().supports_ctx,
+            ),
+            None => ("generic_shell".to_owned(), Vec::new(), false),
+        };
+
+        let reading = if supports_ctx {
+            let probe = LocalSessionProbe {
+                cwd: target.cwd.as_deref(),
+                fg_args: &fg_args,
+                home_dir,
+                codex_home,
+                claude_config_dir,
+                now_unix_ms,
+            };
+            probe_local_ctx_for_profile(&profile_id, &probe)
+        } else {
+            None
+        };
+
+        updates.push(LiveDataUpdate::SessionAgentTelemetry {
+            session_id: target.session_id.clone(),
+            agent_profile: profile_id,
+            ctx_pct: reading.as_ref().map(|r| r.ctx_pct),
+            model: reading.as_ref().and_then(|r| r.model.clone()),
+            quota: reading.and_then(|r| r.quota),
+        });
+    }
+    updates
+}
+
+/// Captures a single read-only `ps -Ao pid=,ppid=,args=` snapshot and probes Layer B local
+/// transcript telemetry for every tracked live PTY session (intended for background thread only).
+#[must_use]
+pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<LiveDataUpdate> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let has_pids = targets.iter().any(|t| t.child_pid.is_some());
+    let ps_procs = if has_pids {
+        let (ok, stdout, _err) = run_readonly_cli("ps", &["-Ao", "pid=,ppid=,args="]);
+        if ok {
+            parse_ps_table(&stdout)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let home = user_home_dir();
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    probe_sessions_agent_telemetry_with_ps(
+        targets,
+        &ps_procs,
+        home.as_deref(),
+        codex_home.as_deref(),
+        claude_dir.as_deref(),
+        current_unix_ms(),
+    )
+}
+
+/// Polls read-only `agy usage --json` (Gate 7 clean direct argv, zero credentials) and optional
+/// `$OWO_HOME/cache/usage.txt` (bounded `<= 64 KiB` `O_NOFOLLOW`) off the render thread.
+#[must_use]
+pub fn probe_provider_quotas(owo_home_override: Option<&Path>) -> Vec<ProviderQuotaReading> {
+    let now_ms = current_unix_ms();
+    let mut out = Vec::new();
+
+    let (agy_ok, agy_out, _agy_err) = run_readonly_cli("agy", &["usage", "--json"]);
+    if agy_ok {
+        if let Some(reading) = parse_agy_usage_json(&agy_out, now_ms) {
+            out.push(reading);
+        }
+    }
+
+    let owo_base = owo_home_override
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("OWO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| user_home_dir().map(|h| h.join(".owo")));
+    if let Some(base) = owo_base {
+        let usage_path = base.join("cache").join("usage.txt");
+        if let Some(bytes) = read_tail_bounded_nofollow(&usage_path, MAX_LOCAL_TELEMETRY_READ_BYTES)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(reading) = parse_usage_txt(&text, now_ms) {
+                out.push(reading);
+            }
+        }
+    }
+
+    out
+}
+
 /// Probes read-only CLI auth status for Gemini (`agy`), GitHub (`gh`), and Tailscale (`tailscale`).
 /// Intended for background thread execution inside [`LiveDataPoller`], never the UI thread.
 #[must_use]
@@ -1972,6 +2250,23 @@ pub fn map_ptyd_sessions(
             .map_or_else(|| fallback_host.to_owned(), ToOwned::to_owned);
         let link_state = parse_ptyd_link_state(obj.get("link_state").and_then(Value::as_str));
         let disconnected = link_state == SessionLinkState::Disconnected;
+        let child_pid = obj
+            .get("child_pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&p| p > 0);
+        let command = rec
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let agent_profile = obj
+            .get("agent_profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         out.push(LivePtySessionMeta {
             session_id: session_id.to_owned(),
             title,
@@ -1982,6 +2277,9 @@ pub fn map_ptyd_sessions(
             live,
             disconnected,
             link_state,
+            child_pid,
+            command,
+            agent_profile,
         });
     }
     out
@@ -2015,17 +2313,22 @@ pub struct LiveDataProbes {
 }
 
 type SessionFilesProbe = Box<dyn FnMut(Option<&str>, &Path) -> Vec<ArtifactEntry> + Send>;
+type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUpdate> + Send>;
 
 struct InternalLiveDataProbes {
     sample_metrics: MetricsProbe,
     scan_files: SessionFilesProbe,
     probe_auth: AuthProbe,
     fetch_issues: IssuesProbe,
+    probe_agent_telemetry: AgentTelemetryProbe,
+    enable_quota_probe: bool,
+    quota_owo_home: Option<PathBuf>,
 }
 
 impl InternalLiveDataProbes {
     fn system_default_with_owo_home(owo_home: Option<PathBuf>) -> Self {
         let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
+        let quota_owo_home = owo_home.clone();
         Self {
             sample_metrics: Box::new(move || {
                 (
@@ -2044,6 +2347,9 @@ impl InternalLiveDataProbes {
             }),
             probe_auth: Box::new(probe_cli_auth_providers),
             fetch_issues: Box::new(fetch_github_issues),
+            probe_agent_telemetry: Box::new(probe_sessions_agent_telemetry),
+            enable_quota_probe: true,
+            quota_owo_home,
         }
     }
 
@@ -2053,6 +2359,9 @@ impl InternalLiveDataProbes {
             scan_files: Box::new(move |_session_id, cwd| (probes.scan_files)(cwd)),
             probe_auth: probes.probe_auth,
             fetch_issues: probes.fetch_issues,
+            probe_agent_telemetry: Box::new(|_| Vec::new()),
+            enable_quota_probe: false,
+            quota_owo_home: None,
         }
     }
 }
@@ -2086,6 +2395,7 @@ struct PollerSignal {
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
     active_target: Arc<Mutex<ActivePollTarget>>,
+    session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -2156,6 +2466,7 @@ impl LiveDataPoller {
     fn spawn_internal(initial_target: ActivePollTarget, probes: InternalLiveDataProbes) -> Self {
         let (tx, rx) = mpsc::channel();
         let active_target = Arc::new(Mutex::new(initial_target));
+        let session_targets = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
@@ -2166,17 +2477,31 @@ impl LiveDataPoller {
         ));
 
         let worker_target = Arc::clone(&active_target);
+        let worker_sessions = Arc::clone(&session_targets);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
-            .spawn(move || run_live_data_loop(tx, worker_target, worker_sig, probes))
+            .spawn(move || {
+                run_live_data_loop(tx, worker_target, worker_sessions, worker_sig, probes);
+            })
             .ok();
 
         Self {
             rx,
             active_target,
+            session_targets,
             signal,
             handle,
+        }
+    }
+
+    /// Replaces the tracked live PTY sessions polled every ~2s for descendant agent detection
+    /// and Layer B local transcript CTX.
+    pub fn set_session_targets(&self, targets: Vec<SessionPollTarget>) {
+        if let Ok(mut guard) = self.session_targets.lock() {
+            if *guard != targets {
+                *guard = targets;
+            }
         }
     }
 
@@ -2261,9 +2586,18 @@ fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
     signal.0.lock().ok().is_none_or(|g| g.shutdown)
 }
 
+fn poller_target_changed(signal: &(Mutex<PollerSignal>, Condvar), seen_cwd_gen: u64) -> bool {
+    signal
+        .0
+        .lock()
+        .ok()
+        .is_some_and(|g| g.cwd_gen != seen_cwd_gen)
+}
+
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
     active_target: Arc<Mutex<ActivePollTarget>>,
+    session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     mut probes: InternalLiveDataProbes,
 ) {
@@ -2271,6 +2605,11 @@ fn run_live_data_loop(
     let mut last_files_at: Option<Instant> = None;
     let mut last_auth_at: Option<Instant> = None;
     let mut last_issues_at: Option<Instant> = None;
+    let mut last_agent_telemetry_at: Option<Instant> = None;
+    let mut last_quota_at: Option<Instant> = None;
+    let quota_in_flight = Arc::new(AtomicBool::new(false));
+    let enable_quota_probe = probes.enable_quota_probe;
+    let quota_owo_home = probes.quota_owo_home.clone();
     let mut last_target: Option<ActivePollTarget> = None;
     let mut seen_refresh_gen: u64 = 0;
 
@@ -2344,6 +2683,9 @@ fn run_live_data_loop(
         if poller_is_shutdown(&signal) {
             break;
         }
+        if poller_target_changed(&signal, seen_cwd_gen) {
+            continue;
+        }
 
         let need_auth = force_refresh
             || last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
@@ -2360,6 +2702,66 @@ fn run_live_data_loop(
 
         if poller_is_shutdown(&signal) {
             break;
+        }
+
+        let need_agent_telemetry = force_refresh
+            || target_changed
+            || last_agent_telemetry_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_TELEMETRY_INTERVAL);
+        if need_agent_telemetry {
+            let targets_snap = session_targets
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !targets_snap.is_empty() {
+                for update in (probes.probe_agent_telemetry)(&targets_snap) {
+                    if tx.send(update).is_err() {
+                        return;
+                    }
+                }
+            }
+            last_agent_telemetry_at = Some(Instant::now());
+        }
+
+        if poller_is_shutdown(&signal) {
+            break;
+        }
+        if poller_target_changed(&signal, seen_cwd_gen) {
+            continue;
+        }
+
+        let need_quota = enable_quota_probe
+            && (force_refresh
+                || last_quota_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= PROVIDER_QUOTA_INTERVAL));
+        if need_quota {
+            let in_flight = Arc::clone(&quota_in_flight);
+            if !in_flight.swap(true, Ordering::AcqRel) {
+                let quota_tx = tx.clone();
+                let owo_home_for_quota = quota_owo_home.clone();
+                let spawned = thread::Builder::new()
+                    .name("owo-mux-quota-probe".to_owned())
+                    .spawn(move || {
+                        for quota in probe_provider_quotas(owo_home_for_quota.as_deref()) {
+                            if quota_tx.send(LiveDataUpdate::ProviderQuota(quota)).is_err() {
+                                break;
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    });
+                if spawned.is_err() {
+                    quota_in_flight.store(false, Ordering::Release);
+                }
+            }
+            last_quota_at = Some(Instant::now());
+        }
+
+        if poller_is_shutdown(&signal) {
+            break;
+        }
+        if poller_target_changed(&signal, seen_cwd_gen) {
+            continue;
         }
 
         let need_issues = force_refresh

@@ -294,6 +294,7 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
         ctx_pct: Some(42),
         five_h_pct: Some(18),
         seven_d_pct: Some(33),
+        pace_delta_pct: None,
         cpu_pct: 27,
         ram_pct: 61,
         ssd_pct: 54,
@@ -3638,6 +3639,7 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         ctx_pct: Some(34),
         five_h_pct: Some(28),
         seven_d_pct: Some(46),
+        pace_delta_pct: None,
         cpu_pct: 18,
         ram_pct: 44,
         ssd_pct: 62,
@@ -3742,6 +3744,9 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         live: true,
         disconnected: true,
         link_state: owo_mux::left_rail::SessionLinkState::Disconnected,
+        child_pid: None,
+        command: None,
+        agent_profile: None,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 30);
     let disc_resizes: Vec<_> = live_shell
@@ -3766,6 +3771,9 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         live: true,
         disconnected: false,
         link_state: owo_mux::left_rail::SessionLinkState::Connected,
+        child_pid: None,
+        command: None,
+        agent_profile: None,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 32);
     let reconn_resizes: Vec<_> = live_shell

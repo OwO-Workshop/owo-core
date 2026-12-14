@@ -50,11 +50,12 @@ pub struct MonitorSnapshot {
     pub ext_ssd_label: Option<String>,
     pub has_agent_telemetry: bool,
     pub session_label: String,
-    pub ctx_pct: u8,
-    pub pace_5h_pct: u8,
-    pub pace_7d_pct: u8,
-    pub pace_5h_reset: String,
-    pub pace_7d_reset: String,
+    pub ctx_pct: Option<u8>,
+    pub pace_5h_pct: Option<u8>,
+    pub pace_7d_pct: Option<u8>,
+    pub pace_delta_pct: Option<i16>,
+    pub pace_5h_reset: Option<String>,
+    pub pace_7d_reset: Option<String>,
     pub daemons: Vec<DaemonHealthRow>,
 }
 
@@ -77,11 +78,12 @@ impl MonitorSnapshot {
             ext_ssd_label: None,
             has_agent_telemetry: true,
             session_label: "OWO-MUX · CLAUDE".into(),
-            ctx_pct: 34,
-            pace_5h_pct: 28,
-            pace_7d_pct: 46,
-            pace_5h_reset: "reset 2h 14m".into(),
-            pace_7d_reset: "reset 4d 11h".into(),
+            ctx_pct: Some(34),
+            pace_5h_pct: Some(28),
+            pace_7d_pct: Some(46),
+            pace_delta_pct: None,
+            pace_5h_reset: Some("reset 2h 14m".into()),
+            pace_7d_reset: Some("reset 4d 11h".into()),
             daemons: vec![
                 DaemonHealthRow {
                     name: "owod".into(),
@@ -147,11 +149,12 @@ impl MonitorSnapshot {
             ext_ssd_label: None,
             has_agent_telemetry: false,
             session_label: String::new(),
-            ctx_pct: 0,
-            pace_5h_pct: 0,
-            pace_7d_pct: 0,
-            pace_5h_reset: String::new(),
-            pace_7d_reset: String::new(),
+            ctx_pct: None,
+            pace_5h_pct: None,
+            pace_7d_pct: None,
+            pace_delta_pct: None,
+            pace_5h_reset: None,
+            pace_7d_reset: None,
             daemons: crate::live_data::CANONICAL_DAEMONS
                 .iter()
                 .map(|(_, display)| DaemonHealthRow {
@@ -1342,6 +1345,79 @@ impl MonitorWireState {
         if !self.snapshot.has_agent_telemetry {
             return cy;
         }
+        // Pillar 6 truthful omission: collect ONLY populated columns, never fake `0%`.
+        let mut columns: Vec<(&'static str, String, f64, String, ColorRgba)> = Vec::with_capacity(4);
+        if let Some(raw) = self.snapshot.ctx_pct {
+            let pct = raw.min(100);
+            let col = if pct > 85 {
+                t.err
+            } else if pct >= 75 {
+                t.warn
+            } else {
+                t.accent
+            };
+            columns.push((
+                "CTX",
+                format!("{pct}%"),
+                f64::from(pct) / 100.0,
+                "active session".to_owned(),
+                col,
+            ));
+        }
+        if let Some(raw) = self.snapshot.pace_5h_pct {
+            let pct = raw.min(100);
+            let col = if pct > 85 {
+                t.err
+            } else if pct >= 75 {
+                t.warn
+            } else {
+                t.ok
+            };
+            columns.push((
+                "5H PACE",
+                format!("{pct}%"),
+                f64::from(pct) / 100.0,
+                self.snapshot.pace_5h_reset.clone().unwrap_or_default(),
+                col,
+            ));
+        }
+        if let Some(raw) = self.snapshot.pace_7d_pct {
+            let pct = raw.min(100);
+            let col = if pct > 85 {
+                t.err
+            } else if pct >= 75 {
+                t.warn
+            } else {
+                t.ok
+            };
+            columns.push((
+                "7D PACE",
+                format!("{pct}%"),
+                f64::from(pct) / 100.0,
+                self.snapshot.pace_7d_reset.clone().unwrap_or_default(),
+                col,
+            ));
+        }
+        if let Some(delta) = self.snapshot.pace_delta_pct {
+            let clamped = delta.clamp(-100, 100);
+            let val_text = if clamped > 0 {
+                format!("+{clamped}%")
+            } else {
+                format!("{clamped}%")
+            };
+            let (col, sub) = if clamped >= 0 {
+                (t.ok, "under pace".to_owned())
+            } else if clamped <= -15 {
+                (t.err, "over pace".to_owned())
+            } else {
+                (t.warn, "above pace".to_owned())
+            };
+            let frac = f64::from((50 + clamped).clamp(0, 100)) / 100.0;
+            columns.push(("PACE", val_text, frac, sub, col));
+        }
+        if columns.is_empty() {
+            return cy;
+        }
         let pace_h = 84.0;
         if cy + pace_h > max_y {
             return cy;
@@ -1369,30 +1445,17 @@ impl MonitorWireState {
             &self.snapshot.session_label,
         );
         let pace_x = bx + 10.0;
-        let pace_w = ((bw - 40.0) / 3.0).max(24.0);
+        let col_gap = 10.0;
+        let col_count = columns.len() as f64;
+        let pace_w = ((bw - 20.0 - col_gap * (col_count - 1.0)) / col_count).max(24.0);
         let track_fill = subtle_track_bg(sink.theme);
-        let pace_items = [
-            ("CTX", self.snapshot.ctx_pct, "active session", t.accent),
-            (
-                "5H PACE",
-                self.snapshot.pace_5h_pct,
-                self.snapshot.pace_5h_reset.as_str(),
-                t.warn,
-            ),
-            (
-                "7D PACE",
-                self.snapshot.pace_7d_pct,
-                self.snapshot.pace_7d_reset.as_str(),
-                t.ok,
-            ),
-        ];
-        for (pi, (lbl, pct, sub, col)) in pace_items.iter().enumerate() {
-            let px = pace_x + (pi as f64) * (pace_w + 10.0);
+        for (pi, (lbl, val_str, frac, sub, col)) in columns.iter().enumerate() {
+            let px = pace_x + (pi as f64) * (pace_w + col_gap);
             sink.scene.push_text(SceneText {
                 id: format!("monitor_pace_lbl_{pi}"),
                 x: px,
                 y: content_y,
-                width: pace_w * 0.65,
+                width: pace_w * 0.62,
                 height: 14.0,
                 text: (*lbl).to_owned(),
                 font_size: 9.5,
@@ -1403,11 +1466,11 @@ impl MonitorWireState {
             });
             sink.scene.push_text(SceneText {
                 id: format!("monitor_pace_pct_{pi}"),
-                x: px + pace_w * 0.65,
+                x: px + pace_w * 0.62,
                 y: content_y,
-                width: pace_w * 0.35,
+                width: pace_w * 0.38,
                 height: 14.0,
-                text: format!("{pct}%"),
+                text: val_str.clone(),
                 font_size: 9.5,
                 bold: false,
                 color: t.text,
@@ -1426,31 +1489,40 @@ impl MonitorWireState {
                 )
                 .with_z_layer(Z_MODAL),
             );
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_pace_fill_{pi}"),
-                    "decoration",
-                    px,
-                    content_y + 16.0,
-                    (pace_w * (f64::from((*pct).min(100)) / 100.0)).max(2.0),
-                    7.0,
-                    *col,
-                )
-                .with_z_layer(Z_MODAL),
-            );
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_pace_sub_{pi}"),
-                x: px,
-                y: content_y + 26.0,
-                width: pace_w,
-                height: 14.0,
-                text: (*sub).to_owned(),
-                font_size: 8.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
+            let fill_w = if *frac <= 0.0 {
+                0.0
+            } else {
+                (pace_w * frac.clamp(0.0, 1.0)).max(2.0).min(pace_w)
+            };
+            if fill_w > 0.0 {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_pace_fill_{pi}"),
+                        "decoration",
+                        px,
+                        content_y + 16.0,
+                        fill_w,
+                        7.0,
+                        *col,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+            }
+            if !sub.is_empty() {
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_pace_sub_{pi}"),
+                    x: px,
+                    y: content_y + 26.0,
+                    width: pace_w,
+                    height: 14.0,
+                    text: sub.clone(),
+                    font_size: 8.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+            }
         }
         cy + pace_h + 10.0
     }

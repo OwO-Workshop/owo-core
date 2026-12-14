@@ -1092,27 +1092,9 @@ fn validate_local_upload_file(path: &Path) -> Result<(String, u64, String), Mult
     Ok((raw.to_owned(), meta.len(), safe_name))
 }
 
-/// Auth switch tier per `v2-master.md` §8 (`Tier 1` zero-restart vs `Tier 2/3` handoff flow).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthSwitchTier {
-    Tier1Instant,
-    #[serde(alias = "tier2_resume")]
-    Tier2Handoff,
-    Tier3Handoff,
-}
-
-impl AuthSwitchTier {
-    /// Returns the default switch tier for a known OwO fleet auth provider.
-    #[must_use]
-    pub fn default_for_provider(provider: &str) -> Self {
-        match provider {
-            "gh" | "aws" | "tailscale" => Self::Tier1Instant,
-            "agy" | "gemini" | "claude" | "codex" => Self::Tier2Handoff,
-            _ => Self::Tier3Handoff,
-        }
-    }
-}
+/// Auth switch tier per `v2-master.md` §8 (`Tier 1` zero-restart vs `Tier 2/3` handoff flow),
+/// canonically defined in `owo_ctl::agent_profile`.
+pub use owo_ctl::agent_profile::AuthSwitchTier;
 
 /// Injectable auth rotation hook invoked between stopping Tier 2/3 sessions and respawning
 /// them under the rotated account/profile (wired to `owo-authd` in production).

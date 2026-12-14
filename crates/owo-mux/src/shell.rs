@@ -10,11 +10,12 @@
 //! shared by headless (`mux.capture`) and live AppKit (`OwoMuxView`) surfaces with 100% pixel
 //! parity and strict §3.4 layout invariance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use owo_ctl::agent_profile::{canonical_profile_id, ProviderQuotaReading};
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
@@ -941,11 +942,14 @@ const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 3] = [
 ];
 
 /// Supported coding-agent selector pills in the live Session Picker (`Tab` / click).
-const LIVE_PICKER_AGENTS: [(&str, &str); 6] = [
+const LIVE_PICKER_AGENTS: [(&str, &str); 9] = [
     ("shell", "Shell"),
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("agy", "Agy"),
+    ("gemini", "Gemini"),
+    ("opencode", "OpenCode"),
+    ("aider", "Aider"),
     ("kimi", "Kimi"),
     ("grok", "Grok"),
 ];
@@ -958,7 +962,7 @@ struct LiveAgentPreset {
     icon: PxIcon,
 }
 
-const LIVE_AGENT_PRESETS: [LiveAgentPreset; 5] = [
+const LIVE_AGENT_PRESETS: [LiveAgentPreset; 8] = [
     LiveAgentPreset {
         id: "live-agent-claude",
         agent: "claude",
@@ -974,7 +978,25 @@ const LIVE_AGENT_PRESETS: [LiveAgentPreset; 5] = [
     LiveAgentPreset {
         id: "live-agent-agy",
         agent: "agy",
-        name: "Agy / Gemini",
+        name: "Antigravity",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-gemini",
+        agent: "gemini",
+        name: "Gemini CLI",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-opencode",
+        agent: "opencode",
+        name: "OpenCode",
+        icon: PxIcon::Terminal,
+    },
+    LiveAgentPreset {
+        id: "live-agent-aider",
+        agent: "aider",
+        name: "Aider",
         icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
@@ -1117,6 +1139,8 @@ pub struct BoringShell {
     local_hostname: String,
     workspace_root_cwd: PathBuf,
     session_cwds: HashMap<String, PathBuf>,
+    provider_quotas: HashMap<String, ProviderQuotaReading>,
+    authoritative_quota_providers: HashSet<String>,
     last_tap: Option<(String, Vec<String>, u64)>,
     last_arrow_tap: Option<(String, bool, u64)>,
     pending_arrow_undo: Option<(String, ArrowSingleTapUndo, u64)>,
@@ -1183,6 +1207,7 @@ impl BoringShell {
             ctx_pct: None,
             five_h_pct: None,
             seven_d_pct: None,
+            pace_delta_pct: None,
             cpu_pct: 0,
             ram_pct: 0,
             ssd_pct: 0,
@@ -1275,6 +1300,8 @@ impl BoringShell {
             local_hostname: host,
             workspace_root_cwd: root_cwd,
             session_cwds,
+            provider_quotas: HashMap::new(),
+            authoritative_quota_providers: HashSet::new(),
             last_tap: None,
             last_arrow_tap: None,
             pending_arrow_undo: None,
@@ -1320,6 +1347,7 @@ impl BoringShell {
                 ctx_pct: Some(34),
                 five_h_pct: Some(28),
                 seven_d_pct: Some(46),
+                pace_delta_pct: None,
                 cpu_pct: 18,
                 ram_pct: 44,
                 ssd_pct: 62,
@@ -1408,6 +1436,8 @@ impl BoringShell {
             local_hostname: "mbp".to_owned(),
             workspace_root_cwd: PathBuf::from("."),
             session_cwds: HashMap::new(),
+            provider_quotas: HashMap::new(),
+            authoritative_quota_providers: HashSet::new(),
             last_tap: None,
             last_arrow_tap: None,
             pending_arrow_undo: None,
@@ -3656,7 +3686,7 @@ impl BoringShell {
     }
 
     /// Updates a session's live observed `ctx_pct` (`0..=100`) on both its terminal telemetry
-    /// strip and its left-rail metadata. Returns `true` if the stored value changed.
+    /// strip and its left-rail metadata, and synchronizes the active session's Monitor projection.
     pub fn set_session_ctx_pct(&mut self, session_id: &str, ctx_pct: u8) -> bool {
         let clamped = ctx_pct.min(100);
         let mut changed = self
@@ -3675,7 +3705,155 @@ impl BoringShell {
                 changed = true;
             }
         }
+        if self.left_rail.active_session_id() == session_id {
+            self.sync_active_agent_telemetry();
+        }
         changed
+    }
+
+    /// Clears a session's `ctx_pct` back to `None` (e.g. when returning to a plain shell).
+    pub fn clear_session_ctx_pct(&mut self, session_id: &str) -> bool {
+        let mut changed = self.left_rail.set_session_ctx_pct(session_id, None);
+        let term = if self.terminal.session_id() == session_id {
+            Some(&mut self.terminal)
+        } else {
+            self.session_terminals.get_mut(session_id)
+        };
+        if let Some(term) = term {
+            let mut tele = *term.telemetry();
+            if tele.ctx_pct.is_some() {
+                tele.ctx_pct = None;
+                term.set_telemetry(tele);
+                changed = true;
+            }
+        }
+        if self.left_rail.active_session_id() == session_id {
+            self.sync_active_agent_telemetry();
+        }
+        changed
+    }
+
+    /// Updates a session's detected canonical agent profile (`agy`/`claude`/`codex`/`gemini`/
+    /// `opencode`/`aider`/`generic_shell`) and projects matching per-provider quota if active.
+    pub fn set_session_agent_profile(&mut self, session_id: &str, profile_id: &str) -> bool {
+        let changed = self
+            .left_rail
+            .set_session_agent_profile(session_id, profile_id);
+        let canonical = canonical_profile_id(profile_id);
+        if canonical == "generic_shell" {
+            let _ = self.clear_session_ctx_pct(session_id);
+        }
+        if self.left_rail.active_session_id() == session_id {
+            self.sync_active_agent_telemetry();
+        }
+        changed
+    }
+
+    /// Updates the per-provider quota cache (e.g. `agy`, `claude`, `codex`).
+    ///
+    /// When `authoritative` is `true` (sourced from `auth:quota` `StateTable`), it overrides CLI
+    /// fallback readings for that provider until updated again; non-authoritative CLI fallbacks
+    /// never overwrite an authoritative entry.
+    pub fn set_provider_quota(
+        &mut self,
+        mut quota: ProviderQuotaReading,
+        authoritative: bool,
+    ) -> bool {
+        let canonical = canonical_profile_id(&quota.provider);
+        if canonical == "generic_shell" {
+            return false;
+        }
+        quota.provider = canonical.to_owned();
+        if authoritative {
+            self.authoritative_quota_providers
+                .insert(canonical.to_owned());
+        } else if self.authoritative_quota_providers.contains(canonical) {
+            return false;
+        }
+        let changed = self.provider_quotas.get(canonical) != Some(&quota);
+        if changed {
+            self.provider_quotas.insert(canonical.to_owned(), quota);
+        }
+        self.sync_active_agent_telemetry();
+        changed
+    }
+
+    /// Returns the cached [`ProviderQuotaReading`] for `provider` (canonicalized), if any.
+    #[must_use]
+    pub fn provider_quota(&self, provider: &str) -> Option<&ProviderQuotaReading> {
+        let canonical = canonical_profile_id(provider);
+        self.provider_quotas.get(canonical)
+    }
+
+    /// Projects ONLY the active session's canonical provider telemetry (`CTX`, `5H`, `7D`, `PACE`,
+    /// reset labels) onto the bottom bar and `⌘M` System Monitor. Plain shells strictly clear all
+    /// four agent cells to `None` so one provider's quota NEVER leaks onto another session.
+    pub fn sync_active_agent_telemetry(&mut self) {
+        if !self.live_workspace && self.provider_quotas.is_empty() {
+            return;
+        }
+        let Some(active) = self.left_rail.active_session().cloned() else {
+            return;
+        };
+        let canonical = canonical_profile_id(&active.agent_type);
+        let is_plain_shell =
+            active.kind == SessionKind::Shell && canonical == "generic_shell";
+
+        let mut tele = *self.terminal.telemetry();
+        if is_plain_shell {
+            // Preserve per-session `ctx_pct` if an agent running inside this shell emitted an
+            // unambiguous Layer A context reading (e.g. remote SSH or before `ps` upgrades the
+            // profile), while strictly clearing provider-scoped 5H/7D/PACE to `None`.
+            let shell_ctx = active.ctx_pct;
+            tele.ctx_pct = shell_ctx;
+            tele.five_h_pct = None;
+            tele.seven_d_pct = None;
+            tele.pace_delta_pct = None;
+            self.terminal.set_telemetry(tele);
+
+            let snap = self.monitor_wire.snapshot_mut();
+            snap.has_agent_telemetry = shell_ctx.is_some();
+            snap.session_label = if shell_ctx.is_some() {
+                active.name.clone()
+            } else {
+                String::new()
+            };
+            snap.ctx_pct = shell_ctx;
+            snap.pace_5h_pct = None;
+            snap.pace_7d_pct = None;
+            snap.pace_delta_pct = None;
+            snap.pace_5h_reset = None;
+            snap.pace_7d_reset = None;
+            return;
+        }
+
+        let quota = self.provider_quotas.get(canonical).cloned();
+        let ctx_pct = active.ctx_pct.or(tele.ctx_pct);
+        tele.ctx_pct = ctx_pct;
+        tele.five_h_pct = quota.as_ref().and_then(|q| q.five_h_pct);
+        tele.seven_d_pct = quota.as_ref().and_then(|q| q.seven_d_pct);
+        tele.pace_delta_pct = quota.as_ref().and_then(|q| q.pace_delta_pct);
+        self.terminal.set_telemetry(tele);
+
+        let snap = self.monitor_wire.snapshot_mut();
+        snap.ctx_pct = ctx_pct;
+        snap.pace_5h_pct = tele.five_h_pct;
+        snap.pace_7d_pct = tele.seven_d_pct;
+        snap.pace_delta_pct = tele.pace_delta_pct;
+        snap.pace_5h_reset = quota.as_ref().and_then(|q| q.five_h_reset_label.clone());
+        snap.pace_7d_reset = quota.as_ref().and_then(|q| q.seven_d_reset_label.clone());
+        let has_any = snap.ctx_pct.is_some()
+            || snap.pace_5h_pct.is_some()
+            || snap.pace_7d_pct.is_some()
+            || snap.pace_delta_pct.is_some();
+        snap.has_agent_telemetry = has_any;
+        if has_any {
+            let prov_upper = canonical.to_ascii_uppercase();
+            let ws_upper = active.workspace.to_ascii_uppercase();
+            snap.session_label = format!("{ws_upper} · {prov_upper}");
+        } else {
+            snap.session_label.clear();
+        }
     }
 
     #[must_use]
@@ -4110,10 +4288,19 @@ impl BoringShell {
                     }
                 });
 
-            let agent_type = persisted_meta
-                .and_then(|p| p.agent_type.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
+            let ptyd_profile = meta
+                .agent_profile
+                .as_deref()
+                .map(canonical_profile_id)
+                .filter(|p| *p != "generic_shell")
+                .map(ToOwned::to_owned);
+            let agent_type = ptyd_profile
+                .or_else(|| {
+                    persisted_meta
+                        .and_then(|p| p.agent_type.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                })
                 .or_else(|| {
                     if restored.is_none() {
                         prev.map(|p| p.agent_type.clone())
@@ -4123,13 +4310,17 @@ impl BoringShell {
                 })
                 .unwrap_or_else(|| "shell".into());
 
-            let kind = persisted_meta.and_then(|p| p.kind).unwrap_or_else(|| {
-                if restored.is_none() {
-                    prev.map_or(SessionKind::Shell, |p| p.kind)
-                } else {
-                    SessionKind::Shell
-                }
-            });
+            let kind = if canonical_profile_id(&agent_type) != "generic_shell" {
+                SessionKind::from_agent_type(&agent_type)
+            } else {
+                persisted_meta.and_then(|p| p.kind).unwrap_or_else(|| {
+                    if restored.is_none() {
+                        prev.map_or(SessionKind::Shell, |p| p.kind)
+                    } else {
+                        SessionKind::Shell
+                    }
+                })
+            };
 
             let link_state = if meta.disconnected {
                 SessionLinkState::Disconnected
@@ -4252,6 +4443,7 @@ impl BoringShell {
                     ctx_pct: None,
                     five_h_pct: None,
                     seven_d_pct: None,
+                    pace_delta_pct: None,
                     cpu_pct: host_tele.cpu_pct,
                     ram_pct: host_tele.ram_pct,
                     ssd_pct: host_tele.ssd_pct,
@@ -7404,12 +7596,12 @@ impl BoringShell {
                 align: TextAlign::Left,
                 z_layer: Z_MODAL,
             });
-            let pill_gap = 5.0;
+            let pill_gap = 4.0;
             let pills_x0 = mx + 64.0;
             let pills_avail_w = (modal_w - 78.0).max(120.0);
             let pill_w = ((pills_avail_w - pill_gap * ((LIVE_PICKER_AGENTS.len() - 1) as f64))
                 / (LIVE_PICKER_AGENTS.len() as f64))
-                .max(36.0);
+                .max(24.0);
             let selected_agent_idx = self.session_picker_agent_idx % LIVE_PICKER_AGENTS.len();
             for (ai, (slug, label)) in LIVE_PICKER_AGENTS.iter().enumerate() {
                 let px = pills_x0 + (ai as f64) * (pill_w + pill_gap);
@@ -8670,20 +8862,25 @@ impl BoringShell {
             if self.live_workspace {
                 let has_any = tele.ctx_pct.is_some()
                     || tele.five_h_pct.is_some()
-                    || tele.seven_d_pct.is_some();
+                    || tele.seven_d_pct.is_some()
+                    || tele.pace_delta_pct.is_some();
                 snap.has_agent_telemetry = has_any;
-                snap.ctx_pct = tele.ctx_pct.unwrap_or(0);
-                snap.pace_5h_pct = tele.five_h_pct.unwrap_or(0);
-                snap.pace_7d_pct = tele.seven_d_pct.unwrap_or(0);
+                snap.ctx_pct = tele.ctx_pct;
+                snap.pace_5h_pct = tele.five_h_pct;
+                snap.pace_7d_pct = tele.seven_d_pct;
+                snap.pace_delta_pct = tele.pace_delta_pct;
             } else {
                 if let Some(c) = tele.ctx_pct {
-                    snap.ctx_pct = c;
+                    snap.ctx_pct = Some(c);
                 }
                 if let Some(h5) = tele.five_h_pct {
-                    snap.pace_5h_pct = h5;
+                    snap.pace_5h_pct = Some(h5);
                 }
                 if let Some(d7) = tele.seven_d_pct {
-                    snap.pace_7d_pct = d7;
+                    snap.pace_7d_pct = Some(d7);
+                }
+                if let Some(pd) = tele.pace_delta_pct {
+                    snap.pace_delta_pct = Some(pd);
                 }
             }
             snap.ssd_used_pct = tele.ssd_pct;
@@ -10046,6 +10243,7 @@ impl BoringShell {
                 self.terminal.set_session_name(s.name.clone());
                 self.terminal.set_link_state(s.link_state);
             }
+            self.sync_active_agent_telemetry();
             if self.terminal_grid_for_current_state(vp_w, vp_h) != grid_before {
                 let _ = self.sync_terminal_grid_for_current_viewport();
             }
@@ -10074,8 +10272,8 @@ impl BoringShell {
                 PtyStreamTerminal::new(&active, cols, rows)
                     .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(&active))
             };
-            let (five_h_pct, seven_d_pct) = if self.live_workspace {
-                (host_tele.five_h_pct, host_tele.seven_d_pct)
+            let (five_h_pct, seven_d_pct, pace_delta_pct) = if self.live_workspace {
+                (None, None, None)
             } else {
                 (
                     active_meta
@@ -10086,12 +10284,14 @@ impl BoringShell {
                         .as_ref()
                         .filter(|s| matches!(s.kind, SessionKind::Claude | SessionKind::Agy))
                         .map(|_| host_tele.seven_d_pct.unwrap_or(46)),
+                    None,
                 )
             };
             fresh.set_telemetry(TelemetryStripData {
                 ctx_pct: active_meta.as_ref().and_then(|s| s.ctx_pct),
                 five_h_pct,
                 seven_d_pct,
+                pace_delta_pct,
                 cpu_pct: host_tele.cpu_pct,
                 ram_pct: host_tele.ram_pct,
                 ssd_pct: host_tele.ssd_pct,
@@ -10108,6 +10308,7 @@ impl BoringShell {
             self.terminal.set_session_name(s.name.clone());
             self.terminal.set_link_state(s.link_state);
         }
+        self.sync_active_agent_telemetry();
         if self.terminal_grid_for_current_state(vp_w, vp_h) != grid_before {
             let _ = self.sync_terminal_grid_for_current_viewport();
         }

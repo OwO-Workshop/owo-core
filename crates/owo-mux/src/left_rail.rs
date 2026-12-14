@@ -169,7 +169,8 @@ pub struct BuddyAmbientProjection {
     pub fallback_reason: Option<String>,
 }
 
-/// Canonical session workload kind mapped to Boring `3`-char monograms (`CLA`/`SHE`/`COD`/`AGY`).
+/// Canonical session workload kind mapped to Boring `3`-char monograms
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
@@ -178,10 +179,13 @@ pub enum SessionKind {
     Claude,
     Codex,
     Agy,
+    Gemini,
+    OpenCode,
+    Aider,
 }
 
 impl SessionKind {
-    /// Crisp 3-character Boring monogram (`CLA`, `SHE`, `COD`, `AGY`).
+    /// Crisp 3-character Boring monogram (`SHE`, `CLA`, `COD`, `AGY`, `GEM`, `OPC`, `AID`).
     #[must_use]
     pub const fn monogram(self) -> &'static str {
         match self {
@@ -189,21 +193,40 @@ impl SessionKind {
             Self::Claude => "CLA",
             Self::Codex => "COD",
             Self::Agy => "AGY",
+            Self::Gemini => "GEM",
+            Self::OpenCode => "OPC",
+            Self::Aider => "AID",
         }
     }
 
     /// Infers [`SessionKind`] from a canonical agent type slug.
     #[must_use]
     pub fn from_agent_type(agent_type: &str) -> Self {
-        let lower = agent_type.trim().to_ascii_lowercase();
-        if lower.starts_with("cla") {
-            Self::Claude
-        } else if lower.starts_with("cod") {
-            Self::Codex
-        } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
-            Self::Agy
-        } else {
-            Self::Shell
+        match owo_ctl::agent_profile::canonical_profile_id(agent_type) {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "agy" => Self::Agy,
+            "gemini" => Self::Gemini,
+            "opencode" => Self::OpenCode,
+            "aider" => Self::Aider,
+            _ => {
+                let lower = agent_type.trim().to_ascii_lowercase();
+                if lower.starts_with("cla") {
+                    Self::Claude
+                } else if lower.starts_with("cod") {
+                    Self::Codex
+                } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
+                    Self::Agy
+                } else if lower.starts_with("gem") {
+                    Self::Gemini
+                } else if lower.starts_with("opc") || lower.starts_with("opencode") {
+                    Self::OpenCode
+                } else if lower.starts_with("aid") {
+                    Self::Aider
+                } else {
+                    Self::Shell
+                }
+            }
         }
     }
 }
@@ -2226,6 +2249,27 @@ impl LeftRailState {
             return false;
         }
         sess.ctx_pct = clamped;
+        true
+    }
+
+    /// Updates a session's detected canonical agent profile slug and [`SessionKind`] in place.
+    /// Returns `true` if either field changed.
+    pub fn set_session_agent_profile(&mut self, session_id: &str, profile_id: &str) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let canonical = owo_ctl::agent_profile::canonical_profile_id(profile_id);
+        let next_agent_type = if canonical == "generic_shell" {
+            "shell"
+        } else {
+            canonical
+        };
+        let next_kind = SessionKind::from_agent_type(canonical);
+        if sess.agent_type == next_agent_type && sess.kind == next_kind {
+            return false;
+        }
+        sess.agent_type = next_agent_type.to_owned();
+        sess.kind = next_kind;
         true
     }
 

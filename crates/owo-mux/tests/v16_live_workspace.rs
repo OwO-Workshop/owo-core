@@ -1292,6 +1292,8 @@ fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_wait
                 LiveDataUpdate::CliAuthProviders(_) => saw_auth = true,
                 LiveDataUpdate::GithubIssues { .. }
                 | LiveDataUpdate::SessionGithubIssues { .. } => saw_issues = true,
+                LiveDataUpdate::SessionAgentTelemetry { .. }
+                | LiveDataUpdate::ProviderQuota(_) => {}
             }
         }
         if saw_metrics && saw_files && saw_auth && saw_issues {
@@ -7472,6 +7474,221 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     stop_mux.store(true, Ordering::SeqCst);
     let _ = mux_handle.join();
     server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> TestResult {
+    use owo_ctl::agent_profile::{parse_agy_usage_json, parse_rfc3339_unix_ms, ProviderQuotaReading};
+    use owo_mux::live_data::{
+        map_ptyd_sessions, parse_ps_table, probe_sessions_agent_telemetry_with_ps,
+        SessionPollTarget,
+    };
+
+    let tmp = make_temp_dir("issue-231-live-agy")?;
+    let conv_id = "conv-live-agy-231";
+    let agy_log = tmp
+        .join(".gemini/antigravity-cli/brain")
+        .join(conv_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(agy_log.parent().ok_or("agy log parent")?)?;
+    // 104,858 / 524,288 (`gemini-4-neon-high`) = 20% CTX.
+    fs::write(
+        &agy_log,
+        "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":60000,\"cache_read_tokens\":44858}\n",
+    )?;
+
+    let mut runtime = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        Some(tmp.clone()),
+    )?;
+
+    // 1. Hydrate two live `owo-ptyd` sessions (older `owo-ptyd` simulating PID 17595 running
+    //    `agy` inside `/bin/zsh`, plus a plain `/bin/zsh` shell session on PID 17600).
+    let ptyd_list = json!({
+        "sessions": [
+            {
+                "live": true,
+                "child_pid": 17595,
+                "link_state": "connected",
+                "agent_profile": "generic_shell",
+                "session": {
+                    "session_id": "pty-agy-1",
+                    "title": "agy-work",
+                    "host_id": "local",
+                    "command": "/bin/zsh",
+                    "cwd": tmp.to_string_lossy()
+                }
+            },
+            {
+                "live": true,
+                "child_pid": 17600,
+                "link_state": "connected",
+                "agent_profile": "generic_shell",
+                "session": {
+                    "session_id": "pty-shell-2",
+                    "title": "plain-shell",
+                    "host_id": "local",
+                    "command": "/bin/zsh",
+                    "cwd": tmp.to_string_lossy()
+                }
+            }
+        ]
+    });
+    let ptyd_map = ptyd_list.as_object().ok_or("ptyd object")?;
+    let parsed_metas = map_ptyd_sessions(ptyd_map, "macbook");
+    assert_eq!(parsed_metas.len(), 2);
+    assert_eq!(parsed_metas[0].child_pid, Some(17595));
+    assert_eq!(parsed_metas[0].command.as_deref(), Some("/bin/zsh"));
+    assert!(runtime.apply_live_ptyd_sessions(ptyd_map));
+
+    // 2. Descendant `ps` unwrap detects `agy --resume conv-live-agy-231` under PID 17595 and
+    //    reads Layer B bounded transcript CTX (20%), while PID 17600 stays `generic_shell`.
+    let ps_stdout = format!(
+        "17595 1 /bin/zsh\n17596 17595 /usr/local/bin/agy --resume {conv_id}\n17600 1 /bin/zsh\n"
+    );
+    let procs = parse_ps_table(&ps_stdout);
+    let targets: Vec<SessionPollTarget> = parsed_metas
+        .iter()
+        .map(|m| SessionPollTarget {
+            session_id: m.session_id.clone(),
+            child_pid: m.child_pid,
+            cwd: m.cwd.clone(),
+            command: m.command.clone(),
+            agent_profile: m.agent_profile.clone(),
+        })
+        .collect();
+    let now_ms = parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("timestamp")?;
+    for upd in probe_sessions_agent_telemetry_with_ps(
+        &targets,
+        &procs,
+        Some(&tmp),
+        None,
+        None,
+        now_ms,
+    ) {
+        runtime.apply_live_data_update(upd);
+    }
+
+    // 3. Apply read-only `agy usage --json` quota reading (5H=12%, 7D=29%, PACE=+21%).
+    let agy_usage = r#"{
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.71,"reset_time":"2026-12-20T04:12:42Z"},
+                            {"id":"gemini-5h","window":"5h","remaining_fraction":0.88,"reset_time":"2026-12-16T19:12:42Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let quota = parse_agy_usage_json(agy_usage, now_ms).ok_or("agy quota")?;
+    runtime.apply_live_data_update(LiveDataUpdate::ProviderQuota(quota));
+
+    // 4. Open `⌘M` System Monitor on active `agy` session and verify both bottom bar AND Monitor!
+    runtime.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let (scene_agy, _) = runtime.build_scene(1_440, 900, 1.0)?;
+    let bar_labels: Vec<&str> = scene_agy
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("telemetry_label_"))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(
+        bar_labels,
+        vec!["CTX", "5H", "7D", "PACE", "CPU", "RAM", "SSD"]
+    );
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_ctx" && t.text == "20%"));
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_5h" && t.text == "12%"));
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_7d" && t.text == "29%"));
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_pace" && t.text == "+21%"));
+
+    let mon_labels: Vec<&str> = scene_agy
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("monitor_pace_lbl_"))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(mon_labels, vec!["CTX", "5H PACE", "7D PACE", "PACE"]);
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "monitor_pace_pct_0" && t.text == "20%"));
+    assert!(scene_agy
+        .texts
+        .iter()
+        .any(|t| t.id == "monitor_pace_pct_3" && t.text == "+21%"));
+
+    // 5. Authoritative `auth:quota` StateTable overrides CLI fallback cleanly.
+    let auth_quota_payload = json!({
+        "providers": {
+            "agy": ProviderQuotaReading {
+                provider: "agy".into(),
+                five_h_pct: Some(15),
+                seven_d_pct: Some(33),
+                pace_delta_pct: Some(17),
+                five_h_resets_at_unix_ms: None,
+                seven_d_resets_at_unix_ms: None,
+                five_h_reset_label: Some("reset 2h 0m".into()),
+                seven_d_reset_label: Some("reset 3d 12h".into()),
+                updated_unix_ms: now_ms,
+            }
+        }
+    });
+    runtime.apply_state_delta(
+        Some("auth"),
+        "quota",
+        false,
+        auth_quota_payload.as_object(),
+    );
+    let (scene_auth_override, _) = runtime.build_scene(1_440, 900, 1.0)?;
+    assert!(scene_auth_override
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_5h" && t.text == "15%"));
+    assert!(scene_auth_override
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_value_pace" && t.text == "+17%"));
+
+    // 6. Switching to the plain shell session strictly omits CTX/5H/7D/PACE on BOTH bottom bar
+    //    and `⌘M` System Monitor (zero cross-provider or shell leakage!).
+    let _ = runtime.shell_mut().cycle_session(1);
+    let (scene_shell, _) = runtime.build_scene(1_440, 900, 1.0)?;
+    let shell_bar_labels: Vec<&str> = scene_shell
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("telemetry_label_"))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(shell_bar_labels, vec!["CPU", "RAM", "SSD"]);
+    assert!(!scene_shell
+        .quads
+        .iter()
+        .any(|q| q.id == "monitor_pace_sec"));
+    assert!(!runtime.shell().monitor_wire().snapshot().has_agent_telemetry);
+
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
