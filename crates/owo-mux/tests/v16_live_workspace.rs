@@ -22,9 +22,10 @@ use owo_mux::live_data::{
     map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
     merge_auth_providers, open_artifact_externally, parse_agy_auth_status, parse_gh_auth_status,
     parse_gh_issues_json, parse_tailscale_auth_status, read_file_preview, resolve_artifacts_dir,
-    resolve_release_current_binary, sample_cpu_cores, sample_memory, sample_volumes,
-    scan_artifacts_dir, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
-    LiveDataProbes, LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
+    resolve_git_repo_root, resolve_release_current_binary, resolve_workspace_root,
+    sample_cpu_cores, sample_memory, sample_volumes, scan_artifacts_dir, scan_session_artifacts,
+    workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller, LiveDataProbes,
+    LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -1285,9 +1286,12 @@ fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_wait
         for upd in poller.drain_updates() {
             match upd {
                 LiveDataUpdate::SystemMetrics { .. } => saw_metrics = true,
-                LiveDataUpdate::WorkspaceFiles { .. } => saw_files = true,
+                LiveDataUpdate::WorkspaceFiles { .. } | LiveDataUpdate::SessionArtifacts { .. } => {
+                    saw_files = true
+                }
                 LiveDataUpdate::CliAuthProviders(_) => saw_auth = true,
-                LiveDataUpdate::GithubIssues { .. } => saw_issues = true,
+                LiveDataUpdate::GithubIssues { .. }
+                | LiveDataUpdate::SessionGithubIssues { .. } => saw_issues = true,
             }
         }
         if saw_metrics && saw_files && saw_auth && saw_issues {
@@ -5286,6 +5290,409 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     let _ = mux_handle.join();
     let _ = ptyd_handle.join();
     server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_session_bleed(
+) -> TestResult {
+    use owo_mux::right_panel::{ArtifactEntry, TicketEntry};
+
+    let tmp = make_temp_dir("owo-210-session-scope")?;
+    let owo_home = tmp.join("owo-home");
+    let ws_alpha = tmp.join("ws_alpha");
+    let ws_alpha_sub = ws_alpha.join("crates").join("core");
+    let ws_beta = tmp.join("ws_beta");
+    let ws_beta_sub = ws_beta.join("src");
+    let non_git = tmp.join("scratch-no-git");
+
+    fs::create_dir_all(ws_alpha.join(".git"))?;
+    fs::create_dir_all(&ws_alpha_sub)?;
+    fs::create_dir_all(&ws_beta_sub)?;
+    fs::write(ws_beta.join(".git"), "gitdir: /tmp/fake-worktree\n")?;
+    fs::create_dir_all(&non_git)?;
+
+    // 1. Git repo root resolution handles `.git` directory, `.git` worktree file, and non-git dirs.
+    let alpha_root = resolve_git_repo_root(&ws_alpha_sub).ok_or("expected alpha git root")?;
+    assert_eq!(alpha_root, fs::canonicalize(&ws_alpha)?);
+    let beta_root = resolve_git_repo_root(&ws_beta_sub).ok_or("expected beta git root")?;
+    assert_eq!(beta_root, fs::canonicalize(&ws_beta)?);
+    assert!(
+        resolve_git_repo_root(&non_git).is_none(),
+        "non-git directory must not report a git root"
+    );
+    assert_eq!(resolve_workspace_root(&non_git), fs::canonicalize(&non_git)?);
+
+    // 2. Per-session artifact scanning isolates sessions and excludes global unrelated files.
+    let owo_artifacts = owo_home.join("artifacts");
+    fs::create_dir_all(owo_artifacts.join("sess-alpha"))?;
+    fs::create_dir_all(owo_artifacts.join("sess-beta"))?;
+    fs::create_dir_all(owo_artifacts.join("sess-gamma"))?;
+    fs::create_dir_all(ws_alpha.join(".owo").join("artifacts"))?;
+    fs::create_dir_all(ws_beta.join(".owo").join("artifacts"))?;
+
+    fs::write(
+        owo_artifacts.join("unrelated-global.md"),
+        "# Global unrelated\n",
+    )?;
+    fs::write(
+        owo_artifacts.join("sess-alpha").join("alpha-only.html"),
+        "<h1>Alpha</h1>",
+    )?;
+    fs::write(
+        ws_alpha.join(".owo").join("artifacts").join("alpha-plan.md"),
+        "# Alpha Plan\n",
+    )?;
+    fs::write(
+        owo_artifacts.join("sess-beta").join("beta-only.json"),
+        "{\"ws\":\"beta\"}\n",
+    )?;
+    fs::write(
+        ws_beta.join(".owo").join("artifacts").join("beta-spec.md"),
+        "# Beta Spec\n",
+    )?;
+    fs::write(
+        owo_artifacts.join("sess-gamma").join("gamma-only.md"),
+        "# Gamma\n",
+    )?;
+
+    let alpha_arts: Vec<String> =
+        scan_session_artifacts("sess-alpha", &ws_alpha_sub, Some(&owo_home), 25)
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
+    assert!(alpha_arts.iter().any(|t| t == "alpha-only.html"));
+    assert!(alpha_arts.iter().any(|t| t == "alpha-plan.md"));
+    assert!(
+        !alpha_arts.iter().any(|t| matches!(
+            t.as_str(),
+            "beta-only.json" | "beta-spec.md" | "unrelated-global.md" | "gamma-only.md"
+        )),
+        "alpha session must never include beta, gamma, or unrelated global artifacts"
+    );
+
+    let beta_arts: Vec<String> =
+        scan_session_artifacts("sess-beta", &ws_beta_sub, Some(&owo_home), 25)
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
+    assert!(beta_arts.iter().any(|t| t == "beta-only.json"));
+    assert!(beta_arts.iter().any(|t| t == "beta-spec.md"));
+    assert!(
+        !beta_arts.iter().any(|t| matches!(
+            t.as_str(),
+            "alpha-only.html" | "alpha-plan.md" | "unrelated-global.md" | "gamma-only.md"
+        )),
+        "beta session must never include alpha, gamma, or unrelated global artifacts"
+    );
+
+    // Path traversal session identifier must fail closed and never escape into sess-alpha.
+    let traversal_arts =
+        scan_session_artifacts("../sess-alpha", &non_git, Some(&owo_home), 25);
+    assert!(
+        traversal_arts.is_empty(),
+        "path traversal session identifier must fail closed"
+    );
+
+    // 3. Live MuxRuntime with two sessions in distinct workspaces switches Tickets & Artifacts cleanly.
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        target,
+        MockAudioBackend::new(),
+        false,
+        Some(ws_alpha.clone()),
+    )?
+    .with_owo_home(owo_home.clone());
+
+    let ptyd_payload = json!({
+        "sessions": [
+            { "session_id": "sess-alpha", "title": "alpha-repo", "cwd": ws_alpha.to_string_lossy(), "live": true },
+            { "session_id": "sess-beta", "title": "beta-repo", "cwd": ws_beta.to_string_lossy(), "live": true }
+        ]
+    });
+    assert!(rt.apply_live_ptyd_sessions(ptyd_payload.as_object().ok_or("ptyd obj")?));
+    assert!(
+        rt.shell().left_rail().active_session_id() == "sess-alpha",
+        "expected alpha session to be active after ptyd hydration"
+    );
+
+    // Start live poller with deterministic per-cwd probes.
+    let polled_cwds: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let polled_cwds_cb = Arc::clone(&polled_cwds);
+    let alpha_dir_for_probe = ws_alpha.clone();
+    let beta_dir_for_probe = ws_beta.clone();
+    let owo_home_for_probe = owo_home.clone();
+    let alpha_dir_for_issues = ws_alpha.clone();
+    rt.start_live_poller_with_probes(LiveDataProbes {
+        sample_metrics: Box::new(|| (None, None, None)),
+        scan_files: Box::new(move |cwd| {
+            if cwd == alpha_dir_for_probe {
+                scan_session_artifacts("sess-alpha", cwd, Some(&owo_home_for_probe), 25)
+            } else if cwd == beta_dir_for_probe {
+                scan_session_artifacts("sess-beta", cwd, Some(&owo_home_for_probe), 25)
+            } else {
+                Vec::new()
+            }
+        }),
+        probe_auth: Box::new(Vec::new),
+        fetch_issues: Box::new(move |cwd| {
+            if let Ok(mut guard) = polled_cwds_cb.lock() {
+                guard.push(cwd.to_path_buf());
+            }
+            if cwd == alpha_dir_for_issues {
+                IssuesRefresh {
+                    tickets: vec![TicketEntry {
+                        id: "#101".into(),
+                        title: "Alpha issue".into(),
+                        status: "open".into(),
+                        repo: "OwO-Workshop/alpha-repo".into(),
+                        body: "Alpha ticket body".into(),
+                        labels: Vec::new(),
+                        url: None,
+                    }],
+                    empty_message: String::new(),
+                }
+            } else {
+                IssuesRefresh {
+                    tickets: vec![TicketEntry {
+                        id: "#201".into(),
+                        title: "Beta issue".into(),
+                        status: "in_progress".into(),
+                        repo: "OwO-Workshop/beta-repo".into(),
+                        body: "Beta ticket body".into(),
+                        labels: Vec::new(),
+                        url: None,
+                    }],
+                    empty_message: String::new(),
+                }
+            }
+        }),
+    });
+
+    // Wait for initial sess-alpha poll to populate Right Panel.
+    let alpha_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < alpha_deadline {
+        let _ = rt.poll_live_data();
+        if rt.shell().right_panel().tickets.iter().any(|t| t.id == "#101")
+            && rt
+                .shell()
+                .right_panel()
+                .artifacts
+                .iter()
+                .any(|a| a.title == "alpha-plan.md")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+    assert_eq!(rt.shell().right_panel().tickets[0].id, "#101");
+    assert!(rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "alpha-plan.md"));
+    assert!(!rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "beta-spec.md"));
+
+    // Verify Tickets footer renders both timestamp and active workspace scope label.
+    rt.shell_mut().right_panel_mut().active_tab = RightPanelTab::Tickets;
+    let (alpha_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        alpha_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "right_tickets_scope_txt" && t.text.contains("alpha-repo")),
+        "Tickets footer must display active workspace/repo label"
+    );
+
+    // Emit an ArtifactRef event attributed explicitly to sess-alpha.
+    let alpha_event_path = owo_artifacts.join("sess-alpha").join("alpha-event.pdf");
+    let alpha_event = json!({
+        "session_id": "sess-alpha",
+        "result_ref": {
+            "artifact_id": "art_alpha_ev",
+            "path": alpha_event_path.to_string_lossy(),
+            "mime_type": "application/pdf",
+            "byte_len": 512,
+            "sha256": "e".repeat(64)
+        }
+    });
+    let _ = rt.apply_event("artifact.created", alpha_event.as_object().ok_or("ev")?);
+    assert!(rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "alpha-event.pdf"));
+
+    // Switch active session to sess-beta via Left Rail click: must IMMEDIATELY swap away alpha data.
+    let click_beta = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("session_tile_sess-beta".into()),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_beta)?;
+    assert!(
+        rt.shell().left_rail().active_session_id() == "sess-beta",
+        "expected beta session to be active after left-rail click"
+    );
+    assert!(
+        rt.shell().right_panel().tickets.is_empty(),
+        "switching to unpolled session must immediately clear previous session tickets"
+    );
+    assert!(
+        rt.shell().right_panel().artifacts.is_empty(),
+        "switching to unpolled session must immediately clear previous session artifacts"
+    );
+
+    // Deliver a stale update for sess-alpha while sess-beta is active:
+    // must NOT overwrite sess-beta's Right Panel view, while updating sess-alpha's cache.
+    rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+        session_id: "sess-alpha".into(),
+        cwd: tmp.join("ws_alpha"),
+        refresh: IssuesRefresh {
+            tickets: vec![TicketEntry {
+                id: "#102".into(),
+                title: "Alpha refreshed in background".into(),
+                status: "open".into(),
+                repo: "OwO-Workshop/alpha-repo".into(),
+                body: "Updated body".into(),
+                labels: Vec::new(),
+                url: None,
+            }],
+            empty_message: String::new(),
+        },
+        updated_unix_ms: 9_000_000,
+    });
+    rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
+        session_id: "sess-alpha".into(),
+        cwd: tmp.join("ws_alpha"),
+        files: vec![ArtifactEntry {
+            title: "alpha-late.md".into(),
+            kind: "Markdown".into(),
+            updated_label: "just now".into(),
+            preview: String::new(),
+            path: Some(tmp.join("ws_alpha").join(".owo").join("artifacts").join("alpha-late.md")),
+            remote_ref: None,
+        }],
+    });
+    assert!(
+        !rt.shell().right_panel().tickets.iter().any(|t| t.id == "#102"),
+        "stale cross-session ticket update must not overwrite active session view"
+    );
+    assert!(
+        !rt
+            .shell()
+            .right_panel()
+            .artifacts
+            .iter()
+            .any(|a| a.title == "alpha-late.md"),
+        "stale cross-session artifact update must not overwrite active session view"
+    );
+
+    // Wait for sess-beta immediate background poll to land (< 2s, never 10s).
+    let beta_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < beta_deadline {
+        let _ = rt.poll_live_data();
+        if rt.shell().right_panel().tickets.iter().any(|t| t.id == "#201")
+            && rt
+                .shell()
+                .right_panel()
+                .artifacts
+                .iter()
+                .any(|a| a.title == "beta-spec.md")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+    assert_eq!(rt.shell().right_panel().tickets[0].id, "#201");
+    assert!(rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "beta-spec.md"));
+    assert!(!rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "alpha-plan.md" || a.title == "alpha-event.pdf"));
+
+    let (beta_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        beta_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "right_tickets_scope_txt" && t.text.contains("beta-repo")),
+        "Tickets footer must update workspace/repo label to beta-repo"
+    );
+
+    // Switch back to sess-alpha: must IMMEDIATELY render cached #102 & alpha-late.md + alpha-event.pdf!
+    let click_alpha = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("session_tile_sess-alpha".into()),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_alpha)?;
+    assert!(
+        rt.shell().left_rail().active_session_id() == "sess-alpha",
+        "expected alpha session to be active after switching back"
+    );
+    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+    assert_eq!(rt.shell().right_panel().tickets[0].id, "#102");
+    assert_eq!(
+        rt.shell().right_panel().tickets_updated_unix_ms,
+        Some(9_000_000)
+    );
+    assert!(rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "alpha-late.md"));
+    assert!(rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "alpha-event.pdf"));
+    assert!(!rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a.title == "beta-spec.md"));
+
+    let recorded_cwds = polled_cwds.lock().map_err(|_| "polled cwds lock")?.clone();
+    assert!(
+        recorded_cwds.iter().any(|p| p == &ws_alpha)
+            && recorded_cwds.iter().any(|p| p == &ws_beta),
+        "live issues poller must poll both active session workspaces"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

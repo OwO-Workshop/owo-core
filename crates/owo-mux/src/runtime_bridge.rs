@@ -40,8 +40,9 @@ use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
     map_ptyd_sessions, map_service_health_to_daemons_with_sampler, map_speak_dictations,
     merge_artifacts, merge_auth_providers, open_artifact_externally, parse_ptyd_link_state,
-    sample_cpu_cores, sample_memory, sample_volumes, DaemonProcessSampler, LiveDataPoller,
-    LiveDataProbes, LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
+    resolve_workspace_root, sample_cpu_cores, sample_memory, sample_volumes,
+    workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataProbes,
+    LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -49,7 +50,7 @@ use crate::render_target::{
     MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SlotDescriptor,
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
-use crate::right_panel::ArtifactEntry;
+use crate::right_panel::{ArtifactEntry, TicketEntry};
 use crate::shell::{
     load_buddy_sprite_sheet, AuthShellAction, BoringShell, BuddyShellAction, HelperAgentRequest,
     HelperAgentResponse, LivePluginSlot, LiveRemoteHostSlot, MuxSlotId, PersistedMuxWorkspace,
@@ -1638,6 +1639,21 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
 /// Callback invoked when the user clicks an external artifact (`.html`/`.png`/`.pdf`).
 pub type ArtifactOpener = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
 
+#[derive(Debug, Clone, Default)]
+struct CachedSessionTickets {
+    tickets: Vec<TicketEntry>,
+    empty_reason: Option<String>,
+    updated_unix_ms: Option<u64>,
+    scope_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedSessionArtifacts {
+    polled_artifacts: Vec<ArtifactEntry>,
+    live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
+    live_event_artifacts: Vec<(ArtifactRef, u64)>,
+}
+
 /// Complete display-layer coordinator shared identically by windowed (`--window`) and
 /// headless (`--headless`, `--headless-capture`) `owo-mux` modes.
 pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
@@ -1665,9 +1681,9 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
     authd_online: bool,
-    polled_artifacts: Vec<ArtifactEntry>,
-    live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
-    live_event_artifacts: Vec<(ArtifactRef, u64)>,
+    active_right_panel_session_id: String,
+    session_tickets_cache: HashMap<String, CachedSessionTickets>,
+    session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
     pending_artifact_open: Option<PathBuf>,
     artifact_opener: Option<ArtifactOpener>,
     pending_refresh_request: Option<RefreshRequest>,
@@ -1759,6 +1775,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let mut audio = MuxAudioEngine::new(audio_backend);
         audio.register_default_buddy_cues();
 
+        let initial_active_sid = shell.left_rail().active_session_id().to_owned();
         let mut runtime = Self {
             clock: shared_clock,
             shell,
@@ -1784,9 +1801,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
             authd_online: false,
-            polled_artifacts: Vec::new(),
-            live_state_artifacts: BTreeMap::new(),
-            live_event_artifacts: Vec::new(),
+            active_right_panel_session_id: initial_active_sid,
+            session_tickets_cache: HashMap::new(),
+            session_artifacts_cache: HashMap::new(),
             pending_artifact_open: None,
             artifact_opener: None,
             pending_refresh_request: None,
@@ -2298,6 +2315,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 let _ = self.sync_live_session_statuses(bytes);
+                let _ = self.sync_active_session_scope();
                 Ok(bytes)
             }
             Err(err) => {
@@ -2464,11 +2482,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Starts the non-blocking background [`LiveDataPoller`] thread for live system metrics,
-    /// OwO artifacts, and GitHub issues.
+    /// per-session OwO artifacts, and GitHub issues.
     pub fn start_live_poller(&mut self) {
         if self.live_poller.is_none() {
+            let session_id = self.shell.left_rail().active_session_id().to_owned();
             let cwd = self.shell.active_session_cwd().to_path_buf();
-            self.live_poller = Some(LiveDataPoller::spawn_with_owo_home(
+            self.live_poller = Some(LiveDataPoller::spawn_with_session_and_owo_home(
+                session_id,
                 cwd,
                 self.owo_home.clone(),
             ));
@@ -2480,8 +2500,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Starts (or replaces) the background [`LiveDataPoller`] with explicit probes (used by tests).
     pub fn start_live_poller_with_probes(&mut self, probes: LiveDataProbes) {
+        let session_id = self.shell.left_rail().active_session_id().to_owned();
         let cwd = self.shell.active_session_cwd().to_path_buf();
-        self.live_poller = Some(LiveDataPoller::spawn_with_probes(cwd, probes));
+        self.live_poller = Some(LiveDataPoller::spawn_with_session_and_probes(
+            session_id, cwd, probes,
+        ));
     }
 
     /// Configures (or clears) the external opener callback for `.html`/`.png`/`.pdf` artifacts.
@@ -2503,37 +2526,172 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    fn derive_session_scope_label(&self, session_id: &str, cwd: &Path) -> Option<String> {
+        let session_name = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.name.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(name) = session_name {
+            return Some(name.to_owned());
+        }
+        if cwd != Path::new(".") {
+            return Some(workspace_name_from_cwd(&resolve_workspace_root(cwd)));
+        }
+        None
+    }
+
+    fn scope_label_for_tickets(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        tickets: &[TicketEntry],
+    ) -> Option<String> {
+        if let Some(repo) = tickets
+            .iter()
+            .map(|t| t.repo.trim())
+            .find(|r| !r.is_empty())
+        {
+            let short = repo.rsplit('/').next().unwrap_or(repo).trim();
+            if !short.is_empty() {
+                return Some(short.to_owned());
+            }
+        }
+        self.derive_session_scope_label(session_id, cwd)
+    }
+
+    fn apply_tickets_cache_to_right_panel(
+        &mut self,
+        cached: &CachedSessionTickets,
+        reset_modal: bool,
+    ) {
+        let is_live = self.shell.is_live_workspace();
+        let rp = self.shell.right_panel_mut();
+        rp.tickets = cached.tickets.clone();
+        rp.tickets_updated_unix_ms = cached.updated_unix_ms;
+        rp.tickets_empty_reason = cached.empty_reason.clone();
+        if is_live {
+            rp.active_workspace_label = cached.scope_label.clone();
+        }
+        if reset_modal {
+            rp.open_ticket_idx = None;
+        } else if let Some(idx) = rp.open_ticket_idx {
+            if idx >= rp.tickets.len() {
+                rp.open_ticket_idx = None;
+            }
+        }
+        self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+    }
+
+    fn sync_active_session_scope(&mut self) -> bool {
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+        let active_cwd = self.shell.active_session_cwd().to_path_buf();
+        if let Some(ref poller) = self.live_poller {
+            poller.set_active_session(active_sid.clone(), active_cwd.clone());
+        }
+        if self.active_right_panel_session_id == active_sid {
+            if self.shell.is_live_workspace()
+                && self.shell.right_panel().active_workspace_label.is_none()
+            {
+                let label = self.derive_session_scope_label(&active_sid, &active_cwd);
+                self.shell.right_panel_mut().active_workspace_label = label;
+            }
+            return false;
+        }
+
+        self.active_right_panel_session_id = active_sid.clone();
+        let live_ids: std::collections::HashSet<&str> = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        if !live_ids.is_empty() {
+            self.session_tickets_cache
+                .retain(|sid, _| live_ids.contains(sid.as_str()));
+            self.session_artifacts_cache
+                .retain(|sid, _| live_ids.contains(sid.as_str()));
+        }
+
+        if !self.shell.is_live_workspace() {
+            return false;
+        }
+
+        if let Some(cached) = self.session_tickets_cache.get(&active_sid).cloned() {
+            self.apply_tickets_cache_to_right_panel(&cached, true);
+        } else {
+            let scope_label = self.derive_session_scope_label(&active_sid, &active_cwd);
+            let empty_msg = if self.live_poller.is_some() {
+                "Refreshing issues…".to_owned()
+            } else {
+                "No open issues".to_owned()
+            };
+            let rp = self.shell.right_panel_mut();
+            rp.tickets.clear();
+            rp.tickets_updated_unix_ms = None;
+            rp.tickets_empty_reason = Some(empty_msg);
+            rp.active_workspace_label = scope_label;
+            rp.open_ticket_idx = None;
+            self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+        }
+
+        self.sync_live_artifacts_for_active_session(true);
+        true
+    }
+
     fn sync_live_artifacts(&mut self) {
-        let now_ms = current_unix_ms();
-        let mut live_refs: Vec<(u64, ArtifactRef)> = self
-            .live_event_artifacts
-            .iter()
-            .map(|(art, ts)| (*ts, art.clone()))
-            .chain(
-                self.live_state_artifacts
-                    .values()
-                    .flat_map(|items| items.iter().map(|(art, ts)| (*ts, art.clone()))),
+        self.sync_live_artifacts_for_active_session(false);
+    }
+
+    fn sync_live_artifacts_for_active_session(&mut self, reset_preview: bool) {
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+        let merged = if let Some(cached) = self.session_artifacts_cache.get(&active_sid) {
+            let now_ms = current_unix_ms();
+            let mut live_refs: Vec<(u64, ArtifactRef)> = cached
+                .live_event_artifacts
+                .iter()
+                .map(|(art, ts)| (*ts, art.clone()))
+                .chain(
+                    cached
+                        .live_state_artifacts
+                        .values()
+                        .flat_map(|items| items.iter().map(|(art, ts)| (*ts, art.clone()))),
+                )
+                .collect();
+            live_refs.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let live_entries: Vec<ArtifactEntry> = live_refs
+                .iter()
+                .filter_map(|(ts, art)| {
+                    let mut entry = artifact_entry_from_ref(art, Some(*ts), now_ms)?;
+                    if let Some(pulled) = self.pulled_artifact_paths.get(&art.artifact_id) {
+                        entry.path = Some(pulled.clone());
+                        entry.remote_ref = None;
+                    }
+                    Some(entry)
+                })
+                .collect();
+            merge_artifacts(
+                &cached.polled_artifacts,
+                &live_entries,
+                DEFAULT_MAX_ARTIFACTS,
             )
-            .collect();
-        live_refs.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let live_entries: Vec<ArtifactEntry> = live_refs
-            .iter()
-            .filter_map(|(ts, art)| {
-                let mut entry = artifact_entry_from_ref(art, Some(*ts), now_ms)?;
-                if let Some(cached) = self.pulled_artifact_paths.get(&art.artifact_id) {
-                    entry.path = Some(cached.clone());
-                    entry.remote_ref = None;
-                }
-                Some(entry)
-            })
-            .collect();
-        let merged = merge_artifacts(&self.polled_artifacts, &live_entries, DEFAULT_MAX_ARTIFACTS);
+        } else {
+            Vec::new()
+        };
 
         let rp = self.shell.right_panel_mut();
-        let prev_path = rp
-            .preview_artifact_idx
-            .and_then(|i| rp.artifacts.get(i))
-            .and_then(|a| a.path.clone());
+        let prev_path = if reset_preview {
+            rp.preview_artifact_idx = None;
+            None
+        } else {
+            rp.preview_artifact_idx
+                .and_then(|i| rp.artifacts.get(i))
+                .and_then(|a| a.path.clone())
+        };
         rp.artifacts = merged;
         if let Some(prev) = prev_path {
             if let Some(new_idx) = rp
@@ -2669,6 +2827,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         changed
     }
 
+    fn apply_session_tickets_update(
+        &mut self,
+        target_sid: String,
+        cwd: &Path,
+        refresh: IssuesRefresh,
+        updated_unix_ms: u64,
+    ) {
+        let scope_label = self.scope_label_for_tickets(&target_sid, cwd, &refresh.tickets);
+        let cached = CachedSessionTickets {
+            tickets: refresh.tickets,
+            empty_reason: (!refresh.empty_message.is_empty()).then_some(refresh.empty_message),
+            updated_unix_ms: Some(updated_unix_ms),
+            scope_label,
+        };
+        let is_active = target_sid == self.shell.left_rail().active_session_id();
+        self.session_tickets_cache
+            .insert(target_sid, cached.clone());
+        if is_active {
+            self.apply_tickets_cache_to_right_panel(&cached, false);
+        }
+    }
+
     /// Applies a single [`LiveDataUpdate`] immediately onto shell state (also used by tests).
     pub fn apply_live_data_update(&mut self, update: LiveDataUpdate) {
         match update {
@@ -2678,28 +2858,40 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 volumes,
             } => self.apply_system_metrics(cpu, memory, volumes),
             LiveDataUpdate::WorkspaceFiles { files, .. } => {
-                self.polled_artifacts = files;
+                let active_sid = self.shell.left_rail().active_session_id().to_owned();
+                self.session_artifacts_cache
+                    .entry(active_sid)
+                    .or_default()
+                    .polled_artifacts = files;
                 self.sync_live_artifacts();
             }
+            LiveDataUpdate::SessionArtifacts {
+                session_id, files, ..
+            } => {
+                let is_active = session_id == self.shell.left_rail().active_session_id();
+                self.session_artifacts_cache
+                    .entry(session_id)
+                    .or_default()
+                    .polled_artifacts = files;
+                if is_active {
+                    self.sync_live_artifacts();
+                }
+            }
             LiveDataUpdate::GithubIssues {
+                cwd,
                 refresh,
                 updated_unix_ms,
-                ..
             } => {
-                let rp = self.shell.right_panel_mut();
-                rp.tickets = refresh.tickets;
-                rp.tickets_updated_unix_ms = Some(updated_unix_ms);
-                rp.tickets_empty_reason = if refresh.empty_message.is_empty() {
-                    None
-                } else {
-                    Some(refresh.empty_message)
-                };
-                if let Some(idx) = rp.open_ticket_idx {
-                    if idx >= rp.tickets.len() {
-                        rp.open_ticket_idx = None;
-                    }
-                }
-                self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+                let active_sid = self.shell.left_rail().active_session_id().to_owned();
+                self.apply_session_tickets_update(active_sid, &cwd, refresh, updated_unix_ms);
+            }
+            LiveDataUpdate::SessionGithubIssues {
+                session_id,
+                cwd,
+                refresh,
+                updated_unix_ms,
+            } => {
+                self.apply_session_tickets_update(session_id, &cwd, refresh, updated_unix_ms);
             }
             LiveDataUpdate::CliAuthProviders(providers) => {
                 self.apply_cli_auth_providers(providers);
@@ -2711,9 +2903,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Returns `true` if any metric, file list, issue list, Helper reply, or live session status changed.
     pub fn poll_live_data(&mut self) -> bool {
         let helper_changed = self.poll_helper_agent();
+        let scope_changed = self.sync_active_session_scope();
         let mut status_changed = self.sync_live_session_statuses(0)
             | std::mem::take(&mut self.pending_session_status_dirty)
-            | helper_changed;
+            | helper_changed
+            | scope_changed;
         let tickets_visible = self.shell.right_panel().open_ticket_idx.is_some()
             || (self.shell.right_panel().is_open
                 && self.shell.right_panel().active_tab == crate::right_panel::RightPanelTab::Tickets);
@@ -2724,9 +2918,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 status_changed = true;
             }
         }
-        let active_cwd = self.shell.active_session_cwd().to_path_buf();
         let updates = if let Some(ref poller) = self.live_poller {
-            poller.set_active_cwd(active_cwd);
             poller.drain_updates()
         } else {
             return status_changed;
@@ -2975,6 +3167,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         self.shell.hydrate_live_pty_sessions(&sessions);
         self.apply_ptyd_link_states();
+        let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         true
     }
@@ -3688,19 +3881,44 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         if key == "artifacts" || key.starts_with("artifact.") || key.starts_with("artifacts.") {
             let state_key = format!("{}:{key}", service_id.unwrap_or(""));
+            let active_sid = self.shell.left_rail().active_session_id().to_owned();
+            let explicit_sid = payload
+                .and_then(|obj| obj.get("session_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             if removed {
-                self.live_state_artifacts.remove(&state_key);
+                if let Some(ref target_sid) = explicit_sid {
+                    if let Some(entry) = self.session_artifacts_cache.get_mut(target_sid) {
+                        entry.live_state_artifacts.remove(&state_key);
+                    }
+                } else {
+                    for entry in self.session_artifacts_cache.values_mut() {
+                        entry.live_state_artifacts.remove(&state_key);
+                    }
+                }
+                if explicit_sid.as_deref().is_none_or(|s| s == active_sid) {
+                    self.sync_live_artifacts();
+                }
             } else if let Some(obj) = payload {
+                let target_sid = explicit_sid.unwrap_or_else(|| active_sid.clone());
                 let refs = extract_artifact_refs(obj);
                 if refs.is_empty() {
-                    self.live_state_artifacts.remove(&state_key);
+                    if let Some(entry) = self.session_artifacts_cache.get_mut(&target_sid) {
+                        entry.live_state_artifacts.remove(&state_key);
+                    }
                 } else {
                     let ts = current_unix_ms();
-                    self.live_state_artifacts
+                    self.session_artifacts_cache
+                        .entry(target_sid.clone())
+                        .or_default()
+                        .live_state_artifacts
                         .insert(state_key, refs.into_iter().map(|r| (r, ts)).collect());
                 }
+                if target_sid == active_sid {
+                    self.sync_live_artifacts();
+                }
             }
-            self.sync_live_artifacts();
         }
     }
 
@@ -3775,15 +3993,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         {
             let refs = extract_artifact_refs(payload);
             if !refs.is_empty() {
+                let active_sid = self.shell.left_rail().active_session_id().to_owned();
+                let target_sid = payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| active_sid.clone(), ToOwned::to_owned);
                 let ts = current_unix_ms();
+                let cache = self
+                    .session_artifacts_cache
+                    .entry(target_sid.clone())
+                    .or_default();
                 for art in refs {
-                    self.live_event_artifacts.retain(|(existing, _)| {
+                    cache.live_event_artifacts.retain(|(existing, _)| {
                         existing.artifact_id != art.artifact_id && existing.path != art.path
                     });
-                    self.live_event_artifacts.insert(0, (art, ts));
+                    cache.live_event_artifacts.insert(0, (art, ts));
                 }
-                self.live_event_artifacts.truncate(DEFAULT_MAX_ARTIFACTS);
-                self.sync_live_artifacts();
+                cache.live_event_artifacts.truncate(DEFAULT_MAX_ARTIFACTS);
+                if target_sid == active_sid {
+                    self.sync_live_artifacts();
+                }
             }
         }
         false
@@ -3797,6 +4028,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         scale: f64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
+        let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.pending_session_status_dirty = false;
         self.sync_skin_from_shell();
@@ -3832,6 +4064,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn inject(&mut self, batch: &InjectBatchParams) -> Result<ShellInjectOutcome, RenderError> {
         let clock = Arc::clone(&self.clock);
         let outcome = self.shell.inject_batch(batch, clock.as_ref())?;
+        let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.sync_skin_from_shell();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {
@@ -3858,6 +4091,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             logical_width,
             logical_height,
         )?;
+        let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.sync_skin_from_shell();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {

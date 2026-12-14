@@ -178,7 +178,18 @@ pub enum LiveDataUpdate {
         cwd: PathBuf,
         files: Vec<ArtifactEntry>,
     },
+    SessionArtifacts {
+        session_id: String,
+        cwd: PathBuf,
+        files: Vec<ArtifactEntry>,
+    },
     GithubIssues {
+        cwd: PathBuf,
+        refresh: IssuesRefresh,
+        updated_unix_ms: u64,
+    },
+    SessionGithubIssues {
+        session_id: String,
         cwd: PathBuf,
         refresh: IssuesRefresh,
         updated_unix_ms: u64,
@@ -727,10 +738,43 @@ fn extract_repo_from_github_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+/// Resolves the enclosing git repository root by walking `dir` and its ancestors for a `.git`
+/// directory or git-worktree `.git` file. Returns `None` if `dir` is not inside a git repo.
+#[must_use]
+pub fn resolve_git_repo_root(dir: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let start = if resolved.is_file() {
+        resolved.parent()?
+    } else {
+        resolved.as_path()
+    };
+    for ancestor in start.ancestors() {
+        if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves the canonical workspace root for `dir`: the enclosing git repo root when inside a
+/// repository, or the canonicalized directory path itself otherwise.
+#[must_use]
+pub fn resolve_workspace_root(dir: &Path) -> PathBuf {
+    resolve_git_repo_root(dir)
+        .unwrap_or_else(|| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
 /// Executes `gh issue list --state open --limit 25 --json number,title,state,labels,body,url`
-/// inside `cwd` (intended for background thread execution, never the UI thread).
+/// inside the enclosing git repository root of `cwd` (intended for background thread execution,
+/// never the UI thread). Fails closed cleanly when `cwd` is outside a git repository.
 #[must_use]
 pub fn fetch_github_issues(cwd: &Path) -> IssuesRefresh {
+    let Some(repo_root) = resolve_git_repo_root(cwd) else {
+        return IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Not a GitHub repo or gh unavailable".to_owned(),
+        };
+    };
     let output = Command::new("gh")
         .args([
             "issue",
@@ -742,7 +786,7 @@ pub fn fetch_github_issues(cwd: &Path) -> IssuesRefresh {
             "--json",
             "number,title,state,labels,body,url",
         ])
-        .current_dir(cwd)
+        .current_dir(&repo_root)
         .output();
 
     let Ok(out) = output else {
@@ -851,19 +895,14 @@ pub fn read_file_preview(path: &Path, max_bytes: usize) -> String {
     text
 }
 
-/// Scans an OwO artifacts directory (`$OWO_HOME/artifacts/`) for real artifact files
-/// (`.html`, `.md`, `.txt`, `.png`, `.json`, `.pdf`), skipping dotfiles, directories, symlinks,
-/// and non-artifact files, sorted newest-first with real relative ages.
-#[must_use]
-pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<ArtifactEntry> {
-    if max_items == 0 {
-        return Vec::new();
-    }
-    let Ok(rd) = fs::read_dir(artifacts_dir) else {
-        return Vec::new();
+fn collect_artifacts_from_dir(
+    dir: &Path,
+    seen_paths: &mut HashSet<PathBuf>,
+    items: &mut Vec<(SystemTime, String, &'static str, PathBuf)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
     };
-    let now = SystemTime::now();
-    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -883,10 +922,20 @@ pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<Artifac
         let Some(kind) = artifact_kind_from_path(&full) else {
             continue;
         };
+        let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+        if !seen_paths.insert(dedup_key) {
+            continue;
+        }
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         items.push((mtime, name_str.to_owned(), kind, full));
     }
+}
 
+fn finalize_artifact_entries(
+    mut items: Vec<(SystemTime, String, &'static str, PathBuf)>,
+    max_items: usize,
+) -> Vec<ArtifactEntry> {
+    let now = SystemTime::now();
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     items
         .into_iter()
@@ -910,6 +959,84 @@ pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<Artifac
             }
         })
         .collect()
+}
+
+fn sanitize_session_dir_component(session_id: &str) -> Option<&str> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Scans an OwO artifacts directory (`$OWO_HOME/artifacts/`) for real artifact files
+/// (`.html`, `.md`, `.txt`, `.png`, `.json`, `.pdf`), skipping dotfiles, directories, symlinks,
+/// and non-artifact files, sorted newest-first with real relative ages.
+#[must_use]
+pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<ArtifactEntry> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let mut seen_paths = HashSet::new();
+    let mut items = Vec::new();
+    collect_artifacts_from_dir(artifacts_dir, &mut seen_paths, &mut items);
+    finalize_artifact_entries(items, max_items)
+}
+
+/// Scans only the artifact directories scoped to `session_id` and its `session_cwd`:
+/// - `$OWO_HOME/artifacts/<session_id>/` (session-specific artifacts),
+/// - `<session_cwd>/.owo/artifacts/<session_id>/` and `<workspace_root>/.owo/artifacts/<session_id>/`,
+/// - `<session_cwd>/.owo/artifacts/`, `<workspace_root>/.owo/artifacts/`, and `<workspace_root>/artifacts/`
+///   (top-level regular files only; other sessions' subdirectories are never traversed).
+///
+/// Fails closed on invalid/traversal session identifiers and never mixes global unrelated files.
+#[must_use]
+pub fn scan_session_artifacts(
+    session_id: &str,
+    session_cwd: &Path,
+    owo_home_override: Option<&Path>,
+    max_items: usize,
+) -> Vec<ArtifactEntry> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let workspace_root = resolve_workspace_root(session_cwd);
+    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(6);
+    if let Some(safe_sid) = sanitize_session_dir_component(session_id) {
+        if let Some(owo_artifacts) = resolve_artifacts_dir(owo_home_override) {
+            candidate_dirs.push(owo_artifacts.join(safe_sid));
+        }
+        candidate_dirs.push(session_cwd.join(".owo").join("artifacts").join(safe_sid));
+        candidate_dirs.push(workspace_root.join(".owo").join("artifacts").join(safe_sid));
+    }
+    candidate_dirs.push(session_cwd.join(".owo").join("artifacts"));
+    candidate_dirs.push(workspace_root.join(".owo").join("artifacts"));
+    candidate_dirs.push(workspace_root.join("artifacts"));
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+    for dir in candidate_dirs {
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+        collect_artifacts_from_dir(&dir, &mut seen_paths, &mut items);
+    }
+    finalize_artifact_entries(items, max_items)
 }
 
 fn artifact_kind_from_ref(artifact: &ArtifactRef, path: &Path) -> String {
@@ -1887,7 +2014,16 @@ pub struct LiveDataProbes {
     pub fetch_issues: IssuesProbe,
 }
 
-impl LiveDataProbes {
+type SessionFilesProbe = Box<dyn FnMut(Option<&str>, &Path) -> Vec<ArtifactEntry> + Send>;
+
+struct InternalLiveDataProbes {
+    sample_metrics: MetricsProbe,
+    scan_files: SessionFilesProbe,
+    probe_auth: AuthProbe,
+    fetch_issues: IssuesProbe,
+}
+
+impl InternalLiveDataProbes {
     fn system_default_with_owo_home(owo_home: Option<PathBuf>) -> Self {
         let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
         Self {
@@ -1898,14 +2034,43 @@ impl LiveDataProbes {
                     sample_volumes(),
                 )
             }),
-            scan_files: Box::new(move |_cwd| {
-                resolve_artifacts_dir(owo_home.as_deref()).map_or_else(Vec::new, |dir| {
+            scan_files: Box::new(move |session_id, cwd| match session_id {
+                Some(sid) => {
+                    scan_session_artifacts(sid, cwd, owo_home.as_deref(), DEFAULT_MAX_ARTIFACTS)
+                }
+                None => resolve_artifacts_dir(owo_home.as_deref()).map_or_else(Vec::new, |dir| {
                     scan_artifacts_dir(&dir, DEFAULT_MAX_ARTIFACTS)
-                })
+                }),
             }),
             probe_auth: Box::new(probe_cli_auth_providers),
             fetch_issues: Box::new(fetch_github_issues),
         }
+    }
+
+    fn from_public(mut probes: LiveDataProbes) -> Self {
+        Self {
+            sample_metrics: probes.sample_metrics,
+            scan_files: Box::new(move |_session_id, cwd| (probes.scan_files)(cwd)),
+            probe_auth: probes.probe_auth,
+            fetch_issues: probes.fetch_issues,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivePollTarget {
+    session_id: Option<String>,
+    cwd: PathBuf,
+}
+
+fn normalize_session_id(session_id: String) -> Option<String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == session_id.len() {
+        Some(session_id)
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
@@ -1915,12 +2080,12 @@ struct PollerSignal {
     cwd_gen: u64,
 }
 
-/// Non-blocking background sampler thread feeding live macOS metrics, workspace files,
+/// Non-blocking background sampler thread feeding live macOS metrics, session-scoped artifacts,
 /// CLI Fleet Auth status, and GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without
 /// ever stalling the render loop.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
-    active_cwd: Arc<Mutex<PathBuf>>,
+    active_target: Arc<Mutex<ActivePollTarget>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -1935,17 +2100,62 @@ impl LiveDataPoller {
     /// Spawns the background live-data sampler rooted at `initial_cwd` and `$OWO_HOME` override.
     #[must_use]
     pub fn spawn_with_owo_home(initial_cwd: PathBuf, owo_home: Option<PathBuf>) -> Self {
-        Self::spawn_with_probes(
-            initial_cwd,
-            LiveDataProbes::system_default_with_owo_home(owo_home),
+        Self::spawn_internal(
+            ActivePollTarget {
+                session_id: None,
+                cwd: initial_cwd,
+            },
+            InternalLiveDataProbes::system_default_with_owo_home(owo_home),
+        )
+    }
+
+    /// Spawns the background live-data sampler scoped to `(session_id, initial_cwd)` and `$OWO_HOME`.
+    #[must_use]
+    pub fn spawn_with_session_and_owo_home(
+        session_id: String,
+        initial_cwd: PathBuf,
+        owo_home: Option<PathBuf>,
+    ) -> Self {
+        Self::spawn_internal(
+            ActivePollTarget {
+                session_id: normalize_session_id(session_id),
+                cwd: initial_cwd,
+            },
+            InternalLiveDataProbes::system_default_with_owo_home(owo_home),
         )
     }
 
     /// Spawns the background live-data sampler with explicit probe callbacks (used by tests).
     #[must_use]
     pub fn spawn_with_probes(initial_cwd: PathBuf, probes: LiveDataProbes) -> Self {
+        Self::spawn_internal(
+            ActivePollTarget {
+                session_id: None,
+                cwd: initial_cwd,
+            },
+            InternalLiveDataProbes::from_public(probes),
+        )
+    }
+
+    /// Spawns the background live-data sampler scoped to `session_id` with explicit probes (tests).
+    #[must_use]
+    pub fn spawn_with_session_and_probes(
+        session_id: String,
+        initial_cwd: PathBuf,
+        probes: LiveDataProbes,
+    ) -> Self {
+        Self::spawn_internal(
+            ActivePollTarget {
+                session_id: normalize_session_id(session_id),
+                cwd: initial_cwd,
+            },
+            InternalLiveDataProbes::from_public(probes),
+        )
+    }
+
+    fn spawn_internal(initial_target: ActivePollTarget, probes: InternalLiveDataProbes) -> Self {
         let (tx, rx) = mpsc::channel();
-        let active_cwd = Arc::new(Mutex::new(initial_cwd));
+        let active_target = Arc::new(Mutex::new(initial_target));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
@@ -1955,16 +2165,16 @@ impl LiveDataPoller {
             Condvar::new(),
         ));
 
-        let worker_cwd = Arc::clone(&active_cwd);
+        let worker_target = Arc::clone(&active_target);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
-            .spawn(move || run_live_data_loop(tx, worker_cwd, worker_sig, probes))
+            .spawn(move || run_live_data_loop(tx, worker_target, worker_sig, probes))
             .ok();
 
         Self {
             rx,
-            active_cwd,
+            active_target,
             signal,
             handle,
         }
@@ -1982,9 +2192,33 @@ impl LiveDataPoller {
 
     /// Updates the watched working directory (triggers immediate files + GitHub issues refresh).
     pub fn set_active_cwd(&self, cwd: PathBuf) {
-        let changed = self.active_cwd.lock().ok().is_some_and(|mut guard| {
-            if *guard != cwd {
-                *guard = cwd;
+        let changed = self.active_target.lock().ok().is_some_and(|mut guard| {
+            if guard.cwd != cwd {
+                guard.cwd = cwd;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            let (lock, cvar) = &*self.signal;
+            if let Ok(mut guard) = lock.lock() {
+                guard.cwd_gen = guard.cwd_gen.wrapping_add(1);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// Updates the active `(session_id, cwd)` pair and immediately triggers an artifacts + issues
+    /// refresh whenever either the active session or its working directory changes.
+    pub fn set_active_session(&self, session_id: String, cwd: PathBuf) {
+        let next = ActivePollTarget {
+            session_id: normalize_session_id(session_id),
+            cwd,
+        };
+        let changed = self.active_target.lock().ok().is_some_and(|mut guard| {
+            if *guard != next {
+                *guard = next;
                 true
             } else {
                 false
@@ -2029,15 +2263,15 @@ fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
 
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
-    active_cwd: Arc<Mutex<PathBuf>>,
+    active_target: Arc<Mutex<ActivePollTarget>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
-    mut probes: LiveDataProbes,
+    mut probes: InternalLiveDataProbes,
 ) {
     let mut last_metrics_at: Option<Instant> = None;
     let mut last_files_at: Option<Instant> = None;
     let mut last_auth_at: Option<Instant> = None;
     let mut last_issues_at: Option<Instant> = None;
-    let mut last_cwd: Option<PathBuf> = None;
+    let mut last_target: Option<ActivePollTarget> = None;
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
@@ -2052,12 +2286,15 @@ fn run_live_data_loop(
         seen_refresh_gen = current_refresh_gen;
 
         let now = Instant::now();
-        let cwd = active_cwd
+        let target = active_target
             .lock()
             .ok()
             .map(|g| g.clone())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let cwd_changed = last_cwd.as_ref() != Some(&cwd);
+            .unwrap_or_else(|| ActivePollTarget {
+                session_id: None,
+                cwd: PathBuf::from("."),
+            });
+        let target_changed = last_target.as_ref() != Some(&target);
 
         let need_metrics = force_refresh
             || last_metrics_at
@@ -2082,18 +2319,23 @@ fn run_live_data_loop(
         }
 
         let need_files = force_refresh
-            || cwd_changed
+            || target_changed
             || last_files_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= WORKSPACE_FILES_INTERVAL);
         if need_files {
-            let files = (probes.scan_files)(&cwd);
-            if tx
-                .send(LiveDataUpdate::WorkspaceFiles {
-                    cwd: cwd.clone(),
+            let files = (probes.scan_files)(target.session_id.as_deref(), &target.cwd);
+            let update = match target.session_id {
+                Some(ref sid) => LiveDataUpdate::SessionArtifacts {
+                    session_id: sid.clone(),
+                    cwd: target.cwd.clone(),
                     files,
-                })
-                .is_err()
-            {
+                },
+                None => LiveDataUpdate::WorkspaceFiles {
+                    cwd: target.cwd.clone(),
+                    files,
+                },
+            };
+            if tx.send(update).is_err() {
                 break;
             }
             last_files_at = Some(Instant::now());
@@ -2121,26 +2363,32 @@ fn run_live_data_loop(
         }
 
         let need_issues = force_refresh
-            || cwd_changed
+            || target_changed
             || last_issues_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
         if need_issues {
-            let refresh = (probes.fetch_issues)(&cwd);
+            let refresh = (probes.fetch_issues)(&target.cwd);
             let updated_unix_ms = current_unix_ms();
-            if tx
-                .send(LiveDataUpdate::GithubIssues {
-                    cwd: cwd.clone(),
+            let update = match target.session_id {
+                Some(ref sid) => LiveDataUpdate::SessionGithubIssues {
+                    session_id: sid.clone(),
+                    cwd: target.cwd.clone(),
                     refresh,
                     updated_unix_ms,
-                })
-                .is_err()
-            {
+                },
+                None => LiveDataUpdate::GithubIssues {
+                    cwd: target.cwd.clone(),
+                    refresh,
+                    updated_unix_ms,
+                },
+            };
+            if tx.send(update).is_err() {
                 break;
             }
             last_issues_at = Some(Instant::now());
         }
 
-        last_cwd = Some(cwd);
+        last_target = Some(target);
 
         let (lock, cvar) = &*signal;
         if let Ok(guard) = lock.lock() {
@@ -2388,6 +2636,144 @@ mod daemon_health_tests {
             .iter()
             .any(|r| r.name == "owo-hw-broker" && r.online));
 
+        Ok(())
+    }
+
+    #[test]
+    fn session_artifacts_and_poller_session_switch_isolate_sessions_cleanly(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("owo-210-unit-{}-{nanos}", std::process::id()));
+        let owo_home = root.join("owo-home");
+        let shared_repo = root.join("shared-repo");
+        let shared_sub = shared_repo.join("src");
+        fs::create_dir_all(shared_repo.join(".git"))?;
+        fs::create_dir_all(&shared_sub)?;
+        fs::create_dir_all(owo_home.join("artifacts").join("sess-a"))?;
+        fs::create_dir_all(owo_home.join("artifacts").join("sess-b"))?;
+        fs::create_dir_all(shared_repo.join(".owo").join("artifacts").join("sess-a"))?;
+        fs::create_dir_all(shared_repo.join(".owo").join("artifacts").join("sess-b"))?;
+        fs::create_dir_all(shared_repo.join(".owo").join("artifacts"))?;
+
+        fs::write(
+            owo_home.join("artifacts").join("global-unrelated.md"),
+            "# Global\n",
+        )?;
+        fs::write(
+            owo_home.join("artifacts").join("sess-a").join("a-home.md"),
+            "# A home\n",
+        )?;
+        fs::write(
+            owo_home.join("artifacts").join("sess-b").join("b-home.md"),
+            "# B home\n",
+        )?;
+        fs::write(
+            shared_repo
+                .join(".owo")
+                .join("artifacts")
+                .join("sess-a")
+                .join("a-local.json"),
+            "{}",
+        )?;
+        fs::write(
+            shared_repo
+                .join(".owo")
+                .join("artifacts")
+                .join("sess-b")
+                .join("b-local.json"),
+            "{}",
+        )?;
+        fs::write(
+            shared_repo
+                .join(".owo")
+                .join("artifacts")
+                .join("repo-shared.md"),
+            "# Repo\n",
+        )?;
+
+        assert_eq!(
+            resolve_git_repo_root(&shared_sub),
+            Some(fs::canonicalize(&shared_repo)?)
+        );
+
+        // Two sessions in the SAME cwd stay isolated on their own session subdirs and exclude global files.
+        let a_titles: Vec<String> =
+            scan_session_artifacts("sess-a", &shared_sub, Some(&owo_home), 25)
+                .into_iter()
+                .map(|a| a.title)
+                .collect();
+        assert!(a_titles.iter().any(|t| t == "a-home.md"));
+        assert!(a_titles.iter().any(|t| t == "a-local.json"));
+        assert!(a_titles.iter().any(|t| t == "repo-shared.md"));
+        assert!(!a_titles
+            .iter()
+            .any(|t| matches!(t.as_str(), "b-home.md" | "b-local.json" | "global-unrelated.md")));
+
+        let b_titles: Vec<String> =
+            scan_session_artifacts("sess-b", &shared_sub, Some(&owo_home), 25)
+                .into_iter()
+                .map(|a| a.title)
+                .collect();
+        assert!(b_titles.iter().any(|t| t == "b-home.md"));
+        assert!(b_titles.iter().any(|t| t == "b-local.json"));
+        assert!(b_titles.iter().any(|t| t == "repo-shared.md"));
+        assert!(!b_titles
+            .iter()
+            .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json" | "global-unrelated.md")));
+
+        // Poller immediately wakes and tags updates when active session changes.
+        let poller = LiveDataPoller::spawn_with_session_and_owo_home(
+            "sess-a".to_owned(),
+            shared_sub.clone(),
+            Some(owo_home.clone()),
+        );
+        let deadline_a = Instant::now() + Duration::from_secs(2);
+        let mut saw_a = false;
+        while Instant::now() < deadline_a && !saw_a {
+            for upd in poller.drain_updates() {
+                if let LiveDataUpdate::SessionArtifacts {
+                    session_id, files, ..
+                } = upd
+                {
+                    if session_id == "sess-a" && files.iter().any(|f| f.title == "a-home.md") {
+                        saw_a = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_a, "initial session poll must emit tagged alpha artifacts");
+
+        let t0 = Instant::now();
+        poller.set_active_session("sess-b".to_owned(), shared_sub);
+        let deadline_b = Instant::now() + Duration::from_secs(2);
+        let mut saw_b = false;
+        while Instant::now() < deadline_b && !saw_b {
+            for upd in poller.drain_updates() {
+                if let LiveDataUpdate::SessionArtifacts {
+                    session_id, files, ..
+                } = upd
+                {
+                    if session_id == "sess-b"
+                        && files.iter().any(|f| f.title == "b-home.md")
+                        && !files.iter().any(|f| f.title == "a-home.md")
+                    {
+                        saw_b = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_b && t0.elapsed() < Duration::from_secs(2),
+            "switching active session must immediately poll beta artifacts without alpha bleed"
+        );
+
+        drop(poller);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
