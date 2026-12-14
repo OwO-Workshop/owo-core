@@ -59,13 +59,22 @@ struct CliOpts {
     buddy_installed: bool,
     fun_mode: bool,
     boring_mode: bool,
+    show_fps_overlay: bool,
     capture_state: HeadlessCaptureState,
     show_version: bool,
     show_help: bool,
 }
 
+#[cfg(test)]
 fn parse_args(args: &[String]) -> Result<CliOpts, String> {
-    let mut opts = CliOpts::default();
+    parse_args_with_env(args, None)
+}
+
+fn parse_args_with_env(args: &[String], show_fps_env: Option<&str>) -> Result<CliOpts, String> {
+    let mut opts = CliOpts {
+        show_fps_overlay: show_fps_env.map(str::trim) == Some("1"),
+        ..CliOpts::default()
+    };
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
         match arg.as_str() {
@@ -97,6 +106,10 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
             "--boring" => {
                 opts.boring_mode = true;
                 opts.fun_mode = false;
+                idx += 1;
+            }
+            "--fps-overlay" => {
+                opts.show_fps_overlay = true;
                 idx += 1;
             }
             "--biome" => {
@@ -222,6 +235,7 @@ Options:
   --buddy-installed             Mark optional owo-buddy component present
   --fun                         Request Fun display.mode (requires --buddy-installed)
   --boring                      Force 100% Boring display.mode (default)
+  --fps-overlay                 Show floating bottom-right FPS/CPU/RAM/GPU HUD overlay (or OWO_SHOW_FPS=1)
   -V, --version                 Print version and protocol metadata
   -h, --help                    Print this help message";
 
@@ -684,6 +698,7 @@ mod macos_window {
         render_rollup: owo_ctl::metrics::MetricRollup,
         ewma_render_us: f64,
         last_title_update: Instant,
+        show_fps_overlay: bool,
         fps_history: FpsHistory,
         process_usage: ProcessUsageSampler,
         last_frame_at: Option<Instant>,
@@ -926,7 +941,7 @@ mod macos_window {
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
             // Measure entire end-to-end main-thread present path (overlay + GPU encode + commit).
             let present_started = Instant::now();
-            let debug_scene_opt = if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
+            let debug_scene_opt = if self.show_fps_overlay {
                 let mut debug_scene = scene.clone();
                 let gpu_ms = match &self.backend {
                     WindowBackend::Metal { renderer, .. } => renderer.last_gpu_ms(),
@@ -996,7 +1011,7 @@ mod macos_window {
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(present_started);
                 let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-                if owo_ctl::metrics::DEBUG_METRICS_ENABLED {
+                if self.show_fps_overlay {
                     let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
                         now.saturating_duration_since(prev).as_secs_f32() * 1000.0
                     });
@@ -2389,6 +2404,7 @@ mod macos_window {
         runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
         shutdown: Arc<AtomicBool>,
         binary_watch: BinaryWatch,
+        show_fps_overlay: bool,
     ) -> Result<WindowExit, RenderError> {
         let _pool = AutoreleasePool::push();
         let app_cls = get_class(c"NSApplication")?;
@@ -2684,6 +2700,7 @@ mod macos_window {
             render_rollup: owo_ctl::metrics::MetricRollup::new("mux", "frame_render", 60),
             ewma_render_us: 0.0,
             last_title_update: Instant::now(),
+            show_fps_overlay,
             fps_history: FpsHistory::new(),
             process_usage: ProcessUsageSampler::new(),
             last_frame_at: None,
@@ -2952,7 +2969,8 @@ fn main() -> ExitCode {
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    let opts = match parse_args(&args) {
+    let show_fps_env = std::env::var("OWO_SHOW_FPS").ok();
+    let opts = match parse_args_with_env(&args, show_fps_env.as_deref()) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("owo-mux: {msg}");
@@ -3135,6 +3153,7 @@ fn main() -> ExitCode {
                 Arc::clone(&rt_arc),
                 Arc::clone(&shutdown),
                 binary_watch,
+                opts.show_fps_overlay,
             );
             shutdown.store(true, Ordering::Release);
             if let Some(h) = worker {
@@ -3154,6 +3173,7 @@ fn main() -> ExitCode {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = opts.show_fps_overlay;
             eprintln!("owo-mux --window requires macOS AppKit");
             return ExitCode::FAILURE;
         }
@@ -3352,6 +3372,41 @@ mod tests {
             !macos_window::should_intercept_cmd_key_equivalent(4, "h", true),
             "Cmd+H must pass through to macOS app hide"
         );
+    }
+
+    #[test]
+    fn parse_args_disables_fps_overlay_by_default_and_supports_flag_or_env_opt_in() {
+        let default_win = parse_args_with_env(&["--window".into()], None);
+        assert!(matches!(
+            default_win,
+            Ok(o) if o.window && !o.show_fps_overlay
+        ));
+
+        let cli_flag = parse_args_with_env(&["--window".into(), "--fps-overlay".into()], None);
+        assert!(matches!(
+            cli_flag,
+            Ok(o) if o.window && o.show_fps_overlay
+        ));
+
+        let env_enabled = parse_args_with_env(&["--window".into()], Some("1"));
+        assert!(matches!(
+            env_enabled,
+            Ok(o) if o.window && o.show_fps_overlay
+        ));
+
+        let env_trimmed = parse_args_with_env(&["--window".into()], Some(" 1 "));
+        assert!(matches!(
+            env_trimmed,
+            Ok(o) if o.window && o.show_fps_overlay
+        ));
+
+        for disabled_val in ["0", "", "false", "true", "2"] {
+            let parsed = parse_args_with_env(&["--window".into()], Some(disabled_val));
+            assert!(
+                matches!(parsed, Ok(o) if !o.show_fps_overlay),
+                "OWO_SHOW_FPS={disabled_val:?} must keep show_fps_overlay disabled"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
