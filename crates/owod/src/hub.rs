@@ -4431,6 +4431,14 @@ impl ReactorRuntime {
             return;
         };
 
+        self.deliver_forwarded_response(waiter, body);
+    }
+
+    fn deliver_forwarded_response(
+        &mut self,
+        waiter: PendingForward,
+        body: Result<Box<RawValue>, Box<RawValue>>,
+    ) {
         let caller_max = self
             .peers
             .get(&waiter.caller_token)
@@ -5660,16 +5668,65 @@ impl ReactorRuntime {
         }
     }
 
+    // A failed write (e.g. state.delta to an exiting service) can precede
+    // the read of its final reply. Drain only complete, already available
+    // responses for outstanding calls. Never dispatch more work on teardown.
+    fn drain_final_replies(&mut self, peer: &mut PeerState) {
+        let PeerPhase::Active(active) = &mut peer.phase else {
+            return;
+        };
+        if active.pending_blob.is_some() {
+            return;
+        }
+        let mut remaining = MAX_READ_BYTES_PER_TURN;
+        let mut buf = [0; 8192];
+        while !active.pending.is_empty() {
+            let (id, body) = match peer.decoder.next_raw_wire_frame() {
+                Ok(Some(RawWireFrame::Control(RawEnvelope::ResOk { id, result }))) => {
+                    (id, Ok(result))
+                }
+                Ok(Some(RawWireFrame::Control(RawEnvelope::ResErr { id, error }))) => {
+                    (id, Err(error))
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) if remaining > 0 => {
+                    let limit = remaining.min(buf.len());
+                    // A closed, stalled or malformed stream takes the usual
+                    // unavailable path below for every unresolved request.
+                    let Ok(n) = peer.stream.read(&mut buf[..limit]) else {
+                        break;
+                    };
+                    if n == 0 || peer.decoder.push(&buf[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                    continue;
+                }
+                Ok(None) | Err(_) => break,
+            };
+            if let Some(waiter) = active.pending.remove(&id) {
+                self.deliver_forwarded_response(waiter, body);
+            }
+        }
+    }
+
     fn disconnect_peer(&mut self, token: usize) {
+        self.close_peer(token, false);
+    }
+
+    fn close_peer(&mut self, token: usize, write_failed: bool) {
         for inflight in self.inflight_cold_starts.values_mut() {
             inflight.waiters.retain(|w| w.caller_token != token);
         }
-        let Some(peer) = self.peers.remove(&token) else {
+        let Some(mut peer) = self.peers.remove(&token) else {
             return;
         };
         self.reactor
             .deregister_peer(peer.stream.as_raw_fd(), peer.write_armed);
         self.session_to_token.remove(&peer.session_id);
+        if write_failed {
+            self.drain_final_replies(&mut peer);
+        }
 
         if let PeerPhase::Active(active) = peer.phase {
             for (_, handle) in active.forwarded_calls {
@@ -5752,7 +5809,7 @@ impl ReactorRuntime {
 
     fn flush_peer_outbound(&mut self, token: usize) {
         let now_mono_ms = self.now_mono_ms();
-        let (should_disconnect, fd_and_arm) = {
+        let (should_disconnect, write_failed, fd_and_arm) = {
             let Some(peer) = self.peers.get_mut(&token) else {
                 return;
             };
@@ -5813,11 +5870,11 @@ impl ReactorRuntime {
             } else {
                 None
             };
-            (should_close, arm_change)
+            (should_close, failed, arm_change)
         };
 
         if should_disconnect {
-            self.disconnect_peer(token);
+            self.close_peer(token, write_failed);
             return;
         }
         if let Some((fd, want_write)) = fd_and_arm {

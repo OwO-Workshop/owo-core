@@ -669,3 +669,109 @@ fn deadlines_and_evfilt_proc_wake_reactor_without_polling() -> TestResult {
     server.stop();
     Ok(())
 }
+
+#[test]
+fn buddy_final_response_survives_a_failed_concurrent_hub_write() -> TestResult {
+    enum Reply {
+        Accepted,
+        Rejected,
+        Partial,
+        Missing,
+    }
+    use Reply::{Accepted, Missing, Partial, Rejected};
+    for reply in [Accepted, Rejected, Partial, Missing] {
+        let dir = TempDir::new("final")?;
+        let sock = dir.path().join("owod.sock");
+        let mut server =
+            HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(dir.path()))?)?;
+        let mut service = connect_client(&sock, PeerRole::Product, "final-service", Some("buddy"))?;
+        service.call("state.watch", Map::new())?;
+        register_service(&mut service, "buddy")?;
+        let mut service = service.into_inner();
+        let mut caller =
+            connect_client(&sock, PeerRole::Client, "final-caller", None)?.into_inner();
+        write_frame(
+            &mut caller,
+            &Envelope::Req {
+                id: 101,
+                method: "service.call".into(),
+                params: to_map(json!({"service_id":"buddy","action":"config_sync",
+                "arguments":{"display.mode":"boring"},"timeout_ms":2000}))?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let Envelope::Req { id, .. } = read_frame(&mut service, MAX_FRAME_BYTES)? else {
+            return Err("missing forwarded request".into());
+        };
+
+        // Buddy watches all state, including its own minigame publishes.
+        // Hold the hub lock until close to force state.delta delivery to
+        // fail before the reactor processes the final config_sync response.
+        let hub = server.hub_handle();
+        let guard = hub.lock().map_err(|_| "hub lock")?;
+        write_frame(
+            &mut service,
+            &Envelope::Notify {
+                method: "state.publish".into(),
+                seq: None,
+                ts_ms: None,
+                params: to_map(
+                    json!({"service_id":"buddy","key":"ambient","payload":{"jumping":true}}),
+                )?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let ack = encode_frame(
+            &Envelope::ResOk {
+                id,
+                result: to_map(json!({"boring_exit_requested":true}))?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        match reply {
+            Accepted => {
+                service.write_all(&ack)?;
+                service.write_all(&ack)?; // only the first reply can satisfy the call
+            }
+            Rejected => write_frame(
+                &mut service,
+                &Envelope::ResErr {
+                    id,
+                    error: owo_ctl::ErrorObject::new(ErrorCode::InvalidParams, "bad config"),
+                },
+                MAX_FRAME_BYTES,
+            )?,
+            Partial => service.write_all(&ack[..ack.len() - 1])?,
+            Missing => {}
+        }
+        drop(service);
+        drop(guard);
+
+        let response = read_frame(&mut caller, MAX_FRAME_BYTES)?;
+        if matches!(reply, Accepted) {
+            assert!(
+                matches!(&response, Envelope::ResOk { id: 101, result }
+                if result.get("boring_exit_requested") == Some(&Value::Bool(true))),
+                "{response:?}"
+            );
+        } else {
+            let expected = if matches!(reply, Rejected) {
+                ErrorCode::InvalidParams
+            } else {
+                ErrorCode::Unavailable
+            };
+            assert!(
+                matches!(&response, Envelope::ResErr { id: 101, error }
+                if error.code == expected),
+                "{response:?}"
+            );
+        }
+        write_frame(&mut caller, &Envelope::Ping { ts_ms: 42 }, MAX_FRAME_BYTES)?;
+        assert!(matches!(
+            read_frame(&mut caller, MAX_FRAME_BYTES)?,
+            Envelope::Pong { ts_ms: 42 }
+        ));
+        server.stop();
+    }
+    Ok(())
+}
