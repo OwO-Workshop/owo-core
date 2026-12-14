@@ -344,6 +344,7 @@ const CASES: &[Case] = &[
     ("ptyd.preset", presets::catalog),
     ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),
+    ("ptyd.session_close", presets::close),
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),

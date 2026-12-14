@@ -87,6 +87,7 @@ impl owo_ptyd::WorkspaceResolver for TimedOutWorkspace {
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Catalog,
+    Close,
     Quick,
     Launch,
     Timeout,
@@ -120,7 +121,8 @@ fn edit(mux: &Shared, name: &str, command: &str) -> Result {
 }
 
 fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
-    let launch = scenario != Scenario::Catalog;
+    let close = scenario == Scenario::Close;
+    let launch = !matches!(scenario, Scenario::Catalog | Scenario::Close);
     let quick = scenario == Scenario::Quick;
     let timeout = scenario == Scenario::Timeout;
     let socket = root.join("owod.sock");
@@ -150,6 +152,13 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
         None,
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
+    if close {
+        observer.dispatch_dynamic("ptyd","session_create",serde_json::from_value(json!({
+            "title":"To close","session_id":"local-2","program":"/bin/sh","cwd":cwd,
+            "args":["-c","trap 'echo closed >> marker; exit 0' TERM; echo ready > ready; while :; do read -r line; done"]
+        }))?,None)?;
+        until(|| Ok(state(&mut observer)? == json!([2, 2]) && root.join("ready").exists()))?;
+    }
     let mut preset = json!({"id":"check","name":"Check","agent_kind":"shell","workspace_mode":"current","command":"/bin/sh","args":["-c","printf '%s\\n' \"$1\" >> marker; exec /bin/cat","demo","two words"]});
     if launch && !quick {
         observer.dispatch_dynamic(
@@ -195,7 +204,32 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                 .ok_or_else(|| "missing frontend reply".into())
         };
         let mut outcomes = Vec::new();
-        if quick {
+        if close {
+            until(|| {
+                Ok(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .any(|row| row.id == "local-2"))
+            })?;
+            if matches!(entry, Entry::Simulator) {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.inject(&batch(vec![InjectEvent::PointerHold {
+                    x: 0.,
+                    y: 0.,
+                    duration_ms: 1650,
+                    button: Some("left".into()),
+                    target_id: Some("session_close_local-2".into()),
+                }]))?;
+            } else {
+                let reply = frontend("session_close", json!({"session_id":"local-2"}))?;
+                assert_eq!(reply["closed"], true, "{reply}");
+            }
+            until(|| Ok(state(&mut observer)? == json!([1, 1]) && root.join("marker").exists()))?;
+        } else if quick {
             if matches!(entry, Entry::Simulator) {
                 let mut rt = mux.lock().map_err(|_| "mux lock")?;
                 rt.inject(&batch(vec![tap(1)]))?;
@@ -335,7 +369,7 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             events,
             if timeout {
                 0
-            } else if launch {
+            } else if launch || close {
                 1
             } else {
                 3
@@ -343,7 +377,9 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
         );
         assert_eq!(
             marker,
-            if launched && !quick {
+            if close {
+                "closed\n"
+            } else if launched && !quick {
                 "two words\n"
             } else {
                 ""
@@ -374,7 +410,9 @@ fn replay(case: Scenario) -> Result {
     let launch = case != Scenario::Catalog;
     let timeout = case == Scenario::Timeout;
     let mut baseline = None;
-    let action = if launch {
+    let action = if case == Scenario::Close {
+        "ptyd.session_close"
+    } else if launch {
         "ptyd.session_create"
     } else {
         "ptyd.preset"
@@ -384,7 +422,9 @@ fn replay(case: Scenario) -> Result {
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let scenario = if case == Scenario::Quick {
+        let scenario = if case == Scenario::Close {
+            "close"
+        } else if case == Scenario::Quick {
             "quick"
         } else if timeout {
             "timeout"
@@ -411,7 +451,7 @@ fn replay(case: Scenario) -> Result {
     }
     println!(
         "{}",
-        json!({"action":action,"case":if case==Scenario::Quick{"single tap terminal"}else if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
+        json!({"action":action,"case":if case==Scenario::Close{"hold to close"}else if case==Scenario::Quick{"single tap terminal"}else if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
     );
     Ok(())
 }
@@ -422,4 +462,7 @@ pub(super) fn launch() -> Result {
     replay(Scenario::Quick)?;
     replay(Scenario::Launch)?;
     replay(Scenario::Timeout)
+}
+pub(super) fn close() -> Result {
+    replay(Scenario::Close)
 }
