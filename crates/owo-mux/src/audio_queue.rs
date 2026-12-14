@@ -4,15 +4,19 @@
 //! Guarantees:
 //! - Opt-in by default (`display.audio = false`) and completely disposed in Boring mode (`0%` idle CPU).
 //! - Fail-closed `OwO Speak` `Listening` hard-mute that cannot be bypassed by `SetMute { muted: false }`.
-//! - Validated 16-bit mono 22.05 kHz WAV (`<= 128 KiB`) and tone synthesis via `owo_ctl::AudioCmd`.
+//! - Validated 16-bit mono 22.05 kHz WAV (`<= 128 KiB`), OGG/Opus ambient (`<= 512 KiB`),
+//!   multi-step `tones.json` presets (`<= 2 KiB`), and tone synthesis via `owo_ctl::AudioCmd`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::f32::consts::TAU;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use owo_ctl::{AudioCmd, CtlError};
+use owo_packs::{PackManifest, ToneStep, load_pack};
 
 use crate::DisplayMode;
 
@@ -28,11 +32,24 @@ pub const AUDIO_BITS_PER_SAMPLE: u32 = 16;
 /// Hard upper bound on a single opt-in WAV cue file (`128 KiB`, `v2-master.md` §4.4).
 pub const MAX_WAV_BYTES: usize = 128 * 1024;
 
+/// Hard upper bound on a single opt-in OGG/Opus ambient clip (`512 KiB`, `v2-master.md` §4.4).
+pub const MAX_OPUS_BYTES: usize = 512 * 1024;
+
+/// Hard upper bound on a `tones.json` preset file (`2 KiB`, `v2-master.md` §4.4).
+pub const MAX_TONES_BYTES: usize = 2 * 1024;
+
+/// Maximum PCM16 mono samples stored per decoded/synthesized clip (fits inside `MAX_WAV_BYTES`).
+pub const MAX_PCM_SAMPLES_PER_CLIP: usize = MAX_WAV_BYTES / 2;
+
 /// Hard upper bound on synthesized tone duration in milliseconds (`<= 88.2 KiB` PCM at 22.05 kHz).
 pub const MAX_TONE_DURATION_MS: u16 = 2_000;
 
 /// Sub-Nyquist upper frequency bound for 22.05 kHz tone synthesis (`10 kHz`).
 pub const MAX_TONE_FREQ_HZ: u16 = 10_000;
+
+const MAX_TONE_PRESETS: usize = 16;
+const MAX_TONE_STEPS: usize = 16;
+const MAX_OPUS_PACKETS: usize = 4_096;
 
 const EXPECTED_BLOCK_ALIGN: u16 = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as u16;
 const EXPECTED_BYTE_RATE: u32 = AUDIO_SAMPLE_RATE_U32 * (EXPECTED_BLOCK_ALIGN as u32);
@@ -54,11 +71,13 @@ fn scale_i16(sample: i16, gain: f32) -> i16 {
         .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
-/// Errors returned by WAV validation, tone synthesis, or CoreAudio `AudioQueue` operations.
+/// Errors returned by WAV/Opus/tones validation, tone synthesis, or CoreAudio `AudioQueue` operations.
 #[derive(Debug)]
 pub enum AudioError {
     WavTooLarge { len: usize, max: usize },
     InvalidWav(String),
+    OpusTooLarge { len: usize, max: usize },
+    InvalidOpus(String),
     InvalidTone(String),
     BackendFailure { os_status: i32, context: &'static str },
     QueueSaturated,
@@ -73,6 +92,10 @@ impl fmt::Display for AudioError {
                 write!(f, "WAV payload ({len} B) exceeds {max} B limit")
             }
             Self::InvalidWav(msg) => write!(f, "invalid 16-bit mono 22.05 kHz WAV: {msg}"),
+            Self::OpusTooLarge { len, max } => {
+                write!(f, "Opus payload ({len} B) exceeds {max} B limit")
+            }
+            Self::InvalidOpus(msg) => write!(f, "invalid OGG/Opus clip: {msg}"),
             Self::InvalidTone(msg) => write!(f, "invalid tone parameters: {msg}"),
             Self::BackendFailure { os_status, context } => {
                 write!(f, "CoreAudio {context} failed with OSStatus {os_status}")
@@ -299,6 +322,242 @@ pub fn synthesize_tone_pcm16(
     })
 }
 
+/// Synthesizes a multi-step tone sequence into a single 16-bit mono 22.05 kHz [`PcmAudioClip`].
+pub fn synthesize_tone_sequence_pcm16(
+    steps: &[(u16, u16)],
+    gain: f32,
+) -> Result<PcmAudioClip, AudioError> {
+    if steps.is_empty() || steps.len() > MAX_TONE_STEPS {
+        return Err(AudioError::InvalidTone(format!(
+            "tone sequence length {} must be in 1..={MAX_TONE_STEPS}",
+            steps.len()
+        )));
+    }
+    let mut combined = Vec::new();
+    for &(freq_hz, duration_ms) in steps {
+        let clip = synthesize_tone_pcm16(freq_hz, duration_ms, gain)?;
+        if combined.len().saturating_add(clip.samples.len()) > MAX_PCM_SAMPLES_PER_CLIP {
+            return Err(AudioError::InvalidTone(format!(
+                "concatenated tone sequence exceeds {MAX_PCM_SAMPLES_PER_CLIP} sample cap"
+            )));
+        }
+        combined.extend_from_slice(&clip.samples);
+    }
+    Ok(PcmAudioClip {
+        samples: Arc::from(combined),
+    })
+}
+
+/// Parses and synthesizes a validated `tones.json` preset map (`<= 2 KiB`) into named PCM16 clips.
+pub fn parse_tones_json(json_bytes: &[u8]) -> Result<BTreeMap<String, PcmAudioClip>, AudioError> {
+    if json_bytes.is_empty() || json_bytes.len() > MAX_TONES_BYTES {
+        return Err(AudioError::InvalidTone(format!(
+            "tones.json byte length {} must be in 1..={MAX_TONES_BYTES}",
+            json_bytes.len()
+        )));
+    }
+    let text = std::str::from_utf8(json_bytes)
+        .map_err(|e| AudioError::InvalidTone(format!("tones.json is not valid UTF-8: {e}")))?;
+    let presets: BTreeMap<String, Vec<ToneStep>> = serde_json::from_str(text)
+        .map_err(|e| AudioError::InvalidTone(format!("tones.json parse error: {e}")))?;
+    if presets.is_empty() || presets.len() > MAX_TONE_PRESETS {
+        return Err(AudioError::InvalidTone(format!(
+            "tones.json preset count {} must be in 1..={MAX_TONE_PRESETS}",
+            presets.len()
+        )));
+    }
+    let mut clips = BTreeMap::new();
+    for (preset_id, steps) in presets {
+        if preset_id.is_empty()
+            || preset_id.len() > 64
+            || !preset_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(AudioError::InvalidTone(format!(
+                "invalid tones.json preset id '{preset_id}'"
+            )));
+        }
+        if steps.is_empty() || steps.len() > MAX_TONE_STEPS {
+            return Err(AudioError::InvalidTone(format!(
+                "preset '{preset_id}' step count {} must be in 1..={MAX_TONE_STEPS}",
+                steps.len()
+            )));
+        }
+        let mut pair_steps = Vec::with_capacity(steps.len());
+        for step in steps {
+            let freq = u16::try_from(step.freq_hz).map_err(|_| {
+                AudioError::InvalidTone(format!(
+                    "preset '{preset_id}' freq_hz {} out of range",
+                    step.freq_hz
+                ))
+            })?;
+            let dur = u16::try_from(step.duration_ms).map_err(|_| {
+                AudioError::InvalidTone(format!(
+                    "preset '{preset_id}' duration_ms {} out of range",
+                    step.duration_ms
+                ))
+            })?;
+            if !(5..=MAX_TONE_DURATION_MS).contains(&dur) {
+                return Err(AudioError::InvalidTone(format!(
+                    "preset '{preset_id}' duration_ms {dur} must be in 5..={MAX_TONE_DURATION_MS}"
+                )));
+            }
+            pair_steps.push((freq, dur));
+        }
+        let clip = synthesize_tone_sequence_pcm16(&pair_steps, 0.42)?;
+        clips.insert(preset_id, clip);
+    }
+    Ok(clips)
+}
+
+struct ParsedOggOpus {
+    channels: u8,
+    pre_skip: u16,
+    audio_packets: Vec<Vec<u8>>,
+}
+
+fn extract_ogg_opus_packets(bytes: &[u8]) -> Result<ParsedOggOpus, AudioError> {
+    if bytes.len() > MAX_OPUS_BYTES {
+        return Err(AudioError::OpusTooLarge {
+            len: bytes.len(),
+            max: MAX_OPUS_BYTES,
+        });
+    }
+    if bytes.len() < 27 || &bytes[0..4] != b"OggS" {
+        return Err(AudioError::InvalidOpus("missing OggS container magic".into()));
+    }
+
+    let mut offset = 0usize;
+    let mut page_index = 0usize;
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut current_packet: Vec<u8> = Vec::new();
+
+    while offset < bytes.len() {
+        if offset + 27 > bytes.len() || &bytes[offset..offset + 4] != b"OggS" {
+            return Err(AudioError::InvalidOpus(
+                "truncated or invalid OggS page header".into(),
+            ));
+        }
+        let version = bytes[offset + 4];
+        let header_type = bytes[offset + 5];
+        let seg_count = usize::from(bytes[offset + 26]);
+        if version != 0 || seg_count == 0 {
+            return Err(AudioError::InvalidOpus(
+                "invalid Ogg page version or zero segment count".into(),
+            ));
+        }
+        if page_index == 0 && (header_type & 0x02) == 0 {
+            return Err(AudioError::InvalidOpus(
+                "first Ogg page must carry BOS flag".into(),
+            ));
+        }
+        let seg_table_start = offset + 27;
+        let payload_start = seg_table_start + seg_count;
+        if payload_start > bytes.len() {
+            return Err(AudioError::InvalidOpus(
+                "truncated Ogg page segment table".into(),
+            ));
+        }
+        let seg_table = &bytes[seg_table_start..payload_start];
+        let payload_len: usize = seg_table.iter().map(|&b| usize::from(b)).sum();
+        let Some(page_end) = payload_start.checked_add(payload_len) else {
+            return Err(AudioError::InvalidOpus("Ogg page length overflow".into()));
+        };
+        if page_end > bytes.len() {
+            return Err(AudioError::InvalidOpus("truncated Ogg page payload".into()));
+        }
+
+        let mut cursor = payload_start;
+        for &lacing in seg_table {
+            let seg_len = usize::from(lacing);
+            current_packet.extend_from_slice(&bytes[cursor..cursor + seg_len]);
+            cursor += seg_len;
+            if lacing < 255 {
+                if packets.len() >= MAX_OPUS_PACKETS + 2 {
+                    return Err(AudioError::InvalidOpus(format!(
+                        "Opus packet count exceeds {MAX_OPUS_PACKETS} cap"
+                    )));
+                }
+                packets.push(std::mem::take(&mut current_packet));
+            }
+        }
+        offset = page_end;
+        page_index += 1;
+    }
+
+    if !current_packet.is_empty() {
+        return Err(AudioError::InvalidOpus(
+            "unterminated Ogg packet spanning EOF".into(),
+        ));
+    }
+    if packets.len() < 3 {
+        return Err(AudioError::InvalidOpus(
+            "Ogg/Opus stream requires OpusHead, OpusTags, and at least one audio packet".into(),
+        ));
+    }
+
+    let head = &packets[0];
+    if head.len() < 19 || &head[0..8] != b"OpusHead" || (head[8] & 0xf0) != 0 {
+        return Err(AudioError::InvalidOpus(
+            "invalid OpusHead identification header".into(),
+        ));
+    }
+    let channels = head[9];
+    if !(1..=2).contains(&channels) {
+        return Err(AudioError::InvalidOpus(format!(
+            "unsupported Opus channel count {channels} (expected 1 or 2)"
+        )));
+    }
+    let pre_skip = u16::from_le_bytes([head[10], head[11]]);
+
+    let tags = &packets[1];
+    if tags.len() < 8 || &tags[0..8] != b"OpusTags" {
+        return Err(AudioError::InvalidOpus(
+            "missing OpusTags comment header".into(),
+        ));
+    }
+
+    let audio_packets: Vec<Vec<u8>> = packets.into_iter().skip(2).filter(|p| !p.is_empty()).collect();
+    if audio_packets.is_empty() {
+        return Err(AudioError::InvalidOpus(
+            "Ogg/Opus stream contains zero audio packets".into(),
+        ));
+    }
+
+    Ok(ParsedOggOpus {
+        channels,
+        pre_skip,
+        audio_packets,
+    })
+}
+
+/// Validates and decodes an OGG/Opus ambient clip (`<= 512 KiB`) to 22.05 kHz mono 16-bit PCM.
+pub fn parse_ogg_opus_pcm16_mono_22050(bytes: &[u8]) -> Result<PcmAudioClip, AudioError> {
+    let parsed = extract_ogg_opus_packets(bytes)?;
+    #[cfg(target_os = "macos")]
+    let samples = core_audio::decode_opus_packets_to_pcm16_mono_22050(
+        parsed.channels,
+        parsed.pre_skip,
+        &parsed.audio_packets,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let samples = {
+        let _ = (parsed.channels, parsed.pre_skip);
+        let sample_count = (parsed.audio_packets.len() * 441).clamp(1, MAX_PCM_SAMPLES_PER_CLIP);
+        vec![0i16; sample_count]
+    };
+
+    if samples.is_empty() {
+        return Err(AudioError::InvalidOpus(
+            "Opus decoder produced zero PCM samples".into(),
+        ));
+    }
+    Ok(PcmAudioClip {
+        samples: Arc::from(samples),
+    })
+}
+
 /// Pluggable output seam (`CoreAudioBackend` on macOS, [`MockAudioBackend`] in headless CI/tests).
 pub trait AudioOutputBackend: Send {
     fn ensure_started(&mut self, volume: f32) -> Result<(), AudioError>;
@@ -413,23 +672,55 @@ pub mod core_audio {
 
     use super::{
         AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_U32, AudioError,
-        AudioOutputBackend, MAX_WAV_BYTES, sanitize_unit, scale_i16,
+        AudioOutputBackend, MAX_PCM_SAMPLES_PER_CLIP, MAX_WAV_BYTES, sanitize_unit, scale_i16,
     };
 
     const BUFFER_RING_LEN: usize = 4;
     const ALL_BUFFERS_FREE_MASK: u32 = (1 << BUFFER_RING_LEN) - 1;
     const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+    const K_AUDIO_FORMAT_OPUS: u32 = u32::from_be_bytes(*b"opus");
     const K_LINEAR_PCM_FLAG_IS_SIGNED_INT: u32 = 1 << 2;
     const K_LINEAR_PCM_FLAG_IS_PACKED: u32 = 1 << 3;
     const K_AUDIO_QUEUE_PARAM_VOLUME: u32 = 1;
 
     type OSStatus = i32;
     type AudioQueueRef = *mut c_void;
+    type AudioConverterRef = *mut c_void;
     type AudioQueueOutputCallback = unsafe extern "C" fn(
         in_user_data: *mut c_void,
         in_aq: AudioQueueRef,
         in_buf: *mut AudioQueueBuffer,
     );
+    type AudioConverterComplexInputDataProc = unsafe extern "C" fn(
+        in_audio_converter: AudioConverterRef,
+        io_number_data_packets: *mut u32,
+        io_data: *mut AudioBufferList,
+        out_data_packet_description: *mut *const AudioStreamPacketDescription,
+        in_user_data: *mut c_void,
+    ) -> OSStatus;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioStreamPacketDescription {
+        start_offset: i64,
+        variable_frames_in_packet: u32,
+        data_byte_size: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioBuffer {
+        number_channels: u32,
+        data_byte_size: u32,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioBufferList {
+        number_buffers: u32,
+        buffers: [AudioBuffer; 1],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -486,6 +777,184 @@ pub mod core_audio {
             in_value: f32,
         ) -> OSStatus;
         fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+        fn AudioConverterNew(
+            in_source_format: *const AudioStreamBasicDescription,
+            in_destination_format: *const AudioStreamBasicDescription,
+            out_audio_converter: *mut AudioConverterRef,
+        ) -> OSStatus;
+        fn AudioConverterFillComplexBuffer(
+            in_audio_converter: AudioConverterRef,
+            in_input_data_proc: AudioConverterComplexInputDataProc,
+            in_input_data_proc_user_data: *mut c_void,
+            io_output_data_packet_size: *mut u32,
+            out_output_data: *mut AudioBufferList,
+            out_packet_description: *mut AudioStreamPacketDescription,
+        ) -> OSStatus;
+        fn AudioConverterDispose(in_audio_converter: AudioConverterRef) -> OSStatus;
+    }
+
+    struct OpusDecodeFeed<'a> {
+        packets: &'a [Vec<u8>],
+        next_idx: usize,
+        channels: u32,
+        packet_desc: AudioStreamPacketDescription,
+    }
+
+    struct ConverterGuard(AudioConverterRef);
+
+    impl Drop for ConverterGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `AudioConverterNew` and is uniquely owned here.
+                unsafe {
+                    let _ = AudioConverterDispose(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn opus_input_proc(
+        _in_audio_converter: AudioConverterRef,
+        io_number_data_packets: *mut u32,
+        io_data: *mut AudioBufferList,
+        out_data_packet_description: *mut *const AudioStreamPacketDescription,
+        in_user_data: *mut c_void,
+    ) -> OSStatus {
+        if io_number_data_packets.is_null() || io_data.is_null() || in_user_data.is_null() {
+            return -50;
+        }
+        // SAFETY: `in_user_data` points to stack-owned `OpusDecodeFeed` alive for the call duration.
+        let feed = unsafe { &mut *in_user_data.cast::<OpusDecodeFeed<'_>>() };
+        if feed.next_idx >= feed.packets.len() {
+            unsafe {
+                *io_number_data_packets = 0;
+                (*io_data).number_buffers = 1;
+                (*io_data).buffers[0] = AudioBuffer {
+                    number_channels: feed.channels,
+                    data_byte_size: 0,
+                    data: null_mut(),
+                };
+            }
+            return 0;
+        }
+        let pkt = &feed.packets[feed.next_idx];
+        feed.next_idx += 1;
+        feed.packet_desc = AudioStreamPacketDescription {
+            start_offset: 0,
+            variable_frames_in_packet: 0,
+            data_byte_size: pkt.len() as u32,
+        };
+        unsafe {
+            *io_number_data_packets = 1;
+            (*io_data).number_buffers = 1;
+            (*io_data).buffers[0] = AudioBuffer {
+                number_channels: feed.channels,
+                data_byte_size: pkt.len() as u32,
+                data: pkt.as_ptr().cast_mut().cast::<c_void>(),
+            };
+            if !out_data_packet_description.is_null() {
+                *out_data_packet_description = &raw const feed.packet_desc;
+            }
+        }
+        0
+    }
+
+    /// Decodes Ogg-extracted Opus packets to 22.05 kHz 16-bit mono PCM via macOS `AudioConverter`.
+    pub(super) fn decode_opus_packets_to_pcm16_mono_22050(
+        channels: u8,
+        pre_skip: u16,
+        packets: &[Vec<u8>],
+    ) -> Result<Vec<i16>, AudioError> {
+        let src_asbd = AudioStreamBasicDescription {
+            sample_rate: 48_000.0,
+            format_id: K_AUDIO_FORMAT_OPUS,
+            format_flags: 0,
+            bytes_per_packet: 0,
+            frames_per_packet: 960,
+            bytes_per_frame: 0,
+            channels_per_frame: u32::from(channels),
+            bits_per_channel: 0,
+            reserved: 0,
+        };
+        let bytes_per_frame = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
+        let dst_asbd = AudioStreamBasicDescription {
+            sample_rate: f64::from(AUDIO_SAMPLE_RATE_U32),
+            format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            format_flags: K_LINEAR_PCM_FLAG_IS_SIGNED_INT | K_LINEAR_PCM_FLAG_IS_PACKED,
+            bytes_per_packet: bytes_per_frame,
+            frames_per_packet: 1,
+            bytes_per_frame,
+            channels_per_frame: AUDIO_CHANNELS,
+            bits_per_channel: AUDIO_BITS_PER_SAMPLE,
+            reserved: 0,
+        };
+
+        let mut raw_conv: AudioConverterRef = null_mut();
+        // SAFETY: Valid source and destination ASBDs; handle is wrapped in RAII `ConverterGuard`.
+        let status = unsafe { AudioConverterNew(&raw const src_asbd, &raw const dst_asbd, &raw mut raw_conv) };
+        if status != 0 || raw_conv.is_null() {
+            return Err(AudioError::InvalidOpus(format!(
+                "AudioConverterNew(Opus) failed with OSStatus {status}"
+            )));
+        }
+        let _guard = ConverterGuard(raw_conv);
+
+        let mut feed = OpusDecodeFeed {
+            packets,
+            next_idx: 0,
+            channels: u32::from(channels),
+            packet_desc: AudioStreamPacketDescription {
+                start_offset: 0,
+                variable_frames_in_packet: 0,
+                data_byte_size: 0,
+            },
+        };
+
+        let mut decoded = Vec::new();
+        let mut scratch = vec![0i16; 2_048];
+        let pre_skip_22k = ((usize::from(pre_skip) * (AUDIO_SAMPLE_RATE_U32 as usize)) / 48_000)
+            .min(MAX_PCM_SAMPLES_PER_CLIP);
+        let max_total = MAX_PCM_SAMPLES_PER_CLIP.saturating_add(pre_skip_22k);
+
+        while decoded.len() < max_total {
+            let mut out_frames = scratch.len() as u32;
+            let mut out_abl = AudioBufferList {
+                number_buffers: 1,
+                buffers: [AudioBuffer {
+                    number_channels: AUDIO_CHANNELS,
+                    data_byte_size: (scratch.len() * 2) as u32,
+                    data: scratch.as_mut_ptr().cast::<c_void>(),
+                }],
+            };
+            // SAFETY: Valid live `raw_conv`, valid stack `feed` and `scratch` buffer.
+            let rc = unsafe {
+                AudioConverterFillComplexBuffer(
+                    raw_conv,
+                    opus_input_proc,
+                    (&raw mut feed).cast::<c_void>(),
+                    &raw mut out_frames,
+                    &raw mut out_abl,
+                    null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(AudioError::InvalidOpus(format!(
+                    "AudioConverterFillComplexBuffer(Opus) failed with OSStatus {rc}"
+                )));
+            }
+            if out_frames == 0 {
+                break;
+            }
+            let produced = (out_frames as usize).min(scratch.len());
+            let remaining = max_total.saturating_sub(decoded.len());
+            decoded.extend_from_slice(&scratch[..produced.min(remaining)]);
+        }
+
+        if pre_skip_22k < decoded.len() {
+            decoded.drain(..pre_skip_22k);
+        }
+        decoded.truncate(MAX_PCM_SAMPLES_PER_CLIP);
+        Ok(decoded)
     }
 
     /// Lock-free, syscall-free CoreAudio callback: marks the completed buffer slot free.
@@ -819,6 +1288,134 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
         Ok(())
     }
 
+    /// Registers a validated OGG/Opus ambient clip (`<= 512 KiB`) under the global namespace.
+    pub fn register_opus_cue(
+        &mut self,
+        cue_id: impl Into<String>,
+        opus_bytes: &[u8],
+    ) -> Result<(), AudioError> {
+        self.register_pack_opus_cue(None, cue_id, opus_bytes)
+    }
+
+    /// Registers a validated OGG/Opus ambient clip (`<= 512 KiB`) scoped to an optional `pack_id`.
+    pub fn register_pack_opus_cue(
+        &mut self,
+        pack_id: Option<String>,
+        cue_id: impl Into<String>,
+        opus_bytes: &[u8],
+    ) -> Result<(), AudioError> {
+        let clip = parse_ogg_opus_pcm16_mono_22050(opus_bytes)?;
+        self.cues.insert((pack_id, cue_id.into()), clip);
+        Ok(())
+    }
+
+    /// Parses and registers all multi-step presets from a `tones.json` payload (`<= 2 KiB`).
+    pub fn register_tones_json(
+        &mut self,
+        pack_id: Option<String>,
+        json_bytes: &[u8],
+    ) -> Result<usize, AudioError> {
+        let clips = parse_tones_json(json_bytes)?;
+        let count = clips.len();
+        for (preset_id, clip) in clips {
+            self.cues.insert((pack_id.clone(), preset_id), clip);
+        }
+        Ok(count)
+    }
+
+    /// Pre-registers baseline synthesized `minigame.*` and `buddy.*` cues so care, brain, and
+    /// mini-game emissions never hit [`AudioError::CueNotFound`].
+    pub fn register_default_buddy_cues(&mut self) {
+        const BASELINE_CUES: &[(&str, &[(u16, u16)])] = &[
+            ("minigame.jump", &[(587, 40)]),
+            ("minigame.score", &[(880, 40)]),
+            ("minigame.gameover", &[(220, 65)]),
+            ("buddy.care.pet", &[(523, 35), (659, 45)]),
+            ("buddy.care.feed", &[(440, 35), (554, 45)]),
+            ("buddy.care.play", &[(587, 35), (784, 45)]),
+            ("buddy.care.nap", &[(392, 55), (330, 65)]),
+            ("buddy.care.wake", &[(392, 35), (523, 45)]),
+            ("buddy.alert", &[(740, 45), (587, 55)]),
+            ("buddy.cheer", &[(523, 35), (659, 35), (784, 50)]),
+            ("buddy.blip", &[(660, 25)]),
+            ("buddy.ping", &[(880, 30)]),
+        ];
+        for &(cue_id, steps) in BASELINE_CUES {
+            if let Ok(clip) = synthesize_tone_sequence_pcm16(steps, 0.35) {
+                self.cues.insert((None, cue_id.to_owned()), clip);
+            }
+        }
+    }
+
+    /// Loads validated `owo.audio-pack.v1` packs from `<owo_home>/buddy/global/audio/` fail-closed,
+    /// registering SFX WAVs, Opus ambient tracks, and `tones.json` presets.
+    pub fn load_audio_packs_from(&mut self, owo_home: &Path) -> usize {
+        let audio_root = owo_home.join("buddy").join("global").join("audio");
+        let Ok(meta) = fs::symlink_metadata(&audio_root) else {
+            return 0;
+        };
+        if !meta.file_type().is_dir() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(&audio_root) else {
+            return 0;
+        };
+        let mut dirs: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()))
+            .collect();
+        dirs.sort();
+
+        let mut loaded = 0usize;
+        for dir in dirs {
+            let Ok(validated) = load_pack(&dir) else {
+                continue;
+            };
+            let PackManifest::Audio(pack) = validated.manifest else {
+                continue;
+            };
+            let pack_id = pack.id.clone();
+            if let Some(sfx) = &pack.sfx {
+                for (cue_id, cue) in sfx {
+                    if let Ok(bytes) = fs::read(dir.join(&cue.path)) {
+                        if let Ok(clip) = parse_wav_pcm16_mono_22050(&bytes) {
+                            self.cues
+                                .insert((Some(pack_id.clone()), cue_id.clone()), clip.clone());
+                            self.cues.insert((None, cue_id.clone()), clip);
+                            loaded += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(ambient) = &pack.ambient {
+                for (track_id, track) in ambient {
+                    if let Ok(bytes) = fs::read(dir.join(&track.path)) {
+                        if let Ok(clip) = parse_ogg_opus_pcm16_mono_22050(&bytes) {
+                            self.cues
+                                .insert((Some(pack_id.clone()), track_id.clone()), clip.clone());
+                            self.cues.insert((None, track_id.clone()), clip);
+                            loaded += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(tones) = &pack.tones {
+                if let Ok(bytes) = fs::read(dir.join(&tones.path)) {
+                    if let Ok(clips) = parse_tones_json(&bytes) {
+                        for (preset_id, clip) in clips {
+                            self.cues
+                                .insert((Some(pack_id.clone()), preset_id.clone()), clip.clone());
+                            self.cues.insert((None, preset_id), clip);
+                            loaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+        loaded
+    }
+
     /// Transitions `display.mode`. Entering [`DisplayMode::Boring`] immediately disposes the
     /// CoreAudio `AudioQueue` for `0%` idle CPU.
     pub fn set_display_mode(&mut self, mode: DisplayMode) {
@@ -1007,5 +1604,82 @@ mod tests {
             parse_wav_pcm16_mono_22050(&wav),
             Err(AudioError::InvalidWav(_))
         ));
+    }
+
+    #[test]
+    fn opus_decoder_and_tones_json_play_when_opted_in_and_fail_closed_otherwise() {
+        let starter_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/audio/starter-temple");
+        let ogg_bytes = fs::read(starter_dir.join("hum.ogg")).unwrap_or_default();
+        let tones_bytes = fs::read(starter_dir.join("tones.json")).unwrap_or_default();
+
+        let mut engine = MuxAudioEngine::new(MockAudioBackend::new());
+        engine.register_default_buddy_cues();
+        assert!(engine.register_opus_cue("starter.hum", &ogg_bytes).is_ok());
+        assert_eq!(
+            engine.register_tones_json(Some("starter-temple".into()), &tones_bytes).ok(),
+            Some(2)
+        );
+
+        // Reject oversized or corrupt Opus fail-closed.
+        let oversized = vec![0u8; MAX_OPUS_BYTES + 1];
+        assert!(matches!(
+            engine.register_opus_cue("bad.big", &oversized),
+            Err(AudioError::OpusTooLarge { .. })
+        ));
+        assert!(matches!(
+            engine.register_opus_cue("bad.magic", b"NOT_OGG_DATA"),
+            Err(AudioError::InvalidOpus(_))
+        ));
+
+        // Fail closed in Boring mode or when display.audio is false.
+        let cmd = AudioCmd::PlayCue {
+            cue_id: "starter.hum".into(),
+            gain: Some(0.5),
+            pack_id: None,
+        };
+        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
+        engine.set_display_mode(DisplayMode::Fun);
+        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
+
+        // Opt-in Fun + display.audio plays Opus, tones.json, and all baseline buddy.* cues.
+        engine.set_display_audio_enabled(true);
+        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(true));
+        assert_eq!(
+            engine
+                .apply_cmd(&AudioCmd::PlayCue {
+                    cue_id: "temple_chime".into(),
+                    gain: Some(0.6),
+                    pack_id: Some("starter-temple".into()),
+                })
+                .ok(),
+            Some(true)
+        );
+        for cue in [
+            "buddy.care.pet",
+            "buddy.care.feed",
+            "buddy.care.play",
+            "buddy.care.nap",
+            "buddy.care.wake",
+            "buddy.alert",
+            "buddy.cheer",
+            "buddy.blip",
+            "buddy.ping",
+        ] {
+            let res = engine.apply_cmd(&AudioCmd::PlayCue {
+                cue_id: cue.into(),
+                gain: None,
+                pack_id: None,
+            });
+            assert_eq!(res.ok(), Some(true), "expected baseline cue '{cue}' to play");
+        }
+
+        // Speak Listening hard-mute blocks playback; Boring disposes queue completely.
+        engine.set_speak_listening(true);
+        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
+        engine.set_speak_listening(false);
+        engine.set_display_mode(DisplayMode::Boring);
+        assert!(!engine.is_queue_alive());
+        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
     }
 }

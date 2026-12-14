@@ -1137,3 +1137,123 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
 
     Ok(())
 }
+
+#[test]
+fn buddy_crud_rpcs_list_select_equip_persist_and_manifest_fits_8kib()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Manifest advertises buddy.list, buddy.select, and buddy.equip under 8 KiB cap.
+    let manifest = owo_buddyd::service::build_ability_manifest();
+    let names: Vec<&str> = manifest.commands.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"buddy.list"));
+    assert!(names.contains(&"buddy.select"));
+    assert!(names.contains(&"buddy.equip"));
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    assert!(
+        manifest_bytes.len() <= 8_192,
+        "ability manifest size {} exceeds 8 KiB cap",
+        manifest_bytes.len()
+    );
+
+    // 2. Seed two real buddies (pincer + another) and starter-crown gear pack.
+    let tmp = TempDir::new("buddy_crud_rpcs");
+    let buddy_root = tmp.path().join("buddy");
+    let spec_root = workspace_root().join("spec");
+    for bid in ["pincer", "byte"] {
+        let src = spec_root.join("buddies").join(bid);
+        let dst = buddy_root.join("global").join("buddies").join(bid);
+        fs::create_dir_all(&dst)?;
+        fs::copy(src.join("buddy.json"), dst.join("buddy.json"))?;
+        fs::copy(src.join("sheet.png"), dst.join("sheet.png"))?;
+    }
+    let gear_src = spec_root.join("packs/gear/starter-crown");
+    let gear_dst = buddy_root.join("global").join("gear").join("starter-crown");
+    fs::create_dir_all(&gear_dst)?;
+    fs::copy(gear_src.join("gear.json"), gear_dst.join("gear.json"))?;
+    fs::copy(gear_src.join("crown.svg"), gear_dst.join("crown.svg"))?;
+
+    let clock = FakeClock::new(20_000);
+    let (mut svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root.clone()),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+
+    // 3. buddy.list returns loaded buddies, active marker, and loaded gear.
+    let list_out = svc.dispatch_action("buddy.list", &Map::new())?;
+    let buddies = list_out.result["buddies"]
+        .as_array()
+        .ok_or("missing buddies array")?;
+    assert!(buddies.iter().any(|b| b["id"] == json!("pincer")));
+    assert!(buddies.iter().any(|b| b["id"] == json!("byte")));
+    let active_count = buddies
+        .iter()
+        .filter(|b| b["active"] == json!(true))
+        .count();
+    assert_eq!(active_count, 1);
+    let gear = list_out.result["gear"]
+        .as_array()
+        .ok_or("missing gear array")?;
+    assert!(gear.iter().any(|g| g["id"] == json!("starter-crown")));
+
+    // 4. buddy.select switches buddy to pincer and persists across reopen.
+    let mut select_args = Map::new();
+    select_args.insert("buddy_id".into(), json!("pincer"));
+    let select_out = svc.dispatch_action("buddy.select", &select_args)?;
+    assert_eq!(select_out.result["active_buddy_id"], json!("pincer"));
+    assert!(select_out.effects.state_dirty);
+
+    // Reject unknown buddy_id and traversal fail-closed.
+    let mut bad_sel = Map::new();
+    bad_sel.insert("buddy_id".into(), json!("../pincer"));
+    assert!(svc.dispatch_action("buddy.select", &bad_sel).is_err());
+    bad_sel.insert("buddy_id".into(), json!("ghost_buddy"));
+    assert!(svc.dispatch_action("buddy.select", &bad_sel).is_err());
+
+    // 5. buddy.equip validates against loaded gear packs, persists, and rejects bad gear/traversal.
+    let mut equip_args = Map::new();
+    equip_args.insert("slot".into(), json!("hat"));
+    equip_args.insert("gear_id".into(), json!("starter-crown"));
+    let equip_out = svc.dispatch_action("buddy.equip", &equip_args)?;
+    assert_eq!(
+        equip_out.result["equipped_gear"]["hat"],
+        json!("starter-crown")
+    );
+    assert!(equip_out.effects.state_dirty);
+
+    // Reject unknown gear, wrong slot, and traversal.
+    for (slot, gid) in [
+        ("hat", "nonexistent-hat"),
+        ("accessory", "starter-crown"),
+        ("hat", "../starter-crown"),
+        ("../slot", "starter-crown"),
+    ] {
+        let mut bad_eq = Map::new();
+        bad_eq.insert("slot".into(), json!(slot));
+        bad_eq.insert("gear_id".into(), json!(gid));
+        assert!(
+            svc.dispatch_action("buddy.equip", &bad_eq).is_err(),
+            "expected equip failure for slot={slot} gear={gid}"
+        );
+    }
+
+    // 6. Drop and reopen BuddyService against same buddy.db -> verify active buddy & gear persist!
+    let _ = svc.shutdown_for_boring_mode()?;
+    drop(svc);
+
+    let (mut reopened, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    assert_eq!(reopened.status().active_buddy_id, "pincer");
+    assert_eq!(
+        reopened.equipped_gear().get("hat").map(String::as_str),
+        Some("starter-crown")
+    );
+
+    // 7. Unequip with gear_id: null removes the slot cleanly.
+    let mut unequip_args = Map::new();
+    unequip_args.insert("slot".into(), json!("hat"));
+    unequip_args.insert("gear_id".into(), Value::Null);
+    let unequip_out = reopened.dispatch_action("buddy.equip", &unequip_args)?;
+    assert!(unequip_out.result["equipped_gear"].get("hat").is_none());
+    Ok(())
+}

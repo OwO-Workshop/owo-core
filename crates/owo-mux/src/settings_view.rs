@@ -243,7 +243,7 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
-    /// Seeds Unified Settings with all 20 Variant `#16` OwO v2 core schema keys across all 8
+    /// Seeds Unified Settings with all 21 Variant `#16` OwO v2 core schema keys across all 8
     /// canonical categories (`Display & Identity` through `Control Plane / owod`).
     #[must_use]
     pub fn with_core_defaults() -> Self {
@@ -382,6 +382,13 @@ impl SettingsViewState {
                     "description": "Route global chord triggers via macros/control.sock (0600)."
                 },
                 {
+                    "key": "buddy.enabled",
+                    "title": "Buddy Actor Enabled",
+                    "value_type": "bool",
+                    "default_value": true,
+                    "description": "Pause or resume the buddy actor and SHM overlay without leaving Fun mode or uninstalling owo-buddy."
+                },
+                {
                     "key": "buddy.brain",
                     "title": "BuddyBrain Engine",
                     "value_type": { "enum": ["code", "local_llm", "off"] },
@@ -462,6 +469,23 @@ impl SettingsViewState {
             .find(|e| e.key == "buddy.roaming")
             .and_then(|e| e.current_value.as_bool())
             .unwrap_or(true)
+    }
+
+    /// Returns whether `buddy.enabled` (independent buddy actor toggle) is enabled (default `true`).
+    #[must_use]
+    pub fn buddy_enabled(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "buddy.enabled")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// Updates `buddy.enabled` in place without mutating `display.buddy_installed` or `display.mode`.
+    pub fn set_buddy_enabled(&mut self, enabled: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "buddy.enabled") {
+            entry.current_value = Value::Bool(enabled);
+        }
     }
 
     #[must_use]

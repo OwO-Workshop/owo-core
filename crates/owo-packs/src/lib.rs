@@ -7,6 +7,7 @@
 //! - `owo.gear-pack.v1`
 //! - `owo.prop-pack.v1`
 //! - `owo.audio-pack.v1`
+//! - `owo.skin-pack.v1`
 
 mod audio;
 mod color;

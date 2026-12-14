@@ -1,0 +1,29 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "starter-temple",
+  "label": "Starter Temple Skin",
+  "mode": "fun",
+  "palette_id": "ancient-temple",
+  "tokens": {
+    "accent": "#eab308",
+    "glow": "#84cc16"
+  },
+  "chrome": {
+    "border_px": 2,
+    "corner_radius_px": 0,
+    "shadow_alpha": 160,
+    "pixel_snapped": true
+  },
+  "ornaments": [
+    {
+      "id": "temple_corner_tl",
+      "x": 4.0,
+      "y": 40.0,
+      "width": 16.0,
+      "height": 12.0,
+      "color": "#84cc16",
+      "z_index": 25,
+      "pointer_events": false
+    }
+  ]
+}

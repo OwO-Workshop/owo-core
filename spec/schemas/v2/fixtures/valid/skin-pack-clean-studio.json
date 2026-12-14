@@ -1,0 +1,19 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "clean-studio",
+  "label": "Clean Studio",
+  "mode": "boring",
+  "palette_id": "slate-dark",
+  "tokens": {
+    "bg": "#0b0e14",
+    "accent": "#60a5fa",
+    "text": "#e2e8f0"
+  },
+  "chrome": {
+    "border_px": 1,
+    "corner_radius_px": 6,
+    "shadow_alpha": 64,
+    "pixel_snapped": false
+  },
+  "ornaments": []
+}

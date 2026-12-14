@@ -1,0 +1,51 @@
+{
+  "schema": "owo.prop-pack.v1",
+  "id": "starter-brazier",
+  "name": "Starter Brazier",
+  "slot": "left",
+  "sprite": {
+    "schema": "owo.sprite.v1",
+    "sheet_path": "brazier.png",
+    "frame_w": 16,
+    "frame_h": 16,
+    "animations": {
+      "smolder": {
+        "row": 0,
+        "frames": 1,
+        "fps": 2.0,
+        "loop": true
+      },
+      "blazing": {
+        "row": 0,
+        "frames": 2,
+        "fps": 6.0,
+        "loop": true
+      }
+    }
+  },
+  "initial_state": "smolder",
+  "max_transitions_per_sec": 4,
+  "states": {
+    "smolder": {
+      "animation": "smolder",
+      "quip": "warm embers"
+    },
+    "blazing": {
+      "animation": "blazing",
+      "quip": "flames roar!",
+      "audio_cue": "buddy.cheer",
+      "auto_next": {
+        "to": "smolder",
+        "after_ms": 3000
+      }
+    }
+  },
+  "triggers": [
+    {
+      "from": "smolder",
+      "event": "tap",
+      "to": "blazing",
+      "cooldown_ms": 500
+    }
+  ]
+}

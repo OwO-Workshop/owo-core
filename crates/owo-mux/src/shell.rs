@@ -790,6 +790,7 @@ pub struct BoringShell {
     pack_load_notices: Vec<String>,
     requested_mode: DisplayMode,
     buddy_installed: bool,
+    buddy_enabled: bool,
     boring_palette_id: String,
     fun_biome_id: String,
     pack_rev: u64,
@@ -934,6 +935,7 @@ impl BoringShell {
             pack_load_notices: Vec::new(),
             requested_mode: DisplayMode::Boring,
             buddy_installed: false,
+            buddy_enabled: true,
             boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
             fun_biome_id: DEFAULT_FUN_BIOME.to_owned(),
             pack_rev: 1,
@@ -1056,6 +1058,7 @@ impl BoringShell {
             pack_load_notices: Vec::new(),
             requested_mode: DisplayMode::Boring,
             buddy_installed: false,
+            buddy_enabled: true,
             boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
             fun_biome_id: DEFAULT_FUN_BIOME.to_owned(),
             pack_rev: 1,
@@ -1157,6 +1160,21 @@ impl BoringShell {
     #[must_use]
     pub const fn buddy_installed(&self) -> bool {
         self.buddy_installed
+    }
+
+    #[must_use]
+    pub const fn buddy_enabled(&self) -> bool {
+        self.buddy_enabled
+    }
+
+    /// Toggles the buddy actor independently of `display.mode` and `display.buddy_installed`.
+    pub fn set_buddy_enabled(&mut self, enabled: bool) {
+        self.buddy_enabled = enabled;
+        self.settings.set_buddy_enabled(enabled);
+        if !enabled {
+            self.buddy_sheet = None;
+            self.buddy_picker_target = None;
+        }
     }
 
     #[must_use]
@@ -1336,6 +1354,11 @@ impl BoringShell {
             .unwrap_or(self.buddy_installed);
         if installed != self.buddy_installed {
             self.set_buddy_installed(installed);
+        }
+
+        let enabled = self.settings.buddy_enabled();
+        if enabled != self.buddy_enabled {
+            self.set_buddy_enabled(enabled);
         }
 
         if let Some(mode_str) = self
@@ -1536,9 +1559,10 @@ impl BoringShell {
         self.pack_rev
     }
 
-    /// Supplies a decoded `512x256` PNG-32 buddy sheet for Fun mode sprites (ignored when Boring).
+    /// Supplies a decoded `512x256` PNG-32 buddy sheet for Fun mode sprites (ignored when Boring
+    /// or when the buddy actor is paused via `buddy.enabled = false`).
     pub fn set_buddy_sheet(&mut self, sheet: Option<AtlasSpriteSheet>) {
-        if self.effective_display_mode() == DisplayMode::Fun {
+        if self.effective_display_mode() == DisplayMode::Fun && self.buddy_enabled {
             self.buddy_sheet = sheet;
         } else {
             self.buddy_sheet = None;
@@ -2511,7 +2535,7 @@ impl BoringShell {
     pub fn tick_animations(&mut self, now_ms: u64) -> bool {
         let reduce = self.reduce_motion();
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
-        if is_fun {
+        if is_fun && self.buddy_enabled {
             let roaming = self.buddy_roaming();
             self.left_rail.tick_habitat(now_ms, reduce, roaming);
         }
@@ -4438,6 +4462,7 @@ impl BoringShell {
             .map(|h| (h.session_id.as_str(), now_ms.saturating_sub(h.started_ms)));
         let display_rev = self.settings.config_rev().max(self.pack_rev);
         let lr_opts = LeftRailRenderOptions::new(theme.mode, self.buddy_installed)
+            .with_buddy_enabled(self.buddy_enabled)
             .with_clock(now_ms, self.reduce_motion())
             .with_pack_rev(display_rev)
             .with_cmd_held(self.left_rail.cmd_held)
@@ -7417,8 +7442,11 @@ impl BoringShell {
         // Layer 2 (`Z_CHROME_ORNAMENT`): Chrome & Habitat slots + Fun-mode biome frame ornaments.
         let buddy_gear = self.mux_buddy_gear();
         for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
+            let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
+            if is_habitat && !self.buddy_enabled {
+                continue;
+            }
             if let Some(mut desc) = slot.sync_frame(now_ms, theme.mode)? {
-                let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
                 let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
                 if is_habitat && !has_shm_quad {
                     // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`

@@ -1,0 +1,7 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "scripted-skin",
+  "mode": "fun",
+  "palette_id": "ancient-temple",
+  "script": "alert(1)"
+}

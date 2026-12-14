@@ -95,6 +95,7 @@ name = "owo-cli"
 version = "2.0.0"
 dependencies = [
  "owo-ctl",
+ "owo-packs",
  "owo-ssh-bridge",
  "serde_json",
 ]

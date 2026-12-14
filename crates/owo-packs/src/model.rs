@@ -9,6 +9,7 @@ pub const SCHEMA_BUDDY: &str = "owo.buddy-personality.v1";
 pub const SCHEMA_GEAR: &str = "owo.gear-pack.v1";
 pub const SCHEMA_PROP: &str = "owo.prop-pack.v1";
 pub const SCHEMA_AUDIO: &str = "owo.audio-pack.v1";
+pub const SCHEMA_SKIN: &str = "owo.skin-pack.v1";
 
 /// High-level pack family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,7 @@ pub enum PackKind {
     Gear,
     Prop,
     Audio,
+    Skin,
 }
 
 /// Unified manifest enum across all OwO v2 pack contracts.
@@ -34,6 +36,7 @@ pub enum PackManifest {
     Gear(Box<GearPack>),
     Prop(Box<PropPack>),
     Audio(Box<AudioPack>),
+    Skin(Box<SkinPack>),
     Sprite(Box<SpriteDescriptor>),
 }
 
@@ -46,6 +49,7 @@ impl PackManifest {
             Self::Gear(_) => PackKind::Gear,
             Self::Prop(_) => PackKind::Prop,
             Self::Audio(_) => PackKind::Audio,
+            Self::Skin(_) => PackKind::Skin,
         }
     }
 
@@ -57,6 +61,7 @@ impl PackManifest {
             Self::Gear(g) => Some(&g.id),
             Self::Prop(p) => Some(&p.id),
             Self::Audio(a) => Some(&a.id),
+            Self::Skin(s) => Some(&s.id),
         }
     }
 }
@@ -640,6 +645,68 @@ pub struct ToneStep {
     pub duration_ms: u32,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// `owo.skin-pack.v1` presentation-only skin manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinPack {
+    pub schema: String,
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub mode: Option<SkinMode>,
+    #[serde(default)]
+    pub palette_id: Option<String>,
+    #[serde(default)]
+    pub tokens: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub chrome: Option<SkinChrome>,
+    #[serde(default)]
+    pub ornaments: Option<Vec<SkinOrnament>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkinMode {
+    Boring,
+    Fun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkinChrome {
+    #[serde(default)]
+    pub border_px: Option<u8>,
+    #[serde(default)]
+    pub corner_radius_px: Option<u8>,
+    #[serde(default)]
+    pub shadow_alpha: Option<u8>,
+    #[serde(default)]
+    pub pixel_snapped: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinOrnament {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub color: String,
+    #[serde(default = "default_ornament_z_index")]
+    pub z_index: u16,
+    #[serde(default)]
+    pub pointer_events: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_ornament_z_index() -> u16 {
+    25
 }
 
 fn default_true() -> bool {
