@@ -1349,6 +1349,10 @@ mod macos_window {
         )
     }
 
+    pub(super) fn is_repeated_session_shortcut(cmd: bool, ch: char, repeated: bool) -> bool {
+        cmd && ch.eq_ignore_ascii_case(&'n') && repeated
+    }
+
     fn handle_key_down_event(ev: NonNull<c_void>) {
         let (Ok(sel_code), Ok(sel_flags), Ok(sel_chars), Ok(sel_chars_no_mod)) = (
             get_sel(c"keyCode"),
@@ -1511,6 +1515,13 @@ mod macos_window {
                 chars
             };
             if let Some(ch) = base.chars().next() {
+                // SAFETY: ev is the active NSEvent supplied by AppKit.
+                let repeated = get_sel(c"isARepeat")
+                    .ok()
+                    .is_some_and(|sel| unsafe { msg_send!(ev,sel => i8) } != 0);
+                if is_repeated_session_shortcut(has_cmd, ch, repeated) {
+                    return;
+                }
                 let key_str = ch.to_ascii_lowercase().to_string();
                 dispatch_ui_events(
                     vec![InjectEvent::KeyTap {
@@ -3504,6 +3515,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn perform_key_equivalent_intercepts_cmd_arrows_and_chords_but_passes_cmd_h() {
+        assert!(macos_window::is_repeated_session_shortcut(true, 'N', true));
+        assert!(!macos_window::is_repeated_session_shortcut(
+            true, 'n', false
+        ));
+        assert!(!macos_window::is_repeated_session_shortcut(
+            false, 'n', true
+        ));
+        assert!(!macos_window::is_repeated_session_shortcut(true, 'c', true));
         for arrow_code in [123u16, 124, 125, 126] {
             assert!(
                 macos_window::should_intercept_cmd_key_equivalent(arrow_code, "", true),

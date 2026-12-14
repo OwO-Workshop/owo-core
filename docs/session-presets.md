@@ -1,5 +1,15 @@
 # Saved session tiles
 
+## Mux shortcuts and editor
+
+Press ⌘N once to start a terminal. Mux waits 300 ms for a second press. A second tap before that deadline opens the session picker without starting a terminal. Holding the key down does not count as a second tap. Moving focus to a different window cancels a pending tap.
+
+The default is a local shell. If you starred a preset or chose a default in settings, ⌘N still uses that selection.
+
+In the picker, choose **+ New Preset** to name a command. Select **Edit** on a saved tile or use the arrow keys and ⌘Return. Change the name, command or workspace, then choose **Save Preset**. Cancel discards changes. Clicking the tile itself runs the saved command. The star chooses a default and × deletes the definition.
+
+## OwO Control
+
 OwO Control exposes the PTY host's saved sessions through `owo ptyd preset` and
 `owo ptyd session_create`. The corresponding MCP tools are `owo_ptyd_preset` and
 `owo_ptyd_session_create`. Use the same JSON objects for each tool's arguments.

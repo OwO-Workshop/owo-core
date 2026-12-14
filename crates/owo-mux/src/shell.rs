@@ -5,7 +5,7 @@
 //! runtime pack-loaded (or opt-in `embedded-fun-assets`) biomes (`biome_art`) and buddy sprite
 //! sheets (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
 //! New OwO Session Picker, 456px Buddy Customizer, Ticket Detail, System Monitor, Wire Inspector,
-//! Unified Settings), true `260ms` double-tap chords, keyboard panel focus ring, and the 6
+//! Unified Settings), 300 ms double-tap chords, keyboard panel focus ring, and the 6
 //! biome/buddy [`MuxSlotBridge`] slots into a single pure scene builder + interactive input router
 //! shared by headless (`mux.capture`) and live AppKit (`OwoMuxView`) surfaces with 100% pixel
 //! parity and strict §3.4 layout invariance.
@@ -1101,6 +1101,7 @@ enum PresetDraftField {
 
 #[derive(Debug, Clone)]
 struct PresetCreatorDraft {
+    original: Option<CustomSessionPreset>,
     name: TextEditor,
     command_line: TextEditor,
     /// `0` = Current, `1` = New Folder, `2` = Fixed Path.
@@ -1114,6 +1115,35 @@ struct PresetCreatorDraft {
 }
 
 impl PresetCreatorDraft {
+    fn edit(preset: &CustomSessionPreset, is_default: bool) -> Self {
+        let mut draft = Self::new(&preset.name, &preset.agent_kind);
+        draft.name.set_text(&preset.name);
+        draft.name.select_all();
+        draft.original = Some(preset.clone());
+        draft.command_line.set_text(
+            std::iter::once(&preset.command)
+                .chain(&preset.args)
+                .map(|word| crate::session_presets::shell_single_quote(word))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        draft.setup.set_text(preset.setup_commands.join("\n"));
+        draft.set_as_default = is_default;
+        match &preset.workspace_mode {
+            SessionWorkspaceMode::Current => {}
+            SessionWorkspaceMode::FixedPath(path) => {
+                draft.ws_mode_idx = 2;
+                draft.ws_path.set_text(path);
+            }
+            SessionWorkspaceMode::NewFolder { parent_dir, prefix } => {
+                draft.ws_mode_idx = 1;
+                draft.ws_path.set_text(parent_dir);
+                draft.ws_prefix.set_text(prefix);
+            }
+        }
+        draft
+    }
+
     fn new(initial_name: &str, initial_agent: &str) -> Self {
         let mut name = TextEditor::new();
         if !initial_name.trim().is_empty() {
@@ -1135,6 +1165,7 @@ impl PresetCreatorDraft {
             default_cmd
         });
         Self {
+            original: None,
             name,
             command_line,
             ws_mode_idx: 0,
@@ -1234,13 +1265,16 @@ impl PresetCreatorDraft {
             .and_then(|s| s.to_str())
             .unwrap_or(&command)
             .to_ascii_lowercase();
-        let agent_kind = if is_valid_agent_kind(&cmd_stem) {
-            cmd_stem
-        } else if is_valid_agent_kind(agent_hint) {
-            agent_hint.to_owned()
-        } else {
-            "shell".to_owned()
-        };
+        let agent_kind =
+            if let Some(original) = self.original.as_ref().filter(|p| p.command == command) {
+                original.agent_kind.clone()
+            } else if is_valid_agent_kind(&cmd_stem) {
+                cmd_stem
+            } else if is_valid_agent_kind(agent_hint) {
+                agent_hint.to_owned()
+            } else {
+                "shell".to_owned()
+            };
         let workspace_mode = match self.ws_mode_idx {
             1 => {
                 let raw_prefix = self.ws_prefix.text().trim();
@@ -1258,7 +1292,13 @@ impl PresetCreatorDraft {
             _ => SessionWorkspaceMode::Current,
         };
         let setup_raw = self.setup.text().trim();
-        let setup_commands = if setup_raw.is_empty() {
+        let setup_commands = if let Some(original) = self
+            .original
+            .as_ref()
+            .filter(|p| p.setup_commands.join("\n") == self.setup.text())
+        {
+            original.setup_commands.clone()
+        } else if setup_raw.is_empty() {
             Vec::new()
         } else {
             setup_raw
@@ -1268,7 +1308,16 @@ impl PresetCreatorDraft {
                 .map(str::to_owned)
                 .collect()
         };
-        let id = slugify_preset_id(&name, existing);
+        let id = if let Some(original) = &self.original {
+            if !existing.contains(original) {
+                return Err(SessionPresetError::InvalidField(
+                    "Preset changed. Cancel and reopen to edit the latest version.".into(),
+                ));
+            }
+            original.id.clone()
+        } else {
+            slugify_preset_id(&name, existing)
+        };
         let preset = CustomSessionPreset {
             id,
             name,
@@ -2581,6 +2630,17 @@ impl BoringShell {
         (input_wrap_h, input_box, text_rect, max_cols)
     }
 
+    /// Keep each agent name readable. Reserve 78 points for the label and margins.
+    fn picker_agent_grid(modal_width: f64) -> (usize, f64) {
+        let available = modal_width - 78.0;
+        let columns = [LIVE_PICKER_AGENTS.len(), 5, 3]
+            .into_iter()
+            .find(|&n| n as f64 * 50.0 - 4.0 <= available)
+            .unwrap_or(3);
+        let extra_height = (LIVE_PICKER_AGENTS.len().div_ceil(columns) - 1) as f64 * 26.0;
+        (columns, extra_height)
+    }
+
     fn session_picker_modal_rect(&self, viewport: (u32, u32)) -> Rect {
         let viewport_w = f64::from(viewport.0);
         let viewport_h = f64::from(viewport.1);
@@ -2613,7 +2673,7 @@ impl BoringShell {
             if plugin_rows > 0 {
                 h += 24.0 + (plugin_rows as f64) * 74.0;
             }
-            h
+            h + Self::picker_agent_grid(modal_w).1
         } else if !self.custom_session_presets.is_empty() {
             let custom_rows = self.custom_session_presets.len().div_ceil(3);
             290.0 + 24.0 + (custom_rows as f64) * 74.0
@@ -2941,6 +3001,8 @@ impl BoringShell {
     /// Resets transient modifier, hover, hold-delete, and drag state on window resign-key/blur.
     pub fn on_window_blur(&mut self) -> bool {
         let mut changed = self.set_window_active(false);
+        self.last_tap = None;
+        changed |= self.pending_cmd_n_deadline.take().is_some();
         if self.left_rail.cmd_held {
             self.left_rail.cmd_held = false;
             changed = true;
@@ -3642,7 +3704,7 @@ impl BoringShell {
         fast_motion
     }
 
-    /// Flushes any deferred single-tap chord (`Cmd+N` `260ms` window) once its deadline expires.
+    /// Flushes any deferred single-tap chord (`Cmd+N` 300 ms window) once its deadline expires.
     /// Returns `true` if a pending chord fired and dirtied the UI.
     pub fn poll_pending_chords(&mut self, now_ms: u64) -> bool {
         if let Some(deadline) = self.pending_cmd_n_deadline {
@@ -7963,8 +8025,20 @@ impl BoringShell {
             y: my + 11.0,
             width: (modal_w - 270.0).max(40.0),
             height: 20.0,
-            text: if self.session_picker_preset_creator.is_some() {
-                "NEW SESSION PRESET".into()
+            text: if modal_w < 308.0 {
+                String::new()
+            } else if modal_w < 406.0 {
+                if self.session_picker_preset_creator.is_some() {
+                    "PRESET".into()
+                } else {
+                    "NEW".into()
+                }
+            } else if let Some(draft) = &self.session_picker_preset_creator {
+                if draft.original.is_some() {
+                    "EDIT SESSION PRESET".into()
+                } else {
+                    "NEW SESSION PRESET".into()
+                }
             } else {
                 "NEW OWO SESSION".into()
             },
@@ -8417,19 +8491,20 @@ impl BoringShell {
             let pill_gap = 4.0;
             let pills_x0 = mx + 64.0;
             let pills_avail_w = (modal_w - 78.0).max(120.0);
-            let pill_w = ((pills_avail_w - pill_gap * ((LIVE_PICKER_AGENTS.len() - 1) as f64))
-                / (LIVE_PICKER_AGENTS.len() as f64))
-                .max(24.0);
+            let (pill_columns, extra_height) = Self::picker_agent_grid(modal_w);
+            let pill_w =
+                (pills_avail_w - pill_gap * ((pill_columns - 1) as f64)) / pill_columns as f64;
             let selected_agent_idx = self.session_picker_agent_idx % LIVE_PICKER_AGENTS.len();
             for (ai, (slug, label)) in LIVE_PICKER_AGENTS.iter().enumerate() {
-                let px = pills_x0 + (ai as f64) * (pill_w + pill_gap);
+                let px = pills_x0 + ((ai % pill_columns) as f64) * (pill_w + pill_gap);
+                let py = agent_bar_y + ((ai / pill_columns) as f64) * 26.0;
                 let active_ag = ai == selected_agent_idx;
                 let pill_id = format!("session_picker_agent_{slug}");
                 let pill_quad = SceneQuad::new(
                     &pill_id,
                     "modal_action",
                     px,
-                    agent_bar_y,
+                    py,
                     pill_w,
                     22.0,
                     if active_ag { t.accent } else { pill_bg(theme) },
@@ -8441,7 +8516,7 @@ impl BoringShell {
                 scene.push_text(SceneText {
                     id: format!("{pill_id}_txt"),
                     x: px + 2.0,
-                    y: agent_bar_y + 3.0,
+                    y: py + 3.0,
                     width: (pill_w - 4.0).max(16.0),
                     height: 16.0,
                     text: (*label).to_owned(),
@@ -8469,7 +8544,7 @@ impl BoringShell {
             ];
             let active_default = self.effective_default_session_preset();
 
-            let mut cur_y = agent_bar_y + 30.0;
+            let mut cur_y = agent_bar_y + extra_height + 30.0;
             let push_live_card = |scene: &mut RenderScene,
                                   hit_rects: &mut Vec<LayoutRect>,
                                   card_id: String,
@@ -8493,41 +8568,77 @@ impl BoringShell {
                     .with_z_layer(Z_MODAL);
                 hit_rects.push(card.to_layout_rect());
                 scene.push_quad(card);
-                if is_default {
+                if let Some(id) = card_id.strip_prefix("session_picker_custom_") {
+                    let edit_id = format!("session_picker_edit_{id}");
+                    let width = (card_w - 46.0).clamp(18.0, 64.0);
+                    let x = cx + (card_w - width) * 0.5;
+                    let edit = SceneQuad::new(
+                        &edit_id,
+                        "modal_action",
+                        x,
+                        cy + 4.0,
+                        width,
+                        20.0,
+                        pill_bg(theme),
+                    )
+                    .with_border(t.border, 1.0)
+                    .with_z_layer(Z_MODAL);
+                    hit_rects.push(edit.to_layout_rect());
+                    scene.push_quad(edit);
                     scene.push_text(SceneText {
-                        id: format!("{card_id}_default_badge"),
-                        x: cx + 4.0,
-                        y: cy + 4.0,
-                        width: 44.0,
-                        height: 12.0,
-                        text: "★ ⌘N".into(),
-                        font_size: 7.5,
+                        id: format!("{edit_id}_txt"),
+                        x,
+                        y: cy + 6.0,
+                        width,
+                        height: 16.0,
+                        text: if width >= 52.0 {
+                            "Edit ⌘↩".into()
+                        } else {
+                            "Edit".into()
+                        },
+                        font_size: if width < 25.0 { 7.0 } else { 9.0 },
                         bold: true,
-                        color: t.accent,
-                        align: TextAlign::Left,
+                        color: t.text,
+                        align: TextAlign::Center,
                         z_layer: Z_MODAL,
                     });
+                } else {
+                    if is_default {
+                        scene.push_text(SceneText {
+                            id: format!("{card_id}_default_badge"),
+                            x: cx + 4.0,
+                            y: cy + 4.0,
+                            width: 44.0,
+                            height: 12.0,
+                            text: "★ ⌘N".into(),
+                            font_size: 7.5,
+                            bold: true,
+                            color: t.accent,
+                            align: TextAlign::Left,
+                            z_layer: Z_MODAL,
+                        });
+                    }
+                    push_px_icon_themed(
+                        scene,
+                        theme.mode,
+                        &format!("{card_id}_icon"),
+                        icon,
+                        Rect::new(cx + (card_w - 16.0) * 0.5, cy + 8.0, 16.0, 16.0),
+                        Some(if is_active || is_default {
+                            t.accent
+                        } else {
+                            icon_color
+                        }),
+                        Z_MODAL,
+                    );
                 }
-                push_px_icon_themed(
-                    scene,
-                    theme.mode,
-                    &format!("{card_id}_icon"),
-                    icon,
-                    Rect::new(cx + (card_w - 16.0) * 0.5, cy + 8.0, 16.0, 16.0),
-                    Some(if is_active || is_default {
-                        t.accent
-                    } else {
-                        icon_color
-                    }),
-                    Z_MODAL,
-                );
                 scene.push_text(SceneText {
                     id: format!("{card_id}_name"),
                     x: cx + 4.0,
                     y: cy + 29.0,
                     width: card_w - 8.0,
                     height: 15.0,
-                    text: name,
+                    text: truncate_ellipsis(&name, ((card_w - 8.0) / 7.0) as usize),
                     font_size: 10.0,
                     bold: true,
                     color: t.text,
@@ -8540,7 +8651,7 @@ impl BoringShell {
                     y: cy + 46.0,
                     width: card_w - 8.0,
                     height: 13.0,
-                    text: sub,
+                    text: truncate_ellipsis(&sub, ((card_w - 8.0) / 6.0) as usize),
                     font_size: 8.2,
                     bold: false,
                     color: t.muted,
@@ -8597,13 +8708,15 @@ impl BoringShell {
                             preset.summary_subtitle(),
                         );
                         // One-click ★ default button (top-left) and × delete button (top-right).
+                        let show_shortcut = is_def && card_w >= 144.0;
+                        let star_width = if show_shortcut { 34.0 } else { 18.0 };
                         let star_id = format!("session_picker_custom_default_{}", preset.id);
                         let star_q = SceneQuad::new(
                             &star_id,
                             "modal_action",
                             cx + 4.0,
                             cy + 4.0,
-                            18.0,
+                            star_width,
                             16.0,
                             if is_def { t.accent } else { pill_bg(theme) },
                         )
@@ -8615,9 +8728,9 @@ impl BoringShell {
                             id: format!("{star_id}_txt"),
                             x: cx + 4.0,
                             y: cy + 4.0,
-                            width: 18.0,
+                            width: star_width,
                             height: 16.0,
-                            text: "★".into(),
+                            text: if show_shortcut { "★ ⌘N" } else { "★" }.into(),
                             font_size: 8.5,
                             bold: true,
                             color: if is_def { t.bg } else { t.muted },
@@ -10255,6 +10368,8 @@ impl BoringShell {
                         let is_double = self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
                             *lk == key_lower
                                 && *lm == norm
+                                // At the deadline poll_pending_chords already emitted the single.
+                                && (!(key_lower=="n" && is_double_chord_key) || self.pending_cmd_n_deadline.is_some())
                                 && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
                         });
                         if is_double {
@@ -11257,6 +11372,20 @@ impl BoringShell {
         self.focused_id = Some("session_picker_preset_name".to_owned());
     }
 
+    fn edit_session_preset(&mut self, id: &str) -> String {
+        if self.session_picker_open && self.session_picker_preset_creator.is_none() {
+            if let Some(preset) = self.custom_session_presets.iter().find(|p| p.id == id) {
+                self.session_picker_preset_creator = Some(PresetCreatorDraft::edit(
+                    preset,
+                    self.default_session_preset() == Some(id),
+                ));
+                self.focused_id = Some("session_picker_preset_name".into());
+                return format!("session_picker_preset:edit:{id}");
+            }
+        }
+        "session_picker_preset:unavailable".into()
+    }
+
     fn commit_session_preset_creator(&mut self, now_ms: u64) -> String {
         let Some(draft) = self.session_picker_preset_creator.as_ref() else {
             return "session_picker_preset:none".to_owned();
@@ -11268,6 +11397,9 @@ impl BoringShell {
                 let id = preset.id.clone();
                 match self.upsert_custom_session_preset(preset, set_default, now_ms) {
                     Ok(()) => {
+                        if !set_default && self.default_session_preset() == Some(id.as_str()) {
+                            self.set_default_session_preset(None, now_ms);
+                        }
                         self.session_picker_preset_creator = None;
                         self.session_picker_name_editor.clear();
                         self.session_picker_idx = 0;
@@ -12452,6 +12584,15 @@ impl BoringShell {
                     return format!("chord:cmd+{dir}");
                 }
                 "enter" | "return" => {
+                    if self.session_picker_open && self.session_picker_preset_creator.is_none() {
+                        if let Some(id) = self
+                            .custom_session_presets
+                            .get(self.session_picker_idx)
+                            .map(|p| p.id.clone())
+                        {
+                            return self.edit_session_preset(&id);
+                        }
+                    }
                     if let Some(action) = self.handle_menu_enter(true, has_shift, now_ms) {
                         return action;
                     }
@@ -14431,6 +14572,9 @@ impl BoringShell {
                 }
                 return format!("click:session_picker_agent:{agent_slug}");
             }
+        }
+        if let Some(id) = other.strip_prefix("session_picker_edit_") {
+            return self.edit_session_preset(id);
         }
         if let Some(preset_id) = other.strip_prefix("session_picker_custom_default_") {
             if self.set_default_session_preset(Some(preset_id), now_ms) {
