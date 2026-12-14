@@ -3254,154 +3254,507 @@ impl BoringShell {
             return;
         }
         self.push_helper_line(HelperLogKind::Cmd, format!("> {cmd}"));
-        let lower = cmd.to_ascii_lowercase();
-        if lower == "/clear" {
-            self.helper_lines.clear();
-            self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
-            return;
+        match parse_helper_intent(cmd) {
+            HelperIntent::Clear => {
+                self.helper_lines.clear();
+                self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
+            }
+            HelperIntent::Help => {
+                self.helper_bubble_text = "commands ready!".to_owned();
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    "[OK] /biome [name] · /<biome> · /palette [name] · /mode <fun|boring> · /buddy [name|picker]",
+                );
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    "[OK] /status · /tickets · /artifacts · /speak · /settings · /new [name] · /refresh · /clear · /help",
+                );
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    "[OK] celebrate · coffee_sip · or plain English (e.g. 'change biome to space', 'show tickets')",
+                );
+            }
+            HelperIntent::Status => self.execute_helper_status(),
+            HelperIntent::Tickets => self.execute_helper_tickets(),
+            HelperIntent::Artifacts => {
+                self.open_right_panel_tab(RightPanelTab::Files);
+                let count = self.right_panel.artifacts.len();
+                self.helper_bubble_text = "artifacts open!".to_owned();
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!("[OK] opened Right Panel -> Artifacts ({count} artifacts)"),
+                );
+            }
+            HelperIntent::Speak => {
+                self.open_right_panel_tab(RightPanelTab::Speak);
+                let count = self.right_panel.dictations.len();
+                let status = self.right_panel.speak_status.label();
+                self.helper_bubble_text = "speak ready!".to_owned();
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!("[OK] opened Right Panel -> Speak ({count} transcripts · {status})"),
+                );
+            }
+            HelperIntent::Settings => {
+                self.close_all_overlays();
+                self.settings.is_open = true;
+                let count = self.settings.entries().len();
+                self.helper_bubble_text = "settings open!".to_owned();
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!("[OK] opened Unified Settings ({count} entries)"),
+                );
+            }
+            HelperIntent::Refresh => {
+                self.queue_refresh_request(RefreshRequest::LiveRefresh);
+                self.helper_bubble_text = "refreshing!".to_owned();
+                self.push_helper_line(HelperLogKind::Ok, "[OK] live refresh triggered");
+            }
+            HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
+            HelperIntent::Mode(arg) => self.execute_helper_mode(arg.as_deref(), now_ms),
+            HelperIntent::Palette(arg) => self.execute_helper_palette(arg.as_deref(), now_ms),
+            HelperIntent::Biome(arg) => self.execute_helper_biome(arg.as_deref(), now_ms),
+            HelperIntent::Buddy(arg) => self.execute_helper_buddy(arg.as_deref(), now_ms),
+            HelperIntent::Animate(anim) => {
+                self.trigger_named_buddy_anim(anim, now_ms);
+                self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.animate -> {anim}"));
+            }
+            HelperIntent::SlashShorthand(slug) => {
+                if self.resolve_fun_biome_id(&slug).is_some() || is_known_biome_shorthand(&slug) {
+                    self.execute_helper_biome(Some(&slug), now_ms);
+                } else {
+                    self.execute_helper_unknown(cmd);
+                }
+            }
+            HelperIntent::Unknown(_) => self.execute_helper_unknown(cmd),
         }
-        if lower == "/help" {
-            self.push_helper_line(
-                HelperLogKind::Ok,
-                "[OK] /status · /tickets · /biome [name] · /buddy [name] · celebrate · coffee_sip · /clear",
-            );
-            return;
+    }
+
+    fn open_right_panel_tab(&mut self, tab: RightPanelTab) {
+        let was_open = self.right_panel.is_open;
+        self.right_panel.is_open = true;
+        self.right_panel.set_tab(tab);
+        if !was_open {
+            let _ = self.sync_terminal_grid_for_current_viewport();
         }
-        if lower == "/status" {
-            if self.live_workspace {
-                let (line, bubble) = {
-                    let snap = self.monitor_wire.snapshot();
-                    let total_daemons = snap.daemons.len();
-                    let online_names: Vec<&str> = snap
-                        .daemons
-                        .iter()
-                        .filter(|d| d.online)
-                        .map(|d| d.name.as_str())
-                        .collect();
-                    let online_cnt = online_names.len();
-                    let online_summary = if online_names.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        online_names.join(", ")
-                    };
-                    let tele = self.terminal.telemetry();
-                    let sess_names: Vec<&str> = self
-                        .left_rail
-                        .sessions()
-                        .iter()
-                        .map(|s| s.name.as_str())
-                        .collect();
-                    let line = format!(
-                        "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({})",
-                        tele.cpu_pct,
-                        tele.ram_pct,
-                        tele.ssd_pct,
-                        sess_names.len(),
-                        sess_names.join(", ")
-                    );
-                    let bubble = if online_cnt == 0 {
-                        "running standalone!".to_owned()
-                    } else {
-                        format!("{online_cnt}/{total_daemons} daemons online!")
-                    };
-                    (line, bubble)
+    }
+
+    fn execute_helper_status(&mut self) {
+        let mode = self.effective_display_mode().as_str();
+        let active_theme = self.palette_id().to_owned();
+        let enabled_auth = self
+            .top_bar
+            .auth_providers
+            .iter()
+            .filter(|p| p.enabled)
+            .count();
+        if self.live_workspace {
+            let (line, bubble) = {
+                let snap = self.monitor_wire.snapshot();
+                let total_daemons = snap.daemons.len();
+                let online_names: Vec<&str> = snap
+                    .daemons
+                    .iter()
+                    .filter(|d| d.online)
+                    .map(|d| d.name.as_str())
+                    .collect();
+                let online_cnt = online_names.len();
+                let online_summary = if online_names.is_empty() {
+                    "none".to_owned()
+                } else {
+                    online_names.join(", ")
                 };
-                self.push_helper_line(HelperLogKind::Ok, line);
-                self.helper_bubble_text = bubble;
-                return;
-            }
-            let enabled_auth = self
-                .top_bar
-                .auth_providers
-                .iter()
-                .filter(|p| p.enabled)
-                .count();
-            let degraded = self
-                .left_rail
-                .sessions()
-                .iter()
-                .filter(|s| s.is_disconnected())
-                .count();
-            self.push_helper_line(
-                HelperLogKind::Ok,
-                format!(
-                    "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded"
-                ),
-            );
-            self.helper_bubble_text = "all green!".to_owned();
-            return;
-        }
-        if lower == "/tickets" {
-            self.right_panel.is_open = true;
-            self.right_panel.set_tab(RightPanelTab::Tickets);
-            self.push_helper_line(
-                HelperLogKind::Ok,
-                format!(
-                    "[OK] opened Right Panel -> Tickets ({} active)",
-                    self.right_panel.tickets.len()
-                ),
-            );
-            self.helper_bubble_text = "tickets ready!".to_owned();
-            return;
-        }
-        if lower == "celebrate" || lower == "/celebrate" {
-            self.trigger_named_buddy_anim("celebrate", now_ms);
-            self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> celebrate");
-            return;
-        }
-        if lower == "coffee_sip" || lower == "/coffee_sip" {
-            self.trigger_named_buddy_anim("coffee_sip", now_ms);
-            self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
-            return;
-        }
-        if lower == "/biome" || lower.starts_with("/biome ") {
-            let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
-            let chosen = if arg.is_empty() {
-                self.step_palette(1)
-            } else if let Some(found) = self
-                .palette_registry
-                .fun_biomes()
-                .into_iter()
-                .find(|b| b.id == arg || b.id.contains(&arg))
-                .map(|b| b.id.clone())
-            {
-                let _ = self.select_fun_biome(&found);
-                found
-            } else {
-                self.push_helper_line(
-                    HelperLogKind::Sys,
-                    format!("unknown biome '{arg}' (no matching Fun biome pack loaded)"),
+                let tele = self.terminal.telemetry();
+                let sess_names: Vec<&str> = self
+                    .left_rail
+                    .sessions()
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let line = format!(
+                    "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({}) | mode {mode} ({active_theme}) | {enabled_auth} auth",
+                    tele.cpu_pct,
+                    tele.ram_pct,
+                    tele.ssd_pct,
+                    sess_names.len(),
+                    sess_names.join(", ")
                 );
-                return;
+                let bubble = if online_cnt == 0 {
+                    "running standalone!".to_owned()
+                } else {
+                    format!("{online_cnt}/{total_daemons} daemons online!")
+                };
+                (line, bubble)
             };
-            self.record_palette_or_biome_in_settings(now_ms);
-            self.helper_bubble_text = format!("ooh, {chosen}!");
-            self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
+            self.push_helper_line(HelperLogKind::Ok, line);
+            self.helper_bubble_text = bubble;
             return;
         }
-        if lower == "/buddy" || lower.starts_with("/buddy ") {
-            let arg = cmd.get(6..).unwrap_or("").trim().to_ascii_lowercase();
-            if arg.is_empty() {
-                self.left_rail.habitat_click_buddy();
-            } else if let Some(spec) = self.buddy_catalog.all_entries().into_iter().find(|s| {
-                s.id == arg || s.id.contains(&arg) || s.title.to_ascii_lowercase().contains(&arg)
-            }) {
-                self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
-                self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
-            } else {
+        let degraded = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| s.is_disconnected())
+            .count();
+        let sess_count = self.left_rail.sessions().len();
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!(
+                "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded | mode {mode} ({active_theme}) | {sess_count} sessions"
+            ),
+        );
+        self.helper_bubble_text = "all green!".to_owned();
+    }
+
+    fn execute_helper_tickets(&mut self) {
+        self.open_right_panel_tab(RightPanelTab::Tickets);
+        let total = self.right_panel.tickets.len();
+        let mut open_cnt = 0usize;
+        let mut in_progress_cnt = 0usize;
+        let mut done_cnt = 0usize;
+        for t in &self.right_panel.tickets {
+            match t.status.trim().to_ascii_lowercase().as_str() {
+                "in_progress" | "in-progress" | "active" => in_progress_cnt += 1,
+                "done" | "closed" | "completed" => done_cnt += 1,
+                _ => open_cnt += 1,
+            }
+        }
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!(
+                "[OK] opened Right Panel -> Tickets ({total} total: {open_cnt} open, {in_progress_cnt} in_progress, {done_cnt} done)"
+            ),
+        );
+        self.helper_bubble_text = "tickets ready!".to_owned();
+    }
+
+    fn execute_helper_new_session(&mut self, name: Option<String>, now_ms: u64) {
+        let id = self.spawn_quick_session(now_ms);
+        let display_name = if let Some(custom_name) = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            if self.left_rail.start_rename_session(&id) {
+                self.left_rail.set_inline_rename_draft(&custom_name);
+                let _ = self.left_rail.commit_inline_rename();
+            }
+            for action in self.pending_pty_actions.iter_mut().rev() {
+                if let PtyShellAction::CreateSession {
+                    session_id, title, ..
+                } = action
+                {
+                    if *session_id == id {
+                        *title = custom_name.clone();
+                        break;
+                    }
+                }
+            }
+            self.sync_terminal_session();
+            custom_name
+        } else {
+            id.clone()
+        };
+        self.helper_bubble_text = format!("opened {display_name}!");
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!("[OK] created session -> {display_name}"),
+        );
+    }
+
+    fn execute_helper_mode(&mut self, arg: Option<&str>, now_ms: u64) {
+        let target = match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    DisplayMode::Boring
+                } else if self.buddy_installed {
+                    DisplayMode::Fun
+                } else {
+                    self.helper_bubble_text = "boring mode!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        "[?] Mode is boring (Fun mode requires owo-buddy installed)",
+                    );
+                    return;
+                }
+            }
+            Some("boring" | "clean" | "studio" | "corporate") => DisplayMode::Boring,
+            Some("fun" | "pixel" | "biome" | "buddy") => {
+                if !self.buddy_installed {
+                    self.helper_bubble_text = "boring mode!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        "[?] Fun mode requires owo-buddy installed (staying in boring mode)",
+                    );
+                    return;
+                }
+                DisplayMode::Fun
+            }
+            Some(other) => {
+                self.helper_bubble_text = "fun or boring?".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Sys,
-                    format!("unknown buddy '{arg}' (no matching buddy pack loaded)"),
+                    format!("[?] Unknown mode '{other}' — use /mode fun or /mode boring"),
                 );
                 return;
             }
-            let active = self.left_rail.habitat().helper_buddy_id().to_owned();
-            self.helper_bubble_text = format!("hi, i'm {active}!");
-            self.push_helper_line(HelperLogKind::Ok, format!("[OK] helper buddy -> {active}"));
-            return;
+        };
+        let effective = self.set_display_mode_recorded(target, now_ms);
+        let active_id = self.palette_id().to_owned();
+        self.helper_bubble_text = format!("{} mode!", effective.as_str());
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!("[OK] mode -> {} ({active_id})", effective.as_str()),
+        );
+    }
+
+    fn execute_helper_palette(&mut self, arg: Option<&str>, now_ms: u64) {
+        let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                if self.effective_display_mode() != DisplayMode::Boring {
+                    let _ = self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
+                }
+                self.step_palette(1)
+            }
+            Some(query) => {
+                if let Some(found) = self.resolve_boring_palette_id(query) {
+                    if self.effective_display_mode() != DisplayMode::Boring {
+                        let _ = self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
+                    }
+                    let _ = self.select_boring_palette(&found);
+                    found
+                } else {
+                    let loaded = self
+                        .palette_registry
+                        .boring_palettes()
+                        .into_iter()
+                        .map(|p| p.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.helper_bubble_text = "no such palette!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        format!("[?] Unknown palette '{query}' (available: {loaded})"),
+                    );
+                    return;
+                }
+            }
+        };
+        self.record_palette_or_biome_in_settings(now_ms);
+        self.helper_bubble_text = format!("palette: {chosen}!");
+        self.push_helper_line(HelperLogKind::Ok, format!("[OK] palette -> {chosen}"));
+    }
+
+    fn execute_helper_biome(&mut self, arg: Option<&str>, now_ms: u64) {
+        let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                let id = self.step_palette(1);
+                self.record_palette_or_biome_in_settings(now_ms);
+                let label = if self.effective_display_mode() == DisplayMode::Fun {
+                    "biome"
+                } else {
+                    "palette"
+                };
+                self.helper_bubble_text = format!("ooh, {id}!");
+                self.push_helper_line(HelperLogKind::Ok, format!("[OK] {label} -> {id}"));
+                return;
+            }
+            Some(query) => {
+                if !self.buddy_installed {
+                    self.helper_bubble_text = "boring mode!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        format!(
+                            "[?] Fun biome '{query}' requires owo-buddy installed (staying in boring mode)"
+                        ),
+                    );
+                    return;
+                }
+                if let Some(found) = self.resolve_fun_biome_id(query) {
+                    if self.effective_display_mode() != DisplayMode::Fun {
+                        let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
+                    }
+                    let _ = self.select_fun_biome(&found);
+                    found
+                } else {
+                    let loaded_biomes: Vec<&str> = self
+                        .palette_registry
+                        .fun_biomes()
+                        .into_iter()
+                        .map(|b| b.id.as_str())
+                        .collect();
+                    let detail = if loaded_biomes.is_empty() {
+                        "no Fun biome packs loaded".to_owned()
+                    } else {
+                        format!("loaded: {}", loaded_biomes.join(", "))
+                    };
+                    self.helper_bubble_text = "no such biome!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        format!("[?] Unknown biome '{query}' ({detail})"),
+                    );
+                    return;
+                }
+            }
+        };
+        self.record_palette_or_biome_in_settings(now_ms);
+        self.helper_bubble_text = format!("ooh, {chosen}!");
+        self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
+    }
+
+    fn execute_helper_buddy(&mut self, arg: Option<&str>, now_ms: u64) {
+        let query = arg.map(str::trim).filter(|s| !s.is_empty());
+        match query {
+            None => {
+                self.left_rail.habitat_click_buddy();
+            }
+            Some("picker" | "customize" | "customizer" | "open") => {
+                if !self.buddy_installed {
+                    self.helper_bubble_text = "boring mode!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        "[?] Buddy Picker requires owo-buddy installed",
+                    );
+                    return;
+                }
+                if self.effective_display_mode() != DisplayMode::Fun {
+                    let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
+                }
+                self.close_all_overlays();
+                self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
+                self.buddy_picker_tab = BuddyPickerTab::Buddy;
+                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                self.push_helper_line(HelperLogKind::Ok, "[OK] opened Buddy Picker");
+                return;
+            }
+            Some(name) => {
+                let norm = name.to_ascii_lowercase();
+                if let Some(spec) = self.buddy_catalog.all_entries().into_iter().find(|s| {
+                    s.id == norm
+                        || s.id.contains(&norm)
+                        || s.title.to_ascii_lowercase().contains(&norm)
+                }) {
+                    self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
+                    self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
+                } else {
+                    let loaded: Vec<String> = self
+                        .buddy_catalog
+                        .all_entries()
+                        .into_iter()
+                        .map(|s| s.id)
+                        .collect();
+                    let detail = if loaded.is_empty() {
+                        "no buddy packs loaded".to_owned()
+                    } else {
+                        format!("loaded: {}", loaded.join(", "))
+                    };
+                    self.helper_bubble_text = "no such buddy!".to_owned();
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        format!("[?] Unknown buddy '{name}' ({detail})"),
+                    );
+                    return;
+                }
+            }
         }
-        self.helper_bubble_text = "on it!".to_owned();
-        self.push_helper_line(HelperLogKind::Ok, format!("[OK] Helper queued: {cmd}"));
+        let active = self.left_rail.habitat().helper_buddy_id().to_owned();
+        self.helper_bubble_text = format!("hi, i'm {active}!");
+        self.push_helper_line(HelperLogKind::Ok, format!("[OK] helper buddy -> {active}"));
+    }
+
+    fn execute_helper_unknown(&mut self, cmd: &str) {
+        self.helper_bubble_text = "try /help!".to_owned();
+        self.push_helper_line(
+            HelperLogKind::Sys,
+            format!(
+                "[?] Unknown command '{cmd}' — try /biome space, /status, /tickets, /mode boring, /help"
+            ),
+        );
+    }
+
+    fn resolve_fun_biome_id(&self, raw_query: &str) -> Option<String> {
+        let norm_space = raw_query.trim().to_ascii_lowercase();
+        if norm_space.is_empty() {
+            return None;
+        }
+        let norm_slug = norm_space
+            .split(|c: char| c.is_ascii_whitespace() || c == '_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let biomes = self.palette_registry.fun_biomes();
+        if biomes.is_empty() {
+            return None;
+        }
+        if let Some(exact) = biomes.iter().find(|b| {
+            b.id == norm_slug
+                || b.short_label.eq_ignore_ascii_case(&norm_space)
+                || b.label.eq_ignore_ascii_case(&norm_space)
+        }) {
+            return Some(exact.id.clone());
+        }
+        for alias in biome_alias_candidates(&norm_slug) {
+            if let Some(found) = biomes.iter().find(|b| {
+                b.id == *alias
+                    || b.id.contains(alias)
+                    || b.short_label.to_ascii_lowercase().contains(alias)
+                    || b.label.to_ascii_lowercase().contains(alias)
+            }) {
+                return Some(found.id.clone());
+            }
+        }
+        let query_words: Vec<&str> = norm_space.split_whitespace().collect();
+        biomes
+            .iter()
+            .find(|b| {
+                let label_low = b.label.to_ascii_lowercase();
+                let short_low = b.short_label.to_ascii_lowercase();
+                b.id.contains(&norm_slug)
+                    || short_low.contains(&norm_space)
+                    || label_low.contains(&norm_space)
+                    || (!query_words.is_empty()
+                        && query_words
+                            .iter()
+                            .all(|w| b.id.contains(w) || label_low.contains(w)))
+            })
+            .map(|b| b.id.clone())
+    }
+
+    fn resolve_boring_palette_id(&self, raw_query: &str) -> Option<String> {
+        let norm_space = raw_query.trim().to_ascii_lowercase();
+        if norm_space.is_empty() {
+            return None;
+        }
+        let norm_slug = norm_space
+            .split(|c: char| c.is_ascii_whitespace() || c == '_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let palettes = self.palette_registry.boring_palettes();
+        if let Some(exact) = palettes.iter().find(|p| {
+            p.id == norm_slug
+                || p.short_label.eq_ignore_ascii_case(&norm_space)
+                || p.label.eq_ignore_ascii_case(&norm_space)
+        }) {
+            return Some(exact.id.clone());
+        }
+        for alias in palette_alias_candidates(&norm_slug) {
+            if let Some(found) = palettes
+                .iter()
+                .find(|p| p.id == *alias || p.id.contains(alias))
+            {
+                return Some(found.id.clone());
+            }
+        }
+        palettes
+            .iter()
+            .find(|p| {
+                p.id.contains(&norm_slug)
+                    || p.short_label.to_ascii_lowercase().contains(&norm_space)
+                    || p.label.to_ascii_lowercase().contains(&norm_space)
+            })
+            .map(|p| p.id.clone())
     }
 
     fn command_palette_items(&self) -> Vec<CommandPaletteItem> {
@@ -10396,5 +10749,326 @@ fn apply_shared_editor_plain_arrow(
             let _ = editor.move_down(max_cols, has_shift);
             format!("key_tap:down->{target}")
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HelperIntent {
+    Clear,
+    Help,
+    Status,
+    Tickets,
+    Artifacts,
+    Speak,
+    Settings,
+    Refresh,
+    NewSession(Option<String>),
+    Mode(Option<String>),
+    Palette(Option<String>),
+    Biome(Option<String>),
+    Buddy(Option<String>),
+    Animate(&'static str),
+    SlashShorthand(String),
+    Unknown(String),
+}
+
+fn parse_helper_intent(raw: &str) -> HelperIntent {
+    let cmd = raw.trim();
+    if cmd.is_empty() {
+        return HelperIntent::Unknown(String::new());
+    }
+    if let Some(after_slash) = cmd.strip_prefix('/') {
+        let mut split = after_slash.splitn(2, char::is_whitespace);
+        let head = split.next().unwrap_or("").trim().to_ascii_lowercase();
+        let rest = split.next().unwrap_or("").trim();
+        let opt_arg = || (!rest.is_empty()).then(|| rest.to_ascii_lowercase());
+        return match head.as_str() {
+            "clear" => HelperIntent::Clear,
+            "help" => HelperIntent::Help,
+            "status" => HelperIntent::Status,
+            "tickets" | "ticket" => HelperIntent::Tickets,
+            "artifacts" | "artifact" | "files" | "file" => HelperIntent::Artifacts,
+            "speak" | "voice" | "dictation" => HelperIntent::Speak,
+            "settings" | "setting" | "prefs" | "config" => HelperIntent::Settings,
+            "refresh" | "reload" => HelperIntent::Refresh,
+            "new" | "session" => {
+                HelperIntent::NewSession((!rest.is_empty()).then(|| rest.to_owned()))
+            }
+            "mode" => HelperIntent::Mode(opt_arg()),
+            "palette" | "theme" => HelperIntent::Palette(opt_arg()),
+            "biome" => HelperIntent::Biome(opt_arg()),
+            "buddy" => HelperIntent::Buddy(opt_arg()),
+            "celebrate" => HelperIntent::Animate("celebrate"),
+            "coffee_sip" | "coffee" | "sip" => HelperIntent::Animate("coffee_sip"),
+            slug if !slug.is_empty() && rest.is_empty() => {
+                HelperIntent::SlashShorthand(slug.to_owned())
+            }
+            _ => HelperIntent::Unknown(cmd.to_owned()),
+        };
+    }
+
+    let cleaned = cmd.trim_end_matches(['?', '!', '.']);
+    let words: Vec<String> = cleaned
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | ','))
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let joined = word_refs.join(" ");
+
+    match joined.as_str() {
+        "celebrate" | "party" | "confetti" => return HelperIntent::Animate("celebrate"),
+        "coffee_sip" | "coffee" | "sip coffee" | "drink coffee" => {
+            return HelperIntent::Animate("coffee_sip")
+        }
+        "help" | "commands" | "list commands" | "show commands" | "what can you do" => {
+            return HelperIntent::Help
+        }
+        "clear" | "clear log" | "clear chat" | "clear history" | "clear helper" => {
+            return HelperIntent::Clear
+        }
+        "status" | "show status" | "check status" | "system status" | "daemon status"
+        | "health" => return HelperIntent::Status,
+        "refresh" | "reload" | "live refresh" | "refresh workspace" | "sync workspace" => {
+            return HelperIntent::Refresh
+        }
+        "tickets" | "show tickets" | "open tickets" | "view tickets" | "list tickets"
+        | "my tickets" => return HelperIntent::Tickets,
+        "artifacts" | "files" | "show artifacts" | "open artifacts" | "view artifacts"
+        | "show files" | "open files" => return HelperIntent::Artifacts,
+        "speak" | "show speak" | "open speak" | "open voice" | "transcripts"
+        | "show transcripts" => return HelperIntent::Speak,
+        "settings" | "open settings" | "show settings" | "preferences" | "open preferences"
+        | "config" => return HelperIntent::Settings,
+        _ => {}
+    }
+
+    // Avoid hijacking conversational questions ("what is a biome?") as state mutations.
+    if matches!(
+        word_refs.first().copied(),
+        Some("what" | "why" | "how" | "where" | "when" | "who")
+    ) {
+        return HelperIntent::Unknown(cmd.to_owned());
+    }
+
+    if let Some(session_intent) = parse_new_session_nl(cleaned, &word_refs) {
+        return session_intent;
+    }
+
+    if word_refs.contains(&"mode") {
+        if word_refs
+            .iter()
+            .any(|w| matches!(*w, "boring" | "clean" | "corporate"))
+        {
+            return HelperIntent::Mode(Some("boring".to_owned()));
+        }
+        if word_refs.iter().any(|w| matches!(*w, "fun" | "pixel")) {
+            return HelperIntent::Mode(Some("fun".to_owned()));
+        }
+        if word_refs
+            .iter()
+            .any(|w| matches!(*w, "toggle" | "switch" | "next"))
+        {
+            return HelperIntent::Mode(None);
+        }
+    }
+
+    if word_refs.contains(&"biome") {
+        let target = extract_nl_target(&word_refs, "biome");
+        return HelperIntent::Biome(target);
+    }
+
+    if word_refs.contains(&"palette") || word_refs.contains(&"theme") {
+        let noun = if word_refs.contains(&"palette") {
+            "palette"
+        } else {
+            "theme"
+        };
+        let target = extract_nl_target(&word_refs, noun);
+        return HelperIntent::Palette(target);
+    }
+
+    if word_refs.contains(&"buddy") {
+        if word_refs
+            .iter()
+            .any(|w| matches!(*w, "picker" | "customize" | "customizer" | "pick"))
+        {
+            return HelperIntent::Buddy(Some("picker".to_owned()));
+        }
+        let target = extract_nl_target(&word_refs, "buddy");
+        return HelperIntent::Buddy(target);
+    }
+
+    HelperIntent::Unknown(cmd.to_owned())
+}
+
+fn parse_new_session_nl(original: &str, words: &[&str]) -> Option<HelperIntent> {
+    let first = *words.first()?;
+    if !matches!(first, "new" | "create" | "open" | "start" | "spawn") {
+        return None;
+    }
+    let session_pos = words.iter().position(|w| *w == "session")?;
+    let prefix_ok = words[1..session_pos]
+        .iter()
+        .all(|w| matches!(*w, "a" | "an" | "new" | "shell" | "agent"));
+    if !prefix_ok {
+        return None;
+    }
+    let orig_tokens: Vec<&str> = original.split_whitespace().collect();
+    let mut name_start = session_pos.saturating_add(1);
+    if words
+        .get(name_start)
+        .is_some_and(|w| matches!(*w, "named" | "called"))
+    {
+        name_start = name_start.saturating_add(1);
+    }
+    let name = orig_tokens
+        .get(name_start..)
+        .map(|slice| slice.join(" "))
+        .filter(|s| !s.is_empty());
+    Some(HelperIntent::NewSession(name))
+}
+
+fn extract_nl_target(words: &[&str], noun: &str) -> Option<String> {
+    let target: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| {
+            *w != noun
+                && !matches!(
+                    *w,
+                    "change"
+                        | "switch"
+                        | "set"
+                        | "use"
+                        | "go"
+                        | "move"
+                        | "load"
+                        | "select"
+                        | "make"
+                        | "turn"
+                        | "open"
+                        | "show"
+                        | "next"
+                        | "cycle"
+                        | "the"
+                        | "my"
+                        | "helper"
+                        | "pet"
+                        | "to"
+                        | "into"
+                        | "a"
+                        | "an"
+                        | "please"
+                )
+        })
+        .collect();
+    (!target.is_empty()).then(|| target.join(" "))
+}
+
+fn biome_alias_candidates(slug: &str) -> &'static [&'static str] {
+    match slug {
+        "space" | "cosmos" | "stars" | "pcb" | "scifi" | "sci-fi" => &["space"],
+        "temple" | "ancient" | "ruins" | "moss" | "torch" => &["ancient-temple", "temple"],
+        "forest" | "enchanted" | "woods" | "shroom" | "mushroom" | "grove" => {
+            &["enchanted-forest", "forest"]
+        }
+        "ocean" | "sea" | "water" | "underwater" | "aqua" | "kelp" | "deep" => {
+            &["deep-ocean", "ocean"]
+        }
+        "cyber" | "arcade" | "neon" | "crt" | "synth" => &["cyber-arcade", "cyber", "arcade"],
+        "studio" | "cozy" | "pegboard" | "warm" => &["cozy-studio", "studio", "cozy"],
+        "sakura" | "shrine" | "cherry" | "blossom" | "lantern" => {
+            &["sakura-shrine", "sakura", "shrine"]
+        }
+        "christmas" | "xmas" | "snow" | "pine" | "holiday" => &["christmas", "xmas"],
+        "halloween" | "spooky" | "pumpkin" | "bats" => &["halloween", "spooky"],
+        "july" | "fourth" | "4th" | "july4" | "fireworks" => &["fourth-of-july", "july"],
+        "desert" | "dunes" | "sand" | "oasis" => &["desert", "dunes"],
+        "tundra" | "arctic" | "ice" | "glacier" | "frost" => &["tundra", "arctic", "ice"],
+        "volcano" | "lava" | "magma" | "ember" | "caldera" => &["volcano", "lava"],
+        "meadow" | "plains" | "grass" | "field" | "pasture" => &["meadow", "plains"],
+        "library" | "books" | "study" | "archive" => &["library", "study"],
+        _ => &[],
+    }
+}
+
+fn is_known_biome_shorthand(slug: &str) -> bool {
+    !biome_alias_candidates(slug).is_empty()
+}
+
+fn palette_alias_candidates(slug: &str) -> &'static [&'static str] {
+    match slug {
+        "slate" | "dark" | "default" => &["slate-dark"],
+        "graphite" | "mono" | "neutral" | "gray" | "grey" => &["graphite"],
+        "paper" | "light" | "white" => &["paper-light"],
+        "nord" | "arctic" => &["nord-clean"],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod helper_intent_tests {
+    use super::*;
+
+    #[test]
+    fn parses_slash_and_nl_intents_deterministically() {
+        assert_eq!(
+            parse_helper_intent("change biome to space"),
+            HelperIntent::Biome(Some("space".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("Switch to ocean biome!"),
+            HelperIntent::Biome(Some("ocean".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("/space"),
+            HelperIntent::SlashShorthand("space".into())
+        );
+        assert_eq!(
+            parse_helper_intent("/biome ancient temple"),
+            HelperIntent::Biome(Some("ancient temple".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("set mode to boring"),
+            HelperIntent::Mode(Some("boring".into()))
+        );
+        assert_eq!(parse_helper_intent("show tickets"), HelperIntent::Tickets);
+        assert_eq!(
+            parse_helper_intent("open artifacts"),
+            HelperIntent::Artifacts
+        );
+        assert_eq!(parse_helper_intent("open settings"), HelperIntent::Settings);
+        assert_eq!(
+            parse_helper_intent("change buddy to neko"),
+            HelperIntent::Buddy(Some("neko".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("open buddy picker"),
+            HelperIntent::Buddy(Some("picker".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("new session Build Check"),
+            HelperIntent::NewSession(Some("Build Check".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("/new release-v2"),
+            HelperIntent::NewSession(Some("release-v2".into()))
+        );
+        assert_eq!(parse_helper_intent("refresh"), HelperIntent::Refresh);
+        assert_eq!(parse_helper_intent("status"), HelperIntent::Status);
+        assert_eq!(parse_helper_intent("help"), HelperIntent::Help);
+        assert_eq!(
+            parse_helper_intent("biome: space"),
+            HelperIntent::Biome(Some("space".into()))
+        );
+        assert_eq!(
+            parse_helper_intent("what is a biome?"),
+            HelperIntent::Unknown("what is a biome?".into())
+        );
+        assert_eq!(
+            parse_helper_intent("nonsense query"),
+            HelperIntent::Unknown("nonsense query".into())
+        );
     }
 }

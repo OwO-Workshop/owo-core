@@ -5070,3 +5070,264 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
         .any(|l| l.text.contains("flash led\nnw '/tmp/key map.json'")));
     Ok(())
 }
+
+#[test]
+fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() -> TestResult {
+    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let clock = ManualClock::new(10_000);
+
+    // Register runtime Fun biome descriptors so this test proves biome switching under BOTH
+    // `--no-default-features` (runtime packs only) and `--all-features`.
+    let base_tokens = shell.resolved_theme().tokens;
+    for (id, short_label, label) in [
+        ("ancient-temple", "Temple", "Ancient Temple"),
+        ("space", "Space", "Space"),
+        ("deep-ocean", "Ocean", "Deep Ocean"),
+        ("enchanted-forest", "Forest", "Enchanted Forest"),
+        ("desert-dunes", "Desert", "Desert Dunes"),
+    ] {
+        shell
+            .palette_registry_mut()
+            .register_descriptor(PaletteDescriptor {
+                id: id.into(),
+                short_label: short_label.into(),
+                label: label.into(),
+                tag: "RUNTIME PACK".into(),
+                kind: PaletteKind::Fun,
+                tokens: base_tokens,
+            });
+    }
+
+    // Open Helper modal via Cmd+Shift+K.
+    let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert!(opened.helper_modal_open);
+
+    let submit_helper =
+        |shell: &mut BoringShell,
+         text: &str,
+         clock: &ManualClock|
+         -> Result<owo_mux::shell::ShellInjectOutcome, Box<dyn std::error::Error>> {
+            let outcome = shell.inject_batch(
+                &batch(vec![
+                    InjectEvent::Text {
+                        text: text.to_owned(),
+                    },
+                    key_tap("Enter", &[], 1),
+                ]),
+                clock,
+            )?;
+            Ok(outcome)
+        };
+
+    // 1. Fail-closed Option A: with buddy uninstalled, Fun biome/mode intents stay in Boring mode
+    //    and report truthfully (never `Helper queued`).
+    shell.set_buddy_installed(false);
+    let _ = submit_helper(&mut shell, "change biome to space", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    let _ = submit_helper(&mut shell, "/mode fun", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+
+    // 2. Enable buddy_installed (still starting in Boring mode): NL `change biome to space`
+    //    switches into Fun mode AND selects `space`.
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Boring);
+    let _ = submit_helper(&mut shell, "change biome to space", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    assert_eq!(shell.fun_biome_id(), "space");
+    assert_eq!(shell.palette_id(), "space");
+    assert_eq!(
+        shell
+            .settings()
+            .entries()
+            .iter()
+            .find(|e| e.key == "display.biome")
+            .and_then(|e| e.current_value.as_str()),
+        Some("space")
+    );
+
+    // 3. `/biome ocean`, direct shorthand `/space`, `/temple`, `/desert`, and NL `switch to forest biome`.
+    let _ = submit_helper(&mut shell, "/biome ocean", &clock)?;
+    assert_eq!(shell.fun_biome_id(), "deep-ocean");
+    let _ = submit_helper(&mut shell, "/space", &clock)?;
+    assert_eq!(shell.fun_biome_id(), "space");
+    let _ = submit_helper(&mut shell, "/temple", &clock)?;
+    assert_eq!(shell.fun_biome_id(), "ancient-temple");
+    let _ = submit_helper(&mut shell, "/desert", &clock)?;
+    assert_eq!(shell.fun_biome_id(), "desert-dunes");
+    let _ = submit_helper(&mut shell, "switch to forest biome", &clock)?;
+    assert_eq!(shell.fun_biome_id(), "enchanted-forest");
+
+    // 4. `/mode boring`, `/palette nord`, NL `set mode to fun`, NL `set mode to boring`.
+    let _ = submit_helper(&mut shell, "/mode boring", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    let _ = submit_helper(&mut shell, "/palette nord", &clock)?;
+    assert_eq!(shell.boring_palette_id(), "nord-clean");
+    let _ = submit_helper(&mut shell, "set mode to fun", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    let _ = submit_helper(&mut shell, "set mode to boring", &clock)?;
+    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+
+    // 5. `/status`, `/tickets`, `/artifacts`, `/speak`, `/help`, `/new <name>`, `/refresh`, `/settings`.
+    let _ = submit_helper(&mut shell, "/status", &clock)?;
+    assert!(shell
+        .helper_lines()
+        .iter()
+        .any(|l| l.text.contains("mode boring") && l.text.contains("nord-clean")));
+
+    shell.right_panel_mut().is_open = false;
+    let _ = submit_helper(&mut shell, "/tickets", &clock)?;
+    assert!(shell.right_panel().is_open);
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
+    assert!(shell
+        .helper_lines()
+        .iter()
+        .any(|l| l.text.contains("Tickets") && l.text.contains("in_progress")));
+
+    let _ = submit_helper(&mut shell, "/artifacts", &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
+
+    let _ = submit_helper(&mut shell, "/speak", &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+
+    let _ = submit_helper(&mut shell, "show tickets", &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
+
+    let _ = submit_helper(&mut shell, "open artifacts", &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
+
+    let sessions_before = shell.left_rail().sessions().len();
+    let _ = submit_helper(&mut shell, "/new helper-demo", &clock)?;
+    assert_eq!(shell.left_rail().sessions().len(), sessions_before + 1);
+    assert_eq!(
+        shell.left_rail().active_session().map(|s| s.name.as_str()),
+        Some("helper-demo")
+    );
+
+    let _ = submit_helper(&mut shell, "new session release-check", &clock)?;
+    assert_eq!(shell.left_rail().sessions().len(), sessions_before + 2);
+    assert_eq!(
+        shell.left_rail().active_session().map(|s| s.name.as_str()),
+        Some("release-check")
+    );
+
+    assert!(!shell.has_pending_refresh());
+    let _ = submit_helper(&mut shell, "/refresh", &clock)?;
+    assert!(shell.has_pending_refresh());
+    assert!(shell.take_refresh_request().is_some());
+
+    let _ = submit_helper(&mut shell, "/help", &clock)?;
+    assert!(shell
+        .helper_lines()
+        .iter()
+        .any(|l| l.text.contains("/biome") && l.text.contains("/mode")));
+
+    let settings_res = submit_helper(&mut shell, "open settings", &clock)?;
+    assert!(settings_res.settings_open);
+    assert!(shell.settings().is_open);
+
+    // Re-open Helper modal for unknown-command & `/clear` checks.
+    let reopened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert!(reopened.helper_modal_open);
+
+    // 6. Unknown input produces truthful fallback and ZERO `Helper queued` lies.
+    let _ = submit_helper(&mut shell, "frobnicate quantum flux", &clock)?;
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Unknown command")),
+        "unknown Helper input must produce a truthful unknown-command response"
+    );
+    let _ = submit_helper(&mut shell, "/doesnotexist", &clock)?;
+    assert!(
+        !shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Helper queued")),
+        "Helper must NEVER emit stub 'Helper queued' text"
+    );
+
+    // 7. `/clear` clears the transcript cleanly.
+    let _ = submit_helper(&mut shell, "/clear", &clock)?;
+    assert_eq!(shell.helper_lines().len(), 1);
+    assert!(shell.helper_lines()[0].text.contains("cleared"));
+
+    Ok(())
+}
+
+#[cfg(feature = "embedded-fun-assets")]
+#[test]
+fn ticket_188_helper_embedded_biomes_buddy_and_quick_chips() -> TestResult {
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let clock = ManualClock::new(20_000);
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+
+    // Open Helper modal via Cmd+Shift+K.
+    let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
+    assert!(opened.helper_modal_open);
+
+    // Direct shorthand `/space`, `/biome ocean`, `/cyber`, and NL `change biome to temple`.
+    for (cmd, expected) in [
+        ("/space", "space"),
+        ("/biome ocean", "deep-ocean"),
+        ("/cyber", "cyber-arcade"),
+        ("change biome to temple", "ancient-temple"),
+        ("switch to ocean biome", "deep-ocean"),
+    ] {
+        let _ = shell.inject_batch(
+            &batch(vec![
+                InjectEvent::Text { text: cmd.into() },
+                key_tap("Enter", &[], 1),
+            ]),
+            &clock,
+        )?;
+        assert_eq!(
+            shell.fun_biome_id(),
+            expected,
+            "Helper command '{cmd}' should select biome '{expected}'"
+        );
+    }
+
+    // Buddy NL intent + quick-action chips (`/status`, `/tickets`, `/biome`, `/buddy`, `celebrate`, `coffee_sip`).
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "change buddy to neko".into(),
+            },
+            key_tap("Enter", &[], 1),
+            click_target("helper_chip_status"),
+            click_target("helper_chip_tickets"),
+            click_target("helper_chip_biome"),
+            click_target("helper_chip_buddy"),
+            click_target("helper_chip_celebrate"),
+            click_target("helper_chip_coffee_sip"),
+        ]),
+        &clock,
+    )?;
+
+    assert!(shell.right_panel().is_open);
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
+    assert!(
+        !shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Helper queued")),
+        "Quick-action chips and Helper commands must never emit 'Helper queued'"
+    );
+
+    // `/buddy picker` opens Buddy Picker cleanly.
+    let picker_res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text {
+                text: "/buddy picker".into(),
+            },
+            key_tap("Enter", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert!(picker_res.buddy_picker_open);
+    Ok(())
+}
