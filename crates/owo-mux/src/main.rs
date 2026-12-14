@@ -2428,6 +2428,84 @@ mod macos_window {
         }
     }
 
+    // Official OwO Workshop monochrome Slate-Dark app icon (100% Boring brand identity).
+    const APP_ICON_ICNS_BYTES: &[u8] = include_bytes!("../assets/AppIcon.icns");
+
+    fn load_embedded_app_icon() -> Result<OwnedObjc, RenderError> {
+        let data_cls = get_class(c"NSData")?;
+        let sel_data = get_sel(c"dataWithBytes:length:")?;
+        // SAFETY: `APP_ICON_ICNS_BYTES` is a valid byte slice for the duration of the call;
+        // `+[NSData dataWithBytes:length:]` copies the bytes into an autoreleased `NSData`.
+        let ns_data = unsafe {
+            msg_send!(
+                data_cls,
+                sel_data,
+                (APP_ICON_ICNS_BYTES.as_ptr().cast::<c_void>(), *const c_void),
+                (APP_ICON_ICNS_BYTES.len(), usize) => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| RenderError::CommandExecution("NSData init for AppIcon.icns nil".into()))?;
+
+        let image_cls = get_class(c"NSImage")?;
+        let sel_alloc = get_sel(c"alloc")?;
+        let sel_init_data = get_sel(c"initWithData:")?;
+        // SAFETY: `+[NSImage alloc]` returns a +1 uninitialized `NSImage*`.
+        let image_alloc = unsafe { msg_send!(image_cls, sel_alloc => Option<NonNull<c_void>>) }
+            .ok_or_else(|| RenderError::CommandExecution("NSImage alloc nil".into()))?;
+        // SAFETY: `-[NSImage initWithData:]` consumes `image_alloc` and returns +1 `NSImage*` or nil.
+        let image_ptr = unsafe {
+            msg_send!(
+                image_alloc,
+                sel_init_data,
+                (ns_data, NonNull<c_void>) => Option<NonNull<c_void>>
+            )
+        }
+        .ok_or_else(|| {
+            RenderError::CommandExecution("NSImage initWithData: for AppIcon.icns nil".into())
+        })?;
+        Ok(OwnedObjc::from_owned(image_ptr))
+    }
+
+    fn apply_app_icon(app: NonNull<c_void>) -> Result<(), RenderError> {
+        let icon = load_embedded_app_icon()?;
+        let sel_set_icon = get_sel(c"setApplicationIconImage:")?;
+        // SAFETY: `app` is the valid `NSApplication` singleton and `icon` is a valid `NSImage*`.
+        // AppKit retains the image internally; `OwnedObjc` releases our +1 reference on drop.
+        unsafe {
+            msg_send!(app, sel_set_icon, (icon.as_non_null(), NonNull<c_void>) => ());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn embedded_app_icon_rep_count() -> Result<usize, RenderError> {
+        let _pool = AutoreleasePool::push();
+        if !APP_ICON_ICNS_BYTES.starts_with(b"icns") {
+            return Err(RenderError::CommandExecution(
+                "embedded AppIcon.icns missing icns header".into(),
+            ));
+        }
+        let icon = load_embedded_app_icon()?;
+        let sel_is_valid = get_sel(c"isValid")?;
+        let sel_reps = get_sel(c"representations")?;
+        let sel_count = get_sel(c"count")?;
+        // SAFETY: `icon` is a valid `NSImage*`; `representations` returns an `NSArray*`.
+        let is_valid: i8 = unsafe { msg_send!(icon.as_non_null(), sel_is_valid => i8) };
+        if is_valid == 0 {
+            return Err(RenderError::CommandExecution(
+                "embedded AppIcon.icns decoded to invalid NSImage".into(),
+            ));
+        }
+        // SAFETY: `icon` is a valid `NSImage*`.
+        let reps = unsafe { msg_send!(icon.as_non_null(), sel_reps => Option<NonNull<c_void>>) }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("NSImage representations returned nil".into())
+            })?;
+        // SAFETY: `reps` is a valid `NSArray*`.
+        let count: usize = unsafe { msg_send!(reps, sel_count => usize) };
+        Ok(count)
+    }
+
     pub fn run_live_appkit_window(
         runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
         shutdown: Arc<AtomicBool>,
@@ -2444,6 +2522,9 @@ mod macos_window {
         unsafe {
             let _: i8 =
                 msg_send!(app, sel_policy, (NS_APPLICATION_ACTIVATION_POLICY_REGULAR, isize) => i8);
+        }
+        if let Err(err) = apply_app_icon(app) {
+            eprintln!("owo-mux app icon warning: {err}");
         }
 
         let target_cls = ensure_target_class()?;
@@ -3506,6 +3587,16 @@ mod tests {
             macos_window::view_class_registers_right_mouse_down().ok(),
             Some(true),
             "OwoMuxView must register rightMouseDown: selector"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn embedded_app_icon_decodes_as_valid_multi_rep_nsimage() {
+        let reps = macos_window::embedded_app_icon_rep_count();
+        assert!(
+            matches!(reps, Ok(n) if n >= 5),
+            "embedded AppIcon.icns must decode into a valid multi-size NSImage, got {reps:?}"
         );
     }
 }

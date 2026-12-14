@@ -117,6 +117,7 @@ plist_data = {
     "CFBundleDevelopmentRegion": "en",
     "CFBundleDisplayName": name,
     "CFBundleExecutable": exec_name,
+    "CFBundleIconFile": "AppIcon",
     "CFBundleIdentifier": bundle_id,
     "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleName": name,
@@ -158,6 +159,13 @@ if isinstance(doctor, dict):
 
 dest_manifest = resources_dir / "owo-component.json"
 dest_manifest.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
+
+# Bundle official OwO Workshop AppIcon.icns into Contents/Resources/AppIcon.icns.
+icon_src = root_dir / "crates" / "owo-mux" / "assets" / "AppIcon.icns"
+if not icon_src.is_file() or icon_src.is_symlink() or icon_src.stat().st_size == 0:
+    raise SystemExit(f"missing or empty app icon: {icon_src}")
+dest_icon = resources_dir / "AppIcon.icns"
+shutil.copy2(icon_src, dest_icon)
 
 # Bundle spec/fonts/* into Contents/Resources/fonts/ when present.
 copied_fonts = []
@@ -207,6 +215,7 @@ assert loaded["CFBundleName"] == name
 assert loaded["CFBundleDisplayName"] == name
 assert loaded["CFBundleIdentifier"] == bundle_id
 assert loaded["CFBundleExecutable"] == exec_name
+assert loaded["CFBundleIconFile"] == "AppIcon"
 assert loaded["CFBundleVersion"] == version
 assert loaded["CFBundleShortVersionString"] == version
 assert loaded["CFBundlePackageType"] == "APPL"
@@ -221,6 +230,12 @@ assert loaded_manifest["version"] == version
 assert loaded_manifest["executable_rel"] == bundle_exec_rel
 assert loaded_manifest["launch"]["bin_rel"] == bundle_exec_rel
 assert (app_dir / loaded_manifest["executable_rel"]).is_file()
+assert (
+    dest_icon.is_file()
+    and not dest_icon.is_symlink()
+    and dest_icon.stat().st_size > 0
+    and dest_icon.read_bytes()[:4] == b"icns"
+)
 
 for font_path in copied_fonts:
     assert font_path.is_file() and not font_path.is_symlink()

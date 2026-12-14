@@ -50,7 +50,7 @@ done
 echo "==> [8/8] ADR-0002 check: zero personal/machine paths in tracked files"
 # Build regex segments dynamically so this script itself never contains forbidden path literals.
 FORBIDDEN_REGEX="(/""Users/|/""Volumes/|/""opt/homebrew)"
-TRACKED_FILES="$(git ls-files -- ':!*.ttf' ':!*.png')"
+TRACKED_FILES="$(git ls-files -- ':!*.ttf' ':!*.png' ':!*.icns')"
 if [ -n "$TRACKED_FILES" ]; then
   if printf '%s\n' "$TRACKED_FILES" | xargs grep -nE "$FORBIDDEN_REGEX"; then
     echo "ERROR: ADR-0002 violation — personal or machine-specific path found in tracked files" >&2
