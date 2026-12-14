@@ -334,6 +334,7 @@ const CASES: &[Case] = &[
     ("hw.inject", hw_inject_k1_parity),
     ("ptyd.preset", presets::catalog),
     ("ptyd.session_create", presets::launch),
+    ("ptyd.session_close", presets::close),
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),

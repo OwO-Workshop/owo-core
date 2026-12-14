@@ -339,8 +339,11 @@ impl LivePtySession {
             Ok(h) => h,
             Err(err) => {
                 if let Ok(mut ch) = child_arc.lock() {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
+                    if let Err(err) = ch.kill() {
+                        eprintln!("ptyd: cannot stop child after reader setup failure: {err}");
+                    }
+                    drop(ch);
+                    reap_after_kill(&child_arc);
                 }
                 return Err(PtyError::io("spawn PTY reader thread", err));
             }
@@ -378,6 +381,9 @@ impl LivePtySession {
     /// Returns `true` if the child process has not yet exited and reaps exited children promptly.
     #[must_use]
     pub fn is_alive(&self) -> bool {
+        if self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
         if let Ok(mut child) = self.child.lock() {
             if let Ok(Some(_status)) = child.try_wait() {
                 self.alive.store(false, Ordering::Release);
@@ -575,7 +581,9 @@ impl LivePtySession {
 
     /// Cleanly terminates the PTY process group and joins I/O threads.
     pub fn terminate(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.alive.store(false, Ordering::Release);
 
         // Drop all viewer outbound channels so outbound writer threads exit immediately.
@@ -583,6 +591,7 @@ impl LivePtySession {
             guard.viewers.clear();
         }
 
+        let mut escalated = false;
         if let Ok(mut child) = self.child.lock() {
             if matches!(child.try_wait(), Ok(None)) {
                 let pgrp = i32::try_from(child.id()).ok().filter(|&pid| pid > 1);
@@ -605,14 +614,22 @@ impl LivePtySession {
                             let _ = libc::kill(-pid_i32, libc::SIGKILL);
                         }
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(err) = child.kill() {
+                        eprintln!("ptyd: cannot stop child {}: {err}", self.child_pid);
+                    }
+                    escalated = true;
                 }
             }
         }
 
         if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("ptyd: reader failed during shutdown");
+            }
+        }
+        // Only hand off the wait after the reader has released the master and child lock.
+        if escalated {
+            reap_after_kill(&self.child);
         }
 
         let handles: Vec<ViewerPumpHandles> = self
@@ -947,4 +964,114 @@ fn open_pty_slave(master: &OwnedFd) -> Result<OwnedFd, PtyError> {
     }
     // SAFETY: `slave_raw` is a fresh valid descriptor returned by `open(2)`.
     Ok(unsafe { OwnedFd::from_raw_fd(slave_raw) })
+}
+
+// SIGKILL delivery does not guarantee that waitpid is ready. Keep the ordinary
+// fast path synchronous, but never pin the PTY service waiting on a delayed exit.
+fn poll_exit(child: &Mutex<Child>) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut guard = child.lock().unwrap_or_else(|err| err.into_inner());
+    loop {
+        match guard.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => break,
+            Err(err) => {
+                eprintln!("ptyd: cannot poll child {}: {err}", guard.id());
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn reap_after_kill(child: &Arc<Mutex<Child>>) {
+    if poll_exit(child) {
+        return;
+    }
+    let pending = Arc::clone(child);
+    if let Err(err) = thread::Builder::new()
+        .name("ptyd-reap".into())
+        .spawn(move || {
+            let mut child = pending.lock().unwrap_or_else(|err| err.into_inner());
+            if let Err(err) = child.wait() {
+                eprintln!("ptyd: cannot reap child {}: {err}", child.id());
+            }
+        })
+    {
+        eprintln!("ptyd: cannot start reaper: {err}. Retrying foreground poll.");
+        if !poll_exit(child) {
+            let pid = child.lock().unwrap_or_else(|err| err.into_inner()).id();
+            eprintln!("ptyd: child {pid} still unreaped after reaper startup failure");
+        }
+    }
+}
+
+#[cfg(test)]
+mod teardown {
+    use super::*;
+
+    #[test]
+    fn shutdown_reaps_graceful_and_stubborn_children_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::process::ExitStatusExt;
+        for trap in ["exit 17", "", "exit 17", ""] {
+            let cfg = PtySpawnConfig {
+                args: vec![
+                    "-c".into(),
+                    format!("trap '{trap}' TERM; echo ready; while :; do read -r line; done"),
+                ],
+                ..Default::default()
+            };
+            let mut session = LivePtySession::spawn("teardown", &cfg)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.scrollback_snapshot()?.starts_with(b"ready") {
+                assert!(Instant::now() < deadline, "fixture unavailable");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let started = Instant::now();
+            session.terminate();
+            session.terminate();
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(!session.is_alive());
+            let status = session
+                .child
+                .lock()
+                .map_err(|_| "child lock")?
+                .try_wait()?
+                .ok_or("still running")?;
+            if trap.is_empty() {
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+            } else {
+                assert_eq!(status.code(), Some(17));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_reap_does_not_block_session_shutdown() -> Result<(), Box<dyn std::error::Error>> {
+        // Model a child that stays un-waitable beyond escalation. The fixture exits on its own.
+        let child = Arc::new(Mutex::new(Command::new("/bin/sleep").arg("2").spawn()?));
+        let started = Instant::now();
+        reap_after_kill(&child);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reaping blocked teardown"
+        );
+        let deadline = started + Duration::from_secs(6);
+        while Arc::strong_count(&child) > 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&child), 1);
+        let pid = i32::try_from(child.lock().map_err(|_| "child lock")?.id())?;
+        // SAFETY: inspect only this fixture's direct child. No signal or group operation.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        Ok(())
+    }
 }
