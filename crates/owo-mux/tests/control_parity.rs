@@ -1,4 +1,6 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
+#[path = "control_parity/clipboard.rs"]
+mod clipboard;
 #[path = "control_parity/links.rs"]
 mod links;
 #[path = "control_parity/presets.rs"]
@@ -337,6 +339,8 @@ const CASES: &[Case] = &[
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),
+    ("mux.selection", clipboard::selection),
+    ("mux.paste", clipboard::paste),
 ];
 
 fn require_case(name: &str) -> Result {

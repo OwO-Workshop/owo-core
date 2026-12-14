@@ -1,0 +1,189 @@
+use owo_ctl::{agent_profile::builtin_agent_profiles, InjectBatchParams, InjectEvent};
+use owo_mux::{
+    clock::ManualClock,
+    shell::BoringShell,
+    terminal_pane::{TerminalSelection, Vt100Screen},
+};
+use std::io::{ErrorKind, Read};
+use std::os::unix::net::UnixStream;
+
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
+    InjectBatchParams {
+        events,
+        surface: Some("mux".into()),
+        extra: Default::default(),
+    }
+}
+fn quiet(peer: &mut UnixStream) -> Result {
+    let mut b = [0; 128];
+    match peer.read(&mut b) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+        other => Err(format!("unexpected PTY bytes {other:?}: {b:?}").into()),
+    }
+}
+
+#[test]
+fn selection_joins_soft_wraps_but_keeps_explicit_newlines() -> Result {
+    let mut screen = Vt100Screen::new(8, 4)?;
+    screen.feed_bytes("abcdefghij\r\n漢字".as_bytes());
+    screen.set_selection(TerminalSelection {
+        anchor: (0, 0),
+        focus: (2, 3),
+    });
+    assert_eq!(screen.selected_text().as_deref(), Some("abcdefghij\n漢字"));
+    Ok(())
+}
+
+#[test]
+fn raw_multiline_waits_in_composer_and_never_submits() -> Result {
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (mux, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux)?;
+    shell.terminal_mut().set_composer_focused(false);
+    let text = "one\ntwo\n";
+    assert_eq!(shell.paste_clipboard(text)?, "paste:composer");
+    assert_eq!(shell.terminal().composer_draft(), text);
+    quiet(&mut peer)?;
+    shell.paste_clipboard("end")?;
+    assert_eq!(shell.terminal().composer_draft(), "one\ntwo\nend");
+    quiet(&mut peer)
+}
+
+#[test]
+fn shift_drag_overrides_tui_mouse_and_cmd_paste_stays_single_across_profiles() -> Result {
+    let clock = ManualClock::new(100);
+    assert_eq!(builtin_agent_profiles().len(), 9);
+    for adapter in builtin_agent_profiles() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let id = shell.left_rail().active_session_id().to_owned();
+        shell.set_session_agent_profile(&id, adapter.id());
+        let (mux, mut peer) = UnixStream::pair()?;
+        peer.set_nonblocking(true)?;
+        shell.attach_active_pty_stream(mux)?;
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004hhello漢".as_bytes());
+        let (scene, _) = shell.build_scene(1440, 900, 1., 0)?;
+        let row = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "term_run_0_0")
+            .ok_or("row")?;
+        let (x, y) = (row.x + 3., row.y + 10.);
+        let end = x + 8.06 * 6.;
+        shell.inject_batch(
+            &batch(vec![
+                InjectEvent::KeyDown {
+                    key: "shift".into(),
+                    modifiers: vec![],
+                },
+                InjectEvent::PointerDown {
+                    x,
+                    y,
+                    button: None,
+                    target_id: None,
+                },
+                InjectEvent::PointerClick {
+                    x,
+                    y,
+                    button: None,
+                    target_id: None,
+                    count: 1,
+                },
+                InjectEvent::PointerMove { x: end, y },
+                InjectEvent::KeyUp {
+                    key: "shift".into(),
+                    modifiers: vec![],
+                },
+                InjectEvent::PointerUp {
+                    x: end,
+                    y,
+                    button: None,
+                },
+            ]),
+            &clock,
+        )?;
+        assert_eq!(
+            shell.copy_selection().as_deref(),
+            Some("hello漢"),
+            "{}",
+            adapter.id()
+        );
+        quiet(&mut peer)?;
+        let value = "hello漢\nline two";
+        assert_eq!(shell.paste_clipboard(value)?, "paste:pty_stream");
+        let bytes = format!("\x1b[200~{value}\x1b[201~");
+        let mut buf = vec![0; bytes.len()];
+        peer.read_exact(&mut buf)?;
+        assert_eq!(bytes.as_bytes(), buf);
+        quiet(&mut peer)?;
+        shell.inject_batch(
+            &batch(vec![InjectEvent::KeyTap {
+                key: "c".into(),
+                modifiers: vec!["ctrl".into()],
+                count: 1,
+            }]),
+            &clock,
+        )?;
+        let mut ctrl = [0];
+        peer.read_exact(&mut ctrl)?;
+        assert_eq!(ctrl, [3]);
+        quiet(&mut peer)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn thousand_reversed_and_forward_scrollback_selections_preserve_wraps() -> Result {
+    for n in 0..1000 {
+        let cols = 8 + n % 29;
+        let mut screen = Vt100Screen::new(cols, 3)?;
+        let source = format!("{}界", "a".repeat(usize::from(cols) + 2));
+        screen.feed_bytes(format!("{source}\r\nthird\r\nfourth").as_bytes());
+        let offset = n % cols;
+        let first = (0, offset);
+        let last = (1, 3);
+        let (anchor, focus) = if n % 2 == 0 {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        screen.set_selection(TerminalSelection { anchor, focus });
+        assert_eq!(
+            screen.selected_text().as_deref(),
+            Some(&source[usize::from(offset)..])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selecting_trailing_half_of_wide_glyph_includes_whole_character() -> Result {
+    let mut screen = Vt100Screen::new(8, 3)?;
+    screen.feed_bytes("字text".as_bytes());
+    screen.set_selection(TerminalSelection {
+        anchor: (0, 1),
+        focus: (0, 3),
+    });
+    assert_eq!(screen.selected_text().as_deref(), Some("字te"));
+    Ok(())
+}
+
+#[test]
+fn window_blur_and_focus_change_cancel_pending_paste() -> Result {
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.terminal_mut().set_composer_focused(false);
+    let viewport = shell.paste_destination().ok_or("viewport")?;
+    shell.terminal_mut().set_composer_focused(true);
+    assert_ne!(shell.paste_destination().as_ref(), Some(&viewport));
+    shell.on_window_blur();
+    assert!(shell.paste_destination().is_none());
+    shell.on_window_focus();
+    let composer = shell.paste_destination().ok_or("composer")?;
+    shell.cycle_session(1).ok_or("session")?;
+    assert_ne!(shell.paste_destination().as_ref(), Some(&composer));
+    Ok(())
+}

@@ -2397,6 +2397,17 @@ impl BoringShell {
         self.pending_hyperlink_open.take()
     }
 
+    /// Capture the native destination before asking AppKit for text. AppKit may
+    /// block on a pasteboard provider while a Control client changes sessions.
+    #[must_use]
+    pub fn paste_destination(&self) -> Option<(String, Option<String>, bool)> {
+        self.is_window_active().then(|| (
+            self.left_rail.active_session_id().to_owned(),
+            self.focused_id.clone(),
+            self.terminal.composer_focused(),
+        ))
+    }
+
     /// Pastes clipboard text into the active modal, inline edit, composer, or attached PTY.
     ///
     /// When targeting an attached PTY viewport with bracketed paste (`?2004h`) enabled,
@@ -2467,7 +2478,12 @@ impl BoringShell {
             self.focused_id = Some("terminal_composer".to_owned());
             self.terminal.push_composer_text(text);
             Ok(format!("{prefix}:composer"))
-        } else if self.terminal.is_attached() && !self.terminal.composer_focused() {
+        } else if is_paste && self.any_overlay_open() {
+            Ok("paste:blocked".to_owned())
+        } else if self.terminal.is_attached() && !self.terminal.composer_focused()
+            // Raw CR and LF would submit commands. Stage the entire paste for review.
+            && !(is_paste && !self.terminal.bracketed_paste() && text.contains(['\r','\n']))
+        {
             self.terminal.clear_selection();
             self.terminal.scroll_to_bottom();
             let res = if is_paste {
@@ -2571,6 +2587,13 @@ impl BoringShell {
             && matches!(self.focused_panel, None | Some(PanelFocus::Center))
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
+    }
+
+    // Control text actions never read the macOS pasteboard or target unrelated editors.
+    pub(crate) fn terminal_text_target(&self, session: &str) -> bool {
+        self.left_rail.active_session_id() == session
+            && self.terminal.session_id() == session
+            && (self.terminal_viewport_focused() || self.composer_shortcut_active())
     }
 
     fn terminal_pty_input_active(&self) -> bool {
@@ -3033,6 +3056,7 @@ impl BoringShell {
             changed = true;
         }
         self.shift_held = false;
+        self.terminal_mouse_button_down = None;
         self.link_press = None;
         self.pending_hyperlink_open = None;
         self.composer_selecting = false;
@@ -10609,6 +10633,7 @@ impl BoringShell {
                 });
                 self.pending_hyperlink_open = None;
                 self.link_press = if is_primary
+                    && !self.shift_held
                     && over_term_vp
                     && !self.any_overlay_open()
                     && (!self.terminal.screen().mouse_reporting_enabled() || self.cmd_held())
@@ -10623,6 +10648,7 @@ impl BoringShell {
                     None
                 };
                 if over_term_vp
+                    && !(is_primary && self.shift_held)
                     && self.link_press.is_none()
                     && !self.any_overlay_open()
                     && self.terminal.is_attached()
@@ -10898,23 +10924,9 @@ impl BoringShell {
                 self.terminal_select_anchor = None;
                 self.drag_origin = None;
                 self.drag_cursor = None;
-                let mouse_release_btn = self.terminal_mouse_button_down.take().or_else(|| {
-                    let over_term_vp = hit.as_deref().is_some_and(|tid| {
-                        matches!(tid, "terminal_viewport" | "terminal_pane")
-                            || tid.starts_with("term_link_")
-                    });
-                    if over_term_vp
-                        && pressed.is_none()
-                        && !self.any_overlay_open()
-                        && self.terminal.is_attached()
-                        && self.terminal.screen().mouse_reporting_enabled()
-                    {
-                        Some(pointer_button_to_terminal(button.as_deref()))
-                    } else {
-                        None
-                    }
-                });
-                if let Some(btn) = mouse_release_btn {
+                // A local Shift-drag must never send an unmatched release, even if
+                // Shift was released first or the foreground app changed its mouse mode.
+                if let Some(btn) = self.terminal_mouse_button_down.take() {
                     let pane = self.terminal_pane_rect((logical_width, logical_height));
                     if let Some(seq) = self.terminal.encode_viewport_mouse(
                         pane,
@@ -11079,6 +11091,7 @@ impl BoringShell {
                             let over_composer = hit.as_deref() == Some("terminal_composer");
                             if !over_composer
                                 && self.terminal.is_attached()
+                                && !self.shift_held
                                 && self.terminal.screen().mouse_reporting_enabled()
                             {
                                 let pane = Rect::new(

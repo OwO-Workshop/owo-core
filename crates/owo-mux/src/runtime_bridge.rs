@@ -4192,6 +4192,30 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
+    let terminal_text = |paste: bool| {
+        let mut spec = if paste {
+            cmd("paste","Paste supplied text into the active terminal or composer. No system clipboard access.",RiskTier::Write,false)
+        } else {
+            cmd(
+                "selection",
+                "Read selected terminal or composer text. No system clipboard access.",
+                RiskTier::ReadOnly,
+                true,
+            )
+        };
+        let mut properties = json!({"session":{"type":"string","minLength":1}});
+        let mut required = vec!["session"];
+        if paste {
+            properties["text"] = json!({"type":"string"});
+            required.push("text");
+        }
+        spec.input_schema.insert("required".into(), json!(required));
+        spec.input_schema.insert("properties".into(), properties);
+        spec.input_schema
+            .insert("additionalProperties".into(), json!(false));
+        spec
+    };
+
     let mut caffeine = cmd(
         "caffeine",
         "Set Caffeine while Mux runs. Read effective state via mux.status.",
@@ -4211,6 +4235,8 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
     AbilityManifest {
         commands: vec![
             caffeine,
+            terminal_text(false),
+            terminal_text(true),
             cmd(
                 "status",
                 "Return current display_mode, active skin, pack_rev, shm state, and audio gating.",
@@ -7713,6 +7739,43 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     })?;
     match action {
         "status" => Ok(guard.status()),
+        "selection" | "paste" => {
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "Expected session and, for paste, text".to_owned(),
+                )
+            };
+            let paste = action == "paste";
+            let args = arguments
+                .filter(|a| a.len() == 1 + usize::from(paste))
+                .ok_or_else(invalid)?;
+            let session = args
+                .get("session")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            let shell = guard.shell_mut();
+            if !shell.terminal_text_target(session) {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    "terminal focus changed".to_owned(),
+                ));
+            }
+            if paste {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                let result = shell.paste_clipboard(text).map_err(render_err_to_wire)?;
+                Ok(Map::from_iter([("action".into(), Value::String(result))]))
+            } else {
+                Ok(Map::from_iter([(
+                    "text".into(),
+                    json!(shell.copy_selection()),
+                )]))
+            }
+        }
         "open_link" => {
             let invalid = || {
                 (
