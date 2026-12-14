@@ -315,6 +315,17 @@ pub enum PtyShellAction {
         service_id: String,
         action: Option<String>,
     },
+    FilePush {
+        session_id: String,
+        host_id: String,
+        ssh_target: Option<String>,
+        local_path: String,
+        insert_into_composer: bool,
+    },
+    ArtifactPull {
+        artifact: owo_ctl::ArtifactRef,
+        ssh_target: Option<String>,
+    },
 }
 
 /// Outbound Fleet Auth RPC intent queued by [`BoringShell`] for
@@ -1927,6 +1938,32 @@ impl BoringShell {
             );
         }
         let over_composer = hit.as_deref() == Some("terminal_composer");
+        if let DroppedPayload::LocalFiles(paths) = payload {
+            if let Some((host_id, ssh_target)) = self.active_remote_ssh_host() {
+                let insert_into_composer = over_composer
+                    || self.terminal.composer_focused()
+                    || !self.terminal.is_attached();
+                let active_sid = self.left_rail.active_session_id().to_owned();
+                let mut queued = 0usize;
+                for raw in paths {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    self.pending_pty_actions.push(PtyShellAction::FilePush {
+                        session_id: active_sid.clone(),
+                        host_id: host_id.clone(),
+                        ssh_target: ssh_target.clone(),
+                        local_path: trimmed.to_owned(),
+                        insert_into_composer,
+                    });
+                    queued = queued.saturating_add(1);
+                }
+                if queued > 0 {
+                    return (hit, format!("drop_files:remote_push:{queued}"));
+                }
+            }
+        }
         if over_composer || self.terminal.composer_focused() || !self.terminal.is_attached() {
             self.right_panel.ctx_agent_focused = false;
             insert_dropped_into_editor(self.terminal.composer_mut(), &formatted);
@@ -1941,6 +1978,110 @@ impl BoringShell {
             let payload = format_pty_paste(&formatted.text, self.terminal.bracketed_paste());
             self.write_pty_or_mark_offline(&payload);
             (hit, format!("{prefix}:pty:{}", formatted.item_count))
+        }
+    }
+
+    /// Returns `(host_id, ssh_target)` when the active session targets a remote SSH host
+    /// (excluding `"local"`, local hostname, and `"ssm"` transports).
+    #[must_use]
+    pub fn active_remote_ssh_host(&self) -> Option<(String, Option<String>)> {
+        let active = self.left_rail.active_session()?;
+        let host = active.host.trim();
+        if host.is_empty() || host.eq_ignore_ascii_case("local") || host == self.local_hostname() {
+            return None;
+        }
+        if let Some(slot) = self.live_remote_hosts.iter().find(|h| h.host_id == host) {
+            if slot.transport.eq_ignore_ascii_case("ssh") {
+                return Some((slot.host_id.clone(), slot.target.clone()));
+            }
+            return None;
+        }
+        if self.live_pty_enabled {
+            return Some((host.to_owned(), None));
+        }
+        None
+    }
+
+    /// Updates both `left_rail` and terminal `link_state` for `session_id` without optimistic override.
+    pub fn apply_session_link_state(
+        &mut self,
+        session_id: &str,
+        link_state: SessionLinkState,
+    ) -> bool {
+        let disconnected = link_state == SessionLinkState::Disconnected;
+        let current_status = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.status);
+        let mut changed = false;
+        if let Some(status) = current_status {
+            if self
+                .left_rail
+                .set_session_live_status(session_id, status, link_state, disconnected)
+            {
+                changed = true;
+            }
+        }
+        if let Some(term) = self.session_terminals.get_mut(session_id) {
+            if term.link_state() != link_state {
+                term.set_link_state(link_state);
+                changed = true;
+            }
+        }
+        if self.left_rail.active_session_id() == session_id
+            || self.terminal.session_id() == session_id
+        {
+            if self.terminal.link_state() != link_state {
+                self.terminal.set_link_state(link_state);
+                changed = true;
+            }
+            if changed {
+                let (w, h) = self.last_viewport;
+                let _ = self.sync_terminal_grid_for_viewport(w, h);
+            }
+        }
+        changed
+    }
+
+    /// Inserts an uploaded remote path returned by `ptyd.file_push` cleanly into the active
+    /// composer or PTY using `#113` POSIX-safe formatting.
+    pub fn insert_remote_pushed_path(&mut self, remote_path: &str, insert_into_composer: bool) {
+        let Some(formatted) =
+            format_dropped_payload(&DroppedPayload::LocalFiles(vec![remote_path.to_owned()]))
+        else {
+            return;
+        };
+        if insert_into_composer || self.terminal.composer_focused() || !self.terminal.is_attached()
+        {
+            self.right_panel.ctx_agent_focused = false;
+            insert_dropped_into_editor(self.terminal.composer_mut(), &formatted);
+            self.terminal.set_composer_focused(true);
+            self.focused_id = Some("terminal_composer".to_owned());
+        } else {
+            self.right_panel.ctx_agent_focused = false;
+            self.focused_id = Some("terminal_viewport".to_owned());
+            self.terminal.clear_selection();
+            self.terminal.scroll_to_bottom();
+            let payload = format_pty_paste(&formatted.text, self.terminal.bracketed_paste());
+            self.write_pty_or_mark_offline(&payload);
+        }
+    }
+
+    fn enqueue_pending_artifact_pull(&mut self) {
+        if let Some(artifact) = self.right_panel.take_pending_artifact_pull() {
+            let ssh_target = artifact.host_id.as_deref().and_then(|hid| {
+                self.live_remote_hosts
+                    .iter()
+                    .find(|h| h.host_id == hid)
+                    .and_then(|h| h.target.clone())
+            });
+            self.pending_pty_actions
+                .push(PtyShellAction::ArtifactPull {
+                    artifact,
+                    ssh_target,
+                });
         }
     }
 
@@ -3156,7 +3297,7 @@ impl BoringShell {
             let link_state = if meta.disconnected {
                 SessionLinkState::Disconnected
             } else {
-                SessionLinkState::Connected
+                meta.link_state
             };
 
             let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
@@ -8578,7 +8719,10 @@ impl BoringShell {
                 self.terminal.attached_fd(),
             );
         }
-        if self.live_pty_enabled && !self.terminal.is_attached() {
+        if self.live_pty_enabled
+            && !self.terminal.is_attached()
+            && self.terminal.link_state() != SessionLinkState::Disconnected
+        {
             self.pending_pty_actions
                 .push(PtyShellAction::ReconnectActive { session_id: active });
         }
@@ -10392,6 +10536,7 @@ impl BoringShell {
                 }
                 RightPanelTab::Files => {
                     self.right_panel.select_artifact(idx);
+                    self.enqueue_pending_artifact_pull();
                     format!("key_tap:enter->right_artifact:{idx}")
                 }
             });
@@ -10670,7 +10815,7 @@ impl BoringShell {
             "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "terminal_reconnect" => {
                 let sid = self.terminal.session_id().to_owned();
-                self.terminal.set_link_state(SessionLinkState::Reconnecting);
+                let _ = self.apply_session_link_state(&sid, SessionLinkState::Reconnecting);
                 self.pending_pty_actions
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
@@ -10896,17 +11041,16 @@ impl BoringShell {
             let mut sessions = self.left_rail.sessions().to_vec();
             if let Some(s) = sessions.iter_mut().find(|s| s.id == sid) {
                 s.disconnected = false;
-                s.link_state = SessionLinkState::Connected;
+                s.link_state = SessionLinkState::Reconnecting;
                 s.status = SessionStatus::Running;
                 self.left_rail
                     .replace_sessions(folders, sessions, Some(sid));
                 self.sync_terminal_session();
-                if self.live_pty_enabled {
-                    self.pending_pty_actions
-                        .push(PtyShellAction::ReconnectActive {
-                            session_id: sid.to_owned(),
-                        });
-                }
+                self.terminal.set_link_state(SessionLinkState::Reconnecting);
+                self.pending_pty_actions
+                    .push(PtyShellAction::ReconnectActive {
+                        session_id: sid.to_owned(),
+                    });
                 return format!("click:session_reconnect:{sid}");
             }
         }
@@ -10943,6 +11087,7 @@ impl BoringShell {
         if let Some(idx_str) = other.strip_prefix("right_artifact_") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 self.right_panel.select_artifact(idx);
+                self.enqueue_pending_artifact_pull();
                 return format!("click:right_artifact:{idx}");
             }
         }

@@ -4554,3 +4554,738 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn issue_150_ptyd_overview_delta_syncs_left_rail_and_terminal_link_state_without_optimistic_override(
+) -> TestResult {
+    // 1. map_ptyd_sessions preserves full SessionLinkState (connected/reconnecting/degraded/disconnected/offline/local).
+    let list_json = json!({
+        "sessions": [
+            { "live": true, "link_state": "connected", "session": { "session_id": "s-conn", "title": "c", "host_id": "mini" } },
+            { "live": true, "link_state": "reconnecting", "session": { "session_id": "s-reconn", "title": "r", "host_id": "mini" } },
+            { "live": true, "link_state": "degraded", "session": { "session_id": "s-deg", "title": "g", "host_id": "mini" } },
+            { "live": true, "link_state": "disconnected", "session": { "session_id": "s-disc", "title": "d", "host_id": "mini" } },
+            { "live": true, "link_state": "offline", "session": { "session_id": "s-off", "title": "o", "host_id": "mini" } },
+            { "live": true, "link_state": "local", "session": { "session_id": "s-loc", "title": "l", "host_id": "local" } }
+        ]
+    });
+    let mapped = map_ptyd_sessions(list_json.as_object().ok_or("list obj")?, "mbp");
+    assert_eq!(mapped.len(), 6);
+    assert_eq!(mapped[0].link_state, SessionLinkState::Connected);
+    assert_eq!(mapped[1].link_state, SessionLinkState::Reconnecting);
+    assert_eq!(mapped[2].link_state, SessionLinkState::Reconnecting);
+    assert_eq!(mapped[3].link_state, SessionLinkState::Disconnected);
+    assert!(mapped[3].disconnected);
+    assert_eq!(mapped[4].link_state, SessionLinkState::Disconnected);
+    assert!(mapped[4].disconnected);
+    assert_eq!(mapped[5].link_state, SessionLinkState::Connected);
+
+    // 2. apply_state_delta(Some("ptyd"), "overview", false, ...) updates both left_rail and terminal across all link states.
+    let clock = ManualClock::new(10_000);
+    let mut rt = MuxRuntime::new_live(
+        clock.clone(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    let remote_sid = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "remote-shell",
+        "mini",
+        "api",
+    );
+    let _ = rt.shell_mut().inject_batch(
+        &InjectBatchParams {
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{remote_sid}")),
+            }],
+            surface: None,
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+
+    let (client_stream, _peer_stream) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&remote_sid, remote_sid.clone(), client_stream)?;
+
+    let link_of = |rt: &MuxRuntime<_, _, _>, id: &str| {
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.link_state)
+    };
+
+    for (wire_state, expected) in [
+        ("reconnecting", SessionLinkState::Reconnecting),
+        ("degraded", SessionLinkState::Reconnecting),
+        ("disconnected", SessionLinkState::Disconnected),
+        ("offline", SessionLinkState::Disconnected),
+        ("connected", SessionLinkState::Connected),
+    ] {
+        let overview = json!({
+            "service_id": "ptyd",
+            "sessions": [{
+                "id": remote_sid,
+                "title": "remote-shell",
+                "host_id": "mini",
+                "live": true,
+                "link_state": wire_state,
+            }],
+            "boxes": [{
+                "host_id": "mini",
+                "transport": "ssh",
+                "link_state": wire_state,
+                "in_wake_grace": false,
+            }]
+        });
+        rt.apply_state_delta(Some("ptyd"), "overview", false, overview.as_object());
+        // Building a scene runs sync_live_session_statuses — must NEVER clobber ptyd link_state.
+        let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        assert_eq!(
+            link_of(&rt, &remote_sid),
+            Some(expected),
+            "left_rail link_state mismatch for wire state '{wire_state}'"
+        );
+        assert_eq!(
+            rt.shell().terminal().link_state(),
+            expected,
+            "terminal link_state mismatch for wire state '{wire_state}'"
+        );
+    }
+
+    // 3. Clicking `session_reconnect_<id>` and `terminal_reconnect` stays Reconnecting (no optimistic Connected).
+    let disc_overview = json!({
+        "service_id": "ptyd",
+        "sessions": [{ "id": remote_sid, "host_id": "mini", "live": true, "link_state": "disconnected" }],
+        "boxes": [{ "host_id": "mini", "transport": "ssh", "link_state": "disconnected", "in_wake_grace": false }]
+    });
+    rt.apply_state_delta(Some("ptyd"), "overview", false, disc_overview.as_object());
+    assert_eq!(link_of(&rt, &remote_sid), Some(SessionLinkState::Disconnected));
+    let _ = rt.shell_mut().take_pty_actions();
+
+    let click_reconn = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("session_reconnect_{remote_sid}")),
+        }],
+        surface: None,
+        extra: Map::new(),
+    };
+    let _ = rt.shell_mut().inject_batch(&click_reconn, &clock)?;
+    assert_eq!(link_of(&rt, &remote_sid), Some(SessionLinkState::Reconnecting));
+    assert_eq!(rt.shell().terminal().link_state(), SessionLinkState::Reconnecting);
+    let actions = rt.shell_mut().take_pty_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::ReconnectActive { session_id } if session_id == &remote_sid)),
+        "session_reconnect click must queue PtyShellAction::ReconnectActive"
+    );
+
+    // 4. ptyd.link.changed / ptyd.session.changed events arm ptyd refresh.
+    let empty_payload = Map::new();
+    assert!(!rt.take_ptyd_refresh_requested());
+    let _ = rt.apply_event("ptyd.link.changed", &empty_payload);
+    assert!(rt.take_ptyd_refresh_requested());
+    let _ = rt.apply_event("ptyd.session.changed", &empty_payload);
+    assert!(rt.take_ptyd_refresh_requested());
+
+    Ok(())
+}
+
+#[test]
+fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> TestResult {
+    let clock = ManualClock::new(20_000);
+    let mut rt = MuxRuntime::new_live(
+        clock.clone(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+
+    // Seed SSH box metadata so the shell recognizes `mini` as an SSH remote host.
+    let boxes = json!({
+        "boxes": [{
+            "host_id": "mini",
+            "transport": "ssh",
+            "ssh_target": "dev@mini",
+            "link_state": "connected"
+        }]
+    });
+    let _ = rt.apply_ptyd_boxes(boxes.as_object().ok_or("boxes obj")?);
+
+    let local_sid = rt.shell().left_rail().active_session_id().to_owned();
+    let remote_sid = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "remote-ssh",
+        "mini",
+        "repo",
+    );
+    let _ = rt.shell_mut().inject_batch(
+        &InjectBatchParams {
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{remote_sid}")),
+            }],
+            surface: None,
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let _ = rt.shell_mut().take_pty_actions();
+
+    // 1. Dropping local Finder files onto active remote SSH session queues FilePush (does not insert local path).
+    let drop_res = rt.shell_mut().handle_dropped_files(
+        &["/tmp/local diagram.png".into()],
+        (720.0, 420.0),
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+    );
+    assert_eq!(drop_res, "drop_files:remote_push:1");
+    assert_eq!(rt.shell().terminal().composer_draft(), "");
+    let actions = rt.shell_mut().take_pty_actions();
+    assert_eq!(
+        actions,
+        vec![PtyShellAction::FilePush {
+            session_id: remote_sid.clone(),
+            host_id: "mini".into(),
+            ssh_target: Some("dev@mini".into()),
+            local_path: "/tmp/local diagram.png".into(),
+            insert_into_composer: true,
+        }]
+    );
+
+    // Applying the completed file_push response inserts the uploaded remote path safely.
+    let push_reply = json!({
+        "host_id": "mini",
+        "local_path": "/tmp/local diagram.png",
+        "remote_path": "/tmp/local_diagram.png",
+        "byte_len": 42,
+        "control_master_checked": true
+    });
+    assert!(rt.apply_ptyd_file_push_result(
+        &remote_sid,
+        push_reply.as_object().ok_or("push reply")?,
+        true
+    ));
+    assert_eq!(rt.shell().terminal().composer_draft(), "/tmp/local_diagram.png");
+
+    // Local session still falls back to #113 direct text insertion.
+    let _ = rt.shell_mut().inject_batch(
+        &InjectBatchParams {
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{local_sid}")),
+            }],
+            surface: None,
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let _ = rt.shell_mut().take_pty_actions();
+    let local_drop = rt.shell_mut().handle_dropped_files(
+        &["/tmp/local_only.txt".into()],
+        (720.0, 420.0),
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+    );
+    assert!(local_drop.starts_with("drop_files:composer:1"));
+    assert!(rt.shell_mut().take_pty_actions().is_empty());
+
+    // 2. Clicking right_artifact_0 for a remote ArtifactRef queues ArtifactPull and loads cached preview on reply.
+    let remote_art = ArtifactRef {
+        artifact_id: "art-remote-150".into(),
+        kind: Some(ArtifactKind::Blob),
+        path: "/var/tmp/remote-plan.md".into(),
+        mime_type: "text/markdown".into(),
+        byte_len: 19,
+        sha256: "a".repeat(64),
+        host_id: Some("mini".into()),
+        expires_at_unix_ms: None,
+        extra: Map::new(),
+    };
+    let art_delta = json!({ "artifact": remote_art });
+    rt.apply_state_delta(Some("ptyd"), "artifacts.remote", false, art_delta.as_object());
+    rt.shell_mut().right_panel_mut().is_open = true;
+    rt.shell_mut().right_panel_mut().active_tab = RightPanelTab::Files;
+    let _ = rt.shell_mut().take_pty_actions();
+
+    let click_art = InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("right_artifact_0".into()),
+        }],
+        surface: None,
+        extra: Map::new(),
+    };
+    let _ = rt.shell_mut().inject_batch(&click_art, &clock)?;
+    let pull_actions = rt.shell_mut().take_pty_actions();
+    assert_eq!(pull_actions.len(), 1);
+    assert!(matches!(
+        &pull_actions[0],
+        PtyShellAction::ArtifactPull { artifact, ssh_target }
+            if artifact.artifact_id == "art-remote-150"
+                && artifact.host_id.as_deref() == Some("mini")
+                && ssh_target.as_deref() == Some("dev@mini")
+    ));
+    assert!(
+        rt.shell().right_panel().artifacts[0]
+            .preview
+            .contains("Pulling"),
+        "remote artifact click must show pulling status until ptyd replies"
+    );
+
+    // Apply pulled local file response -> inline preview populates from cached local file.
+    let cached_file = std::env::temp_dir().join(format!("omx-art150-{}.md", std::process::id()));
+    fs::write(&cached_file, "# Remote Plan OK\n")?;
+    let pull_reply = json!({
+        "local_path": cached_file.to_string_lossy(),
+        "cache_hit": false,
+        "control_master_checked": true
+    });
+    assert!(rt.apply_ptyd_artifact_pull_result(
+        "art-remote-150",
+        pull_reply.as_object().ok_or("pull reply")?
+    ));
+    assert!(rt.shell().right_panel().artifacts[0]
+        .preview
+        .contains("Remote Plan OK"));
+    assert!(rt.shell().right_panel().artifacts[0].remote_ref.is_none());
+    let _ = fs::remove_file(&cached_file);
+
+    Ok(())
+}
+
+#[test]
+fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pull() -> TestResult {
+    use owo_ctl::{
+        read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
+        CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
+        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+        PROTOCOL_NAME, PROTOCOL_VERSION,
+    };
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let tmp = std::env::temp_dir().join(format!("omx-150-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+    let sock_path = tmp.join("owod.sock");
+
+    let cached_art = tmp.join("pulled-remote.md");
+    fs::write(&cached_art, "Pulled remote body via owod\n")?;
+
+    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&tmp))?)?;
+
+    // Register a mock `ptyd` service peer on `owod` that records `reconnect`, `file_push`, and `artifact_pull`.
+    let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ptyd_stop = Arc::new(AtomicBool::new(false));
+    let ptyd_ready = Arc::new(AtomicBool::new(false));
+    let ptyd_handle = {
+        let sock = sock_path.clone();
+        let calls = Arc::clone(&recorded_calls);
+        let stop = Arc::clone(&ptyd_stop);
+        let ready = Arc::clone(&ptyd_ready);
+        let cached_art_str = cached_art.to_string_lossy().into_owned();
+        thread::spawn(move || -> Result<(), String> {
+            let mut client = CtlClient::connect(&sock, Duration::from_secs(2))
+                .map_err(|e| e.to_string())?;
+            let hello = HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
+                spec_version: None,
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Product,
+                client: ClientIdentity {
+                    instance_id: "mock-ptyd-150".into(),
+                    version: "2.0.0".into(),
+                    pid: std::process::id(),
+                    service_id: Some("ptyd".into()),
+                },
+                capabilities: vec!["state".into(), "streams".into()],
+                features: vec![FEATURE_SCM_RIGHTS.into()],
+                required_features: Vec::new(),
+            };
+            let _ = client.handshake(&hello).map_err(|e| e.to_string())?;
+            let mut empty_obj = Map::new();
+            empty_obj.insert("type".into(), Value::String("object".into()));
+            let mk_cmd = |name: &str| CommandSpec {
+                name: format!("ptyd.{name}"),
+                description: name.into(),
+                input_schema: empty_obj.clone(),
+                output_schema: empty_obj.clone(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: Some(Reversibility::Reversible),
+                extra: Map::new(),
+            };
+            let reg = RegisterParams {
+                service_id: "ptyd".into(),
+                version: "2.0.0".into(),
+                pid: std::process::id(),
+                host_id: None,
+                capabilities: vec!["state".into(), "streams".into()],
+                abilities: AbilityManifest {
+                    commands: vec![
+                        mk_cmd("session_list"),
+                        mk_cmd("box_status"),
+                        mk_cmd("reconnect"),
+                        mk_cmd("file_push"),
+                        mk_cmd("artifact_pull"),
+                    ],
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            };
+            let reg_map = match serde_json::to_value(&reg) {
+                Ok(Value::Object(m)) => m,
+                _ => return Err("serialize reg failed".into()),
+            };
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+
+            // Publish initial disconnected overview state for `mini`.
+            let mut st_params = Map::new();
+            st_params.insert("service_id".into(), Value::String("ptyd".into()));
+            st_params.insert("key".into(), Value::String("overview".into()));
+            st_params.insert("summary_state".into(), Value::String("alert".into()));
+            st_params.insert(
+                "payload".into(),
+                json!({
+                    "service_id": "ptyd",
+                    "sessions": [{
+                        "id": "rem-1",
+                        "title": "mini-api",
+                        "host_id": "mini",
+                        "live": true,
+                        "link_state": "disconnected"
+                    }],
+                    "boxes": [{
+                        "host_id": "mini",
+                        "transport": "ssh",
+                        "ssh_target": "dev@mini",
+                        "link_state": "disconnected",
+                        "in_wake_grace": false
+                    }]
+                }),
+            );
+            let _ = client
+                .call("state.publish", st_params)
+                .map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::Release);
+
+            let mut stream = client.into_inner();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let raw_fd = stream.as_raw_fd();
+            let mut held_fds = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(25)) {
+                    Ok(ready) if ready.readable || ready.hangup => {}
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let env = match read_frame(&mut stream, MAX_FRAME_BYTES) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Notify { method, .. } if method == "stream.open" => {
+                        let mut tag = [0u8; 4];
+                        match recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) {
+                            Ok((_, fd)) => held_fds.push(fd),
+                            Err(_) => break,
+                        }
+                    }
+                    Envelope::Req { id, method, params } if method == "service.call" => {
+                        let action = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(Value::Object(Map::new()));
+                        if let Ok(mut g) = calls.lock() {
+                            g.push((action.clone(), args));
+                        }
+                        let reply_val = match action.as_str() {
+                            "session_list" => json!({
+                                "sessions": [{
+                                    "live": true,
+                                    "link_state": "disconnected",
+                                    "session": {
+                                        "session_id": "rem-1",
+                                        "title": "mini-api",
+                                        "host_id": "mini"
+                                    }
+                                }]
+                            }),
+                            "box_status" => json!({
+                                "boxes": [{
+                                    "host_id": "mini",
+                                    "transport": "ssh",
+                                    "ssh_target": "dev@mini",
+                                    "link_state": "disconnected"
+                                }]
+                            }),
+                            "reconnect" => json!({
+                                "host_id": "mini",
+                                "transport": "ssh",
+                                "link_state": "connected",
+                                "in_wake_grace": false,
+                                "wake_grace_remaining_ms": 0,
+                                "reconnect_attempts": 0
+                            }),
+                            "file_push" => json!({
+                                "host_id": "mini",
+                                "local_path": "/tmp/report.txt",
+                                "remote_path": "/tmp/report.txt",
+                                "byte_len": 12,
+                                "control_master_checked": true
+                            }),
+                            "artifact_pull" => json!({
+                                "local_path": cached_art_str,
+                                "cache_hit": false,
+                                "control_master_checked": true
+                            }),
+                            _ => json!({}),
+                        };
+                        let result = reply_val.as_object().cloned().unwrap_or_default();
+                        let _ = write_frame(&mut stream, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !ptyd_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ptyd_ready.load(Ordering::Acquire), "mock ptyd failed to start");
+
+    let rt = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let mux_stop = Arc::new(AtomicBool::new(false));
+    let mux_handle = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&rt);
+        let stop_c = Arc::clone(&mux_stop);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
+    };
+
+    // Wait for Mux to hydrate `rem-1` in Disconnected state from mock ptyd.
+    let hydrate_deadline = Instant::now() + Duration::from_secs(3);
+    let mut hydrated = false;
+    while Instant::now() < hydrate_deadline {
+        if let Ok(guard) = rt.lock() {
+            if let Some(s) = guard
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == "rem-1")
+            {
+                if s.link_state == SessionLinkState::Disconnected {
+                    hydrated = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !hydrated {
+        let diag_sessions: Vec<(String, SessionLinkState)> = rt
+            .lock()
+            .map(|g| {
+                g.shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .map(|s| (s.host.clone(), s.link_state))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let diag_calls: Vec<String> = recorded_calls
+            .lock()
+            .map(|g| g.iter().map(|(a, _)| a.clone()).collect())
+            .unwrap_or_default();
+        return Err(format!(
+            "Mux did not hydrate rem-1 as Disconnected: hosts={diag_sessions:?}, calls={diag_calls:?}"
+        )
+        .into());
+    }
+
+    // Queue remote ReconnectActive, remote FilePush (via drop), and remote ArtifactPull (via right_artifact_0).
+    let clock = ManualClock::new(30_000);
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let remote_art = ArtifactRef {
+            artifact_id: "art-e2e-150".into(),
+            kind: Some(ArtifactKind::Blob),
+            path: "/var/tmp/e2e.md".into(),
+            mime_type: "text/markdown".into(),
+            byte_len: 28,
+            sha256: "b".repeat(64),
+            host_id: Some("mini".into()),
+            expires_at_unix_ms: None,
+            extra: Map::new(),
+        };
+        let art_delta = json!({ "artifact": remote_art });
+        guard.apply_state_delta(Some("ptyd"), "artifacts.e2e", false, art_delta.as_object());
+        guard.shell_mut().right_panel_mut().is_open = true;
+        guard.shell_mut().right_panel_mut().active_tab = RightPanelTab::Files;
+
+        let _ = guard.shell_mut().inject_batch(
+            &InjectBatchParams {
+                events: vec![
+                    InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("session_reconnect_rem-1".into()),
+                    },
+                    InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("right_artifact_0".into()),
+                    },
+                ],
+                surface: None,
+                extra: Map::new(),
+            },
+            &clock,
+        )?;
+        guard.shell_mut().terminal_mut().set_composer_focused(true);
+        let _ = guard.shell_mut().handle_dropped_files(
+            &["/tmp/report.txt".into()],
+            (720.0, 420.0),
+            DEFAULT_CAPTURE_WIDTH,
+            DEFAULT_CAPTURE_HEIGHT,
+        );
+    }
+
+    // Wait for all three round-trips (reconnect -> Connected, file_push -> composer path, artifact_pull -> preview).
+    let done_deadline = Instant::now() + Duration::from_secs(4);
+    let mut all_done = false;
+    while Instant::now() < done_deadline {
+        if let Ok(guard) = rt.lock() {
+            let link_ok = guard
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == "rem-1")
+                .is_some_and(|s| s.link_state == SessionLinkState::Connected)
+                && guard.shell().terminal().link_state() == SessionLinkState::Connected;
+            let drop_ok = guard
+                .shell()
+                .terminal()
+                .composer_draft()
+                .contains("/tmp/report.txt");
+            let art_ok = guard
+                .shell()
+                .right_panel()
+                .artifacts
+                .first()
+                .is_some_and(|a| a.preview.contains("Pulled remote body via owod"));
+            if link_ok && drop_ok && art_ok {
+                all_done = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        all_done,
+        "expected reconnect, file_push, and artifact_pull round-trips to complete"
+    );
+
+    let calls = recorded_calls
+        .lock()
+        .map_err(|_| "calls lock")?
+        .clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(act, args)| act == "reconnect" && args.get("host_id") == Some(&json!("mini"))),
+        "expected ptyd reconnect call with host_id=mini"
+    );
+    assert!(
+        calls.iter().any(|(act, args)| {
+            act == "file_push"
+                && args.get("host_id") == Some(&json!("mini"))
+                && args.get("local_path") == Some(&json!("/tmp/report.txt"))
+        }),
+        "expected ptyd file_push call"
+    );
+    assert!(
+        calls.iter().any(|(act, args)| {
+            act == "artifact_pull"
+                && args
+                    .get("artifact")
+                    .and_then(|a| a.get("artifact_id"))
+                    == Some(&json!("art-e2e-150"))
+        }),
+        "expected ptyd artifact_pull call"
+    );
+
+    mux_stop.store(true, Ordering::Release);
+    ptyd_stop.store(true, Ordering::Release);
+    let _ = mux_handle.join();
+    let _ = ptyd_handle.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

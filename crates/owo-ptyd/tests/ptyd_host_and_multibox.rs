@@ -9,8 +9,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,11 +25,12 @@ use owo_ctl::{
     PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use owo_ptyd::{
-    build_ssh_session_args, build_ssm_session_args, parse_workspace_uri, sha256_bytes,
+    build_ability_manifest, build_ssh_session_args, build_ssm_session_args,
+    default_ssh_control_dir, parse_workspace_uri, sha256_bytes, validate_control_path_str,
     ArtifactStorageKind, AuthRotationHook, AuthSwitchTier, BoxLinkTracker, CommandOutput,
     CommandRunner, CreateSessionParams, LinkState, MapWorkspaceResolver, MultiBoxError, PtydConfig,
-    PtydDaemon, PtydService, TransportKind, MAX_RPC_SCROLLBACK_BYTES, SERVICE_ID,
-    WAKE_GRACE_WINDOW_MS,
+    PtydDaemon, PtydService, TransportKind, MAX_RPC_SCROLLBACK_BYTES, MAX_SSH_CONTROL_PATH_BYTES,
+    SERVICE_ID, WAKE_GRACE_WINDOW_MS,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -1456,5 +1457,278 @@ fn live_owod_ptyd_auth_handoff_auto_wires_owod_rotation_hook_and_injects_env() -
     daemon.stop();
     server.stop();
     let _ = auth_handle.join();
+    Ok(())
+}
+
+#[test]
+fn issue_150_control_path_enforces_sun_len_and_manifest_budget() -> TestResult {
+    // Default SSH control dir resolves to a short hardened 0700 path under temp dir.
+    let ctl_dir = default_ssh_control_dir()?;
+    let meta = fs::symlink_metadata(&ctl_dir)?;
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    assert!(validate_control_path_str(&ctl_dir.join("%C")).is_ok());
+
+    // Exact SUN_LEN - 1 boundary: 62-byte dir + "/%C" => 62 + 1 + 40 = 103 bytes (allowed).
+    let dir_62 = format!("/{}", "a".repeat(61));
+    assert_eq!(dir_62.len(), 62);
+    let ok_path = PathBuf::from(&dir_62).join("%C");
+    assert!(validate_control_path_str(&ok_path).is_ok());
+
+    // 63-byte dir + "/%C" => 63 + 1 + 40 = 104 bytes (exceeds macOS SUN_LEN - 1 = 103).
+    let dir_63 = format!("/{}", "a".repeat(62));
+    assert_eq!(dir_63.len(), 63);
+    let too_long_path = PathBuf::from(&dir_63).join("%C");
+    let err = validate_control_path_str(&too_long_path)
+        .err()
+        .ok_or("expected SUN_LEN rejection")?;
+    assert_eq!(err.error_code(), ErrorCode::InvalidParams);
+
+    // Literal 104-byte path (without %C) also fails closed.
+    let literal_104 = PathBuf::from(format!("/{}", "b".repeat(MAX_SSH_CONTROL_PATH_BYTES)));
+    assert_eq!(literal_104.to_string_lossy().len(), 104);
+    assert!(validate_control_path_str(&literal_104).is_err());
+
+    // RegisterParams with build_ability_manifest stays strictly < 8 KiB Darwin AF_UNIX sendspace.
+    let manifest_bytes = serde_json::to_vec(&build_ability_manifest())?;
+    assert!(
+        manifest_bytes.len() < 8_192,
+        "manifest bytes ({}) must stay under 8 KiB",
+        manifest_bytes.len()
+    );
+
+    Ok(())
+}
+
+struct RecordingRunner {
+    check_ok: Mutex<bool>,
+    scp_ok: Mutex<bool>,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl RecordingRunner {
+    fn new(check_ok: bool, scp_ok: bool) -> Self {
+        Self {
+            check_ok: Mutex::new(check_ok),
+            scp_ok: Mutex::new(scp_ok),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+}
+
+impl CommandRunner for RecordingRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError> {
+        if let Ok(mut g) = self.calls.lock() {
+            g.push((program.to_owned(), args.to_vec()));
+        }
+        if program == "ssh" && args.iter().any(|a| a == "check") {
+            let ok = self.check_ok.lock().is_ok_and(|g| *g);
+            return Ok(CommandOutput {
+                status_code: if ok { 0 } else { 255 },
+                stdout: Vec::new(),
+                stderr: if ok {
+                    Vec::new()
+                } else {
+                    b"Control socket connect failed".to_vec()
+                },
+            });
+        }
+        if program == "ssh" && args.iter().any(|a| a == "exit") {
+            return Ok(CommandOutput {
+                status_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        if program == "scp" {
+            let ok = self.scp_ok.lock().is_ok_and(|g| *g);
+            return Ok(CommandOutput {
+                status_code: if ok { 0 } else { 1 },
+                stdout: Vec::new(),
+                stderr: if ok {
+                    Vec::new()
+                } else {
+                    b"scp transfer failed".to_vec()
+                },
+            });
+        }
+        Ok(CommandOutput {
+            status_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn issue_150_reconnect_clears_stale_controlmaster_and_handles_ssm() -> TestResult {
+    let dir = ScratchDir::new("reconn150")?;
+    let ctl_dir = PathBuf::from(format!("/tmp/oc150r-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ctl_dir);
+    fs::create_dir_all(&ctl_dir)?;
+    fs::set_permissions(&ctl_dir, fs::Permissions::from_mode(0o700))?;
+
+    // Plant a dead/stale Unix socket inside `ctl_dir` (bound then listener dropped -> ECONNREFUSED).
+    let stale_sock = ctl_dir.join("stale-dead-ctl");
+    {
+        let _listener = UnixListener::bind(&stale_sock)?;
+    }
+    assert!(stale_sock.exists());
+
+    let runner = Arc::new(RecordingRunner::new(false, true));
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.ssh_control_dir = ctl_dir.clone();
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    let mut svc = PtydService::open(cfg)?;
+
+    let _ = svc
+        .boxes_mut()
+        .register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
+
+    // 1. Failing SSH reconnect runs `ssh -O check`, then `ssh -O exit`, removes stale socket, and marks Disconnected.
+    let snap = svc.reconnect_box("mini")?;
+    assert_eq!(snap.link_state, LinkState::Disconnected);
+    assert!(
+        !stale_sock.exists(),
+        "stale unconnectable ControlMaster socket must be removed on failed reconnect"
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2, "expected check + exit calls");
+    assert_eq!(calls[0].0, "ssh");
+    assert!(calls[0].1.windows(2).any(|w| w == ["-O", "check"]));
+    assert_eq!(calls[1].0, "ssh");
+    assert!(calls[1].1.windows(2).any(|w| w == ["-O", "exit"]));
+    assert!(calls[1].1.iter().any(|a| a == "dev@mini"));
+
+    // 2. SSM box with no live PTY transitions cleanly out of Reconnecting -> Disconnected (never stuck).
+    let _ = svc.boxes_mut().register_box(
+        "ssm-box",
+        TransportKind::Ssm,
+        Some("i-0123456789abcdef0".into()),
+    )?;
+    let ssm_disconnected = svc.reconnect_box("ssm-box")?;
+    assert_eq!(ssm_disconnected.link_state, LinkState::Disconnected);
+
+    // 3. SSM box with a live PTY session transitions cleanly out of Reconnecting -> Connected.
+    let _ = svc.create_session(CreateSessionParams {
+        session_id: Some("ssm-live".into()),
+        title: "SSM Shell".into(),
+        folder_id: None,
+        host_id: Some("ssm-box".into()),
+        transport: Some(TransportKind::Ssm),
+        ssh_target: Some("i-0123456789abcdef0".into()),
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        spawn_pty: true,
+    })?;
+    let ssm_connected = svc.reconnect_box("ssm-box")?;
+    assert_eq!(ssm_connected.link_state, LinkState::Connected);
+
+    let _ = fs::remove_dir_all(&ctl_dir);
+    Ok(())
+}
+
+#[test]
+fn issue_150_file_push_probes_controlmaster_runs_hardened_scp_and_rejects_unsafe_inputs(
+) -> TestResult {
+    let dir = ScratchDir::new("push150")?;
+    let ctl_dir = PathBuf::from(format!("/tmp/oc150p-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ctl_dir);
+    fs::create_dir_all(&ctl_dir)?;
+    fs::set_permissions(&ctl_dir, fs::Permissions::from_mode(0o700))?;
+
+    let runner = Arc::new(RecordingRunner::new(true, true));
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.ssh_control_dir = ctl_dir.clone();
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    let mut svc = PtydService::open(cfg)?;
+    let _ = svc
+        .boxes_mut()
+        .register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
+
+    // Valid local regular file with spaces/special chars in filename.
+    let upload_file = dir.path().join("my report (1).txt");
+    fs::write(&upload_file, b"hello remote box")?;
+
+    let out = svc.dispatch_action(
+        "file_push",
+        to_map(json!({
+            "host_id": "mini",
+            "local_path": upload_file.to_string_lossy(),
+        }))?,
+    )?;
+    assert_eq!(
+        out.get("remote_path").and_then(Value::as_str),
+        Some("/tmp/my_report__1_.txt")
+    );
+    assert_eq!(out.get("byte_len").and_then(Value::as_u64), Some(16));
+    assert_eq!(
+        out.get("control_master_checked").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2, "expected ssh -O check followed by scp");
+    assert_eq!(calls[0].0, "ssh");
+    assert!(calls[0].1.windows(2).any(|w| w == ["-O", "check"]));
+    assert_eq!(calls[1].0, "scp");
+    let scp_args = &calls[1].1;
+    assert!(scp_args.iter().any(|a| a == "-s"));
+    assert!(scp_args.iter().any(|a| a == "ControlMaster=no"));
+    assert!(scp_args.iter().any(|a| a == "BatchMode=yes"));
+    assert!(scp_args.iter().any(|a| a == "ForwardAgent=no"));
+    assert!(scp_args
+        .iter()
+        .any(|a| a == &format!("ControlPath={}/%C", ctl_dir.display())));
+    let sep_pos = scp_args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("missing -- separator in scp argv")?;
+    assert_eq!(scp_args[sep_pos + 1], upload_file.to_string_lossy());
+    assert_eq!(scp_args[sep_pos + 2], "dev@mini:/tmp/my_report__1_.txt");
+
+    let count_after_ok = runner.calls().len();
+
+    // Fail-closed security checks: symlink, directory, traversal, relative path, remote traversal, local host.
+    let link_path = dir.path().join("evil-link.txt");
+    symlink(&upload_file, &link_path)?;
+    assert!(svc.push_file("mini", &link_path, None, None).is_err());
+
+    assert!(svc.push_file("mini", dir.path(), None, None).is_err());
+
+    let traversal_local = dir.path().join("..").join("my report (1).txt");
+    assert!(svc.push_file("mini", &traversal_local, None, None).is_err());
+
+    assert!(svc
+        .push_file("mini", Path::new("relative/file.txt"), None, None)
+        .is_err());
+
+    assert!(svc
+        .push_file("mini", &upload_file, Some("/tmp/../etc/passwd"), None)
+        .is_err());
+
+    assert!(svc
+        .push_file("mini", &upload_file, Some("/tmp/bad;rm -rf /"), None)
+        .is_err());
+
+    assert!(svc.push_file("local", &upload_file, None, None).is_err());
+
+    assert_eq!(
+        runner.calls().len(),
+        count_after_ok,
+        "fail-closed rejections must never invoke ssh or scp"
+    );
+
+    let _ = fs::remove_dir_all(&ctl_dir);
     Ok(())
 }

@@ -3741,6 +3741,7 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         cwd: None,
         live: true,
         disconnected: true,
+        link_state: owo_mux::left_rail::SessionLinkState::Disconnected,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 30);
     let disc_resizes: Vec<_> = live_shell
@@ -3764,6 +3765,7 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         cwd: None,
         live: true,
         disconnected: false,
+        link_state: owo_mux::left_rail::SessionLinkState::Connected,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 32);
     let reconn_resizes: Vec<_> = live_shell
@@ -4195,6 +4197,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
             updated_label: "1m ago".into(),
             preview: format!("Bounded preview for doc-{i:02}"),
             path: None,
+            remote_ref: None,
         })
         .collect();
     let mut bulk = String::new();

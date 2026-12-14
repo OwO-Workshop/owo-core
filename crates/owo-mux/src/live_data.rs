@@ -21,6 +21,7 @@ use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
 
 use crate::monitor_wire::DaemonHealthRow;
+use crate::left_rail::SessionLinkState;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
 
@@ -146,6 +147,23 @@ pub struct LivePtySessionMeta {
     pub cwd: Option<PathBuf>,
     pub live: bool,
     pub disconnected: bool,
+    pub link_state: SessionLinkState,
+}
+
+/// Maps a wire `owo-ptyd` `link_state` string (`connected`/`local`, `reconnecting`/`degraded`,
+/// `disconnected`/`offline`) into a canonical [`SessionLinkState`].
+#[must_use]
+pub fn parse_ptyd_link_state(raw: Option<&str>) -> SessionLinkState {
+    match raw
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "reconnecting" | "degraded" => SessionLinkState::Reconnecting,
+        "disconnected" | "offline" => SessionLinkState::Disconnected,
+        _ => SessionLinkState::Connected,
+    }
 }
 
 /// Non-blocking update emitted by [`LiveDataPoller`] and drained on the render/runtime side.
@@ -887,6 +905,7 @@ pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<Artifac
                 updated_label,
                 preview: String::new(),
                 path: Some(path),
+                remote_ref: None,
             }
         })
         .collect()
@@ -936,8 +955,14 @@ pub fn artifact_entry_from_ref(
         .unwrap_or(&artifact.artifact_id)
         .to_owned();
     let kind = artifact_kind_from_ref(artifact, &path);
+    let is_remote = artifact
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"));
     let updated_label = match updated_unix_ms {
         Some(ts) => format_relative_age(now_unix_ms.saturating_sub(ts) / 1_000),
+        None if is_remote => "remote".to_owned(),
         None => fs::symlink_metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -953,6 +978,7 @@ pub fn artifact_entry_from_ref(
         updated_label,
         preview: String::new(),
         path: Some(path),
+        remote_ref: is_remote.then(|| artifact.clone()),
     })
 }
 
@@ -1816,10 +1842,8 @@ pub fn map_ptyd_sessions(
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "local")
             .map_or_else(|| fallback_host.to_owned(), ToOwned::to_owned);
-        let disconnected = obj
-            .get("link_state")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("disconnected"));
+        let link_state = parse_ptyd_link_state(obj.get("link_state").and_then(Value::as_str));
+        let disconnected = link_state == SessionLinkState::Disconnected;
         out.push(LivePtySessionMeta {
             session_id: session_id.to_owned(),
             title,
@@ -1829,6 +1853,7 @@ pub fn map_ptyd_sessions(
             cwd,
             live,
             disconnected,
+            link_state,
         });
     }
     out

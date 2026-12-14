@@ -41,9 +41,9 @@ use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
     map_ptyd_sessions, map_service_health_to_daemons_with_sampler, map_speak_dictations,
-    merge_artifacts, merge_auth_providers, open_artifact_externally, sample_cpu_cores,
-    sample_memory, sample_volumes, DaemonProcessSampler, LiveDataPoller, LiveDataProbes,
-    LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
+    merge_artifacts, merge_auth_providers, open_artifact_externally, parse_ptyd_link_state,
+    sample_cpu_cores, sample_memory, sample_volumes, DaemonProcessSampler, LiveDataPoller,
+    LiveDataProbes, LiveDataUpdate, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -1676,6 +1676,11 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
     ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
     config_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
+    ptyd_session_link_states: HashMap<String, SessionLinkState>,
+    ptyd_box_link_states: HashMap<String, SessionLinkState>,
+    ptyd_session_hosts: HashMap<String, String>,
+    pulled_artifact_paths: HashMap<String, PathBuf>,
+    pending_ptyd_refresh: bool,
     helper_agent_runner: Arc<dyn HelperAgentRunner>,
     helper_agent_pref: HelperAgentPreference,
     helper_agent_timeout: Duration,
@@ -1799,6 +1804,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             discovered_service_plugins: BTreeMap::new(),
             ptyd_remote_hosts: BTreeMap::new(),
             config_remote_hosts: BTreeMap::new(),
+            ptyd_session_link_states: HashMap::new(),
+            ptyd_box_link_states: HashMap::new(),
+            ptyd_session_hosts: HashMap::new(),
+            pulled_artifact_paths: HashMap::new(),
+            pending_ptyd_refresh: false,
             helper_agent_runner: Arc::new(LocalCliHelperAgentRunner),
             helper_agent_pref: HelperAgentPreference::Auto,
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
@@ -2017,6 +2027,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             },
         );
         let _ = self.sync_live_session_statuses(0);
+        self.apply_ptyd_link_states();
         Ok(())
     }
 
@@ -2185,31 +2196,72 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Vec::with_capacity(self.session_activity.len());
         let idle_timeout_ms = self.pty_idle_timeout_ms;
         let prompt_settle_ms = self.pty_prompt_settle_ms;
+        let existing_link_states: HashMap<String, SessionLinkState> = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| (s.id.clone(), s.link_state))
+            .collect();
+        let existing_hosts: HashMap<String, String> = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| (s.id.clone(), s.host.clone()))
+            .collect();
         for (sid, act) in &mut self.session_activity {
             if sid == &active_id {
                 act.needs_attention = false;
             }
             let quiet_ms = now_ms.saturating_sub(act.last_output_ms);
-            let (status, link_state, disconnected) = if act.pty_error {
-                (SessionStatus::Error, SessionLinkState::Disconnected, true)
+            let base_status = if act.pty_error {
+                SessionStatus::Error
             } else if act.needs_attention {
-                (
-                    SessionStatus::NeedsAttention,
-                    SessionLinkState::Connected,
-                    false,
-                )
+                SessionStatus::NeedsAttention
             } else if act.activity_signal == AgentActivitySignal::Busy {
-                (SessionStatus::Running, SessionLinkState::Connected, false)
+                SessionStatus::Running
             } else if act.activity_signal == AgentActivitySignal::IdlePrompt {
                 if quiet_ms >= prompt_settle_ms {
-                    (SessionStatus::Idle, SessionLinkState::Connected, false)
+                    SessionStatus::Idle
                 } else {
-                    (SessionStatus::Running, SessionLinkState::Connected, false)
+                    SessionStatus::Running
                 }
             } else if quiet_ms < idle_timeout_ms {
-                (SessionStatus::Running, SessionLinkState::Connected, false)
+                SessionStatus::Running
             } else {
-                (SessionStatus::Idle, SessionLinkState::Connected, false)
+                SessionStatus::Idle
+            };
+            let ptyd_link = self
+                .ptyd_session_link_states
+                .get(sid)
+                .copied()
+                .or_else(|| {
+                    self.ptyd_session_hosts
+                        .get(sid)
+                        .and_then(|h| self.ptyd_box_link_states.get(h))
+                        .copied()
+                })
+                .or_else(|| {
+                    existing_hosts
+                        .get(sid)
+                        .and_then(|h| self.ptyd_box_link_states.get(h))
+                        .copied()
+                });
+            let (status, link_state, disconnected) = if let Some(ls) = ptyd_link {
+                let disc = ls == SessionLinkState::Disconnected;
+                let st = if disc {
+                    SessionStatus::Error
+                } else {
+                    base_status
+                };
+                (st, ls, disc)
+            } else if act.pty_error {
+                (SessionStatus::Error, SessionLinkState::Disconnected, true)
+            } else if existing_link_states.get(sid) == Some(&SessionLinkState::Reconnecting) {
+                (base_status, SessionLinkState::Reconnecting, false)
+            } else {
+                (base_status, SessionLinkState::Connected, false)
             };
             updates.push((sid.clone(), status, link_state, disconnected));
         }
@@ -2440,7 +2492,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         live_refs.sort_by_key(|a| std::cmp::Reverse(a.0));
         let live_entries: Vec<ArtifactEntry> = live_refs
             .iter()
-            .filter_map(|(ts, art)| artifact_entry_from_ref(art, Some(*ts), now_ms))
+            .filter_map(|(ts, art)| {
+                let mut entry = artifact_entry_from_ref(art, Some(*ts), now_ms)?;
+                if let Some(cached) = self.pulled_artifact_paths.get(&art.artifact_id) {
+                    entry.path = Some(cached.clone());
+                    entry.remote_ref = None;
+                }
+                Some(entry)
+            })
             .collect();
         let merged = merge_artifacts(&self.polled_artifacts, &live_entries, DEFAULT_MAX_ARTIFACTS);
 
@@ -2837,9 +2896,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return false;
         }
         let now_ms = self.clock.now_ms();
+        let local_host = self.shell.local_hostname().to_owned();
         for s in &sessions {
             self.pty_id_by_session
                 .insert(s.session_id.clone(), s.session_id.clone());
+            self.ptyd_session_link_states
+                .insert(s.session_id.clone(), s.link_state);
+            if !s.host.is_empty() && !s.host.eq_ignore_ascii_case("local") && s.host != local_host {
+                self.ptyd_session_hosts
+                    .insert(s.session_id.clone(), s.host.clone());
+            }
             let entry =
                 self.session_activity
                     .entry(s.session_id.clone())
@@ -2861,6 +2927,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         self.shell.hydrate_live_pty_sessions(&sessions);
+        self.apply_ptyd_link_states();
         let _ = self.sync_live_session_statuses(0);
         true
     }
@@ -3052,13 +3119,249 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         };
         self.ptyd_remote_hosts.clear();
         for item in boxes {
+            if let Some(obj) = item.as_object() {
+                if let Some(hid) = obj
+                    .get("host_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let ls = parse_ptyd_link_state(obj.get("link_state").and_then(Value::as_str));
+                    self.ptyd_box_link_states.insert(hid.to_owned(), ls);
+                }
+            }
             if let Some(slot) = parse_remote_host_slot(item) {
                 self.ptyd_remote_hosts.insert(slot.host_id.clone(), slot);
             }
         }
         let count = self.ptyd_remote_hosts.len();
         self.sync_live_remote_hosts();
+        self.apply_ptyd_link_states();
         count
+    }
+
+    /// Returns the remote `host_id` backing `session_id` when it targets a non-local box.
+    #[must_use]
+    pub fn remote_host_id_for_session(&self, session_id: &str) -> Option<String> {
+        if let Some(hid) = self.ptyd_session_hosts.get(session_id) {
+            if !hid.is_empty() && !hid.eq_ignore_ascii_case("local") {
+                return Some(hid.clone());
+            }
+        }
+        let local_host = self.shell.local_hostname();
+        let sess = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)?;
+        let host = sess.host.trim();
+        if host.is_empty() || host.eq_ignore_ascii_case("local") || host == local_host {
+            return None;
+        }
+        if self.ptyd_remote_hosts.contains_key(host)
+            || self.config_remote_hosts.contains_key(host)
+            || self.ptyd_box_link_states.contains_key(host)
+            || self.shell.is_live_workspace()
+        {
+            return Some(host.to_owned());
+        }
+        None
+    }
+
+    /// Applies an `owo-ptyd` `overview` `StateTable` projection (`sessions[]` + `boxes[]`)
+    /// onto `left_rail` session tiles and the active terminal pane without optimistic override.
+    pub fn apply_ptyd_overview(&mut self, obj: &Map<String, Value>) {
+        if let Some(boxes) = obj.get("boxes").and_then(Value::as_array) {
+            for item in boxes {
+                if let Some(bobj) = item.as_object() {
+                    if let Some(hid) = bobj
+                        .get("host_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ls =
+                            parse_ptyd_link_state(bobj.get("link_state").and_then(Value::as_str));
+                        self.ptyd_box_link_states.insert(hid.to_owned(), ls);
+                    }
+                }
+                if let Some(slot) = parse_remote_host_slot(item) {
+                    self.ptyd_remote_hosts.insert(slot.host_id.clone(), slot);
+                }
+            }
+            self.sync_live_remote_hosts();
+        }
+        if let Some(sessions) = obj.get("sessions").and_then(Value::as_array) {
+            for item in sessions {
+                let Some(sobj) = item.as_object() else {
+                    continue;
+                };
+                let Some(sid) = sobj
+                    .get("id")
+                    .or_else(|| sobj.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let host_id = sobj
+                    .get("host_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(hid) = host_id {
+                    if !hid.eq_ignore_ascii_case("local") {
+                        self.ptyd_session_hosts
+                            .insert(sid.to_owned(), hid.to_owned());
+                    }
+                }
+                let link_state = match sobj.get("link_state").and_then(Value::as_str) {
+                    Some(raw) => parse_ptyd_link_state(Some(raw)),
+                    None => host_id
+                        .and_then(|hid| self.ptyd_box_link_states.get(hid).copied())
+                        .unwrap_or(SessionLinkState::Connected),
+                };
+                self.ptyd_session_link_states
+                    .insert(sid.to_owned(), link_state);
+                if let Some(act) = self.session_activity.get_mut(sid) {
+                    act.pty_error = link_state == SessionLinkState::Disconnected;
+                }
+            }
+        }
+        self.apply_ptyd_link_states();
+    }
+
+    fn apply_ptyd_link_states(&mut self) {
+        let targets: Vec<(String, SessionLinkState)> = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .filter_map(|s| {
+                let ls = self
+                    .ptyd_session_link_states
+                    .get(&s.id)
+                    .copied()
+                    .or_else(|| {
+                        self.ptyd_session_hosts
+                            .get(&s.id)
+                            .and_then(|h| self.ptyd_box_link_states.get(h))
+                            .copied()
+                    })
+                    .or_else(|| self.ptyd_box_link_states.get(&s.host).copied())?;
+                Some((s.id.clone(), ls))
+            })
+            .collect();
+        for (sid, ls) in targets {
+            let _ = self.shell.apply_session_link_state(&sid, ls);
+        }
+    }
+
+    /// Applies an `owo-ptyd` `reconnect` RPC response (`BoxLinkSnapshot`) onto `left_rail` and
+    /// `terminal`, returning the resulting [`SessionLinkState`].
+    pub fn apply_ptyd_reconnect_result(
+        &mut self,
+        ui_session_id: &str,
+        host_id: &str,
+        result: &Map<String, Value>,
+    ) -> SessionLinkState {
+        let ls = parse_ptyd_link_state(result.get("link_state").and_then(Value::as_str));
+        if !host_id.is_empty() {
+            self.ptyd_box_link_states.insert(host_id.to_owned(), ls);
+        }
+        if !ui_session_id.is_empty() {
+            self.ptyd_session_link_states
+                .insert(ui_session_id.to_owned(), ls);
+            if let Some(act) = self.session_activity.get_mut(ui_session_id) {
+                act.pty_error = ls == SessionLinkState::Disconnected;
+            }
+        }
+        self.apply_ptyd_link_states();
+        ls
+    }
+
+    /// Records a failed `ptyd.reconnect` RPC by marking the box and session `Disconnected`.
+    pub fn apply_ptyd_reconnect_error(&mut self, ui_session_id: &str, host_id: &str) {
+        if !host_id.is_empty() {
+            self.ptyd_box_link_states
+                .insert(host_id.to_owned(), SessionLinkState::Disconnected);
+        }
+        if !ui_session_id.is_empty() {
+            self.ptyd_session_link_states
+                .insert(ui_session_id.to_owned(), SessionLinkState::Disconnected);
+            if let Some(act) = self.session_activity.get_mut(ui_session_id) {
+                act.pty_error = true;
+            }
+        }
+        self.apply_ptyd_link_states();
+    }
+
+    /// Applies a completed `ptyd.file_push` response by inserting the uploaded remote path cleanly
+    /// into the active session's composer or PTY.
+    pub fn apply_ptyd_file_push_result(
+        &mut self,
+        ui_session_id: &str,
+        result: &Map<String, Value>,
+        insert_into_composer: bool,
+    ) -> bool {
+        let Some(remote_path) = result
+            .get("remote_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        if !ui_session_id.is_empty() && self.shell.left_rail().active_session_id() != ui_session_id
+        {
+            return false;
+        }
+        self.shell
+            .insert_remote_pushed_path(remote_path, insert_into_composer);
+        true
+    }
+
+    /// Applies a completed `ptyd.artifact_pull` response, caching the local path and loading its
+    /// inline preview or opening it externally when appropriate.
+    pub fn apply_ptyd_artifact_pull_result(
+        &mut self,
+        artifact_id: &str,
+        result: &Map<String, Value>,
+    ) -> bool {
+        let Some(local_str) = result
+            .get("local_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let local_path = PathBuf::from(local_str);
+        self.pulled_artifact_paths
+            .insert(artifact_id.to_owned(), local_path.clone());
+        let updated = self
+            .shell
+            .right_panel_mut()
+            .apply_pulled_artifact(artifact_id, local_path);
+        if let Some(open_path) = self.shell.right_panel_mut().take_pending_artifact_open() {
+            self.handle_artifact_open_request(open_path);
+        }
+        updated
+    }
+
+    /// Records a failed `ptyd.artifact_pull` RPC on the matching Right Panel artifact preview.
+    pub fn apply_ptyd_artifact_pull_error(&mut self, artifact_id: &str, reason: &str) {
+        let _ = self
+            .shell
+            .right_panel_mut()
+            .apply_artifact_pull_error(artifact_id, reason);
+    }
+
+    /// Drains the `ptyd` session/box refresh flag set by `ptyd.link.changed` / `ptyd.session.changed`.
+    pub fn take_ptyd_refresh_requested(&mut self) -> bool {
+        std::mem::take(&mut self.pending_ptyd_refresh)
     }
 
     fn sync_live_plugin_slots(&mut self) {
@@ -3322,6 +3625,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
             }
         }
+        if service_id == Some("ptyd") && key == "overview" && !removed {
+            if let Some(obj) = payload {
+                self.apply_ptyd_overview(obj);
+            }
+        }
         if key == "artifacts" || key.starts_with("artifact.") || key.starts_with("artifacts.") {
             let state_key = format!("{}:{key}", service_id.unwrap_or(""));
             if removed {
@@ -3388,6 +3696,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else if topic.starts_with("speak.") {
             self.audio
                 .set_speak_listening(is_speak_listening(Some(payload)));
+        } else if topic == "ptyd.link.changed" || topic == "ptyd.session.changed" {
+            self.pending_ptyd_refresh = true;
+            if let Some(hid) = payload
+                .get("host_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(raw_ls) = payload.get("link_state").and_then(Value::as_str) {
+                    let ls = parse_ptyd_link_state(Some(raw_ls));
+                    self.ptyd_box_link_states.insert(hid.to_owned(), ls);
+                    self.apply_ptyd_link_states();
+                }
+            }
         }
         if topic.starts_with("artifact.")
             || topic.starts_with("artifacts.")
@@ -3725,6 +4047,18 @@ enum PendingMuxReq {
     },
     PtySessionResize,
     PtySessionClose,
+    PtyReconnect {
+        ui_session_id: String,
+        pty_session_id: Option<String>,
+        host_id: String,
+    },
+    PtyFilePush {
+        ui_session_id: String,
+        insert_into_composer: bool,
+    },
+    PtyArtifactPull {
+        artifact_id: String,
+    },
     PluginLaunch,
 }
 
@@ -4605,6 +4939,116 @@ fn request_pty_session_close<W: io::Write>(
     )
 }
 
+fn request_pty_reconnect<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    ui_session_id: &str,
+    pty_session_id: Option<String>,
+    host_id: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("host_id".into(), Value::String(host_id.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("reconnect".into()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyReconnect {
+            ui_session_id: ui_session_id.to_owned(),
+            pty_session_id,
+            host_id: host_id.to_owned(),
+        },
+    )
+}
+
+struct PtyFilePushSpec<'a> {
+    ui_session_id: &'a str,
+    host_id: &'a str,
+    ssh_target: Option<&'a str>,
+    local_path: &'a str,
+    insert_into_composer: bool,
+}
+
+fn request_pty_file_push<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    spec: PtyFilePushSpec<'_>,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("host_id".into(), Value::String(spec.host_id.to_owned()));
+    args.insert(
+        "local_path".into(),
+        Value::String(spec.local_path.to_owned()),
+    );
+    if let Some(target) = spec.ssh_target {
+        args.insert("ssh_target".into(), Value::String(target.to_owned()));
+    }
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("file_push".into()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyFilePush {
+            ui_session_id: spec.ui_session_id.to_owned(),
+            insert_into_composer: spec.insert_into_composer,
+        },
+    )
+}
+
+fn request_pty_artifact_pull<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    artifact: &ArtifactRef,
+    ssh_target: Option<&str>,
+) -> Result<(), CtlError> {
+    let art_val = serde_json::to_value(artifact)
+        .map_err(|err| CtlError::InvalidParams(format!("serialize artifact_pull failed: {err}")))?;
+    let mut args = Map::new();
+    args.insert("artifact".into(), art_val);
+    if let Some(target) = ssh_target {
+        args.insert("ssh_target".into(), Value::String(target.to_owned()));
+    }
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("artifact_pull".into()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtyArtifactPull {
+            artifact_id: artifact.artifact_id.clone(),
+        },
+    )
+}
+
 fn startup_call<S: io::Read + io::Write>(
     stream: &mut S,
     max_frame_bytes: usize,
@@ -4732,6 +5176,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             "buddy.audio.cmd".to_owned(),
             "buddy.pack.updated".to_owned(),
             "speak.*".to_owned(),
+            "ptyd.*".to_owned(),
             "artifact.*".to_owned(),
             "artifacts.*".to_owned(),
         ],
@@ -4932,7 +5377,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             cols,
             rows,
             (actions, auth_actions, buddy_actions),
-            force_owod_refresh,
+            (force_owod_refresh, ptyd_refresh_requested),
             wire_inspector_open,
             display_snapshot,
             workspace_snapshot,
@@ -4962,6 +5407,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let auth_actions = guard.shell_mut().take_auth_actions();
             let buddy_actions = guard.shell_mut().take_buddy_actions();
             let force_owod_refresh = guard.take_owod_refresh_requested();
+            let ptyd_refresh_requested = guard.take_ptyd_refresh_requested();
             let wire_inspector_open =
                 guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector;
             let display_snapshot = guard.persisted_display_state();
@@ -4980,7 +5426,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 cols,
                 rows,
                 (actions, auth_actions, buddy_actions),
-                force_owod_refresh,
+                (force_owod_refresh, ptyd_refresh_requested),
                 wire_inspector_open,
                 display_snapshot,
                 workspace_snapshot,
@@ -5078,6 +5524,36 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             if is_live_ws
                 && ptyd_seen
                 && !box_status_pending
+                && request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "box_status",
+                    PendingMuxReq::PtyBoxStatus,
+                )
+                .is_ok()
+            {
+                box_status_pending = true;
+            }
+        }
+        if ptyd_refresh_requested && ptyd_seen {
+            if !pty_list_pending
+                && request_service_call_empty(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "ptyd",
+                    "session_list",
+                    PendingMuxReq::PtySessionList,
+                )
+                .is_ok()
+            {
+                pty_list_pending = true;
+            }
+            if !box_status_pending
                 && request_service_call_empty(
                     &mut stream,
                     &mut next_req_id,
@@ -5362,7 +5838,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                 }
                 PtyShellAction::ReconnectActive { session_id } => {
-                    let res = if let Some(pty_sid) = pty_map_snapshot.get(&session_id) {
+                    let remote_host = runtime
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.remote_host_id_for_session(&session_id));
+                    let res = if let Some(host_id) = remote_host {
+                        request_pty_reconnect(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            &session_id,
+                            pty_map_snapshot.get(&session_id).cloned(),
+                            &host_id,
+                        )
+                    } else if let Some(pty_sid) = pty_map_snapshot.get(&session_id) {
                         request_pty_stream_open(
                             &mut stream,
                             &mut next_req_id,
@@ -5404,6 +5894,44 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     match res {
                         Ok(()) => pty_bootstrap_pending = true,
                         Err(err) => eprintln!("owo-mux pty reconnect failed: {err}"),
+                    }
+                }
+                PtyShellAction::FilePush {
+                    session_id,
+                    host_id,
+                    ssh_target,
+                    local_path,
+                    insert_into_composer,
+                } => {
+                    if let Err(err) = request_pty_file_push(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        PtyFilePushSpec {
+                            ui_session_id: &session_id,
+                            host_id: &host_id,
+                            ssh_target: ssh_target.as_deref(),
+                            local_path: &local_path,
+                            insert_into_composer,
+                        },
+                    ) {
+                        eprintln!("owo-mux pty file_push failed: {err}");
+                    }
+                }
+                PtyShellAction::ArtifactPull {
+                    artifact,
+                    ssh_target,
+                } => {
+                    if let Err(err) = request_pty_artifact_pull(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &artifact,
+                        ssh_target.as_deref(),
+                    ) {
+                        eprintln!("owo-mux pty artifact_pull failed: {err}");
                     }
                 }
                 PtyShellAction::CloseSession { session_id } => {
@@ -5684,6 +6212,53 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         log_sub_retry_after = None;
                     }
                     PendingMuxReq::PtySessionResize | PendingMuxReq::PtySessionClose => {}
+                    PendingMuxReq::PtyReconnect {
+                        ui_session_id,
+                        pty_session_id,
+                        host_id,
+                    } => {
+                        pty_bootstrap_pending = false;
+                        let link_state = runtime
+                            .lock()
+                            .ok()
+                            .map(|mut guard| {
+                                guard.apply_ptyd_reconnect_result(&ui_session_id, &host_id, &result)
+                            })
+                            .unwrap_or(SessionLinkState::Disconnected);
+                        if link_state == SessionLinkState::Connected {
+                            let target_pty =
+                                pty_session_id.as_deref().unwrap_or(ui_session_id.as_str());
+                            if request_pty_stream_open(
+                                &mut stream,
+                                &mut next_req_id,
+                                &mut pending,
+                                max_frame_bytes,
+                                &ui_session_id,
+                                target_pty,
+                            )
+                            .is_ok()
+                            {
+                                pty_bootstrap_pending = true;
+                            }
+                        }
+                    }
+                    PendingMuxReq::PtyFilePush {
+                        ui_session_id,
+                        insert_into_composer,
+                    } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_ptyd_file_push_result(
+                                &ui_session_id,
+                                &result,
+                                insert_into_composer,
+                            );
+                        }
+                    }
+                    PendingMuxReq::PtyArtifactPull { artifact_id } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_ptyd_artifact_pull_result(&artifact_id, &result);
+                        }
+                    }
                     PendingMuxReq::ServiceHealth => {
                         health_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
@@ -5986,6 +6561,24 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     | PendingMuxReq::PtyStreamOpen { .. } => {
                         pty_bootstrap_pending = false;
                         pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    PendingMuxReq::PtyReconnect {
+                        ui_session_id,
+                        host_id,
+                        ..
+                    } => {
+                        pty_bootstrap_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_ptyd_reconnect_error(&ui_session_id, &host_id);
+                        }
+                    }
+                    PendingMuxReq::PtyFilePush { .. } => {
+                        eprintln!("owo-mux pty file_push rejected: {}", error.message);
+                    }
+                    PendingMuxReq::PtyArtifactPull { artifact_id } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_ptyd_artifact_pull_error(&artifact_id, &error.message);
+                        }
                     }
                     _ => {}
                 }
