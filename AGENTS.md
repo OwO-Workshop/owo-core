@@ -1,4 +1,4 @@
-# Agent Guide — `OwO-Workshop/owo-core-v2`
+# Agent Guide — `OwO-Workshop/owo-core`
 
 This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Playfully Powerful")**.
 
@@ -9,7 +9,7 @@ This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Play
 3. **Zero Personal/Machine Paths (`ADR-0002`):** Never commit personal usernames, home directory paths, volume paths, or hardcoded package-manager prefixes into any tracked file.
 4. **Hard Architecture Boundaries:**
    - `crates/owo-cli` MUST have **zero `rusqlite` dependency** (thin RPC wrapper over `owod.sock`).
-   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-buddyd`, `crates/owo-hw-broker`) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`).
+   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-packs`, `crates/owo-buddyd`, `crates/owo-hw-broker`, `crates/owo-stats`, `crates/owo-mux`, `crates/owo-authd`, `crates/owo-ptyd` — 9 crates) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and **zero `std::net::`** usage.
    - Keep `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` clean across the workspace.
 
 ## Verification
@@ -21,12 +21,12 @@ cargo test --workspace
 bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` runs workspace tests, `cargo clippy --workspace --all-targets -- -D warnings`, the `owo-cli` zero-`rusqlite` boundary check, the Zone B1 zero-network crate check, and the `ADR-0002` path leak check.
+`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `OwO Mux.app` bundle layout check (`scripts/package-mux-app.sh --check`), the `owo-cli` zero-`rusqlite` boundary check, the 9-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
 
 ## Ticket runbook
 
 - Merge level: Free rein. Agents may merge after reviews and checks pass (`RULE-013`).
-- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo-v2`.
+- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo`.
 - Merge deploys: no.
 - Autonomous deploy: no.
 - Deploy window and freeze: none.

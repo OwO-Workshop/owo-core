@@ -135,12 +135,15 @@ fn discover_swift_macros_binary() -> Option<PathBuf> {
             }
         }
     }
-    let parent_repo = workspace_root().parent()?.join("owo-macros-v2").join(".build");
-    for profile in ["release", "debug"] {
-        for name in ["owo-macrosd", "owo-macros"] {
-            let candidate = parent_repo.join(profile).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    let workspace_parent = workspace_root().parent()?.to_path_buf();
+    for repo_dir in ["owo-macros", "owo-macros-v2"] {
+        let build_dir = workspace_parent.join(repo_dir).join(".build");
+        for profile in ["release", "debug"] {
+            for name in ["owo-macrosd", "owo-macros"] {
+                let candidate = build_dir.join(profile).join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }

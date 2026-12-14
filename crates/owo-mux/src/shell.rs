@@ -1059,7 +1059,7 @@ fn point_in_v16_rect(r: [f64; 4], x: f64, y: f64) -> bool {
     x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
 }
 
-/// Variant `#16` GPUI Shell state machine and pure scene builder.
+/// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
     buddy_catalog: BuddyCatalog,

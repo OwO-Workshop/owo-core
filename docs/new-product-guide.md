@@ -2,7 +2,7 @@
 
 This guide is the engineering blueprint for adding a parked or third-party product to **The OwO Line v2 ("Playfully Powerful")** with **zero edits to core** (`owod`, `owo-cli`, `owo-mux`, `owo-macros`).
 
-It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 target extensions), [`AGENTS.md`](../AGENTS.md), [`scripts/ci.sh`](../scripts/ci.sh), and the [`owo-ctl`](../crates/owo-ctl/src/lib.rs) protocol contract. Where Wave 0 scaffold checks differ from v2 targets, both are called out explicitly; if anything here conflicts with `CHARTER.md`, `CHARTER.md` wins.
+It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 extensions), [`AGENTS.md`](../AGENTS.md), [`scripts/ci.sh`](../scripts/ci.sh), and the [`owo-ctl`](../crates/owo-ctl/src/lib.rs) protocol contract. If anything here conflicts with `CHARTER.md`, `CHARTER.md` wins.
 
 ---
 
@@ -18,16 +18,16 @@ It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 target ex
 
 ## Workspace & Satellite Repository Topology
 
-`OwO-Workshop/owo-core-v2` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single Rust Cargo workspace (`Cargo.toml`):
+`OwO-Workshop/owo-core` consolidates the retired 8-repo core split (`owo-spec`, `owo-control`, `owo-mux`) into a single Rust Cargo workspace (`Cargo.toml`):
 
 | Scope | Crates / Role |
 |---|---|
-| `OwO-Workshop/owo-core-v2` | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) + `spec/` schemas & assets |
-| `OwO-Workshop/owo-speak-v2` | Native Swift / CoreML / ANE dictation & floating `NSPanel` pill (`service_id = "speak"`) |
-| `OwO-Workshop/owo-hardware-v2` | `OwO Pad` (`RP2040`) & `OwO Terminal` (`ESP32-S3`) firmware & hardware stack |
-| `OwO-Workshop/owo-macros-v2` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`) |
-| `OwO-Workshop/owo-harness-v2` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`) |
-| `OwO-Workshop/homebrew-owo-v2` | Homebrew tap and release bottling |
+| `OwO-Workshop/owo-core` | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) + `spec/` schemas & assets |
+| `OwO-Workshop/owo-speak` | Native Swift / CoreML / ANE dictation & floating `NSPanel` pill (`service_id = "speak"`) |
+| OwO Hardware *(paused — post-MVP)* | `OwO Pad` (`RP2040`) & `OwO Terminal` (`ESP32-S3`) firmware & hardware stack (host broker `owo-hw-broker` ships in `owo-core`) |
+| `OwO-Workshop/owo-macros` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`) |
+| `OwO-Workshop/owo-harness` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`) |
+| `OwO-Workshop/homebrew-owo` | Homebrew tap and release bottling |
 
 ---
 
@@ -100,7 +100,7 @@ When your daemon connects to `owod.sock` and completes `hello`, it registers its
 
 ### Naming & Forward-Tolerance Rules
 
-- **Ban `_` in `service_id`:** `CHARTER.md` §10 bans underscores in `service_id` (`^[a-z0-9][a-z0-9-]{0,31}$`) so MCP tool names (`owo_<service>_<action>`) remain unambiguous. *(Note: Wave 0 `is_valid_service_id` in `crates/owo-ctl/src/model.rs` still permits `_` until v2 model enforcement; new products MUST NOT use `_`.)*
+- **Ban `_` in `service_id`:** `CHARTER.md` §10 and `is_valid_service_id` in `crates/owo-ctl/src/model.rs` ban underscores in `service_id` (`^[a-z0-9][a-z0-9-]{0,31}$`) so MCP tool names (`owo_<service>_<action>`) remain unambiguous.
 - **Forward tolerance:** `AbilityManifest` v2 DTOs include `#[serde(flatten)] extra` and open enums with `Unknown(String)` variants so new capabilities do not break older peers.
 - **MCP sanitization:** `owo mcp` exposes every declared command as `owo_<service>_<action>` and sanitizes third-party tool names and descriptions before passing them to coding agents.
 
@@ -197,7 +197,7 @@ When your daemon connects to `owod.sock` and completes `hello`, it registers its
 
 All product daemons, UIs, CLIs, and MCP bridges connect **outbound-only** to the single control-plane socket:
 
-- **Socket path:** v2 target path is `~/.owo/global/run/owod.sock` (`$OWO_HOME/global/run/owod.sock`) inside a `0700` directory with `0600` socket permissions, falling back to macOS `confstr(_CS_DARWIN_USER_TEMP_DIR)` if the path exceeds `MAX_SUN_PATH_BYTES = 103` bytes. *(Wave 0 `transport.rs` `resolve_socket_path()` currently resolves `$OWO_CTL_SOCK` / `$OWO_RUNTIME_DIR` / `~/Library/Application Support/owo/owod.sock` until v2 layout migration.)*
+- **Socket path:** `resolve_socket_path()` resolves `~/.owo/global/run/owod.sock` (`$OWO_HOME/global/run/owod.sock`, overridable via `$OWO_CTL_SOCK`) inside a `0700` directory with `0600` socket permissions, falling back to macOS `confstr(_CS_DARWIN_USER_TEMP_DIR)` if the path exceeds `MAX_SUN_PATH_BYTES = 103` bytes.
 - **Zero side sockets:** Products MUST NOT bind secondary Unix sockets or HTTP listeners. `RegisterParams::direct_socket_path` / `unix_path` is removed in v2 (`CHARTER.md` §10.2).
 
 ### Kernel Peer Authentication & Framing
@@ -209,7 +209,7 @@ All product daemons, UIs, CLIs, and MCP bridges connect **outbound-only** to the
 3. **Mandatory frame #1 `hello` handshake:**
    - Completes within `HANDSHAKE_TIMEOUT_MS = 2_000` ms.
    - Negotiates `features[]` intersection (`"scm_rights"` is strictly gated to direct local sockets).
-   - `ping_interval_ms = 0` is the v2 App Nap target (`CHARTER.md` §10.6; Wave 0 `HelloResult::validate` currently enforces `1_000..=60_000` around `PING_INTERVAL_MS = 15_000`).
+   - `ping_interval_ms = 0` is supported and default for macOS App Nap compatibility (`CHARTER.md` §10.6; `HelloResult::validate` accepts `0` or `1_000..=60_000`).
 4. **Out-of-band bulk data (`stream.open`):**
    - Bulk audio, video, PTY, or frame streams negotiate `fd` (`SCM_RIGHTS` passing `socket` | `shm` | `blob`) or `inband` only.
    - `owod` brokers authorization and exits the data path (`0%` hub CPU).
@@ -251,7 +251,7 @@ Every control-plane action, state change, and diagnostic record flows through th
    - Slow subscribers receive `log.lagged` from drop-oldest rings rather than stalling `owod`.
    - Subscribers MUST enforce self-log suppression so observing `log.*` never triggers recursive `service.call` feedback loops.
 3. **Local structured JSONL fallback (`owo_ctl::logging::OwoLogger`):**
-   - Before `owod` connects (or during bootstrap/doctor), `OwoLogger` writes `ADR-0002`-redacted JSONL to `0700` dir / `0600` `O_NOFOLLOW` files (defaulting `default_log_dir()` to `~/Library/Logs/OwO` in Wave 0 unless `log_dir` is overridden) with `OWO_LOG` level overrides (`trace|debug|info|warn|error|off`) and size-based rotation.
+   - Before `owod` connects (or during bootstrap/doctor), `OwoLogger` writes `ADR-0002`-redacted JSONL to `0700` dir / `0600` `O_NOFOLLOW` files (`default_log_dir()` resolves `$OWO_HOME/global/logs` unless `log_dir` is overridden) with `OWO_LOG` level overrides (`trace|debug|info|warn|error|off`) and size-based rotation.
 4. **Deterministic replay & Genesis config history:**
    - Every routed message/event carries `(hub_epoch, seq: u64)`.
    - Recorded streams feed a pure `step(state, event)` reducer powering both `owo replay` and the `⌘M ×2` Wire Inspector (`< 1 ms` replay).
@@ -309,9 +309,12 @@ Before opening or merging any PR, verify all architectural boundaries locally us
 test -s docs/new-product-guide.md && bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` enforces all five workspace gates:
-1. `cargo test --workspace`
-2. `cargo clippy --workspace --all-targets -- -D warnings` (`unwrap_used`, `expect_used`, `panic` denied)
-3. Zero `rusqlite` in `crates/owo-cli`
-4. Zero `reqwest` / `hyper` / `ureq` in Zone B1 crates (`owod`, `owo-ctl`, `owo-buddyd`, `owo-hw-broker`)
-5. `ADR-0002` regex scan across all tracked non-binary files (`git ls-files`)
+`scripts/ci.sh` enforces all 8 workspace gates:
+1. `cargo test --workspace --locked --all-features`
+2. `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings` (`unwrap_used`, `expect_used`, `panic` denied)
+3. Schema & workspace `owo-component.json` manifest validation (`python3 scripts/validate-schemas.py`)
+4. Micro-benchmark smoke gate (`cargo bench -p owo-mux --locked --bench buddy_sprites_bench -- --test`)
+5. `OwO Mux.app` bundle layout check (`bash scripts/package-mux-app.sh --check`)
+6. Zero `rusqlite` in `crates/owo-cli`
+7. Zero HTTP/network crates (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and zero `std::net::` in all 9 Zone B1 crates (`owod`, `owo-ctl`, `owo-packs`, `owo-buddyd`, `owo-hw-broker`, `owo-stats`, `owo-mux`, `owo-authd`, `owo-ptyd`)
+8. `ADR-0002` regex scan across all tracked non-binary files (`git ls-files`)

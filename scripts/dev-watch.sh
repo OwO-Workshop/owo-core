@@ -144,7 +144,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 watch_paths=("crates/owo-mux/src" "crates/owo-mux/Cargo.toml")
-[ -d "crates/owo-mux/src" ] || die "crates/owo-mux/src not found" "must run inside owo-core-v2 repository." "invoke scripts/dev-watch.sh from the owo-core-v2 repo."
+[ -d "crates/owo-mux/src" ] || die "crates/owo-mux/src not found" "must run inside owo-core repository." "invoke scripts/dev-watch.sh from the owo-core repo."
 
 releases_dir="$HOME/.owo/global/releases"
 current_link="$releases_dir/current"

@@ -18,7 +18,7 @@ members = [
 version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/OwO-Workshop/owo-core-v2"
+repository = "https://github.com/OwO-Workshop/owo-core"
 
 [workspace.dependencies]
 libc = "0.2"
