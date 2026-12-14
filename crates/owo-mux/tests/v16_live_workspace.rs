@@ -3592,13 +3592,13 @@ fn ticket_189_helper_agent_argv_and_prompt_context_are_exact() {
     assert_eq!(
         args,
         vec![
-            "--print",
             "--output-format",
             "text",
             "--effort",
             "low",
             "--print-timeout",
             "90s",
+            "--print",
             formatted.as_str(),
         ]
     );
@@ -3613,7 +3613,6 @@ fn ticket_189_helper_agent_argv_and_prompt_context_are_exact() {
     assert_eq!(
         args_conv,
         vec![
-            "--print",
             "--output-format",
             "text",
             "--effort",
@@ -3622,6 +3621,7 @@ fn ticket_189_helper_agent_argv_and_prompt_context_are_exact() {
             "45s",
             "--conversation",
             "conv-42",
+            "--print",
             formatted.as_str(),
         ]
     );
@@ -3635,7 +3635,7 @@ fn ticket_189_helper_agent_argv_and_prompt_context_are_exact() {
     assert_eq!(claude_prog, "claude");
     assert_eq!(
         claude_args,
-        vec!["-p", "--output-format", "text", formatted.as_str()]
+        vec!["--output-format", "text", "-p", formatted.as_str()]
     );
 
     let (codex_prog, codex_args) = build_helper_agent_argv(

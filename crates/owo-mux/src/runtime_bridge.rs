@@ -848,7 +848,6 @@ pub fn build_helper_agent_argv(
         HelperAgentKind::Agy => {
             let timeout_secs = timeout.as_secs().max(1);
             let mut args = vec![
-                "--print".to_owned(),
                 "--output-format".to_owned(),
                 "text".to_owned(),
                 "--effort".to_owned(),
@@ -860,15 +859,17 @@ pub fn build_helper_agent_argv(
                 args.push("--conversation".to_owned());
                 args.push(cid.to_owned());
             }
+            // `--print` consumes the immediately following argv element as its prompt in `agy`.
+            args.push("--print".to_owned());
             args.push(prompt_with_context.to_owned());
             (kind.program(), args)
         }
         HelperAgentKind::Claude => (
             kind.program(),
             vec![
-                "-p".to_owned(),
                 "--output-format".to_owned(),
                 "text".to_owned(),
+                "-p".to_owned(),
                 prompt_with_context.to_owned(),
             ],
         ),
@@ -7420,5 +7421,71 @@ mod tests {
             "flaring"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ticket_205_build_helper_agent_argv_places_print_flag_immediately_before_prompt() {
+        let prompt = "[OwO Helper Context]\nsummary\n\n[User Request]\nhi";
+
+        let (agy_prog, agy_args) =
+            build_helper_agent_argv(HelperAgentKind::Agy, prompt, None, Duration::from_secs(90));
+        assert_eq!(agy_prog, "agy");
+        assert_eq!(
+            agy_args,
+            vec![
+                "--output-format",
+                "text",
+                "--effort",
+                "low",
+                "--print-timeout",
+                "90s",
+                "--print",
+                prompt,
+            ]
+        );
+        assert_eq!(
+            agy_args.windows(2).find(|pair| pair[0] == "--print"),
+            Some(["--print".to_owned(), prompt.to_owned()].as_slice())
+        );
+
+        let (agy_conv_prog, agy_conv_args) = build_helper_agent_argv(
+            HelperAgentKind::Agy,
+            prompt,
+            Some("conv-42"),
+            Duration::from_secs(45),
+        );
+        assert_eq!(agy_conv_prog, "agy");
+        assert_eq!(
+            agy_conv_args,
+            vec![
+                "--output-format",
+                "text",
+                "--effort",
+                "low",
+                "--print-timeout",
+                "45s",
+                "--conversation",
+                "conv-42",
+                "--print",
+                prompt,
+            ]
+        );
+        assert_eq!(
+            agy_conv_args.windows(2).find(|pair| pair[0] == "--print"),
+            Some(["--print".to_owned(), prompt.to_owned()].as_slice())
+        );
+
+        let (claude_prog, claude_args) = build_helper_agent_argv(
+            HelperAgentKind::Claude,
+            prompt,
+            None,
+            Duration::from_secs(90),
+        );
+        assert_eq!(claude_prog, "claude");
+        assert_eq!(claude_args, vec!["--output-format", "text", "-p", prompt]);
+        assert_eq!(
+            claude_args.windows(2).find(|pair| pair[0] == "-p"),
+            Some(["-p".to_owned(), prompt.to_owned()].as_slice())
+        );
     }
 }
