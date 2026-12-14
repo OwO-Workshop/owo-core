@@ -383,6 +383,156 @@ pub enum BuddyShellAction {
     },
 }
 
+/// Hard character cap for secret-redacted composer prompts emitted on `mux.prompt_submitted`.
+pub const MAX_MUX_PROMPT_SUMMARY_CHARS: usize = 80;
+
+/// Minimum deduplication window (`ms`) for identical `(topic, summary)` outbound buddy events.
+pub const MUX_BUDDY_EVENT_DEDUP_MS: u64 = 1_500;
+
+/// Minimum cooldown (`ms`) between PTY output-triggered buddy reactions per session (`4 s`).
+pub const MUX_OUTPUT_REACTION_COOLDOWN_MS: u64 = 4_000;
+
+const MAX_PENDING_MUX_BUDDY_EVENTS: usize = 32;
+
+/// Outbound workspace/prompt/output reaction event drained by `runtime_bridge.rs` and emitted
+/// over `owod.sock` via `events.emit` (`topic = "mux.<kind>"`) for `owo-buddyd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxBuddyEvent {
+    pub topic: String,
+    pub summary: String,
+    pub session_id: Option<String>,
+    pub biome: Option<String>,
+}
+
+/// Sanitizes and redacts potential secrets/tokens/env-vars from user prompts or terminal lines
+/// before emitting `mux.*` events to `owod`.
+#[must_use]
+pub fn sanitize_mux_event_summary(raw: &str, max_chars: usize) -> String {
+    let mut redacted = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    let mut redact_next = false;
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            redacted.push(' ');
+        }
+        if redact_next {
+            redacted.push_str("[redacted]");
+            redact_next = false;
+            continue;
+        }
+        let lower_tok = tok.trim_end_matches(':').to_ascii_lowercase();
+        if matches!(lower_tok.as_str(), "bearer" | "basic") {
+            redacted.push_str(tok);
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            if !v.is_empty() && (mux_env_key_sensitive(k) || mux_token_looks_secret(v)) {
+                redacted.push_str(k);
+                redacted.push_str("=[redacted]");
+                continue;
+            }
+        }
+        if mux_token_looks_secret(tok) {
+            redacted.push_str("[redacted]");
+        } else {
+            redacted.push_str(tok);
+        }
+    }
+    let mut out = String::with_capacity(redacted.len().min(max_chars));
+    let mut prev_space = true;
+    for ch in redacted.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn mux_env_key_sensitive(key: &str) -> bool {
+    let upper = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    const PARTS: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "COOKIE",
+        "CREDENTIAL",
+        "BEARER",
+        "JWT",
+    ];
+    PARTS.iter().any(|p| upper.contains(p)) || upper.ends_with("_KEY") || upper == "KEY"
+}
+
+fn mux_token_looks_secret(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']')
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "pk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "eyJ",
+        "npm_",
+        "hf_",
+        "whsec_",
+        "pypi-",
+    ];
+    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    if trimmed.len() >= 28
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("://")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'=' | b'.'))
+    {
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+        if has_digit && has_alpha {
+            return true;
+        }
+    }
+    false
+}
+
 /// Active Master OwO Helper brain selector (`auto | buddy | agy | claude | codex | off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HelperBrainSelection {
@@ -978,6 +1128,9 @@ pub struct BoringShell {
     pending_pty_actions: Vec<PtyShellAction>,
     pending_auth_actions: Vec<AuthShellAction>,
     pending_buddy_actions: Vec<BuddyShellAction>,
+    pending_mux_buddy_events: Vec<MuxBuddyEvent>,
+    last_mux_buddy_event: Option<(String, String, u64)>,
+    last_shell_now_ms: u64,
     last_prop_click: Option<(HabitatPropSide, u64)>,
     pending_refresh: Option<RefreshRequest>,
     pending_workspace_restore: Option<PersistedMuxWorkspace>,
@@ -1133,6 +1286,9 @@ impl BoringShell {
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
+            pending_mux_buddy_events: Vec::new(),
+            last_mux_buddy_event: None,
+            last_shell_now_ms: 0,
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
@@ -1263,6 +1419,9 @@ impl BoringShell {
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
+            pending_mux_buddy_events: Vec::new(),
+            last_mux_buddy_event: None,
+            last_shell_now_ms: 0,
             last_prop_click: None,
             pending_refresh: None,
             pending_workspace_restore: None,
@@ -1474,8 +1633,15 @@ impl BoringShell {
             .get(crate::palette::PaletteKind::Fun, id)
             .is_some()
         {
+            let changed = self.fun_biome_id != id;
             self.fun_biome_id = id.to_owned();
             self.left_rail.set_habitat_biome(id);
+            if changed {
+                let now_ms = self.last_shell_now_ms;
+                let quip = crate::left_rail::HabitatState::biome_thought(id);
+                self.pulse_buddy_reaction("happy", "waving", Some("!"), quip, now_ms);
+                self.queue_mux_buddy_event("mux.biome_changed", id, None, Some(id), now_ms);
+            }
             true
         } else {
             false
@@ -1505,8 +1671,21 @@ impl BoringShell {
                     .map(|p| p.id.clone())
                     .collect();
                 if let Some(next) = cycle_id(&ids, &self.fun_biome_id, delta) {
+                    let changed = self.fun_biome_id != next;
                     self.fun_biome_id = next.clone();
                     self.left_rail.set_habitat_biome(&next);
+                    if changed {
+                        let now_ms = self.last_shell_now_ms;
+                        let quip = crate::left_rail::HabitatState::biome_thought(&next);
+                        self.pulse_buddy_reaction("happy", "waving", Some("!"), quip, now_ms);
+                        self.queue_mux_buddy_event(
+                            "mux.biome_changed",
+                            &next,
+                            None,
+                            Some(&next),
+                            now_ms,
+                        );
+                    }
                 }
                 self.fun_biome_id.clone()
             }
@@ -2589,6 +2768,15 @@ impl BoringShell {
                 session_id: sid.to_owned(),
             });
             self.sync_terminal_session();
+            let now_ms = self.last_shell_now_ms;
+            self.pulse_buddy_reaction(
+                "reacting",
+                "waving",
+                Some("!"),
+                "wrapping up that tab!",
+                now_ms,
+            );
+            self.queue_mux_buddy_event("mux.session_closed", "session closed", None, None, now_ms);
             true
         } else {
             false
@@ -3195,6 +3383,87 @@ impl BoringShell {
     /// Drains queued `owo-buddyd` RPC actions (`prop_event`) for `owod` `service.call` dispatch.
     pub fn take_buddy_actions(&mut self) -> Vec<BuddyShellAction> {
         std::mem::take(&mut self.pending_buddy_actions)
+    }
+
+    /// Queues a rate-limited, secret-redacted workspace event for `owod` `events.emit` (`mux.*`).
+    pub fn queue_mux_buddy_event(
+        &mut self,
+        topic: &str,
+        summary: &str,
+        session_id: Option<&str>,
+        biome: Option<&str>,
+        now_ms: u64,
+    ) {
+        if !topic.starts_with("mux.") {
+            return;
+        }
+        let max_len = if topic == "mux.prompt_submitted" {
+            MAX_MUX_PROMPT_SUMMARY_CHARS
+        } else {
+            120
+        };
+        let clean_summary = sanitize_mux_event_summary(summary, max_len);
+        if let Some((ref prev_topic, ref prev_summary, prev_ms)) = self.last_mux_buddy_event {
+            if prev_topic == topic
+                && prev_summary == &clean_summary
+                && now_ms.saturating_sub(prev_ms) < MUX_BUDDY_EVENT_DEDUP_MS
+            {
+                return;
+            }
+        }
+        self.last_mux_buddy_event = Some((topic.to_owned(), clean_summary.clone(), now_ms));
+        if self.pending_mux_buddy_events.len() >= MAX_PENDING_MUX_BUDDY_EVENTS {
+            let _ = self.pending_mux_buddy_events.remove(0);
+        }
+        self.pending_mux_buddy_events.push(MuxBuddyEvent {
+            topic: topic.to_owned(),
+            summary: clean_summary,
+            session_id: session_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            biome: biome.filter(|b| !b.is_empty()).map(str::to_owned),
+        });
+    }
+
+    /// Drains queued outbound `mux.*` reaction events for `runtime_bridge.rs` (`events.emit`).
+    pub fn take_mux_buddy_events(&mut self) -> Vec<MuxBuddyEvent> {
+        std::mem::take(&mut self.pending_mux_buddy_events)
+    }
+
+    /// Triggers an immediate snappy local pose/bubble reaction across Habitat + Helper + Right Panel.
+    pub fn pulse_buddy_reaction(
+        &mut self,
+        pose: &str,
+        animation: &str,
+        marker: Option<&str>,
+        quip: &str,
+        now_ms: u64,
+    ) {
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        self.left_rail
+            .pulse_habitat_reaction(pose, animation, marker, quip, now_ms);
+        let trimmed = quip.trim();
+        if !trimmed.is_empty() && !self.helper_modal_open {
+            self.helper_bubble_text = trimmed.to_owned();
+            self.helper_ambient_bubble_until_ms = Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+        }
+        self.anim_dirty = true;
+    }
+
+    /// Records a ticket status change or completion (`mux.ticket_done` / `mux.ticket_updated`)
+    /// with an immediate local buddy reaction pulse.
+    pub fn notify_ticket_update(&mut self, done: bool, title: &str, now_ms: u64) {
+        if done {
+            self.pulse_buddy_reaction(
+                "happy",
+                "celebrate",
+                Some("ok!"),
+                "ticket shipped! nice!",
+                now_ms,
+            );
+            self.queue_mux_buddy_event("mux.ticket_done", title, None, None, now_ms);
+        } else {
+            self.pulse_buddy_reaction("reacting", "waving", Some("!"), "ticket updated!", now_ms);
+            self.queue_mux_buddy_event("mux.ticket_updated", title, None, None, now_ms);
+        }
     }
 
     /// Returns whether Tier 2/3 profile switching requires confirmation (`auth.switch_confirm`,
@@ -4146,6 +4415,14 @@ impl BoringShell {
                     self.pending_buddy_actions.push(BuddyShellAction::Select {
                         buddy_id: next_buddy.clone(),
                     });
+                    let now_ms = self.last_shell_now_ms;
+                    self.queue_mux_buddy_event(
+                        "mux.action",
+                        &format!("species:{next_buddy}"),
+                        None,
+                        None,
+                        now_ms,
+                    );
                 }
                 if hat.is_some() {
                     let prev_gear = match cur_hat {
@@ -4162,6 +4439,15 @@ impl BoringShell {
                             slot: "hat".to_owned(),
                             gear_id: next_gear.map(str::to_owned),
                         });
+                        let now_ms = self.last_shell_now_ms;
+                        let hat_label = next_gear.unwrap_or("none");
+                        self.queue_mux_buddy_event(
+                            "mux.action",
+                            &format!("hat:{hat_label}"),
+                            None,
+                            None,
+                            now_ms,
+                        );
                     }
                 }
                 if accessory.is_some() {
@@ -4233,6 +4519,7 @@ impl BoringShell {
         self.pending_buddy_actions.push(BuddyShellAction::Care {
             action: action.to_owned(),
         });
+        self.queue_mux_buddy_event("mux.action", &format!("care:{action}"), None, None, now_ms);
         self.anim_dirty = true;
     }
 
@@ -8349,12 +8636,31 @@ impl BoringShell {
         now_ms: u64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         self.last_viewport = (logical_width, logical_height);
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
         self.monitor_wire.reduce_motion = reduce;
         self.right_panel.reduce_motion = reduce;
         self.right_panel.speak_buddy_id = self.left_rail.habitat().helper_buddy_id().to_owned();
+        let (hab_pose, _) =
+            self.left_rail
+                .habitat_buddy_pose_and_col(now_ms, self.anim_boot_seed, reduce);
+        let hab_badge = self.left_rail.habitat_buddy_badge();
+        let (rp_pose, rp_badge) = match self.left_rail.active_session().map(|s| s.status) {
+            Some(SessionStatus::Error) => (BuddyPose::Alarmed, BuddyBadge::AlarmQuestion),
+            Some(SessionStatus::NeedsAttention) => (BuddyPose::Waving, BuddyBadge::AlertBang),
+            _ => (hab_pose, hab_badge),
+        };
+        self.right_panel.buddy_pose = rp_pose;
+        self.right_panel.buddy_badge = rp_badge;
+        self.right_panel.buddy_quip = self
+            .left_rail
+            .habitat()
+            .ambient()
+            .quip
+            .clone()
+            .filter(|q| !q.trim().is_empty());
         self.right_panel.is_focused = self.focused_panel == Some(PanelFocus::RightPanel);
 
         // Keep System Monitor agent context & pace synced with live session telemetry.
@@ -8665,6 +8971,7 @@ impl BoringShell {
         }
         self.hold_delete_triggered = false;
         self.last_viewport = (logical_width, logical_height);
+        self.last_shell_now_ms = self.last_shell_now_ms.max(clock.now_ms());
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
@@ -9849,7 +10156,7 @@ impl BoringShell {
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
-                title,
+                title: title.clone(),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: Some(cwd_str),
@@ -9860,6 +10167,15 @@ impl BoringShell {
                 program,
                 args: Vec::new(),
             });
+        let now_ms = self.last_shell_now_ms;
+        self.pulse_buddy_reaction(
+            "reacting",
+            "waving",
+            Some("!"),
+            "fresh terminal ready!",
+            now_ms,
+        );
+        self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
         id
     }
 
@@ -9899,7 +10215,7 @@ impl BoringShell {
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: id.clone(),
-                title,
+                title: title.clone(),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -9910,10 +10226,20 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
+        let now_ms = self.last_shell_now_ms;
+        self.pulse_buddy_reaction(
+            "reacting",
+            "waving",
+            Some("!"),
+            "fresh terminal ready!",
+            now_ms,
+        );
+        self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
         id
     }
 
     fn spawn_quick_session(&mut self, now_ms: u64) -> String {
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
         if self.live_workspace {
             let dir = self.active_session_cwd().to_path_buf();
             return self.spawn_live_shell_in_dir(dir);
@@ -9934,6 +10260,14 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
+        self.pulse_buddy_reaction(
+            "reacting",
+            "waving",
+            Some("!"),
+            "fresh terminal ready!",
+            now_ms,
+        );
+        self.queue_mux_buddy_event("mux.session_created", &id, Some(&id), None, now_ms);
         self.monitor_wire.record_wire_frame(
             now_ms,
             "owo-mux",
@@ -10059,7 +10393,7 @@ impl BoringShell {
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
                 session_id: next_id.clone(),
-                title: display_name,
+                title: display_name.clone(),
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -10070,6 +10404,20 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
+        self.pulse_buddy_reaction(
+            "reacting",
+            "waving",
+            Some("!"),
+            "fresh terminal ready!",
+            now_ms,
+        );
+        self.queue_mux_buddy_event(
+            "mux.session_created",
+            &display_name,
+            Some(&next_id),
+            None,
+            now_ms,
+        );
         self.monitor_wire.record_wire_frame(
             now_ms,
             "owo-mux",
@@ -10701,6 +11049,24 @@ impl BoringShell {
                             && !self.terminal.composer_draft().is_empty())
                     {
                         if let Some(submitted) = self.terminal.composer_submit() {
+                            if !submitted.trim().is_empty() {
+                                let active_sid =
+                                    self.left_rail.active_session_id().to_owned();
+                                self.pulse_buddy_reaction(
+                                    "thinking",
+                                    "typing",
+                                    Some("..."),
+                                    "on it! let's cook!",
+                                    now_ms,
+                                );
+                                self.queue_mux_buddy_event(
+                                    "mux.prompt_submitted",
+                                    &submitted,
+                                    Some(&active_sid),
+                                    None,
+                                    now_ms,
+                                );
+                            }
                             if self.terminal.is_attached() {
                                 self.terminal.clear_selection();
                                 self.terminal.scroll_to_bottom();
@@ -11675,7 +12041,7 @@ impl BoringShell {
                     "key_tap:shift+enter->ctx_agent_newline".to_owned()
                 });
             }
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+            let submitted_ctx_prompt = if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
                 if !agent.draft.text().trim().is_empty() {
                     let submitted = agent.draft.take_text();
                     let session_name = agent.session_name.clone();
@@ -11687,8 +12053,30 @@ impl BoringShell {
                         kind: AgentLogKind::Ok,
                         text: format!("[OK] queued for {session_name} agent"),
                     });
-                    return Some("key_tap:enter->ctx_agent_submit".to_owned());
+                    Some(submitted)
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(submitted) = submitted_ctx_prompt {
+                let active_sid = self.left_rail.active_session_id().to_owned();
+                self.pulse_buddy_reaction(
+                    "thinking",
+                    "typing",
+                    Some("..."),
+                    "on it! let's cook!",
+                    now_ms,
+                );
+                self.queue_mux_buddy_event(
+                    "mux.prompt_submitted",
+                    &submitted,
+                    Some(&active_sid),
+                    None,
+                    now_ms,
+                );
+                return Some("key_tap:enter->ctx_agent_submit".to_owned());
             }
             return Some("key_tap:enter->ctx_agent_empty".to_owned());
         }
@@ -11898,6 +12286,13 @@ impl BoringShell {
                     self.pending_buddy_actions.push(BuddyShellAction::Care {
                         action: care.to_owned(),
                     });
+                    self.queue_mux_buddy_event(
+                        "mux.action",
+                        &format!("care:{care}"),
+                        None,
+                        None,
+                        now_ms,
+                    );
                 }
                 "click:habitat_bubble".to_owned()
             }
@@ -12414,6 +12809,13 @@ impl BoringShell {
         }
         if let Some(slug) = other.strip_prefix("right_ticket_") {
             if self.right_panel.open_ticket_by_id(slug) {
+                let ticket_title = self
+                    .right_panel
+                    .open_ticket_idx
+                    .and_then(|i| self.right_panel.tickets.get(i))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| slug.to_owned());
+                self.queue_mux_buddy_event("mux.ticket_updated", &ticket_title, None, None, now_ms);
                 return format!("click:right_ticket:{slug}");
             }
         }

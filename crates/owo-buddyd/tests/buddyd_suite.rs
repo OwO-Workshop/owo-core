@@ -2216,3 +2216,337 @@ fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown(
 
     Ok(())
 }
+
+#[test]
+fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambient()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_224_mux_reactions");
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+
+    let clock = FakeClock::new(50_000);
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+
+    let (mock_backend, mock_stats) = MockLlmBackend::new("shipping that fix!");
+    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
+    svc.set_local_llm(mock_llm);
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.status().model_loaded);
+
+    // 1. mux.prompt_submitted -> pose "thinking", immediate fallback quip, secret redacted from LLM prompt,
+    //    and background LLM worker drains on tick() with state_dirty = true.
+    let mut prompt_params = Map::new();
+    prompt_params.insert("topic".into(), json!("mux.prompt_submitted"));
+    prompt_params.insert("source_service".into(), json!("mux"));
+    prompt_params.insert(
+        "payload".into(),
+        json!({
+            "summary": "cargo test OPENAI_API_KEY=sk-live1234567890abcdef ghp_secretToken9876543210"
+        }),
+    );
+    let prompt_eff = svc.handle_notify("events.emit", &prompt_params)?;
+    assert!(prompt_eff.state_dirty);
+    let amb_prompt = svc.ambient_state();
+    assert_eq!(amb_prompt.pose, "thinking");
+    assert!(amb_prompt.quip.as_deref().is_some_and(|q| !q.is_empty()));
+
+    // Wait for background LlmWorker to finish, then drain via tick().
+    let mut drained_llm = false;
+    for _ in 0..40 {
+        let tick_eff = svc.tick()?;
+        if svc.ambient_state().quip.as_deref() == Some("shipping that fix!") {
+            assert!(tick_eff.state_dirty);
+            drained_llm = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(drained_llm, "tick() must drain completed LocalLlm ambient quip");
+
+    let captured_prompt = mock_stats
+        .last_prompt
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or("expected mock backend to capture ambient prompt")?;
+    assert!(
+        !captured_prompt.contains("sk-live1234567890abcdef"),
+        "ambient LLM prompt must redact sk-* secrets"
+    );
+    assert!(
+        !captured_prompt.contains("ghp_secretToken9876543210"),
+        "ambient LLM prompt must redact ghp_* tokens"
+    );
+
+    // 2. mux.output_ok -> happy / celebrate + xp boost.
+    clock.advance(AMBIENT_COOLDOWN_MS);
+    let mut ok_params = Map::new();
+    ok_params.insert("topic".into(), json!("mux.output_ok"));
+    ok_params.insert("source_service".into(), json!("mux"));
+    ok_params.insert(
+        "payload".into(),
+        json!({ "summary": "test result: ok. 42 passed; 0 failed" }),
+    );
+    let ok_eff = svc.handle_notify("events.event", &ok_params)?;
+    assert!(ok_eff.state_dirty);
+    assert_eq!(svc.ambient_state().pose, "happy");
+
+    // 3. mux.output_error -> alarmed.
+    clock.advance(AMBIENT_COOLDOWN_MS);
+    let mut err_params = Map::new();
+    err_params.insert("topic".into(), json!("mux.output_error"));
+    err_params.insert("source_service".into(), json!("mux"));
+    err_params.insert(
+        "payload".into(),
+        json!({ "summary": "error[E0308]: mismatched types" }),
+    );
+    let err_eff = svc.handle_notify("events.emit", &err_params)?;
+    assert!(err_eff.state_dirty);
+    assert_eq!(svc.ambient_state().pose, "alarmed");
+
+    // 4. mux.biome_changed -> happy/reacting with biome mention.
+    clock.advance(AMBIENT_COOLDOWN_MS);
+    let mut biome_params = Map::new();
+    biome_params.insert("topic".into(), json!("mux.biome_changed"));
+    biome_params.insert("source_service".into(), json!("mux"));
+    biome_params.insert("payload".into(), json!({ "biome": "halloween" }));
+    let biome_eff = svc.handle_notify("events.emit", &biome_params)?;
+    assert!(biome_eff.state_dirty);
+    assert!(matches!(
+        svc.ambient_state().pose.as_str(),
+        "happy" | "reacting"
+    ));
+
+    // 5. Cycle guard (reaction_depth > 0) and self-log suppression (source_service == "buddy") stay fail-closed.
+    let pose_before = svc.ambient_state().pose;
+    let mut cycle_params = Map::new();
+    cycle_params.insert("topic".into(), json!("mux.output_error"));
+    cycle_params.insert("source_service".into(), json!("mux"));
+    cycle_params.insert("payload".into(), json!({ "reaction_depth": 1, "summary": "loop" }));
+    let cycle_eff = svc.handle_notify("events.emit", &cycle_params)?;
+    assert!(!cycle_eff.state_dirty);
+    assert_eq!(svc.ambient_state().pose, pose_before);
+
+    let mut self_params = Map::new();
+    self_params.insert("topic".into(), json!("mux.output_error"));
+    self_params.insert("source_service".into(), json!(BUDDY_SERVICE_ID));
+    self_params.insert("payload".into(), json!({ "summary": "self echo" }));
+    let self_eff = svc.handle_notify("events.emit", &self_params)?;
+    assert!(!self_eff.state_dirty);
+    assert_eq!(svc.ambient_state().pose, pose_before);
+
+    // 6. pty.command_ok and pty.command_error also route cleanly.
+    let mut pty_ok = Map::new();
+    pty_ok.insert("topic".into(), json!("pty.command_ok"));
+    pty_ok.insert("source_service".into(), json!("ptyd"));
+    pty_ok.insert("payload".into(), json!({ "status": "ok" }));
+    assert!(svc.handle_notify("events.event", &pty_ok)?.state_dirty);
+    assert_eq!(svc.ambient_state().pose, "happy");
+
+    let mut pty_err = Map::new();
+    pty_err.insert("topic".into(), json!("pty.command_error"));
+    pty_err.insert("source_service".into(), json!("ptyd"));
+    pty_err.insert("payload".into(), json!({ "message": "exit status 1" }));
+    assert!(svc.handle_notify("events.event", &pty_err)?.state_dirty);
+    assert_eq!(svc.ambient_state().pose, "alarmed");
+
+    Ok(())
+}
+
+#[test]
+fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_224_live_hub");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    // Seed `display.mode = "fun"` and `buddy.brain = "local_llm"` on `owod` before daemon startup.
+    {
+        let mut admin = CtlClient::connect_with_policy(
+            &sock_path,
+            Duration::from_secs(5),
+            &PeerAuthPolicy::default(),
+        )?;
+        let pid = std::process::id().max(1);
+        let _ = admin.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: "2.0.0".into(),
+                pid,
+                instance_id: format!("test-admin-224-{pid}"),
+            },
+            capabilities: vec!["config.set".into()],
+            features: Vec::new(),
+            required_features: Vec::new(),
+        })?;
+        let mut set_map = Map::new();
+        set_map.insert(
+            "entries".into(),
+            json!([
+                { "key": "display.mode", "value": "fun" },
+                { "key": "buddy.brain", "value": "local_llm" }
+            ]),
+        );
+        let _ = admin.call("config.set", set_map)?;
+    }
+
+    let clock = FakeClock::new(60_000);
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (mock_backend, _mock_stats) = MockLlmBackend::new("metal quip ready!");
+    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
+    svc.set_local_llm(mock_llm);
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.status().model_loaded);
+
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let daemon_handle = {
+        let sock = sock_path.clone();
+        let svc_c = Arc::clone(&shared_svc);
+        let shut_c = Arc::clone(&shutdown);
+        thread::spawn(move || run_owod_service_loop(&sock, svc_c, shut_c))
+    };
+
+    // Connect a mock `mux` peer that registers `service_id = "mux"` and emits `mux.prompt_submitted`.
+    let mut mux_client = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = mux_client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("mux".into()),
+            version: "2.0.0".into(),
+            pid,
+            instance_id: format!("test-mux-224-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into(), "events".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: "mux".into(),
+        version: "2.0.0".into(),
+        abilities: owo_ctl::AbilityManifest::default(),
+        capabilities: vec!["commands".into(), "state".into(), "events".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    let reg_map = match serde_json::to_value(&reg)? {
+        Value::Object(m) => m,
+        _ => return Err("serialize mux register".into()),
+    };
+    let _ = mux_client.call("service.register", reg_map)?;
+
+    // Wait for `buddy` service registration to settle.
+    let mut buddy_ready = false;
+    for _ in 0..40 {
+        let disc = mux_client.call("service.discover", Map::new())?;
+        if disc
+            .get("products")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|s| s.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID))
+            })
+        {
+            buddy_ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(buddy_ready, "owo-buddyd must register on owod");
+
+    // Emit `mux.prompt_submitted` over `owod.sock`!
+    let mut ev_payload = Map::new();
+    ev_payload.insert("summary".into(), json!("cargo test -p owo-buddyd"));
+    let emit = owo_ctl::EventEmitParams {
+        topic: "mux.prompt_submitted".into(),
+        source_service: "mux".into(),
+        payload: ev_payload,
+        hub_epoch: None,
+        seq: None,
+        origin_host: None,
+        hop_count: None,
+    };
+    let emit_map = match serde_json::to_value(&emit)? {
+        Value::Object(m) => m,
+        _ => return Err("serialize events.emit".into()),
+    };
+    let _ = mux_client.call("events.emit", emit_map)?;
+
+    // Poll `state.get` for `buddy.ambient` until both pose == "thinking" and the async LlmWorker
+    // quip ("metal quip ready!") are published via `tick()` + `state.publish`.
+    let mut saw_llm_ambient = false;
+    for _ in 0..80 {
+        let mut get_params = Map::new();
+        get_params.insert("service_id".into(), json!(BUDDY_SERVICE_ID));
+        get_params.insert("key".into(), json!(owo_buddyd::STATE_KEY_AMBIENT));
+        if let Ok(res) = mux_client.call("state.get", get_params) {
+            let entry = res
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|e| e.get("payload"));
+            let pose = entry.and_then(|p| p.get("pose")).and_then(Value::as_str);
+            let quip = entry.and_then(|p| p.get("quip")).and_then(Value::as_str);
+            if pose == Some("thinking") && quip == Some("metal quip ready!") {
+                saw_llm_ambient = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_llm_ambient,
+        "owo-buddyd live loop must subscribe to mux.* events, drain LlmWorker on tick, and publish buddy.ambient"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    let _ = daemon_handle.join();
+    hub_server.stop();
+    Ok(())
+}

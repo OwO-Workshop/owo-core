@@ -996,8 +996,12 @@ impl BuddyService {
 
         // Propagate build_green / build_fail / macro.fired to loaded declarative prop FSMs.
         let prop_event = match event.kind.as_str() {
-            "build_green" => Some(owo_packs::PropTriggerEvent::BuildGreen),
-            "build_fail" | "error" => Some(owo_packs::PropTriggerEvent::BuildFail),
+            "build_green" | "mux.output_ok" | "pty.command_ok" | "mux.ticket_done" => {
+                Some(owo_packs::PropTriggerEvent::BuildGreen)
+            }
+            "build_fail" | "error" | "mux.output_error" | "pty.command_error" => {
+                Some(owo_packs::PropTriggerEvent::BuildFail)
+            }
             "macro.fired" => Some(owo_packs::PropTriggerEvent::MacroFire),
             _ => None,
         };
@@ -2510,6 +2514,9 @@ impl BuddyService {
         if buddy.sprite.animations.contains_key(requested) {
             return requested.to_owned();
         }
+        if requested == "celebrate" && buddy.sprite.animations.contains_key("waving") {
+            return "waving".to_owned();
+        }
         if buddy.sprite.animations.contains_key("typing") {
             return "typing".to_owned();
         }
@@ -2617,6 +2624,28 @@ impl BuddyService {
                         extract_speak_listening(params.get("payload").and_then(Value::as_object));
                     return Ok(self.set_speak_listening(listening));
                 }
+                if topic.starts_with("mux.") || topic.starts_with("pty.") {
+                    let payload_obj = params.get("payload").and_then(Value::as_object);
+                    let source_service = params
+                        .get("source_service")
+                        .or_else(|| params.get("service"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if topic.starts_with("pty.") {
+                            "ptyd"
+                        } else {
+                            "mux"
+                        });
+                    let depth = parse_reaction_depth_fail_closed(params, payload_obj);
+                    let summary = extract_sanitized_event_summary(params, payload_obj);
+                    let event = BrainEvent::new(source_service, topic)
+                        .with_message(summary)
+                        .with_reaction_depth(depth);
+                    return match self.observe_log_event(&event) {
+                        Ok((_, effects)) => Ok(effects),
+                        Err(BuddyError::CycleDetected(_)) => Ok(BuddyEffects::default()),
+                        Err(err) => Err(err),
+                    };
+                }
                 Ok(BuddyEffects::default())
             }
             "log.record" => {
@@ -2691,6 +2720,29 @@ fn extract_speak_listening(payload: Option<&Map<String, Value>>) -> bool {
         .and_then(|p| p.get("state").or_else(|| p.get("status")))
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("listening"))
+}
+
+fn extract_sanitized_event_summary(
+    params: &Map<String, Value>,
+    payload: Option<&Map<String, Value>>,
+) -> String {
+    const KEYS: &[&str] = &["summary", "message", "command", "biome", "title", "status"];
+    let raw = payload
+        .and_then(|p| {
+            KEYS.iter()
+                .find_map(|k| p.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    crate::llm_worker::sanitize_ambient_summary(raw, crate::llm_worker::MAX_AMBIENT_SUMMARY_CHARS)
 }
 
 /// Fail-closed `reaction_depth` extractor: saturates `u64` (`>= 255 -> 255`), checks both
@@ -2779,9 +2831,14 @@ pub fn run_owod_service_loop(
     );
     let _ = client.call("log.subscribe", log_sub)?;
 
-    // 3. Subscribe to `config.changed` and `speak.*` events.
+    // 3. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` events.
     let ev_sub = EventSubscribeParams {
-        topics: vec!["config.changed".to_owned(), "speak.*".to_owned()],
+        topics: vec![
+            "config.changed".to_owned(),
+            "speak.*".to_owned(),
+            "mux.*".to_owned(),
+            "pty.*".to_owned(),
+        ],
         hub_epoch: None,
         since_seq: None,
         extra: Map::new(),

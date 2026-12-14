@@ -6900,3 +6900,417 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loop() -> TestResult {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use owo_buddyd::{
+        BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel, InferenceDevice, LlmBackend,
+        LocalLlmBrain, run_owod_service_loop,
+    };
+    use owo_ctl::{
+        Clock, ConfigSetEntry, InjectBatchParams, InjectEvent, UptimeClock,
+    };
+    use owo_mux::atlas_cache::BuddyPose;
+    use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
+    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::right_panel::{AgentLogKind, AgentLogLine, ContextualAgentState, TicketEntry};
+    use owo_mux::runtime_bridge::{
+        classify_pty_output_reaction, run_owod_mux_loop, write_owod_global_config,
+    };
+    use owo_mux::shell::{
+        sanitize_mux_event_summary, MAX_MUX_PROMPT_SUMMARY_CHARS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
+    };
+    use owo_mux::text_editor::TextEditor;
+    use owo_mux::DisplayMode;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+    let enter_batch = || InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }],
+        extra: Map::new(),
+    };
+
+    struct StaticAmbientBackend {
+        loaded: bool,
+        reply: String,
+    }
+
+    impl LlmBackend for StaticAmbientBackend {
+        fn load(&mut self, _model: &DiscoveredModel) -> Result<InferenceDevice, String> {
+            self.loaded = true;
+            Ok(InferenceDevice::Metal)
+        }
+        fn unload(&mut self) {
+            self.loaded = false;
+        }
+        fn is_loaded(&self) -> bool {
+            self.loaded
+        }
+        fn device(&self) -> InferenceDevice {
+            if self.loaded {
+                InferenceDevice::Metal
+            } else {
+                InferenceDevice::None
+            }
+        }
+        fn generate(
+            &mut self,
+            _prompt: &str,
+            _max_tokens: usize,
+            _deadline: std::time::Instant,
+            _stop_on_json_close: bool,
+        ) -> Result<String, String> {
+            Ok(self.reply.clone())
+        }
+    }
+
+    // 1. Secret redaction & <= 80 char cap on composer prompt summary.
+    let redacted = sanitize_mux_event_summary(
+        "cargo test OPENAI_API_KEY=sk-secret9876543210 ghp_abcdefghijklmnopqrstuvwxyz123456 extra words for length cap check",
+        MAX_MUX_PROMPT_SUMMARY_CHARS,
+    );
+    assert!(!redacted.contains("sk-secret9876543210"));
+    assert!(!redacted.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(redacted.chars().count() <= MAX_MUX_PROMPT_SUMMARY_CHARS);
+
+    // 2. PTY output classifier (pass/error signals + error precedence).
+    assert_eq!(
+        classify_pty_output_reaction(&["test result: ok. 19 passed; 0 failed"]).map(|(t, _)| t),
+        Some("mux.output_ok")
+    );
+    assert_eq!(
+        classify_pty_output_reaction(&["Finished `dev` profile in 0.8s"]).map(|(t, _)| t),
+        Some("mux.output_ok")
+    );
+    assert_eq!(
+        classify_pty_output_reaction(&[
+            "test result: ok",
+            "error[E0308]: mismatched types"
+        ])
+        .map(|(t, _)| t),
+        Some("mux.output_error")
+    );
+
+    // 3. Composer submit, live PTY output reactions (with 4s cooldown), workspace actions,
+    //    ambient bubble protection on same-biome sync, and Right Panel live buddy pose/quip!
+    let clock = ManualClock::new(10_000);
+    let mut rt = MuxRuntime::new_live(
+        clock.clone(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(PathBuf::from(".")),
+    )?;
+    let base_tokens = rt.shell().resolved_theme().tokens;
+    rt.shell_mut()
+        .palette_registry_mut()
+        .register_descriptor(PaletteDescriptor {
+            id: "halloween".into(),
+            short_label: "Halloween".into(),
+            label: "Halloween".into(),
+            tag: "TEST PACK".into(),
+            kind: PaletteKind::Fun,
+            tokens: base_tokens,
+        });
+    rt.shell_mut().set_buddy_installed(true);
+    rt.shell_mut().set_display_mode(DisplayMode::Fun);
+    let _ = rt.shell_mut().take_mux_buddy_events();
+
+    // 3a. Composer submit -> queues mux.prompt_submitted (secret redacted) + snappy pulse.
+    rt.shell_mut().terminal_mut().set_composer_focused(true);
+    rt.shell_mut()
+        .terminal_mut()
+        .push_composer_text("cargo check API_TOKEN=sk-topsecret12345");
+    let _ = rt.inject_in_viewport(&enter_batch(), 1_440, 900)?;
+    let events = rt.shell_mut().take_mux_buddy_events();
+    assert!(
+        events.iter().any(|e| {
+            e.topic == "mux.prompt_submitted"
+                && !e.summary.contains("sk-topsecret12345")
+                && e.summary.contains("cargo check")
+        }),
+        "composer Enter must queue redacted mux.prompt_submitted"
+    );
+    assert_eq!(
+        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
+        Some("thinking")
+    );
+
+    // 3b. Attach real UnixStream PTY pair and verify green pass -> 4s cooldown -> error output.
+    let (mut pty_writer, pty_reader) = UnixStream::pair()?;
+    let active_sid = rt.shell().left_rail().active_session_id().to_owned();
+    rt.attach_live_pty_for_session(&active_sid, active_sid.clone(), pty_reader)?;
+
+    pty_writer.write_all(b"running 4 tests\r\ntest result: ok. 4 passed; 0 failed\r\n")?;
+    pty_writer.flush()?;
+    thread::sleep(Duration::from_millis(15));
+    let _ = rt.poll_active_terminal()?;
+    let ok_events = rt.shell_mut().take_mux_buddy_events();
+    assert!(
+        ok_events.iter().any(|e| e.topic == "mux.output_ok"),
+        "green PTY output must emit mux.output_ok"
+    );
+    assert_eq!(
+        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
+        Some("happy")
+    );
+
+    // Within 4s cooldown, rapid error line is rate-limited.
+    clock.advance(Duration::from_millis(1_000));
+    pty_writer.write_all(b"error[E0425]: cannot find value\r\n")?;
+    pty_writer.flush()?;
+    thread::sleep(Duration::from_millis(15));
+    let _ = rt.poll_active_terminal()?;
+    assert!(
+        rt.shell_mut().take_mux_buddy_events().is_empty(),
+        "output reactions must respect 4s per-session rate limit"
+    );
+
+    // Advance >= 4s -> error line emits mux.output_error and pulses alarmed pose.
+    clock.advance(Duration::from_millis(MUX_OUTPUT_REACTION_COOLDOWN_MS));
+    pty_writer.write_all(b"error[E0308]: mismatched types\r\n")?;
+    pty_writer.flush()?;
+    thread::sleep(Duration::from_millis(15));
+    let _ = rt.poll_active_terminal()?;
+    let err_events = rt.shell_mut().take_mux_buddy_events();
+    assert!(
+        err_events.iter().any(|e| e.topic == "mux.output_error"),
+        "error PTY output after cooldown must emit mux.output_error"
+    );
+    assert_eq!(
+        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
+        Some("alarmed")
+    );
+
+    // 3c. Right Panel mirrors live reactive pose (Alarmed, NOT hardcoded Typing) and quip!
+    rt.shell_mut().right_panel_mut().is_open = true;
+    rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
+        session_name: "owo-core".into(),
+        monogram: "OC".into(),
+        buddy_id: "owo_bot".into(),
+        readout: "live".into(),
+        draft: TextEditor::new(),
+        logs: vec![AgentLogLine {
+            kind: AgentLogKind::Sys,
+            text: "ready".into(),
+        }],
+    });
+    let (scene_err, _) = rt.shell_mut().build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert_eq!(rt.shell().right_panel().buddy_pose, BuddyPose::Alarmed);
+    assert!(
+        scene_err
+            .texts
+            .iter()
+            .any(|t| t.id == "right_ctx_agent_readout" && t.text.contains("uh oh")),
+        "right_ctx_agent_readout must surface live buddy quip"
+    );
+
+    // 3d. Biome switch emits mux.biome_changed; same-biome sync preserves fresh buddy.ambient quip!
+    assert!(rt.shell_mut().select_fun_biome("halloween"));
+    assert!(
+        rt.shell_mut()
+            .take_mux_buddy_events()
+            .iter()
+            .any(|e| e.topic == "mux.biome_changed" && e.biome.as_deref() == Some("halloween"))
+    );
+    let mut amb_obj = Map::new();
+    amb_obj.insert("pose".into(), json!("happy"));
+    amb_obj.insert("animation".into(), json!("celebrate"));
+    amb_obj.insert("quip".into(), json!("spooky green build!"));
+    rt.shell_mut().apply_buddy_ambient(&amb_obj, clock.now_ms());
+    // Re-selecting same biome (e.g. config sync) must NOT overwrite live ambient quip!
+    assert!(rt.shell_mut().select_fun_biome("halloween"));
+    assert_eq!(
+        rt.shell().left_rail().habitat().thought,
+        "spooky green build!"
+    );
+
+    // 3e. Ticket done transition queues mux.ticket_done and pulses happy/Waving.
+    let cwd = PathBuf::from(".");
+    rt.apply_live_data_update(LiveDataUpdate::GithubIssues {
+        cwd: cwd.clone(),
+        refresh: IssuesRefresh {
+            tickets: vec![TicketEntry {
+                id: "#224".into(),
+                title: "Buddy reacts live".into(),
+                status: "in_progress".into(),
+                repo: "OwO-Workshop/owo-core-v2".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                url: None,
+            }],
+            empty_message: String::new(),
+        },
+        updated_unix_ms: 100,
+    });
+    let _ = rt.shell_mut().take_mux_buddy_events();
+    rt.apply_live_data_update(LiveDataUpdate::GithubIssues {
+        cwd,
+        refresh: IssuesRefresh {
+            tickets: vec![TicketEntry {
+                id: "#224".into(),
+                title: "Buddy reacts live".into(),
+                status: "done".into(),
+                repo: "OwO-Workshop/owo-core-v2".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                url: None,
+            }],
+            empty_message: String::new(),
+        },
+        updated_unix_ms: 200,
+    });
+    assert!(
+        rt.shell_mut()
+            .take_mux_buddy_events()
+            .iter()
+            .any(|e| e.topic == "mux.ticket_done"),
+        "ticket transitioning to done must queue mux.ticket_done"
+    );
+
+    // 4. Full 3-way end-to-end loop: owo-mux <-> owod HubServer <-> owo-buddyd (with LocalLlm worker).
+    let tmp = make_temp_dir("owo-224-e2e-loop")?;
+    let sock_path = tmp.join("owod.sock");
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let mut server =
+        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let _ = write_owod_global_config(
+        &sock_path,
+        "owo-224-seed",
+        vec![
+            ConfigSetEntry {
+                key: "display.mode".into(),
+                value: json!("fun"),
+                extra: Map::new(),
+            },
+            ConfigSetEntry {
+                key: "buddy.brain".into(),
+                value: json!("local_llm"),
+                extra: Map::new(),
+            },
+        ],
+    )?;
+
+    let buddy_root = tmp.join("buddy");
+    let models_dir = buddy_root.join("models");
+    fs::create_dir_all(&models_dir)?;
+    fs::write(models_dir.join("qwen2.5-1.5b.gguf"), b"GGUFtestweights")?;
+    fs::write(models_dir.join("tokenizer.json"), b"{}")?;
+
+    let buddy_clock = Arc::new(UptimeClock::new());
+    let mut bcfg = BuddyServiceConfig::new(buddy_root);
+    bcfg.display_mode = "fun".to_owned();
+    bcfg.buddy_enabled = true;
+    bcfg.initial_brain = BrainKind::LocalLlm;
+    let (mut bsvc, _) = BuddyService::new_manual(bcfg, buddy_clock)?;
+    let llm_brain = LocalLlmBrain::with_backend(
+        models_dir,
+        None,
+        Box::new(StaticAmbientBackend {
+            loaded: false,
+            reply: "live metal reaction!".to_owned(),
+        }),
+    )?;
+    bsvc.set_local_llm(llm_brain);
+    for _ in 0..40 {
+        if bsvc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(bsvc.status().model_loaded);
+
+    let shared_buddy = Arc::new(Mutex::new(bsvc));
+    let stop_buddy = Arc::new(AtomicBool::new(false));
+    let buddy_handle = {
+        let sock = sock_path.clone();
+        let svc = Arc::clone(&shared_buddy);
+        let stop = Arc::clone(&stop_buddy);
+        thread::spawn(move || run_owod_service_loop(&sock, svc, stop))
+    };
+
+    let mut mux_rt = MuxRuntime::new_live(
+        ManualClock::new(20_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.clone()),
+    )?;
+    mux_rt.shell_mut().set_buddy_installed(true);
+    mux_rt.shell_mut().set_display_mode(DisplayMode::Fun);
+    mux_rt.shell_mut().right_panel_mut().is_open = true;
+    mux_rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
+        session_name: "e2e".into(),
+        monogram: "E2".into(),
+        buddy_id: "owo_bot".into(),
+        readout: "ok".into(),
+        draft: TextEditor::new(),
+        logs: Vec::new(),
+    });
+    let shared_mux = Arc::new(Mutex::new(mux_rt));
+    let stop_mux = Arc::new(AtomicBool::new(false));
+    let mux_handle = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&shared_mux);
+        let stop = Arc::clone(&stop_mux);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop))
+    };
+
+    // Wait briefly for both daemons to register and exchange initial state.
+    thread::sleep(Duration::from_millis(180));
+
+    // Queue a composer submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
+    // LlmWorker -> state.publish("buddy.ambient") -> state.delta back to owo-mux!
+    {
+        let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
+        guard.shell_mut().terminal_mut().set_composer_focused(true);
+        guard
+            .shell_mut()
+            .terminal_mut()
+            .push_composer_text("cargo test --workspace");
+        let _ = guard.inject_in_viewport(&enter_batch(), 1_440, 900)?;
+    }
+
+    let mut got_live_llm_quip = false;
+    for _ in 0..80 {
+        {
+            let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
+            let (scene, _) = guard.shell_mut().build_scene(1_440, 900, 1.0, 21_000)?;
+            let bubble_ok = scene
+                .texts
+                .iter()
+                .any(|t| t.id == "habitat_bubble_text" && t.text == "live metal reaction!");
+            let right_ok = scene
+                .texts
+                .iter()
+                .any(|t| t.id == "right_ctx_agent_readout" && t.text.contains("live metal reaction!"));
+            if bubble_ok && right_ok {
+                got_live_llm_quip = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        got_live_llm_quip,
+        "end-to-end mux -> owod -> buddyd (LlmWorker) -> buddy.ambient -> mux bubble & right panel loop must succeed"
+    );
+
+    stop_mux.store(true, Ordering::SeqCst);
+    stop_buddy.store(true, Ordering::SeqCst);
+    let _ = mux_handle.join();
+    let _ = buddy_handle.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

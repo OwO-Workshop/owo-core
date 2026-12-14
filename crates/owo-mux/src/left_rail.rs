@@ -1565,6 +1565,58 @@ impl LeftRailState {
         (pose, frame_col)
     }
 
+    /// Computes the active habitat buddy's [`BuddyBadge`] from alert/sleep/ambient marker state.
+    #[must_use]
+    pub fn habitat_buddy_badge(&self) -> BuddyBadge {
+        let is_alert = self.habitat.is_alert
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
+        if is_alert {
+            BuddyBadge::AlertBang
+        } else if self.habitat.ambient.sleeping {
+            BuddyBadge::SleepZz
+        } else {
+            match self.habitat.ambient.marker.as_deref() {
+                Some("zzz") => BuddyBadge::SleepZz,
+                Some("alert" | "warn" | "!") => BuddyBadge::AlertBang,
+                Some("error" | "question" | "?") => BuddyBadge::AlarmQuestion,
+                Some("thinking" | "...") => BuddyBadge::ThinkingDots,
+                Some("ok" | "check" | "green" | "ok!") => BuddyBadge::OkCheck,
+                _ => BuddyBadge::None,
+            }
+        }
+    }
+
+    /// Triggers an immediate local habitat reaction pulse (pose, animation, marker, and bubble
+    /// text) before the async `owo-buddyd` response arrives over `owod.sock`.
+    pub fn pulse_habitat_reaction(
+        &mut self,
+        pose: &str,
+        animation: &str,
+        marker: Option<&str>,
+        quip: &str,
+        now_ms: u64,
+    ) {
+        self.habitat.ambient.pose = Some(pose.to_owned());
+        self.habitat.ambient.animation = Some(animation.to_owned());
+        self.habitat.ambient.marker = marker.map(str::to_owned);
+        let trimmed = quip.trim();
+        if !trimmed.is_empty() {
+            self.habitat.ambient.quip = Some(trimmed.to_owned());
+            // Clear `last_ambient_quip` so the authoritative `owo-buddyd` reply always refreshes.
+            self.habitat.last_ambient_quip = None;
+            self.habitat.ambient_quip_until_ms =
+                Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+            if !self.habitat.is_alert && !self.habitat.ambient.sleeping {
+                self.habitat.thought = trimmed.to_owned();
+                self.habitat.react_ticks = 4;
+                self.habitat.react_accum_ms = 0;
+            }
+        }
+    }
+
     #[must_use]
     pub const fn habitat(&self) -> &HabitatState {
         &self.habitat
@@ -1574,16 +1626,20 @@ impl LeftRailState {
         &mut self.habitat
     }
 
-    /// Updates the habitat's active biome context and emits a biome-aware reaction when not alert.
+    /// Updates the habitat's active biome context and emits a biome-aware reaction when the biome
+    /// actually changes (preserving any active `buddy.ambient` quip on unchanged config syncs).
     pub fn set_habitat_biome(&mut self, biome_id: &str) {
-        if self.habitat.biome_id != biome_id {
+        let changed = self.habitat.biome_id != biome_id;
+        if changed {
             self.habitat.left_prop = HabitatPropFsmView::default();
             self.habitat.right_prop = HabitatPropFsmView::default();
+            self.habitat.biome_id = biome_id.to_owned();
         }
-        self.habitat.biome_id = biome_id.to_owned();
-        if !self.habitat.is_alert {
+        if !self.habitat.is_alert && (changed || self.habitat.thought.is_empty()) {
             self.habitat.thought = HabitatState::biome_thought(biome_id).to_owned();
-            self.habitat.react_ticks = 4;
+            if changed {
+                self.habitat.react_ticks = 4;
+            }
         }
     }
 
@@ -1611,10 +1667,10 @@ impl LeftRailState {
         if let Some(until_ms) = self.habitat.ambient_quip_until_ms {
             if now_ms >= until_ms {
                 self.habitat.ambient_quip_until_ms = None;
-                if !self.habitat.is_alert
-                    && self.habitat.last_ambient_quip.as_deref()
-                        == Some(self.habitat.thought.as_str())
-                {
+                let matches_active_quip = self.habitat.last_ambient_quip.as_deref()
+                    == Some(self.habitat.thought.as_str())
+                    || self.habitat.ambient.quip.as_deref() == Some(self.habitat.thought.as_str());
+                if !self.habitat.is_alert && matches_active_quip {
                     self.habitat.thought = if self.habitat.ambient.sleeping {
                         "zzz...".to_owned()
                     } else {
@@ -4212,20 +4268,7 @@ impl LeftRailState {
 
         let (pose, frame_col) =
             self.habitat_buddy_pose_and_col(opts.now_ms, scene.anim_seed, opts.reduce_motion);
-        let badge = if is_alert {
-            BuddyBadge::AlertBang
-        } else if self.habitat.ambient.sleeping {
-            BuddyBadge::SleepZz
-        } else {
-            match self.habitat.ambient.marker.as_deref() {
-                Some("zzz") => BuddyBadge::SleepZz,
-                Some("alert" | "warn") => BuddyBadge::AlertBang,
-                Some("error" | "question") => BuddyBadge::AlarmQuestion,
-                Some("thinking") => BuddyBadge::ThinkingDots,
-                Some("ok" | "check" | "green") => BuddyBadge::OkCheck,
-                _ => BuddyBadge::None,
-            }
-        };
+        let badge = self.habitat_buddy_badge();
         let effective_hat = self
             .habitat
             .effective_hat_with_gear(&theme.palette_id, opts.buddy_gear_enabled);

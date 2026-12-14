@@ -61,6 +61,9 @@ pub const MAX_QUIP_CHARS: usize = 40;
 /// Hard character cap for interactive `buddy.ask` replies.
 pub const MAX_REPLY_CHARS: usize = 280;
 
+/// Hard character cap for sanitized workspace/PTY summaries included in ambient LLM prompts.
+pub const MAX_AMBIENT_SUMMARY_CHARS: usize = 120;
+
 /// Maximum prompt tokens fed into prefill so context length is never exceeded.
 const MAX_PROMPT_TOKENS: usize = 1024;
 
@@ -632,6 +635,126 @@ pub fn detect_low_battery(threshold_pct: u8) -> bool {
     }
 }
 
+/// Redacts token/key/password/env-assignment substrings before any text enters an LLM prompt.
+#[must_use]
+pub fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut redact_next = false;
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if redact_next {
+            out.push_str("[redacted]");
+            redact_next = false;
+            continue;
+        }
+        let lower_tok = tok.trim_end_matches(':').to_ascii_lowercase();
+        if matches!(lower_tok.as_str(), "bearer" | "basic") {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            if !v.is_empty() && (env_key_looks_sensitive(k) || token_looks_secret(v)) {
+                out.push_str(k);
+                out.push_str("=[redacted]");
+                continue;
+            }
+        }
+        if token_looks_secret(tok) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+fn env_key_looks_sensitive(key: &str) -> bool {
+    let upper = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    const SENSITIVE_PARTS: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "COOKIE",
+        "CREDENTIAL",
+        "BEARER",
+        "JWT",
+    ];
+    SENSITIVE_PARTS.iter().any(|part| upper.contains(part))
+        || upper.ends_with("_KEY")
+        || upper == "KEY"
+}
+
+fn token_looks_secret(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "pk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "eyJ",
+        "npm_",
+        "hf_",
+        "whsec_",
+        "pypi-",
+    ];
+    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    // Redact long opaque credential-like blobs without path separators.
+    if trimmed.len() >= 28
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("://")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'=' | b'.'))
+    {
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+        if has_digit && has_alpha {
+            return true;
+        }
+    }
+    false
+}
+
+/// Redacts secrets, neutralizes prompt-injection tags/controls, and caps ambient summary length.
+#[must_use]
+pub fn sanitize_ambient_summary(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_sensitive_text(raw);
+    sanitize_untrusted_text(&redacted, max_chars)
+}
+
 /// Neutralizes control characters, ChatML tokens, and prompt-injection delimiters in untrusted text.
 #[must_use]
 pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
@@ -733,7 +856,7 @@ pub fn build_ambient_prompt(req: &AmbientLlmRequest) -> String {
         .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
     let safe_service = sanitize_untrusted_text(&req.service, 32);
     let safe_kind = sanitize_untrusted_text(&req.event_kind, 48);
-    let safe_msg = sanitize_untrusted_text(&req.message, 200);
+    let safe_msg = sanitize_ambient_summary(&req.message, MAX_AMBIENT_SUMMARY_CHARS);
     format!(
         "<|im_start|>system\n\
          {persona}\n\
