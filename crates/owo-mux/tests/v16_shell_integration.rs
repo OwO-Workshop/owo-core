@@ -6757,3 +6757,319 @@ fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResul
 
     Ok(())
 }
+
+#[test]
+fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_click(
+) -> TestResult {
+    let clock = ManualClock::new(320_000);
+    let mut shell = BoringShell::with_v16_live_workspace(
+        Some(PathBuf::from("/tmp/demo-ws")),
+        Some("macbook".to_owned()),
+    );
+
+    // Open New Session Picker via Cmd+P.
+    let open = shell.inject_batch(&batch(vec![key_tap("p", &["cmd"], 1)]), &clock)?;
+    assert!(open.session_picker_open);
+    assert_eq!(shell.session_picker_name_draft(), "");
+
+    // Type initial name and verify caret renders at end.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text {
+            text: "alpha beta".into(),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.session_picker_name_draft(), "alpha beta");
+    let (sc_end, hits_end) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let name_box = find_rect(&hits_end, "session_picker_name_input")
+        .ok_or("missing session_picker_name_input hit rect")?;
+    let caret_end_x = sc_end
+        .quads
+        .iter()
+        .find(|q| q.id == "session_picker_name_txt_caret")
+        .ok_or("missing session picker name caret at end")?
+        .x;
+
+    // Move left 2 chars, verify caret moves left, insert mid-string, and backspace + forward delete.
+    let _ = shell.inject_batch(
+        &batch(vec![key_tap("ArrowLeft", &[], 1), key_tap("ArrowLeft", &[], 1)]),
+        &clock,
+    )?;
+    let (sc_mid, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let caret_mid_x = sc_mid
+        .quads
+        .iter()
+        .find(|q| q.id == "session_picker_name_txt_caret")
+        .ok_or("missing session picker name caret mid-string")?
+        .x;
+    assert!(
+        caret_mid_x < caret_end_x,
+        "ArrowLeft must move Session Picker name caret left"
+    );
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "X".into() },
+            key_tap("Backspace", &[], 1),
+            key_tap("Delete", &[], 1),
+            InjectEvent::Text { text: "T".into() },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.session_picker_name_draft(), "alpha beTa");
+
+    // Home jumps to byte 0, inserts prefix; End jumps to end, inserts suffix.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Home", &[], 1)]), &clock)?;
+    let (sc_home, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let caret_home_x = sc_home
+        .quads
+        .iter()
+        .find(|q| q.id == "session_picker_name_txt_caret")
+        .ok_or("missing session picker name caret at home")?
+        .x;
+    assert!(
+        caret_home_x < caret_mid_x,
+        "Home must move Session Picker name caret to start"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "go-".into() },
+            key_tap("End", &[], 1),
+            InjectEvent::Text { text: " ok".into() },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.session_picker_name_draft(), "go-alpha beTa ok");
+
+    // Option+Left jumps left one word ("ok"), Shift+Right selects "ok" and renders selection quad.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("ArrowLeft", &["alt"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.copy_selection().as_deref(), Some("ok"));
+    let (sc_sel, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        sc_sel
+            .quads
+            .iter()
+            .any(|q| q.id == "session_picker_name_txt_sel_0"),
+        "Shift+Select must render selection highlight in Session Picker name box"
+    );
+
+    // Cmd+A, cut, paste (with trailing newline stripped to single line).
+    let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.copy_selection().as_deref(),
+        Some("go-alpha beTa ok")
+    );
+    assert_eq!(
+        shell.composer_cut_selection().as_deref(),
+        Some("go-alpha beTa ok")
+    );
+    assert_eq!(shell.session_picker_name_draft(), "");
+    let _ = shell.paste_clipboard("api-prod\n")?;
+    assert_eq!(shell.session_picker_name_draft(), "api-prod");
+
+    // Clicking inside the name input box near char 3 moves cursor into the middle of the string.
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: name_box.x + 6.0 + 3.0 * (10.0 * 0.62),
+            y: name_box.y + name_box.height * 0.5,
+            button: Some("left".into()),
+            count: 1,
+            target_id: None,
+        }]),
+        &clock,
+    )?;
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text { text: "2".into() }]),
+        &clock,
+    )?;
+    assert_eq!(shell.session_picker_name_draft(), "api2-prod");
+
+    // Tab still cycles agent and Down still moves slot selection without closing picker.
+    let agent_before = shell.selected_picker_agent().to_owned();
+    let nav = shell.inject_batch(
+        &batch(vec![key_tap("Tab", &[], 1), key_tap("ArrowDown", &[], 1)]),
+        &clock,
+    )?;
+    assert!(nav.session_picker_open);
+    assert_ne!(shell.selected_picker_agent(), agent_before);
+
+    // Enter spawns the session using the edited custom name and closes the picker.
+    let submit = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(!submit.session_picker_open);
+    assert_eq!(
+        shell.left_rail().active_session().map(|s| s.name.as_str()),
+        Some("api2-prod")
+    );
+
+    // Reopening starts clean and Escape closes picker cleanly.
+    let reopen = shell.inject_batch(&batch(vec![key_tap("p", &["cmd"], 1)]), &clock)?;
+    assert!(reopen.session_picker_open);
+    assert_eq!(shell.session_picker_name_draft(), "");
+    let closed = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!closed.session_picker_open);
+
+    Ok(())
+}
+
+#[test]
+fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_editor() -> TestResult {
+    let clock = ManualClock::new(330_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+
+    // 1. Session inline rename: start on "mux-dev" (display name "owo-mux"), verify real caret movement & selection.
+    assert!(shell.left_rail_mut().start_rename_session("mux-dev"));
+    assert_eq!(shell.left_rail().inline_rename_draft(), Some("owo-mux"));
+    let (sc_end, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let caret_end_x = sc_end
+        .quads
+        .iter()
+        .find(|q| q.id == "session_edit_caret_mux-dev")
+        .ok_or("missing session inline rename caret at end")?
+        .x;
+
+    // ArrowLeft x3 moves caret between "owo-" and "mux".
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("ArrowLeft", &[], 1),
+        ]),
+        &clock,
+    )?;
+    let (sc_mid, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let caret_mid_x = sc_mid
+        .quads
+        .iter()
+        .find(|q| q.id == "session_edit_caret_mux-dev")
+        .ok_or("missing session inline rename caret mid-string")?
+        .x;
+    assert!(
+        caret_mid_x < caret_end_x,
+        "ArrowLeft must move Left Rail session inline rename caret left"
+    );
+
+    // Mid-string typing, backspace, and forward delete.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "core-".into() },
+            key_tap("Backspace", &[], 1),
+            key_tap("Delete", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().inline_rename_draft(), Some("owo-coreux"));
+
+    // Home jumps to start; End jumps to end.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Home", &[], 1)]), &clock)?;
+    let (sc_home, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let caret_home_x = sc_home
+        .quads
+        .iter()
+        .find(|q| q.id == "session_edit_caret_mux-dev")
+        .ok_or("missing session inline rename caret at home")?
+        .x;
+    assert!(
+        caret_home_x < caret_mid_x,
+        "Home must move session inline rename caret to start"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "v2-".into() },
+            key_tap("End", &[], 1),
+            InjectEvent::Text { text: " run".into() },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.left_rail().inline_rename_draft(),
+        Some("v2-owo-coreux run")
+    );
+
+    // Option+Left + Shift+Right selects "run" and renders selection highlight.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("ArrowLeft", &["alt"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.copy_selection().as_deref(), Some("run"));
+    let (sc_sel, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        sc_sel
+            .quads
+            .iter()
+            .any(|q| q.id == "session_edit_sel_mux-dev"),
+        "Shift+Select must render selection highlight in session inline rename"
+    );
+
+    // Cmd+A, cut, paste single-line, Enter commits rename.
+    let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
+    assert_eq!(
+        shell.composer_cut_selection().as_deref(),
+        Some("v2-owo-coreux run")
+    );
+    let _ = shell.paste_clipboard("mux-prime\n")?;
+    assert_eq!(shell.left_rail().inline_rename_draft(), Some("mux-prime"));
+    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
+    assert!(shell.left_rail().inline_rename_target().is_none());
+    assert_eq!(
+        shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "mux-dev")
+            .map(|s| s.name.as_str()),
+        Some("mux-prime")
+    );
+
+    // 2. Folder inline rename: Option+Left, Shift+Select, caret + selection rendering, Escape cancels.
+    let folder_name = shell
+        .left_rail()
+        .folders()
+        .first()
+        .map(|f| f.name.clone())
+        .ok_or("expected at least one demo folder")?;
+    assert!(shell.left_rail_mut().start_rename_folder(&folder_name));
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("End", &[], 1),
+            InjectEvent::Text { text: " ops".into() },
+            key_tap("ArrowLeft", &["alt"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+            key_tap("ArrowRight", &["shift"], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.copy_selection().as_deref(), Some("ops"));
+    let (sc_folder, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let expected_caret_id = format!("folder_edit_caret_{folder_name}");
+    let expected_sel_id = format!("folder_edit_sel_{folder_name}");
+    assert!(
+        sc_folder.quads.iter().any(|q| q.id == expected_caret_id),
+        "folder inline rename must render caret quad"
+    );
+    assert!(
+        sc_folder.quads.iter().any(|q| q.id == expected_sel_id),
+        "folder inline rename must render selection highlight quad"
+    );
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(shell.left_rail().inline_rename_target().is_none());
+    assert!(shell
+        .left_rail()
+        .folders()
+        .iter()
+        .any(|f| f.name == folder_name));
+
+    Ok(())
+}

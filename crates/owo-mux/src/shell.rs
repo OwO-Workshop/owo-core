@@ -828,6 +828,8 @@ pub struct BoringShell {
     session_picker_open: bool,
     session_picker_idx: usize,
     session_picker_agent_idx: usize,
+    session_picker_name_editor: TextEditor,
+    session_picker_name_selecting: bool,
     live_remote_hosts: Vec<LiveRemoteHostSlot>,
     live_plugin_slots: Vec<LivePluginSlot>,
     buddy_picker_target: Option<BuddyPickerTarget>,
@@ -978,6 +980,8 @@ impl BoringShell {
             session_picker_open: false,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
+            session_picker_name_editor: TextEditor::new(),
+            session_picker_name_selecting: false,
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
@@ -1103,6 +1107,8 @@ impl BoringShell {
             session_picker_open: false,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
+            session_picker_name_editor: TextEditor::new(),
+            session_picker_name_selecting: false,
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
             buddy_picker_target: None,
@@ -1503,6 +1509,8 @@ impl BoringShell {
                 CaptureModal::Picker => {
                     self.session_picker_open = true;
                     self.session_picker_idx = 0;
+                    self.session_picker_name_editor.clear();
+                    self.session_picker_name_selecting = false;
                 }
                 CaptureModal::Sysmon => {
                     self.monitor_wire.close();
@@ -1659,10 +1667,20 @@ impl BoringShell {
         }
     }
 
-    /// Returns the active text selection for clipboard copy (`Cmd+C`): Helper modal,
-    /// Contextual Agent input, terminal composer, or terminal viewport selection.
+    /// Returns the active text selection for clipboard copy (`Cmd+C`): Left Rail inline rename,
+    /// Session Picker custom name, Helper modal, Contextual Agent input, terminal composer,
+    /// or terminal viewport selection.
     #[must_use]
     pub fn copy_selection(&self) -> Option<String> {
+        if let Some(edit) = self.left_rail.inline_edit() {
+            return edit.editor.selected_text().map(str::to_owned);
+        }
+        if self.session_picker_open {
+            return self
+                .session_picker_name_editor
+                .selected_text()
+                .map(str::to_owned);
+        }
         if self.helper_modal_open {
             return self.helper_editor.selected_text().map(str::to_owned);
         }
@@ -1707,6 +1725,10 @@ impl BoringShell {
         if self.left_rail.inline_edit().is_some() {
             self.left_rail.append_edit_text(text);
             Ok(format!("{prefix}:inline_edit"))
+        } else if self.session_picker_open {
+            let clean = sanitize_single_line_text(text);
+            self.session_picker_name_editor.insert_str(&clean);
+            Ok(format!("{prefix}:session_picker_name"))
         } else if self.command_palette_open {
             self.command_palette_query.push_str(text);
             self.command_palette_selected_idx = 0;
@@ -1767,8 +1789,15 @@ impl BoringShell {
     }
 
     /// Cuts and returns the active text selection for clipboard cut (`Cmd+X`) across
-    /// Helper modal, Contextual Agent input, or terminal composer.
+    /// Left Rail inline rename, Session Picker name, Helper modal, Contextual Agent input,
+    /// or terminal composer.
     pub fn composer_cut_selection(&mut self) -> Option<String> {
+        if let Some(edit) = self.left_rail.inline_edit_mut() {
+            return edit.editor.cut_selection();
+        }
+        if self.session_picker_open {
+            return self.session_picker_name_editor.cut_selection();
+        }
         if self.helper_modal_open {
             return self.helper_editor.cut_selection();
         }
@@ -1896,6 +1925,55 @@ impl BoringShell {
             (input_box.height - 16.0).max(16.0),
         );
         (input_wrap_h, input_box, text_rect, max_cols)
+    }
+
+    fn session_picker_modal_rect(&self, viewport: (u32, u32)) -> Rect {
+        let viewport_w = f64::from(viewport.0);
+        let viewport_h = f64::from(viewport.1);
+        let modal_w = if self.live_workspace {
+            (viewport_w * 0.92).clamp(240.0, 560.0).min(viewport_w)
+        } else {
+            (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w)
+        };
+        let desired_h: f64 = if self.live_workspace {
+            let local_agent_rows =
+                (LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len()).div_ceil(3);
+            let host_rows = self.live_remote_hosts.len().div_ceil(3);
+            let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
+            let mut h = 38.0 + 32.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 74.0 + 18.0;
+            if host_rows > 0 {
+                h += 24.0 + (host_rows as f64) * 74.0;
+            }
+            if plugin_rows > 0 {
+                h += 24.0 + (plugin_rows as f64) * 74.0;
+            }
+            h
+        } else {
+            290.0
+        };
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(180.0));
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        Rect::new(mx, my, modal_w, modal_h)
+    }
+
+    fn session_picker_name_geometry(&self, viewport: (u32, u32)) -> (Rect, Rect) {
+        let modal_rect = self.session_picker_modal_rect(viewport);
+        let hdr_h = 38.0;
+        let name_y = modal_rect.y + hdr_h + 10.0;
+        let input_box = Rect::new(
+            modal_rect.x + 64.0,
+            name_y,
+            (modal_rect.width - 78.0).max(120.0),
+            24.0,
+        );
+        let text_rect = Rect::new(
+            input_box.x + 6.0,
+            input_box.y + 4.0,
+            (input_box.width - 12.0).max(40.0),
+            16.0,
+        );
+        (input_box, text_rect)
     }
 
     fn terminal_pane_rect(&self, viewport: (u32, u32)) -> Rect {
@@ -2502,6 +2580,20 @@ impl BoringShell {
         }
         self.anim_dirty = true;
         true
+    }
+
+    #[must_use]
+    pub fn session_picker_name_draft(&self) -> &str {
+        self.session_picker_name_editor.text()
+    }
+
+    #[must_use]
+    pub const fn session_picker_name_editor(&self) -> &TextEditor {
+        &self.session_picker_name_editor
+    }
+
+    pub fn session_picker_name_editor_mut(&mut self) -> &mut TextEditor {
+        &mut self.session_picker_name_editor
     }
 
     #[must_use]
@@ -6165,31 +6257,13 @@ impl BoringShell {
     ) {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
-        let modal_w = if self.live_workspace {
-            (viewport_w * 0.92).clamp(240.0, 560.0).min(viewport_w)
-        } else {
-            (viewport_w * 0.92).clamp(240.0, 520.0).min(viewport_w)
-        };
-        let desired_h: f64 = if self.live_workspace {
-            let local_agent_rows =
-                (LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len()).div_ceil(3);
-            let host_rows = self.live_remote_hosts.len().div_ceil(3);
-            let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
-            let mut h = 38.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 74.0 + 18.0;
-            if host_rows > 0 {
-                h += 24.0 + (host_rows as f64) * 74.0;
-            }
-            if plugin_rows > 0 {
-                h += 24.0 + (plugin_rows as f64) * 74.0;
-            }
-            h
-        } else {
-            258.0
-        };
-        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
-        let modal_h = desired_h.min((viewport_h - my - 16.0).max(180.0));
-        let mx = ((viewport_w - modal_w) * 0.5).floor();
-        let modal_rect = Rect::new(mx, my, modal_w, modal_h);
+        let viewport = (viewport_w as u32, viewport_h as u32);
+        let modal_rect = self.session_picker_modal_rect(viewport);
+        let (name_box_rect, name_text_rect) = self.session_picker_name_geometry(viewport);
+        let mx = modal_rect.x;
+        let my = modal_rect.y;
+        let modal_w = modal_rect.width;
+        let modal_h = modal_rect.height;
 
         scene.push_quad(
             SceneQuad::new(
@@ -6318,6 +6392,50 @@ impl BoringShell {
             Z_MODAL,
         );
 
+        // Custom session name single-line TextEditor bar
+        scene.push_text(SceneText {
+            id: "session_picker_name_lbl".into(),
+            x: mx + 14.0,
+            y: name_box_rect.y + 4.0,
+            width: 48.0,
+            height: 16.0,
+            text: "NAME".into(),
+            font_size: 8.5,
+            bold: true,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: Z_MODAL,
+        });
+        let name_box = SceneQuad::new(
+            "session_picker_name_input",
+            "input",
+            name_box_rect.x,
+            name_box_rect.y,
+            name_box_rect.width,
+            name_box_rect.height,
+            t.bg,
+        )
+        .with_border(t.accent, 1.5)
+        .with_z_layer(Z_MODAL);
+        hit_rects.push(name_box.to_layout_rect());
+        scene.push_quad(name_box);
+        append_text_editor_visuals(
+            &self.session_picker_name_editor,
+            &TextEditorRenderSpec {
+                id_prefix: "session_picker_name_txt",
+                placeholder: "Optional session name...",
+                rect: name_text_rect,
+                font_size: 10.0,
+                line_height: 16.0,
+                cell_width: 10.0 * 0.62,
+                max_visible_lines: 1,
+                focused: true,
+                z_layer: Z_MODAL,
+            },
+            theme,
+            scene,
+        );
+
         // Section Header & template cards: live mode shows Agent selector + Local/Agent/SSH/SSM/Plugin
         // slots; demo mode preserves the 6 Core v2 showcase cards for visual regression parity.
         let gap = 8.0;
@@ -6328,7 +6446,7 @@ impl BoringShell {
 
         if self.live_workspace {
             // Agent selector bar (`Tab` cycles, click selects)
-            let agent_bar_y = my + hdr_h + 10.0;
+            let agent_bar_y = name_box_rect.bottom() + 8.0;
             scene.push_text(SceneText {
                 id: "session_picker_agent_lbl".into(),
                 x: mx + 14.0,
@@ -6632,7 +6750,7 @@ impl BoringShell {
                 }
             }
         } else {
-            let sec_y = my + hdr_h + 12.0;
+            let sec_y = name_box_rect.bottom() + 10.0;
             scene.push_text(SceneText {
                 id: "session_picker_sec_lbl".into(),
                 x: mx + 14.0,
@@ -8211,6 +8329,25 @@ impl BoringShell {
                         {
                             self.wire_scrub_dragging = true;
                             self.scrub_wire_track_at(rects, pt.0);
+                        } else if tid == "session_picker_name_input" && self.session_picker_open {
+                            let (_, text_rect) =
+                                self.session_picker_name_geometry((logical_width, logical_height));
+                            let (vrow, vcol, max_cols) = text_editor_point_to_visual(
+                                &self.session_picker_name_editor,
+                                text_rect,
+                                16.0,
+                                10.0 * 0.62,
+                                1,
+                                pt,
+                            );
+                            self.session_picker_name_editor.click_at(
+                                vrow,
+                                vcol,
+                                max_cols,
+                                self.shift_held,
+                            );
+                            self.session_picker_name_selecting = true;
+                            self.focused_id = Some("session_picker_name_input".to_owned());
                         } else if tid == "helper_input" && self.helper_modal_open {
                             self.helper_focused_chip = None;
                             let (_, _, text_rect, _) =
@@ -8304,6 +8441,20 @@ impl BoringShell {
                 {
                     self.scrub_wire_track_at(rects, *x);
                 }
+                if self.session_picker_name_selecting && self.session_picker_open {
+                    let (_, text_rect) =
+                        self.session_picker_name_geometry((logical_width, logical_height));
+                    let (vrow, vcol, max_cols) = text_editor_point_to_visual(
+                        &self.session_picker_name_editor,
+                        text_rect,
+                        16.0,
+                        10.0 * 0.62,
+                        1,
+                        (*x, *y),
+                    );
+                    self.session_picker_name_editor
+                        .drag_to(vrow, vcol, max_cols);
+                }
                 if self.helper_selecting && self.helper_modal_open {
                     let (_, _, text_rect, _) =
                         self.helper_input_geometry((logical_width, logical_height));
@@ -8381,6 +8532,7 @@ impl BoringShell {
                 self.wire_scrub_dragging = false;
                 self.composer_selecting = false;
                 self.helper_selecting = false;
+                self.session_picker_name_selecting = false;
                 self.ctx_agent_selecting = false;
                 self.terminal_select_anchor = None;
                 self.drag_origin = None;
@@ -8783,6 +8935,8 @@ impl BoringShell {
         self.ctx_agent_selecting = false;
         self.right_panel.ctx_agent_focused = false;
         self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
         self.buddy_picker_target = None;
         self.left_rail_context_menu = None;
         self.right_panel.close_ticket();
@@ -8885,10 +9039,15 @@ impl BoringShell {
     }
 
     fn spawn_live_shell_in_dir(&mut self, dir: PathBuf) -> String {
-        self.spawn_live_local_session(dir, "shell")
+        self.spawn_live_local_session(dir, "shell", None)
     }
 
-    fn spawn_live_local_session(&mut self, dir: PathBuf, agent: &str) -> String {
+    fn spawn_live_local_session(
+        &mut self,
+        dir: PathBuf,
+        agent: &str,
+        custom_name: Option<&str>,
+    ) -> String {
         let ws = workspace_name_from_cwd(&dir);
         let host = self.local_hostname.clone();
         let agent_slug = if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent) {
@@ -8896,7 +9055,9 @@ impl BoringShell {
         } else {
             "shell"
         };
-        let title = if agent_slug == "shell" {
+        let title = if let Some(name) = custom_name {
+            name.to_owned()
+        } else if agent_slug == "shell" {
             ws.clone()
         } else {
             format!("{agent_slug} · {ws}")
@@ -8939,14 +9100,21 @@ impl BoringShell {
         id
     }
 
-    fn spawn_live_remote_session(&mut self, host: &LiveRemoteHostSlot, agent: &str) -> String {
+    fn spawn_live_remote_session(
+        &mut self,
+        host: &LiveRemoteHostSlot,
+        agent: &str,
+        custom_name: Option<&str>,
+    ) -> String {
         let agent_slug = if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent) {
             agent
         } else {
             "shell"
         };
         let ws = host.target.as_deref().unwrap_or(host.host_id.as_str());
-        let title = if agent_slug == "shell" {
+        let title = if let Some(name) = custom_name {
+            name.to_owned()
+        } else if agent_slug == "shell" {
             host.host_id.clone()
         } else {
             format!("{agent_slug} · {}", host.host_id)
@@ -9016,7 +9184,17 @@ impl BoringShell {
     }
 
     fn open_core_v2_session(&mut self, template_id: &str, now_ms: u64) -> String {
+        let custom_name = {
+            let raw = self.session_picker_name_editor.take_text();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
         self.session_picker_open = false;
+        self.session_picker_name_selecting = false;
         if self.live_workspace {
             let selected_agent = self.selected_picker_agent();
             if let Some(host_id) = template_id.strip_prefix("live-host-") {
@@ -9026,7 +9204,11 @@ impl BoringShell {
                     .find(|h| h.host_id == host_id)
                     .cloned()
                 {
-                    let id = self.spawn_live_remote_session(&host, selected_agent);
+                    let id = self.spawn_live_remote_session(
+                        &host,
+                        selected_agent,
+                        custom_name.as_deref(),
+                    );
                     return format!("session_picker:spawn:{id}");
                 }
                 return format!("session_picker:unknown:{template_id}");
@@ -9049,7 +9231,7 @@ impl BoringShell {
             if let Some(agent_slug) = template_id.strip_prefix("live-agent-") {
                 if LIVE_PICKER_AGENTS.iter().any(|(id, _)| *id == agent_slug) {
                     let dir = self.active_session_cwd().to_path_buf();
-                    let id = self.spawn_live_local_session(dir, agent_slug);
+                    let id = self.spawn_live_local_session(dir, agent_slug, custom_name.as_deref());
                     return format!("session_picker:spawn:{id}");
                 }
                 return format!("session_picker:unknown:{template_id}");
@@ -9060,13 +9242,13 @@ impl BoringShell {
                 "live-home" => user_home_dir().unwrap_or_else(|| self.workspace_root_cwd.clone()),
                 _ => return format!("session_picker:unknown:{template_id}"),
             };
-            let id = self.spawn_live_local_session(dir, selected_agent);
+            let id = self.spawn_live_local_session(dir, selected_agent, custom_name.as_deref());
             return format!("session_picker:spawn:{id}");
         }
         let Some(tpl) = CORE_V2_SESSIONS.iter().find(|t| t.id == template_id) else {
             return format!("session_picker:unknown:{template_id}");
         };
-        if self.left_rail.select_session(tpl.id) {
+        if custom_name.is_none() && self.left_rail.select_session(tpl.id) {
             self.sync_terminal_session();
             return format!("session_picker:focus:{}", tpl.id);
         }
@@ -9079,9 +9261,22 @@ impl BoringShell {
             });
         }
         let mut sessions = self.left_rail.sessions().to_vec();
+        let next_id = if sessions.iter().any(|s| s.id == tpl.id) {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{}-{n}", tpl.id);
+                if !sessions.iter().any(|s| s.id == candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        } else {
+            tpl.id.to_owned()
+        };
+        let display_name = custom_name.unwrap_or_else(|| tpl.name.to_owned());
         sessions.push(SessionItem {
-            id: tpl.id.to_owned(),
-            name: tpl.name.to_owned(),
+            id: next_id.clone(),
+            name: display_name.clone(),
             folder: tpl.folder.to_owned(),
             host: tpl.host.to_owned(),
             workspace: tpl.workspace.to_owned(),
@@ -9096,12 +9291,12 @@ impl BoringShell {
             accessory: BuddyAccessory::None,
         });
         self.left_rail
-            .replace_sessions(folders, sessions, Some(tpl.id));
+            .replace_sessions(folders, sessions, Some(&next_id));
         self.sync_terminal_session();
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
-                session_id: tpl.id.to_owned(),
-                title: tpl.name.to_owned(),
+                session_id: next_id.clone(),
+                title: display_name,
                 cols: self.terminal.screen().cols(),
                 rows: self.terminal.screen().rows(),
                 cwd: None,
@@ -9119,9 +9314,9 @@ impl BoringShell {
             "service.call",
             64,
             96,
-            json!({ "service_id": "ptyd", "action": "session_create", "session": tpl.id }),
+            json!({ "service_id": "ptyd", "action": "session_create", "session": next_id }),
         );
-        format!("session_picker:spawn:{}", tpl.id)
+        format!("session_picker:spawn:{next_id}")
     }
 
     fn execute_command_palette_action(&mut self, action_id: &str, now_ms: u64) -> String {
@@ -9251,6 +9446,8 @@ impl BoringShell {
                     }
                     if self.session_picker_open {
                         self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
                         self.pending_cmd_n_deadline = None;
                         self.clear_keycap_flash();
                         return "chord:cmd+n->picker_close".to_owned();
@@ -9412,6 +9609,46 @@ impl BoringShell {
                     }
                     return "chord:cmd+r->refresh".to_owned();
                 }
+                "a" if self.left_rail.inline_edit().is_some() => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        edit.editor.select_all();
+                    }
+                    return "chord:cmd+a->inline_edit_select_all".to_owned();
+                }
+                "c" if self.left_rail.inline_edit().is_some() => {
+                    return "chord:cmd+c->inline_edit_copy".to_owned();
+                }
+                "x" if self.left_rail.inline_edit().is_some() => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        let _ = edit.editor.cut_selection();
+                    }
+                    return "chord:cmd+x->inline_edit_cut".to_owned();
+                }
+                "backspace" if self.left_rail.inline_edit().is_some() => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        let max_cols = edit.editor.len().max(1);
+                        let _ = edit.editor.delete_to_line_start(max_cols);
+                    }
+                    return "chord:cmd+backspace->inline_edit_delete_line_start".to_owned();
+                }
+                "a" if self.session_picker_open => {
+                    self.session_picker_name_editor.select_all();
+                    return "chord:cmd+a->session_picker_select_all".to_owned();
+                }
+                "c" if self.session_picker_open => {
+                    return "chord:cmd+c->session_picker_copy".to_owned();
+                }
+                "x" if self.session_picker_open => {
+                    let _ = self.session_picker_name_editor.cut_selection();
+                    return "chord:cmd+x->session_picker_cut".to_owned();
+                }
+                "backspace" if self.session_picker_open => {
+                    let max_cols = self.session_picker_name_editor.len().max(1);
+                    let _ = self
+                        .session_picker_name_editor
+                        .delete_to_line_start(max_cols);
+                    return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
+                }
                 "a" if self.helper_modal_open => {
                     self.helper_editor.select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
@@ -9471,6 +9708,26 @@ impl BoringShell {
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
                 | "down" => {
                     let dir = canonical_arrow_dir(key);
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        match dir {
+                            "left" | "up" => {
+                                edit.editor.move_doc_start(has_shift);
+                                return format!("chord:cmd+{dir}->inline_edit_line_start");
+                            }
+                            _ => {
+                                edit.editor.move_doc_end(has_shift);
+                                return format!("chord:cmd+{dir}->inline_edit_line_end");
+                            }
+                        }
+                    }
+                    if self.session_picker_open && matches!(dir, "left" | "right") {
+                        if dir == "left" {
+                            self.session_picker_name_editor.move_doc_start(has_shift);
+                            return "chord:cmd+left->session_picker_line_start".to_owned();
+                        }
+                        self.session_picker_name_editor.move_doc_end(has_shift);
+                        return "chord:cmd+right->session_picker_line_end".to_owned();
+                    }
                     if self.helper_modal_open && !self.helper_editor.is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         if let Some(action) = apply_shared_editor_cmd_arrow(
@@ -9701,9 +9958,21 @@ impl BoringShell {
                     }
                 }
                 "backspace" => {
-                    if self.left_rail.inline_edit().is_some() {
-                        self.left_rail.backspace_edit_text();
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        if has_alt {
+                            let _ = edit.editor.delete_word_backward();
+                            return "key_tap:alt+backspace->inline_edit".to_owned();
+                        }
+                        let _ = edit.editor.backspace();
                         return "key_tap:backspace->inline_edit".to_owned();
+                    }
+                    if self.session_picker_open {
+                        if has_alt {
+                            let _ = self.session_picker_name_editor.delete_word_backward();
+                            return "key_tap:alt+backspace->session_picker_name".to_owned();
+                        }
+                        let _ = self.session_picker_name_editor.backspace();
+                        return "key_tap:backspace->session_picker_name".to_owned();
                     }
                     if self.command_palette_open {
                         self.command_palette_query.pop();
@@ -9755,6 +10024,14 @@ impl BoringShell {
                     return "key_tap:backspace->composer".to_owned();
                 }
                 "delete" | "forwarddelete" => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        let _ = edit.editor.delete_forward();
+                        return "key_tap:delete->inline_edit".to_owned();
+                    }
+                    if self.session_picker_open {
+                        let _ = self.session_picker_name_editor.delete_forward();
+                        return "key_tap:delete->session_picker_name".to_owned();
+                    }
                     if self.helper_modal_open {
                         self.helper_focused_chip = None;
                         self.helper_editor.delete_forward();
@@ -9777,6 +10054,14 @@ impl BoringShell {
                     }
                 }
                 "home" => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        edit.editor.move_doc_start(has_shift);
+                        return "key_tap:home->inline_edit".to_owned();
+                    }
+                    if self.session_picker_open {
+                        self.session_picker_name_editor.move_doc_start(has_shift);
+                        return "key_tap:home->session_picker_name".to_owned();
+                    }
                     if self.helper_modal_open {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_editor.move_line_start(max_cols, has_shift);
@@ -9804,6 +10089,14 @@ impl BoringShell {
                     }
                 }
                 "end" => {
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        edit.editor.move_doc_end(has_shift);
+                        return "key_tap:end->inline_edit".to_owned();
+                    }
+                    if self.session_picker_open {
+                        self.session_picker_name_editor.move_doc_end(has_shift);
+                        return "key_tap:end->session_picker_name".to_owned();
+                    }
                     if self.helper_modal_open {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_editor.move_line_end(max_cols, has_shift);
@@ -9891,6 +10184,30 @@ impl BoringShell {
                 "arrowup" | "up" | "arrowdown" | "down" | "arrowright" | "right" | "arrowleft"
                 | "left" => {
                     let dir = canonical_arrow_dir(key);
+                    if let Some(edit) = self.left_rail.inline_edit_mut() {
+                        return apply_single_line_editor_arrow(
+                            &mut edit.editor,
+                            dir,
+                            has_shift,
+                            has_alt,
+                            "inline_edit",
+                        );
+                    }
+                    if self.session_picker_open
+                        && matches!(dir, "left" | "right")
+                        && (!self.session_picker_name_editor.is_empty()
+                            || has_shift
+                            || has_alt
+                            || self.focused_id.as_deref() == Some("session_picker_name_input"))
+                    {
+                        return apply_single_line_editor_arrow(
+                            &mut self.session_picker_name_editor,
+                            dir,
+                            has_shift,
+                            has_alt,
+                            "session_picker_name",
+                        );
+                    }
                     if self.helper_modal_open && !self.helper_editor.is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_focused_chip = None;
@@ -10997,6 +11314,30 @@ impl BoringShell {
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
             }
+            "session_picker_name_input" => {
+                if self.session_picker_open {
+                    let (_, text_rect) = self.session_picker_name_geometry(viewport);
+                    let (vrow, vcol, max_cols) = text_editor_point_to_visual(
+                        &self.session_picker_name_editor,
+                        text_rect,
+                        16.0,
+                        10.0 * 0.62,
+                        1,
+                        pt,
+                    );
+                    apply_shared_editor_click(
+                        &mut self.session_picker_name_editor,
+                        count,
+                        vrow,
+                        vcol,
+                        max_cols,
+                        self.shift_held,
+                    );
+                    self.session_picker_name_selecting = false;
+                    self.focused_id = Some("session_picker_name_input".to_owned());
+                }
+                "click:session_picker_name_input".to_owned()
+            }
             "helper_input" => {
                 if self.helper_modal_open {
                     self.helper_focused_chip = None;
@@ -11174,15 +11515,21 @@ impl BoringShell {
             }
             "session_picker_close" => {
                 self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
                 self.clear_keycap_flash();
                 "click:session_picker_close".to_owned()
             }
             "session_picker_new_folder" => {
                 self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
                 self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms)
             }
             "session_picker_new" => {
                 self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
             }
@@ -11309,6 +11656,8 @@ impl BoringShell {
             if self.left_rail.select_session(sid) {
                 self.sync_terminal_session();
                 self.session_picker_open = false;
+        self.session_picker_name_editor.clear();
+        self.session_picker_name_selecting = false;
                 if other.starts_with("session_tile_") && count >= 2 {
                     let _ = self.left_rail.start_rename_session(sid);
                     return format!("dblclick:session_tile:{sid}->rename");
@@ -11891,6 +12240,47 @@ fn apply_shared_editor_cmd_arrow(
             Some(format!("chord:cmd+down->{target}_doc_end"))
         }
         _ => None,
+    }
+}
+
+fn sanitize_single_line_text(text: &str) -> String {
+    text.chars().filter(|&ch| ch != '\r' && ch != '\n').collect()
+}
+
+fn apply_single_line_editor_arrow(
+    editor: &mut TextEditor,
+    dir: &str,
+    has_shift: bool,
+    has_alt: bool,
+    target: &str,
+) -> String {
+    match dir {
+        "left" => {
+            if has_alt {
+                editor.move_word_left(has_shift);
+                format!("key_tap:alt+left->{target}")
+            } else {
+                editor.move_left(has_shift);
+                format!("key_tap:left->{target}")
+            }
+        }
+        "right" => {
+            if has_alt {
+                editor.move_word_right(has_shift);
+                format!("key_tap:alt+right->{target}")
+            } else {
+                editor.move_right(has_shift);
+                format!("key_tap:right->{target}")
+            }
+        }
+        "up" => {
+            editor.move_doc_start(has_shift);
+            format!("key_tap:up->{target}")
+        }
+        _ => {
+            editor.move_doc_end(has_shift);
+            format!("key_tap:down->{target}")
+        }
     }
 }
 
