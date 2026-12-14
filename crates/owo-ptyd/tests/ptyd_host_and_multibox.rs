@@ -584,6 +584,13 @@ fn artifact_ref_remote_pull_probes_controlmaster_verifies_sha256_and_caches() ->
     assert!(!pulled.cache_hit);
     assert!(pulled.control_master_checked);
     assert_eq!(fs::read(&pulled.local_path)?, payload);
+    let preview = svc.dispatch_action(
+        "artifact_open",
+        [("path".into(), json!(pulled.local_path))]
+            .into_iter()
+            .collect(),
+    )?;
+    assert_eq!(preview["preview"], std::str::from_utf8(&payload)?);
     let mode = fs::symlink_metadata(&pulled.local_path)?
         .permissions()
         .mode()
@@ -1998,5 +2005,46 @@ fn session_preset_cli_mcp_live_parity() -> TestResult {
         None,
     )?;
     daemon.stop();
+    Ok(())
+}
+
+#[test]
+fn artifact_owner_limits_scope_and_opens_text() -> TestResult {
+    let root = ScratchDir::new("artifact-owner")?;
+    let mut svc = PtydService::open(PtydConfig::in_dir(root.path()))?;
+    let dir = root.path().join("artifacts");
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("test.md");
+    std::fs::write(&file, "on device")?;
+    let alias = dir.join("alias.md");
+    std::os::unix::fs::symlink(&file, &alias)?;
+    let files = svc.dispatch_action("artifact_list", Default::default())?;
+    assert_eq!(files["files"].as_array().ok_or("files")?.len(), 1);
+    assert_eq!(files["files"][0]["path"], json!(file));
+    let open = |svc: &mut PtydService, path: Value| {
+        svc.dispatch_action(
+            "artifact_open",
+            [("path".into(), path)].into_iter().collect(),
+        )
+    };
+    let reply = open(&mut svc, json!(file))?;
+    assert_eq!(reply["preview"], "on device");
+    assert_eq!(reply["opened"], false);
+    for path in [
+        json!(alias),
+        json!("relative.md"),
+        json!(root.path().join("ptyd.db")),
+        json!(dir.join("../artifacts/test.md")),
+    ] {
+        assert!(open(&mut svc, path).is_err());
+    }
+    assert!(svc
+        .dispatch_action(
+            "artifact_list",
+            [("session_id".into(), json!("../test"))]
+                .into_iter()
+                .collect()
+        )
+        .is_err());
     Ok(())
 }

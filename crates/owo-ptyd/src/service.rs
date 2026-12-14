@@ -490,6 +490,7 @@ fn join_validated_workspace_root(root: &Path, rel: Option<&str>) -> Result<PathB
 pub struct PtydConfig {
     pub db_path: PathBuf,
     pub artifact_cache_dir: PathBuf,
+    pub artifact_home: PathBuf,
     pub ssh_control_dir: PathBuf,
     pub handoff_scratch_dir: PathBuf,
     pub max_ring_bytes: usize,
@@ -517,6 +518,7 @@ impl PtydConfig {
         Self {
             db_path: data_dir.join("ptyd.db"),
             artifact_cache_dir: data_dir.join("artifact-cache"),
+            artifact_home: data_dir.to_owned(),
             ssh_control_dir,
             handoff_scratch_dir: data_dir.join("handoff"),
             max_ring_bytes: DEFAULT_MAX_RING_BYTES,
@@ -535,6 +537,11 @@ impl PtydConfig {
     pub fn default_production() -> Result<Self, PtydError> {
         let dir = default_ptyd_data_dir()?;
         let mut cfg = Self::in_dir(&dir);
+        cfg.artifact_home = dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| PtydError::InvalidParams("Missing OwO home".into()))?
+            .to_owned();
         cfg.ssh_control_dir = default_ssh_control_dir()?;
         Ok(cfg)
     }
@@ -781,7 +788,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         commands: vec![
             cmd(
                 "preset",
-                "Manage saved session types: list, get/remove by id, upsert preset.",
+                "List, get, remove or upsert a preset.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -789,7 +796,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_create",
-                "Create a persistent PTY session and optionally spawn a live PTY.",
+                "Create a session, optionally spawn PTY.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -815,7 +822,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_list",
-                "List persisted PTY sessions with live metrics and link_state.",
+                "List sessions, metrics and link state.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -823,7 +830,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_rename",
-                "Inline rename a session title.",
+                "Rename session.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -834,7 +841,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_move",
-                "Move a session into a folder or ungroup it.",
+                "Group or ungroup session.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -845,7 +852,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_send",
-                "Write UTF-8 input bytes to a live PTY session.",
+                "Write UTF-8 to PTY.",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -856,7 +863,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_resize",
-                "Resize a live PTY session and persist cols/rows.",
+                "Persist PTY dimensions.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -871,7 +878,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_scrollback",
-                "Read bounded scrollback tail (<= 192 KiB inline; use stream.open for full 4 MiB).",
+                "Read ≤192 KiB. Stream for 4 MiB.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -886,7 +893,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_close",
-                "Terminate a live PTY session and delete it from ptyd.db.",
+                "Stop and delete session.",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -894,7 +901,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_create",
-                "Create a session folder.",
+                "Create folder.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -909,7 +916,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_list",
-                "List session folders.",
+                "List folders.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -917,7 +924,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_rename",
-                "Inline rename a folder.",
+                "Rename folder.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -928,7 +935,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_delete",
-                "Delete a folder safely by ungrouping its sessions.",
+                "Ungroup sessions, delete folder.",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -936,7 +943,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_register",
-                "Register an SSH or SSM multi-box host.",
+                "Register SSH/SSM host.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -951,7 +958,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_status",
-                "Return per-box link_state and wake-grace status.",
+                "Read link and wake state.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -959,7 +966,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_wake",
-                "Arm the 3s CLOCK_UPTIME_RAW wake grace window.",
+                "Arm 3s wake grace.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -967,7 +974,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_probe",
-                "Record a link probe result for a host box.",
+                "Record host probe.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -982,15 +989,31 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "reconnect",
-                "Probe and reconnect a disconnected SSH/SSM box.",
+                "Reconnect SSH/SSM host.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
                 schema(&["host_id"], &[("host_id", "string")]),
             ),
             cmd(
+                "artifact_list",
+                "List session or global files.",
+                RiskTier::ReadOnly,
+                Reversibility::Reversible,
+                true,
+                schema(&[], &[("session_id", "string")]),
+            ),
+            cmd(
+                "artifact_open",
+                "Open HTML/PDF/PNG or preview text.",
+                RiskTier::Write,
+                Reversibility::Irreversible,
+                false,
+                schema(&["path"], &[("path", "string")]),
+            ),
+            cmd(
                 "artifact_pull",
-                "Pull remote ArtifactRef via ssh -O check and cache.",
+                "Pull and cache remote artifact.",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1001,7 +1024,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "file_push",
-                "Upload local file to remote SSH host via ControlMaster scp.",
+                "Upload via SSH ControlMaster.",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -1017,7 +1040,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "auth_handoff",
-                "Execute Tier 1 instant or Tier 2/3 Markdown auth handoff.",
+                "Instant or Markdown auth handoff.",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -1034,19 +1057,19 @@ pub fn build_ability_manifest() -> AbilityManifest {
         events: vec![
             EventSpec {
                 topic: "ptyd.session.changed".to_owned(),
-                description: "Emitted when a PTY session changes.".to_owned(),
+                description: "Session changed.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.folder.changed".to_owned(),
-                description: "Emitted when a folder changes.".to_owned(),
+                description: "Folder changed.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.link.changed".to_owned(),
-                description: "Emitted when a remote box link_state changes.".to_owned(),
+                description: "Host link changed.".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
@@ -2053,6 +2076,48 @@ impl PtydService {
                 let params: ReconnectBoxParams = parse_args(val, action)?;
                 let snap = self.reconnect_box(&params.host_id)?;
                 to_map(&snap)
+            }
+            "artifact_list" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct List {
+                    session_id: Option<String>,
+                }
+                let args: List = parse_args(val, action)?;
+                let home = &self.config.artifact_home;
+                let files = if let Some(ref id) = args.session_id {
+                    let record = self
+                        .store
+                        .get_session(id)?
+                        .ok_or_else(|| PtydError::NotFound("Unknown PTY session".into()))?;
+                    let cwd = self
+                        .spawn_configs
+                        .get(id)
+                        .and_then(|cfg| cfg.cwd.clone())
+                        .or_else(|| record.cwd.map(PathBuf::from).filter(|p| p.is_absolute()));
+                    match cwd.filter(|_| record.host_id == RESERVED_HOST_LOCAL) {
+                        Some(dir) => {
+                            crate::artifacts::scan_session_artifacts(id, &dir, Some(home), 25)
+                        }
+                        None => crate::artifacts::session_history(home, id),
+                    }
+                } else {
+                    crate::artifacts::scan_artifacts_dir(&home.join("artifacts"), 25)
+                };
+                to_map(&json!({"session_id":args.session_id,"files":files}))
+            }
+            "artifact_open" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Open {
+                    path: PathBuf,
+                }
+                let args: Open = parse_args(val, action)?;
+                to_map(&crate::artifacts::open(
+                    &args.path,
+                    self.config.command_runner.as_ref(),
+                    &self.store,
+                )?)
             }
             "artifact_pull" => {
                 let params: ArtifactPullParams = parse_args(val, action)?;

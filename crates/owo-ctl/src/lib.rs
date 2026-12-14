@@ -2,6 +2,7 @@
 //! hardened UDS client/server crate for OwO products and `owod`.
 
 pub mod agent_profile;
+pub mod artifacts;
 pub mod session_presets;
 pub mod client;
 pub mod clock;

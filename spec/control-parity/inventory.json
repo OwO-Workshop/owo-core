@@ -83,6 +83,8 @@
       "human": "OwO Mux named session tiles, folders, boxes and terminals",
       "observable": "Preset catalog, session tree, scrollback, files and PTY writes",
       "actions": [
+        "ptyd.artifact_list",
+        "ptyd.artifact_open",
         "ptyd.artifact_pull",
         "ptyd.auth_handoff",
         "ptyd.box_probe",

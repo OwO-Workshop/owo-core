@@ -47,10 +47,10 @@ use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, map_auth_list_to_providers,
     map_ptyd_folders, map_ptyd_sessions, map_service_health_to_daemons_with_sampler,
-    map_speak_dictations, merge_artifacts, merge_auth_providers, open_artifact_externally,
-    parse_ptyd_link_state, resolve_workspace_root, sample_cpu_cores, sample_memory,
-    sample_volumes, workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller,
-    LiveDataProbes, LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
+    map_speak_dictations, merge_artifacts, merge_auth_providers, parse_ptyd_link_state,
+    resolve_workspace_root, sample_cpu_cores, sample_memory, sample_volumes,
+    workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataProbes,
+    LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -1089,9 +1089,6 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
     }
 }
 
-/// Callback invoked when the user clicks an external artifact (`.html`/`.png`/`.pdf`).
-pub type ArtifactOpener = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
-
 /// The platform host supplies this adapter only for an interactive window.
 pub type LinkOpener = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> + Send>;
@@ -1106,7 +1103,7 @@ struct CachedSessionTickets {
 
 #[derive(Debug, Clone, Default)]
 struct CachedSessionArtifacts {
-    polled_artifacts: Vec<ArtifactEntry>,
+    owner_files: Vec<ArtifactEntry>,
     live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
     live_event_artifacts: Vec<(ArtifactRef, u64)>,
 }
@@ -1141,8 +1138,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     active_right_panel_session_id: String,
     session_tickets_cache: HashMap<String, CachedSessionTickets>,
     session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
-    pending_artifact_open: Option<PathBuf>,
-    artifact_opener: Option<ArtifactOpener>,
+    artifact_opens: std::collections::VecDeque<(String, PathBuf)>,
     links: Option<(PathBuf, LinkOpener)>,
     pending_refresh_request: Option<RefreshRequest>,
     pending_owod_refresh: bool,
@@ -1263,8 +1259,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             active_right_panel_session_id: initial_active_sid,
             session_tickets_cache: HashMap::new(),
             session_artifacts_cache: HashMap::new(),
-            pending_artifact_open: None,
-            artifact_opener: None,
+            artifact_opens: Default::default(),
             links: None,
             pending_refresh_request: None,
             pending_owod_refresh: false,
@@ -2061,7 +2056,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Starts the non-blocking background [`LiveDataPoller`] thread for live system metrics,
-    /// per-session OwO artifacts, and GitHub issues.
+    /// provider status and GitHub issues. The Control loop owns artifact requests.
     pub fn start_live_poller(&mut self) {
         if self.live_poller.is_none() {
             let session_id = self.shell.left_rail().active_session_id().to_owned();
@@ -2076,9 +2071,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             self.live_poller = Some(poller);
         }
-        if self.artifact_opener.is_none() {
-            self.artifact_opener = Some(Box::new(open_artifact_externally));
-        }
     }
 
     /// Starts (or replaces) the background [`LiveDataPoller`] with explicit probes (used by tests).
@@ -2088,11 +2080,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.live_poller = Some(LiveDataPoller::spawn_with_session_and_probes(
             session_id, cwd, probes,
         ));
-    }
-
-    /// Configures (or clears) the external opener callback for `.html`/`.png`/`.pdf` artifacts.
-    pub fn set_artifact_opener(&mut self, opener: Option<ArtifactOpener>) {
-        self.artifact_opener = opener;
     }
 
     /// Bind terminal activation to the window's own Control hub. Headless by default.
@@ -2116,16 +2103,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }))
     }
 
-    /// Drains the most recent external artifact open path triggered by clicking an artifact.
+    /// Drain the next session-bound open intent for dispatch through Control.
     pub fn take_pending_artifact_open(&mut self) -> Option<PathBuf> {
-        self.pending_artifact_open.take()
+        self.artifact_opens.pop_front().map(|(_, path)| path)
     }
 
     fn handle_artifact_open_request(&mut self, path: PathBuf) {
-        self.pending_artifact_open = Some(path.clone());
-        if let Some(ref mut opener) = self.artifact_opener {
-            if let Err(err) = opener(&path) {
-                eprintln!("owo-mux artifact open warning: {err}");
+        self.artifact_opens
+            .push_back((self.shell.left_rail().active_session_id().to_owned(), path));
+    }
+
+    /// A late reply can only update the selected file in the requesting session.
+    pub fn apply_artifact_preview(&mut self, session: &str, path: &Path, preview: String) {
+        if session != self.shell.left_rail().active_session_id() {
+            return;
+        }
+        let panel = self.shell.right_panel_mut();
+        if let Some(art) = panel
+            .preview_artifact_idx
+            .and_then(|idx| panel.artifacts.get_mut(idx))
+        {
+            if art.path.as_deref() == Some(path) {
+                art.preview = preview;
             }
         }
     }
@@ -2279,7 +2278,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 })
                 .collect();
             merge_artifacts(
-                &cached.polled_artifacts,
+                &cached.owner_files,
                 &live_entries,
                 DEFAULT_MAX_ARTIFACTS,
             )
@@ -2290,12 +2289,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let rp = self.shell.right_panel_mut();
         let prev_path = if reset_preview {
             rp.preview_artifact_idx = None;
+            rp.artifact_list_error = None;
             None
         } else {
             rp.preview_artifact_idx
                 .and_then(|i| rp.artifacts.get(i))
                 .and_then(|a| a.path.clone())
         };
+        let previous_preview = rp
+            .preview_artifact_idx
+            .and_then(|idx| rp.artifacts.get(idx))
+            .map(|art| art.preview.clone());
         rp.artifacts = merged;
         if let Some(prev) = prev_path {
             if let Some(new_idx) = rp
@@ -2303,6 +2307,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .iter()
                 .position(|a| a.path.as_ref() == Some(&prev))
             {
+                if let Some(preview) = previous_preview {
+                    rp.artifacts[new_idx].preview = preview;
+                }
                 rp.refresh_selected_artifact_preview(new_idx);
             } else {
                 rp.preview_artifact_idx = None;
@@ -2500,7 +2507,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.session_artifacts_cache
                     .entry(active_sid)
                     .or_default()
-                    .polled_artifacts = files;
+                    .owner_files = files;
                 self.sync_live_artifacts();
             }
             LiveDataUpdate::SessionArtifacts {
@@ -2510,7 +2517,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.session_artifacts_cache
                     .entry(session_id)
                     .or_default()
-                    .polled_artifacts = files;
+                    .owner_files = files;
                 if is_active {
                     self.sync_live_artifacts();
                 }
@@ -4222,6 +4229,14 @@ enum PendingMuxReq {
         ui_session_id: String,
         insert_into_composer: bool,
     },
+    ArtifactList {
+        session: String,
+        pty: String,
+    },
+    ArtifactOpen {
+        session: String,
+        path: PathBuf,
+    },
     PtyArtifactPull {
         artifact_id: String,
     },
@@ -5799,6 +5814,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     let mut pty_folder_list_pending = false;
     let mut pty_refresh_queued = false;
     let mut presets_loaded = false;
+    let mut listed_session = None;
     let mut box_status_checked = false;
     let mut box_status_pending = false;
     let mut health_pending = false;
@@ -5872,6 +5888,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             active_cwd,
             live_pty_id,
             pty_map_snapshot,
+            (show_files, artifact_opens),
             cols,
             rows,
             (actions, auth_actions, buddy_actions, mux_buddy_events),
@@ -5924,6 +5941,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 active_cwd,
                 live_pty_id,
                 pty_map_snapshot,
+                (
+                    guard.shell().right_panel().active_tab
+                        == crate::right_panel::RightPanelTab::Files,
+                    std::mem::take(&mut guard.artifact_opens),
+                ),
                 cols,
                 rows,
                 (actions, auth_actions, buddy_actions, mux_buddy_events),
@@ -5935,6 +5957,49 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             )
         };
 
+        // Fetch on presentation, session changes and explicit refresh. No per-frame directory walk.
+        let target = live_pty_id
+            .as_ref()
+            .filter(|_| show_files)
+            .map(|id| (active_ui_id.clone(), id.clone()));
+        if target != listed_session || force_owod_refresh || ptyd_refresh_requested {
+            if let Some((session, id)) = &target {
+                let params = Map::from_iter([
+                    ("service_id".into(), json!("ptyd")),
+                    ("action".into(), json!("artifact_list")),
+                    ("arguments".into(), json!({"session_id":id})),
+                ]);
+                send_req(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    "service.call",
+                    params,
+                    PendingMuxReq::ArtifactList {
+                        session: session.clone(),
+                        pty: id.clone(),
+                    },
+                )?;
+            }
+            listed_session = target;
+        }
+        for (session, path) in artifact_opens {
+            let params = Map::from_iter([
+                ("service_id".into(), json!("ptyd")),
+                ("action".into(), json!("artifact_open")),
+                ("arguments".into(), json!({"path":path})),
+            ]);
+            send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.call",
+                params,
+                PendingMuxReq::ArtifactOpen { session, path },
+            )?;
+        }
         let now_cfg = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
         config_sync.observe_presets(presets_snapshot, now_cfg);
@@ -6958,6 +7023,40 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             );
                         }
                     }
+                    PendingMuxReq::ArtifactList { session, pty } => {
+                        if result.get("session_id").and_then(Value::as_str) != Some(pty.as_str()) {
+                            eprintln!("Discarding artifact list with a mismatched PTY session");
+                            continue;
+                        }
+                        match serde_json::from_value::<Vec<ArtifactEntry>>(
+                            result.get("files").cloned().unwrap_or_default(),
+                        ) {
+                            Ok(files) => {
+                                if let Ok(mut guard) = runtime.lock() {
+                                    if guard.pty_id_for_session(&session) != Some(pty.as_str())
+                                        || session != guard.shell().left_rail().active_session_id()
+                                    {
+                                        continue;
+                                    }
+                                    guard
+                                        .session_artifacts_cache
+                                        .entry(session.clone())
+                                        .or_default()
+                                        .owner_files = files;
+                                    guard.shell_mut().right_panel_mut().artifact_list_error = None;
+                                    guard.sync_live_artifacts();
+                                }
+                            }
+                            Err(err) => eprintln!("Malformed artifact list: {err}"),
+                        }
+                    }
+                    PendingMuxReq::ArtifactOpen { session, path } => {
+                        if let Some(text) = result.get("preview").and_then(Value::as_str) {
+                            if let Ok(mut guard) = runtime.lock() {
+                                guard.apply_artifact_preview(&session, &path, text.to_owned());
+                            }
+                        }
+                    }
                     PendingMuxReq::PtyArtifactPull { artifact_id } => {
                         if let Ok(mut guard) = runtime.lock() {
                             let _ = guard.apply_ptyd_artifact_pull_result(&artifact_id, &result);
@@ -7331,6 +7430,29 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                     PendingMuxReq::PtyFilePush { .. } => {
                         eprintln!("owo-mux pty file_push rejected: {}", error.message);
+                    }
+                    PendingMuxReq::ArtifactList { session, pty } => {
+                        eprintln!("Artifact list unavailable for {session}: {}", error.message);
+                        if let Ok(mut guard) = runtime.lock() {
+                            if session == guard.shell().left_rail().active_session_id()
+                                && guard.pty_id_for_session(&session) == Some(pty.as_str())
+                            {
+                                guard.shell_mut().right_panel_mut().artifact_list_error =
+                                    Some(format!("Files unavailable ({})", error.code));
+                            }
+                        }
+                    }
+                    PendingMuxReq::ArtifactOpen { session, path } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.apply_artifact_preview(
+                                &session,
+                                &path,
+                                format!(
+                                    "Cannot open artifact ({}). {}. Check OwO Control.",
+                                    error.code, error.message
+                                ),
+                            );
+                        }
                     }
                     PendingMuxReq::PtyArtifactPull { artifact_id } => {
                         if let Ok(mut guard) = runtime.lock() {
