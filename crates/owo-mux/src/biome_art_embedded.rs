@@ -1625,6 +1625,22 @@ pub fn append_primary_frame_ornaments(
                 false,
                 z,
             );
+            push_roaming_spider(
+                scene,
+                "orn_spider_left_tl",
+                RoamingSpiderSpec {
+                    anchor_x: left.x + 26.0,
+                    anchor_y: left.y,
+                    corner_flip_x: false,
+                    span_x: (left.width - 96.0).clamp(0.0, 92.0),
+                    drop_y: 34.0,
+                    sprite_w: 18.0,
+                    sprite_h: 14.0,
+                },
+                now_ms,
+                reduce_motion,
+                z,
+            );
             push_jack_o_lantern(
                 scene,
                 "orn_pumpkin_left",
@@ -1642,12 +1658,44 @@ pub fn append_primary_frame_ornaments(
                 false,
                 z,
             );
+            push_roaming_spider(
+                scene,
+                "orn_spider_main_tl",
+                RoamingSpiderSpec {
+                    anchor_x: main.x + 26.0,
+                    anchor_y: main.y,
+                    corner_flip_x: false,
+                    span_x: (main.width * 0.25).clamp(0.0, 110.0),
+                    drop_y: 42.0,
+                    sprite_w: 18.0,
+                    sprite_h: 14.0,
+                },
+                now_ms,
+                reduce_motion,
+                z,
+            );
             push_spiderweb_corner(
                 scene,
                 "orn_web_main_tr",
                 main.right() - 42.0,
                 main.y - 2.0,
                 true,
+                z,
+            );
+            push_roaming_spider(
+                scene,
+                "orn_spider_main_tr",
+                RoamingSpiderSpec {
+                    anchor_x: main.right() - 26.0,
+                    anchor_y: main.y,
+                    corner_flip_x: true,
+                    span_x: (main.width * 0.25).clamp(0.0, 102.0),
+                    drop_y: 32.0,
+                    sprite_w: 18.0,
+                    sprite_h: 14.0,
+                },
+                now_ms,
+                reduce_motion,
                 z,
             );
             if let Some(rp) = right {
@@ -1657,6 +1705,22 @@ pub fn append_primary_frame_ornaments(
                     rp.right() - 42.0,
                     rp.y - 2.0,
                     true,
+                    z,
+                );
+                push_roaming_spider(
+                    scene,
+                    "orn_spider_right_tr",
+                    RoamingSpiderSpec {
+                        anchor_x: rp.right() - 26.0,
+                        anchor_y: rp.y,
+                        corner_flip_x: true,
+                        span_x: (rp.width - 96.0).clamp(0.0, 96.0),
+                        drop_y: 38.0,
+                        sprite_w: 18.0,
+                        sprite_h: 14.0,
+                    },
+                    now_ms,
+                    reduce_motion,
                     z,
                 );
             }
@@ -1926,7 +1990,39 @@ pub fn append_modal_ornaments(
                 z,
             );
             push_spiderweb_corner(scene, "morn_web_tl", m.x - 2.0, m.y - 2.0, false, z);
+            push_roaming_spider(
+                scene,
+                "morn_spider_tl",
+                RoamingSpiderSpec {
+                    anchor_x: m.x + 26.0,
+                    anchor_y: m.y,
+                    corner_flip_x: false,
+                    span_x: (m.width * 0.22).clamp(0.0, 76.0),
+                    drop_y: 28.0,
+                    sprite_w: 16.0,
+                    sprite_h: 12.5,
+                },
+                now_ms,
+                reduce_motion,
+                z,
+            );
             push_spiderweb_corner(scene, "morn_web_tr", m.right() - 42.0, m.y - 2.0, true, z);
+            push_roaming_spider(
+                scene,
+                "morn_spider_tr",
+                RoamingSpiderSpec {
+                    anchor_x: m.right() - 26.0,
+                    anchor_y: m.y,
+                    corner_flip_x: true,
+                    span_x: (m.width * 0.22).clamp(0.0, 76.0),
+                    drop_y: 36.0,
+                    sprite_w: 16.0,
+                    sprite_h: 12.5,
+                },
+                now_ms,
+                reduce_motion,
+                z,
+            );
         }
         _ => {
             append_modal_ornaments(scene, "ancient-temple", modal_rect, now_ms, reduce_motion);
@@ -2862,6 +2958,197 @@ fn push_spiderweb_corner(scene: &mut RenderScene, id: &str, x: f64, y: f64, flip
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpiderPose {
+    dx: f64,
+    dy: f64,
+    frame: usize,
+    flip_x: bool,
+    silk_len: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RoamingSpiderSpec {
+    anchor_x: f64,
+    anchor_y: f64,
+    corner_flip_x: bool,
+    span_x: f64,
+    drop_y: f64,
+    sprite_w: f64,
+    sprite_h: f64,
+}
+
+fn smoothstep(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn roaming_spider_pose(
+    now_ms: u64,
+    seed: u64,
+    span_x: f64,
+    drop_y: f64,
+    reduce_motion: bool,
+) -> SpiderPose {
+    let span_x = if span_x.is_finite() {
+        span_x.max(0.0)
+    } else {
+        0.0
+    };
+    let drop_y = if drop_y.is_finite() {
+        drop_y.max(0.0)
+    } else {
+        0.0
+    };
+    let rest_silk = drop_y.min(10.0);
+
+    if reduce_motion {
+        return SpiderPose {
+            dx: 0.0,
+            dy: 0.0,
+            frame: 0,
+            flip_x: false,
+            silk_len: rest_silk,
+        };
+    }
+
+    // ~14-20s cycle length varied per seed so corner spiders act independently.
+    let anim = OrganicAnim::new(17_000, 18);
+    let period = anim.jittered_period_ms(seed).max(1);
+    let offset = anim.start_tick_offset_ms(seed);
+    let total_ms = now_ms.wrapping_add(offset);
+    let parity = splitmix64(seed ^ 0xA5A5_5A5A_1234_5678) & 1;
+    let cycle_idx = (total_ms / period).wrapping_add(parity);
+    let phase_ms = total_ms % period;
+    let u = (phase_ms as f64) / (period as f64);
+
+    // Dwell (~55% of cycle): calmly tucked in corner cobweb with occasional leg twitch.
+    if u < 0.55 {
+        let twitch = (0.22..0.25).contains(&u) || (0.46..0.49).contains(&u);
+        let frame = if twitch {
+            ((phase_ms / 180) as usize) % 2
+        } else {
+            0
+        };
+        return SpiderPose {
+            dx: 0.0,
+            dy: 0.0,
+            frame,
+            flip_x: false,
+            silk_len: rest_silk,
+        };
+    }
+
+    let t = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
+    if cycle_idx.is_multiple_of(2) || span_x < 1.0 {
+        // Action A (even cycles): slow silk rappel, pause with leg wiggle, smooth climb back.
+        let (dy, frame) = if t < 0.35 {
+            (
+                drop_y * smoothstep(t / 0.35),
+                ((phase_ms / 180) as usize) % 2,
+            )
+        } else if t < 0.65 {
+            (drop_y, ((phase_ms / 140) as usize) % 2)
+        } else {
+            (
+                drop_y * (1.0 - smoothstep((t - 0.65) / 0.35)),
+                ((phase_ms / 150) as usize) % 2,
+            )
+        };
+        SpiderPose {
+            dx: 0.0,
+            dy,
+            frame,
+            flip_x: false,
+            silk_len: rest_silk + dy,
+        }
+    } else {
+        // Action B (odd cycles): horizontal edge scuttle (~110ms/step), brief peek, flipped return.
+        let (dx, frame, flip_x) = if t < 0.40 {
+            (
+                span_x * smoothstep(t / 0.40),
+                ((phase_ms / 110) as usize) % 2,
+                false,
+            )
+        } else if t < 0.60 {
+            (span_x, 0, t >= 0.52)
+        } else {
+            (
+                span_x * (1.0 - smoothstep((t - 0.60) / 0.40)),
+                ((phase_ms / 110) as usize) % 2,
+                true,
+            )
+        };
+        let mount = smoothstep((dx / 12.0).min(1.0));
+        SpiderPose {
+            dx,
+            dy: 0.0,
+            frame,
+            flip_x,
+            silk_len: rest_silk * (1.0 - mount),
+        }
+    }
+}
+
+fn push_roaming_spider(
+    scene: &mut RenderScene,
+    id: &str,
+    spec: RoamingSpiderSpec,
+    now_ms: u64,
+    reduce_motion: bool,
+    z: u8,
+) {
+    let seed = derive_anim_seed(scene.anim_seed, id);
+    let pose = roaming_spider_pose(now_ms, seed, spec.span_x, spec.drop_y, reduce_motion);
+    let dir = if spec.corner_flip_x { -1.0 } else { 1.0 };
+    let spider_cx = spec.anchor_x + dir * pose.dx;
+    let spider_top_y = spec.anchor_y + pose.silk_len;
+
+    if pose.silk_len >= 1.0 {
+        let silk_alpha = if reduce_motion {
+            88
+        } else {
+            let shimmer =
+                (seeded_linear_phase(now_ms, scene.anim_seed, &format!("{id}_silk"), 1_400, false)
+                    * TAU)
+                    .sin()
+                    * 16.0;
+            (88.0 + shimmer).round().clamp(64.0, 112.0) as u8
+        };
+        // Extend 1 sprite-pixel into the 9x7 body (row y=1) so the thread attaches cleanly.
+        let silk_h = pose.silk_len + spec.sprite_h / 7.0;
+        scene.push_quad(
+            SceneQuad::new(
+                format!("{id}_silk"),
+                "decoration",
+                spec.anchor_x.round(),
+                spec.anchor_y,
+                1.0,
+                silk_h,
+                rgba(226, 232, 240, silk_alpha),
+            )
+            .with_z_layer(z),
+        );
+    }
+
+    scene.push_sprite(
+        SceneSprite::new(
+            id,
+            Rect::new(
+                spider_cx - spec.sprite_w * 0.5,
+                spider_top_y,
+                spec.sprite_w,
+                spec.sprite_h,
+            ),
+            9,
+            7,
+            Arc::clone(halloween_spider_sprite(pose.frame)),
+        )
+        .with_flip_x(spec.corner_flip_x ^ pose.flip_x)
+        .with_z_layer(z),
+    );
+}
+
 // =========================================================================
 // 3. HABITAT ROOM DIORAMAS (All 10 Biomes — prototype-16.html:6293-6789)
 // =========================================================================
@@ -3016,6 +3303,36 @@ pub fn append_habitat_room_scene_with_props(
         )
         .with_z_layer(z),
     );
+
+    if biome_id == "halloween" {
+        scene.push_sprite(
+            SceneSprite::new(
+                "hab_hw_web",
+                Rect::new(stage_rect.right() - 22.0, stage_rect.y, 22.0, 22.0),
+                24,
+                24,
+                Arc::clone(spiderweb_corner_sprite()),
+            )
+            .with_flip_x(true)
+            .with_z_layer(z),
+        );
+        push_roaming_spider(
+            scene,
+            "hab_hw_spider",
+            RoamingSpiderSpec {
+                anchor_x: stage_rect.right() - 14.0,
+                anchor_y: stage_rect.y + 1.0,
+                corner_flip_x: true,
+                span_x: (stage_rect.width * 0.14).clamp(0.0, 36.0),
+                drop_y: (stage_rect.height * 0.26).clamp(0.0, 24.0),
+                sprite_w: 13.5,
+                sprite_h: 10.5,
+            },
+            now_ms,
+            reduce_motion,
+            z,
+        );
+    }
 }
 
 fn habitat_sky_stops(biome_id: &str) -> (ColorRgba, ColorRgba, ColorRgba) {
@@ -3708,14 +4025,50 @@ fn spiderweb_corner_sprite() -> &'static Arc<Vec<u8>> {
         c.rect(6, 1, 1, 5, rgba(226, 232, 240, 82));
         c.rect(1, 12, 10, 1, rgba(226, 232, 240, 66));
         c.rect(12, 1, 1, 10, rgba(226, 232, 240, 66));
-        c.rect(16, 1, 1, 11, rgba(226, 232, 240, 71));
-        c.rect(15, 12, 3, 2, rgb(0x1e, 0x1b, 0x4b));
-        c.rect(14, 11, 1, 1, rgb(0xa8, 0x55, 0xf7));
-        c.rect(18, 11, 1, 1, rgb(0xa8, 0x55, 0xf7));
-        c.rect(15, 13, 1, 1, rgb(0xfb, 0x92, 0x3c));
-        c.rect(17, 13, 1, 1, rgb(0xfb, 0x92, 0x3c));
+        c.rect(1, 17, 14, 1, rgba(226, 232, 240, 48));
+        c.rect(17, 1, 1, 14, rgba(226, 232, 240, 48));
+        // Subtle gossamer dewdrop glints on web intersections.
+        c.rect(6, 6, 1, 1, rgba(248, 250, 252, 180));
+        c.rect(12, 12, 1, 1, rgba(248, 250, 252, 150));
         c.into_arc()
     })
+}
+
+fn halloween_spider_sprite(frame: usize) -> &'static Arc<Vec<u8>> {
+    static FRAMES: OnceLock<[Arc<Vec<u8>>; 2]> = OnceLock::new();
+    let sprites = FRAMES.get_or_init(|| {
+        let body = rgb(0x1e, 0x1b, 0x4b);
+        let highlight = rgb(0x31, 0x2e, 0x81);
+        let leg = rgb(0xa8, 0x55, 0xf7);
+        let eye = rgb(0xfb, 0x92, 0x3c);
+
+        let draw_side = |c: &mut PixelCanvas, right: bool, stance_a: bool| {
+            let px = |x: i32| if right { 8 - x } else { x };
+            let pts: [(i32, i32); 8] = if stance_a {
+                [(0, 0), (1, 1), (0, 2), (1, 2), (0, 4), (1, 4), (1, 6), (2, 5)]
+            } else {
+                [(0, 1), (1, 1), (0, 3), (1, 3), (0, 5), (1, 4), (2, 6), (2, 5)]
+            };
+            for (lx, ly) in pts {
+                c.rect(px(lx), ly, 1, 1, leg);
+            }
+        };
+
+        let build_frame = |alt: bool| {
+            let mut c = PixelCanvas::new(9, 7);
+            draw_side(&mut c, false, !alt);
+            draw_side(&mut c, true, alt);
+            c.rect(3, 1, 3, 5, body);
+            c.rect(2, 2, 5, 2, body);
+            c.rect(4, 2, 1, 1, highlight);
+            c.rect(3, 4, 1, 1, eye);
+            c.rect(5, 4, 1, 1, eye);
+            c.into_arc()
+        };
+
+        [build_frame(false), build_frame(true)]
+    });
+    &sprites[frame % 2]
 }
 
 // ---- 10 Habitat Floor Sprites (130x10) & 20 Habitat Props (16x20), OnceLock-Cached ----
@@ -4693,5 +5046,239 @@ pub fn build_delete_fx_overlay(
         border_override,
         shake_dx,
         shake_dy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_rgba_pixel(pixels: &[u8], target: [u8; 4]) -> bool {
+        pixels.as_chunks::<4>().0.contains(&target)
+    }
+
+    #[test]
+    fn spiderweb_corner_sprite_has_no_baked_spider_and_spider_frames_animate() {
+        let web = spiderweb_corner_sprite();
+        assert_eq!(web.len(), 24 * 24 * 4);
+        // Corner cobweb must be pure silk + dewdrop glint (no frozen spider pixels).
+        assert!(!has_rgba_pixel(web, [0x1e, 0x1b, 0x4b, 255]));
+        assert!(!has_rgba_pixel(web, [0xa8, 0x55, 0xf7, 255]));
+        assert!(!has_rgba_pixel(web, [0xfb, 0x92, 0x3c, 255]));
+        assert!(web.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        let f0 = halloween_spider_sprite(0);
+        let f1 = halloween_spider_sprite(1);
+        assert_eq!(f0.len(), 9 * 7 * 4);
+        assert_eq!(f1.len(), 9 * 7 * 4);
+        assert_ne!(f0, f1, "2-frame spider sprite must animate legs");
+        for frame in [f0, f1] {
+            assert!(has_rgba_pixel(frame, [0x1e, 0x1b, 0x4b, 255]));
+            assert!(has_rgba_pixel(frame, [0xa8, 0x55, 0xf7, 255]));
+            assert!(has_rgba_pixel(frame, [0xfb, 0x92, 0x3c, 255]));
+        }
+    }
+
+    #[test]
+    fn roaming_spider_pose_freezes_when_reduce_motion_true() {
+        let seed = derive_anim_seed(42, "orn_spider_main_tl");
+        let base = roaming_spider_pose(0, seed, 96.0, 40.0, true);
+        assert_eq!(base.dx, 0.0);
+        assert_eq!(base.dy, 0.0);
+        assert_eq!(base.frame, 0);
+        assert!(!base.flip_x);
+        assert!(base.silk_len > 0.0 && base.silk_len <= 10.0);
+
+        for t in [500_u64, 4_200, 11_750, 23_400, 41_000] {
+            let pose = roaming_spider_pose(t, seed, 96.0, 40.0, true);
+            assert_eq!(pose, base, "reduce_motion=true must freeze spider at t={t}");
+        }
+    }
+
+    #[test]
+    fn roaming_spider_pose_visits_rappel_with_silk_and_edge_crawl() {
+        let seed = derive_anim_seed(7, "orn_spider_main_tl");
+        let mut saw_rest = false;
+        let mut saw_rappel = false;
+        let mut saw_rappel_f0 = false;
+        let mut saw_rappel_f1 = false;
+        let mut saw_crawl = false;
+        let mut saw_crawl_out = false;
+        let mut saw_crawl_back = false;
+        let mut saw_crawl_f0 = false;
+        let mut saw_crawl_f1 = false;
+
+        for step in 0..=460_u64 {
+            let now_ms = step * 100;
+            let pose = roaming_spider_pose(now_ms, seed, 88.0, 38.0, false);
+            if pose.dx == 0.0 && pose.dy == 0.0 {
+                saw_rest = true;
+            }
+            if pose.dy > 10.0 && pose.silk_len > 15.0 {
+                saw_rappel = true;
+                if pose.frame == 0 {
+                    saw_rappel_f0 = true;
+                } else {
+                    saw_rappel_f1 = true;
+                }
+            }
+            if pose.dx.abs() > 15.0 {
+                saw_crawl = true;
+                if pose.flip_x {
+                    saw_crawl_back = true;
+                } else {
+                    saw_crawl_out = true;
+                }
+                if pose.frame == 0 {
+                    saw_crawl_f0 = true;
+                } else {
+                    saw_crawl_f1 = true;
+                }
+            }
+        }
+
+        assert!(saw_rest, "spider must dwell calmly in corner web");
+        assert!(saw_rappel, "spider must rappel down with silk thread");
+        assert!(saw_rappel_f0 && saw_rappel_f1, "rappel must wiggle legs");
+        assert!(saw_crawl, "spider must scuttle along top panel border");
+        assert!(
+            saw_crawl_out && saw_crawl_back,
+            "edge crawl must flip facing on return"
+        );
+        assert!(saw_crawl_f0 && saw_crawl_f1, "edge crawl must alternate legs");
+    }
+
+    #[test]
+    fn roaming_spider_corners_are_not_in_lockstep() {
+        let seed_tl = derive_anim_seed(0, "orn_spider_main_tl");
+        let seed_tr = derive_anim_seed(0, "orn_spider_main_tr");
+        let mut diffs = 0usize;
+        for step in 0..80_u64 {
+            let t = step * 500;
+            let a = roaming_spider_pose(t, seed_tl, 96.0, 38.0, false);
+            let b = roaming_spider_pose(t, seed_tr, 96.0, 38.0, false);
+            if a != b {
+                diffs += 1;
+            }
+        }
+        assert!(
+            diffs > 10,
+            "distinct corner seeds must not animate in robotic lockstep (diffs={diffs})"
+        );
+    }
+
+    #[test]
+    fn halloween_ornaments_and_habitat_emit_roaming_spiders_and_decoration_silk() {
+        let rects = PrimaryFrameRects::new(
+            Rect::new(0.0, 0.0, 1440.0, 44.0),
+            Rect::new(0.0, 50.0, 288.0, 840.0),
+            Rect::new(294.0, 50.0, 820.0, 840.0),
+            Some(Rect::new(1120.0, 50.0, 316.0, 840.0)),
+        );
+        let expected_ids = [
+            "orn_spider_left_tl",
+            "orn_spider_main_tl",
+            "orn_spider_main_tr",
+            "orn_spider_right_tr",
+        ];
+
+        let mut saw_rappel_silk = false;
+        let mut saw_motion = false;
+        let mut first_positions: Option<Vec<(f64, f64)>> = None;
+
+        for step in 0..80_u64 {
+            let t = step * 500;
+            let mut scene = RenderScene::new(
+                1440,
+                900,
+                1.0,
+                ColorRgba::rgb(0, 0, 0),
+                "pixel-biome",
+                DisplayMode::Fun,
+            );
+            append_primary_frame_ornaments(&mut scene, "halloween", rects, t, false);
+
+            let mut positions = Vec::with_capacity(expected_ids.len());
+            for id in expected_ids {
+                let found = scene.sprites.iter().find(|s| s.id == id);
+                assert!(found.is_some(), "missing spider sprite '{id}' at t={t}");
+                if let Some(spr) = found {
+                    assert_eq!(spr.z_layer, Z_CHROME_ORNAMENT);
+                    positions.push((spr.x, spr.y));
+                }
+            }
+
+            if let Some(ref base) = first_positions {
+                if base != &positions {
+                    saw_motion = true;
+                }
+            } else {
+                first_positions = Some(positions);
+            }
+
+            for quad in scene.quads.iter().filter(|q| q.id.ends_with("_silk")) {
+                assert_eq!(
+                    quad.kind, "decoration",
+                    "silk quad '{}' must be non-interactive decoration",
+                    quad.id
+                );
+                assert_eq!(quad.z_layer, Z_CHROME_ORNAMENT);
+                if quad.height > 20.0 {
+                    saw_rappel_silk = true;
+                }
+            }
+        }
+
+        assert!(saw_motion, "halloween corner spiders must move over time");
+        assert!(
+            saw_rappel_silk,
+            "halloween corner spiders must emit rappelling silk thread quads"
+        );
+
+        // Modal ornaments emit spiders + decoration silk at Z_MODAL_ORNAMENT.
+        let modal = Rect::new(400.0, 200.0, 480.0, 320.0);
+        let mut modal_scene = RenderScene::new(
+            1440,
+            900,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_modal_ornaments(&mut modal_scene, "halloween", modal, 0, true);
+        for id in ["morn_spider_tl", "morn_spider_tr"] {
+            let spr = modal_scene.sprites.iter().find(|s| s.id == id);
+            assert!(spr.is_some(), "missing modal spider '{id}'");
+            if let Some(s) = spr {
+                assert_eq!(s.z_layer, Z_MODAL_ORNAMENT);
+            }
+        }
+        for quad in modal_scene.quads.iter().filter(|q| q.id.ends_with("_silk")) {
+            assert_eq!(quad.kind, "decoration");
+            assert_eq!(quad.z_layer, Z_MODAL_ORNAMENT);
+        }
+
+        // Habitat stage emits cobweb + peeking spider and freezes under reduce_motion.
+        let stage = Rect::new(10.0, 60.0, 268.0, 92.0);
+        let mut hab_rm0 = RenderScene::new(
+            300,
+            200,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        let mut hab_rm1 = RenderScene::new(
+            300,
+            200,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_habitat_room_scene(&mut hab_rm0, "halloween", stage, 0, true);
+        append_habitat_room_scene(&mut hab_rm1, "halloween", stage, 22_000, true);
+        assert!(hab_rm0.sprites.iter().any(|s| s.id == "hab_hw_spider"));
+        assert_eq!(hab_rm0, hab_rm1);
     }
 }
