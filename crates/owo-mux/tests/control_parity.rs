@@ -24,6 +24,9 @@ use owo_hw_broker::{
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 
+#[path = "control_parity/artifacts.rs"]
+mod artifacts;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: Duration = Duration::from_secs(3);
 const REJECTION: &str = "parity fixture rejected key";
@@ -152,6 +155,11 @@ fn invoke_frontend(
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let responses: Vec<_> = replies.iter().filter(|r| r["id"] == 1).collect();
             assert_eq!(responses.len(), 1);
+            if responses[0]["error"]["code"] == -32602 {
+                if let Some(message) = responses[0]["error"]["message"].as_str() {
+                    return Ok(Some(Value::String(message.to_owned())));
+                }
+            }
             let body = &responses[0]["result"];
             let text = body["content"][0]["text"]
                 .as_str()
@@ -326,6 +334,8 @@ const CASES: &[Case] = &[
     ("hw.inject", hw_inject_k1_parity),
     ("ptyd.preset", presets::catalog),
     ("ptyd.session_create", presets::launch),
+    ("ptyd.artifact_list", artifacts::list),
+    ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),
 ];
 

@@ -20,13 +20,13 @@ use owo_mux::live_data::{
     classify_ticket_status, compute_cpu_sample, extract_artifact_refs, format_relative_age,
     format_ttl_remaining, is_external_open_artifact, local_hostname, map_auth_list_to_providers,
     map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, open_artifact_externally, parse_agy_auth_status, parse_gh_auth_status,
-    parse_gh_issues_json, parse_tailscale_auth_status, read_file_preview, resolve_artifacts_dir,
-    resolve_git_repo_root, resolve_release_current_binary, resolve_workspace_root,
-    sample_cpu_cores, sample_memory, sample_volumes, scan_artifacts_dir, scan_session_artifacts,
-    workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller, LiveDataProbes,
-    LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
+    merge_auth_providers, parse_agy_auth_status, parse_gh_auth_status, parse_gh_issues_json,
+    parse_tailscale_auth_status, resolve_artifacts_dir, resolve_git_repo_root,
+    resolve_release_current_binary, resolve_workspace_root, sample_cpu_cores, sample_memory,
+    sample_volumes, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
+    LiveDataProbes, LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
 };
+use owo_ptyd::artifacts::{read_file_preview, scan_artifacts_dir, scan_session_artifacts, validate_artifact_path};
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
@@ -531,10 +531,10 @@ fn owo_artifacts_scanner_filters_non_artifacts_and_previews_handle_text_binary_a
     let missing_prev = read_file_preview(&artifacts_dir.join("does-not-exist.md"), 512);
     assert_eq!(missing_prev, "[File unavailable]");
 
-    assert!(open_artifact_externally(&artifacts_dir.join("main.rs")).is_err());
-    assert!(open_artifact_externally(&artifacts_dir.join("latest.html")).is_err());
-    assert!(open_artifact_externally(&artifacts_dir.join("../escape.html")).is_err());
-    assert!(open_artifact_externally(&artifacts_dir.join("missing.html")).is_err());
+    assert!(validate_artifact_path(&artifacts_dir.join("main.rs")).is_err());
+    assert!(validate_artifact_path(&artifacts_dir.join("latest.html")).is_err());
+    assert!(validate_artifact_path(&artifacts_dir.join("../escape.html")).is_err());
+    assert!(validate_artifact_path(&artifacts_dir.join("missing.html")).is_err());
 
     let _ = fs::remove_dir_all(&base);
     Ok(())
@@ -1723,7 +1723,6 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
 #[test]
 fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_clicks() -> TestResult
 {
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     let root = make_temp_dir("owo-122-artifacts")?;
@@ -1749,26 +1748,30 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     fs::write(&html_path, "<!doctype html><html><body>Audit</body></html>")?;
     fs::write(artifacts_dir.join("ignored.rs"), "// not an artifact\n")?;
 
-    // Verify default LiveDataPoller::spawn_with_owo_home scans $OWO_HOME/artifacts, never cwd.
+    // The viewer's default poller must not scan. A real owner supplies files instead.
     let default_poller =
         LiveDataPoller::spawn_with_owo_home(workspace_cwd.clone(), Some(owo_home.clone()));
-    let mut poller_files = None;
     let poller_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < poller_deadline && poller_files.is_none() {
+    let mut running = false;
+    while !running && Instant::now() < poller_deadline {
         for upd in default_poller.drain_updates() {
-            if let LiveDataUpdate::WorkspaceFiles { files, .. } = upd {
-                poller_files = Some(files);
-                break;
-            }
+            assert!(!matches!(
+                upd,
+                LiveDataUpdate::WorkspaceFiles { .. } | LiveDataUpdate::SessionArtifacts { .. }
+            ));
+            running = true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(running);
     drop(default_poller);
-    let polled_titles: Vec<String> = poller_files
-        .ok_or("default LiveDataPoller must emit artifacts update")?
-        .into_iter()
-        .map(|a| a.title)
-        .collect();
+    let mut owner = owo_ptyd::PtydService::open(owo_ptyd::PtydConfig::in_dir(&owo_home))?;
+    let reply = owner.dispatch_action("artifact_list", Map::new())?;
+    let polled_titles: Vec<String> =
+        serde_json::from_value::<Vec<owo_ctl::artifacts::ArtifactEntry>>(reply["files"].clone())?
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
     assert!(polled_titles.iter().any(|t| t == "design-notes.md"));
     assert!(polled_titles.iter().any(|t| t == "metrics.json"));
     assert!(polled_titles.iter().any(|t| t == "audit-report.html"));
@@ -1776,7 +1779,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         !polled_titles
             .iter()
             .any(|t| matches!(t.as_str(), "lib.rs" | "Cargo.toml" | "ignored.rs")),
-        "default LiveDataPoller must never include workspace source files; got {polled_titles:?}"
+        "artifact owner must never include workspace source files; got {polled_titles:?}"
     );
 
     // Verify ArtifactRef conversion, extraction, and deduplicating merge.
@@ -1831,8 +1834,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     )?
     .with_owo_home(owo_home.clone());
 
-    let opened_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let opened_cb = Arc::clone(&opened_paths);
     let scan_dir = artifacts_dir.clone();
     rt.start_live_poller_with_probes(LiveDataProbes {
         sample_metrics: Box::new(|| (None, None, None)),
@@ -1843,13 +1844,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             empty_message: "No open issues".into(),
         }),
     });
-    rt.set_artifact_opener(Some(Box::new(move |p| {
-        if let Ok(mut g) = opened_cb.lock() {
-            g.push(p.to_path_buf());
-        }
-        Ok(())
-    })));
-
     // Wait for initial poller scan.
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -1945,12 +1939,17 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         extra: Map::new(),
     };
     let _ = rt.inject(&click_md)?;
+    let path = rt
+        .take_pending_artifact_open()
+        .ok_or("missing owner preview request")?;
+    let sid = rt.shell().left_rail().active_session_id().to_owned();
+    rt.apply_artifact_preview(&sid, &path, read_file_preview(&path, 6144));
+
     assert_eq!(rt.shell().right_panel().preview_artifact_idx, Some(md_idx));
     assert!(rt.shell().right_panel().artifacts[md_idx]
         .preview
         .contains("Variant #16 artifact preview."));
     assert!(rt.take_pending_artifact_open().is_none());
-    assert!(opened_paths.lock().map_err(|_| "lock poisoned")?.is_empty());
 
     // Click JSON artifact -> bounded inline preview, NO external open.
     let json_idx = rt
@@ -1972,6 +1971,12 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         extra: Map::new(),
     };
     let _ = rt.inject(&click_json)?;
+    let path = rt
+        .take_pending_artifact_open()
+        .ok_or("missing owner preview request")?;
+    let sid = rt.shell().left_rail().active_session_id().to_owned();
+    rt.apply_artifact_preview(&sid, &path, read_file_preview(&path, 6144));
+
     assert_eq!(
         rt.shell().right_panel().preview_artifact_idx,
         Some(json_idx)
@@ -2002,11 +2007,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     };
     let _ = rt.inject(&click_html)?;
     assert_eq!(rt.take_pending_artifact_open(), Some(html_path.clone()));
-    assert_eq!(
-        *opened_paths.lock().map_err(|_| "lock poisoned")?,
-        vec![html_path.clone()]
-    );
-
     // Click PNG and PDF ArtifactRef entries -> trigger clean external open actions too.
     let png_idx = rt
         .shell()
@@ -2052,8 +2052,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     );
 
     // Background poller refresh MUST NOT re-trigger the external opener!
-    let opens_before_refresh = opened_paths.lock().map_err(|_| "lock poisoned")?.len();
-    assert_eq!(opens_before_refresh, 3);
     rt.trigger_live_refresh();
     let refresh_deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < refresh_deadline {
@@ -2062,10 +2060,9 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        opened_paths.lock().map_err(|_| "lock poisoned")?.len(),
-        opens_before_refresh,
-        "background artifact refresh must never re-trigger external open"
+    assert!(
+        rt.take_pending_artifact_open().is_none(),
+        "no external open on refresh"
     );
 
     // Removing the state.delta artifact drops it from the merged list.
@@ -4945,6 +4942,12 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         "art-remote-150",
         pull_reply.as_object().ok_or("pull reply")?
     ));
+
+    let path = rt
+        .take_pending_artifact_open()
+        .ok_or("missing owner preview request")?;
+    let sid = rt.shell().left_rail().active_session_id().to_owned();
+    rt.apply_artifact_preview(&sid, &path, read_file_preview(&path, 6144));
     assert!(rt.shell().right_panel().artifacts[0]
         .preview
         .contains("Remote Plan OK"));
@@ -5040,6 +5043,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                         mk_cmd("reconnect"),
                         mk_cmd("file_push"),
                         mk_cmd("artifact_pull"),
+                        mk_cmd("artifact_open"),
                     ],
                     events: Vec::new(),
                     surfaces: Vec::new(),
@@ -5159,6 +5163,9 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                                 "byte_len": 12,
                                 "control_master_checked": true
                             }),
+                            "artifact_open" => {
+                                json!({"opened":false,"preview":"Pulled remote body via owod"})
+                            }
                             "artifact_pull" => json!({
                                 "local_path": cached_art_str,
                                 "cache_hit": false,

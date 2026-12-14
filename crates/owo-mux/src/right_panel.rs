@@ -117,16 +117,7 @@ pub struct DictationEntry {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArtifactEntry {
-    pub title: String,
-    pub kind: String,
-    pub updated_label: String,
-    pub preview: String,
-    pub path: Option<PathBuf>,
-    /// Populated for remote-host `ArtifactRef` entries that must be pulled via `ptyd.artifact_pull`.
-    pub remote_ref: Option<owo_ctl::ArtifactRef>,
-}
+pub use owo_ctl::artifacts::ArtifactEntry;
 
 /// Severity/role of a single line inside Contextual Agent mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +240,7 @@ pub struct RightPanelState {
     pub tickets: Vec<TicketEntry>,
     pub dictations: Vec<DictationEntry>,
     pub artifacts: Vec<ArtifactEntry>,
+    pub artifact_list_error: Option<String>,
     /// Index into `tickets` for the open Ticket Detail Modal (`24-modal-ticket-detail.png`).
     pub open_ticket_idx: Option<usize>,
     /// Index into `artifacts` for the active inline preview state (`26-right-tab-files.png`).
@@ -358,6 +350,7 @@ impl RightPanelState {
                     text: "Inspect 0xProto font rendering and verify layout parity across Fun and Boring modes.".into(),
                 },
             ],
+            artifact_list_error: None,
             artifacts: vec![
                 ArtifactEntry {
                     title: "plan.md".into(),
@@ -419,6 +412,7 @@ impl RightPanelState {
             now_unix_ms_override: None,
             tickets: Vec::new(),
             dictations: Vec::new(),
+            artifact_list_error: None,
             artifacts: Vec::new(),
             open_ticket_idx: None,
             preview_artifact_idx: None,
@@ -860,11 +854,8 @@ impl RightPanelState {
                                 format!("Opening {} externally ({})", art.title, art.kind);
                             self.pending_artifact_open = Some(path.clone());
                         } else {
-                            art.preview = crate::live_data::read_file_preview(
-                                path,
-                                crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
-                            );
-                            self.pending_artifact_open = None;
+                            art.preview = "Loading preview…".to_owned();
+                            self.pending_artifact_open = Some(path.clone());
                         }
                     }
                 }
@@ -881,11 +872,6 @@ impl RightPanelState {
                 if let Some(ref path) = art.path {
                     if crate::live_data::is_external_open_artifact(path) {
                         art.preview = format!("External {} artifact ({})", art.kind, art.title);
-                    } else {
-                        art.preview = crate::live_data::read_file_preview(
-                            path,
-                            crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
-                        );
                     }
                 }
             }
@@ -893,7 +879,7 @@ impl RightPanelState {
         }
     }
 
-    /// Drains any pending external open action queued by clicking an `.html`/`.png`/`.pdf` artifact.
+    /// Drains a pending open or preview intent for the artifact owner.
     pub fn take_pending_artifact_open(&mut self) -> Option<PathBuf> {
         self.pending_artifact_open.take()
     }
@@ -919,11 +905,8 @@ impl RightPanelState {
             art.preview = format!("Opening {} externally ({})", art.title, art.kind);
             self.pending_artifact_open = Some(local_path);
         } else {
-            art.preview = crate::live_data::read_file_preview(
-                &local_path,
-                crate::live_data::DEFAULT_FILE_PREVIEW_MAX_BYTES,
-            );
-            self.pending_artifact_open = None;
+            art.preview = "Loading preview…".to_owned();
+            self.pending_artifact_open = Some(local_path);
         }
         self.preview_artifact_idx = Some(idx);
         true
@@ -2309,7 +2292,10 @@ impl RightPanelState {
                     y: list_top + 14.0,
                     width: (inner_w - 20.0).max(16.0),
                     height: 18.0,
-                    text: "No artifacts yet".into(),
+                    text: self
+                        .artifact_list_error
+                        .clone()
+                        .unwrap_or_else(|| "No artifacts yet".into()),
                     font_size: 10.0,
                     bold: false,
                     color: t.muted,

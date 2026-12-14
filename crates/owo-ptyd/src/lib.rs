@@ -10,6 +10,7 @@
 //!   Tier 1/2/3 auth handoff hooks.
 
 pub mod agent_profile;
+pub mod artifacts;
 pub mod db;
 pub mod multibox;
 pub mod pty;

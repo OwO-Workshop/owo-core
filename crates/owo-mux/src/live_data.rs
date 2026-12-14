@@ -8,11 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,9 +29,6 @@ use crate::monitor_wire::DaemonHealthRow;
 use crate::left_rail::SessionLinkState;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
-
-/// Default bounded byte cap when reading inline previews in the Right Panel Artifacts tab.
-pub const DEFAULT_FILE_PREVIEW_MAX_BYTES: usize = 6 * 1024;
 
 /// Maximum number of OwO artifacts returned for the Right Panel Artifacts tab.
 pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
@@ -291,19 +287,7 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Formats an elapsed duration in seconds into a compact relative age (`just now`, `2m`, `1h`, `3d`).
-#[must_use]
-pub fn format_relative_age(elapsed_secs: u64) -> String {
-    if elapsed_secs < 60 {
-        "just now".to_owned()
-    } else if elapsed_secs < 3_600 {
-        format!("{}m", elapsed_secs / 60)
-    } else if elapsed_secs < 86_400 {
-        format!("{}h", elapsed_secs / 3_600)
-    } else {
-        format!("{}d", elapsed_secs / 86_400)
-    }
-}
+pub use owo_ctl::artifacts::format_relative_age;
 
 /// Formats a remaining TTL duration in milliseconds into a compact human string (`14m`, `4h`, `28d`).
 #[must_use]
@@ -879,212 +863,7 @@ pub fn resolve_artifacts_dir(owo_home_override: Option<&Path>) -> Option<PathBuf
     Some(base.join("artifacts"))
 }
 
-/// Returns a display kind for supported OwO artifact files, or `None` for non-artifact files.
-#[must_use]
-pub fn artifact_kind_from_path(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("html" | "htm") => Some("HTML"),
-        Some("md" | "markdown") => Some("Markdown"),
-        Some("txt") => Some("Text"),
-        Some("png") => Some("PNG"),
-        Some("json") => Some("JSON"),
-        Some("pdf") => Some("PDF"),
-        _ => None,
-    }
-}
-
-/// Returns `true` when clicking `path` should trigger an external open action (`.html`/`.png`/`.pdf`)
-/// rather than an inline UTF-8 text preview (`.md`/`.txt`/`.json`).
-#[must_use]
-pub fn is_external_open_artifact(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("html" | "htm" | "png" | "pdf")
-    )
-}
-
-/// Reads a bounded, binary-safe UTF-8 lossy preview of `path` (capped at `max_bytes`).
-#[must_use]
-pub fn read_file_preview(path: &Path, max_bytes: usize) -> String {
-    let Ok(meta) = fs::metadata(path) else {
-        return "[File unavailable]".to_owned();
-    };
-    if meta.is_dir() {
-        return "[Directory]".to_owned();
-    }
-    let cap = max_bytes.clamp(64, 64 * 1024);
-    let Ok(file) = File::open(path) else {
-        return "[Unable to read file]".to_owned();
-    };
-    let mut buf = Vec::with_capacity(cap.min(meta.len() as usize));
-    if file.take(cap as u64).read_to_end(&mut buf).is_err() {
-        return "[Unable to read file]".to_owned();
-    }
-    if buf.is_empty() {
-        return "[Empty file]".to_owned();
-    }
-    let check_len = buf.len().min(512);
-    if buf[..check_len].contains(&0u8) {
-        return format!("[Binary file — {} bytes]", meta.len());
-    }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if (meta.len() as usize) > buf.len() {
-        text.push_str("\n… [truncated]");
-    }
-    text
-}
-
-fn collect_artifacts_from_dir(
-    dir: &Path,
-    seen_paths: &mut HashSet<PathBuf>,
-    items: &mut Vec<(SystemTime, String, &'static str, PathBuf)>,
-) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.is_empty() || name_str.starts_with('.') {
-            continue;
-        }
-        let full = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
-        };
-        // Skip symlinks (e.g. `latest.html`), subdirectories, and special files.
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let Some(kind) = artifact_kind_from_path(&full) else {
-            continue;
-        };
-        let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
-        if !seen_paths.insert(dedup_key) {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        items.push((mtime, name_str.to_owned(), kind, full));
-    }
-}
-
-fn finalize_artifact_entries(
-    mut items: Vec<(SystemTime, String, &'static str, PathBuf)>,
-    max_items: usize,
-) -> Vec<ArtifactEntry> {
-    let now = SystemTime::now();
-    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    items
-        .into_iter()
-        .take(max_items)
-        .map(|(mtime, title, kind, path)| {
-            let updated_label = if mtime == UNIX_EPOCH {
-                "—".to_owned()
-            } else {
-                now.duration_since(mtime).ok().map_or_else(
-                    || "just now".to_owned(),
-                    |d| format_relative_age(d.as_secs()),
-                )
-            };
-            ArtifactEntry {
-                title,
-                kind: kind.to_owned(),
-                updated_label,
-                preview: String::new(),
-                path: Some(path),
-                remote_ref: None,
-            }
-        })
-        .collect()
-}
-
-fn sanitize_session_dir_component(session_id: &str) -> Option<&str> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || trimmed.starts_with('.')
-        || trimmed.contains("..")
-    {
-        return None;
-    }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        Some(trimmed)
-    } else {
-        None
-    }
-}
-
-/// Scans an OwO artifacts directory (`$OWO_HOME/artifacts/`) for real artifact files
-/// (`.html`, `.md`, `.txt`, `.png`, `.json`, `.pdf`), skipping dotfiles, directories, symlinks,
-/// and non-artifact files, sorted newest-first with real relative ages.
-#[must_use]
-pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<ArtifactEntry> {
-    if max_items == 0 {
-        return Vec::new();
-    }
-    let mut seen_paths = HashSet::new();
-    let mut items = Vec::new();
-    collect_artifacts_from_dir(artifacts_dir, &mut seen_paths, &mut items);
-    finalize_artifact_entries(items, max_items)
-}
-
-/// Scans only the artifact directories scoped to `session_id` and its `session_cwd`:
-/// - `$OWO_HOME/artifacts/<session_id>/` (session-specific artifacts),
-/// - `<session_cwd>/.owo/artifacts/<session_id>/` and `<workspace_root>/.owo/artifacts/<session_id>/`,
-/// - `<session_cwd>/.owo/artifacts/`, `<workspace_root>/.owo/artifacts/`, and `<workspace_root>/artifacts/`
-///   (top-level regular files only; other sessions' subdirectories are never traversed).
-///
-/// Fails closed on invalid/traversal session identifiers and never mixes global unrelated files.
-#[must_use]
-pub fn scan_session_artifacts(
-    session_id: &str,
-    session_cwd: &Path,
-    owo_home_override: Option<&Path>,
-    max_items: usize,
-) -> Vec<ArtifactEntry> {
-    if max_items == 0 {
-        return Vec::new();
-    }
-    let workspace_root = resolve_workspace_root(session_cwd);
-    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(6);
-    if let Some(safe_sid) = sanitize_session_dir_component(session_id) {
-        if let Some(owo_artifacts) = resolve_artifacts_dir(owo_home_override) {
-            candidate_dirs.push(owo_artifacts.join(safe_sid));
-        }
-        candidate_dirs.push(session_cwd.join(".owo").join("artifacts").join(safe_sid));
-        candidate_dirs.push(workspace_root.join(".owo").join("artifacts").join(safe_sid));
-    }
-    candidate_dirs.push(session_cwd.join(".owo").join("artifacts"));
-    candidate_dirs.push(workspace_root.join(".owo").join("artifacts"));
-    candidate_dirs.push(workspace_root.join("artifacts"));
-
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
-    for dir in candidate_dirs {
-        let Ok(canon_dir) = fs::canonicalize(&dir) else {
-            continue;
-        };
-        if !visited_dirs.insert(canon_dir) {
-            continue;
-        }
-        collect_artifacts_from_dir(&dir, &mut seen_paths, &mut items);
-    }
-    finalize_artifact_entries(items, max_items)
-}
+pub use owo_ctl::artifacts::{artifact_kind_from_path, is_external_open_artifact};
 
 fn artifact_kind_from_ref(artifact: &ArtifactRef, path: &Path) -> String {
     if let Some(kind) = artifact_kind_from_path(path) {
@@ -1138,14 +917,7 @@ pub fn artifact_entry_from_ref(
     let updated_label = match updated_unix_ms {
         Some(ts) => format_relative_age(now_unix_ms.saturating_sub(ts) / 1_000),
         None if is_remote => "remote".to_owned(),
-        None => fs::symlink_metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .map_or_else(
-                || "just now".to_owned(),
-                |d| format_relative_age(d.as_secs()),
-            ),
+        None => "just now".to_owned(),
     };
     Some(ArtifactEntry {
         title,
@@ -1221,47 +993,6 @@ pub fn merge_artifacts(
         }
     }
     merged
-}
-
-/// Opens a validated external artifact file (`.html`, `.png`, `.pdf`) non-blockingly via the OS
-/// viewer, failing closed on relative paths, `..` traversal, symlinks, or non-artifact extensions.
-pub fn open_artifact_externally(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() {
-        return Err("artifact path must be absolute".to_owned());
-    }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err("artifact path must not contain relative segments".to_owned());
-    }
-    if !is_external_open_artifact(path) {
-        return Err("unsupported external artifact extension".to_owned());
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("artifact unavailable: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("artifact path must be a regular non-symlink file".to_owned());
-    }
-
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg("--").arg(path);
-        c
-    };
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(path);
-        c
-    };
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch artifact opener: {e}"))
 }
 
 /// Stateful per-PID Darwin `proc_pid_rusage` (`RUSAGE_INFO_V4`) sampler for live daemon CPU%
@@ -2338,7 +2069,7 @@ pub type SystemMetricsSnapshot = (
 /// Host CPU/RAM/SSD sampler callback for [`LiveDataPoller`].
 pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
 
-/// Workspace file scanner callback for [`LiveDataPoller`].
+/// Injected file fixture callback for [`LiveDataPoller`].
 pub type FilesProbe = Box<dyn FnMut(&Path) -> Vec<ArtifactEntry> + Send>;
 
 /// CLI Fleet Auth probe callback for [`LiveDataPoller`].
@@ -2360,7 +2091,7 @@ type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUp
 
 struct InternalLiveDataProbes {
     sample_metrics: MetricsProbe,
-    scan_files: SessionFilesProbe,
+    scan_files: Option<SessionFilesProbe>,
     probe_auth: AuthProbe,
     fetch_issues: IssuesProbe,
     probe_agent_telemetry: AgentTelemetryProbe,
@@ -2380,14 +2111,7 @@ impl InternalLiveDataProbes {
                     sample_volumes(),
                 )
             }),
-            scan_files: Box::new(move |session_id, cwd| match session_id {
-                Some(sid) => {
-                    scan_session_artifacts(sid, cwd, owo_home.as_deref(), DEFAULT_MAX_ARTIFACTS)
-                }
-                None => resolve_artifacts_dir(owo_home.as_deref()).map_or_else(Vec::new, |dir| {
-                    scan_artifacts_dir(&dir, DEFAULT_MAX_ARTIFACTS)
-                }),
-            }),
+            scan_files: None,
             probe_auth: Box::new(probe_cli_auth_providers),
             fetch_issues: Box::new(fetch_github_issues),
             probe_agent_telemetry: Box::new(probe_sessions_agent_telemetry),
@@ -2399,7 +2123,7 @@ impl InternalLiveDataProbes {
     fn from_public(mut probes: LiveDataProbes) -> Self {
         Self {
             sample_metrics: probes.sample_metrics,
-            scan_files: Box::new(move |_session_id, cwd| (probes.scan_files)(cwd)),
+            scan_files: Some(Box::new(move |_session_id, cwd| (probes.scan_files)(cwd))),
             probe_auth: probes.probe_auth,
             fetch_issues: probes.fetch_issues,
             probe_agent_telemetry: Box::new(|_| Vec::new()),
@@ -2432,7 +2156,7 @@ struct PollerSignal {
     cwd_gen: u64,
 }
 
-/// Non-blocking background sampler thread feeding live macOS metrics, session-scoped artifacts,
+/// Non-blocking background sampler thread feeding live macOS metrics,
 /// CLI Fleet Auth status, and GitHub issues to [`crate::runtime_bridge::MuxRuntime`] without
 /// ever stalling the render loop.
 pub struct LiveDataPoller {
@@ -2577,7 +2301,7 @@ impl LiveDataPoller {
         }
     }
 
-    /// Updates the active `(session_id, cwd)` pair and immediately triggers an artifacts + issues
+    /// Updates the active `(session_id, cwd)` pair and immediately triggers an issues
     /// refresh whenever either the active session or its working directory changes.
     pub fn set_active_session(&self, session_id: String, cwd: PathBuf) {
         let next = ActivePollTarget {
@@ -2704,8 +2428,8 @@ fn run_live_data_loop(
             || target_changed
             || last_files_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= WORKSPACE_FILES_INTERVAL);
-        if need_files {
-            let files = (probes.scan_files)(target.session_id.as_deref(), &target.cwd);
+        if let Some(scan) = probes.scan_files.as_mut().filter(|_| need_files) {
+            let files = scan(target.session_id.as_deref(), &target.cwd);
             let update = match target.session_id {
                 Some(ref sid) => LiveDataUpdate::SessionArtifacts {
                     session_id: sid.clone(),
@@ -3145,6 +2869,7 @@ mod daemon_health_tests {
         );
 
         // Two sessions in the SAME cwd stay isolated on their own session subdirs and exclude global files.
+        use owo_ptyd::artifacts::scan_session_artifacts;
         let a_titles: Vec<String> =
             scan_session_artifacts("sess-a", &shared_sub, Some(&owo_home), 25)
                 .into_iter()
@@ -3170,10 +2895,17 @@ mod daemon_health_tests {
             .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json" | "global-unrelated.md")));
 
         // Poller immediately wakes and tags updates when active session changes.
-        let poller = LiveDataPoller::spawn_with_session_and_owo_home(
-            "sess-a".to_owned(),
-            shared_sub.clone(),
-            Some(owo_home.clone()),
+        let mut probes =
+            InternalLiveDataProbes::system_default_with_owo_home(Some(owo_home.clone()));
+        probes.scan_files = Some(Box::new(move |id, dir| {
+            scan_session_artifacts(id.unwrap_or_default(), dir, Some(&owo_home), 25)
+        }));
+        let poller = LiveDataPoller::spawn_internal(
+            ActivePollTarget {
+                session_id: Some("sess-a".to_owned()),
+                cwd: shared_sub.clone(),
+            },
+            probes,
         );
         let deadline_a = Instant::now() + Duration::from_secs(2);
         let mut saw_a = false;
