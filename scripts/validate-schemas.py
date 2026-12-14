@@ -30,6 +30,7 @@ EXPECTED_SCHEMA_STEMS = (
     "gear-pack",
     "prop-pack",
     "audio-pack",
+    "skin-pack",
 )
 
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"

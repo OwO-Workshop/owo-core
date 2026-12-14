@@ -175,6 +175,8 @@ fn validates_all_v2_schema_valid_pack_fixtures() -> TestResult {
         ("gear-pack-custom-slug.json", PackKind::Gear),
         ("prop-pack-temple-brazier.json", PackKind::Prop),
         ("audio-pack-temple.json", PackKind::Audio),
+        ("skin-pack-clean-studio.json", PackKind::Skin),
+        ("skin-pack-temple-frame.json", PackKind::Skin),
     ];
     for (filename, expected_kind) in fixtures {
         let content = fs::read_to_string(valid_dir.join(filename))?;
@@ -1165,5 +1167,65 @@ fn validates_gear_packs_and_rejects_external_delete_fx_below_floor_and_ambiguous
         parse_manifest_str(bare_ext, true).err(),
         Some(PackError::SchemaViolation { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn validates_skin_pack_invariants_and_rejects_hostile_manifests() -> TestResult {
+    let valid_fun = r##"{
+        "schema": "owo.skin-pack.v1",
+        "id": "temple-frame",
+        "label": "Temple Frame",
+        "mode": "fun",
+        "palette_id": "ancient-temple",
+        "tokens": { "accent": "#eab308", "glow": "#84cc16" },
+        "chrome": { "border_px": 2, "corner_radius_px": 0, "shadow_alpha": 160, "pixel_snapped": true },
+        "ornaments": [
+            { "id": "corner_tl", "x": 4.0, "y": 40.0, "width": 16.0, "height": 12.0, "color": "#84cc16", "z_index": 25, "pointer_events": false }
+        ]
+    }"##;
+    let parsed = parse_manifest_str(valid_fun, true)?;
+    assert_eq!(parsed.kind(), PackKind::Skin);
+    assert_eq!(parsed.pack_id(), Some("temple-frame"));
+
+    for bad in [
+        r##"{ "id": "no-schema", "mode": "boring" }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "pe", "mode": "fun", "ornaments": [{ "id": "o", "x": 1.0, "y": 1.0, "width": 8.0, "height": 8.0, "color": "#ffffff", "z_index": 25, "pointer_events": true }] }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "badz", "mode": "fun", "ornaments": [{ "id": "o", "x": 1.0, "y": 1.0, "width": 8.0, "height": 8.0, "color": "#ffffff", "z_index": 12, "pointer_events": false }] }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "js", "mode": "fun", "script": "alert(1)" }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "exec", "mode": "fun", "chrome": { "exec": "sh" } }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "remote", "label": "https://evil.example/x.css", "mode": "boring" }"##,
+        r##"{ "schema": "owo.skin-pack.v1", "id": "rounded", "mode": "fun", "chrome": { "pixel_snapped": true, "corner_radius_px": 4 } }"##,
+    ] {
+        assert!(
+            parse_manifest_str(bad, false).is_err(),
+            "expected runtime rejection for hostile skin manifest: {bad}"
+        );
+        assert!(
+            parse_manifest_str(bad, true).is_err(),
+            "expected strict rejection for hostile skin manifest: {bad}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn validates_all_on_disk_starter_packs_strict() -> TestResult {
+    let packs_root = repo_root().join("spec/packs");
+    let expected = [
+        ("biomes/starter-temple", PackKind::Biome),
+        ("gear/starter-crown", PackKind::Gear),
+        ("props/starter-brazier", PackKind::Prop),
+        ("audio/starter-temple", PackKind::Audio),
+        ("skins/starter-temple", PackKind::Skin),
+    ];
+    for (rel, expected_kind) in expected {
+        let dir = packs_root.join(rel);
+        let validated = validate_pack(&dir, true)?;
+        assert_eq!(
+            validated.kind, expected_kind,
+            "starter pack '{rel}' kind mismatch"
+        );
+    }
     Ok(())
 }

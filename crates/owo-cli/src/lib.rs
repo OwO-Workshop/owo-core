@@ -48,6 +48,7 @@ pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
     "replay",
     "mcp",
     "bridge-stdio",
+    "pack",
 ];
 
 /// Platform `O_NOFOLLOW` flag for symlink-safe opens without a direct `libc` dependency.
@@ -91,6 +92,11 @@ pub enum Route {
         action: String,
         plugin_id: Option<String>,
         args: Vec<String>,
+    },
+    Pack {
+        action: String,
+        target: Option<String>,
+        strict: bool,
     },
     ServiceCall {
         service: String,
@@ -136,6 +142,29 @@ pub fn parse_route(args: &[&str]) -> Route {
             plugin_id: Some((*id).to_owned()),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
+        ["pack"] => Route::Pack {
+            action: String::new(),
+            target: None,
+            strict: false,
+        },
+        ["pack", action, rest @ ..] => {
+            let mut strict = false;
+            let mut target: Option<String> = None;
+            for &tok in rest {
+                if tok == "--strict" {
+                    strict = true;
+                } else if !tok.starts_with('-') && target.is_none() {
+                    target = Some(tok.to_owned());
+                } else {
+                    return Route::Unknown(format!("pack {action} {tok}"));
+                }
+            }
+            Route::Pack {
+                action: (*action).to_owned(),
+                target,
+                strict,
+            }
+        }
         [cmd, rest @ ..] if LOCAL_BOOTSTRAP_COMMANDS.contains(cmd) => Route::LocalBootstrap {
             command: (*cmd).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
@@ -209,6 +238,11 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
             plugin_id,
             args,
         } => run_plugin_cmd(&action, plugin_id.as_deref(), &args, &mut stdout),
+        Route::Pack {
+            action,
+            target,
+            strict,
+        } => run_pack_cmd(&action, target.as_deref(), strict, &mut stdout),
         Route::LocalBootstrap { command, args } => {
             run_local_bootstrap(&command, &args, stdin, &mut stdout)
         }
@@ -232,6 +266,7 @@ Usage:
   owo plugin enable <id>                Opt in a third-party plugin for owo mcp
   owo plugin disable <id>               Disable a third-party plugin for owo mcp
   owo plugin list                       List discovered third-party plugins and opt-in state
+  owo pack validate <path> [--strict]   Validate an OwO v2 pack directory offline via owo-packs
   owo mcp [--list-tools]                Run sanitized stdio MCP server (or print tool catalog)
   owo daemon <install|start|stop|restart|status>
                                         Manage macOS LaunchAgent lifecycle
@@ -811,6 +846,46 @@ fn run_plugin_cmd<W: Write>(
         }
         other => Err(RpcError::InvalidArgument(format!(
             "unknown plugin subcommand '{other}' (expected enable, disable, or list)"
+        ))),
+    }
+}
+
+fn run_pack_cmd<W: Write>(
+    action: &str,
+    target: Option<&str>,
+    strict: bool,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    match action {
+        "validate" => {
+            let Some(path_str) = target.filter(|s| !s.is_empty()) else {
+                return Err(RpcError::InvalidArgument(
+                    "usage: owo pack validate <path> [--strict]".to_owned(),
+                ));
+            };
+            let validated = owo_packs::validate_pack(Path::new(path_str), strict).map_err(|err| {
+                RpcError::InvalidArgument(format!(
+                    "pack validation failed for '{path_str}': {err}"
+                ))
+            })?;
+            write_pretty_json(
+                stdout,
+                &json!({
+                    "ok": true,
+                    "strict": strict,
+                    "kind": validated.kind,
+                    "id": validated.manifest.pack_id(),
+                    "manifest_file": validated.manifest_file,
+                    "validated_assets": validated.validated_assets,
+                }),
+            )?;
+            Ok(())
+        }
+        "" => Err(RpcError::InvalidArgument(
+            "usage: owo pack validate <path> [--strict]".to_owned(),
+        )),
+        other => Err(RpcError::InvalidArgument(format!(
+            "unknown pack subcommand '{other}' (expected validate)"
         ))),
     }
 }

@@ -1,0 +1,22 @@
+{
+  "temple_chime": [
+    {
+      "freq_hz": 523,
+      "duration_ms": 45
+    },
+    {
+      "freq_hz": 659,
+      "duration_ms": 55
+    }
+  ],
+  "temple_alert": [
+    {
+      "freq_hz": 440,
+      "duration_ms": 50
+    },
+    {
+      "freq_hz": 330,
+      "duration_ms": 70
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "schema": "owo.biome-pack.v1",
+  "id": "starter-temple",
+  "name": "Starter Temple",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0f1410",
+    "surface": "#162018",
+    "chrome": "#1c2a1e",
+    "border": "#365314",
+    "accent": "#eab308",
+    "glow": "#84cc16",
+    "text": "#f1f5f9",
+    "muted": "#94a3b8"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "icons": {
+    "status_lamp": "lamp.svg"
+  },
+  "backdrop_fx": {
+    "preset": "embers",
+    "density": 24,
+    "color": "#eab308",
+    "speed": 1.0
+  },
+  "delete_fx": {
+    "preset": "crumble",
+    "hold_ms": 900,
+    "easing": "linear"
+  }
+}

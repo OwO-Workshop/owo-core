@@ -29,9 +29,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::atlas_cache::AtlasSpriteSheet;
-use crate::audio_queue::{
-    encode_wav_pcm16_mono_22050, synthesize_tone_pcm16, AudioOutputBackend, MuxAudioEngine,
-};
+use crate::audio_queue::{AudioOutputBackend, MuxAudioEngine};
 use crate::frame_pacing::FramePacer;
 use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
@@ -1189,6 +1187,7 @@ pub struct PersistedDisplayState {
     pub reduce_motion: bool,
     pub mux_buddy_gear: bool,
     pub buddy_roaming: bool,
+    pub buddy_enabled: bool,
 }
 
 const CONFIG_WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -1757,17 +1756,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         host.set_display(DEFAULT_BORING_PALETTE, DisplayMode::Boring, buddy_installed);
 
         let mut audio = MuxAudioEngine::new(audio_backend);
-        for (cue, freq) in [
-            ("minigame.jump", 587u16),
-            ("minigame.score", 880u16),
-            ("minigame.gameover", 220u16),
-        ] {
-            if let Ok(clip) = synthesize_tone_pcm16(freq, 40, 0.35) {
-                if let Ok(wav) = encode_wav_pcm16_mono_22050(&clip.samples) {
-                    let _ = audio.register_wav_cue(cue, &wav);
-                }
-            }
-        }
+        audio.register_default_buddy_cues();
 
         let mut runtime = Self {
             clock: shared_clock,
@@ -1830,10 +1819,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Scans `$OWO_HOME/global/palettes/` and (when `buddy_installed`) `$OWO_HOME/packs/` +
-    /// `$OWO_HOME/buddy/` for runtime palettes, biomes, and buddies via `owo-packs`.
+    /// `$OWO_HOME/buddy/` for runtime palettes, biomes, buddies, and audio packs via `owo-packs`.
     pub fn reload_runtime_packs(&mut self) -> Option<crate::pack_loader::RuntimePackLoadReport> {
         let home = self.owo_home.clone()?;
         let report = self.shell.load_runtime_packs_from(&home);
+        if self.shell.buddy_installed() {
+            let _ = self.audio.load_audio_packs_from(&home);
+        }
         self.sync_skin_from_shell();
         Some(report)
     }
@@ -1846,6 +1838,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub const fn buddy_installed(&self) -> bool {
         self.shell.buddy_installed()
+    }
+
+    #[must_use]
+    pub const fn buddy_enabled(&self) -> bool {
+        self.shell.buddy_enabled()
+    }
+
+    #[must_use]
+    pub const fn audio_engine(&self) -> &MuxAudioEngine<B> {
+        &self.audio
+    }
+
+    pub fn audio_engine_mut(&mut self) -> &mut MuxAudioEngine<B> {
+        &mut self.audio
     }
 
     #[must_use]
@@ -1873,6 +1879,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             reduce_motion: self.shell.reduce_motion(),
             mux_buddy_gear: self.shell.mux_buddy_gear(),
             buddy_roaming: self.shell.buddy_roaming(),
+            buddy_enabled: self.shell.buddy_enabled(),
         }
     }
 
@@ -2373,8 +2380,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    pub fn set_buddy_enabled(&mut self, enabled: bool) {
+        self.shell.set_buddy_enabled(enabled);
+        if !enabled {
+            self.bridge.detach_shm();
+            if self.shell.is_live_workspace() {
+                self.shell.monitor_wire_mut().set_live_shm_attached(false);
+            }
+            self.loaded_buddy_sheet = None;
+        } else if self.shell.effective_display_mode() == DisplayMode::Fun {
+            let _ = self.bridge.seed_fun_ambient_if_idle();
+            self.refresh_buddy_sheet_if_fun();
+        }
+    }
+
     fn refresh_buddy_sheet_if_fun(&mut self) {
-        if self.shell.effective_display_mode() == DisplayMode::Fun {
+        if self.shell.effective_display_mode() == DisplayMode::Fun && self.shell.buddy_enabled() {
             let buddy_id = self.bridge.active_buddy_id();
             let rev = self.bridge.pack_rev();
             if let Some((ref cached_id, cached_rev, loaded_ok)) = self.loaded_buddy_sheet {
@@ -2431,7 +2452,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 &pid,
                 self.shell.buddy_installed(),
             );
-            let _ = self.bridge.seed_fun_ambient_if_idle();
+            if self.shell.buddy_enabled() {
+                let _ = self.bridge.seed_fun_ambient_if_idle();
+            }
             self.refresh_buddy_sheet_if_fun();
         }
         self.host
@@ -3411,9 +3434,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) -> Result<DisplayMode, RenderError> {
         let now = self.clock.now_ms();
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
-            if !enabled && self.shell.buddy_installed() {
-                self.bridge.detach_shm();
-            }
+            self.set_buddy_enabled(enabled);
+            let _ = self
+                .shell
+                .settings_mut()
+                .set_value("buddy.enabled", Value::Bool(enabled), now);
         }
 
         if let Some(mode_str) = cfg.get("display.mode").and_then(Value::as_str) {
@@ -3442,7 +3467,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     &palette_id,
                     self.shell.buddy_installed(),
                 );
-                let _ = self.bridge.seed_fun_ambient_if_idle();
+                if self.shell.buddy_enabled() {
+                    let _ = self.bridge.seed_fun_ambient_if_idle();
+                }
                 self.refresh_buddy_sheet_if_fun();
             }
         }
@@ -3475,7 +3502,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         biome,
                         self.shell.buddy_installed(),
                     );
-                    let _ = self.bridge.seed_fun_ambient_if_idle();
+                    if self.shell.buddy_enabled() {
+                        let _ = self.bridge.seed_fun_ambient_if_idle();
+                    }
                 }
             } else if self.shell.effective_display_mode() == DisplayMode::Boring
                 && cfg.get("display.palette").is_none()
@@ -3575,6 +3604,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             if key == "buddy.ambient" {
                 if let Some(obj) = payload {
+                    if let Some(enabled) = obj.get("buddy_enabled").and_then(Value::as_bool) {
+                        self.set_buddy_enabled(enabled);
+                    }
                     if let Ok(Some(new_rev)) = self.bridge.update_from_ambient_payload(obj) {
                         self.notify_pack_rev(new_rev);
                     } else {
@@ -3846,6 +3878,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         out.insert(
             "buddy_installed".into(),
             Value::Bool(self.buddy_installed()),
+        );
+        out.insert(
+            "buddy_enabled".into(),
+            Value::Bool(self.buddy_enabled()),
         );
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
@@ -4204,6 +4240,12 @@ fn diff_persisted_entries(
             out.push((
                 "buddy.roaming".to_owned(),
                 Value::Bool(cur_display.buddy_roaming),
+            ));
+        }
+        if cur_display.buddy_enabled != prev.buddy_enabled {
+            out.push((
+                "buddy.enabled".to_owned(),
+                Value::Bool(cur_display.buddy_enabled),
             ));
         }
     }
@@ -6943,6 +6985,7 @@ mod tests {
             reduce_motion: false,
             mux_buddy_gear: true,
             buddy_roaming: true,
+            buddy_enabled: true,
         };
         let t0 = Instant::now();
         sync.arm_display_baseline(base_display.clone());
@@ -7013,6 +7056,7 @@ mod tests {
             reduce_motion: false,
             mux_buddy_gear: true,
             buddy_roaming: true,
+            buddy_enabled: true,
         };
 
         // 1. Empty startup config seeds mode, palette, and biome.
@@ -7072,6 +7116,7 @@ mod tests {
             reduce_motion: false,
             mux_buddy_gear: true,
             buddy_roaming: true,
+            buddy_enabled: true,
         };
         sync_override.arm_display_baseline_and_seed(
             restored_with_fun,
@@ -7095,6 +7140,7 @@ mod tests {
             reduce_motion: false,
             mux_buddy_gear: true,
             buddy_roaming: true,
+            buddy_enabled: true,
         };
         sync_no_buddy.arm_display_baseline_and_seed(
             boring_fallback,
@@ -7115,6 +7161,7 @@ mod tests {
             reduce_motion: false,
             mux_buddy_gear: true,
             buddy_roaming: true,
+            buddy_enabled: true,
         };
         sync_partial.arm_display_baseline_and_seed(
             partial_display,
@@ -7487,5 +7534,123 @@ mod tests {
             claude_args.windows(2).find(|pair| pair[0] == "-p"),
             Some(["-p".to_owned(), prompt.to_owned()].as_slice())
         );
+    }
+
+    #[test]
+    fn ticket_151_independent_buddy_enabled_and_audio_pack_playback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_home = std::env::temp_dir().join(format!(
+            "owo_mux_ticket_151_{}_{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let audio_dst = tmp_home.join("buddy/global/audio/starter-temple");
+        std::fs::create_dir_all(&audio_dst)?;
+        let starter_audio = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/audio/starter-temple");
+        for fname in ["audio.json", "ping.wav", "hum.ogg", "tones.json"] {
+            std::fs::copy(starter_audio.join(fname), audio_dst.join(fname))?;
+        }
+
+        let target = crate::raster::SceneRasterTarget::new()?;
+        let mut rt = MuxRuntime::new_demo(
+            crate::clock::ManualClock::new(1_000),
+            target,
+            crate::audio_queue::MockAudioBackend::new(),
+            true,
+        )?
+        .with_owo_home(tmp_home.clone());
+
+        let fun_cfg = json!({
+            "display.mode": "fun",
+            "display.biome": "ancient-temple",
+            "display.audio": true,
+            "buddy.enabled": true
+        });
+        let _ = rt.apply_config_map(fun_cfg.as_object().ok_or("fun_cfg obj")?)?;
+        assert_eq!(rt.display_mode(), DisplayMode::Fun);
+        assert!(rt.buddy_installed());
+        assert!(rt.buddy_enabled());
+
+        // Baseline buddy.* cues + loaded audio pack cues (WAV, Opus, tones.json) all play cleanly.
+        let before_clips = rt.audio_engine().backend().enqueued_clips.len();
+        for (cue, pack_id) in [
+            ("buddy.care.pet", None),
+            ("buddy.care.feed", None),
+            ("buddy.care.play", None),
+            ("buddy.care.nap", None),
+            ("buddy.care.wake", None),
+            ("buddy.alert", None),
+            ("buddy.cheer", None),
+            ("buddy.blip", None),
+            ("buddy.ping", None),
+            ("ping", Some("starter-temple")),
+            ("hum", Some("starter-temple")),
+            ("temple_chime", Some("starter-temple")),
+        ] {
+            let cmd = AudioCmd::PlayCue {
+                cue_id: cue.to_owned(),
+                gain: None,
+                pack_id: pack_id.map(str::to_owned),
+            };
+            let Value::Object(payload) = serde_json::to_value(&cmd)? else {
+                return Err("AudioCmd did not serialize to object".into());
+            };
+            let _ = rt.apply_event("buddy.audio.cmd", &payload);
+        }
+        assert_eq!(
+            rt.audio_engine().backend().enqueued_clips.len(),
+            before_clips + 12,
+            "expected all 9 baseline buddy.* cues + 3 audio-pack cues to enqueue without CueNotFound"
+        );
+
+        // Attach SHM, then toggle buddy.enabled = false while keeping Fun mode + biome intact!
+        let shm_dir = tmp_home.join("shm");
+        std::fs::create_dir_all(&shm_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shm_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let (_shm_writer, shm_fd) = owo_ctl::ShmRegion::create_unlinked(&shm_dir, 4_096)?;
+        rt.attach_shm_fd(&shm_fd)?;
+        assert!(rt.bridge().is_shm_attached());
+
+        let pause_cfg = json!({ "buddy.enabled": false });
+        let _ = rt.apply_config_map(pause_cfg.as_object().ok_or("pause_cfg obj")?)?;
+        assert!(!rt.buddy_enabled());
+        assert!(rt.buddy_installed());
+        assert_eq!(rt.display_mode(), DisplayMode::Fun);
+        assert_eq!(rt.shell().fun_biome_id(), "ancient-temple");
+        assert!(!rt.bridge().is_shm_attached());
+
+        // Rendered Fun scene keeps biome stage/backdrop, hides buddy sprite & overlay, shows "owo-buddy: paused".
+        let (paused_scene, paused_hits) = rt.shell_mut().build_scene(1440, 900, 1.0, 2_000)?;
+        assert_eq!(paused_scene.display_mode, DisplayMode::Fun);
+        assert!(paused_scene.quads.iter().any(|q| q.id == "habitat_stage"));
+        assert!(!paused_scene.quads.iter().any(|q| q.id == "habitat_buddy_shadow"));
+        assert!(!paused_scene.quads.iter().any(|q| q.id == "habitat_bubble"));
+        assert!(!paused_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"));
+        assert!(paused_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("owo-buddy: paused")));
+
+        // Re-enabling buddy.enabled = true restores buddy actor & bubble in Fun mode with identical layout rects.
+        let resume_cfg = json!({ "buddy.enabled": true });
+        let _ = rt.apply_config_map(resume_cfg.as_object().ok_or("resume_cfg obj")?)?;
+        assert!(rt.buddy_enabled());
+        assert!(rt.buddy_installed());
+        assert_eq!(rt.display_mode(), DisplayMode::Fun);
+        let (resumed_scene, resumed_hits) = rt.shell_mut().build_scene(1440, 900, 1.0, 3_000)?;
+        assert!(resumed_scene.quads.iter().any(|q| q.id == "habitat_buddy_shadow"));
+        assert!(resumed_scene.quads.iter().any(|q| q.id == "habitat_bubble"));
+        assert_eq!(paused_hits, resumed_hits);
+
+        let _ = std::fs::remove_dir_all(&tmp_home);
+        Ok(())
     }
 }

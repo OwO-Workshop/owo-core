@@ -9,8 +9,8 @@ use crate::fs_safe::{
 };
 use crate::model::{
     AudioPack, AudioRef, BiomeMode, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec, GearPack,
-    PackManifest, PropPack, PropRef, SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO,
-    SCHEMA_BIOME, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SPRITE,
+    PackManifest, PropPack, PropRef, SkinMode, SkinPack, SpriteDescriptor, ToneStep, VisualSlot,
+    SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
 };
 use crate::png::{validate_png_bytes_named, validate_sprite_png_named};
 use crate::svg::{validate_svg_named, MAX_SVG_BYTES};
@@ -41,14 +41,43 @@ pub const MAX_PROP_TRIGGERS: usize = 32;
 /// Maximum transition rate in a `owo.prop-pack.v1` bounded FSM.
 pub const MAX_PROP_TRANSITIONS_PER_SEC: u32 = 20;
 
+/// Maximum ornaments in a `owo.skin-pack.v1` presentation skin.
+pub const MAX_SKIN_ORNAMENTS: usize = 32;
+/// Canonical z-index for non-interactive presentation ornaments.
+pub const SKIN_ORNAMENT_Z_INDEX: u16 = 25;
+
 const PRIMARY_MANIFEST_FILES: &[&str] = &[
     "biome.json",
     "buddy.json",
     "gear.json",
     "prop.json",
+    "skin.json",
     "pack.json",
 ];
 const STANDALONE_MANIFEST_FILES: &[&str] = &["audio.json", "sprite.json"];
+
+const FORBIDDEN_SKIN_KEYS: &[&str] = &["script", "js", "lua", "rhai", "command", "shell", "exec"];
+
+const SKIN_TOKEN_KEYS: &[&str] = &[
+    "bg",
+    "panel",
+    "panel_2",
+    "term_bg",
+    "border",
+    "border_hi",
+    "text",
+    "muted",
+    "accent",
+    "accent_2",
+    "ok",
+    "warn",
+    "err",
+    "idle",
+    "surface",
+    "chrome",
+    "swatch",
+    "glow",
+];
 
 const OLED_COLOR_TOKENS: &[&str] = &[
     "states.alert",
@@ -187,6 +216,12 @@ fn parse_manifest_named(path: &str, json: &str, strict: bool) -> Result<PackMani
             validate_audio_manifest(&parsed, strict)?;
             PackManifest::Audio(Box::new(parsed))
         }
+        Some(SCHEMA_SKIN) => {
+            reject_forbidden_skin_json(path, &val)?;
+            let parsed: SkinPack = decode_json_value(path, val)?;
+            validate_skin_manifest(&parsed, strict)?;
+            PackManifest::Skin(Box::new(parsed))
+        }
         Some(SCHEMA_SPRITE)
         | None
             if schema == Some(SCHEMA_SPRITE)
@@ -245,6 +280,7 @@ fn validate_pack_assets(
         PackManifest::Biome(biome) => {
             count += validate_biome_disk(root_fd, biome, strict)?;
         }
+        PackManifest::Skin(_) => {}
     }
     Ok(count)
 }
@@ -1197,6 +1233,203 @@ fn validate_prop_manifest(prop: &PropPack, strict: bool) -> Result<(), PackError
     Ok(())
 }
 
+fn reject_forbidden_skin_json(location: &str, val: &Value) -> Result<(), PackError> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(&forbidden) = FORBIDDEN_SKIN_KEYS
+                    .iter()
+                    .find(|&&f| k.eq_ignore_ascii_case(f))
+                {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{location}.{k}"),
+                        reason: format!("forbidden executable key '{forbidden}' in skin pack"),
+                    });
+                }
+                reject_forbidden_skin_json(&format!("{location}.{k}"), v)?;
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                reject_forbidden_skin_json(&format!("{location}[{idx}]"), item)?;
+            }
+        }
+        Value::String(s) => {
+            if s.contains("..") || s.contains("//") || s.to_ascii_lowercase().contains("@import") {
+                return Err(PackError::RemoteUrlForbidden {
+                    location: location.to_owned(),
+                    value: s.to_owned(),
+                });
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+fn is_skin_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || s.contains("..") {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() == 7 || bytes.len() == 9)
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn validate_skin_manifest(skin: &SkinPack, strict: bool) -> Result<(), PackError> {
+    check_no_extra("skin", &skin.extra, strict)?;
+    if skin.schema != SCHEMA_SKIN {
+        return Err(PackError::UnsupportedSchema {
+            schema: skin.schema.clone(),
+        });
+    }
+    if !is_skin_slug(&skin.id) {
+        return Err(PackError::SchemaViolation {
+            field: "skin.id".to_owned(),
+            reason: "must be 1..=64 ASCII slug chars without '..'".to_owned(),
+        });
+    }
+    if let Some(label) = &skin.label {
+        let len = label.chars().count();
+        if len == 0 || len > 48 || has_line_breaks_or_tab(label) {
+            return Err(PackError::SchemaViolation {
+                field: "skin.label".to_owned(),
+                reason: "length must be 1..=48 single-line chars".to_owned(),
+            });
+        }
+    }
+    if let Some(palette_id) = &skin.palette_id {
+        if !is_skin_slug(palette_id) {
+            return Err(PackError::SchemaViolation {
+                field: "skin.palette_id".to_owned(),
+                reason: "must be 1..=64 ASCII slug chars without '..'".to_owned(),
+            });
+        }
+    }
+    if let Some(tokens) = &skin.tokens {
+        for (slot, hex) in tokens {
+            if !SKIN_TOKEN_KEYS.contains(&slot.as_str()) {
+                if strict {
+                    return Err(PackError::UnknownField {
+                        path: "skin.tokens".to_owned(),
+                        field: slot.clone(),
+                    });
+                }
+                continue;
+            }
+            if !is_hex_color(hex) {
+                return Err(PackError::InvalidColor {
+                    field: format!("skin.tokens.{slot}"),
+                    value: hex.clone(),
+                });
+            }
+        }
+    }
+
+    let effective_mode = skin.mode.unwrap_or(SkinMode::Boring);
+    if let Some(chrome) = &skin.chrome {
+        check_no_extra("skin.chrome", &chrome.extra, strict)?;
+        if let Some(bw) = chrome.border_px {
+            if bw > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: "skin.chrome.border_px".to_owned(),
+                    reason: "must be 0..=8".to_owned(),
+                });
+            }
+        }
+        if let Some(radius) = chrome.corner_radius_px {
+            if radius > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: "skin.chrome.corner_radius_px".to_owned(),
+                    reason: "must be 0..=32".to_owned(),
+                });
+            }
+            let pixel_snapped = chrome
+                .pixel_snapped
+                .unwrap_or(effective_mode == SkinMode::Fun);
+            if pixel_snapped && radius != 0 {
+                return Err(PackError::SchemaViolation {
+                    field: "skin.chrome.corner_radius_px".to_owned(),
+                    reason: "pixel_snapped chrome requires corner_radius_px == 0".to_owned(),
+                });
+            }
+        }
+    }
+
+    if let Some(ornaments) = &skin.ornaments {
+        if ornaments.len() > MAX_SKIN_ORNAMENTS {
+            return Err(PackError::SchemaViolation {
+                field: "skin.ornaments".to_owned(),
+                reason: format!(
+                    "ornament count {} exceeds cap {MAX_SKIN_ORNAMENTS}",
+                    ornaments.len()
+                ),
+            });
+        }
+        if effective_mode == SkinMode::Boring && !ornaments.is_empty() {
+            return Err(PackError::SchemaViolation {
+                field: "skin.ornaments".to_owned(),
+                reason: "boring skins must carry zero ornaments".to_owned(),
+            });
+        }
+        for (idx, orn) in ornaments.iter().enumerate() {
+            check_no_extra(&format!("skin.ornaments[{idx}]"), &orn.extra, strict)?;
+            if !is_skin_slug(&orn.id) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("skin.ornaments[{idx}].id"),
+                    reason: "invalid ornament id slug".to_owned(),
+                });
+            }
+            if orn.pointer_events {
+                return Err(PackError::SchemaViolation {
+                    field: format!("skin.ornaments[{idx}].pointer_events"),
+                    reason: "ornaments must keep pointer_events == false".to_owned(),
+                });
+            }
+            if orn.z_index != SKIN_ORNAMENT_Z_INDEX {
+                return Err(PackError::SchemaViolation {
+                    field: format!("skin.ornaments[{idx}].z_index"),
+                    reason: format!("ornaments must use z_index == {SKIN_ORNAMENT_Z_INDEX}"),
+                });
+            }
+            if !orn.x.is_finite()
+                || !orn.y.is_finite()
+                || !orn.width.is_finite()
+                || !orn.height.is_finite()
+                || orn.x < 0.0
+                || orn.y < 0.0
+                || orn.width <= 0.0
+                || orn.height <= 0.0
+                || !(orn.x + orn.width).is_finite()
+                || !(orn.y + orn.height).is_finite()
+            {
+                return Err(PackError::SchemaViolation {
+                    field: format!("skin.ornaments[{idx}]"),
+                    reason: "ornament geometry must be finite with x,y >= 0 and width,height > 0"
+                        .to_owned(),
+                });
+            }
+            if !is_hex_color(&orn.color) {
+                return Err(PackError::InvalidColor {
+                    field: format!("skin.ornaments[{idx}].color"),
+                    value: orn.color.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_visual_slot(field: &str, slot: &VisualSlot, strict: bool) -> Result<(), PackError> {
     match slot {
         VisualSlot::Path(p) => validate_visual_or_json_path(field, p),
@@ -1330,6 +1563,10 @@ fn reject_disallowed_nulls(location: &str, val: &Value, strict: bool) -> Result<
         "frame_style",
         "palette",
         "sprite",
+        "chrome",
+        "ornaments",
+        "pointer_events",
+        "z_index",
     ];
     match val {
         Value::Null if strict => Err(PackError::SchemaViolation {

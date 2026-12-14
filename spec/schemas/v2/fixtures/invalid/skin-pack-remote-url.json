@@ -1,0 +1,7 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "remote-label",
+  "label": "https://evil.example/skin.css",
+  "mode": "boring",
+  "palette_id": "slate-dark"
+}

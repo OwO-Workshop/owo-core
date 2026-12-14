@@ -1,0 +1,13 @@
+{
+  "schema": "owo.gear-pack.v1",
+  "id": "starter-crown",
+  "label": "Starter Crown",
+  "slot": "hat",
+  "socket": "hat",
+  "z_order": 5,
+  "offset": {
+    "dx": 0,
+    "dy": -2
+  },
+  "static_path": "crown.svg"
+}

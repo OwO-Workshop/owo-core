@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/skin-pack.schema.json",
+  "title": "OwO Presentation Skin Pack (owo.skin-pack.v1)",
+  "description": "Strictly presentation-only declarative skin contract for owo-mux (palette tokens, chrome styling, and z-index 25 pointer_events=false decorative ornaments; zero executable keys, zero remote URLs, zero layout mutation).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "boring"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ornaments": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "required": [
+            "mode"
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "ornaments": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema": {
+      "const": "owo.skin-pack.v1"
+    },
+    "id": {
+      "$ref": "#/$defs/safeSlug"
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "not": {
+        "pattern": "(://|javascript:|vbscript:|data:|@import|\\.\\.)"
+      }
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "boring",
+        "fun"
+      ]
+    },
+    "palette_id": {
+      "$ref": "#/$defs/safeSlug"
+    },
+    "tokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bg": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "panel": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "panel_2": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "term_bg": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "border": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "border_hi": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "text": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "muted": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "accent": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "accent_2": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "ok": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "warn": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "err": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "idle": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "surface": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "chrome": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "swatch": {
+          "$ref": "#/$defs/hexColor"
+        },
+        "glow": {
+          "$ref": "#/$defs/hexColor"
+        }
+      }
+    },
+    "chrome": {
+      "type": "object",
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "pixel_snapped": {
+            "const": true
+          }
+        },
+        "required": [
+          "pixel_snapped"
+        ]
+      },
+      "then": {
+        "properties": {
+          "corner_radius_px": {
+            "const": 0
+          }
+        }
+      },
+      "properties": {
+        "border_px": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "corner_radius_px": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        },
+        "shadow_alpha": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "pixel_snapped": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ornaments": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "x",
+          "y",
+          "width",
+          "height",
+          "color"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/safeSlug"
+          },
+          "x": {
+            "type": "number",
+            "minimum": 0
+          },
+          "y": {
+            "type": "number",
+            "minimum": 0
+          },
+          "width": {
+            "type": "number",
+            "minimum": 0.001
+          },
+          "height": {
+            "type": "number",
+            "minimum": 0.001
+          },
+          "color": {
+            "$ref": "#/$defs/hexColor"
+          },
+          "z_index": {
+            "const": 25
+          },
+          "pointer_events": {
+            "const": false
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "safeSlug": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "not": {
+        "pattern": "\\.\\."
+      }
+    },
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "bad-z-index",
+  "mode": "fun",
+  "palette_id": "ancient-temple",
+  "ornaments": [
+    {
+      "id": "overlayer",
+      "x": 4.0,
+      "y": 4.0,
+      "width": 16.0,
+      "height": 16.0,
+      "color": "#ffffff",
+      "z_index": 99,
+      "pointer_events": false
+    }
+  ]
+}

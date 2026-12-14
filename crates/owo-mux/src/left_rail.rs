@@ -761,6 +761,7 @@ pub enum SessionDropOutcome {
 pub struct LeftRailRenderOptions<'a> {
     pub display_mode: DisplayMode,
     pub buddy_installed: bool,
+    pub buddy_enabled: bool,
     pub pack_rev: u64,
     pub now_ms: u64,
     pub reduce_motion: bool,
@@ -785,6 +786,7 @@ impl<'a> LeftRailRenderOptions<'a> {
         Self {
             display_mode,
             buddy_installed,
+            buddy_enabled: true,
             pack_rev: 1,
             now_ms: 0,
             reduce_motion: false,
@@ -801,6 +803,12 @@ impl<'a> LeftRailRenderOptions<'a> {
             buddy_catalog: None,
             buddy_gear_enabled: true,
         }
+    }
+
+    #[must_use]
+    pub const fn with_buddy_enabled(mut self, enabled: bool) -> Self {
+        self.buddy_enabled = enabled;
+        self
     }
 
     #[must_use]
@@ -3770,6 +3778,53 @@ impl LeftRailState {
             .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
         let is_alert = alert_sess.is_some() || self.habitat.is_alert;
 
+        // Push parent stage first, then props, and (when buddy actor is enabled) buddy + bubble.
+        let prop_y = inner_stage.bottom() - 56.0;
+        push_hit(
+            hit_rects,
+            "habitat_stage",
+            "habitat",
+            stage_rect.x,
+            stage_rect.y,
+            stage_rect.width,
+            stage_rect.height,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_prop_left",
+            "habitat_prop",
+            inner_stage.x + 8.0,
+            prop_y,
+            32.0,
+            40.0,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_prop_right",
+            "habitat_prop",
+            inner_stage.right() - 40.0,
+            prop_y,
+            32.0,
+            40.0,
+        );
+
+        if !opts.buddy_enabled {
+            push_text(
+                scene,
+                "habitat_buddy_paused_label",
+                inner_stage.x + 8.0,
+                inner_stage.bottom() - 18.0,
+                (inner_stage.width - 16.0).max(24.0),
+                14.0,
+                "owo-buddy: paused",
+                8.5,
+                false,
+                t.muted,
+                TextAlign::Left,
+            );
+            return;
+        }
+
         let max_local_x = (stage_rect.width - 62.0).max(HABITAT_STAGE_MIN_X);
         let clamped_x = self
             .habitat
@@ -3885,36 +3940,6 @@ impl LeftRailState {
             TextAlign::Center,
         );
 
-        // Push parent stage first, then props, buddy, and bubble last so reverse hit-testing
-        // resolves `habitat_bubble` > `habitat_buddy` > `habitat_prop_*` > `habitat_stage`.
-        let prop_y = inner_stage.bottom() - 56.0;
-        push_hit(
-            hit_rects,
-            "habitat_stage",
-            "habitat",
-            stage_rect.x,
-            stage_rect.y,
-            stage_rect.width,
-            stage_rect.height,
-        );
-        push_hit(
-            hit_rects,
-            "habitat_prop_left",
-            "habitat_prop",
-            inner_stage.x + 8.0,
-            prop_y,
-            32.0,
-            40.0,
-        );
-        push_hit(
-            hit_rects,
-            "habitat_prop_right",
-            "habitat_prop",
-            inner_stage.right() - 40.0,
-            prop_y,
-            32.0,
-            40.0,
-        );
         push_hit(
             hit_rects,
             "habitat_buddy",
@@ -4062,10 +4087,12 @@ impl LeftRailState {
             )
             .with_z_layer(Z_PANEL),
         );
-        let buddy_text = if opts.buddy_installed {
-            "owo-buddy: parked"
-        } else {
+        let buddy_text = if !opts.buddy_installed {
             "owo-buddy: uninstalled"
+        } else if !opts.buddy_enabled {
+            "owo-buddy: paused"
+        } else {
+            "owo-buddy: parked"
         };
         push_text(
             scene,

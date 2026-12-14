@@ -304,6 +304,24 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 false,
             ),
+            cmd(
+                "list",
+                "List loaded buddy packs, active buddy ID, stats, and loaded gear packs.",
+                RiskTier::ReadOnly,
+                true,
+            ),
+            cmd(
+                "select",
+                "Switch active buddy by buddy_id, persist kv_state['buddy.active'], and reload profile.",
+                RiskTier::Write,
+                true,
+            ),
+            cmd(
+                "equip",
+                "Equip or unequip a validated gear pack on a buddy slot and persist equipped_gear_json.",
+                RiskTier::Write,
+                true,
+            ),
         ],
         events: vec![
             EventSpec {
@@ -411,6 +429,15 @@ impl BuddyService {
             let _ = audio.dispose();
         }
 
+        let persisted_active = match config.active_buddy_id {
+            Some(id) => id,
+            None => db
+                .kv_get("buddy.active")?
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| is_valid_pack_slug(s))
+                .unwrap_or_else(|| FALLBACK_BUDDY_ID.to_owned()),
+        };
+
         let mut svc = Self {
             clock,
             buddy_root: config.buddy_root,
@@ -424,9 +451,7 @@ impl BuddyService {
             display_biome: config.display_biome,
             buddy_enabled: config.buddy_enabled,
             boring_exit_requested,
-            active_buddy_id: config
-                .active_buddy_id
-                .unwrap_or_else(|| FALLBACK_BUDDY_ID.to_owned()),
+            active_buddy_id: persisted_active,
             active_buddy_label: "OwO Bot".to_owned(),
             equipped_gear: BTreeMap::new(),
             pose: "cozy".to_owned(),
@@ -1047,6 +1072,9 @@ impl BuddyService {
             "pack_reload" => self.action_pack_reload(),
             "config_sync" => self.action_config_sync(arguments),
             "observe_log" => self.action_observe_log(arguments),
+            "list" => self.action_list(),
+            "select" => self.action_select(arguments),
+            "equip" => self.action_equip(arguments),
             other => Err(BuddyError::NotFound(format!(
                 "unknown buddy action '{other}'"
             ))),
@@ -1101,6 +1129,237 @@ impl BuddyService {
         result.insert(
             "buddy_id".into(),
             Value::String(self.active_buddy_id.clone()),
+        );
+        Ok(BuddyActionOutcome { result, effects })
+    }
+
+    fn action_list(&self) -> Result<BuddyActionOutcome, BuddyError> {
+        let snap = self.watcher.snapshot();
+        let mut buddies = Vec::new();
+        let mut seen_fallback = false;
+
+        for (id, buddy) in &snap.buddies {
+            if id == FALLBACK_BUDDY_ID {
+                seen_fallback = true;
+            }
+            let is_active = id == &self.active_buddy_id;
+            let (stats, equipped_gear) = if is_active {
+                (self.stats, self.equipped_gear.clone())
+            } else if let Some(row) = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_profile(id).ok().flatten())
+            {
+                (row.stats, row.equipped_gear)
+            } else {
+                (TamagotchiStats::default(), BTreeMap::new())
+            };
+            buddies.push(serde_json::json!({
+                "id": id,
+                "label": buddy.label,
+                "trait": buddy.trait_label,
+                "bio": buddy.bio,
+                "active": is_active,
+                "stats": stats,
+                "equipped_gear": equipped_gear,
+            }));
+        }
+
+        if !seen_fallback {
+            let is_active = self.active_buddy_id == FALLBACK_BUDDY_ID;
+            let (stats, equipped_gear) = if is_active {
+                (self.stats, self.equipped_gear.clone())
+            } else if let Some(row) = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_profile(FALLBACK_BUDDY_ID).ok().flatten())
+            {
+                (row.stats, row.equipped_gear)
+            } else {
+                (TamagotchiStats::default(), BTreeMap::new())
+            };
+            buddies.push(serde_json::json!({
+                "id": FALLBACK_BUDDY_ID,
+                "label": "OwO Bot",
+                "trait": "Fallback",
+                "bio": "Built-in fallback OwO companion.",
+                "active": is_active,
+                "stats": stats,
+                "equipped_gear": equipped_gear,
+            }));
+        }
+
+        let gear: Vec<Value> = snap
+            .gear
+            .values()
+            .map(|g| {
+                serde_json::json!({
+                    "id": g.id,
+                    "label": g.label,
+                    "slot": g.slot,
+                    "socket": g.socket,
+                })
+            })
+            .collect();
+
+        let mut result = Map::new();
+        result.insert(
+            "active_buddy_id".into(),
+            Value::String(self.active_buddy_id.clone()),
+        );
+        result.insert("buddies".into(), Value::Array(buddies));
+        result.insert(
+            "equipped_gear".into(),
+            serde_json::to_value(&self.equipped_gear)
+                .map_err(|err| BuddyError::json("serialize equipped_gear", err))?,
+        );
+        result.insert("gear".into(), Value::Array(gear));
+        Ok(BuddyActionOutcome {
+            result,
+            effects: BuddyEffects::default(),
+        })
+    }
+
+    fn action_select(
+        &mut self,
+        args: &Map<String, Value>,
+    ) -> Result<BuddyActionOutcome, BuddyError> {
+        let buddy_id = args
+            .get("buddy_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BuddyError::InvalidParams("missing string 'buddy_id'".into()))?;
+        if !is_valid_pack_slug(buddy_id) {
+            return Err(BuddyError::InvalidParams(format!(
+                "invalid buddy_id '{buddy_id}'"
+            )));
+        }
+
+        let loaded_buddy = self.watcher.snapshot().buddies.get(buddy_id).cloned();
+        if loaded_buddy.is_none() && buddy_id != FALLBACK_BUDDY_ID {
+            return Err(BuddyError::NotFound(format!(
+                "buddy '{buddy_id}' is not loaded"
+            )));
+        }
+
+        self.active_buddy_id = buddy_id.to_owned();
+        self.cached_sheet = None;
+        self.ambient_frame_idx = 0;
+        if let Some(buddy) = loaded_buddy {
+            self.active_buddy_label = buddy.label;
+            self.brain.set_voice_prompt(buddy.voice_prompt)?;
+        } else {
+            self.active_buddy_label = "OwO Bot".to_owned();
+            self.brain.set_voice_prompt(None)?;
+        }
+        self.load_or_init_profile()?;
+        if let Some(ref db) = self.db {
+            db.kv_set("buddy.active", &Value::String(self.active_buddy_id.clone()))?;
+        }
+
+        let mut effects = BuddyEffects {
+            state_dirty: true,
+            ..BuddyEffects::default()
+        };
+        if self.active_minigame.is_none() {
+            self.ensure_ambient_lease_and_push(&mut effects)?;
+        }
+
+        let mut result = Map::new();
+        result.insert(
+            "active_buddy_id".into(),
+            Value::String(self.active_buddy_id.clone()),
+        );
+        result.insert(
+            "label".into(),
+            Value::String(self.active_buddy_label.clone()),
+        );
+        result.insert(
+            "stats".into(),
+            serde_json::to_value(self.stats)
+                .map_err(|err| BuddyError::json("serialize stats", err))?,
+        );
+        result.insert(
+            "equipped_gear".into(),
+            serde_json::to_value(&self.equipped_gear)
+                .map_err(|err| BuddyError::json("serialize equipped_gear", err))?,
+        );
+        Ok(BuddyActionOutcome { result, effects })
+    }
+
+    fn action_equip(
+        &mut self,
+        args: &Map<String, Value>,
+    ) -> Result<BuddyActionOutcome, BuddyError> {
+        let slot = args
+            .get("slot")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BuddyError::InvalidParams("missing string 'slot'".into()))?;
+        if !is_valid_pack_slug(slot) {
+            return Err(BuddyError::InvalidParams(format!(
+                "invalid gear slot '{slot}'"
+            )));
+        }
+
+        let new_gear_id: Option<String> = match args.get("gear_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(gid)) => {
+                if !is_valid_pack_slug(gid) {
+                    return Err(BuddyError::InvalidParams(format!(
+                        "invalid gear_id '{gid}'"
+                    )));
+                }
+                let Some(gear_pack) = self.watcher.snapshot().gear.get(gid) else {
+                    return Err(BuddyError::NotFound(format!(
+                        "gear '{gid}' is not loaded"
+                    )));
+                };
+                if gear_pack.slot != slot {
+                    return Err(BuddyError::InvalidParams(format!(
+                        "gear '{gid}' belongs to slot '{}', not '{slot}'",
+                        gear_pack.slot
+                    )));
+                }
+                Some(gid.clone())
+            }
+            Some(_) => {
+                return Err(BuddyError::InvalidParams(
+                    "gear_id must be a string or null".into(),
+                ));
+            }
+        };
+
+        match &new_gear_id {
+            Some(gid) => {
+                self.equipped_gear.insert(slot.to_owned(), gid.clone());
+            }
+            None => {
+                self.equipped_gear.remove(slot);
+            }
+        }
+        self.persist_profile()?;
+
+        let mut effects = BuddyEffects {
+            state_dirty: true,
+            ..BuddyEffects::default()
+        };
+        if self.active_minigame.is_none() {
+            self.ensure_ambient_lease_and_push(&mut effects)?;
+        }
+
+        let mut result = Map::new();
+        result.insert(
+            "buddy_id".into(),
+            Value::String(self.active_buddy_id.clone()),
+        );
+        result.insert("slot".into(), Value::String(slot.to_owned()));
+        result.insert(
+            "gear_id".into(),
+            new_gear_id.map_or(Value::Null, Value::String),
+        );
+        result.insert(
+            "equipped_gear".into(),
+            serde_json::to_value(&self.equipped_gear)
+                .map_err(|err| BuddyError::json("serialize equipped_gear", err))?,
         );
         Ok(BuddyActionOutcome { result, effects })
     }
@@ -2919,6 +3178,17 @@ fn format_buddy_label(slug: &str) -> String {
     } else {
         out
     }
+}
+
+fn is_valid_pack_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError> {

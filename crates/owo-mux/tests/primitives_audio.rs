@@ -217,6 +217,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     ));
 
     for hostile_json in [
+        r##"{ "schema": "owo.unknown.v1", "id": "wrong-schema", "mode": "boring" }"##,
         r##"{ "id": "https://evil.invalid/skin", "mode": "fun", "palette_id": "ancient-temple" }"##,
         r##"{ "id": "data_uri", "label": "data:text/html,x", "mode": "fun", "palette_id": "ancient-temple" }"##,
         r##"{ "id": "scripted", "mode": "fun", "palette_id": "ancient-temple", "script": "alert(1)" }"##,

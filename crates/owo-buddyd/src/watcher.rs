@@ -933,7 +933,7 @@ fn apply_lkg_fallback(
                 acc.biome_props.insert(pack_id.clone(), bprops.clone());
             }
         }),
-        PackKind::Sprite => None,
+        PackKind::Sprite | PackKind::Skin => None,
     };
 
     if restored.is_some() {

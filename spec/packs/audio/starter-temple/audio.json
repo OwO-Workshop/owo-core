@@ -1,0 +1,30 @@
+{
+  "schema": "owo.audio-pack.v1",
+  "id": "starter-temple",
+  "name": "Starter Temple Audio",
+  "default_enabled": false,
+  "respect_speak_mute": true,
+  "sfx": {
+    "ping": {
+      "path": "ping.wav",
+      "byte_len": 2690,
+      "sample_rate_hz": 22050,
+      "channels": 1,
+      "bit_depth": 16,
+      "gain": 0.5
+    }
+  },
+  "ambient": {
+    "hum": {
+      "path": "hum.ogg",
+      "codec": "opus",
+      "byte_len": 606,
+      "loop": true,
+      "gain": 0.25
+    }
+  },
+  "tones": {
+    "path": "tones.json",
+    "byte_len": 287
+  }
+}

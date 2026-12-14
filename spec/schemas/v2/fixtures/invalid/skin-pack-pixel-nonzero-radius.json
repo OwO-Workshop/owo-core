@@ -1,0 +1,10 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "pixel-rounded",
+  "mode": "fun",
+  "palette_id": "ancient-temple",
+  "chrome": {
+    "pixel_snapped": true,
+    "corner_radius_px": 4
+  }
+}

@@ -11,6 +11,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use owo_packs::{PackError, PackManifest, SCHEMA_SKIN, SkinMode, parse_manifest_str};
+
 use crate::headless::DEFAULT_BORING_SKIN;
 use crate::palette::{
     DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteError, PaletteKind, PaletteRegistry,
@@ -27,9 +29,6 @@ pub const MAX_SKIN_ORNAMENTS: usize = 32;
 
 /// Reserved quad kind tag emitted for decorative `z-index: 25` passthrough ornaments.
 pub const ORNAMENT_PASSTHROUGH_KIND: &str = "ornament_z25_passthrough";
-
-/// Forbidden top-level or nested keys carrying executable code (`v2-master.md` §3.4).
-const FORBIDDEN_SKIN_KEYS: &[&str] = &["script", "js", "lua", "rhai", "command", "shell", "exec"];
 
 /// Errors returned when validating or parsing a declarative [`MuxSkinSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,43 +158,6 @@ impl SkinOrnamentSpec {
     }
 }
 
-#[derive(Deserialize)]
-struct RawChromeJson {
-    border_px: Option<u8>,
-    corner_radius_px: Option<u8>,
-    shadow_alpha: Option<u8>,
-    pixel_snapped: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct RawOrnamentJson {
-    id: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    color: String,
-    #[serde(default = "default_ornament_z_index")]
-    z_index: u16,
-    #[serde(default)]
-    pointer_events: bool,
-}
-
-const fn default_ornament_z_index() -> u16 {
-    ORNAMENT_Z_INDEX
-}
-
-#[derive(Deserialize)]
-struct RawSkinJson {
-    id: String,
-    label: Option<String>,
-    mode: Option<DisplayMode>,
-    palette_id: Option<String>,
-    tokens: Option<serde_json::Map<String, Value>>,
-    chrome: Option<RawChromeJson>,
-    ornaments: Option<Vec<RawOrnamentJson>>,
-}
-
 /// Declarative skin specification (`owo.skin-pack.v1` presentation tokens + ornaments).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuxSkinSpec {
@@ -263,32 +225,32 @@ impl MuxSkinSpec {
         Ok(())
     }
 
-    /// Parses a declarative skin JSON document fail-closed, rejecting wrong JSON types,
-    /// unknown `palette_id`, remote/data URIs, path traversal, executable keys, or
-    /// pointer-intercepting ornaments.
+    /// Parses a declarative `owo.skin-pack.v1` JSON document fail-closed via `owo-packs`,
+    /// rejecting wrong JSON types, unsupported schemas, unknown `palette_id`, remote/data URIs,
+    /// path traversal, executable keys, or pointer-intercepting ornaments.
     pub fn from_json(raw_json: &str, base_registry: &PaletteRegistry) -> Result<Self, SkinError> {
-        let root: Value =
+        let mut root: Value =
             serde_json::from_str(raw_json).map_err(|e| SkinError::InvalidJson(e.to_string()))?;
-        reject_forbidden_values(&root)?;
-        if !root.is_object() {
+        let Some(obj) = root.as_object_mut() else {
             return Err(SkinError::InvalidJson("skin root must be a JSON object".into()));
+        };
+        if !obj.contains_key("schema") {
+            obj.insert("schema".to_owned(), Value::String(SCHEMA_SKIN.to_owned()));
         }
-
-        // Reject oversized ornament arrays before RawSkinJson allocation.
-        if let Some(Value::Array(raw_ornaments)) = root.get("ornaments") {
-            if raw_ornaments.len() > MAX_SKIN_ORNAMENTS {
-                return Err(SkinError::InvalidOrnament(format!(
-                    "too many ornaments ({} > {MAX_SKIN_ORNAMENTS})",
-                    raw_ornaments.len()
-                )));
-            }
-        }
-
-        let raw: RawSkinJson =
-            serde_json::from_value(root).map_err(|e| SkinError::InvalidToken(e.to_string()))?;
+        let normalized =
+            serde_json::to_string(&root).map_err(|e| SkinError::InvalidJson(e.to_string()))?;
+        let manifest = parse_manifest_str(&normalized, false).map_err(map_pack_error)?;
+        let PackManifest::Skin(raw) = manifest else {
+            return Err(SkinError::InvalidToken(
+                "manifest must use schema owo.skin-pack.v1".into(),
+            ));
+        };
 
         let id = raw.id.trim().to_owned();
-        let mode = raw.mode.unwrap_or(DisplayMode::Boring);
+        let mode = match raw.mode.unwrap_or(SkinMode::Boring) {
+            SkinMode::Boring => DisplayMode::Boring,
+            SkinMode::Fun => DisplayMode::Fun,
+        };
         let default_palette = match mode {
             DisplayMode::Boring => DEFAULT_BORING_PALETTE,
             DisplayMode::Fun => DEFAULT_FUN_BIOME,
@@ -594,47 +556,20 @@ fn validate_safe_slug(slug: &str, field: &'static str) -> Result<(), SkinError> 
     Ok(())
 }
 
-fn reject_forbidden_values(val: &Value) -> Result<(), SkinError> {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if let Some(&forbidden) = FORBIDDEN_SKIN_KEYS
-                    .iter()
-                    .find(|&&f| k.eq_ignore_ascii_case(f))
-                {
-                    return Err(SkinError::ForbiddenField(forbidden));
-                }
-                reject_forbidden_values(v)?;
-            }
+fn map_pack_error(err: PackError) -> SkinError {
+    match err {
+        PackError::RemoteUrlForbidden { .. } => SkinError::ForbiddenField("remote_or_traversal_uri"),
+        PackError::InvalidJson { message, .. } => SkinError::InvalidJson(message),
+        PackError::SchemaViolation { field, reason } if field.contains("ornaments") => {
+            SkinError::InvalidOrnament(format!("{field}: {reason}"))
         }
-        Value::Array(items) => {
-            for item in items {
-                reject_forbidden_values(item)?;
-            }
-        }
-        Value::String(s) => {
-            if s.contains("..") || s.contains("//") {
-                return Err(SkinError::ForbiddenField("remote_or_traversal_uri"));
-            }
-            if s.contains(':') || s.contains('@') {
-                let lower = s.to_ascii_lowercase();
-                if lower.contains("://")
-                    || lower.contains("javascript:")
-                    || lower.contains("data:")
-                    || lower.contains("@import")
-                {
-                    return Err(SkinError::ForbiddenField("remote_or_traversal_uri"));
-                }
-            }
-        }
-        _ => {}
+        other => SkinError::InvalidToken(other.to_string()),
     }
-    Ok(())
 }
 
 fn apply_token_overrides(
     tokens: &mut PaletteTokens,
-    overrides: &serde_json::Map<String, Value>,
+    overrides: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), SkinError> {
     let slots: [(&str, &mut ColorRgba); 18] = [
         ("bg", &mut tokens.bg),
@@ -657,12 +592,7 @@ fn apply_token_overrides(
         ("glow", &mut tokens.glow),
     ];
     for (key, target) in slots {
-        if let Some(val) = overrides.get(key) {
-            let Some(hex) = val.as_str() else {
-                return Err(SkinError::InvalidToken(format!(
-                    "token '{key}' must be a hex color string"
-                )));
-            };
+        if let Some(hex) = overrides.get(key) {
             *target = parse_hex_rgba(hex)?;
         }
     }

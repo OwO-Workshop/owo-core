@@ -322,7 +322,10 @@ fn load_validated_pack_dir(
                 }
             }
         }
-        PackManifest::Gear(_) | PackManifest::Prop(_) | PackManifest::Audio(_) => {}
+        PackManifest::Gear(_)
+        | PackManifest::Prop(_)
+        | PackManifest::Audio(_)
+        | PackManifest::Skin(_) => {}
     }
 }
 
