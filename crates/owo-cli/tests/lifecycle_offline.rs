@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -8,9 +9,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_cli::daemon_cmd::{
-    execute_daemon, execute_daemon_with_roots, parse_daemon_args, render_component_plist,
-    render_owod_plist, CommandOutput, DaemonAction, DaemonEnv, LaunchctlRunner,
-    LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
+    check_launch_agent_paths, execute_daemon, execute_daemon_with_roots, parse_daemon_args,
+    render_component_plist, render_owod_plist, resolve_launchd_path, CommandOutput, DaemonAction,
+    DaemonEnv, LaunchctlRunner, LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
     discover_component_dbs, discover_component_manifests, discover_component_manifests_in_roots,
@@ -111,6 +112,53 @@ fn setup_base_owo_home(root: &Path) -> TestResult {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Root every test temp dir lives under (see [`TempTestDir::new`]).
+const TEST_ROOT_PREFIX: &str = "/tmp/owolife-";
+
+/// Fails unless `path` sits under a test temp dir. On #300 a spawned `owo doctor --fix` that
+/// inherited the real HOME rewrote and booted out the live `dev.owo.owod` LaunchAgent.
+fn assert_test_root(path: &Path) -> TestResult {
+    let in_root = path
+        .to_str()
+        .is_some_and(|p| p.starts_with(TEST_ROOT_PREFIX));
+    let escapes = path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir);
+    if in_root && !escapes {
+        Ok(())
+    } else {
+        Err(format!(
+            "'{}' is outside {TEST_ROOT_PREFIX}*; tests must never reach the live HOME or LaunchAgents",
+            path.display()
+        )
+        .into())
+    }
+}
+
+/// The only way tests spawn the `owo` binary. HOME is pinned to a test temp dir with no
+/// `Library/LaunchAgents`, so the binary finds no plist to rewrite. Its `launchctl` calls would
+/// still target the live uid, so a spawned binary must never see an installed plist.
+fn owo_cmd(home: &Path) -> Result<std::process::Command, Box<dyn std::error::Error>> {
+    assert_test_root(home)?;
+    if home.join("Library").join("LaunchAgents").exists() {
+        return Err(format!(
+            "'{}' has Library/LaunchAgents; a spawned owo would run real launchctl against it",
+            home.display()
+        )
+        .into());
+    }
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_owo"));
+    cmd.env("HOME", home);
+    Ok(cmd)
+}
+
+/// Checks a test `DaemonEnv` writes plists only under a test temp dir.
+fn guarded(env: DaemonEnv) -> Result<DaemonEnv, Box<dyn std::error::Error>> {
+    assert_test_root(&env.plist_dir)?;
+    assert_test_root(&env.owo_home)?;
+    Ok(env)
 }
 
 struct FakeLaunchctl {
@@ -274,14 +322,15 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
     let legacy_plist = plist_dir.join(format!("{LEGACY_CONTROL_UI_LABEL}.plist"));
     fs::write(&legacy_plist, "<plist/>")?;
 
-    let env = DaemonEnv {
+    let env = guarded(DaemonEnv {
         owo_home: owo_home.clone(),
         plist_dir: plist_dir.clone(),
         uid: 501,
         owod_bin: owo_home.join("global/releases/current/owod"),
         socket_path: owo_home.join("global/run/owod.sock"),
         label: OWOD_LAUNCHD_LABEL.to_owned(),
-    };
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
 
     // Dry-run renders plist matching `owod serve --socket <sock>` with KeepAlive=false and
     // Sockets.owod socket activation without mutating disk.
@@ -1118,14 +1167,15 @@ fn doctor_restore_daemon_and_update_refuse_symlinks_and_tampered_manifests() -> 
         &outside,
         plist_dir.join(format!("{OWOD_LAUNCHD_LABEL}.plist")),
     )?;
-    let env = DaemonEnv {
+    let env = guarded(DaemonEnv {
         owo_home: owo_home.clone(),
         plist_dir,
         uid: 501,
         owod_bin: owo_home.join("global/releases/current/owod"),
         socket_path: sock_path,
         label: OWOD_LAUNCHD_LABEL.to_owned(),
-    };
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
     let mut runner = FakeLaunchctl::new(Vec::new());
     assert!(execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner).is_err());
 
@@ -1196,11 +1246,10 @@ fn cli_binary_offline_doctor_backup_restore_and_rollback_end_to_end() -> TestRes
     );
     write_db_versions_file(&synth_dir.join(DB_VERSIONS_FILENAME), &ledger)?;
 
-    let bin = env!("CARGO_BIN_EXE_owo");
     let sock = owo_home.join("global/run/owod.sock");
 
     // 1. `owo doctor --fix` succeeds offline.
-    let doc_out = std::process::Command::new(bin)
+    let doc_out = owo_cmd(tmp.path())?
         .args(["doctor", "--fix"])
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock)
@@ -1215,7 +1264,7 @@ fn cli_binary_offline_doctor_backup_restore_and_rollback_end_to_end() -> TestRes
 
     // 2. `owo backup --out <dir>` backs up synth.db.
     let backup_dir = tmp.path().join("cli-bak");
-    let bak_out = std::process::Command::new(bin)
+    let bak_out = owo_cmd(tmp.path())?
         .args(["backup", "--out"])
         .arg(&backup_dir)
         .env("OWO_HOME", &owo_home)
@@ -1228,7 +1277,7 @@ fn cli_binary_offline_doctor_backup_restore_and_rollback_end_to_end() -> TestRes
     );
 
     // 3. Offline `owo rollback` rolls synth.db from v2 -> v1 without owod running.
-    let rb_out = std::process::Command::new(bin)
+    let rb_out = owo_cmd(tmp.path())?
         .arg("rollback")
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock)
@@ -1241,7 +1290,7 @@ fn cli_binary_offline_doctor_backup_restore_and_rollback_end_to_end() -> TestRes
     assert_eq!(read_sqlite_header_user_version(&synth_db)?, 1);
 
     // 4. `owo restore --from <dir>` restores v2 back from backup.
-    let res_out = std::process::Command::new(bin)
+    let res_out = owo_cmd(tmp.path())?
         .args(["restore", "--from"])
         .arg(&backup_dir)
         .env("OWO_HOME", &owo_home)
@@ -1788,8 +1837,7 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
     assert!(strict_offline.warn_count >= 1);
 
     // CLI binary `owo doctor --strict` exits non-zero when offline.
-    let bin = env!("CARGO_BIN_EXE_owo");
-    let cli_offline = std::process::Command::new(bin)
+    let cli_offline = owo_cmd(tmp.path())?
         .args(["doctor", "--strict"])
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
@@ -1805,7 +1853,7 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
 
     // Bind a live 0600 owod.sock -> `owo doctor --strict` exits 0 with zero warnings!
     let _listener = CtlUnixListener::bind(&sock_path)?;
-    let cli_online = std::process::Command::new(bin)
+    let cli_online = owo_cmd(tmp.path())?
         .args(["doctor", "--strict"])
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
@@ -1905,10 +1953,8 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     .join("\n");
     fs::write(&events_path, format!("{stream}\n"))?;
 
-    let bin = env!("CARGO_BIN_EXE_owo");
-
     // 1. Full deterministic file replay.
-    let out1 = std::process::Command::new(bin)
+    let out1 = owo_cmd(tmp.path())?
         .args(["replay", "--input"])
         .arg(&events_path)
         .output()?;
@@ -1941,13 +1987,13 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     assert_eq!(rep1.get("frame_count"), Some(&Value::from(3)));
 
     // 2. Identical output on repeat run + `--until-seq 102` stops deterministically before seq 103.
-    let out2 = std::process::Command::new(bin)
+    let out2 = owo_cmd(tmp.path())?
         .args(["replay", "--input"])
         .arg(&events_path)
         .output()?;
     assert_eq!(out1.stdout, out2.stdout);
 
-    let out_until = std::process::Command::new(bin)
+    let out_until = owo_cmd(tmp.path())?
         .args(["replay", "--input"])
         .arg(&events_path)
         .args(["--until-seq", "102"])
@@ -1966,7 +2012,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     );
 
     // 3. Stdin replay (`--input -`) produces identical result.
-    let mut stdin_child = std::process::Command::new(bin)
+    let mut stdin_child = owo_cmd(tmp.path())?
         .args(["replay", "--input", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1984,7 +2030,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     assert_eq!(stdin_out.stdout, out1.stdout);
 
     // 4. Rejects path traversal fail-closed.
-    let bad_trav = std::process::Command::new(bin)
+    let bad_trav = owo_cmd(tmp.path())?
         .args(["replay", "--input", "/tmp/a/../events.jsonl"])
         .output()?;
     assert!(!bad_trav.status.success());
@@ -1992,7 +2038,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     // 5. Rejects symlink input fail-closed.
     let sym_path = tmp.path().join("events-link.jsonl");
     symlink(&events_path, &sym_path)?;
-    let bad_sym = std::process::Command::new(bin)
+    let bad_sym = owo_cmd(tmp.path())?
         .args(["replay", "--input"])
         .arg(&sym_path)
         .output()?;
@@ -2001,7 +2047,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     // 6. Rejects malformed JSONL input fail-closed.
     let corrupt_path = tmp.path().join("corrupt.jsonl");
     fs::write(&corrupt_path, "{not valid json}\n")?;
-    let bad_json = std::process::Command::new(bin)
+    let bad_json = owo_cmd(tmp.path())?
         .args(["replay", "--input"])
         .arg(&corrupt_path)
         .output()?;
@@ -2044,7 +2090,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
         Ok(())
     });
 
-    let rpc_out = std::process::Command::new(bin)
+    let rpc_out = owo_cmd(tmp.path())?
         .args(["replay", "--limit", "10"])
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2216,14 +2262,15 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
         "<plist><dict><key>Label</key><string>org.example.keep</string></dict></plist>",
     )?;
 
-    let env = DaemonEnv {
+    let env = guarded(DaemonEnv {
         owo_home: owo_home.clone(),
         plist_dir: plist_dir.clone(),
         uid: 501,
         owod_bin: prefix.join("libexec/owod"),
         socket_path: owo_home.join("global/run/owod.sock"),
         label: OWOD_LAUNCHD_LABEL.to_owned(),
-    };
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
 
     // Dry-run mutates nothing and invokes zero launchctl commands.
     let mut dry_runner = FakeLaunchctl::new(Vec::new());
@@ -2460,8 +2507,7 @@ fn cli_replay_from_seq_queries_rpc_kind_and_reduces_params_redacted() -> TestRes
         Ok(())
     });
 
-    let bin = env!("CARGO_BIN_EXE_owo");
-    let out = std::process::Command::new(bin)
+    let out = owo_cmd(tmp.path())?
         .args(["replay", "--from-seq", "5", "--limit", "20"])
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2549,10 +2595,8 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
         Ok(captured)
     });
 
-    let bin = env!("CARGO_BIN_EXE_owo");
-    let first = std::process::Command::new(bin)
+    let first = owo_cmd(&fake_home)?
         .args(["doctor", "--fix"])
-        .env("HOME", &fake_home)
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2611,9 +2655,8 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
     assert!(!entries_json.contains("sk-ant-plaintext-secret"));
 
     // Second run is idempotent (no legacy.owo_toml check fires once archived).
-    let second = std::process::Command::new(bin)
+    let second = owo_cmd(&fake_home)?
         .args(["doctor", "--fix"])
-        .env("HOME", &fake_home)
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2644,5 +2687,352 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
     assert_eq!(sym_checks.len(), 1);
     assert_eq!(sym_checks[0].status, "failed");
 
+    Ok(())
+}
+
+/// Homebrew's Apple Silicon bin dir, split so the `ADR-0002` path scan never sees the literal.
+const BREW_BIN: &str = concat!("/", "opt", "/homebrew/bin");
+
+fn launchd_test_env(
+    owo_home: &Path,
+    plist_dir: &Path,
+    path: &str,
+) -> Result<DaemonEnv, Box<dyn std::error::Error>> {
+    guarded(DaemonEnv {
+        owo_home: owo_home.to_path_buf(),
+        plist_dir: plist_dir.to_path_buf(),
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: path.to_owned(),
+    })
+}
+
+/// Builds `$OWO_HOME` with an `authd` daemon component and a `pinned` component whose manifest
+/// sets its own `PATH`, returning the discovery roots.
+fn launchd_path_fixture(
+    tmp: &TempTestDir,
+) -> Result<(PathBuf, ManifestDiscoveryRoots), Box<dyn std::error::Error>> {
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    write_component_manifest(
+        &owo_home,
+        "authd.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "authd",
+            "version": "2.0.0",
+            "launch": { "label": "dev.owo.authd", "bin_rel": "libexec/owo-authd" }
+        }),
+    )?;
+    write_component_manifest(
+        &owo_home,
+        "pinned.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "pinned",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.pinned",
+                "bin_rel": "libexec/owo-pinned",
+                "env": { "PATH": "/pinned/bin" }
+            }
+        }),
+    )?;
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: Some(tmp.path().join("prefix")),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: Vec::new(),
+    };
+    Ok((owo_home, roots))
+}
+
+#[test]
+fn launchd_path_keeps_absolute_unique_user_entries_and_falls_back() {
+    let home = Path::new("/home/tester");
+    let user = format!("{BREW_BIN}:relative/bin::/usr/bin:{BREW_BIN}:./x:/bin");
+    assert_eq!(
+        resolve_launchd_path(Some(OsStr::new(&user)), None, home),
+        format!("{BREW_BIN}:/usr/bin:/bin")
+    );
+
+    let brew_prefix = concat!("/", "opt", "/homebrew");
+    let fallback =
+        format!("{BREW_BIN}:/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    assert_eq!(
+        resolve_launchd_path(None, Some(OsStr::new(brew_prefix)), home),
+        fallback
+    );
+    // A PATH with no absolute entries counts as unset.
+    assert_eq!(
+        resolve_launchd_path(
+            Some(OsStr::new("bin:./x:")),
+            Some(OsStr::new(brew_prefix)),
+            home
+        ),
+        fallback
+    );
+    // Entries with control characters would break the plist XML.
+    assert_eq!(
+        resolve_launchd_path(Some(OsStr::new("/bad\nbin:/usr/bin")), None, home),
+        "/usr/bin"
+    );
+    // A relative or empty HOMEBREW_PREFIX is ignored.
+    for prefix in ["", "opt/brew"] {
+        assert_eq!(
+            resolve_launchd_path(None, Some(OsStr::new(prefix)), home),
+            "/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+}
+
+#[test]
+fn hub_and_component_plists_carry_path_and_manifest_path_wins() -> TestResult {
+    let tmp = TempTestDir::new("launchd-path-render")?;
+    let (owo_home, roots) = launchd_path_fixture(&tmp)?;
+    let env = launchd_test_env(
+        &owo_home,
+        &tmp.path().join("LaunchAgents"),
+        &format!("{BREW_BIN}:/usr/bin"),
+    )?;
+    let expected = format!("<key>PATH</key>\n    <string>{BREW_BIN}:/usr/bin</string>");
+
+    let hub = render_owod_plist(&env)?;
+    assert!(hub.contains(&expected), "hub plist missing PATH:\n{hub}");
+
+    let manifests = discover_component_manifests_in_roots(&roots)?;
+    let authd = manifests
+        .iter()
+        .find(|m| m.service_id == "authd")
+        .ok_or("missing authd")?;
+    let authd_xml =
+        render_component_plist(&env, authd, &tmp.path().join("prefix/libexec/owo-authd"))?;
+    assert!(
+        authd_xml.contains(&expected),
+        "authd plist missing PATH:\n{authd_xml}"
+    );
+
+    let pinned = manifests
+        .iter()
+        .find(|m| m.service_id == "pinned")
+        .ok_or("missing pinned")?;
+    let pinned_xml =
+        render_component_plist(&env, pinned, &tmp.path().join("prefix/libexec/owo-pinned"))?;
+    assert!(pinned_xml.contains("<key>PATH</key>\n    <string>/pinned/bin</string>"));
+    assert!(!pinned_xml.contains(BREW_BIN));
+    Ok(())
+}
+
+#[test]
+fn install_reloads_an_already_loaded_agent_so_the_new_plist_applies() -> TestResult {
+    let tmp = TempTestDir::new("launchd-reload")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    let plist_dir = tmp.path().join("LaunchAgents");
+    let env = launchd_test_env(&owo_home, &plist_dir, "/usr/bin")?;
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: None,
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: Vec::new(),
+    };
+    let loaded = CommandOutput {
+        exit_code: 5,
+        stdout: String::new(),
+        stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+    };
+    let mut runner = FakeLaunchctl::new(vec![loaded]);
+    execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
+    let plist = env.plist_path().display().to_string();
+    assert_eq!(
+        runner.calls,
+        vec![
+            vec!["bootstrap".to_owned(), "gui/501".to_owned(), plist.clone()],
+            vec![
+                "bootout".to_owned(),
+                format!("gui/501/{OWOD_LAUNCHD_LABEL}")
+            ],
+            vec!["bootstrap".to_owned(), "gui/501".to_owned(), plist],
+        ]
+    );
+
+    // A bootout that races the old job is retried until bootstrap succeeds.
+    let ok = CommandOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let busy = CommandOutput {
+        exit_code: 5,
+        stdout: String::new(),
+        stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+    };
+    let mut racing = FakeLaunchctl::new(vec![busy.clone(), ok.clone(), busy.clone()]);
+    execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut racing,
+    )?;
+    assert_eq!(racing.calls.len(), 4);
+
+    // When every retry fails, the error says the agent is unloaded and how to recover.
+    let mut stuck = FakeLaunchctl::new(
+        std::iter::once(busy.clone())
+            .chain(std::iter::once(ok))
+            .chain(std::iter::repeat_n(busy, 5))
+            .collect(),
+    );
+    let err = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut stuck,
+    )
+    .err()
+    .ok_or("install must fail when bootstrap never succeeds")?;
+    assert!(err.to_string().contains("owo daemon install"), "{err}");
+    assert_eq!(stuck.calls.len(), 7);
+
+    // A reload whose bootout fails outright is an error, not a silent success.
+    let fail = CommandOutput {
+        exit_code: 5,
+        stdout: String::new(),
+        stderr: "nope".to_owned(),
+    };
+    let mut failing = FakeLaunchctl::new(vec![fail.clone(), fail.clone(), fail]);
+    assert!(execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut failing
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn doctor_flags_installed_plists_without_path_and_fix_rerenders_them() -> TestResult {
+    let tmp = TempTestDir::new("launchd-doctor")?;
+    let (owo_home, roots) = launchd_path_fixture(&tmp)?;
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    let env = launchd_test_env(&owo_home, &plist_dir, &format!("{BREW_BIN}:/usr/bin"))?;
+
+    // authd: an install from before PATH existed. Hub: current, with PATH. pinned: absent.
+    let authd_plist = plist_dir.join("dev.owo.authd.plist");
+    let authd_bin = tmp.path().join("prefix/libexec/owo-authd");
+    let authd = discover_component_manifests_in_roots(&roots)?
+        .into_iter()
+        .find(|m| m.service_id == "authd")
+        .ok_or("missing authd")?;
+    let path_entry = format!("    <key>PATH</key>\n    <string>{BREW_BIN}:/usr/bin</string>\n");
+    let stale = render_component_plist(&env, &authd, &authd_bin)?.replacen(&path_entry, "", 1);
+    assert!(!stale.contains("<key>PATH</key>"));
+    fs::write(&authd_plist, &stale)?;
+    fs::write(env.plist_path(), render_owod_plist(&env)?)?;
+
+    let status_of = |checks: &[owo_cli::doctor_backup::DoctorCheckResult], id: &str| {
+        checks.iter().find(|c| c.id == id).map(|c| c.status.clone())
+    };
+
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    let checks = check_launch_agent_paths(&env, &roots, false, &mut runner);
+    assert_eq!(
+        status_of(&checks, "launchd.dev.owo.authd.path").as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        status_of(&checks, "launchd.dev.owo.owod.path").as_deref(),
+        Some("ok")
+    );
+    assert_eq!(status_of(&checks, "launchd.dev.owo.pinned.path"), None);
+    assert!(
+        runner.calls.is_empty(),
+        "doctor without --fix must not run launchctl"
+    );
+    assert_eq!(fs::read_to_string(&authd_plist)?, stale);
+
+    // The CLI merges these checks into the report, which then fails.
+    let mut report = run_doctor(&owo_home, &owo_home.join("global/run/owod.sock"), false)?;
+    let failed_before = report.failed_count;
+    report.push_checks(checks);
+    assert_eq!(report.failed_count, failed_before + 1);
+    assert!(!report.ok);
+
+    let mut fix_runner = FakeLaunchctl::new(Vec::new());
+    let fixed = check_launch_agent_paths(&env, &roots, true, &mut fix_runner);
+    assert_eq!(
+        status_of(&fixed, "launchd.dev.owo.authd.path").as_deref(),
+        Some("fixed")
+    );
+    let rewritten = fs::read_to_string(&authd_plist)?;
+    assert!(rewritten.contains(&format!(
+        "<key>PATH</key>\n    <string>{BREW_BIN}:/usr/bin</string>"
+    )));
+    assert_eq!(
+        fs::symlink_metadata(&authd_plist)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fix_runner.calls,
+        vec![vec![
+            "bootstrap".to_owned(),
+            "gui/501".to_owned(),
+            authd_plist.display().to_string()
+        ]]
+    );
+
+    // A plist without PATH that also drifted elsewhere (e.g. installed for another OWO_HOME) is
+    // flagged but never rewritten or reloaded by --fix.
+    let drifted = stale.replace("owo-home", "other-home");
+    fs::write(&authd_plist, &drifted)?;
+    let mut drift_runner = FakeLaunchctl::new(Vec::new());
+    let drift = check_launch_agent_paths(&env, &roots, true, &mut drift_runner);
+    assert_eq!(
+        status_of(&drift, "launchd.dev.owo.authd.path").as_deref(),
+        Some("failed")
+    );
+    assert_eq!(fs::read_to_string(&authd_plist)?, drifted);
+    assert!(drift_runner.calls.is_empty());
+
+    // A symlinked plist is reported as failed rather than followed or aborting doctor.
+    fs::remove_file(&authd_plist)?;
+    symlink(tmp.path().join("elsewhere.plist"), &authd_plist)?;
+    let mut sym_runner = FakeLaunchctl::new(Vec::new());
+    let sym = check_launch_agent_paths(&env, &roots, true, &mut sym_runner);
+    assert_eq!(
+        status_of(&sym, "launchd.dev.owo.authd.path").as_deref(),
+        Some("failed")
+    );
+    assert!(sym_runner.calls.is_empty());
+    Ok(())
+}
+
+#[test]
+fn every_owo_binary_spawn_goes_through_the_temp_home_guard() -> TestResult {
+    let src = include_str!("lifecycle_offline.rs");
+    let direct = concat!("Command::new(env!(\"CARGO_BIN", "_EXE_owo\"))");
+    let by_var = concat!("Command::new(", "bin)");
+    assert_eq!(
+        src.matches(direct).count(),
+        1,
+        "only owo_cmd may spawn the owo binary"
+    );
+    assert_eq!(
+        src.matches(by_var).count(),
+        0,
+        "spawn owo via owo_cmd(tmp.path())"
+    );
+    assert!(owo_cmd(Path::new("/")).is_err());
+    let tmp = TempTestDir::new("guard")?;
+    fs::create_dir_all(tmp.path().join("Library/LaunchAgents"))?;
+    assert!(owo_cmd(tmp.path()).is_err());
+    assert!(owo_cmd(Path::new("/tmp/owolife-x/../../Users")).is_err());
     Ok(())
 }

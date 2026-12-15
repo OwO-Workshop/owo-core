@@ -228,6 +228,16 @@ impl DoctorReport {
             "checks": checks,
         })
     }
+
+    /// Appends `extra` checks and recomputes the counts and `ok`.
+    pub fn push_checks(&mut self, extra: Vec<DoctorCheckResult>) {
+        self.checks.extend(extra);
+        let count = |status: &str| self.checks.iter().filter(|c| c.status == status).count();
+        self.fixed_count = count("fixed");
+        self.warn_count = count("warn");
+        self.failed_count = count("failed");
+        self.ok = self.failed_count == 0 && (!self.strict_mode || self.warn_count == 0);
+    }
 }
 
 /// Metadata recorded for one database inside `backup-manifest.json`.
@@ -829,20 +839,18 @@ pub fn run_doctor_with_options(
         check_or_migrate_legacy_owo_toml(&legacy_path, socket_path, fix, &mut checks);
     }
 
-    let fixed_count = checks.iter().filter(|c| c.status == "fixed").count();
-    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
-    let failed_count = checks.iter().filter(|c| c.status == "failed").count();
-
-    Ok(DoctorReport {
-        ok: failed_count == 0 && (!strict || warn_count == 0),
+    let mut report = DoctorReport {
+        ok: true,
         fix_mode: fix,
         strict_mode: strict,
         components_scanned,
-        fixed_count,
-        warn_count,
-        failed_count,
-        checks,
-    })
+        fixed_count: 0,
+        warn_count: 0,
+        failed_count: 0,
+        checks: Vec::new(),
+    };
+    report.push_checks(checks);
+    Ok(report)
 }
 
 fn default_legacy_owo_toml_path() -> Option<PathBuf> {
@@ -1379,7 +1387,7 @@ pub fn run_doctor_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
     }
     let owo_home = resolve_owo_home()?;
     let socket_path = resolve_socket_path()?;
-    let report = run_doctor_with_options(
+    let mut report = run_doctor_with_options(
         &owo_home,
         &socket_path,
         DoctorOptions {
@@ -1388,6 +1396,8 @@ pub fn run_doctor_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
             prefix: None,
         },
     )?;
+    // LaunchAgents are checked only here so library callers and tests never touch the live dir.
+    report.push_checks(crate::daemon_cmd::check_system_launch_agent_paths(fix));
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
         if report.failed_count > 0 {

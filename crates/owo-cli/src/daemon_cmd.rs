@@ -4,6 +4,7 @@
 //! execute deterministically without touching the user's live `~/Library/LaunchAgents`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::doctor_backup::{
     default_manifest_discovery_roots, discover_component_manifests_in_roots, ComponentManifest,
-    ManifestDiscoveryRoots,
+    DoctorCheckResult, ManifestDiscoveryRoots,
 };
 use crate::rpc_client::RpcError;
 use crate::{
@@ -33,6 +34,12 @@ const LEGACY_COM_OWO_PREFIX: &str = "com.owo.";
 
 /// Maximum size inspected when scanning existing plists for conflicting socket claims (`64 KiB`).
 const MAX_PLIST_INSPECT_BYTES: u64 = 64 * 1024;
+
+/// Bootstrap attempts after a reload's `bootout`, which can return before the old job is gone.
+const RELOAD_BOOTSTRAP_ATTEMPTS: u32 = 5;
+
+/// Delay between those attempts.
+const RELOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Decimal equivalent of `0600` octal permissions for `launchd` `SockPathMode`.
 const SOCK_PATH_MODE_0600_DEC: u32 = 0o600;
@@ -56,6 +63,8 @@ pub struct DaemonEnv {
     pub owod_bin: PathBuf,
     pub socket_path: PathBuf,
     pub label: String,
+    /// `PATH` written into every rendered plist (see [`resolve_launchd_path`]).
+    pub path: String,
 }
 
 impl DaemonEnv {
@@ -74,6 +83,11 @@ impl DaemonEnv {
         let socket_path = resolve_socket_path()?;
         let owod_bin = resolve_default_owod_bin(&owo_home);
         let uid = resolve_current_uid()?;
+        let path = resolve_launchd_path(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOMEBREW_PREFIX").as_deref(),
+            &home,
+        );
 
         Ok(Self {
             owo_home,
@@ -82,6 +96,7 @@ impl DaemonEnv {
             owod_bin,
             socket_path,
             label: OWOD_LAUNCHD_LABEL.to_owned(),
+            path,
         })
     }
 
@@ -109,6 +124,46 @@ impl DaemonEnv {
     pub fn service_target(&self) -> String {
         format!("gui/{}/{}", self.uid, self.label)
     }
+}
+
+/// Resolves the `PATH` for rendered LaunchAgents, since launchd otherwise starts daemons with a
+/// bare system `PATH` that hides user CLIs such as `gh`.
+///
+/// Keeps the installing user's absolute `PATH` entries in order, minus duplicates. With none
+/// left, falls back to `$HOMEBREW_PREFIX/bin` (when absolute), `/usr/local/bin`,
+/// `$HOME/.local/bin` and the system dirs. Homebrew's prefix comes from the environment, not a
+/// literal, per `ADR-0002`.
+#[must_use]
+pub fn resolve_launchd_path(
+    user_path: Option<&OsStr>,
+    homebrew_prefix: Option<&OsStr>,
+    home: &Path,
+) -> String {
+    let user_entries: Vec<PathBuf> = user_path
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    let candidates = if user_entries.iter().any(|p| p.is_absolute()) {
+        user_entries
+    } else {
+        homebrew_prefix
+            .map(|prefix| Path::new(prefix).join("bin"))
+            .into_iter()
+            .chain([
+                PathBuf::from("/usr/local/bin"),
+                home.join(".local").join("bin"),
+            ])
+            .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from))
+            .collect()
+    };
+    let mut seen = BTreeSet::new();
+    candidates
+        .into_iter()
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| p.to_str().map(str::to_owned))
+        .filter(|p| !p.chars().any(char::is_control))
+        .filter(|p| seen.insert(p.clone()))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Captured output of a `launchctl` invocation.
@@ -230,6 +285,7 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
     let bin = xml_escape(&env.owod_bin.display().to_string());
     let sock = xml_escape(&env.socket_path.display().to_string());
     let owo_home = xml_escape(&env.owo_home.display().to_string());
+    let path = xml_escape(&env.path);
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -251,6 +307,8 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
     <string>{owo_home}</string>
     <key>OWO_CTL_SOCK</key>
     <string>{sock}</string>
+    <key>PATH</key>
+    <string>{path}</string>
   </dict>
   <key>Sockets</key>
   <dict>
@@ -315,6 +373,8 @@ pub fn render_component_plist(
         "OWO_CTL_SOCK".to_owned(),
         env.socket_path.display().to_string(),
     );
+    // Inserted before the manifest env so a manifest `launch.env.PATH` wins.
+    env_vars.insert("PATH".to_owned(), env.path.clone());
     for (k, v) in &manifest.launch_env {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
     }
@@ -393,30 +453,10 @@ pub fn execute_daemon_with_roots(
     match *action {
         DaemonAction::Install { dry_run } => {
             let xml = render_owod_plist(env)?;
-            let manifests = discover_component_manifests_in_roots(roots)?;
-            let mut planned_components: Vec<(String, PathBuf, String)> = Vec::new();
-            let mut active_labels: BTreeSet<String> = BTreeSet::new();
-            active_labels.insert(env.label.clone());
-
-            for manifest in &manifests {
-                if !manifest.is_daemon_launch_agent() {
-                    continue;
-                }
-                let Some(label) = manifest.launch_label.clone() else {
-                    continue;
-                };
-                let Some(bin_path) = manifest.resolved_daemon_bin() else {
-                    continue;
-                };
-                if !active_labels.insert(label.clone()) {
-                    return Err(RpcError::InvalidArgument(format!(
-                        "duplicate LaunchAgent label '{label}' across discovered component manifests"
-                    )));
-                }
-                let comp_xml = render_component_plist(env, manifest, &bin_path)?;
-                let comp_plist_path = env.plist_dir.join(format!("{label}.plist"));
-                planned_components.push((label, comp_plist_path, comp_xml));
-            }
+            let planned_components = plan_component_plists(env, roots)?;
+            let active_labels: BTreeSet<String> = std::iter::once(env.label.clone())
+                .chain(planned_components.iter().map(|(label, _, _)| label.clone()))
+                .collect();
 
             let sweep_targets = find_retired_or_conflicting_plists(&env.plist_dir, &active_labels)?;
             let mut swept_plists: Vec<PathBuf> =
@@ -450,8 +490,8 @@ pub fn execute_daemon_with_roots(
                     }
                 }
 
-                // (b) Bootstrap (or kickstart if already loaded) `dev.owo.owod`.
-                bootstrap_or_kickstart(
+                // (b) Bootstrap (or reload if already loaded) `dev.owo.owod`.
+                bootstrap_or_reload(
                     runner,
                     &env.domain(),
                     &env.service_target(),
@@ -464,7 +504,7 @@ pub fn execute_daemon_with_roots(
                 for (comp_label, comp_plist_path, comp_xml) in &planned_components {
                     write_atomic_0600_external(comp_plist_path, comp_xml.as_bytes(), "plist")?;
                     let target = format!("gui/{}/{comp_label}", env.uid);
-                    bootstrap_or_kickstart(
+                    bootstrap_or_reload(
                         runner,
                         &env.domain(),
                         &target,
@@ -663,6 +703,215 @@ fn bootstrap_or_kickstart(
     Ok(())
 }
 
+/// Bootstraps `plist_path`. If the service is already loaded, boots it out and bootstraps again
+/// so launchd reads the freshly written plist (`kickstart -k` would keep the cached one).
+fn bootstrap_or_reload(
+    runner: &mut dyn LaunchctlRunner,
+    domain: &str,
+    service_target: &str,
+    plist_path: &Path,
+    commands_run: &mut Vec<Vec<String>>,
+) -> Result<(), RpcError> {
+    let args = vec![
+        "bootstrap".to_owned(),
+        domain.to_owned(),
+        plist_path.display().to_string(),
+    ];
+    if invoke(runner, &args, commands_run)?.success() {
+        return Ok(());
+    }
+    let bootout_args = vec!["bootout".to_owned(), service_target.to_owned()];
+    let bootout = invoke(runner, &bootout_args, commands_run)?;
+    if !bootout.success() && !is_launchd_not_loaded(&bootout) {
+        return Err(RpcError::Protocol(format!(
+            "launchctl bootout {service_target} failed (exit {}): {}",
+            bootout.exit_code,
+            bootout.stderr.trim()
+        )));
+    }
+    let mut last = None;
+    for attempt in 0..RELOAD_BOOTSTRAP_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RELOAD_RETRY_DELAY);
+        }
+        let retry = invoke(runner, &args, commands_run)?;
+        if retry.success() {
+            return Ok(());
+        }
+        last = Some(retry);
+    }
+    let (code, stderr) = last.map_or((0, String::new()), |o| (o.exit_code, o.stderr));
+    Err(RpcError::Protocol(format!(
+        "launchctl bootstrap {} failed after bootout (exit {code}): {}; {service_target} is now \
+         unloaded, rerun `owo daemon install` to load it",
+        plist_path.display(),
+        stderr.trim()
+    )))
+}
+
+/// Renders `(label, plist path, xml)` for every discovered daemon component LaunchAgent.
+fn plan_component_plists(
+    env: &DaemonEnv,
+    roots: &ManifestDiscoveryRoots,
+) -> Result<Vec<(String, PathBuf, String)>, RpcError> {
+    let mut labels: BTreeSet<String> = BTreeSet::from([env.label.clone()]);
+    let mut planned = Vec::new();
+    for manifest in discover_component_manifests_in_roots(roots)? {
+        if !manifest.is_daemon_launch_agent() {
+            continue;
+        }
+        let (Some(label), Some(bin_path)) = (
+            manifest.launch_label.clone(),
+            manifest.resolved_daemon_bin(),
+        ) else {
+            continue;
+        };
+        if !labels.insert(label.clone()) {
+            return Err(RpcError::InvalidArgument(format!(
+                "duplicate LaunchAgent label '{label}' across discovered component manifests"
+            )));
+        }
+        let xml = render_component_plist(env, &manifest, &bin_path)?;
+        let path = env.plist_dir.join(format!("{label}.plist"));
+        planned.push((label, path, xml));
+    }
+    Ok(planned)
+}
+
+/// `owo doctor` check: flags each installed OwO LaunchAgent plist whose `EnvironmentVariables`
+/// lacks `PATH`. With `fix`, re-renders it at `0600` and reloads it. Skips plists that are not
+/// installed. Every problem becomes a failed check, so doctor itself never aborts here.
+pub fn check_launch_agent_paths(
+    env: &DaemonEnv,
+    roots: &ManifestDiscoveryRoots,
+    fix: bool,
+    runner: &mut dyn LaunchctlRunner,
+) -> Vec<DoctorCheckResult> {
+    let planned = render_owod_plist(env).and_then(|hub| {
+        let mut all = vec![(env.label.clone(), env.plist_path(), hub)];
+        all.extend(plan_component_plists(env, roots)?);
+        Ok(all)
+    });
+    let planned = match planned {
+        Ok(planned) => planned,
+        Err(err) => {
+            return vec![DoctorCheckResult {
+                id: "launchd.render".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(env.plist_dir.display().to_string()),
+                message: format!("could not render LaunchAgent plists: {err}"),
+                fix_hint: Some("Fix the reported manifest, then rerun `owo doctor`".to_owned()),
+            }];
+        }
+    };
+    planned
+        .into_iter()
+        .filter_map(|(label, path, xml)| {
+            let (status, message) = match check_plist_path(env, &label, &path, &xml, fix, runner) {
+                Ok(None) => return None,
+                Ok(Some(outcome)) => outcome,
+                Err(err) => ("failed", err.to_string()),
+            };
+            Some(DoctorCheckResult {
+                id: format!("launchd.{label}.path"),
+                status: status.to_owned(),
+                target: Some(path.display().to_string()),
+                message,
+                fix_hint: (status == "failed").then(|| {
+                    "Run `owo doctor --fix`, or `owo daemon install` if the plist drifted in other fields"
+                        .to_owned()
+                }),
+            })
+        })
+        .collect()
+}
+
+/// Runs [`check_launch_agent_paths`] against the live user LaunchAgents for `owo doctor`.
+/// Reports setup errors as a failed check instead of aborting doctor.
+pub fn check_system_launch_agent_paths(fix: bool) -> Vec<DoctorCheckResult> {
+    let checks = DaemonEnv::from_system_env().and_then(|env| {
+        let prefix = derive_prefix_from_bin(&env.owod_bin);
+        let roots = default_manifest_discovery_roots(&env.owo_home, prefix.as_deref())?;
+        Ok(check_launch_agent_paths(
+            &env,
+            &roots,
+            fix,
+            &mut SystemLaunchctlRunner,
+        ))
+    });
+    checks.unwrap_or_else(|err| {
+        vec![DoctorCheckResult {
+            id: "launchd.env".to_owned(),
+            status: "warn".to_owned(),
+            target: None,
+            message: format!("could not resolve the LaunchAgent environment: {err}"),
+            fix_hint: Some("Check HOME and OWO_HOME, then rerun `owo doctor`".to_owned()),
+        }]
+    })
+}
+
+/// Returns `None` when the plist is not installed, else the check status and message.
+fn check_plist_path(
+    env: &DaemonEnv,
+    label: &str,
+    path: &Path,
+    xml: &str,
+    fix: bool,
+    runner: &mut dyn LaunchctlRunner,
+) -> Result<Option<(&'static str, String)>, RpcError> {
+    if check_not_symlink(path)?.is_none() {
+        return Ok(None);
+    }
+    let mut raw = String::new();
+    open_regular_nofollow(path)?
+        .take(MAX_PLIST_INSPECT_BYTES)
+        .read_to_string(&mut raw)
+        .map_err(|err| io_err(format!("read plist '{}'", path.display()), err))?;
+    if raw.contains("<key>PATH</key>") {
+        return Ok(Some((
+            "ok",
+            "LaunchAgent sets EnvironmentVariables.PATH".to_owned(),
+        )));
+    }
+    // Only a plist whose sole drift is the missing PATH is safe to re-render: anything else was
+    // installed from a different environment (another OWO_HOME, binary or manifest).
+    let path_entry = format!(
+        "    <key>PATH</key>\n    <string>{}</string>\n",
+        xml_escape(&env.path)
+    );
+    if raw != xml.replacen(&path_entry, "", 1) {
+        return Ok(Some((
+            "failed",
+            "LaunchAgent has no EnvironmentVariables.PATH and differs from this environment's \
+             rendering in other fields; run `owo daemon install` to re-render it deliberately"
+                .to_owned(),
+        )));
+    }
+    if !fix {
+        return Ok(Some((
+            "failed",
+            "LaunchAgent has no EnvironmentVariables.PATH, so launchd's bare PATH hides user CLIs"
+                .to_owned(),
+        )));
+    }
+    write_atomic_0600_external(path, xml.as_bytes(), "plist")?;
+    let mut commands_run = Vec::new();
+    bootstrap_or_reload(
+        runner,
+        &env.domain(),
+        &format!("{}/{label}", env.domain()),
+        path,
+        &mut commands_run,
+    )?;
+    Ok(Some((
+        "fixed",
+        format!(
+            "re-rendered and reloaded LaunchAgent with PATH={}",
+            env.path
+        ),
+    )))
+}
+
 fn find_retired_or_conflicting_plists(
     plist_dir: &Path,
     active_labels: &BTreeSet<String>,
@@ -763,8 +1012,9 @@ fn invoke(
 }
 
 fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
-    out.exit_code == 3
+    matches!(out.exit_code, 3 | 113)
         || out.stderr.contains("Could not find service")
+        || out.stderr.contains("Could not find specified service")
         || out.stderr.contains("No such process")
 }
 
