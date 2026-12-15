@@ -17,6 +17,11 @@
 pub struct MetalRendererStats {
     pub text_atlas_entries: usize,
     pub text_atlas_resets: u64,
+    pub color_text_atlas_entries: usize,
+    pub text_atlas_evictions: u64,
+    pub color_text_atlas_evictions: u64,
+    pub atlas_wait_stalls: u64,
+    pub frame_buffer_allocations: u64,
     pub sprite_atlas_entries: usize,
     pub sprite_atlas_resets: u64,
     pub dedicated_sprite_entries: usize,
@@ -41,12 +46,12 @@ mod macos_gpu {
     use std::sync::{Arc, Weak};
     use std::time::Instant;
 
-    use crate::raster::{CoreTextCache, MAX_PHYS_FONT_SIZE};
+    use crate::raster::{CoreTextCache, GlyphBitmap, MAX_PHYS_FONT_SIZE};
     use crate::render_target::{
-        compute_cell_decoration_rects, effective_cell_color, iter_cell_grid_clusters,
-        ActivationPolicy, CellDecorationParams, CellStrokeRect, ColorRgba, MuxRenderTarget,
-        RenderBackendInfo, RenderError, RenderScene, RenderedFrame, SceneGlow, SceneQuad,
-        SceneSprite, SceneText, TextAlign,
+        compute_cell_decorations, effective_cell_color, iter_cell_grid_clusters, ActivationPolicy,
+        CellDecorationParams, CellStrokeRect, ColorRgba, MuxRenderTarget, RenderBackendInfo,
+        RenderError, RenderScene, RenderedFrame, SceneGlow, SceneQuad, SceneSprite, SceneText,
+        TextAlign, UndercurlGeometry,
     };
 
     use super::{MetalRendererStats, OffscreenGpuTimings};
@@ -73,13 +78,17 @@ mod macos_gpu {
     const MTL_SAMPLER_FILTER_NEAREST: usize = 0;
     const MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE: usize = 0;
 
-    /// Square dimension for both the `R8Unorm` glyph atlas (4 MiB) and `RGBA8Unorm` sprite atlas (16 MiB).
+    /// Square dimension for the `R8Unorm` glyph atlas (4 MiB) and `RGBA8Unorm` sprite atlas (16 MiB).
     const ATLAS_DIM: u32 = 2048;
+    /// Square dimension for the `BGRA8Unorm` color-glyph shelf atlas (1024x1024 = 4 MiB).
+    const COLOR_ATLAS_DIM: u32 = 1024;
     /// Gutter pixels between packed shelf tiles to prevent edge bleed.
     const ATLAS_GUTTER: u32 = 1;
-    /// Maximum cached glyph entries before evicting and resetting the shelf atlas.
+    /// Maximum cached monochrome glyph entries before non-blocking shelf-LRU eviction.
     const MAX_TEXT_ATLAS_ENTRIES: usize = 2048;
-    /// Maximum cached sprite entries in the shelf atlas before reset.
+    /// Maximum cached color emoji entries before non-blocking shelf-LRU eviction.
+    const MAX_COLOR_ATLAS_ENTRIES: usize = 512;
+    /// Maximum cached sprite entries in the shelf atlas before non-blocking generation rotation.
     const MAX_SPRITE_ATLAS_ENTRIES: usize = 1024;
     /// Sprites larger than this threshold use the bounded dedicated `MTLTexture` LRU instead of the shelf atlas.
     const MAX_SHELF_SPRITE_DIM: u32 = 512;
@@ -87,6 +96,10 @@ mod macos_gpu {
     const MAX_DEDICATED_SPRITE_TEXTURES: usize = 16;
     /// Maximum in-flight command buffers retained for non-blocking `GPUStartTime`/`GPUEndTime` readback.
     const MAX_PENDING_CMD_BUFS: usize = 4;
+    /// Triple-buffered per-frame shared `MTLBuffer` ring length.
+    const FRAME_BUFFER_RING_LEN: usize = 3;
+    /// Initial capacity per ring buffer slot (256 KiB covers typical 2880x1800 scenes without growth).
+    const INITIAL_FRAME_BUF_BYTES: usize = 256 * 1024;
     /// Metal buffer offset alignment (256 bytes satisfies both Apple Silicon and Intel `constant`/`device` rules).
     const BUFFER_OFFSET_ALIGN: usize = 256;
 
@@ -130,6 +143,13 @@ struct SpriteInstance {
 struct TextInstance {
     float4 dst_rect;
     float4 uv_rect;
+    float4 color;
+};
+
+struct UndercurlInstance {
+    float4 dst_rect;
+    float4 wave;
+    float4 params;
     float4 color;
 };
 
@@ -418,6 +438,61 @@ fragment float4 text_frag(
     }
     return float4(in.color.rgb * a, a);
 }
+
+// --- 5. CoreText BGRA8Unorm Color Emoji Glyph Run ---
+
+fragment float4 color_text_frag(
+    TextOut in [[stage_in]],
+    texture2d<float> color_atlas [[texture(0)]],
+    sampler nearest_sampler [[sampler(0)]]
+) {
+    float4 texel = color_atlas.sample(nearest_sampler, in.uv);
+    float4 out = texel * in.color.a;
+    if (out.a <= 0.0001) {
+        discard_fragment();
+    }
+    return out;
+}
+
+// --- 6. Analytical Anti-Aliased Sine-Wave Undercurl ---
+
+struct UndercurlOut {
+    float4 position [[position]];
+    float4 wave [[flat]];
+    float4 params [[flat]];
+    float4 color [[flat]];
+};
+
+vertex UndercurlOut undercurl_vert(
+    constant FrameUniforms& u [[buffer(0)]],
+    const device UndercurlInstance* instances [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    UndercurlInstance inst = instances[iid];
+    float2 px = mix(inst.dst_rect.xy, inst.dst_rect.zw, UNIT_QUAD[vid]);
+    UndercurlOut out;
+    out.position = px_to_clip(px, u);
+    out.wave = inst.wave;
+    out.params = inst.params;
+    out.color = inst.color;
+    return out;
+}
+
+fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
+    float2 p = in.position.xy;
+    float k = in.wave.z;
+    float phase = (p.x - in.wave.x) * k;
+    float wave_y = in.wave.y + in.wave.w * sin(phase);
+    float slope = in.wave.w * k * cos(phase);
+    float dist = abs(p.y - wave_y) / sqrt(1.0 + slope * slope);
+    float cov = clamp(in.params.x + 0.5 - dist, 0.0, 1.0);
+    float a = in.color.a * cov;
+    if (a <= 0.0001) {
+        discard_fragment();
+    }
+    return float4(in.color.rgb * a, a);
+}
 "#;
 
     #[repr(C, align(16))]
@@ -466,6 +541,15 @@ fragment float4 text_frag(
     pub(super) struct TextInstance {
         dst_rect: [f32; 4],
         uv_rect: [f32; 4],
+        color: [f32; 4],
+    }
+
+    #[repr(C, align(16))]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct UndercurlInstance {
+        dst_rect: [f32; 4],
+        wave: [f32; 4],
+        params: [f32; 4],
         color: [f32; 4],
     }
 
@@ -724,7 +808,8 @@ fragment float4 text_frag(
         sel_gpu_end: NonNull<c_void>,
         sel_next_drawable: NonNull<c_void>,
         sel_drawable_texture: NonNull<c_void>,
-        sel_new_buf: NonNull<c_void>,
+        sel_new_buf_len: NonNull<c_void>,
+        sel_buf_contents: NonNull<c_void>,
         sel_replace_region: NonNull<c_void>,
         sel_get_bytes: NonNull<c_void>,
     }
@@ -764,7 +849,8 @@ fragment float4 text_frag(
                 sel_gpu_end: get_sel(c"GPUEndTime")?,
                 sel_next_drawable: get_sel(c"nextDrawable")?,
                 sel_drawable_texture: get_sel(c"texture")?,
-                sel_new_buf: get_sel(c"newBufferWithBytes:length:options:")?,
+                sel_new_buf_len: get_sel(c"newBufferWithLength:options:")?,
+                sel_buf_contents: get_sel(c"contents")?,
                 sel_replace_region: get_sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")?,
                 sel_get_bytes: get_sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")?,
             })
@@ -840,154 +926,308 @@ fragment float4 text_frag(
         pad_x: i32,
         baseline_from_top: i32,
         line_width: f64,
+        is_color: bool,
+        atlas_dim: u32,
+        shelf_idx: usize,
+        last_used_frame: u64,
     }
 
     /// Reserved solid `255` alpha patch size at `(0, 0)` in `TextGlyphAtlas` for underline/strikethrough.
     const SOLID_PATCH_DIM: u32 = 2;
 
-    struct TextGlyphAtlas {
-        texture: OwnedObjc,
-        packer: ShelfPacker,
-        coretext: CoreTextCache,
-        entries: HashMap<TextMaskStyleKey, HashMap<String, CachedGlyphTile>>,
-        entry_count: usize,
-        resets: u64,
+    struct LruShelf {
+        y: u32,
+        height: u32,
+        cursor_x: u32,
+        last_used_frame: u64,
+        keys: Vec<(TextMaskStyleKey, String)>,
     }
 
-    impl TextGlyphAtlas {
+    #[derive(Clone, Copy)]
+    struct ShelfAtlasConfig {
+        pixel_format: usize,
+        bytes_per_pixel: usize,
+        dim: u32,
+        max_entries: usize,
+        pin_solid_patch: bool,
+        is_color: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct FrameAtlasContext {
+        current_frame: u64,
+        completed_frame: u64,
+        device: NonNull<c_void>,
+        sel_replace_region: NonNull<c_void>,
+    }
+
+    struct GlyphUpload<'a> {
+        style: TextMaskStyleKey,
+        text: &'a str,
+        bytes: &'a [u8],
+        src_width: u32,
+        tile_h: u32,
+        pad_x: i32,
+        baseline_from_top: i32,
+        line_width: f64,
+    }
+
+    /// Bounded shelf-LRU GPU atlas with non-blocking generation rotation (zero `waitUntilCompleted`).
+    struct ShelfLruBacking {
+        cfg: ShelfAtlasConfig,
+        texture: OwnedObjc,
+        shelves: Vec<LruShelf>,
+        next_y: u32,
+        entries: HashMap<TextMaskStyleKey, HashMap<String, CachedGlyphTile>>,
+        entry_count: usize,
+        evictions: u64,
+        resets: u64,
+        retired: VecDeque<(u64, OwnedObjc)>,
+        spare: Option<OwnedObjc>,
+    }
+
+    impl ShelfLruBacking {
         fn new(
             device: NonNull<c_void>,
             sel_replace_region: NonNull<c_void>,
+            cfg: ShelfAtlasConfig,
         ) -> Result<Self, RenderError> {
             let texture = create_2d_texture(
                 device,
-                MTL_PIXEL_FORMAT_R8_UNORM,
-                ATLAS_DIM,
-                ATLAS_DIM,
+                cfg.pixel_format,
+                cfg.dim,
+                cfg.dim,
                 MTL_TEXTURE_USAGE_SHADER_READ,
             )?;
-            let coretext = CoreTextCache::new()?;
-            let mut packer = ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER);
-            // Permanently reserve `(0, 0)..(2, 2)` as a solid `255` mask patch for cell-grid
-            // underline/strikethrough strokes so they batch inside `DrawBatch::Texts`.
-            let _ = packer.allocate(SOLID_PATCH_DIM, SOLID_PATCH_DIM);
-            let solid = [255u8; (SOLID_PATCH_DIM * SOLID_PATCH_DIM) as usize];
-            upload_texture_region(
-                texture.as_non_null(),
-                sel_replace_region,
-                TextureUploadRect {
-                    x: 0,
-                    y: 0,
-                    width: SOLID_PATCH_DIM,
-                    height: SOLID_PATCH_DIM,
-                },
-                &solid,
-                SOLID_PATCH_DIM as usize,
-            );
+            if cfg.pin_solid_patch {
+                upload_solid_patch(texture.as_non_null(), sel_replace_region);
+            }
+            let next_y = if cfg.pin_solid_patch {
+                SOLID_PATCH_DIM + ATLAS_GUTTER
+            } else {
+                0
+            };
             Ok(Self {
+                cfg,
                 texture,
-                packer,
-                coretext,
+                shelves: Vec::new(),
+                next_y,
                 entries: HashMap::new(),
                 entry_count: 0,
+                evictions: 0,
                 resets: 0,
+                retired: VecDeque::new(),
+                spare: None,
             })
         }
 
-        fn reset(&mut self) {
-            self.entries.clear();
-            self.entry_count = 0;
-            self.packer.reset();
-            // Re-reserve `(0, 0)..(2, 2)` so the initial solid mask texels are never overwritten.
-            let _ = self.packer.allocate(SOLID_PATCH_DIM, SOLID_PATCH_DIM);
-            self.resets = self.resets.saturating_add(1);
-        }
-
-        fn font_metrics(&mut self, style: TextMaskStyleKey) -> Result<(f64, f64), RenderError> {
-            self.coretext
-                .font_metrics(style.bold, style.italic, style.phys_size_tenths)
-        }
-
-        /// Looks up or rasterizes and uploads a text run. Returns `(tile, did_reset_atlas)`.
-        fn get_or_upload(
-            &mut self,
-            style: TextMaskStyleKey,
-            text: &str,
-            sel_replace_region: NonNull<c_void>,
-            on_before_reset: &mut impl FnMut(),
-        ) -> Result<(CachedGlyphTile, bool), RenderError> {
-            if let Some(tile) = self.entries.get(&style).and_then(|m| m.get(text)).copied() {
-                return Ok((tile, false));
-            }
-
-            let mask = self.coretext.rasterize_alpha_mask(
-                style.bold,
-                style.italic,
-                style.phys_size_tenths,
-                text,
-            )?;
-            if mask.width == 0 || mask.height == 0 {
-                let empty_tile = CachedGlyphTile {
-                    atlas_x: 0,
-                    atlas_y: 0,
-                    width: 0,
-                    height: 0,
-                    pad_x: mask.pad_x,
-                    baseline_from_top: mask.baseline_from_top,
-                    line_width: mask.line_width,
-                };
-                if self.entry_count >= MAX_TEXT_ATLAS_ENTRIES {
-                    on_before_reset();
-                    self.reset();
-                    self.entries
-                        .entry(style)
-                        .or_default()
-                        .insert(text.to_owned(), empty_tile);
-                    self.entry_count = 1;
-                    return Ok((empty_tile, true));
+        fn reclaim_retired(&mut self, completed_frame: u64) {
+            while let Some(&(retire_frame, _)) = self.retired.front() {
+                if retire_frame > completed_frame {
+                    break;
                 }
-                self.entries
-                    .entry(style)
-                    .or_default()
-                    .insert(text.to_owned(), empty_tile);
-                self.entry_count = self.entry_count.saturating_add(1);
-                return Ok((empty_tile, false));
+                if let Some((_, tex)) = self.retired.pop_front() {
+                    if self.spare.is_none() {
+                        self.spare = Some(tex);
+                    }
+                }
+            }
+        }
+
+        fn lookup(&mut self, style: TextMaskStyleKey, text: &str, current_frame: u64) -> Option<CachedGlyphTile> {
+            let tile = self.entries.get_mut(&style).and_then(|m| m.get_mut(text))?;
+            tile.last_used_frame = current_frame;
+            if let Some(shelf) = self.shelves.get_mut(tile.shelf_idx) {
+                shelf.last_used_frame = current_frame;
+            }
+            Some(*tile)
+        }
+
+        fn evict_shelf_at(&mut self, shelf_idx: usize) {
+            let Some(shelf) = self.shelves.get_mut(shelf_idx) else {
+                return;
+            };
+            let keys = std::mem::take(&mut shelf.keys);
+            shelf.cursor_x = 0;
+            shelf.last_used_frame = 0;
+            for (style_key, text_key) in keys {
+                if let Some(bucket) = self.entries.get_mut(&style_key) {
+                    if bucket.remove(&text_key).is_some() {
+                        self.entry_count = self.entry_count.saturating_sub(1);
+                        self.evictions = self.evictions.saturating_add(1);
+                    }
+                    if bucket.is_empty() {
+                        self.entries.remove(&style_key);
+                    }
+                }
+            }
+        }
+
+        fn find_coldest_evictable_shelf(
+            &self,
+            current_frame: u64,
+            completed_frame: u64,
+            min_height: u32,
+        ) -> Option<usize> {
+            self.shelves
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.keys.is_empty()
+                        && s.last_used_frame < current_frame
+                        && s.last_used_frame <= completed_frame
+                        && s.height >= min_height
+                })
+                .min_by_key(|(_, s)| s.last_used_frame)
+                .map(|(idx, _)| idx)
+        }
+
+        fn evict_completed_entries_below_cap(&mut self, current_frame: u64, completed_frame: u64) {
+            while self.entry_count >= self.cfg.max_entries {
+                if let Some(idx) = self.find_coldest_evictable_shelf(current_frame, completed_frame, 0)
+                {
+                    self.evict_shelf_at(idx);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn rotate_generation(&mut self, ctx: FrameAtlasContext) -> Result<(), RenderError> {
+            let new_tex = if let Some(spare) = self.spare.take() {
+                spare
+            } else {
+                create_2d_texture(
+                    ctx.device,
+                    self.cfg.pixel_format,
+                    self.cfg.dim,
+                    self.cfg.dim,
+                    MTL_TEXTURE_USAGE_SHADER_READ,
+                )?
+            };
+            if self.cfg.pin_solid_patch {
+                upload_solid_patch(new_tex.as_non_null(), ctx.sel_replace_region);
+            }
+            let old_tex = std::mem::replace(&mut self.texture, new_tex);
+            self.retired
+                .push_back((ctx.current_frame.saturating_sub(1), old_tex));
+            self.evictions = self.evictions.saturating_add(self.entry_count as u64);
+            self.entries.clear();
+            self.shelves.clear();
+            self.entry_count = 0;
+            self.next_y = if self.cfg.pin_solid_patch {
+                SOLID_PATCH_DIM + ATLAS_GUTTER
+            } else {
+                0
+            };
+            self.resets = self.resets.saturating_add(1);
+            Ok(())
+        }
+
+        fn allocate_slot(
+            &mut self,
+            w: u32,
+            h: u32,
+            ctx: FrameAtlasContext,
+        ) -> Result<(usize, u32, u32, bool), RenderError> {
+            self.reclaim_retired(ctx.completed_frame);
+            self.evict_completed_entries_below_cap(ctx.current_frame, ctx.completed_frame);
+
+            let mut did_rotate = false;
+            if self.entry_count >= self.cfg.max_entries {
+                // Only rotate if prior-frame in-flight shelves are blocking reclamation;
+                // never discard glyphs already emitted in `current_frame`.
+                let has_prior_frame_shelves = self
+                    .shelves
+                    .iter()
+                    .any(|s| !s.keys.is_empty() && s.last_used_frame < ctx.current_frame);
+                if has_prior_frame_shelves {
+                    self.rotate_generation(ctx)?;
+                    did_rotate = true;
+                }
             }
 
-            let upload_w = mask.width.min(ATLAS_DIM);
-            let upload_h = mask.height.min(ATLAS_DIM);
-            let mut did_reset = false;
-            let pos = if self.entry_count >= MAX_TEXT_ATLAS_ENTRIES {
-                on_before_reset();
-                self.reset();
-                did_reset = true;
-                self.packer.allocate(upload_w, upload_h)
-            } else if let Some(p) = self.packer.allocate(upload_w, upload_h) {
-                Some(p)
-            } else {
-                on_before_reset();
-                self.reset();
-                did_reset = true;
-                self.packer.allocate(upload_w, upload_h)
-            };
+            // 1. Fit into an existing height-compatible shelf.
+            let max_fit_h = h.saturating_add(h / 2).max(h.saturating_add(8));
+            if let Some((idx, shelf)) = self.shelves.iter_mut().enumerate().find(|(_, s)| {
+                let height_ok = s.height >= h && (s.keys.is_empty() || s.height <= max_fit_h);
+                height_ok && s.cursor_x.saturating_add(w) <= self.cfg.dim
+            }) {
+                let x = shelf.cursor_x;
+                let y = shelf.y;
+                shelf.cursor_x = shelf.cursor_x.saturating_add(w).saturating_add(ATLAS_GUTTER);
+                shelf.last_used_frame = ctx.current_frame;
+                return Ok((idx, x, y, did_rotate));
+            }
 
-            let Some((atlas_x, atlas_y)) = pos else {
+            // 2. Open a new shelf if vertical space remains.
+            if self.next_y.saturating_add(h) <= self.cfg.dim {
+                let y = self.next_y;
+                self.next_y = self.next_y.saturating_add(h).saturating_add(ATLAS_GUTTER);
+                let idx = self.shelves.len();
+                self.shelves.push(LruShelf {
+                    y,
+                    height: h,
+                    cursor_x: w.saturating_add(ATLAS_GUTTER),
+                    last_used_frame: ctx.current_frame,
+                    keys: Vec::new(),
+                });
+                return Ok((idx, 0, y, did_rotate));
+            }
+
+            // 3. Vertically full: evict the coldest completed shelf tall enough for `h` in place.
+            if let Some(idx) =
+                self.find_coldest_evictable_shelf(ctx.current_frame, ctx.completed_frame, h)
+            {
+                self.evict_shelf_at(idx);
+                let shelf = &mut self.shelves[idx];
+                let y = shelf.y;
+                shelf.cursor_x = w.saturating_add(ATLAS_GUTTER);
+                shelf.last_used_frame = ctx.current_frame;
+                return Ok((idx, 0, y, did_rotate));
+            }
+
+            // 4. All tall shelves are still in flight on the GPU: rotate generation non-blockingly.
+            self.rotate_generation(ctx)?;
+            if self.next_y.saturating_add(h) > self.cfg.dim || w > self.cfg.dim {
                 return Err(RenderError::CommandExecution(format!(
-                    "glyph tile {upload_w}x{upload_h} exceeds {ATLAS_DIM}x{ATLAS_DIM} atlas"
+                    "glyph tile {w}x{h} exceeds {}x{} atlas",
+                    self.cfg.dim, self.cfg.dim
                 )));
-            };
+            }
+            let y = self.next_y;
+            self.next_y = self.next_y.saturating_add(h).saturating_add(ATLAS_GUTTER);
+            self.shelves.push(LruShelf {
+                y,
+                height: h,
+                cursor_x: w.saturating_add(ATLAS_GUTTER),
+                last_used_frame: ctx.current_frame,
+                keys: Vec::new(),
+            });
+            Ok((0, 0, y, true))
+        }
+
+        fn insert_tile(
+            &mut self,
+            upload: GlyphUpload<'_>,
+            ctx: FrameAtlasContext,
+        ) -> Result<(CachedGlyphTile, bool), RenderError> {
+            let upload_w = upload.src_width.min(self.cfg.dim);
+            let upload_h = upload.tile_h.min(self.cfg.dim);
+            let (shelf_idx, atlas_x, atlas_y, did_rotate) =
+                self.allocate_slot(upload_w, upload_h, ctx)?;
 
             upload_texture_region(
                 self.texture.as_non_null(),
-                sel_replace_region,
+                ctx.sel_replace_region,
                 TextureUploadRect {
                     x: atlas_x,
                     y: atlas_y,
                     width: upload_w,
                     height: upload_h,
                 },
-                &mask.alpha,
-                mask.width as usize,
+                upload.bytes,
+                (upload.src_width as usize).saturating_mul(self.cfg.bytes_per_pixel),
             );
 
             let tile = CachedGlyphTile {
@@ -995,16 +1235,172 @@ fragment float4 text_frag(
                 atlas_y,
                 width: upload_w,
                 height: upload_h,
-                pad_x: mask.pad_x,
-                baseline_from_top: mask.baseline_from_top,
-                line_width: mask.line_width,
+                pad_x: upload.pad_x,
+                baseline_from_top: upload.baseline_from_top,
+                line_width: upload.line_width,
+                is_color: self.cfg.is_color,
+                atlas_dim: self.cfg.dim,
+                shelf_idx,
+                last_used_frame: ctx.current_frame,
             };
+            let owned = upload.text.to_owned();
+            if let Some(shelf) = self.shelves.get_mut(shelf_idx) {
+                shelf.keys.push((upload.style, owned.clone()));
+            }
             self.entries
-                .entry(style)
+                .entry(upload.style)
                 .or_default()
-                .insert(text.to_owned(), tile);
+                .insert(owned, tile);
             self.entry_count = self.entry_count.saturating_add(1);
-            Ok((tile, did_reset))
+            Ok((tile, did_rotate))
+        }
+    }
+
+    fn upload_solid_patch(texture: NonNull<c_void>, sel_replace_region: NonNull<c_void>) {
+        let solid = [255u8; (SOLID_PATCH_DIM * SOLID_PATCH_DIM) as usize];
+        upload_texture_region(
+            texture,
+            sel_replace_region,
+            TextureUploadRect {
+                x: 0,
+                y: 0,
+                width: SOLID_PATCH_DIM,
+                height: SOLID_PATCH_DIM,
+            },
+            &solid,
+            SOLID_PATCH_DIM as usize,
+        );
+    }
+
+    struct TextGlyphAtlas {
+        mono: ShelfLruBacking,
+        color: ShelfLruBacking,
+        coretext: CoreTextCache,
+    }
+
+    impl TextGlyphAtlas {
+        fn new(
+            device: NonNull<c_void>,
+            sel_replace_region: NonNull<c_void>,
+        ) -> Result<Self, RenderError> {
+            let mono = ShelfLruBacking::new(
+                device,
+                sel_replace_region,
+                ShelfAtlasConfig {
+                    pixel_format: MTL_PIXEL_FORMAT_R8_UNORM,
+                    bytes_per_pixel: 1,
+                    dim: ATLAS_DIM,
+                    max_entries: MAX_TEXT_ATLAS_ENTRIES,
+                    pin_solid_patch: true,
+                    is_color: false,
+                },
+            )?;
+            let color = ShelfLruBacking::new(
+                device,
+                sel_replace_region,
+                ShelfAtlasConfig {
+                    pixel_format: MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                    bytes_per_pixel: 4,
+                    dim: COLOR_ATLAS_DIM,
+                    max_entries: MAX_COLOR_ATLAS_ENTRIES,
+                    pin_solid_patch: false,
+                    is_color: true,
+                },
+            )?;
+            let coretext = CoreTextCache::new()?;
+            Ok(Self {
+                mono,
+                color,
+                coretext,
+            })
+        }
+
+        fn reclaim_retired(&mut self, completed_frame: u64) {
+            self.mono.reclaim_retired(completed_frame);
+            self.color.reclaim_retired(completed_frame);
+        }
+
+        fn font_metrics(&mut self, style: TextMaskStyleKey) -> Result<(f64, f64), RenderError> {
+            self.coretext
+                .font_metrics(style.bold, style.italic, style.phys_size_tenths)
+        }
+
+        /// Looks up or rasterizes and uploads a glyph into either the `R8Unorm` monochrome shelf
+        /// atlas or the `BGRA8Unorm` color emoji shelf atlas without blocking the GPU.
+        fn get_or_upload(
+            &mut self,
+            style: TextMaskStyleKey,
+            text: &str,
+            ctx: FrameAtlasContext,
+        ) -> Result<(CachedGlyphTile, bool), RenderError> {
+            if let Some(tile) = self.mono.lookup(style, text, ctx.current_frame) {
+                return Ok((tile, false));
+            }
+            if let Some(tile) = self.color.lookup(style, text, ctx.current_frame) {
+                return Ok((tile, false));
+            }
+
+            let glyph = self.coretext.rasterize_glyph(
+                style.bold,
+                style.italic,
+                style.phys_size_tenths,
+                text,
+            )?;
+            if glyph.width == 0 || glyph.height == 0 {
+                self.mono
+                    .evict_completed_entries_below_cap(ctx.current_frame, ctx.completed_frame);
+                let empty_tile = CachedGlyphTile {
+                    atlas_x: 0,
+                    atlas_y: 0,
+                    width: 0,
+                    height: 0,
+                    pad_x: glyph.pad_x,
+                    baseline_from_top: glyph.baseline_from_top,
+                    line_width: glyph.line_width,
+                    is_color: matches!(glyph.bitmap, GlyphBitmap::ColorBgra8(_)),
+                    atlas_dim: ATLAS_DIM,
+                    shelf_idx: usize::MAX,
+                    last_used_frame: ctx.current_frame,
+                };
+                if self.mono.entry_count < self.mono.cfg.max_entries {
+                    self.mono
+                        .entries
+                        .entry(style)
+                        .or_default()
+                        .insert(text.to_owned(), empty_tile);
+                    self.mono.entry_count = self.mono.entry_count.saturating_add(1);
+                }
+                return Ok((empty_tile, false));
+            }
+
+            match glyph.bitmap {
+                GlyphBitmap::AlphaMask(alpha) => self.mono.insert_tile(
+                    GlyphUpload {
+                        style,
+                        text,
+                        bytes: &alpha,
+                        src_width: glyph.width,
+                        tile_h: glyph.height,
+                        pad_x: glyph.pad_x,
+                        baseline_from_top: glyph.baseline_from_top,
+                        line_width: glyph.line_width,
+                    },
+                    ctx,
+                ),
+                GlyphBitmap::ColorBgra8(bgra) => self.color.insert_tile(
+                    GlyphUpload {
+                        style,
+                        text,
+                        bytes: &bgra,
+                        src_width: glyph.width,
+                        tile_h: glyph.height,
+                        pad_x: glyph.pad_x,
+                        baseline_from_top: glyph.baseline_from_top,
+                        line_width: glyph.line_width,
+                    },
+                    ctx,
+                ),
+            }
         }
     }
 
@@ -1045,6 +1441,8 @@ fragment float4 text_frag(
         ptr_cache: HashMap<usize, FastArcSpriteHit>,
         content_cache: HashMap<SpriteContentKey, CachedSpriteTile>,
         dedicated: HashMap<SpriteContentKey, DedicatedSpriteEntry>,
+        retired: VecDeque<(u64, OwnedObjc)>,
+        spare: Option<OwnedObjc>,
         tick: u64,
         resets: u64,
     }
@@ -1064,16 +1462,52 @@ fragment float4 text_frag(
                 ptr_cache: HashMap::new(),
                 content_cache: HashMap::new(),
                 dedicated: HashMap::new(),
+                retired: VecDeque::new(),
+                spare: None,
                 tick: 0,
                 resets: 0,
             })
         }
 
-        fn reset_atlas(&mut self) {
+        fn reclaim_retired(&mut self, completed_frame: u64) {
+            while let Some(&(retire_frame, _)) = self.retired.front() {
+                if retire_frame > completed_frame {
+                    break;
+                }
+                if let Some((_, tex)) = self.retired.pop_front() {
+                    if self.spare.is_none() {
+                        self.spare = Some(tex);
+                    }
+                }
+            }
+        }
+
+        fn rotate_atlas(
+            &mut self,
+            device: NonNull<c_void>,
+            current_frame: u64,
+            completed_frame: u64,
+        ) -> Result<(), RenderError> {
+            self.reclaim_retired(completed_frame);
+            let new_tex = if let Some(spare) = self.spare.take() {
+                spare
+            } else {
+                create_2d_texture(
+                    device,
+                    MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                    ATLAS_DIM,
+                    ATLAS_DIM,
+                    MTL_TEXTURE_USAGE_SHADER_READ,
+                )?
+            };
+            let old_tex = std::mem::replace(&mut self.atlas, new_tex);
+            self.retired
+                .push_back((current_frame.saturating_sub(1), old_tex));
             self.ptr_cache.clear();
             self.content_cache.clear();
             self.packer.reset();
             self.resets = self.resets.saturating_add(1);
+            Ok(())
         }
 
         fn insert_ptr_hit(
@@ -1102,7 +1536,8 @@ fragment float4 text_frag(
             device: NonNull<c_void>,
             sel_replace_region: NonNull<c_void>,
             sprite: &SceneSprite,
-            on_before_reset: &mut impl FnMut(),
+            current_frame: u64,
+            completed_frame: u64,
         ) -> Result<(ResolvedSprite, bool), RenderError> {
             let ptr_key = Arc::as_ptr(&sprite.rgba_pixels) as usize;
             if let Some(hit) = self.ptr_cache.get(&ptr_key) {
@@ -1134,15 +1569,13 @@ fragment float4 text_frag(
 
                 let mut did_reset = false;
                 let pos = if self.content_cache.len() >= MAX_SPRITE_ATLAS_ENTRIES {
-                    on_before_reset();
-                    self.reset_atlas();
+                    self.rotate_atlas(device, current_frame, completed_frame)?;
                     did_reset = true;
                     self.packer.allocate(sprite.tex_w, sprite.tex_h)
                 } else if let Some(p) = self.packer.allocate(sprite.tex_w, sprite.tex_h) {
                     Some(p)
                 } else {
-                    on_before_reset();
-                    self.reset_atlas();
+                    self.rotate_atlas(device, current_frame, completed_frame)?;
                     did_reset = true;
                     self.packer.allocate(sprite.tex_w, sprite.tex_h)
                 };
@@ -1228,12 +1661,130 @@ fragment float4 text_frag(
         }
     }
 
+    struct FrameBufferSlot {
+        buffer: OwnedObjc,
+        capacity: usize,
+        contents: NonNull<u8>,
+        in_flight_cmd: Option<OwnedObjc>,
+    }
+
+    // SAFETY: Shared `MTLBuffer` contents pointer is only written by `&mut self` after verifying
+    // no GPU command buffer still reads from this ring slot.
+    unsafe impl Send for FrameBufferSlot {}
+
+    /// Triple-buffered ring of shared `MTLBuffer`s eliminating per-frame `newBufferWithBytes`.
+    struct FrameBufferRing {
+        slots: [Option<FrameBufferSlot>; FRAME_BUFFER_RING_LEN],
+        cursor: usize,
+        allocations: u64,
+    }
+
+    impl FrameBufferRing {
+        const fn new() -> Self {
+            Self {
+                slots: [None, None, None],
+                cursor: 0,
+                allocations: 0,
+            }
+        }
+
+        fn slot_is_free(slot: &FrameBufferSlot, sel_status: NonNull<c_void>) -> bool {
+            let Some(cmd) = slot.in_flight_cmd.as_ref() else {
+                return true;
+            };
+            // SAFETY: `cmd` is a retained `id<MTLCommandBuffer>`.
+            let status: usize = unsafe { msg_send!(cmd.as_non_null(), sel_status => usize) };
+            status == MTL_COMMAND_BUFFER_STATUS_COMPLETED
+                || status == MTL_COMMAND_BUFFER_STATUS_ERROR
+        }
+
+        fn upload_staging(
+            &mut self,
+            device: NonNull<c_void>,
+            sel_new_buf_len: NonNull<c_void>,
+            sel_buf_contents: NonNull<c_void>,
+            sel_status: NonNull<c_void>,
+            staging: &[u8],
+        ) -> Result<(usize, NonNull<c_void>), RenderError> {
+            let byte_len = staging.len().max(BUFFER_OFFSET_ALIGN);
+            let mut chosen = self.cursor % FRAME_BUFFER_RING_LEN;
+            for offset in 0..FRAME_BUFFER_RING_LEN {
+                let idx = (self.cursor + offset) % FRAME_BUFFER_RING_LEN;
+                let free = self.slots[idx]
+                    .as_ref()
+                    .is_none_or(|s| Self::slot_is_free(s, sel_status));
+                if free {
+                    chosen = idx;
+                    break;
+                }
+            }
+
+            let needs_alloc = self.slots[chosen]
+                .as_ref()
+                .is_none_or(|s| s.capacity < byte_len || !Self::slot_is_free(s, sel_status));
+            if needs_alloc {
+                let alloc_cap = byte_len.max(INITIAL_FRAME_BUF_BYTES).next_power_of_two();
+                // SAFETY: Allocates one shared-memory `MTLBuffer` reused across frames in the ring.
+                let buf_ptr = unsafe {
+                    msg_send!(
+                        device,
+                        sel_new_buf_len,
+                        (alloc_cap, usize),
+                        (MTL_RESOURCE_STORAGE_MODE_SHARED, usize)
+                        => Option<NonNull<c_void>>
+                    )
+                }
+                .ok_or_else(|| {
+                    RenderError::CommandExecution("MTLDevice newBufferWithLength failed".into())
+                })?;
+                let buffer = OwnedObjc::from_owned(buf_ptr);
+                // SAFETY: Shared storage `MTLBuffer` exposes a stable CPU-mapped `contents` pointer.
+                let contents_ptr = unsafe {
+                    msg_send!(buffer.as_non_null(), sel_buf_contents => Option<NonNull<c_void>>)
+                }
+                .ok_or_else(|| {
+                    RenderError::CommandExecution("MTLBuffer contents returned nil".into())
+                })?;
+                self.slots[chosen] = Some(FrameBufferSlot {
+                    buffer,
+                    capacity: alloc_cap,
+                    contents: contents_ptr.cast::<u8>(),
+                    in_flight_cmd: None,
+                });
+                self.allocations = self.allocations.saturating_add(1);
+            }
+
+            let slot = self.slots[chosen].as_mut().ok_or_else(|| {
+                RenderError::CommandExecution("frame ring buffer slot missing after alloc".into())
+            })?;
+            slot.in_flight_cmd = None;
+            // SAFETY: `slot.capacity >= staging.len()` and no in-flight GPU work reads this slot.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    staging.as_ptr(),
+                    slot.contents.as_ptr(),
+                    staging.len(),
+                );
+            }
+            self.cursor = (chosen + 1) % FRAME_BUFFER_RING_LEN;
+            Ok((chosen, slot.buffer.as_non_null()))
+        }
+
+        fn mark_in_flight(&mut self, slot_idx: usize, cmd_buf: NonNull<c_void>) {
+            if let Some(slot) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                slot.in_flight_cmd = OwnedObjc::retain(cmd_buf);
+            }
+        }
+    }
+
     enum DrawBatch {
         Glows { base: usize, count: usize },
         Quads { base: usize, count: usize },
         AtlasSprites { base: usize, count: usize },
         DedicatedSprite { base: usize, key: SpriteContentKey },
         Texts { base: usize, count: usize },
+        ColorTexts { base: usize, count: usize },
+        Undercurls { base: usize, count: usize },
     }
 
     struct PreparedFrame {
@@ -1241,6 +1792,8 @@ fragment float4 text_frag(
         quads: Vec<QuadInstance>,
         sprites: Vec<SpriteInstance>,
         texts: Vec<TextInstance>,
+        color_texts: Vec<TextInstance>,
+        undercurls: Vec<UndercurlInstance>,
         ui_glyph_scratch: Vec<CachedGlyphTile>,
         batches: Vec<DrawBatch>,
         staging: Vec<u8>,
@@ -1248,6 +1801,8 @@ fragment float4 text_frag(
         quad_offset: usize,
         sprite_offset: usize,
         text_offset: usize,
+        color_text_offset: usize,
+        undercurl_offset: usize,
     }
 
     impl PreparedFrame {
@@ -1257,6 +1812,8 @@ fragment float4 text_frag(
                 quads: Vec::with_capacity(512),
                 sprites: Vec::with_capacity(128),
                 texts: Vec::with_capacity(512),
+                color_texts: Vec::with_capacity(64),
+                undercurls: Vec::with_capacity(32),
                 ui_glyph_scratch: Vec::with_capacity(64),
                 batches: Vec::with_capacity(32),
                 staging: Vec::with_capacity(128 * 1024),
@@ -1264,6 +1821,8 @@ fragment float4 text_frag(
                 quad_offset: 0,
                 sprite_offset: 0,
                 text_offset: 0,
+                color_text_offset: 0,
+                undercurl_offset: 0,
             }
         }
 
@@ -1272,6 +1831,8 @@ fragment float4 text_frag(
             self.quads.clear();
             self.sprites.clear();
             self.texts.clear();
+            self.color_texts.clear();
+            self.undercurls.clear();
             self.ui_glyph_scratch.clear();
             self.batches.clear();
             self.staging.clear();
@@ -1279,6 +1840,53 @@ fragment float4 text_frag(
             self.quad_offset = 0;
             self.sprite_offset = 0;
             self.text_offset = 0;
+            self.color_text_offset = 0;
+            self.undercurl_offset = 0;
+        }
+
+        fn push_mono_text(&mut self, inst: TextInstance) {
+            let idx = self.texts.len();
+            self.texts.push(inst);
+            if let Some(DrawBatch::Texts { base, count }) = self.batches.last_mut() {
+                if *base + *count == idx {
+                    *count += 1;
+                    return;
+                }
+            }
+            self.batches.push(DrawBatch::Texts {
+                base: idx,
+                count: 1,
+            });
+        }
+
+        fn push_color_text(&mut self, inst: TextInstance) {
+            let idx = self.color_texts.len();
+            self.color_texts.push(inst);
+            if let Some(DrawBatch::ColorTexts { base, count }) = self.batches.last_mut() {
+                if *base + *count == idx {
+                    *count += 1;
+                    return;
+                }
+            }
+            self.batches.push(DrawBatch::ColorTexts {
+                base: idx,
+                count: 1,
+            });
+        }
+
+        fn push_undercurl(&mut self, inst: UndercurlInstance) {
+            let idx = self.undercurls.len();
+            self.undercurls.push(inst);
+            if let Some(DrawBatch::Undercurls { base, count }) = self.batches.last_mut() {
+                if *base + *count == idx {
+                    *count += 1;
+                    return;
+                }
+            }
+            self.batches.push(DrawBatch::Undercurls {
+                base: idx,
+                count: 1,
+            });
         }
 
         fn pack_staging_buffer(&mut self, phys_w: u32, phys_h: u32) {
@@ -1301,6 +1909,12 @@ fragment float4 text_frag(
             self.text_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
             push_slice_bytes(&mut self.staging, &self.texts);
 
+            self.color_text_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.color_texts);
+
+            self.undercurl_offset = align_vec(&mut self.staging, BUFFER_OFFSET_ALIGN);
+            push_slice_bytes(&mut self.staging, &self.undercurls);
+
             if self.staging.len() < BUFFER_OFFSET_ALIGN {
                 self.staging.resize(BUFFER_OFFSET_ALIGN, 0);
             }
@@ -1317,12 +1931,18 @@ fragment float4 text_frag(
         quad_pso: OwnedObjc,
         sprite_pso: OwnedObjc,
         text_pso: OwnedObjc,
+        color_text_pso: OwnedObjc,
+        undercurl_pso: OwnedObjc,
         nearest_sampler: OwnedObjc,
         text_atlas: TextGlyphAtlas,
         sprite_cache: SpriteTextureCache,
+        frame_buffers: FrameBufferRing,
         selectors: MetalSelectors,
         prepared: PreparedFrame,
-        pending_cmd_bufs: VecDeque<OwnedObjc>,
+        pending_cmd_bufs: VecDeque<(u64, OwnedObjc)>,
+        frame_seq: u64,
+        completed_frame_seq: u64,
+        atlas_wait_stalls: u64,
         offscreen_texture: Option<(u32, u32, OwnedObjc)>,
         device_name: String,
         last_draw_calls: usize,
@@ -1340,8 +1960,8 @@ fragment float4 text_frag(
     }
 
     impl MetalSceneRenderer {
-        /// Initializes the Metal device, command queue, unified MSL shader library, four
-        /// instanced pipelines (`MTLPixelFormatBGRA8Unorm`), nearest sampler, and GPU atlases.
+        /// Initializes the Metal device, command queue, unified MSL shader library, instanced
+        /// pipelines (`MTLPixelFormatBGRA8Unorm`), nearest sampler, and bounded GPU atlases.
         pub fn new() -> Result<Self, RenderError> {
             let _pool = AutoreleasePool::push();
 
@@ -1399,6 +2019,20 @@ fragment float4 text_frag(
                 "text_frag",
                 MTL_PIXEL_FORMAT_BGRA8_UNORM,
             )?;
+            let color_text_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "text_vert",
+                "color_text_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
+            let undercurl_pso = build_pipeline(
+                device.as_non_null(),
+                library.as_non_null(),
+                "undercurl_vert",
+                "undercurl_frag",
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            )?;
             let nearest_sampler = create_nearest_sampler(device.as_non_null())?;
             let selectors = MetalSelectors::resolve()?;
             let text_atlas =
@@ -1412,12 +2046,18 @@ fragment float4 text_frag(
                 quad_pso,
                 sprite_pso,
                 text_pso,
+                color_text_pso,
+                undercurl_pso,
                 nearest_sampler,
                 text_atlas,
                 sprite_cache,
+                frame_buffers: FrameBufferRing::new(),
                 selectors,
                 prepared: PreparedFrame::new(),
                 pending_cmd_bufs: VecDeque::with_capacity(MAX_PENDING_CMD_BUFS),
+                frame_seq: 0,
+                completed_frame_seq: 0,
+                atlas_wait_stalls: 0,
                 offscreen_texture: None,
                 device_name,
                 last_draw_calls: 0,
@@ -1443,12 +2083,17 @@ fragment float4 text_frag(
             self.last_gpu_ms
         }
 
-        /// Returns current GPU atlas residency, reset counts, draw call count, and GPU duration.
+        /// Returns current GPU atlas residency, eviction/reset counts, buffer allocations, and GPU duration.
         #[must_use]
         pub fn stats(&self) -> MetalRendererStats {
             MetalRendererStats {
-                text_atlas_entries: self.text_atlas.entry_count,
-                text_atlas_resets: self.text_atlas.resets,
+                text_atlas_entries: self.text_atlas.mono.entry_count,
+                text_atlas_resets: self.text_atlas.mono.resets,
+                color_text_atlas_entries: self.text_atlas.color.entry_count,
+                text_atlas_evictions: self.text_atlas.mono.evictions,
+                color_text_atlas_evictions: self.text_atlas.color.evictions,
+                atlas_wait_stalls: self.atlas_wait_stalls,
+                frame_buffer_allocations: self.frame_buffers.allocations,
                 sprite_atlas_entries: self.sprite_cache.content_cache.len(),
                 sprite_atlas_resets: self.sprite_cache.resets,
                 dedicated_sprite_entries: self.sprite_cache.dedicated.len(),
@@ -1457,9 +2102,10 @@ fragment float4 text_frag(
             }
         }
 
-        /// Drains any completed in-flight command buffers to update [`Self::last_gpu_ms`] without blocking.
+        /// Drains any completed in-flight command buffers to update [`Self::last_gpu_ms`] and
+        /// reclaim retired atlas textures without blocking.
         fn poll_completed_gpu_timings(&mut self) {
-            while let Some(front) = self.pending_cmd_bufs.front() {
+            while let Some((_, front)) = self.pending_cmd_bufs.front() {
                 // SAFETY: `front` is a retained `id<MTLCommandBuffer>`.
                 let status: usize =
                     unsafe { msg_send!(front.as_non_null(), self.selectors.sel_status => usize) };
@@ -1468,12 +2114,17 @@ fragment float4 text_frag(
                 {
                     break;
                 }
-                if let Some(done) = self.pending_cmd_bufs.pop_front() {
+                if let Some((seq, done)) = self.pending_cmd_bufs.pop_front() {
+                    if seq > self.completed_frame_seq {
+                        self.completed_frame_seq = seq;
+                    }
                     if status == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
                         self.record_cmd_buf_gpu_time(done.as_non_null());
                     }
                 }
             }
+            self.text_atlas.reclaim_retired(self.completed_frame_seq);
+            self.sprite_cache.reclaim_retired(self.completed_frame_seq);
         }
 
         fn record_cmd_buf_gpu_time(&mut self, cmd_buf: NonNull<c_void>) {
@@ -1486,17 +2137,21 @@ fragment float4 text_frag(
             }
         }
 
-        /// Prepares all instanced batches for `scene`. Retries once cleanly if a glyph or sprite
-        /// atlas resets mid-frame so every batch references valid live atlas tiles.
+        /// Prepares all instanced batches for `scene` with zero blocking `waitUntilCompleted`
+        /// stalls. Retries once cleanly if an atlas rotates its texture generation mid-frame.
         fn prepare_scene(
             &mut self,
             scene: &RenderScene,
             phys_w: u32,
             phys_h: u32,
         ) -> Result<(), RenderError> {
+            self.frame_seq = self.frame_seq.saturating_add(1);
+            let current_frame = self.frame_seq;
+            let completed_frame = self.completed_frame_seq;
+
             for attempt in 0..2 {
                 self.prepared.clear();
-                let mut atlas_reset = false;
+                let mut atlas_rotated = false;
                 let scale = scene.scale;
 
                 let mut active_layers = [false; 256];
@@ -1550,45 +2205,21 @@ fragment float4 text_frag(
                     }
 
                     // 3. Sprites (batch consecutive atlas sprites; dedicated oversized sprites break batch cleanly)
-                    let pending_bufs = &mut self.pending_cmd_bufs;
-                    let last_gpu_ms = &mut self.last_gpu_ms;
-                    let sel_wait = self.selectors.sel_wait;
-                    let sel_status = self.selectors.sel_status;
-                    let sel_gpu_start = self.selectors.sel_gpu_start;
-                    let sel_gpu_end = self.selectors.sel_gpu_end;
-                    let mut drain_in_flight = || {
-                        while let Some(cmd) = pending_bufs.pop_front() {
-                            // SAFETY: Waits for prior GPU reads before overwriting atlas `(0, 0)` on reset.
-                            unsafe { msg_send!(cmd.as_non_null(), sel_wait => ()) };
-                            let st: usize =
-                                unsafe { msg_send!(cmd.as_non_null(), sel_status => usize) };
-                            if st == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
-                                let s: f64 =
-                                    unsafe { msg_send!(cmd.as_non_null(), sel_gpu_start => f64) };
-                                let e: f64 =
-                                    unsafe { msg_send!(cmd.as_non_null(), sel_gpu_end => f64) };
-                                let delta = e - s;
-                                if s > 0.0 && delta.is_finite() && delta > 0.0 {
-                                    *last_gpu_ms = Some((delta * 1000.0) as f32);
-                                }
-                            }
-                        }
-                    };
-
                     let mut atlas_batch_start: Option<usize> = None;
                     for sprite in scene.sprites.iter().filter(|s| s.z_layer == z) {
                         let Some(dst_rect) = compute_sprite_dst_rect(sprite, scale, phys_w, phys_h)
                         else {
                             continue;
                         };
-                        let (resolved, reset) = self.sprite_cache.resolve_or_upload(
+                        let (resolved, rotated) = self.sprite_cache.resolve_or_upload(
                             self.device.as_non_null(),
                             self.selectors.sel_replace_region,
                             sprite,
-                            &mut drain_in_flight,
+                            current_frame,
+                            completed_frame,
                         )?;
-                        if reset {
-                            atlas_reset = true;
+                        if rotated {
+                            atlas_rotated = true;
                         }
                         match resolved {
                             ResolvedSprite::Atlas(tile) => {
@@ -1632,15 +2263,14 @@ fragment float4 text_frag(
                         }
                     }
 
-                    // 4. Texts
-                    let text_base = self.prepared.texts.len();
+                    // 4. Texts (monochrome R8Unorm + color BGRA8Unorm + styled underlines/undercurls)
                     for item in scene.texts.iter().filter(|t| t.z_layer == z) {
                         let Some((style, text_box)) =
                             validate_text_item(item, scale, phys_w, phys_h)
                         else {
                             continue;
                         };
-                        if let TextAlign::CellGrid(grid_style) = item.align {
+                        if let Some(grid_style) = item.cell_grid_style() {
                             let cell_advance_px = f64::from(grid_style.cell_advance()) * scale;
                             if !cell_advance_px.is_finite() || cell_advance_px <= 0.0 {
                                 continue;
@@ -1665,27 +2295,33 @@ fragment float4 text_frag(
                                 as f64;
                             let mut total_cols = 0usize;
 
-                            for cluster in iter_cell_grid_clusters(&item.text) {
-                                total_cols =
-                                    cluster.col.saturating_add(usize::from(cluster.width));
-                                if cluster.grapheme == " " {
-                                    continue;
+                            let atlas_ctx = FrameAtlasContext {
+                                current_frame,
+                                completed_frame,
+                                device: self.device.as_non_null(),
+                                sel_replace_region: self.selectors.sel_replace_region,
+                            };
+                            let mut emit_cluster = |atlas: &mut TextGlyphAtlas,
+                                                    prepared: &mut PreparedFrame,
+                                                    col: usize,
+                                                    width: u16,
+                                                    grapheme: &str|
+                             -> Result<(), RenderError> {
+                                total_cols = total_cols.max(col.saturating_add(usize::from(width)));
+                                if grapheme.is_empty() || grapheme == " " {
+                                    return Ok(());
                                 }
-                                let cell_x = text_box.rx + (cluster.col as f64) * cell_advance_px;
-                                let span_w = f64::from(cluster.width) * cell_advance_px;
+                                let cell_x = text_box.rx + (col as f64) * cell_advance_px;
+                                let span_w = f64::from(width) * cell_advance_px;
                                 if cell_x + span_w + text_box.phys_font_size < clip_x0_f
                                     || cell_x - text_box.phys_font_size > clip_x1_f
                                 {
-                                    continue;
+                                    return Ok(());
                                 }
-                                let (tile, reset) = self.text_atlas.get_or_upload(
-                                    style,
-                                    cluster.grapheme,
-                                    self.selectors.sel_replace_region,
-                                    &mut drain_in_flight,
-                                )?;
-                                if reset {
-                                    atlas_reset = true;
+                                let (tile, rotated) =
+                                    atlas.get_or_upload(style, grapheme, atlas_ctx)?;
+                                if rotated {
+                                    atlas_rotated = true;
                                 }
                                 if let Some(inst) = build_cell_glyph_instance(
                                     &tile,
@@ -1694,36 +2330,74 @@ fragment float4 text_frag(
                                     text_box,
                                     fg_f32,
                                 ) {
-                                    self.prepared.texts.push(inst);
+                                    if tile.is_color {
+                                        prepared.push_color_text(inst);
+                                    } else {
+                                        prepared.push_mono_text(inst);
+                                    }
+                                }
+                                Ok(())
+                            };
+
+                            if let Some(spans) = item.iter_cell_grid_spans() {
+                                for (span, grapheme) in spans {
+                                    emit_cluster(
+                                        &mut self.text_atlas,
+                                        &mut self.prepared,
+                                        usize::from(span.col),
+                                        span.width,
+                                        grapheme,
+                                    )?;
+                                }
+                            } else {
+                                for cluster in iter_cell_grid_clusters(&item.text) {
+                                    emit_cluster(
+                                        &mut self.text_atlas,
+                                        &mut self.prepared,
+                                        cluster.col,
+                                        cluster.width,
+                                        cluster.grapheme,
+                                    )?;
                                 }
                             }
 
-                            let (underline_rect, strike_rect) =
-                                compute_cell_decoration_rects(CellDecorationParams {
-                                    rx: text_box.rx,
-                                    ry: text_box.ry,
-                                    rw: text_box.rw,
-                                    rh: text_box.rh,
-                                    phys_w: text_box.phys_w,
-                                    phys_h: text_box.phys_h,
-                                    scale,
-                                    ascent,
-                                    descent,
-                                    total_cols,
-                                    cell_advance_px,
-                                    style: grid_style,
-                                });
-                            for stroke in [underline_rect, strike_rect].into_iter().flatten() {
+                            let deco = compute_cell_decorations(CellDecorationParams {
+                                rx: text_box.rx,
+                                ry: text_box.ry,
+                                rw: text_box.rw,
+                                rh: text_box.rh,
+                                phys_w: text_box.phys_w,
+                                phys_h: text_box.phys_h,
+                                scale,
+                                ascent,
+                                descent,
+                                total_cols,
+                                cell_advance_px,
+                                style: grid_style,
+                            });
+                            let ul_color = grid_style.effective_underline_color(fg);
+                            if ul_color.a > 0 {
+                                let ul_f32 = ul_color.to_f32_array();
+                                for stroke in deco.underline_rects {
+                                    self.prepared.push_mono_text(
+                                        build_solid_text_stroke_instance(stroke, ul_f32),
+                                    );
+                                }
+                                if let Some(wave) = deco.undercurl {
+                                    self.prepared
+                                        .push_undercurl(build_undercurl_instance(wave, ul_f32));
+                                }
+                            }
+                            if let Some(strike) = deco.strikethrough {
                                 self.prepared
-                                    .texts
-                                    .push(build_solid_text_stroke_instance(stroke, fg_f32));
+                                    .push_mono_text(build_solid_text_stroke_instance(strike, fg_f32));
                             }
                             continue;
                         }
 
                         // Non-CellGrid monospace UI text (Left/Center/Right): route per-grapheme
-                        // through the shared R8Unorm glyph cache so live counters (FPS/CPU/RAM/timers)
-                        // reuse cached glyph tiles instead of churning CoreText and resetting the atlas.
+                        // through the shared R8Unorm/BGRA8Unorm glyph cache so live counters
+                        // reuse cached glyph tiles and color emoji render in full RGB.
                         let fg_f32 = item.color.to_f32_array();
                         let (ascent, descent) = self.text_atlas.font_metrics(style)?;
                         let line_h = ascent + descent;
@@ -1741,15 +2415,18 @@ fragment float4 text_frag(
 
                         self.prepared.ui_glyph_scratch.clear();
                         let mut total_width = 0.0f64;
+                        let atlas_ctx = FrameAtlasContext {
+                            current_frame,
+                            completed_frame,
+                            device: self.device.as_non_null(),
+                            sel_replace_region: self.selectors.sel_replace_region,
+                        };
                         for cluster in iter_cell_grid_clusters(&item.text) {
-                            let (tile, reset) = self.text_atlas.get_or_upload(
-                                style,
-                                cluster.grapheme,
-                                self.selectors.sel_replace_region,
-                                &mut drain_in_flight,
-                            )?;
-                            if reset {
-                                atlas_reset = true;
+                            let (tile, rotated) =
+                                self.text_atlas
+                                    .get_or_upload(style, cluster.grapheme, atlas_ctx)?;
+                            if rotated {
+                                atlas_rotated = true;
                             }
                             total_width += tile.line_width;
                             self.prepared.ui_glyph_scratch.push(tile);
@@ -1765,35 +2442,33 @@ fragment float4 text_frag(
                             TextAlign::Center => text_box.rx + (text_box.rw - total_width) * 0.5,
                             TextAlign::Right => text_box.rx + text_box.rw - total_width,
                         };
-                        for tile in &self.prepared.ui_glyph_scratch {
+                        for tile_idx in 0..self.prepared.ui_glyph_scratch.len() {
+                            let tile = self.prepared.ui_glyph_scratch[tile_idx];
                             if tile.width > 0
                                 && tile.height > 0
                                 && pen_x + tile.line_width + text_box.phys_font_size >= clip_x0_f
                                 && pen_x - text_box.phys_font_size <= clip_x1_f
                             {
                                 if let Some(inst) = build_cell_glyph_instance(
-                                    tile,
+                                    &tile,
                                     pen_x,
                                     y_top_baseline,
                                     text_box,
                                     fg_f32,
                                 ) {
-                                    self.prepared.texts.push(inst);
+                                    if tile.is_color {
+                                        self.prepared.push_color_text(inst);
+                                    } else {
+                                        self.prepared.push_mono_text(inst);
+                                    }
                                 }
                             }
                             pen_x += tile.line_width;
                         }
                     }
-                    let text_count = self.prepared.texts.len() - text_base;
-                    if text_count > 0 {
-                        self.prepared.batches.push(DrawBatch::Texts {
-                            base: text_base,
-                            count: text_count,
-                        });
-                    }
                 }
 
-                if !atlas_reset || attempt == 1 {
+                if !atlas_rotated || attempt == 1 {
                     break;
                 }
             }
@@ -1804,30 +2479,21 @@ fragment float4 text_frag(
         }
 
         fn encode_pass_into_texture(
-            &self,
+            &mut self,
             cmd_buf: NonNull<c_void>,
             target_texture: NonNull<c_void>,
             phys_w: u32,
             phys_h: u32,
             clear_color: ColorRgba,
-        ) -> Result<OwnedObjc, RenderError> {
+        ) -> Result<usize, RenderError> {
+            let (slot_idx, buf_ptr) = self.frame_buffers.upload_staging(
+                self.device.as_non_null(),
+                self.selectors.sel_new_buf_len,
+                self.selectors.sel_buf_contents,
+                self.selectors.sel_status,
+                &self.prepared.staging,
+            )?;
             let sel = &self.selectors;
-            let byte_len = self.prepared.staging.len();
-            // SAFETY: Allocates one shared-memory `MTLBuffer` containing all per-frame uniforms & instances.
-            let frame_buf_ptr = unsafe {
-                msg_send!(
-                    self.device.as_non_null(),
-                    sel.sel_new_buf,
-                    (self.prepared.staging.as_ptr().cast::<c_void>(), *const c_void),
-                    (byte_len, usize),
-                    (MTL_RESOURCE_STORAGE_MODE_SHARED, usize)
-                    => Option<NonNull<c_void>>
-                )
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("MTLDevice newBufferWithBytes failed".into())
-            })?;
-            let frame_buf = OwnedObjc::from_owned(frame_buf_ptr);
 
             // SAFETY: Creates autoreleased render pass descriptor and color attachment 0.
             let pass_desc = unsafe {
@@ -1884,7 +2550,6 @@ fragment float4 text_frag(
             };
 
             let enc = encoder.as_non_null();
-            let buf_ptr = frame_buf.as_non_null();
             // SAFETY: Valid encoder, pipeline states, textures, sampler, and 256-byte-aligned buffer offsets.
             unsafe {
                 msg_send!(enc, sel.sel_set_viewport, (viewport, MtlViewport) => ());
@@ -1957,7 +2622,36 @@ fragment float4 text_frag(
                         DrawBatch::Texts { base, count } => {
                             msg_send!(enc, sel.sel_set_pso, (self.text_pso.as_non_null(), NonNull<c_void>) => ());
                             msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.text_offset, usize), (1usize, usize) => ());
-                            msg_send!(enc, sel.sel_set_ftex, (self.text_atlas.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                            msg_send!(enc, sel.sel_set_ftex, (self.text_atlas.mono.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                        DrawBatch::ColorTexts { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.color_text_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.color_text_offset, usize), (1usize, usize) => ());
+                            msg_send!(enc, sel.sel_set_ftex, (self.text_atlas.color.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                            msg_send!(
+                                enc,
+                                sel.sel_draw_instanced,
+                                (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
+                                (0usize, usize),
+                                (6usize, usize),
+                                (count, usize),
+                                (base, usize)
+                                => ()
+                            );
+                        }
+                        DrawBatch::Undercurls { base, count } => {
+                            msg_send!(enc, sel.sel_set_pso, (self.undercurl_pso.as_non_null(), NonNull<c_void>) => ());
+                            msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.undercurl_offset, usize), (1usize, usize) => ());
                             msg_send!(
                                 enc,
                                 sel.sel_draw_instanced,
@@ -1974,14 +2668,14 @@ fragment float4 text_frag(
             }
 
             encoder.finish();
-            Ok(frame_buf)
+            Ok(slot_idx)
         }
 
         /// Encodes and presents `scene` directly onto a live `CAMetalLayer` without blocking on
-        /// GPU completion (`nextDrawable` -> encode -> `presentDrawable:` -> `commit`).
+        /// GPU completion (`prepare_scene` -> `nextDrawable` -> encode -> `presentDrawable:` -> `commit`).
         ///
-        /// Returns `Ok(true)` if a drawable was presented, or `Ok(false)` if `nextDrawable`
-        /// returned `nil` (e.g., transient drawable exhaustion or minimized window).
+        /// Acquiring `nextDrawable` strictly AFTER `prepare_scene` avoids holding a scarce
+        /// CoreAnimation swapchain drawable across CPU CoreText glyph rasterization.
         pub fn present_to_metal_layer(
             &mut self,
             metal_layer: NonNull<c_void>,
@@ -1991,6 +2685,7 @@ fragment float4 text_frag(
             let _pool = AutoreleasePool::push();
 
             self.poll_completed_gpu_timings();
+            self.prepare_scene(scene, phys_w, phys_h)?;
 
             // SAFETY: `metal_layer` is a valid `CAMetalLayer*`; `nextDrawable` is autoreleased inside `_pool`.
             let Some(drawable) = (unsafe {
@@ -2006,8 +2701,6 @@ fragment float4 text_frag(
                 RenderError::CommandExecution("CAMetalDrawable texture returned nil".into())
             })?;
 
-            self.prepare_scene(scene, phys_w, phys_h)?;
-
             // SAFETY: Creates an autoreleased `MTLCommandBuffer` on the owned queue.
             let cmd_buf = unsafe {
                 msg_send!(
@@ -2019,20 +2712,22 @@ fragment float4 text_frag(
                 RenderError::CommandExecution("MTLCommandQueue commandBuffer returned nil".into())
             })?;
 
-            let _frame_buf = self.encode_pass_into_texture(
+            let slot_idx = self.encode_pass_into_texture(
                 cmd_buf,
                 target_texture,
                 phys_w,
                 phys_h,
                 scene.clear_color,
             )?;
+            self.frame_buffers.mark_in_flight(slot_idx, cmd_buf);
 
             // Retain command buffer in bounded ring to read hardware GPUStartTime/GPUEndTime once completed.
             if self.pending_cmd_bufs.len() >= MAX_PENDING_CMD_BUFS {
                 let _ = self.pending_cmd_bufs.pop_front();
             }
             if let Some(retained_cmd) = OwnedObjc::retain(cmd_buf) {
-                self.pending_cmd_bufs.push_back(retained_cmd);
+                self.pending_cmd_bufs
+                    .push_back((self.frame_seq, retained_cmd));
             }
 
             // SAFETY: Schedules async presentation and non-blocking GPU submission.
@@ -2129,13 +2824,14 @@ fragment float4 text_frag(
                 RenderError::CommandExecution("MTLCommandQueue commandBuffer returned nil".into())
             })?;
 
-            let _frame_buf = self.encode_pass_into_texture(
+            let slot_idx = self.encode_pass_into_texture(
                 cmd_buf,
                 target_texture,
                 phys_w,
                 phys_h,
                 scene.clear_color,
             )?;
+            self.frame_buffers.mark_in_flight(slot_idx, cmd_buf);
 
             // SAFETY: Commits command buffer to the Metal queue.
             unsafe {
@@ -2163,6 +2859,11 @@ fragment float4 text_frag(
                     describe_nserror(err)
                 )));
             }
+            if self.frame_seq > self.completed_frame_seq {
+                self.completed_frame_seq = self.frame_seq;
+            }
+            self.text_atlas.reclaim_retired(self.completed_frame_seq);
+            self.sprite_cache.reclaim_retired(self.completed_frame_seq);
             self.record_cmd_buf_gpu_time(cmd_buf);
 
             Ok(OffscreenGpuTimings {
@@ -2789,7 +3490,7 @@ fragment float4 text_frag(
         {
             return None;
         }
-        let italic = matches!(item.align, TextAlign::CellGrid(s) if s.italic);
+        let italic = item.cell_grid_style().is_some_and(|s| s.italic);
         let style = TextMaskStyleKey {
             phys_size_tenths: (phys_font_size * 10.0).round().max(10.0) as u32,
             bold: item.bold,
@@ -2835,7 +3536,7 @@ fragment float4 text_frag(
             return None;
         }
 
-        let inv = 1.0 / (ATLAS_DIM as f32);
+        let inv = 1.0 / (tile.atlas_dim.max(1) as f32);
         let sx0 = (x_start - dst_origin_x) as f32;
         let sy0 = (y_start - dst_origin_y) as f32;
         let sx1 = (x_end - dst_origin_x) as f32;
@@ -2863,6 +3564,21 @@ fragment float4 text_frag(
                 stroke.y1 as f32,
             ],
             uv_rect: [center_uv, center_uv, center_uv, center_uv],
+            color,
+        }
+    }
+
+    fn build_undercurl_instance(wave: UndercurlGeometry, color: [f32; 4]) -> UndercurlInstance {
+        let k = std::f32::consts::TAU / wave.wavelength.max(1.0);
+        UndercurlInstance {
+            dst_rect: [
+                wave.x0 as f32,
+                wave.y0 as f32,
+                wave.x1 as f32,
+                wave.y1 as f32,
+            ],
+            wave: [wave.origin_x, wave.center_y, k, wave.amplitude],
+            params: [wave.half_thickness, 0.0, 0.0, 0.0],
             color,
         }
     }
@@ -2940,6 +3656,11 @@ mod macos_gpu {
             MetalRendererStats {
                 text_atlas_entries: 0,
                 text_atlas_resets: 0,
+                color_text_atlas_entries: 0,
+                text_atlas_evictions: 0,
+                color_text_atlas_evictions: 0,
+                atlas_wait_stalls: 0,
+                frame_buffer_allocations: 0,
                 sprite_atlas_entries: 0,
                 sprite_atlas_resets: 0,
                 dedicated_sprite_entries: 0,
@@ -2985,7 +3706,7 @@ pub use macos_gpu::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::macos_gpu::{
-        FrameUniforms, GlowInstance, QuadInstance, SpriteInstance, TextInstance,
+        FrameUniforms, GlowInstance, QuadInstance, SpriteInstance, TextInstance, UndercurlInstance,
     };
 
     #[test]
@@ -3000,5 +3721,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<SpriteInstance>(), 16);
         assert_eq!(std::mem::size_of::<TextInstance>(), 48);
         assert_eq!(std::mem::align_of::<TextInstance>(), 16);
+        assert_eq!(std::mem::size_of::<UndercurlInstance>(), 64);
+        assert_eq!(std::mem::align_of::<UndercurlInstance>(), 16);
     }
 }

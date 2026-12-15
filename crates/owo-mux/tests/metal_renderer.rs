@@ -544,8 +544,12 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
 
     let stats = gpu.stats();
     assert!(
-        stats.text_atlas_resets > 0,
-        "expected bounded text atlas to reset cleanly after >2048 unique (style, grapheme) tiles"
+        stats.text_atlas_evictions > 0,
+        "expected bounded text atlas to evict cleanly after >2048 unique (style, grapheme) tiles"
+    );
+    assert_eq!(
+        stats.atlas_wait_stalls, 0,
+        "non-blocking LRU/generation eviction must trigger zero waitUntilCompleted GPU stalls"
     );
     assert!(
         stats.text_atlas_entries <= 2048,
@@ -888,6 +892,121 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
         .arg("--verify-parity")
         .output()?;
     assert!(!bad_parity.status.success());
+
+    Ok(())
+}
+
+#[test]
+fn metal_renderer_zero_stalls_over_2500_unicode_cjk_emoji_and_ring_buffers() -> TestResult {
+    use owo_mux::render_target::{CellGridStyle, UnderlineStyle};
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let bg = ColorRgba::rgb(12, 14, 20);
+    let fg = ColorRgba::rgb(236, 240, 248);
+    let style = CellGridStyle::new(8.06);
+
+    // 1. Stream >2,500 distinct Unicode/CJK/emoji glyphs (2,560 CJK + 80 color emoji = 2,640)
+    // across 33 frames without triggering a single blocking waitUntilCompleted atlas stall.
+    let mut cjk_cp: u32 = 0x4E00;
+    let emoji_pool: Vec<char> = (0x1F300u32..0x1F350u32)
+        .filter_map(char::from_u32)
+        .collect();
+    for frame_idx in 0..33usize {
+        let mut scene = RenderScene::new(1400, 96, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut cjk_line = String::with_capacity(80 * 3);
+        for _ in 0..80 {
+            if let Some(ch) = char::from_u32(cjk_cp) {
+                cjk_line.push(ch);
+            }
+            cjk_cp += 1;
+        }
+        scene.push_text(SceneText::cell_grid(
+            format!("cjk_{frame_idx}"),
+            Rect::new(8.0, 8.0, 1380.0, 22.0),
+            cjk_line,
+            13.0,
+            false,
+            fg,
+            style,
+        ));
+        let mut emoji_line = String::new();
+        for k in 0..8usize {
+            let e = emoji_pool[(frame_idx * 3 + k) % emoji_pool.len()];
+            emoji_line.push(e);
+            emoji_line.push(' ');
+        }
+        scene.push_text(SceneText::cell_grid(
+            format!("emoji_{frame_idx}"),
+            Rect::new(8.0, 40.0, 1380.0, 22.0),
+            emoji_line,
+            13.0,
+            false,
+            fg,
+            style,
+        ));
+        let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
+    }
+
+    let stress_stats = gpu.stats();
+    assert_eq!(
+        stress_stats.atlas_wait_stalls, 0,
+        "2,640 distinct CJK + emoji glyphs must trigger zero waitUntilCompleted atlas stalls"
+    );
+    assert!(
+        stress_stats.text_atlas_evictions > 0,
+        "expected non-blocking LRU/generation eviction once >2,048 distinct glyphs were cached"
+    );
+    assert!(
+        stress_stats.text_atlas_entries <= 2048,
+        "monochrome text atlas entries {} exceeded bound 2048",
+        stress_stats.text_atlas_entries
+    );
+    assert!(
+        stress_stats.color_text_atlas_entries > 0 && stress_stats.color_text_atlas_entries <= 512,
+        "color emoji atlas entries {} out of expected bounded range (1..=512)",
+        stress_stats.color_text_atlas_entries
+    );
+
+    // 2. Triple-buffered ring MTLBuffers: 60 steady-state frames must perform zero new buffer allocs.
+    let steady_scene = build_boring_2880x1800_scene(3_000)?;
+    for _ in 0..4 {
+        let _ = gpu.render_to_offscreen_texture_no_readback(&steady_scene)?;
+    }
+    let allocs_before = gpu.stats().frame_buffer_allocations;
+    for _ in 0..60 {
+        let _ = gpu.render_to_offscreen_texture_no_readback(&steady_scene)?;
+    }
+    let allocs_after = gpu.stats().frame_buffer_allocations;
+    assert_eq!(
+        allocs_before, allocs_after,
+        "steady-state 60 frames must reuse triple-buffered ring MTLBuffers with 0 new allocations (before={allocs_before}, after={allocs_after})"
+    );
+    assert!(
+        allocs_after <= 6,
+        "ring buffer allocations should stay tiny across warmup + growth, got {allocs_after}"
+    );
+
+    // 3. Final mixed verification scene after heavy eviction: ASCII + CJK + Emoji + Curly underline.
+    let mut final_scene = RenderScene::new(420, 80, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    final_scene.push_text(SceneText::cell_grid(
+        "post_stress",
+        Rect::new(12.0, 16.0, 396.0, 22.0),
+        "OK 中文 🔥 🚀 🦀",
+        13.0,
+        false,
+        fg,
+        style
+            .with_underline_style(UnderlineStyle::Curly)
+            .with_underline_color(Some(ColorRgba::rgb(255, 80, 80))),
+    ));
+    let (gpu_frame, _) = gpu.render_to_offscreen_texture(&final_scene)?;
+    let cpu_frame = cpu.render_frame(&final_scene)?;
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 3.0,
+        "post-eviction mixed CJK/emoji/undercurl GPU vs CPU parity drifted: MAD={mad:.3}"
+    );
 
     Ok(())
 }
