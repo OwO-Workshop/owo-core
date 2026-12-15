@@ -521,6 +521,14 @@ fn set_cloexec(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
     Ok(())
 }
 
+/// Cuts a `getsockname` path at its first NUL: macOS `launchd` sockets report the whole
+/// zero-padded `sun_path`, which `lstat` rejects.
+fn launchd_bound_path(bound_path: &Path) -> &Path {
+    let bytes = bound_path.as_os_str().as_bytes();
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
 /// Verifies that `listener` is a listening `AF_UNIX`/`SOCK_STREAM` socket bound to the same
 /// `(dev, ino)` socket file as `path`, and not an already-connected stream.
 fn validate_listening_unix_fd(listener: &UnixListener, path: &Path) -> Result<(), CtlError> {
@@ -575,6 +583,7 @@ fn validate_listening_unix_fd(listener: &UnixListener, path: &Path) -> Result<()
         });
     };
 
+    let bound_path = launchd_bound_path(bound_path);
     let bound_meta = fs::symlink_metadata(bound_path).map_err(|err| {
         CtlError::io(
             format!("lstat launchd bound socket {}", bound_path.display()),
@@ -913,6 +922,16 @@ pub(crate) mod tests {
     use std::thread;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn launchd_bound_path_trims_trailing_nul_padding() {
+        let padded = Path::new(std::ffi::OsStr::from_bytes(b"/a/owod.sock\0\0\0"));
+        assert_eq!(launchd_bound_path(padded), Path::new("/a/owod.sock"));
+        assert_eq!(
+            launchd_bound_path(Path::new("/a/owod.sock")),
+            Path::new("/a/owod.sock")
+        );
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
