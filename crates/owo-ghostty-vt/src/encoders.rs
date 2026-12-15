@@ -239,7 +239,8 @@ impl KeyEncoder {
 
         let mut event: sys::GhosttyKeyEvent = ptr::null_mut();
         // SAFETY: Passing NULL allocator uses Ghostty's default allocator; out-pointer is valid.
-        if let Err(err) = check_result(unsafe { sys::ghostty_key_event_new(ptr::null(), &mut event) })
+        if let Err(err) =
+            check_result(unsafe { sys::ghostty_key_event_new(ptr::null(), &mut event) })
         {
             // SAFETY: `encoder` was allocated by `ghostty_key_encoder_new`.
             unsafe { sys::ghostty_key_encoder_free(encoder) };
@@ -267,7 +268,10 @@ impl KeyEncoder {
     }
 
     pub fn set_modify_other_keys_state_2(&mut self, enabled: bool) -> Result<(), VtError> {
-        self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2, &enabled)
+        self.set_opt(
+            sys::GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2,
+            &enabled,
+        )
     }
 
     pub fn set_alt_esc_prefix(&mut self, enabled: bool) -> Result<(), VtError> {
@@ -304,7 +308,10 @@ impl KeyEncoder {
                 self.event,
                 input.action.to_raw(),
             ))?;
-            check_result(sys::ghostty_key_event_set_key(self.event, input.key as c_int))?;
+            check_result(sys::ghostty_key_event_set_key(
+                self.event,
+                input.key as c_int,
+            ))?;
             check_result(sys::ghostty_key_event_set_mods(self.event, input.mods.0))?;
             check_result(sys::ghostty_key_event_set_consumed_mods(
                 self.event,
@@ -528,7 +535,11 @@ impl MouseEncoder {
         self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &enabled)
     }
 
-    fn set_opt<T>(&mut self, opt: sys::GhosttyMouseEncoderOption, value: &T) -> Result<(), VtError> {
+    fn set_opt<T>(
+        &mut self,
+        opt: sys::GhosttyMouseEncoderOption,
+        value: &T,
+    ) -> Result<(), VtError> {
         // SAFETY: Caller matches `T` to `opt` per `<ghostty/vt/mouse/encoder.h>`.
         check_result(unsafe {
             sys::ghostty_mouse_encoder_set(self.encoder, opt, ptr::from_ref(value).cast::<c_void>())
@@ -654,7 +665,10 @@ pub struct SizeReportSize {
 }
 
 /// Encodes an XTWINOPS or DEC `?2048h` size report sequence.
-pub fn encode_size_report(style: SizeReportStyle, size: SizeReportSize) -> Result<Vec<u8>, VtError> {
+pub fn encode_size_report(
+    style: SizeReportStyle,
+    size: SizeReportSize,
+) -> Result<Vec<u8>, VtError> {
     let raw = sys::GhosttySizeReportSize {
         rows: size.rows,
         columns: size.columns,

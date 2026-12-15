@@ -414,21 +414,67 @@ impl GhosttyTerminal {
         let unknown_max = MAX_OSC_PAYLOAD_BYTES;
 
         let callbacks: [(sys::GhosttyTerminalOption, *const c_void); 15] = [
-            (sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY, (cb_write_pty as sys::GhosttyTerminalWritePtyFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_BELL, (cb_bell as sys::GhosttyTerminalBellFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (cb_title_changed as sys::GhosttyTerminalTitleChangedFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (cb_pwd_changed as sys::GhosttyTerminalPwdChangedFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_SIZE, (cb_size as sys::GhosttyTerminalSizeFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, (cb_unknown_sequence as sys::GhosttyTerminalUnknownSequenceFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (cb_clipboard_write as sys::GhosttyTerminalClipboardWriteFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, (cb_clipboard_read as sys::GhosttyTerminalClipboardReadFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION, (cb_desktop_notification as sys::GhosttyTerminalDesktopNotificationFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, (cb_progress_report as sys::GhosttyTerminalProgressReportFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (cb_program_status as sys::GhosttyTerminalProgramStatusFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (cb_semantic_prompt as sys::GhosttyTerminalSemanticPromptFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (cb_render_hold as sys::GhosttyTerminalRenderHoldFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_RESET, (cb_reset as sys::GhosttyTerminalResetFn) as *const c_void),
-            (sys::GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW, (cb_resize_window as sys::GhosttyTerminalResizeWindowFn) as *const c_void),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                (cb_write_pty as sys::GhosttyTerminalWritePtyFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_BELL,
+                (cb_bell as sys::GhosttyTerminalBellFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                (cb_title_changed as sys::GhosttyTerminalTitleChangedFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
+                (cb_pwd_changed as sys::GhosttyTerminalPwdChangedFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_SIZE,
+                (cb_size as sys::GhosttyTerminalSizeFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE,
+                (cb_unknown_sequence as sys::GhosttyTerminalUnknownSequenceFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                (cb_clipboard_write as sys::GhosttyTerminalClipboardWriteFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+                (cb_clipboard_read as sys::GhosttyTerminalClipboardReadFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                (cb_desktop_notification as sys::GhosttyTerminalDesktopNotificationFn)
+                    as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                (cb_progress_report as sys::GhosttyTerminalProgressReportFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                (cb_program_status as sys::GhosttyTerminalProgramStatusFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                (cb_semantic_prompt as sys::GhosttyTerminalSemanticPromptFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                (cb_render_hold as sys::GhosttyTerminalRenderHoldFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_RESET,
+                (cb_reset as sys::GhosttyTerminalResetFn) as *const c_void,
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW,
+                (cb_resize_window as sys::GhosttyTerminalResizeWindowFn) as *const c_void,
+            ),
         ];
 
         // SAFETY: `userdata_ptr` is a `NonNull<CallbackState>` allocated with `Box::into_raw`
@@ -707,19 +753,37 @@ impl GhosttyTerminal {
             (sys::GHOSTTY_MODE_CURSOR_KEYS, TermModes::APP_CURSOR),
             (sys::GHOSTTY_MODE_KEYPAD_KEYS, TermModes::APP_KEYPAD),
             (sys::GHOSTTY_MODE_CURSOR_VISIBLE, TermModes::SHOW_CURSOR),
-            (sys::GHOSTTY_MODE_BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
+            (
+                sys::GHOSTTY_MODE_BRACKETED_PASTE,
+                TermModes::BRACKETED_PASTE,
+            ),
             (sys::GHOSTTY_MODE_FOCUS_EVENT, TermModes::FOCUS_IN_OUT),
-            (sys::GHOSTTY_MODE_MOUSE_EVENT_NORMAL, TermModes::MOUSE_REPORT_CLICK),
-            (sys::GHOSTTY_MODE_MOUSE_EVENT_X10, TermModes::MOUSE_REPORT_CLICK),
+            (
+                sys::GHOSTTY_MODE_MOUSE_EVENT_NORMAL,
+                TermModes::MOUSE_REPORT_CLICK,
+            ),
+            (
+                sys::GHOSTTY_MODE_MOUSE_EVENT_X10,
+                TermModes::MOUSE_REPORT_CLICK,
+            ),
             (sys::GHOSTTY_MODE_MOUSE_EVENT_BUTTON, TermModes::MOUSE_DRAG),
             (sys::GHOSTTY_MODE_MOUSE_EVENT_ANY, TermModes::MOUSE_MOTION),
             (sys::GHOSTTY_MODE_MOUSE_FORMAT_SGR, TermModes::SGR_MOUSE),
-            (sys::GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, TermModes::ALTERNATE_SCROLL),
+            (
+                sys::GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL,
+                TermModes::ALTERNATE_SCROLL,
+            ),
             (sys::GHOSTTY_MODE_WRAPAROUND, TermModes::LINE_WRAP),
             (sys::GHOSTTY_MODE_ORIGIN, TermModes::ORIGIN),
             (sys::GHOSTTY_MODE_INSERT, TermModes::INSERT),
-            (sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, TermModes::SYNCHRONIZED_OUTPUT),
-            (sys::GHOSTTY_MODE_GRAPHEME_CLUSTER, TermModes::GRAPHEME_CLUSTER),
+            (
+                sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
+                TermModes::SYNCHRONIZED_OUTPUT,
+            ),
+            (
+                sys::GHOSTTY_MODE_GRAPHEME_CLUSTER,
+                TermModes::GRAPHEME_CLUSTER,
+            ),
         ];
         for (raw_mode, flag) in mode_map {
             if self.get_mode(raw_mode) {
@@ -800,9 +864,7 @@ impl GhosttyTerminal {
             return 0;
         }
         let sb = self.scrollbar();
-        sb.total
-            .saturating_sub(sb.len)
-            .saturating_sub(sb.offset) as usize
+        sb.total.saturating_sub(sb.len).saturating_sub(sb.offset) as usize
     }
 
     /// Number of retained scrollback history lines on the primary screen.
@@ -1357,11 +1419,7 @@ impl GhosttyTerminal {
     pub fn clear_active_selection(&mut self) {
         // SAFETY: NULL clears the active selection.
         let _ = unsafe {
-            sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
-                ptr::null(),
-            )
+            sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
         };
         self.bump_generation();
     }
@@ -1369,8 +1427,7 @@ impl GhosttyTerminal {
     /// Returns the active selection as a lifetime-checked [`Selection<'_>`], if any.
     #[must_use]
     pub fn active_selection(&self) -> Option<Selection<'_>> {
-        let raw_sel: sys::GhosttySelection =
-            self.get_val(sys::GHOSTTY_TERMINAL_DATA_SELECTION)?;
+        let raw_sel: sys::GhosttySelection = self.get_val(sys::GHOSTTY_TERMINAL_DATA_SELECTION)?;
         Some(Selection::new(self, raw_sel))
     }
 
@@ -1515,8 +1572,7 @@ impl GhosttyTerminal {
 
     fn refresh_primary_scrollback_stats(&mut self) {
         if !self.in_alt() {
-            if let Some(sb_rows) =
-                self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS)
+            if let Some(sb_rows) = self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS)
             {
                 self.primary_scrollback_len = sb_rows;
             }
@@ -1635,11 +1691,15 @@ impl GhosttyTerminal {
             let resolved_fg = attrs.fg.map(|c| resolve_vt_color(c, &live_pal));
             let resolved_bg = attrs.bg.map(|c| resolve_vt_color(c, &live_pal));
 
-            let (ch, zw_slice) =
-                read_graphemes_with(&mut stack_cps, &mut heap_cps, &mut zw_buf, |ptr, cap, len| {
+            let (ch, zw_slice) = read_graphemes_with(
+                &mut stack_cps,
+                &mut heap_cps,
+                &mut zw_buf,
+                |ptr, cap, len| {
                     // SAFETY: `gref` is valid; `ptr` holds `cap` `u32` elements.
                     unsafe { sys::ghostty_grid_ref_graphemes(&gref, ptr, cap, len) }
-                });
+                },
+            );
 
             let hyperlink_uri = if row_has_hyperlinks {
                 let mut has_link = false;
@@ -1664,12 +1724,7 @@ impl GhosttyTerminal {
                 let mut inside = false;
                 // SAFETY: `sel` and `self.raw` are valid for `&self`.
                 let rc = unsafe {
-                    sys::ghostty_terminal_selection_contains(
-                        self.raw,
-                        sel.raw(),
-                        pt,
-                        &mut inside,
-                    )
+                    sys::ghostty_terminal_selection_contains(self.raw, sel.raw(), pt, &mut inside)
                 };
                 rc == sys::GHOSTTY_SUCCESS && inside
             });
@@ -1858,7 +1913,9 @@ unsafe extern "C" fn cb_pwd_changed(terminal: sys::GhosttyTerminal, userdata: *m
             if let Some((path, host)) = parse_osc7_cwd(raw_str) {
                 state.cwd = Some(path.clone());
                 state.cwd_host = host.clone();
-                state.pending_events.push(VtEvent::CwdChanged { path, host });
+                state
+                    .pending_events
+                    .push(VtEvent::CwdChanged { path, host });
             }
         });
     }
@@ -1935,7 +1992,9 @@ unsafe extern "C" fn cb_clipboard_write(
                 return;
             }
             if req.contents.is_null() || req.contents_len == 0 {
-                state.pending_events.push(VtEvent::ClipboardStore(String::new()));
+                state
+                    .pending_events
+                    .push(VtEvent::ClipboardStore(String::new()));
                 allowed = true;
                 return;
             }
@@ -2135,7 +2194,9 @@ unsafe extern "C" fn cb_render_hold(
     unsafe {
         with_state(userdata, |state| {
             if held {
-                let _ = state.sync_hold_started_ms.get_or_insert(state.current_now_ms);
+                let _ = state
+                    .sync_hold_started_ms
+                    .get_or_insert(state.current_now_ms);
             } else {
                 state.sync_hold_started_ms = None;
             }

@@ -62,10 +62,7 @@ fn main() {
 
     let archive = lib_dir.join("libghostty-vt.a");
     if !archive.is_file() {
-        eprintln!(
-            "Error: missing staged static archive {}",
-            archive.display()
-        );
+        eprintln!("Error: missing staged static archive {}", archive.display());
         eprintln!(
             "Cause: libghostty-vt v{LIBGHOSTTY_VT_VERSION} has not been staged offline (Zone B1 forbids network fetches in build.rs)"
         );

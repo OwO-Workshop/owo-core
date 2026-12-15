@@ -84,7 +84,8 @@ impl DifferentialHarness {
 
     fn feed(&mut self, bytes: &[u8]) -> (Vec<VtEvent>, Vec<AlacEvent>) {
         let mut g_events = Vec::new();
-        self.ghostty.feed_bytes(bytes, FeedMode::Live, &mut g_events);
+        self.ghostty
+            .feed_bytes(bytes, FeedMode::Live, &mut g_events);
         self.alac_proc.advance(&mut self.alac, bytes);
         let a_events = self
             .alac_events
@@ -115,10 +116,9 @@ impl DifferentialHarness {
                 let mut s = String::new();
                 for c in 0..usize::from(self.cols).min(row.len()) {
                     let cell = &row[Column(c)];
-                    if cell
-                        .flags
-                        .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
-                    {
+                    if cell.flags.intersects(
+                        AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER,
+                    ) {
                         continue;
                     }
                     s.push(cell.c);
@@ -156,8 +156,8 @@ impl DifferentialHarness {
 }
 
 #[test]
-fn differential_ansi_vt100_scroll_region_insert_delete_and_reflow()
--> Result<(), Box<dyn std::error::Error>> {
+fn differential_ansi_vt100_scroll_region_insert_delete_and_reflow(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut h = DifferentialHarness::new(20, 6)?;
 
     let sequences: &[(&str, &[u8])] = &[
@@ -166,7 +166,10 @@ fn differential_ansi_vt100_scroll_region_insert_delete_and_reflow()
         ("erase_to_eol", b"\x1b[2;7H\x1b[K"),
         ("insert_delete_chars", b"\x1b[1;1H\x1b[2@XX\x1b[1;5H\x1b[2P"),
         ("sgr_and_tabs", b"\r\n\x1b[1;31mRed\tTab\x1b[0m"),
-        ("decstbm_scroll_region", b"\x1b[2;5r\x1b[5;1HL1\r\nL2\r\nL3\x1b[r"),
+        (
+            "decstbm_scroll_region",
+            b"\x1b[2;5r\x1b[5;1HL1\r\nL2\r\nL3\x1b[r",
+        ),
         ("soft_wrap_line", b"\x1b[6;1H0123456789abcdefghijKLM"),
     ];
 
@@ -201,8 +204,8 @@ fn differential_ansi_vt100_scroll_region_insert_delete_and_reflow()
 }
 
 #[test]
-fn differential_modes_kitty_keyboard_mouse_alt_screen_and_osc52()
--> Result<(), Box<dyn std::error::Error>> {
+fn differential_modes_kitty_keyboard_mouse_alt_screen_and_osc52(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut h = DifferentialHarness::new(40, 10)?;
 
     let mode_seq = concat!(
@@ -219,14 +222,26 @@ fn differential_modes_kitty_keyboard_mouse_alt_screen_and_osc52()
 
     let gm = h.ghostty.modes();
     let am = *h.alac.mode();
-    assert_eq!(gm.contains(TermModes::APP_CURSOR), am.contains(AlacMode::APP_CURSOR));
+    assert_eq!(
+        gm.contains(TermModes::APP_CURSOR),
+        am.contains(AlacMode::APP_CURSOR)
+    );
     assert_eq!(
         gm.contains(TermModes::BRACKETED_PASTE),
         am.contains(AlacMode::BRACKETED_PASTE)
     );
-    assert_eq!(gm.contains(TermModes::FOCUS_IN_OUT), am.contains(AlacMode::FOCUS_IN_OUT));
-    assert_eq!(gm.contains(TermModes::MOUSE_DRAG), am.contains(AlacMode::MOUSE_DRAG));
-    assert_eq!(gm.contains(TermModes::SGR_MOUSE), am.contains(AlacMode::SGR_MOUSE));
+    assert_eq!(
+        gm.contains(TermModes::FOCUS_IN_OUT),
+        am.contains(AlacMode::FOCUS_IN_OUT)
+    );
+    assert_eq!(
+        gm.contains(TermModes::MOUSE_DRAG),
+        am.contains(AlacMode::MOUSE_DRAG)
+    );
+    assert_eq!(
+        gm.contains(TermModes::SGR_MOUSE),
+        am.contains(AlacMode::SGR_MOUSE)
+    );
     assert_eq!(
         gm.contains(TermModes::DISAMBIGUATE_ESC_CODES),
         am.contains(AlacMode::DISAMBIGUATE_ESC_CODES)

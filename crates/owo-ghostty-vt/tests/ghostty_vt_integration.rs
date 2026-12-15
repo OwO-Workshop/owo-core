@@ -134,7 +134,11 @@ fn ansi_vt100_sgr_underlines_colors_cursor_and_alt_screen() -> Result<(), Box<dy
     assert_eq!(row0_cells[2].3.bg, Some(VtColor::Rgb(Rgb::new(1, 2, 3))));
 
     // Hide cursor (?25l), switch to alt screen (?1049h), home cursor + write alt content, switch back (?1049l).
-    term.feed_bytes(b"\x1b[?25l\x1b[?1049h\x1b[HALT", FeedMode::Live, &mut events);
+    term.feed_bytes(
+        b"\x1b[?25l\x1b[?1049h\x1b[HALT",
+        FeedMode::Live,
+        &mut events,
+    );
     assert!(term.modes().contains(TermModes::ALT_SCREEN));
     assert!(!term.modes().contains(TermModes::SHOW_CURSOR));
     assert!(!term.cursor().visible);
@@ -173,8 +177,8 @@ fn ansi_vt100_sgr_underlines_colors_cursor_and_alt_screen() -> Result<(), Box<dy
 }
 
 #[test]
-fn render_state_dirty_row_tracking_and_zero_copy_iterators() -> Result<(), Box<dyn std::error::Error>>
-{
+fn render_state_dirty_row_tracking_and_zero_copy_iterators(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(30, 8)?;
     let mut rs = GhosttyRenderState::new()?;
     let mut events = Vec::new();
@@ -265,11 +269,17 @@ fn mode_2027_grapheme_clusters_zwj_flags_and_cjk() -> Result<(), Box<dyn std::er
     // Col 0..1: family emoji (width 2 + spacer width 0)
     assert_eq!(cells[0].1, 2, "ZWJ family must occupy 2 cells");
     assert_eq!(cells[0].2, family, "full ZWJ cluster must be preserved");
-    assert_eq!(cells[1].1, 0, "tail spacer of wide ZWJ cluster must have width 0");
+    assert_eq!(
+        cells[1].1, 0,
+        "tail spacer of wide ZWJ cluster must have width 0"
+    );
 
     // Col 2..3: US flag (width 2 + spacer width 0)
     assert_eq!(cells[2].1, 2, "regional flag must occupy 2 cells");
-    assert_eq!(cells[2].2, flag, "full regional flag pair must be preserved");
+    assert_eq!(
+        cells[2].2, flag,
+        "full regional flag pair must be preserved"
+    );
     assert_eq!(cells[3].1, 0);
 
     // Col 4: e + combining acute (width 1)
@@ -294,7 +304,12 @@ fn dec_2026_synchronized_output_uses_deterministic_clock() -> Result<(), Box<dyn
     let mut events = Vec::new();
 
     let gen_before = term.generation();
-    term.feed_bytes_at(b"\x1b[?2026hframe_in_progress", FeedMode::Live, 1_000, &mut events);
+    term.feed_bytes_at(
+        b"\x1b[?2026hframe_in_progress",
+        FeedMode::Live,
+        1_000,
+        &mut events,
+    );
     assert!(term.is_synchronized_update_active());
     assert!(term.modes().contains(TermModes::SYNCHRONIZED_OUTPUT));
     assert_eq!(
@@ -324,8 +339,8 @@ fn dec_2026_synchronized_output_uses_deterministic_clock() -> Result<(), Box<dyn
 }
 
 #[test]
-fn replay_mode_suppresses_all_side_effects_while_updating_state()
--> Result<(), Box<dyn std::error::Error>> {
+fn replay_mode_suppresses_all_side_effects_while_updating_state(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(80, 24)?;
     let mut events = Vec::new();
 
@@ -394,9 +409,13 @@ fn replay_mode_suppresses_all_side_effects_while_updating_state()
     assert!(events
         .iter()
         .any(|e| matches!(e, VtEvent::DesktopNotification(n) if n.body == "live_alert")));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, VtEvent::ResizeWindow { cols: 100, rows: 40 })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VtEvent::ResizeWindow {
+            cols: 100,
+            rows: 40
+        }
+    )));
 
     let pty_replies: String = events
         .iter()
@@ -405,7 +424,10 @@ fn replay_mode_suppresses_all_side_effects_while_updating_state()
             _ => None,
         })
         .collect();
-    assert!(pty_replies.contains("\x1b[1;12R"), "missing DSR reply: {pty_replies:?}");
+    assert!(
+        pty_replies.contains("\x1b[1;12R"),
+        "missing DSR reply: {pty_replies:?}"
+    );
     assert!(
         pty_replies.contains("7501;?:states="),
         "missing OSC 7501 capability reply: {pty_replies:?}"
@@ -489,9 +511,7 @@ fn osc_8_133_7501_21337_and_9_4_progress() -> Result<(), Box<dyn std::error::Err
         term.osc_agent_signal(),
         Some(AgentActivitySignal::NeedsAttention)
     );
-    let ps = term
-        .last_program_status()
-        .ok_or("expected ProgramStatus")?;
+    let ps = term.last_program_status().ok_or("expected ProgramStatus")?;
     assert_eq!(ps.state, ProgramStatusState::Blocked);
     assert_eq!(ps.kind, ProgramStatusKind::Permission);
     assert_eq!(ps.app, "claude-code");
@@ -503,10 +523,17 @@ fn osc_8_133_7501_21337_and_9_4_progress() -> Result<(), Box<dyn std::error::Err
     assert!(term.last_program_status().is_none());
 
     // Custom OwO OSC 21337 via UNKNOWN_SEQUENCE callback.
-    term.feed_bytes(b"\x1b]21337;status=working\x07", FeedMode::Live, &mut events);
+    term.feed_bytes(
+        b"\x1b]21337;status=working\x07",
+        FeedMode::Live,
+        &mut events,
+    );
     assert_eq!(term.osc_agent_signal(), Some(AgentActivitySignal::Busy));
     term.feed_bytes(b"\x1b]21337;status=ready\x07", FeedMode::Live, &mut events);
-    assert_eq!(term.osc_agent_signal(), Some(AgentActivitySignal::IdlePrompt));
+    assert_eq!(
+        term.osc_agent_signal(),
+        Some(AgentActivitySignal::IdlePrompt)
+    );
 
     // OSC 9;4 progress bar report.
     term.feed_bytes(b"\x1b]9;4;1;72\x07", FeedMode::Live, &mut events);
@@ -703,7 +730,10 @@ fn reflow_scrollback_navigation_and_4mib_cap() -> Result<(), Box<dyn std::error:
             wrapped_flag = cell.attrs.soft_wrap;
         }
     });
-    assert!(wrapped_flag, "last cell of soft-wrapped row must set soft_wrap");
+    assert!(
+        wrapped_flag,
+        "last cell of soft-wrapped row must set soft_wrap"
+    );
 
     // Resize wider to 20 cols -> soft-wrapped line unwraps cleanly onto row 0.
     term.resize(20, 4)?;
@@ -784,11 +814,7 @@ fn selection_and_search_across_viewport_and_scrollback() -> Result<(), Box<dyn s
     assert!(line_sel.text()?.contains("alpha_needle bravo"));
 
     // Rectangular block selection.
-    let rect_sel = term.select_simple(
-        GridPoint::active(0, 0),
-        GridPoint::active(3, 1),
-        true,
-    )?;
+    let rect_sel = term.select_simple(GridPoint::active(0, 0), GridPoint::active(3, 1), true)?;
     assert!(rect_sel.is_rectangle());
     let rect_text = rect_sel.text()?;
     assert!(rect_text.contains("line"));
@@ -870,8 +896,8 @@ fn test_png_decoder(bytes: &[u8]) -> Option<DecodedPng> {
 }
 
 #[test]
-fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
--> Result<(), Box<dyn std::error::Error>> {
+fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox(
+) -> Result<(), Box<dyn std::error::Error>> {
     // Register PNG decoder once via std::sync::Once; second registration is a safe no-op.
     let first = register_png_decoder(test_png_decoder)?;
     let second = register_png_decoder(test_png_decoder)?;
@@ -913,7 +939,8 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
     // 3. Unicode placeholder virtual placement (U=1, i=3, c=2, r=1) + U+10EEEE cells.
     let cmd_virt = format!("\x1b_Ga=T,U=1,f=32,s=2,v=2,i=3,c=2,r=1;{b64_rgba}\x1b\\");
     // Foreground color encodes image ID 3 (`38;5;3`), placeholder U+10EEEE + diacritic row 0 / col 0..1.
-    let placeholder_row = "\r\n\x1b[38;5;3m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m";
+    let placeholder_row =
+        "\r\n\x1b[38;5;3m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m";
     term.feed_bytes(cmd_virt.as_bytes(), FeedMode::Live, &mut events);
     term.feed_bytes(placeholder_row.as_bytes(), FeedMode::Live, &mut events);
 
@@ -936,9 +963,11 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
 
         let placements = kg.placements()?;
         assert!(
-            placements
-                .iter()
-                .any(|p| p.image_id == 1 && p.placement_id == 7 && p.source_x == 1 && p.source_width == 1 && p.z_index == -1),
+            placements.iter().any(|p| p.image_id == 1
+                && p.placement_id == 7
+                && p.source_x == 1
+                && p.source_width == 1
+                && p.z_index == -1),
             "expected cropped placement for image 1, got: {placements:?}"
         );
     }
@@ -958,9 +987,9 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
         "expected fixed BelowText placement for image 1: {render_imgs:?}"
     );
     assert!(
-        render_imgs.iter().any(|p| p.image_id == 2
-            && p.layer == ImageLayer::AboveText
-            && p.z_index == 5),
+        render_imgs
+            .iter()
+            .any(|p| p.image_id == 2 && p.layer == ImageLayer::AboveText && p.z_index == 5),
         "expected AboveText placement for PNG image 2: {render_imgs:?}"
     );
     assert!(
@@ -1101,7 +1130,10 @@ fn search_rejects_stale_snapshot_and_foreign_terminal() -> Result<(), Box<dyn st
 
     // A distinct terminal instance (even if allocated at a reused address) must be rejected.
     let mut other = GhosttyTerminal::new(40, 6)?;
-    assert_eq!(search.set_needle(&mut other, "x"), Err(VtError::InvalidValue));
+    assert_eq!(
+        search.set_needle(&mut other, "x"),
+        Err(VtError::InvalidValue)
+    );
     assert_eq!(search.matches(&other), Err(VtError::InvalidValue));
     Ok(())
 }
@@ -1172,19 +1204,27 @@ fn scroll_region_csi_observer_resists_osc_spoofing() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn clear_screen_and_scrollback_resets_decom_decstbm_and_unfinished_osc()
--> Result<(), Box<dyn std::error::Error>> {
+fn clear_screen_and_scrollback_resets_decom_decstbm_and_unfinished_osc(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(40, 8)?;
     let mut events = Vec::new();
 
     for i in 0..20 {
-        term.feed_bytes(format!("hist-{i:02}\r\n").as_bytes(), FeedMode::Live, &mut events);
+        term.feed_bytes(
+            format!("hist-{i:02}\r\n").as_bytes(),
+            FeedMode::Live,
+            &mut events,
+        );
     }
     assert!(term.scrollback_len() > 0);
     assert!(term.scrollback_bytes() > 0);
 
     // Activate DECSTBM + DECOM and leave an unfinished OSC string open.
-    term.feed_bytes(b"\x1b[2;6r\x1b[?6h\x1b]2;unterminated", FeedMode::Live, &mut events);
+    term.feed_bytes(
+        b"\x1b[2;6r\x1b[?6h\x1b]2;unterminated",
+        FeedMode::Live,
+        &mut events,
+    );
     assert_eq!(term.scroll_region(), (1, 5));
     assert!(term.modes().contains(TermModes::ORIGIN));
 
@@ -1289,7 +1329,11 @@ fn static_archive_nm_symbol_audit_zone_b1() -> Result<(), Box<dyn std::error::Er
         return Err("unable to locate staged libghostty-vt.a".into());
     };
     let archive = archive_dir.join("libghostty-vt.a");
-    assert!(archive.is_file(), "missing archive at {}", archive.display());
+    assert!(
+        archive.is_file(),
+        "missing archive at {}",
+        archive.display()
+    );
 
     let output = Command::new("nm").arg("-u").arg(&archive).output()?;
     assert!(output.status.success(), "nm -u failed");
@@ -1327,7 +1371,11 @@ fn fetch_script_hardening_rejects_symlink_and_bad_version() -> Result<(), Box<dy
 {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = manifest_dir.join("../../scripts/fetch-libghostty-vt.sh");
-    assert!(script.is_file(), "missing fetch script at {}", script.display());
+    assert!(
+        script.is_file(),
+        "missing fetch script at {}",
+        script.display()
+    );
 
     // 1. --check on default staged cache succeeds.
     let ok_check = Command::new("bash").arg(&script).arg("--check").output()?;
@@ -1338,10 +1386,7 @@ fn fetch_script_hardening_rejects_symlink_and_bad_version() -> Result<(), Box<dy
     );
 
     // 2. Refuses symlink target EVEN with trailing slash!
-    let tmp = std::env::temp_dir().join(format!(
-        "owo-fetch-test-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("owo-fetch-test-{}", std::process::id()));
     let real_dir = tmp.join("real");
     let link_dir = tmp.join("link");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1368,7 +1413,10 @@ fn fetch_script_hardening_rejects_symlink_and_bad_version() -> Result<(), Box<dy
         .arg("--dir")
         .arg("")
         .output()?;
-    assert!(!bad_empty.status.success(), "fetch script must reject empty --dir");
+    assert!(
+        !bad_empty.status.success(),
+        "fetch script must reject empty --dir"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

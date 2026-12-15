@@ -26,8 +26,8 @@ pub fn validate_hyperlink_uri(uri: &str) -> Option<&str> {
     }) {
         return None;
     }
-    if let Some(rest) = strip_ascii_prefix(uri, "http://")
-        .or_else(|| strip_ascii_prefix(uri, "https://"))
+    if let Some(rest) =
+        strip_ascii_prefix(uri, "http://").or_else(|| strip_ascii_prefix(uri, "https://"))
     {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() {

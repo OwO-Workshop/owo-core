@@ -534,8 +534,11 @@ impl<'a> CellIterator<'a> {
                 .unwrap_or(false);
 
             let cells_raw = self.raw;
-            let (ch, zw_slice) =
-                read_graphemes_with(&mut stack_cps, &mut heap_cps, &mut zw_buf, |ptr, cap, len| {
+            let (ch, zw_slice) = read_graphemes_with(
+                &mut stack_cps,
+                &mut heap_cps,
+                &mut zw_buf,
+                |ptr, cap, len| {
                     let mut cp_buf = sys::GhosttyCodepointBuffer { ptr, cap, len: 0 };
                     // SAFETY: `cells_raw` is positioned on a cell; `ptr` holds `cap` `u32` elements.
                     let rc = unsafe {
@@ -547,7 +550,8 @@ impl<'a> CellIterator<'a> {
                     };
                     *len = cp_buf.len;
                     rc
-                });
+                },
+            );
 
             let soft_wrap = row_wrapped && (usize::from(col) + 1 == cols);
             let attrs = decode_cell_attrs(raw_cell, &style, soft_wrap);
@@ -801,9 +805,8 @@ pub(crate) fn decode_cell_attrs(
     }
 
     let underline_color = style_color_to_vt(style.underline_color);
-    let underline_raw =
-        ((style.flags & sys::GHOSTTY_STYLE_UNDERLINE_MASK) >> sys::GHOSTTY_STYLE_UNDERLINE_SHIFT)
-            as c_int;
+    let underline_raw = ((style.flags & sys::GHOSTTY_STYLE_UNDERLINE_MASK)
+        >> sys::GHOSTTY_STYLE_UNDERLINE_SHIFT) as c_int;
     let underline = match underline_raw {
         sys::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
         sys::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
@@ -899,7 +902,8 @@ pub(crate) fn read_validated_hyperlink<'b>(
     let mut needed = 0usize;
     // SAFETY: Querying required length with NULL + 0.
     let rc = unsafe { sys::ghostty_grid_ref_hyperlink_uri(gref, ptr::null_mut(), 0, &mut needed) };
-    if rc != sys::GHOSTTY_OUT_OF_SPACE || needed == 0 || needed > crate::osc::MAX_OSC_PAYLOAD_BYTES {
+    if rc != sys::GHOSTTY_OUT_OF_SPACE || needed == 0 || needed > crate::osc::MAX_OSC_PAYLOAD_BYTES
+    {
         return None;
     }
     uri_buf.resize(needed, 0);

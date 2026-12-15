@@ -477,8 +477,10 @@ pub struct GhosttyClipboardWriteReply {
     pub remember: bool,
 }
 
-pub type GhosttyClipboardWriteReplyFn =
-    unsafe extern "C" fn(write: *const GhosttyClipboardWrite, reply: *const GhosttyClipboardWriteReply);
+pub type GhosttyClipboardWriteReplyFn = unsafe extern "C" fn(
+    write: *const GhosttyClipboardWrite,
+    reply: *const GhosttyClipboardWriteReply,
+);
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -508,8 +510,10 @@ pub struct GhosttyClipboardReadReply {
     pub remember: bool,
 }
 
-pub type GhosttyClipboardReadReplyFn =
-    unsafe extern "C" fn(read: *const GhosttyClipboardRead, reply: *const GhosttyClipboardReadReply);
+pub type GhosttyClipboardReadReplyFn = unsafe extern "C" fn(
+    read: *const GhosttyClipboardRead,
+    reply: *const GhosttyClipboardReadReply,
+);
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -792,8 +796,10 @@ pub type GhosttyImageProtocol = c_int;
 pub const GHOSTTY_IMAGE_PROTOCOL_KITTY: GhosttyImageProtocol = 0;
 
 pub type GhosttyRenderStateKittyPlacementKind = c_int;
-pub const GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL: GhosttyRenderStateKittyPlacementKind = 0;
-pub const GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_RELATIVE: GhosttyRenderStateKittyPlacementKind = 1;
+pub const GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL: GhosttyRenderStateKittyPlacementKind =
+    0;
+pub const GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_RELATIVE: GhosttyRenderStateKittyPlacementKind =
+    1;
 pub const GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_FIXED: GhosttyRenderStateKittyPlacementKind = 2;
 
 pub type GhosttyRenderStateImageData = c_int;
@@ -1408,10 +1414,8 @@ extern "C" {
         event: GhosttyKeyEvent,
         composing: bool,
     ) -> GhosttyResult;
-    pub fn ghostty_key_event_set_utf8(
-        event: GhosttyKeyEvent,
-        utf8: GhosttyString,
-    ) -> GhosttyResult;
+    pub fn ghostty_key_event_set_utf8(event: GhosttyKeyEvent, utf8: GhosttyString)
+        -> GhosttyResult;
     pub fn ghostty_key_event_set_unshifted_codepoint(
         event: GhosttyKeyEvent,
         codepoint: u32,
@@ -1537,31 +1541,99 @@ mod abi_layout_tests {
     use std::mem::{align_of, size_of};
 
     #[test]
-    fn all_c_struct_layouts_match_ghostty_type_json_manifest() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn all_c_struct_layouts_match_ghostty_type_json_manifest(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let raw_ptr = unsafe { ghostty_type_json() };
         assert!(!raw_ptr.is_null());
         let json_str = unsafe { CStr::from_ptr(raw_ptr) }.to_str()?;
 
         // Check every #[repr(C)] struct size & alignment against the linked archive's manifest.
         let checks: &[(&str, usize, usize)] = &[
-            ("GhosttyStyle", size_of::<GhosttyStyle>(), align_of::<GhosttyStyle>()),
-            ("GhosttyGridRef", size_of::<GhosttyGridRef>(), align_of::<GhosttyGridRef>()),
-            ("GhosttySelection", size_of::<GhosttySelection>(), align_of::<GhosttySelection>()),
-            ("GhosttyClipboardWrite", size_of::<GhosttyClipboardWrite>(), align_of::<GhosttyClipboardWrite>()),
-            ("GhosttyClipboardRead", size_of::<GhosttyClipboardRead>(), align_of::<GhosttyClipboardRead>()),
-            ("GhosttyTerminalDesktopNotification", size_of::<GhosttyTerminalDesktopNotification>(), align_of::<GhosttyTerminalDesktopNotification>()),
-            ("GhosttyTerminalProgressReport", size_of::<GhosttyTerminalProgressReport>(), align_of::<GhosttyTerminalProgressReport>()),
-            ("GhosttyTerminalProgramStatus", size_of::<GhosttyTerminalProgramStatus>(), align_of::<GhosttyTerminalProgramStatus>()),
-            ("GhosttyTerminalSemanticPrompt", size_of::<GhosttyTerminalSemanticPrompt>(), align_of::<GhosttyTerminalSemanticPrompt>()),
-            ("GhosttyRenderStateCursor", size_of::<GhosttyRenderStateCursor>(), align_of::<GhosttyRenderStateCursor>()),
-            ("GhosttyRenderStateColors", size_of::<GhosttyRenderStateColors>(), align_of::<GhosttyRenderStateColors>()),
-            ("GhosttyRenderStateRowSelection", size_of::<GhosttyRenderStateRowSelection>(), align_of::<GhosttyRenderStateRowSelection>()),
-            ("GhosttyTerminalMemoryUsage", size_of::<GhosttyTerminalMemoryUsage>(), align_of::<GhosttyTerminalMemoryUsage>()),
-            ("GhosttyMouseEncoderSize", size_of::<GhosttyMouseEncoderSize>(), align_of::<GhosttyMouseEncoderSize>()),
-            ("GhosttyKittyGraphicsPlacementRenderInfo", size_of::<GhosttyKittyGraphicsPlacementRenderInfo>(), align_of::<GhosttyKittyGraphicsPlacementRenderInfo>()),
-            ("GhosttyTerminalSelectWordOptions", size_of::<GhosttyTerminalSelectWordOptions>(), align_of::<GhosttyTerminalSelectWordOptions>()),
-            ("GhosttyTerminalSelectLineOptions", size_of::<GhosttyTerminalSelectLineOptions>(), align_of::<GhosttyTerminalSelectLineOptions>()),
+            (
+                "GhosttyStyle",
+                size_of::<GhosttyStyle>(),
+                align_of::<GhosttyStyle>(),
+            ),
+            (
+                "GhosttyGridRef",
+                size_of::<GhosttyGridRef>(),
+                align_of::<GhosttyGridRef>(),
+            ),
+            (
+                "GhosttySelection",
+                size_of::<GhosttySelection>(),
+                align_of::<GhosttySelection>(),
+            ),
+            (
+                "GhosttyClipboardWrite",
+                size_of::<GhosttyClipboardWrite>(),
+                align_of::<GhosttyClipboardWrite>(),
+            ),
+            (
+                "GhosttyClipboardRead",
+                size_of::<GhosttyClipboardRead>(),
+                align_of::<GhosttyClipboardRead>(),
+            ),
+            (
+                "GhosttyTerminalDesktopNotification",
+                size_of::<GhosttyTerminalDesktopNotification>(),
+                align_of::<GhosttyTerminalDesktopNotification>(),
+            ),
+            (
+                "GhosttyTerminalProgressReport",
+                size_of::<GhosttyTerminalProgressReport>(),
+                align_of::<GhosttyTerminalProgressReport>(),
+            ),
+            (
+                "GhosttyTerminalProgramStatus",
+                size_of::<GhosttyTerminalProgramStatus>(),
+                align_of::<GhosttyTerminalProgramStatus>(),
+            ),
+            (
+                "GhosttyTerminalSemanticPrompt",
+                size_of::<GhosttyTerminalSemanticPrompt>(),
+                align_of::<GhosttyTerminalSemanticPrompt>(),
+            ),
+            (
+                "GhosttyRenderStateCursor",
+                size_of::<GhosttyRenderStateCursor>(),
+                align_of::<GhosttyRenderStateCursor>(),
+            ),
+            (
+                "GhosttyRenderStateColors",
+                size_of::<GhosttyRenderStateColors>(),
+                align_of::<GhosttyRenderStateColors>(),
+            ),
+            (
+                "GhosttyRenderStateRowSelection",
+                size_of::<GhosttyRenderStateRowSelection>(),
+                align_of::<GhosttyRenderStateRowSelection>(),
+            ),
+            (
+                "GhosttyTerminalMemoryUsage",
+                size_of::<GhosttyTerminalMemoryUsage>(),
+                align_of::<GhosttyTerminalMemoryUsage>(),
+            ),
+            (
+                "GhosttyMouseEncoderSize",
+                size_of::<GhosttyMouseEncoderSize>(),
+                align_of::<GhosttyMouseEncoderSize>(),
+            ),
+            (
+                "GhosttyKittyGraphicsPlacementRenderInfo",
+                size_of::<GhosttyKittyGraphicsPlacementRenderInfo>(),
+                align_of::<GhosttyKittyGraphicsPlacementRenderInfo>(),
+            ),
+            (
+                "GhosttyTerminalSelectWordOptions",
+                size_of::<GhosttyTerminalSelectWordOptions>(),
+                align_of::<GhosttyTerminalSelectWordOptions>(),
+            ),
+            (
+                "GhosttyTerminalSelectLineOptions",
+                size_of::<GhosttyTerminalSelectLineOptions>(),
+                align_of::<GhosttyTerminalSelectLineOptions>(),
+            ),
         ];
 
         for &(name, rust_size, rust_align) in checks {

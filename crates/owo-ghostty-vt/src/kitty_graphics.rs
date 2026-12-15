@@ -300,7 +300,11 @@ impl<'a> KittyGraphics<'a> {
             let mut val = T::default();
             // SAFETY: Caller passes the exact Rust type matching `key` in `<ghostty/vt/kitty_graphics.h>`.
             let _ = unsafe {
-                sys::ghostty_kitty_graphics_placement_get(iter, key, (&raw mut val).cast::<c_void>())
+                sys::ghostty_kitty_graphics_placement_get(
+                    iter,
+                    key,
+                    (&raw mut val).cast::<c_void>(),
+                )
             };
             val
         }
@@ -309,18 +313,24 @@ impl<'a> KittyGraphics<'a> {
         // SAFETY: `guard.0` is initialized and `self.raw` is immutable for `'a`.
         while unsafe { sys::ghostty_kitty_graphics_placement_next(guard.0) } {
             let image_id: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID);
-            let placement_id: u32 =
-                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID);
-            let is_virtual: bool =
-                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL);
+            let placement_id: u32 = get(
+                guard.0,
+                sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
+            );
+            let is_virtual: bool = get(
+                guard.0,
+                sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
+            );
             let x_offset: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET);
             let y_offset: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET);
             let mut source_x: u32 =
                 get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_X);
             let mut source_y: u32 =
                 get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_Y);
-            let mut source_width: u32 =
-                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_WIDTH);
+            let mut source_width: u32 = get(
+                guard.0,
+                sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_WIDTH,
+            );
             let mut source_height: u32 = get(
                 guard.0,
                 sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_HEIGHT,
