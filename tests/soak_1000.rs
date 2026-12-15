@@ -536,6 +536,12 @@ fn resolve_or_build_owod_bin() -> Result<PathBuf, Box<dyn std::error::Error>> {
             return Ok(p);
         }
     }
+    if let Some(cargo_bin_exe) = option_env!("CARGO_BIN_EXE_owod").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(cargo_bin_exe);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
 
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -547,36 +553,17 @@ fn resolve_or_build_owod_bin() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root.join("target"));
 
-    // Fast path: check existing built binary under target/debug or target/release (or current_exe ancestor).
-    for candidate in [
-        target_dir.join("debug/owod"),
-        target_dir.join("release/owod"),
-    ] {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        for anc in exe.ancestors().skip(1) {
-            let sibling = anc.join("owod");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
-    }
-
+    // Build via cargo (incremental no-op when already up to date) rather than blindly picking a
+    // potentially stale binary from `target/debug` or `target/release`.
     let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build_args = vec!["build", "--locked", "-p", "owod", "--bin", "owod"];
+    if !cfg!(debug_assertions) {
+        build_args.push("--release");
+    }
+    build_args.push("--message-format=json");
     let output = Command::new(cargo_bin)
         .current_dir(&workspace_root)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "owod",
-            "--bin",
-            "owod",
-            "--message-format=json",
-        ])
+        .args(&build_args)
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -597,7 +584,12 @@ fn resolve_or_build_owod_bin() -> Result<PathBuf, Box<dyn std::error::Error>> {
             }
         }
     }
-    let fallback = target_dir.join("debug/owod");
+    let profile_dir = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let fallback = target_dir.join(profile_dir).join("owod");
     if fallback.is_file() {
         return Ok(fallback);
     }
@@ -724,7 +716,13 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
             Command::new(&owod_bin)
                 .args(["serve", "--socket"])
                 .arg(&sock_path)
+                .env("HOME", tmp.path())
                 .env("OWO_HOME", &owo_home)
+                .env("TMPDIR", tmp.path())
+                .env("OWO_LAUNCHCTL", "forbid")
+                .env_remove("HOMEBREW_PREFIX")
+                .env_remove("OWO_PREFIX")
+                .env_remove("OWO_CTL_SOCK")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

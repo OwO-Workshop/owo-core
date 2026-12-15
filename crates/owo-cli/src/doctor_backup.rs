@@ -136,6 +136,9 @@ pub struct ManifestDiscoveryRoots {
     pub install_prefix: Option<PathBuf>,
     pub owo_home: PathBuf,
     pub app_bundle_dirs: Vec<PathBuf>,
+    /// Optional legacy v1 `~/.config/owo/owo.toml` path inspected by `run_doctor_with_roots`.
+    /// Set to `None` in explicit test roots so tests never touch the live user's `$HOME`.
+    pub legacy_toml_path: Option<PathBuf>,
 }
 
 /// Builds the canonical priority-ordered multi-root discovery configuration:
@@ -160,6 +163,7 @@ pub fn default_manifest_discovery_roots(
         install_prefix,
         owo_home: owo_home.to_path_buf(),
         app_bundle_dirs,
+        legacy_toml_path: default_legacy_owo_toml_path(),
     })
 }
 
@@ -744,8 +748,26 @@ pub fn run_doctor_with_roots(
     }
 
     for apps_dir in &discovery_roots.app_bundle_dirs {
-        let Ok(Some(entries)) = scan_verified_app_bundles_dir(apps_dir, expected_uid) else {
-            continue;
+        let entries = match scan_verified_app_bundles_dir(apps_dir, expected_uid) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
+            Err(err) => {
+                let (offending, fix_hint) = describe_bundle_error(apps_dir, &err, None);
+                checks.push(DoctorCheckResult {
+                    id: format!(
+                        "component.bundle_dir.{}",
+                        apps_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("apps")
+                    ),
+                    status: "failed".to_owned(),
+                    target: Some(offending.display().to_string()),
+                    message: format!("app bundle directory verification failed: {err}"),
+                    fix_hint: Some(fix_hint),
+                });
+                continue;
+            }
         };
         for app_path in entries {
             let Some(name) = app_path.file_name().and_then(|n| n.to_str()) else {
@@ -754,15 +776,38 @@ pub fn run_doctor_with_roots(
             if !name.starts_with("OwO ") || !name.ends_with(".app") {
                 continue;
             }
-            if verify_bundle_chain(&app_path, expected_uid).is_err() {
+            if let Err(err) = verify_bundle_chain(&app_path, expected_uid) {
+                components_scanned += 1;
+                let (offending, fix_hint) = describe_bundle_error(&app_path, &err, Some(name));
+                checks.push(DoctorCheckResult {
+                    id: format!("component.bundle.{name}"),
+                    status: "failed".to_owned(),
+                    target: Some(offending.display().to_string()),
+                    message: format!("app bundle verification failed: {err}"),
+                    fix_hint: Some(fix_hint),
+                });
                 continue;
             }
             let manifest_path = app_path
                 .join("Contents")
                 .join("Resources")
                 .join("owo-component.json");
-            if !matches!(check_not_symlink(&manifest_path), Ok(Some(_))) {
-                continue;
+            match check_not_symlink(&manifest_path) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(err) => {
+                    components_scanned += 1;
+                    let (offending, fix_hint) =
+                        describe_bundle_error(&manifest_path, &err, Some(name));
+                    checks.push(DoctorCheckResult {
+                        id: format!("component.bundle.{name}.manifest"),
+                        status: "failed".to_owned(),
+                        target: Some(offending.display().to_string()),
+                        message: format!("bundle component manifest rejected: {err}"),
+                        fix_hint: Some(fix_hint),
+                    });
+                    continue;
+                }
             }
             match load_component_manifest(
                 &manifest_path,
@@ -854,8 +899,8 @@ pub fn run_doctor_with_roots(
     }
 
     // 5. Detect (and with `--fix`, migrate) legacy v1 `~/.config/owo/owo.toml` into `owo.db`.
-    if let Some(legacy_path) = default_legacy_owo_toml_path() {
-        check_or_migrate_legacy_owo_toml(&legacy_path, socket_path, fix, &mut checks);
+    if let Some(ref legacy_path) = discovery_roots.legacy_toml_path {
+        check_or_migrate_legacy_owo_toml(legacy_path, socket_path, fix, &mut checks);
     }
 
     // 6. Inspect supervised components via `service.health` (and with `--fix`, restart
@@ -874,6 +919,42 @@ pub fn run_doctor_with_roots(
     };
     report.push_checks(checks);
     Ok(report)
+}
+
+fn describe_bundle_error(
+    fallback_path: &Path,
+    err: &RpcError,
+    bundle_name: Option<&str>,
+) -> (PathBuf, String) {
+    let reinstall_suffix = bundle_name
+        .map(|name| format!(" or reinstall '{name}'"))
+        .unwrap_or_default();
+    match err {
+        RpcError::Ctl(owo_ctl::CtlError::SymlinkRefused(path)) => (
+            path.clone(),
+            format!(
+                "Remove symlink '{}'{} and rerun `owo doctor`",
+                path.display(),
+                reinstall_suffix
+            ),
+        ),
+        RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions { path, .. }) => (
+            path.clone(),
+            format!(
+                "Run `chmod go-w '{}'` and verify ownership{} then rerun `owo doctor`",
+                path.display(),
+                reinstall_suffix
+            ),
+        ),
+        _ => (
+            fallback_path.to_path_buf(),
+            format!(
+                "Verify directory structure and permissions of '{}'{}",
+                fallback_path.display(),
+                reinstall_suffix
+            ),
+        ),
+    }
 }
 
 fn default_legacy_owo_toml_path() -> Option<PathBuf> {
@@ -2482,13 +2563,19 @@ fn resolve_install_prefix_opt(
     if let Ok(meta) = fs::symlink_metadata(&current_link) {
         if meta.file_type().is_symlink() {
             if let Ok(link_target) = fs::read_link(&current_link) {
-                let candidate = if link_target.is_absolute() {
-                    link_target
-                } else {
-                    releases_dir.join(link_target)
-                };
-                if reject_traversal(&candidate, "releases/current").is_ok() && candidate.is_dir() {
-                    return Ok(Some(candidate));
+                if reject_traversal(&link_target, "releases/current").is_ok() {
+                    let candidate = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        releases_dir.join(link_target)
+                    };
+                    if reject_traversal(&candidate, "releases/current").is_ok()
+                        && candidate.is_dir()
+                    {
+                        // Return the stable `releases/current` path rather than the dereferenced
+                        // immutable `<rev>` directory so installed LaunchAgents follow atomic swaps.
+                        return Ok(Some(current_link));
+                    }
                 }
             }
         } else if meta.is_dir() {
@@ -2798,6 +2885,30 @@ fn run_component_checks(
                         fix_hint: probe.fix_hint.clone(),
                     });
                     continue;
+                }
+                match check_not_symlink(&target) {
+                    Ok(None) => {
+                        checks.push(DoctorCheckResult {
+                            id: check_id,
+                            status: "warn".to_owned(),
+                            target: Some(target.display().to_string()),
+                            message: "SQLite database does not exist yet (fresh or inactive install)"
+                                .to_owned(),
+                            fix_hint: probe.fix_hint.clone(),
+                        });
+                        continue;
+                    }
+                    Err(err) => {
+                        checks.push(DoctorCheckResult {
+                            id: check_id,
+                            status: "failed".to_owned(),
+                            target: Some(target.display().to_string()),
+                            message: format!("SQLite header path rejected: {err}"),
+                            fix_hint: probe.fix_hint.clone(),
+                        });
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
                 }
                 match read_sqlite_header_user_version(&target) {
                     Ok(ver) => checks.push(DoctorCheckResult {

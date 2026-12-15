@@ -200,6 +200,84 @@ impl HealthChecker for SocketHealthChecker {
     }
 }
 
+/// Identity tuple `(hub_pid, hub_epoch)` extracted from a `health.get` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubIdentity {
+    pub hub_pid: Option<u64>,
+    pub hub_epoch: Option<u64>,
+}
+
+/// Extracts `(hub_pid, hub_epoch)` from a `health.get` / `service.health` payload when present.
+#[must_use]
+pub fn extract_hub_identity(detail: &Value) -> Option<HubIdentity> {
+    let hub_pid = detail.get("hub_pid").and_then(Value::as_u64);
+    let hub_epoch = detail.get("hub_epoch").and_then(Value::as_u64);
+    if hub_pid.is_none() && hub_epoch.is_none() {
+        None
+    } else {
+        Some(HubIdentity { hub_pid, hub_epoch })
+    }
+}
+
+/// Returns `true` when `post` proves a freshly restarted hub instance relative to `pre`.
+///
+/// Any field observed before the swap (`hub_pid`, `hub_epoch`) must be present and strictly
+/// different after the swap so a still-running pre-update `owod` cannot mask a broken release.
+#[must_use]
+pub fn is_new_hub_identity(pre: HubIdentity, post: Option<HubIdentity>) -> bool {
+    let Some(post) = post else {
+        return false;
+    };
+    let pid_changed = match pre.hub_pid {
+        Some(old_pid) => post.hub_pid.is_some_and(|new_pid| new_pid != old_pid),
+        None => true,
+    };
+    let epoch_changed = match pre.hub_epoch {
+        Some(old_epoch) => post
+            .hub_epoch
+            .is_some_and(|new_epoch| new_epoch != old_epoch),
+        None => true,
+    };
+    pid_changed && epoch_changed
+}
+
+/// Injectable hub restart seam invoked after swapping `releases/current` during `owo update`.
+pub trait HubRestarter {
+    fn restart_hub(&mut self) -> Result<(), RpcError>;
+}
+
+/// Production hub restarter invoking `owo daemon restart` (`launchctl kickstart -k`).
+#[derive(Debug, Default)]
+pub struct SystemHubRestarter;
+
+impl HubRestarter for SystemHubRestarter {
+    fn restart_hub(&mut self) -> Result<(), RpcError> {
+        let env = crate::daemon_cmd::DaemonEnv::from_system_env()?;
+        crate::daemon_cmd::check_launchd_allowed(
+            &env.plist_dir,
+            std::env::var_os(crate::daemon_cmd::OWO_LAUNCHCTL_ENV).as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )?;
+        let mut runner = crate::daemon_cmd::SystemLaunchctlRunner;
+        let _ = crate::daemon_cmd::execute_daemon(
+            &crate::daemon_cmd::DaemonAction::Restart,
+            &env,
+            &mut runner,
+        )?;
+        Ok(())
+    }
+}
+
+/// No-op hub restarter for offline unit tests where launchd restart is mocked or disabled.
+#[derive(Debug, Default)]
+pub struct NoopHubRestarter;
+
+impl HubRestarter for NoopHubRestarter {
+    fn restart_hub(&mut self) -> Result<(), RpcError> {
+        Ok(())
+    }
+}
+
 /// Injectable monotonic clock and sleep seam for deterministic update timeout tests.
 pub trait PollClock {
     fn now_ms(&self) -> u64;
@@ -504,13 +582,31 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOptions, RpcError> {
     })
 }
 
-/// Atomically stages `opts.from_dir` into `$OWO_HOME/global/releases/<release_id>`, atomically
-/// swaps `releases/current`, verifies `health.get` within `<= 5s`, and automatically rolls back
-/// `releases/current` (and quarantines the failed release dir) on failure or timeout.
+/// Atomically stages `opts.from_dir` into `$OWO_HOME/global/releases/<release_id>`, captures the
+/// pre-update `(hub_pid, hub_epoch)`, atomically swaps `releases/current`, verifies a NEW
+/// `(hub_pid, hub_epoch)` reports healthy via `health.get` within `<= 5s`, and automatically
+/// rolls back `releases/current` (and quarantines the failed release dir) on failure or timeout.
+///
+/// Uses [`NoopHubRestarter`] so offline unit tests can exercise update/rollback without launchd;
+/// production CLI calls [`execute_update_from_dir_with_restarter`] with [`SystemHubRestarter`].
 pub fn execute_update_from_dir(
     owo_home: &Path,
     opts: &UpdateOptions,
     health: &mut dyn HealthChecker,
+    clock: &mut dyn PollClock,
+) -> Result<UpdateReport, RpcError> {
+    let mut noop = NoopHubRestarter;
+    execute_update_from_dir_with_restarter(owo_home, opts, health, &mut noop, clock)
+}
+
+/// Executes atomic release staging, pre-update `(hub_pid, hub_epoch)` capture, `releases/current`
+/// swap, hub restart via `restarter`, post-update fresh-identity health verification, and
+/// automatic rollback on failure or timeout.
+pub fn execute_update_from_dir_with_restarter(
+    owo_home: &Path,
+    opts: &UpdateOptions,
+    health: &mut dyn HealthChecker,
+    restarter: &mut dyn HubRestarter,
     clock: &mut dyn PollClock,
 ) -> Result<UpdateReport, RpcError> {
     if opts.timeout_ms == 0 || opts.timeout_ms > MAX_UPDATE_HEALTH_TIMEOUT_MS {
@@ -594,10 +690,17 @@ pub fn execute_update_from_dir(
     staging_guard.disarm();
     fsync_dir(&releases_dir)?;
 
+    // Capture pre-update (hub_pid, hub_epoch) before swapping `releases/current` so we can prove
+    // a newly restarted hub came up healthy instead of accepting the old process's response.
+    let pre_probe_budget = Duration::from_millis(opts.timeout_ms.clamp(1, 500));
+    let pre_identity = match health.check_health(pre_probe_budget) {
+        Ok(HealthProbe::Healthy { detail }) => extract_hub_identity(&detail),
+        _ => None,
+    };
+
     // Atomically swap releases/current -> <release_id>.
     atomic_swap_symlink(&releases_dir, &current_link, Path::new(&release_id))?;
 
-    // Poll health.get strictly within opts.timeout_ms (<= 5s); auto-rollback on any failure.
     let start_ms = clock.now_ms();
     let poll_step = opts.poll_interval_ms.max(1);
     let mut failure_reason: Option<String> = None;
@@ -605,51 +708,83 @@ pub fn execute_update_from_dir(
     let mut last_pending_reason = "health.get did not become ready".to_owned();
     let mut first_probe = true;
 
-    loop {
-        let elapsed = clock.now_ms().saturating_sub(start_ms);
-        if !first_probe && elapsed >= opts.timeout_ms {
-            failure_reason = Some(format!(
-                "health.get timed out after {elapsed}ms (limit {}ms): {last_pending_reason}",
-                opts.timeout_ms
-            ));
-            break;
+    // Trigger hub restart so the swapped `releases/current` binary actually boots.
+    let restart_succeeded = match restarter.restart_hub() {
+        Ok(()) => true,
+        Err(err) => {
+            failure_reason = Some(format!("hub restart failed: {err}"));
+            false
         }
-        first_probe = false;
+    };
 
-        let remaining = opts.timeout_ms.saturating_sub(elapsed).max(1);
-        match health.check_health(Duration::from_millis(remaining)) {
-            Ok(HealthProbe::Healthy { detail }) => {
-                let post_elapsed = clock.now_ms().saturating_sub(start_ms);
-                if post_elapsed > opts.timeout_ms {
-                    failure_reason = Some(format!(
-                        "health.get succeeded after {post_elapsed}ms, exceeding {}ms limit",
-                        opts.timeout_ms
-                    ));
-                } else {
-                    health_detail = Some(detail);
-                }
+    // Poll health.get strictly within opts.timeout_ms (<= 5s); auto-rollback on any failure.
+    if failure_reason.is_none() {
+        loop {
+            let elapsed = clock.now_ms().saturating_sub(start_ms);
+            if !first_probe && elapsed >= opts.timeout_ms {
+                failure_reason = Some(format!(
+                    "health.get timed out after {elapsed}ms (limit {}ms): {last_pending_reason}",
+                    opts.timeout_ms
+                ));
                 break;
             }
-            Ok(HealthProbe::Unhealthy { reason }) => {
-                failure_reason = Some(reason);
-                break;
-            }
-            Ok(HealthProbe::Pending { reason }) => {
-                last_pending_reason = reason;
-                let now_elapsed = clock.now_ms().saturating_sub(start_ms);
-                if now_elapsed >= opts.timeout_ms {
-                    failure_reason = Some(format!(
-                        "health.get timed out after {now_elapsed}ms (limit {}ms): {last_pending_reason}",
-                        opts.timeout_ms
-                    ));
+            first_probe = false;
+
+            let remaining = opts.timeout_ms.saturating_sub(elapsed).max(1);
+            match health.check_health(Duration::from_millis(remaining)) {
+                Ok(HealthProbe::Healthy { detail }) => {
+                    if let Some(pre) = pre_identity {
+                        let post = extract_hub_identity(&detail);
+                        if !is_new_hub_identity(pre, post) {
+                            last_pending_reason = format!(
+                                "waiting for restarted owod with new (hub_pid, hub_epoch) (pre={pre:?}, seen={post:?})"
+                            );
+                            let now_elapsed = clock.now_ms().saturating_sub(start_ms);
+                            if now_elapsed >= opts.timeout_ms {
+                                failure_reason = Some(format!(
+                                    "health.get timed out after {now_elapsed}ms (limit {}ms): {last_pending_reason}",
+                                    opts.timeout_ms
+                                ));
+                                break;
+                            }
+                            let sleep_for =
+                                poll_step.min(opts.timeout_ms.saturating_sub(now_elapsed));
+                            clock.sleep_ms(sleep_for.max(1));
+                            continue;
+                        }
+                    }
+                    let post_elapsed = clock.now_ms().saturating_sub(start_ms);
+                    if post_elapsed > opts.timeout_ms {
+                        failure_reason = Some(format!(
+                            "health.get succeeded after {post_elapsed}ms, exceeding {}ms limit",
+                            opts.timeout_ms
+                        ));
+                    } else {
+                        health_detail = Some(detail);
+                    }
                     break;
                 }
-                let sleep_for = poll_step.min(opts.timeout_ms.saturating_sub(now_elapsed));
-                clock.sleep_ms(sleep_for.max(1));
-            }
-            Err(err) => {
-                failure_reason = Some(format!("health.get check errored: {err}"));
-                break;
+                Ok(HealthProbe::Unhealthy { reason }) => {
+                    failure_reason = Some(reason);
+                    break;
+                }
+                Ok(HealthProbe::Pending { reason }) => {
+                    last_pending_reason = reason;
+                    let now_elapsed = clock.now_ms().saturating_sub(start_ms);
+                    if now_elapsed >= opts.timeout_ms {
+                        failure_reason = Some(format!(
+                            "health.get timed out after {now_elapsed}ms (limit {}ms): {last_pending_reason}",
+                            opts.timeout_ms
+                        ));
+                        break;
+                    }
+                    let sleep_for = poll_step.min(opts.timeout_ms.saturating_sub(now_elapsed));
+                    clock.sleep_ms(sleep_for.max(1));
+                }
+                Err(err) => {
+                    failure_reason = Some(format!("health.get check errored: {err}"));
+                    break;
+                }
             }
         }
     }
@@ -672,6 +807,9 @@ pub fn execute_update_from_dir(
             }
         }
         quarantine_failed_release(&releases_dir, &final_release_dir, &release_id);
+        if restart_succeeded && previous_target.is_some() {
+            let _ = restarter.restart_hub();
+        }
         return Ok(UpdateReport {
             ok: false,
             release_id,
@@ -914,9 +1052,16 @@ pub fn run_update_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
     let owo_home = resolve_owo_home()?;
     let socket_path = resolve_socket_path()?;
     let mut checker = SocketHealthChecker::new(socket_path);
+    let mut restarter = SystemHubRestarter;
     let mut clock = SystemPollClock::default();
 
-    let report = execute_update_from_dir(&owo_home, &opts, &mut checker, &mut clock)?;
+    let report = execute_update_from_dir_with_restarter(
+        &owo_home,
+        &opts,
+        &mut checker,
+        &mut restarter,
+        &mut clock,
+    )?;
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
         return Err(RpcError::Protocol(

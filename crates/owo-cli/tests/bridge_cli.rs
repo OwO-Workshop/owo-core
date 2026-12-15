@@ -1,7 +1,9 @@
+mod common;
+
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -181,7 +183,8 @@ fn real_owo_binary_bridge_stdio_relays_frames_strips_scm_rights_and_exits_cleanl
     });
 
     // Spawn the REAL `owo` binary in `bridge-stdio` mode (full-duplex production path).
-    let mut child = Command::new(env!("CARGO_BIN_EXE_owo"))
+    let owo_home = dir.join("owo-home");
+    let mut child = common::sandboxed_owo_cmd(&dir, &owo_home)?
         .args([
             "bridge-stdio",
             "--host-id",
