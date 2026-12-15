@@ -1401,6 +1401,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } else {
                 self.pending_replay_bytes.insert(key.clone(), replay_bytes);
             }
+            self.pending_terminal_dirty = true;
             self.pending_session_status_dirty = true;
         }
         let now_ms = self.clock.now_ms();
@@ -1452,6 +1453,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let _ = self.sync_live_session_statuses(0);
         self.apply_ptyd_link_states();
+        self.pending_terminal_dirty = true;
         self.pending_session_status_dirty = true;
         Ok(true)
     }
@@ -1781,9 +1783,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let was_attached = self.shell.terminal().is_attached();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
-                let total = bytes.saturating_add(bg);
-                let _ = self.sync_live_session_statuses(total);
-                Ok(total)
+                if self.shell.terminal().is_attached() != was_attached {
+                    self.pending_terminal_dirty = true;
+                    self.pending_session_status_dirty = true;
+                }
+                let _ = self.sync_live_session_statuses(bytes);
+                Ok(bytes.saturating_add(bg))
             }
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
@@ -1795,7 +1800,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.pending_terminal_dirty = true;
                 }
                 self.pending_session_status_dirty = true;
-                let _ = self.sync_live_session_statuses(bg);
+                let _ = self.sync_live_session_statuses(0);
                 Err(RenderError::CommandExecution(err.to_string()))
             }
         }
@@ -2281,6 +2286,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let active_sid = self.shell.left_rail().active_session_id().to_owned();
         if let Some(replay) = self.pending_replay_bytes.remove(&active_sid) {
             self.shell.terminal_mut().feed_replay_bytes(&replay);
+            self.pending_terminal_dirty = true;
             self.pending_session_status_dirty = true;
         }
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
@@ -10428,6 +10434,45 @@ mod tests {
         assert!(
             rt.poll_live_data(),
             "background EOF/detach must mark terminal dirty so offline banner repaints immediately"
+        );
+
+        // 3. Reattach with replay bytes + interleaved headless `build_scene()`:
+        // AppKit's `poll_live_data()` MUST STILL observe dirty state to paint the replayed screen.
+        let (client2, mut peer2) = UnixStream::pair()?;
+        rt.attach_live_pty_for_session_with_replay(
+            &active_id,
+            active_id.clone(),
+            client2,
+            b"replayed-screen\r\n".to_vec(),
+        )?;
+        let _ = rt.build_scene(1440, 900, 1.0)?;
+        assert!(
+            rt.poll_live_data(),
+            "interleaved build_scene must NOT clear attach/replay pending_terminal_dirty"
+        );
+
+        // 4. Error-after-background-drain: background poll drains bytes, then peer closes and
+        // queued outbound write triggers BrokenPipe in poll_active_terminal() -> dirty preserved!
+        peer2.write_all(b"final-bytes\r\n")?;
+        peer2.flush()?;
+        let bg2 = rt.poll_active_terminal_from_bridge()?;
+        assert!(bg2 > 0);
+        let _ = rt.poll_live_data();
+        // Queue a DSR reply via feed_bytes and shut down the local write half so drain_readable
+        // returns WouldBlock while flush_outbound errors on BrokenPipe.
+        rt.shell_mut().terminal_mut().screen_mut().feed_bytes(b"\x1b[6n");
+        let client_fd = rt
+            .shell()
+            .terminal()
+            .attached_fd()
+            .ok_or("expected attached PTY fd")?;
+        // SAFETY: `client_fd` is owned by the live `UnixStream` inside `rt` for the duration of this call.
+        let rc = unsafe { libc::shutdown(client_fd, libc::SHUT_WR) };
+        assert_eq!(rc, 0, "libc::shutdown(SHUT_WR) failed");
+        assert!(rt.poll_active_terminal().is_err());
+        assert!(
+            rt.poll_live_data(),
+            "error in poll_active_terminal after background drain must preserve pending_terminal_dirty"
         );
         Ok(())
     }

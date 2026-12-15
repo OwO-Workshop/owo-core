@@ -136,11 +136,12 @@ impl Vt100Screen {
         let mut last_char_offset = 0usize;
         for r in first..=first + 256 {
             let mut soft_wrapped = false;
+            let mut prev_was_wide = false;
             let found = self.visit_abs_row(r, &mut |cell| {
                 let i = usize::from(cell.col);
                 let is_spacer = cell.width == 0;
                 if r == row && i == col {
-                    offset = Some(if is_spacer {
+                    offset = Some(if is_spacer && prev_was_wide {
                         last_char_offset
                     } else {
                         line.len()
@@ -149,7 +150,11 @@ impl Vt100Screen {
                 if !is_spacer {
                     last_char_offset = line.len();
                     line.push(cell.ch);
+                    for &zch in cell.zerowidth {
+                        line.push(zch);
+                    }
                 }
+                prev_was_wide = cell.width == 2;
                 soft_wrapped = cell.attrs.soft_wrap;
             });
             if !found {

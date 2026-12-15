@@ -5,7 +5,6 @@
 //! (`0%` hub CPU on the data path, strictly zero IP networking for Zone B1 compliance).
 
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
@@ -21,10 +20,12 @@ use crate::render_target::{
 };
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
 pub use crate::terminal_vt::{
-    parse_osc7_cwd, resolve_terminal_color, validate_hyperlink_uri, AlacrittyVt, CellAttrs,
-    CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes, TerminalColor,
-    TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage, VtPaletteRgb,
+    parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
     MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
+};
+use crate::terminal_vt::{
+    resolve_terminal_color, AlacrittyVt, CellView, CursorShape, CursorState, FeedMode,
+    HyperlinkTarget, TermModes, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtPaletteRgb,
 };
 use crate::DisplayMode;
 
@@ -115,7 +116,6 @@ pub struct TerminalCell {
     pub wide_continuation: bool,
     /// Last cell before VT automatic wrapping.
     pub soft_wrap: bool,
-    pub hyperlink_id: Option<NonZeroU32>,
 }
 
 impl Default for TerminalCell {
@@ -135,13 +135,12 @@ impl Default for TerminalCell {
             inverse: false,
             wide_continuation: false,
             soft_wrap: false,
-            hyperlink_id: None,
         }
     }
 }
 
 impl TerminalCell {
-    fn from_view(view: CellView<'_>, hyperlink_id: Option<NonZeroU32>) -> Self {
+    fn from_view(view: CellView<'_>) -> Self {
         Self {
             ch: view.ch,
             fg: view.attrs.fg,
@@ -157,7 +156,6 @@ impl TerminalCell {
             inverse: view.attrs.inverse,
             wide_continuation: view.width == 0,
             soft_wrap: view.attrs.soft_wrap,
-            hyperlink_id,
         }
     }
 }
@@ -263,13 +261,8 @@ impl Vt100Screen {
 
     /// Borrow the underlying Seam 1 [`TerminalVt`] implementation.
     #[must_use]
-    pub const fn vt(&self) -> &AlacrittyVt {
+    pub fn vt(&self) -> &dyn TerminalVt {
         &self.vt
-    }
-
-    /// Mutably borrow the underlying Seam 1 [`TerminalVt`] implementation.
-    pub fn vt_mut(&mut self) -> &mut AlacrittyVt {
-        &mut self.vt
     }
 
     #[must_use]
@@ -392,8 +385,18 @@ impl Vt100Screen {
 
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
     #[must_use]
-    pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<&str> {
-        self.vt.active_cell_hyperlink(row, col)
+    pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<String> {
+        if row >= self.rows() || col >= self.cols() {
+            return None;
+        }
+        let abs_row = self
+            .vt
+            .total_row_count()
+            .saturating_sub(usize::from(self.rows()))
+            + usize::from(row);
+        self.vt
+            .hyperlink_at_abs(abs_row, usize::from(col))
+            .map(|h| h.uri)
     }
 
     /// Returns the validated OSC-8 hyperlink identity at absolute row `abs_row` and column `col`
@@ -404,12 +407,6 @@ impl Vt100Screen {
         col: usize,
     ) -> Option<HyperlinkTarget> {
         self.vt.hyperlink_at_abs(abs_row, col)
-    }
-
-    /// Returns the validated OSC-8 hyperlink URI attached to visible viewport cell `(vis_row, col)`.
-    #[must_use]
-    pub fn viewport_cell_hyperlink(&self, vis_row: usize, col: u16) -> Option<String> {
-        self.vt.viewport_cell_hyperlink_owned(vis_row, col)
     }
 
     #[must_use]
@@ -557,8 +554,15 @@ impl Vt100Screen {
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let ((start_row, start_col), (end_row, end_col)) = sel.normalized();
-        let max_row = self.vt.total_row_count().saturating_sub(1);
-        let first_row = start_row.min(max_row);
+        let total_rows = self.vt.total_row_count();
+        if total_rows == 0 {
+            return None;
+        }
+        let max_row = total_rows - 1;
+        if start_row > max_row {
+            return None;
+        }
+        let first_row = start_row;
         let last_row = end_row.min(max_row);
         let cols = usize::from(self.cols());
         if cols == 0 {
@@ -578,10 +582,9 @@ impl Vt100Screen {
             } else {
                 cols.saturating_sub(1)
             };
-            let mut row_chars: Vec<(u16, u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
+            let mut row_chars: Vec<(u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
             if !self.vt.visit_abs_row(abs_row, &mut |cell| {
                 row_chars.push((
-                    cell.col,
                     cell.width,
                     cell.ch,
                     cell.zerowidth.to_vec(),
@@ -594,19 +597,22 @@ impl Vt100Screen {
             let row_len = row_chars.len();
             let c0 = c0.min(row_len.saturating_sub(1));
             let c1 = c1.min(row_len.saturating_sub(1));
-            let wrapped = abs_row < last_row && row_chars[row_len - 1].4;
-            let start = if row_chars[c0].1 == 0 {
-                c0.saturating_sub(1)
+            let wrapped = abs_row < last_row && row_chars[row_len - 1].3;
+            let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
+                c0 - 1
             } else {
                 c0
             };
+            if start > c1 {
+                continue;
+            }
             let mut raw = String::new();
             for item in &row_chars[start..=c1] {
-                if item.1 == 0 {
+                if item.0 == 0 {
                     continue;
                 }
-                raw.push(item.2);
-                for &zch in &item.3 {
+                raw.push(item.1);
+                for &zch in &item.2 {
                     raw.push(zch);
                 }
             }
@@ -681,18 +687,8 @@ impl Vt100Screen {
             return None;
         }
         let mut out = Vec::with_capacity(usize::from(self.cols()));
-        let mut seen_uris: Vec<String> = Vec::new();
         self.vt.visit_visible_row(row_idx, &mut |view| {
-            let link_id = view.hyperlink_uri.and_then(|uri| {
-                let idx = if let Some(pos) = seen_uris.iter().position(|u| u == uri) {
-                    pos
-                } else {
-                    seen_uris.push(uri.to_owned());
-                    seen_uris.len() - 1
-                };
-                u32::try_from(idx + 1).ok().and_then(NonZeroU32::new)
-            });
-            out.push(TerminalCell::from_view(view, link_id));
+            out.push(TerminalCell::from_view(view));
         });
         Some(out)
     }
@@ -742,16 +738,13 @@ impl Vt100Screen {
         self.feed_bytes_with_mode(data, FeedMode::Replay);
     }
 
-    /// Feeds bytes under an explicit [`FeedMode`] (`Live` or `Replay`).
-    pub fn feed_bytes_with_mode(&mut self, data: &[u8], mode: FeedMode) {
+    fn feed_bytes_with_mode(&mut self, data: &[u8], mode: FeedMode) {
         let was_alt = self.in_alternate_screen();
         let prev_history = self.scrollback_len();
         let mut events = Vec::new();
         self.vt.feed_bytes(data, mode, &mut events);
         self.apply_vt_events(events);
-        if !self.is_synchronized_update_active() {
-            self.reconcile_selection_after_mutation(was_alt, prev_history);
-        }
+        self.reconcile_selection_after_mutation(was_alt, prev_history);
     }
 
     fn push_pty_reply(&mut self, bytes: &[u8]) {
@@ -900,23 +893,12 @@ impl PtyStreamTerminal {
         self.session_name = name.into();
     }
 
-    /// Borrow the underlying [`PtyTransport`].
-    #[must_use]
-    pub const fn transport(&self) -> &PtyTransport {
-        &self.transport
-    }
-
-    /// Mutably borrow the underlying [`PtyTransport`].
-    pub fn transport_mut(&mut self) -> &mut PtyTransport {
-        &mut self.transport
-    }
-
     /// Attaches a `stream.open` `socketpair` `UnixStream` in non-blocking mode for raw VT100 I/O.
     pub fn attach_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
         self.transport.attach(stream)?;
-        let palette = self.screen.vt().palette();
+        let palette = self.screen.vt.palette();
         let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.vt_mut().set_palette(palette);
+        fresh.vt.set_palette(palette);
         self.screen = fresh;
         Ok(())
     }
@@ -1185,14 +1167,9 @@ impl PtyStreamTerminal {
             let flushed_sync = self.screen.flush_expired_sync_update();
             return Ok(usize::from(flushed_sync));
         }
-        self.enqueue_screen_pty_replies();
-        if self.transport.pending_outbound_len() > 0 {
-            let _ = self.transport.flush_outbound()?;
-            if !self.transport.is_attached() {
-                return Ok(0);
-            }
-        }
 
+        // Drain readable PTY bytes before flushing outbound so final unread kernel-buffered
+        // output is never lost if a queued outbound write encounters `BrokenPipe`.
         let mut coalesced = Vec::new();
         let drain_res = self
             .transport
@@ -1927,6 +1904,7 @@ fn append_vt100_grid(
                 screen.visit_visible_row(idx, &mut |c| {
                     if empty
                         && (c.ch != ' '
+                            || !c.zerowidth.is_empty()
                             || c.attrs.fg.is_some()
                             || c.attrs.bg.is_some()
                             || c.attrs.bold
@@ -2010,8 +1988,19 @@ fn append_vt100_grid(
                 if let Some(prev) = active_run.take() {
                     prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
                 }
-                // Never start a text run on an orphaned wide continuation spacer.
+                // Never start a text run on an orphaned wide continuation spacer or plain blank cell.
                 if cell.width == 0 {
+                    return;
+                }
+                let is_plain_blank = cell.ch == ' '
+                    && cell.zerowidth.is_empty()
+                    && !cell.attrs.hidden
+                    && style.bg.is_none()
+                    && !style.underline
+                    && !style.strikethrough
+                    && cell.hyperlink_uri.is_none()
+                    && !is_cur;
+                if is_plain_blank {
                     return;
                 }
                 active_run = Some(ActiveRun {
@@ -2029,7 +2018,6 @@ fn append_vt100_grid(
             if let Some(run) = active_run.as_mut() {
                 run.end_col = col + 1;
                 if cell.width == 0 {
-                    run.trimmed_end_col = col + 1;
                     return;
                 }
                 if cell.attrs.hidden {
@@ -2617,7 +2605,7 @@ mod tests {
         assert_eq!(screen.cell_hyperlink(0, 2), None);
         for col in 3..7 {
             assert_eq!(
-                screen.cell_hyperlink(0, col),
+                screen.cell_hyperlink(0, col).as_deref(),
                 Some("https://example.com"),
                 "col {col} must carry OSC-8 URI"
             );

@@ -108,12 +108,9 @@ impl PtyTransport {
         let mut write_err = None;
         if let Some(ref mut stream) = self.stream {
             while !self.outbound_queue.is_empty() {
-                let (head, _) = self.outbound_queue.as_slices();
-                if head.is_empty() {
-                    self.outbound_queue.make_contiguous();
-                    continue;
-                }
-                match stream.write(head) {
+                let (head, tail) = self.outbound_queue.as_slices();
+                let slice = if head.is_empty() { tail } else { head };
+                match stream.write(slice) {
                     Ok(0) => {
                         disconnect = true;
                         write_err = Some(io::Error::new(
@@ -189,6 +186,12 @@ impl PtyTransport {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) {
+                            eof = true;
+                        }
                         read_err = Some(err);
                         break;
                     }

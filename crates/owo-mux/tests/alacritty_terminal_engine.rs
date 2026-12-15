@@ -14,7 +14,7 @@ use owo_mux::terminal_input::{
     encode_key_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
 };
 use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalColor, Vt100Screen};
-use owo_mux::terminal_vt::{TerminalVt, UnderlineStyle, VtDamage};
+use owo_mux::terminal_vt::{UnderlineStyle, VtDamage};
 use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -569,7 +569,7 @@ fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestRe
     }
     let last_row = screen.cursor().0.saturating_sub(1);
     assert_eq!(
-        screen.cell_hyperlink(last_row, 0),
+        screen.cell_hyperlink(last_row, 0).as_deref(),
         Some("https://example.com/link-1099"),
         "OSC-8 hyperlink resolution must not saturate after 1,024 historical links"
     );
@@ -1073,5 +1073,34 @@ fn seam1_pty_transport_lossless_wouldblock_coalesced_drain_and_eof() -> TestResu
     assert_eq!(buf, b"chunk-achunk-b");
     assert!(!transport.is_attached());
     assert_eq!(transport.link_state(), SessionLinkState::Disconnected);
+    Ok(())
+}
+
+#[test]
+fn seam1_selected_text_scrollback_clear_mid_sync_and_1col_resize_damage() -> TestResult {
+    use owo_mux::terminal_pane::TerminalSelection;
+
+    // 1. Multi-row selection with start_col > end_col must never panic if scrollback clears
+    // immediately before ?2026h enters in the same chunk.
+    let mut screen = Vt100Screen::new(20, 4)?;
+    for i in 0..8 {
+        screen.feed_bytes(format!("line-{i:02}-abcdefghij\r\n").as_bytes());
+    }
+    assert!(screen.scrollback_len() >= 4);
+    screen.set_selection(TerminalSelection {
+        anchor: (0, 12),
+        focus: (6, 2),
+    });
+    screen.feed_bytes(b"\x1b[3J\x1b[?2026h");
+    assert_eq!(screen.selected_text(), None);
+
+    // 2. Resizing between 1 and 2 columns forces VtDamage::Full even when underlying MIN_COLUMNS clamps.
+    let mut narrow = Vt100Screen::new(2, 4)?;
+    let _ = narrow.take_damage();
+    narrow.resize(1, 4)?;
+    assert_eq!(narrow.take_damage(), VtDamage::Full);
+    assert_eq!(narrow.take_damage(), VtDamage::Partial(Vec::new()));
+    narrow.resize(2, 4)?;
+    assert_eq!(narrow.take_damage(), VtDamage::Full);
     Ok(())
 }

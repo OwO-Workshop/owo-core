@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
+use std::ops::{BitOr, BitOrAssign};
 
 use owo_ctl::agent_profile::AgentActivitySignal;
 
@@ -19,9 +19,6 @@ pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
 
 /// Maximum retained scrollback bytes per terminal session (`CHARTER.md` §10 item 6: `4 MiB`).
 pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = 4 * 1024 * 1024;
-
-/// Maximum retained OSC-8 hyperlink table entries per terminal screen.
-const MAX_HYPERLINKS: usize = 1_024;
 
 /// Maximum OSC payload byte length accepted by the passive OSC observer and URI validator.
 const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
@@ -124,7 +121,6 @@ pub fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> Co
 pub struct TermModes(u32);
 
 impl TermModes {
-    pub const NONE: Self = Self(0);
     pub const APP_CURSOR: Self = Self(1 << 0);
     pub const APP_KEYPAD: Self = Self(1 << 1);
     pub const SHOW_CURSOR: Self = Self(1 << 2);
@@ -158,26 +154,9 @@ impl TermModes {
             | Self::REPORT_ASSOCIATED_TEXT.0,
     );
 
-    const ALL_BITS: u32 = (1 << 19) - 1;
-
     #[must_use]
     pub const fn empty() -> Self {
-        Self::NONE
-    }
-
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & Self::ALL_BITS)
-    }
-
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        Self(0)
     }
 
     #[must_use]
@@ -188,16 +167,6 @@ impl TermModes {
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
-    }
-
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[must_use]
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
     }
 }
 
@@ -218,28 +187,6 @@ impl BitOr for TermModes {
 impl BitOrAssign for TermModes {
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for TermModes {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self(self.0 & rhs.0)
-    }
-}
-
-impl BitAndAssign for TermModes {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
-
-impl Not for TermModes {
-    type Output = Self;
-
-    fn not(self) -> Self::Output {
-        Self((!self.0) & Self::ALL_BITS)
     }
 }
 
@@ -265,7 +212,7 @@ pub struct CursorState {
 }
 
 /// OwO-owned SGR underline style (`CSI 4:0..=5 m`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UnderlineStyle {
     #[default]
     None,
@@ -542,7 +489,6 @@ pub use alacritty_adapter::AlacrittyVt;
 /// Isolated `alacritty_terminal` adapter module — the sole location in `crates/owo-mux/src/`
 /// permitted to import `alacritty_terminal`.
 mod alacritty_adapter {
-    use std::collections::VecDeque;
     use std::fmt;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -571,7 +517,7 @@ mod alacritty_adapter {
         parse_osc7_cwd, resolve_xterm_256_color, validate_hyperlink_uri, CellAttrs, CellView,
         CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes, TerminalColor,
         TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage, VtPaletteRgb,
-        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MAX_HYPERLINKS, MAX_OSC_PAYLOAD_LEN,
+        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MAX_OSC_PAYLOAD_LEN,
         MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
     };
     use crate::render_target::ColorRgba;
@@ -647,63 +593,44 @@ mod alacritty_adapter {
     }
 
     fn alac_mode_to_owo(mode: AlacTermMode) -> TermModes {
+        const MAP: &[(AlacTermMode, TermModes)] = &[
+            (AlacTermMode::APP_CURSOR, TermModes::APP_CURSOR),
+            (AlacTermMode::APP_KEYPAD, TermModes::APP_KEYPAD),
+            (AlacTermMode::SHOW_CURSOR, TermModes::SHOW_CURSOR),
+            (AlacTermMode::ALT_SCREEN, TermModes::ALT_SCREEN),
+            (AlacTermMode::BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
+            (AlacTermMode::FOCUS_IN_OUT, TermModes::FOCUS_IN_OUT),
+            (AlacTermMode::MOUSE_REPORT_CLICK, TermModes::MOUSE_REPORT_CLICK),
+            (AlacTermMode::MOUSE_DRAG, TermModes::MOUSE_DRAG),
+            (AlacTermMode::MOUSE_MOTION, TermModes::MOUSE_MOTION),
+            (AlacTermMode::SGR_MOUSE, TermModes::SGR_MOUSE),
+            (AlacTermMode::ALTERNATE_SCROLL, TermModes::ALTERNATE_SCROLL),
+            (AlacTermMode::LINE_WRAP, TermModes::LINE_WRAP),
+            (AlacTermMode::ORIGIN, TermModes::ORIGIN),
+            (AlacTermMode::INSERT, TermModes::INSERT),
+            (
+                AlacTermMode::DISAMBIGUATE_ESC_CODES,
+                TermModes::DISAMBIGUATE_ESC_CODES,
+            ),
+            (AlacTermMode::REPORT_EVENT_TYPES, TermModes::REPORT_EVENT_TYPES),
+            (
+                AlacTermMode::REPORT_ALTERNATE_KEYS,
+                TermModes::REPORT_ALTERNATE_KEYS,
+            ),
+            (
+                AlacTermMode::REPORT_ALL_KEYS_AS_ESC,
+                TermModes::REPORT_ALL_KEYS_AS_ESC,
+            ),
+            (
+                AlacTermMode::REPORT_ASSOCIATED_TEXT,
+                TermModes::REPORT_ASSOCIATED_TEXT,
+            ),
+        ];
         let mut out = TermModes::empty();
-        if mode.contains(AlacTermMode::APP_CURSOR) {
-            out |= TermModes::APP_CURSOR;
-        }
-        if mode.contains(AlacTermMode::APP_KEYPAD) {
-            out |= TermModes::APP_KEYPAD;
-        }
-        if mode.contains(AlacTermMode::SHOW_CURSOR) {
-            out |= TermModes::SHOW_CURSOR;
-        }
-        if mode.contains(AlacTermMode::ALT_SCREEN) {
-            out |= TermModes::ALT_SCREEN;
-        }
-        if mode.contains(AlacTermMode::BRACKETED_PASTE) {
-            out |= TermModes::BRACKETED_PASTE;
-        }
-        if mode.contains(AlacTermMode::FOCUS_IN_OUT) {
-            out |= TermModes::FOCUS_IN_OUT;
-        }
-        if mode.contains(AlacTermMode::MOUSE_REPORT_CLICK) {
-            out |= TermModes::MOUSE_REPORT_CLICK;
-        }
-        if mode.contains(AlacTermMode::MOUSE_DRAG) {
-            out |= TermModes::MOUSE_DRAG;
-        }
-        if mode.contains(AlacTermMode::MOUSE_MOTION) {
-            out |= TermModes::MOUSE_MOTION;
-        }
-        if mode.contains(AlacTermMode::SGR_MOUSE) {
-            out |= TermModes::SGR_MOUSE;
-        }
-        if mode.contains(AlacTermMode::ALTERNATE_SCROLL) {
-            out |= TermModes::ALTERNATE_SCROLL;
-        }
-        if mode.contains(AlacTermMode::LINE_WRAP) {
-            out |= TermModes::LINE_WRAP;
-        }
-        if mode.contains(AlacTermMode::ORIGIN) {
-            out |= TermModes::ORIGIN;
-        }
-        if mode.contains(AlacTermMode::INSERT) {
-            out |= TermModes::INSERT;
-        }
-        if mode.contains(AlacTermMode::DISAMBIGUATE_ESC_CODES) {
-            out |= TermModes::DISAMBIGUATE_ESC_CODES;
-        }
-        if mode.contains(AlacTermMode::REPORT_EVENT_TYPES) {
-            out |= TermModes::REPORT_EVENT_TYPES;
-        }
-        if mode.contains(AlacTermMode::REPORT_ALTERNATE_KEYS) {
-            out |= TermModes::REPORT_ALTERNATE_KEYS;
-        }
-        if mode.contains(AlacTermMode::REPORT_ALL_KEYS_AS_ESC) {
-            out |= TermModes::REPORT_ALL_KEYS_AS_ESC;
-        }
-        if mode.contains(AlacTermMode::REPORT_ASSOCIATED_TEXT) {
-            out |= TermModes::REPORT_ASSOCIATED_TEXT;
+        for &(alac_flag, owo_flag) in MAP {
+            if mode.contains(alac_flag) {
+                out |= owo_flag;
+            }
         }
         out
     }
@@ -750,7 +677,21 @@ mod alacritty_adapter {
                 }
             }
             AlacColor::Named(named) => {
-                if let Some(rgb) = overrides[named] {
+                let fallback_override = match named {
+                    NamedColor::DimBlack => overrides[NamedColor::Black],
+                    NamedColor::DimRed => overrides[NamedColor::Red],
+                    NamedColor::DimGreen => overrides[NamedColor::Green],
+                    NamedColor::DimYellow => overrides[NamedColor::Yellow],
+                    NamedColor::DimBlue => overrides[NamedColor::Blue],
+                    NamedColor::DimMagenta => overrides[NamedColor::Magenta],
+                    NamedColor::DimCyan => overrides[NamedColor::Cyan],
+                    NamedColor::DimWhite => overrides[NamedColor::White],
+                    NamedColor::BrightForeground | NamedColor::DimForeground => {
+                        overrides[NamedColor::Foreground]
+                    }
+                    _ => None,
+                };
+                if let Some(rgb) = overrides[named].or(fallback_override) {
                     return Some(TerminalColor::Rgb(rgb.r, rgb.g, rgb.b));
                 }
                 match named {
@@ -796,22 +737,11 @@ mod alacritty_adapter {
         }
     }
 
-    fn record_recent_hyperlink(recent: &mut VecDeque<String>, uri: &str) {
-        if recent.iter().any(|existing| existing == uri) {
-            return;
-        }
-        if recent.len() >= MAX_HYPERLINKS {
-            let _ = recent.pop_front();
-        }
-        recent.push_back(uri.to_owned());
-    }
-
     struct MuxTermHandler<'a> {
         term: &'a mut Term<MuxTermEventListener>,
         scroll_top: &'a mut u16,
         scroll_bottom: &'a mut u16,
         rows: u16,
-        recent_hyperlinks: &'a mut VecDeque<String>,
     }
 
     impl Handler for MuxTermHandler<'_> {
@@ -1029,7 +959,6 @@ mod alacritty_adapter {
         fn set_hyperlink(&mut self, hyperlink: Option<VteHyperlink>) {
             let validated = hyperlink.and_then(|link| {
                 let uri = validate_hyperlink_uri(&link.uri)?;
-                record_recent_hyperlink(self.recent_hyperlinks, &uri);
                 Some(VteHyperlink { id: link.id, uri })
             });
             self.term.set_hyperlink(validated);
@@ -1145,11 +1074,11 @@ mod alacritty_adapter {
         palette: VtPaletteRgb,
         generation: u64,
         last_damage_generation: Option<u64>,
+        force_full_damage: bool,
         primary_scrollback_len: usize,
         primary_scrollback_bytes: usize,
         scroll_top: u16,
         scroll_bottom: u16,
-        recent_hyperlinks: VecDeque<String>,
         title: Option<String>,
         cwd: Option<String>,
         cwd_host: String,
@@ -1209,11 +1138,11 @@ mod alacritty_adapter {
                 palette: VtPaletteRgb::default(),
                 generation: 0,
                 last_damage_generation: None,
+                force_full_damage: false,
                 primary_scrollback_len: 0,
                 primary_scrollback_bytes: 0,
                 scroll_top: 0,
                 scroll_bottom: rows.saturating_sub(1),
-                recent_hyperlinks: VecDeque::new(),
                 title: None,
                 cwd: None,
                 cwd_host: String::new(),
@@ -1407,45 +1336,6 @@ mod alacritty_adapter {
                 }
             }
         }
-
-        /// Resolves an active grid cell's OSC-8 hyperlink URI as a borrowed `&str` when present in
-        /// the bounded recent hyperlink ring.
-        #[must_use]
-        pub fn active_cell_hyperlink(&self, row: u16, col: u16) -> Option<&str> {
-            if row >= self.rows || col >= self.cols {
-                return None;
-            }
-            let grid_row = &self.term.grid()[Line(i32::from(row))];
-            let col_idx = usize::from(col);
-            if col_idx >= grid_row.len() {
-                return None;
-            }
-            let link = grid_row[Column(col_idx)].hyperlink()?;
-            self.recent_hyperlinks
-                .iter()
-                .rev()
-                .find(|u| u.as_str() == link.uri())
-                .map(String::as_str)
-        }
-
-        /// Resolves a visible viewport cell's OSC-8 hyperlink URI as an owned `String` (works for
-        /// arbitrary scrollback depth without relying on the bounded recent ring).
-        #[must_use]
-        pub fn viewport_cell_hyperlink_owned(&self, vis_row: usize, col: u16) -> Option<String> {
-            if vis_row >= usize::from(self.rows) || col >= self.cols {
-                return None;
-            }
-            let offset = self.scroll_offset();
-            let line = Line(vis_row as i32 - offset as i32);
-            let grid_row = &self.term.grid()[line];
-            let col_idx = usize::from(col);
-            if col_idx >= grid_row.len() {
-                return None;
-            }
-            grid_row[Column(col_idx)]
-                .hyperlink()
-                .map(|h| h.uri().to_owned())
-        }
     }
 
     impl TerminalVt for AlacrittyVt {
@@ -1477,6 +1367,7 @@ mod alacritty_adapter {
                     .update_history(max_history_lines_for_cols(cols));
             }
             self.refresh_primary_scrollback_stats();
+            self.force_full_damage = true;
             self.bump_generation();
             Ok(())
         }
@@ -1506,7 +1397,6 @@ mod alacritty_adapter {
                     scroll_top: &mut self.scroll_top,
                     scroll_bottom: &mut self.scroll_bottom,
                     rows: self.rows,
-                    recent_hyperlinks: &mut self.recent_hyperlinks,
                 };
                 self.processor.advance(&mut handler, data);
                 if replay && self.processor.sync_timeout().sync_timeout().is_some() {
@@ -1514,9 +1404,9 @@ mod alacritty_adapter {
                 }
             }
             self.drain_term_events(replay, out_events);
+            self.refresh_primary_scrollback_stats();
 
             if !self.is_synchronized_update_active() {
-                self.refresh_primary_scrollback_stats();
                 self.bump_generation();
             }
         }
@@ -1535,10 +1425,10 @@ mod alacritty_adapter {
                 && shape != CursorShape::Hidden;
             let grid_row = &grid[Line(i32::from(row))];
             let col_idx = usize::from(col);
-            let wide = col_idx + 1 < grid_row.len()
-                && grid_row[Column(col_idx + 1)]
+            let wide = col_idx < grid_row.len()
+                && grid_row[Column(col_idx)]
                     .flags
-                    .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER);
+                    .contains(AlacFlags::WIDE_CHAR);
             CursorState {
                 row,
                 col,
@@ -1597,6 +1487,9 @@ mod alacritty_adapter {
             }
             let mut discarded = Vec::new();
             self.force_flush_sync_update(&mut discarded);
+            if self.in_alt() {
+                return;
+            }
             self.term.clear_screen(ClearMode::All);
             self.term.clear_screen(ClearMode::Saved);
             self.term.set_scrolling_region(1, None);
@@ -1605,6 +1498,7 @@ mod alacritty_adapter {
             self.term.goto(0, 0);
             self.term.scroll_display(Scroll::Bottom);
             self.refresh_primary_scrollback_stats();
+            self.force_full_damage = true;
             self.bump_generation();
         }
 
@@ -1632,7 +1526,6 @@ mod alacritty_adapter {
                     scroll_top: &mut self.scroll_top,
                     scroll_bottom: &mut self.scroll_bottom,
                     rows: self.rows,
-                    recent_hyperlinks: &mut self.recent_hyperlinks,
                 };
                 self.processor.stop_sync(&mut handler);
                 self.drain_term_events(false, out_events);
@@ -1642,7 +1535,11 @@ mod alacritty_adapter {
         }
 
         fn set_palette(&mut self, palette: VtPaletteRgb) {
-            self.palette = palette;
+            if self.palette != palette {
+                self.palette = palette;
+                self.force_full_damage = true;
+                self.bump_generation();
+            }
         }
 
         fn palette(&self) -> VtPaletteRgb {
@@ -1670,20 +1567,25 @@ mod alacritty_adapter {
         }
 
         fn take_damage(&mut self) -> VtDamage {
-            if self.last_damage_generation == Some(self.generation) {
+            let forced = std::mem::take(&mut self.force_full_damage);
+            if !forced && self.last_damage_generation == Some(self.generation) {
                 return VtDamage::Partial(Vec::new());
             }
-            let damage = match self.term.damage() {
-                TermDamage::Full => VtDamage::Full,
-                TermDamage::Partial(iter) => {
-                    let lines = iter
-                        .map(|bounds| VtLineDamage {
-                            row: bounds.line.min(usize::from(u16::MAX)) as u16,
-                            left_col: bounds.left.min(usize::from(u16::MAX)) as u16,
-                            right_col: bounds.right.min(usize::from(u16::MAX)) as u16,
-                        })
-                        .collect();
-                    VtDamage::Partial(lines)
+            let damage = if forced {
+                VtDamage::Full
+            } else {
+                match self.term.damage() {
+                    TermDamage::Full => VtDamage::Full,
+                    TermDamage::Partial(iter) => {
+                        let lines = iter
+                            .map(|bounds| VtLineDamage {
+                                row: bounds.line.min(usize::from(u16::MAX)) as u16,
+                                left_col: bounds.left.min(usize::from(u16::MAX)) as u16,
+                                right_col: bounds.right.min(usize::from(u16::MAX)) as u16,
+                            })
+                            .collect();
+                        VtDamage::Partial(lines)
+                    }
                 }
             };
             self.term.reset_damage();
