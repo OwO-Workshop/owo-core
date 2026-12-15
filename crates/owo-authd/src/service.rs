@@ -19,7 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::AuthError;
-use crate::handoff::{render_handoff_markdown, HandoffPlanInput};
+use crate::handoff::{
+    format_handoff_dispatch_error, prepare_clean_handoff_file, render_handoff_markdown,
+    validate_handoff_grace_timeout, HandoffDispatchRequest, HandoffPlanInput,
+    DEFAULT_HANDOFF_GRACE_TIMEOUT,
+};
 use crate::keychain::{CredentialBlob, KeychainBackend, KeychainRef};
 use crate::model::{
     validate_concrete_host_id, validate_query_host_id, validate_slug, AuthConfig, AuthProvider,
@@ -499,6 +503,38 @@ const fn default_true() -> bool {
     true
 }
 
+/// Injectable Tier 2/3 handoff dispatcher invoked on confirmed `auth.switch` and
+/// `auth.switch_confirm` calls with resolved in-memory Keychain/profile env and cleaned
+/// handoff paths. Dispatch errors are logged and surfaced instead of silently swallowed.
+pub trait HandoffDispatcher: Send + Sync {
+    fn dispatch_handoff(&self, req: &HandoffDispatchRequest) -> Result<(), AuthError>;
+}
+
+/// Redacted, metadata-only summary of the most recent Tier 2/3 handoff prepared by
+/// [`AuthService`] (never holds raw credentials).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastHandoffSummary {
+    pub handoff_id: String,
+    pub host_id: String,
+    pub provider: AuthProvider,
+    pub to_profile: String,
+    pub config_dir: Option<String>,
+    pub keychain_env_var: Option<String>,
+    pub grace_timeout_ms: u64,
+    pub active_sessions: Vec<String>,
+    pub handoff_files: Vec<PathBuf>,
+}
+
+struct TunnelRollbackContext {
+    host_id: String,
+    provider: AuthProvider,
+    target_profile: String,
+    switch_id: String,
+    previous_profile: Option<String>,
+    prior_active_status: Option<ProfileStatus>,
+    prior_tunnel: Option<TunnelRecord>,
+}
+
 /// Stateful fleet auth domain service backed by hardened metadata-only [`AuthStore`]
 /// and injectable [`KeychainBackend`].
 pub struct AuthService<K: KeychainBackend> {
@@ -508,6 +544,10 @@ pub struct AuthService<K: KeychainBackend> {
     workspace: crate::workspace::Workspace,
     probe_runner: Option<Box<dyn ProbeRunner>>,
     switch_executor: Option<Box<dyn SwitchExecutor>>,
+    handoff_dispatcher: Option<Box<dyn HandoffDispatcher>>,
+    handoff_grace_timeout: Duration,
+    handoff_scratch_dir: Option<PathBuf>,
+    last_handoff_summary: Option<LastHandoffSummary>,
     provider_quotas: BTreeMap<String, ProviderQuotaReading>,
     seq: AtomicU64,
 }
@@ -524,6 +564,10 @@ impl<K: KeychainBackend> AuthService<K> {
             workspace: crate::workspace::Workspace::default(),
             probe_runner: None,
             switch_executor: None,
+            handoff_dispatcher: None,
+            handoff_grace_timeout: DEFAULT_HANDOFF_GRACE_TIMEOUT,
+            handoff_scratch_dir: None,
+            last_handoff_summary: None,
             provider_quotas: BTreeMap::new(),
             seq: AtomicU64::new(1),
         }
@@ -581,6 +625,36 @@ impl<K: KeychainBackend> AuthService<K> {
     /// Production `owo-authd --serve` installs [`SystemSwitchExecutor`]; tests can inject a mock.
     pub fn set_switch_executor(&mut self, executor: Box<dyn SwitchExecutor>) {
         self.switch_executor = Some(executor);
+    }
+
+    /// Installs a [`HandoffDispatcher`] invoked for Tier 2/3 `auth.switch` (auto-confirm) and
+    /// `auth.switch_confirm` (`approve = true`) with resolved Keychain/profile child env.
+    pub fn set_handoff_dispatcher(&mut self, dispatcher: Box<dyn HandoffDispatcher>) {
+        self.handoff_dispatcher = Some(dispatcher);
+    }
+
+    /// Configures the bounded Tier 2/3 handoff grace timeout (defaults to 10s).
+    pub fn set_handoff_grace_timeout(&mut self, timeout: Duration) -> Result<(), AuthError> {
+        self.handoff_grace_timeout = validate_handoff_grace_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Returns the configured Tier 2/3 handoff grace timeout.
+    #[must_use]
+    pub const fn handoff_grace_timeout(&self) -> Duration {
+        self.handoff_grace_timeout
+    }
+
+    /// Configures the hardened scratch directory where stale `handoff-<session_id>.md` files
+    /// are cleaned prior to Tier 2/3 handoff dispatch.
+    pub fn set_handoff_scratch_dir(&mut self, dir: PathBuf) {
+        self.handoff_scratch_dir = Some(dir);
+    }
+
+    /// Returns the redacted metadata summary for the most recently prepared Tier 2/3 handoff.
+    #[must_use]
+    pub const fn last_handoff_summary(&self) -> Option<&LastHandoffSummary> {
+        self.last_handoff_summary.as_ref()
     }
 
     /// Replaces the active [`AuthConfig`] (e.g. after syncing `config.get` / `config.changed`).
@@ -808,6 +882,11 @@ impl<K: KeychainBackend> AuthService<K> {
                     build_tier1_switch_command(req.provider, &req.profile)?
                 {
                     if req.provider.affects_tunnel() {
+                        let prior_active_status = self
+                            .store
+                            .get_active_profile(&host_id, req.provider)?
+                            .map(|p| p.status);
+                        let prior_tunnel = self.store.get_tunnel_state(&host_id, req.provider)?;
                         let switch_id = self.next_id("sw", now);
                         let rec = TunnelRecord {
                             host_id: host_id.clone(),
@@ -826,6 +905,15 @@ impl<K: KeychainBackend> AuthService<K> {
                             Some(&rec),
                         )?;
 
+                        let rollback_ctx = TunnelRollbackContext {
+                            host_id: host_id.clone(),
+                            provider: req.provider,
+                            target_profile: req.profile.clone(),
+                            switch_id: switch_id.clone(),
+                            previous_profile: previous_profile.clone(),
+                            prior_active_status,
+                            prior_tunnel,
+                        };
                         let run_res = match self.switch_executor.as_deref() {
                             Some(exec) => exec.run(program, &args),
                             None => unreachable_executor_err(program),
@@ -858,23 +946,7 @@ impl<K: KeychainBackend> AuthService<K> {
                                     &out.stderr,
                                     &out.stdout,
                                 );
-                                let _ = self.fail_reconnect(&ReconnectFailRequest {
-                                    host_id: Some(host_id.clone()),
-                                    provider: req.provider,
-                                    switch_id: Some(switch_id),
-                                    reason: detail.clone(),
-                                });
-                                if let Some(ref prev) = previous_profile {
-                                    if prev != &req.profile {
-                                        let _ = self.store.activate_profile_with_tunnel(
-                                            &host_id,
-                                            req.provider,
-                                            prev,
-                                            None,
-                                            None,
-                                        );
-                                    }
-                                }
+                                self.rollback_failed_tunnel_switch(rollback_ctx, &detail)?;
                                 return Err(AuthError::CommandFailed {
                                     command: program.to_owned(),
                                     details: detail,
@@ -883,23 +955,7 @@ impl<K: KeychainBackend> AuthService<K> {
                             Err(err) => {
                                 let detail =
                                     sanitize_cli_failure(program, None, &err.to_string(), "");
-                                let _ = self.fail_reconnect(&ReconnectFailRequest {
-                                    host_id: Some(host_id.clone()),
-                                    provider: req.provider,
-                                    switch_id: Some(switch_id),
-                                    reason: detail.clone(),
-                                });
-                                if let Some(ref prev) = previous_profile {
-                                    if prev != &req.profile {
-                                        let _ = self.store.activate_profile_with_tunnel(
-                                            &host_id,
-                                            req.provider,
-                                            prev,
-                                            None,
-                                            None,
-                                        );
-                                    }
-                                }
+                                self.rollback_failed_tunnel_switch(rollback_ctx, &detail)?;
                                 return Err(AuthError::CommandFailed {
                                     command: program.to_owned(),
                                     details: detail,
@@ -940,13 +996,19 @@ impl<K: KeychainBackend> AuthService<K> {
                                     &out.stderr,
                                     &out.stdout,
                                 );
-                                let _ = self.store.update_profile_probe(
+                                if let Err(db_err) = self.store.update_profile_probe(
                                     &host_id,
                                     req.provider,
                                     &req.profile,
                                     ProfileStatus::NeedsLogin,
                                     target.expires_at_unix_ms,
-                                );
+                                ) {
+                                    eprintln!(
+                                        "owo-authd: failed to mark '{}'/'{}' needs_login after switch failure: {db_err}",
+                                        req.provider.as_str(),
+                                        req.profile
+                                    );
+                                }
                                 return Err(AuthError::CommandFailed {
                                     command: program.to_owned(),
                                     details: detail,
@@ -955,13 +1017,19 @@ impl<K: KeychainBackend> AuthService<K> {
                             Err(err) => {
                                 let detail =
                                     sanitize_cli_failure(program, None, &err.to_string(), "");
-                                let _ = self.store.update_profile_probe(
+                                if let Err(db_err) = self.store.update_profile_probe(
                                     &host_id,
                                     req.provider,
                                     &req.profile,
                                     ProfileStatus::NeedsLogin,
                                     target.expires_at_unix_ms,
-                                );
+                                ) {
+                                    eprintln!(
+                                        "owo-authd: failed to mark '{}'/'{}' needs_login after switch error: {db_err}",
+                                        req.provider.as_str(),
+                                        req.profile
+                                    );
+                                }
                                 return Err(AuthError::CommandFailed {
                                     command: program.to_owned(),
                                     details: detail,
@@ -1027,17 +1095,19 @@ impl<K: KeychainBackend> AuthService<K> {
             sessions.insert(rec.session_id);
         }
 
+        let active_sessions: Vec<String> = sessions.into_iter().collect();
         let handoff_id = self.next_id("hnd", now);
-        let handoff_markdown = render_handoff_markdown(&HandoffPlanInput {
+        let plan = HandoffPlanInput {
             handoff_id: handoff_id.clone(),
             host_id: host_id.clone(),
             provider: req.provider,
             tier,
             from_profile: active_profile.clone(),
             to_profile: req.profile.clone(),
-            active_sessions: sessions.into_iter().collect(),
+            active_sessions,
             config_dir: target.config_dir,
-        })?;
+        };
+        let handoff_markdown = render_handoff_markdown(&plan)?;
 
         if self.config.switch_confirm {
             let record = HandoffRecord {
@@ -1075,9 +1145,9 @@ impl<K: KeychainBackend> AuthService<K> {
             });
         }
 
-        // Auto-magic mode (`auth.switch_confirm == false`): resolve Keychain ref in memory
-        // (zeroizing on drop; never written to SQLite/logs) then atomically activate + log handoff.
-        let _resolved_child_env = self.resolve_child_env(&host_id, req.provider, &req.profile)?;
+        // Auto-magic mode (`auth.switch_confirm == false`): resolve Keychain + profile env in
+        // memory, clean stale handoff files, and dispatch before atomically activating.
+        self.prepare_and_dispatch_handoff(plan)?;
         let mut record = HandoffRecord {
             handoff_id,
             host_id: host_id.clone(),
@@ -1124,10 +1194,38 @@ impl<K: KeychainBackend> AuthService<K> {
         }
 
         if req.approve {
-            // Verify/resolve target Keychain credential in memory before applying handoff
-            // (zeroized on drop; never persisted to SQLite, StateTable, or logs).
-            let _resolved_child_env =
-                self.resolve_child_env(&host_id, existing.provider, &existing.to_profile)?;
+            if existing.host_id != host_id {
+                return Err(AuthError::Conflict(format!(
+                    "handoff '{}' is scoped to host '{}', not '{host_id}'",
+                    req.handoff_id, existing.host_id
+                )));
+            }
+            if existing.status != HandoffStatus::PendingConfirm {
+                return Err(AuthError::Conflict(format!(
+                    "handoff '{}' is already resolved with status '{}'",
+                    req.handoff_id,
+                    existing.status.as_str()
+                )));
+            }
+            let target_config_dir = self
+                .store
+                .get_profile(&host_id, existing.provider, &existing.to_profile)?
+                .and_then(|rec| rec.config_dir);
+            let active_sessions = self.collect_handoff_sessions(
+                &host_id,
+                existing.provider,
+                &existing.handoff_markdown,
+            )?;
+            self.prepare_and_dispatch_handoff(HandoffPlanInput {
+                handoff_id: existing.handoff_id,
+                host_id: host_id.clone(),
+                provider: existing.provider,
+                tier: existing.tier,
+                from_profile: existing.from_profile,
+                to_profile: existing.to_profile,
+                active_sessions,
+                config_dir: target_config_dir,
+            })?;
         }
 
         let (resolved, previous_profile) =
@@ -1152,6 +1250,140 @@ impl<K: KeychainBackend> AuthService<K> {
             handoff: Some(resolved),
             tunnel: None,
         })
+    }
+
+    fn rollback_failed_tunnel_switch(
+        &mut self,
+        ctx: TunnelRollbackContext,
+        detail: &str,
+    ) -> Result<(), AuthError> {
+        if let Err(err) = self.fail_reconnect(&ReconnectFailRequest {
+            host_id: Some(ctx.host_id.clone()),
+            provider: ctx.provider,
+            switch_id: Some(ctx.switch_id),
+            reason: detail.to_owned(),
+        }) {
+            eprintln!(
+                "owo-authd: failed to record tunnel reconnect failure for '{}': {err}",
+                ctx.provider.as_str()
+            );
+            return Err(err);
+        }
+        if let Some(prev) = ctx.previous_profile {
+            if prev != ctx.target_profile {
+                let now = now_unix_ms();
+                let restored_tunnel = match ctx.prior_tunnel {
+                    Some(mut prior) => {
+                        if prior.state == TunnelState::Reconnecting {
+                            prior.state = TunnelState::Connected;
+                            prior.reason = None;
+                        }
+                        if prior.target_profile.is_none() {
+                            prior.target_profile = Some(prev.clone());
+                        }
+                        prior.updated_at_unix_ms = now;
+                        prior
+                    }
+                    None => TunnelRecord {
+                        host_id: ctx.host_id.clone(),
+                        provider: ctx.provider,
+                        state: if ctx.prior_active_status == Some(ProfileStatus::NeedsLogin) {
+                            TunnelState::Disconnected
+                        } else {
+                            TunnelState::Connected
+                        },
+                        target_profile: Some(prev.clone()),
+                        switch_id: None,
+                        reason: None,
+                        updated_at_unix_ms: now,
+                    },
+                };
+                if let Err(err) = self.store.activate_profile_with_tunnel(
+                    &ctx.host_id,
+                    ctx.provider,
+                    &prev,
+                    None,
+                    Some(&restored_tunnel),
+                ) {
+                    eprintln!(
+                        "owo-authd: failed to roll back '{}' tunnel to prior profile '{prev}': {err}",
+                        ctx.provider.as_str()
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_and_dispatch_handoff(&mut self, plan: HandoffPlanInput) -> Result<(), AuthError> {
+        let keychain_env = self.resolve_child_env(&plan.host_id, plan.provider, &plan.to_profile)?;
+        let mut handoff_files = Vec::new();
+        if let Some(ref scratch_dir) = self.handoff_scratch_dir {
+            for sid in &plan.active_sessions {
+                handoff_files.push(prepare_clean_handoff_file(scratch_dir, sid)?);
+            }
+        }
+        let provider = plan.provider;
+        let to_profile = plan.to_profile.clone();
+        let dispatch_req = HandoffDispatchRequest::new(
+            plan,
+            handoff_files.clone(),
+            self.handoff_grace_timeout,
+            keychain_env,
+        )?;
+        if let Some(dispatcher) = self.handoff_dispatcher.as_deref() {
+            if let Err(err) = dispatcher.dispatch_handoff(&dispatch_req) {
+                let sanitized =
+                    format_handoff_dispatch_error(provider, &to_profile, &err.to_string());
+                eprintln!("owo-authd: {sanitized}");
+                return Err(AuthError::CommandFailed {
+                    command: "ptyd.auth_handoff".to_owned(),
+                    details: sanitized,
+                });
+            }
+        }
+        self.last_handoff_summary = Some(LastHandoffSummary {
+            handoff_id: dispatch_req.handoff_id.clone(),
+            host_id: dispatch_req.host_id.clone(),
+            provider: dispatch_req.provider,
+            to_profile: dispatch_req.to_profile.clone(),
+            config_dir: dispatch_req.config_dir.clone(),
+            keychain_env_var: dispatch_req.keychain_env_var().map(str::to_owned),
+            grace_timeout_ms: u64::try_from(dispatch_req.grace_timeout.as_millis())
+                .unwrap_or(u64::MAX),
+            active_sessions: dispatch_req.active_sessions.clone(),
+            handoff_files,
+        });
+        Ok(())
+    }
+
+    fn collect_handoff_sessions(
+        &self,
+        host_id: &str,
+        provider: AuthProvider,
+        handoff_markdown: &str,
+    ) -> Result<Vec<String>, AuthError> {
+        let mut sessions = BTreeSet::new();
+        for rec in self.store.list_sessions_for_provider(host_id, provider)? {
+            sessions.insert(rec.session_id);
+        }
+        for line in handoff_markdown.lines() {
+            let mut rest = line;
+            while let Some(idx) = rest.find("handoff-") {
+                let after = &rest[idx + "handoff-".len()..];
+                if let Some(end) = after.find(".md") {
+                    let candidate = &after[..end];
+                    if validate_slug("session_id", candidate).is_ok() {
+                        sessions.insert(candidate.to_owned());
+                    }
+                    rest = &after[end + ".md".len()..];
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(sessions.into_iter().collect())
     }
 
     /// Clears a tunnel-affecting `reconnecting` state back to `connected` cleanly.

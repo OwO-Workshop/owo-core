@@ -1721,7 +1721,8 @@ fn tier1_cli_switch_runner_executes_validated_args_and_rolls_back_on_failure(
         ))
     );
 
-    // 4. Failing Tier 1 `tailscale` marks tunnel Disconnected, target NeedsLogin, and rolls back active profile to `corp`.
+    // 4. Failing Tier 1 `tailscale` marks target NeedsLogin, rolls back active profile to `corp`,
+    //    and restores `corp`'s prior `Connected` tunnel state instead of stranding `Disconnected`.
     mock_exec.set_output(1, "tailnet unreachable");
     assert!(svc
         .switch(&SwitchRequest {
@@ -1743,9 +1744,11 @@ fn tier1_cli_switch_runner_executes_validated_args_and_rolls_back_on_failure(
         .ok_or("home ts")?;
     assert_eq!(ts_home.status, ProfileStatus::NeedsLogin);
     let ts_tunnels = svc.store().list_tunnel_states("local")?;
-    assert!(ts_tunnels
-        .iter()
-        .any(|t| t.provider == AuthProvider::Tailscale && t.state == TunnelState::Disconnected));
+    assert!(ts_tunnels.iter().any(|t| {
+        t.provider == AuthProvider::Tailscale
+            && t.state == TunnelState::Connected
+            && t.target_profile.as_deref() == Some("corp")
+    }));
 
     // 5. Tier 1 `aws` invokes `aws configure list --profile staging`.
     mock_exec.set_output(0, "");
@@ -2872,4 +2875,486 @@ fn issue_303_authd_serve_binary_wires_scheduled_probe_and_auth_probe(
     let _ = child.wait();
     server.stop();
     test_result
+}
+
+#[test]
+fn issue_335_failed_tier1_tunnel_switch_restores_prior_tunnel_record_and_clears_alert(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    let exec_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let exec_out = Arc::new(std::sync::Mutex::new(SwitchCommandOutput {
+        status_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }));
+    let mock_exec = MockSwitchExecutor {
+        calls: Arc::clone(&exec_calls),
+        next_output: Arc::clone(&exec_out),
+    };
+    svc.set_switch_executor(Box::new(MockSwitchExecutor {
+        calls: Arc::clone(&exec_calls),
+        next_output: Arc::clone(&exec_out),
+    }));
+
+    for (prov, prof, active) in [
+        (AuthProvider::Tailscale, "corp", true),
+        (AuthProvider::Tailscale, "home", false),
+        (AuthProvider::Aws, "dev", true),
+        (AuthProvider::Aws, "staging", false),
+    ] {
+        let _ = svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".into(),
+            provider: prov,
+            profile: prof.into(),
+            account_label: format!("{}-{prof}", prov.as_str()),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: active,
+        })?;
+    }
+
+    // Establish an explicit Connected tunnel on `corp`.
+    mock_exec.set_output(0, "");
+    let connected = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Tailscale,
+        profile: "corp".into(),
+        active_sessions: Vec::new(),
+        require_immediate: false,
+    })?;
+    assert_eq!(
+        connected.tunnel.as_ref().map(|t| t.state),
+        Some(TunnelState::Connected)
+    );
+
+    // Fail switching to `home`: active profile must roll back to `corp`, tunnel must restore to Connected (no Alert).
+    mock_exec.set_output(1, "tailnet unreachable");
+    assert!(svc
+        .switch(&SwitchRequest {
+            host_id: Some("local".into()),
+            provider: AuthProvider::Tailscale,
+            profile: "home".into(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })
+        .is_err());
+
+    let active_ts = svc
+        .store()
+        .get_active_profile("local", AuthProvider::Tailscale)?
+        .ok_or("missing active tailscale profile")?;
+    assert_eq!(active_ts.profile, "corp");
+    let failed_home = svc
+        .store()
+        .get_profile("local", AuthProvider::Tailscale, "home")?
+        .ok_or("missing home profile")?;
+    assert_eq!(failed_home.status, ProfileStatus::NeedsLogin);
+    let ts_tunnel = svc
+        .store()
+        .get_tunnel_state("local", AuthProvider::Tailscale)?
+        .ok_or("missing tailscale tunnel state")?;
+    assert_eq!(ts_tunnel.state, TunnelState::Connected);
+    assert_eq!(ts_tunnel.target_profile.as_deref(), Some("corp"));
+
+    // Fail switching `aws` from initial `dev` (no prior tunnel row) to `staging`: must restore Connected for `dev`.
+    mock_exec.set_output(1, "sso session expired");
+    assert!(svc
+        .switch(&SwitchRequest {
+            host_id: Some("local".into()),
+            provider: AuthProvider::Aws,
+            profile: "staging".into(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })
+        .is_err());
+    let aws_tunnel = svc
+        .store()
+        .get_tunnel_state("local", AuthProvider::Aws)?
+        .ok_or("missing aws tunnel state")?;
+    assert_eq!(aws_tunnel.state, TunnelState::Connected);
+    assert_eq!(aws_tunnel.target_profile.as_deref(), Some("dev"));
+
+    let pubs = svc.build_state_publications()?;
+    let host_pub = pubs
+        .iter()
+        .find(|p| p.key == "host.local")
+        .ok_or("missing host.local publication")?;
+    assert_eq!(host_pub.summary_state, Some(SummaryState::Happy));
+
+    // Failing to re-switch onto the already-active profile (no other prior profile to roll back to)
+    // must keep the tunnel Disconnected and raise SummaryState::Alert.
+    mock_exec.set_output(1, "active profile rejected");
+    assert!(svc
+        .switch(&SwitchRequest {
+            host_id: Some("local".into()),
+            provider: AuthProvider::Tailscale,
+            profile: "corp".into(),
+            active_sessions: Vec::new(),
+            require_immediate: false,
+        })
+        .is_err());
+    let ts_after_same = svc
+        .store()
+        .get_tunnel_state("local", AuthProvider::Tailscale)?
+        .ok_or("missing tailscale tunnel after same-profile failure")?;
+    assert_eq!(ts_after_same.state, TunnelState::Disconnected);
+    let pubs_after = svc.build_state_publications()?;
+    let host_pub_after = pubs_after
+        .iter()
+        .find(|p| p.key == "host.local")
+        .ok_or("missing host.local publication after same-profile failure")?;
+    assert_eq!(host_pub_after.summary_state, Some(SummaryState::Alert));
+    Ok(())
+}
+
+#[test]
+fn issue_335_workspace_refresh_clears_failed_and_stale_for_non_git_and_disabled_gh(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let non_git_workspace = dir.path().join("new-folder-preset");
+    fs::create_dir_all(&non_git_workspace)?;
+    let db_path = dir.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(
+        store,
+        MemoryKeychainBackend::new(),
+        AuthConfig::from_provider_names(["gh"], true)?,
+    );
+    // Point workspace refresh at the real `owo-auth-probe` binary with empty PATH so no host CLI runs.
+    let probe_bin = env!("CARGO_BIN_EXE_owo-auth-probe");
+    let wrapper = dir.path().join("probe-no-path");
+    write_executable(
+        &wrapper,
+        &format!("#!/bin/sh\nPATH=/nonexistent exec \"{probe_bin}\" \"$@\"\n"),
+    )?;
+    svc.set_workspace_helper(wrapper, Duration::from_secs(5));
+
+    let (started, _) = svc.dispatch_action(
+        "workspace_refresh",
+        json!({ "cwd": non_git_workspace }),
+    )?;
+    assert_eq!(started.get("refreshing"), Some(&Value::Bool(true)));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let final_status = loop {
+        let (status, _) = svc.dispatch_action(
+            "workspace_status",
+            json!({ "cwd": non_git_workspace }),
+        )?;
+        if status.get("refreshing") == Some(&Value::Bool(false)) {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("timed out waiting for non-git workspace_refresh".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(final_status.get("failed"), Some(&Value::Bool(false)));
+    assert_eq!(final_status.get("stale"), Some(&Value::Bool(false)));
+    assert!(final_status
+        .get("updated_unix_ms")
+        .and_then(Value::as_u64)
+        .is_some());
+    assert_eq!(final_status.get("tickets"), Some(&json!([])));
+
+    // Also test a git directory when `gh` provider is disabled: must NOT fail or stay stale.
+    let git_workspace = dir.path().join("git-repo-disabled-gh");
+    fs::create_dir_all(git_workspace.join(".git"))?;
+    svc.set_config(AuthConfig::from_provider_names::<[&str; 0], &str>([], true)?);
+    let (started2, _) = svc.dispatch_action(
+        "workspace_refresh",
+        json!({ "cwd": git_workspace }),
+    )?;
+    assert_eq!(started2.get("refreshing"), Some(&Value::Bool(true)));
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    let disabled_status = loop {
+        let (status, _) = svc.dispatch_action(
+            "workspace_status",
+            json!({ "cwd": git_workspace }),
+        )?;
+        if status.get("refreshing") == Some(&Value::Bool(false)) {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline2 {
+            return Err("timed out waiting for disabled-gh workspace_refresh".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(disabled_status.get("failed"), Some(&Value::Bool(false)));
+    assert_eq!(disabled_status.get("stale"), Some(&Value::Bool(false)));
+    assert_eq!(disabled_status.get("tickets"), Some(&json!([])));
+
+    // Actual `gh` CLI failure in a git repo with `gh` enabled must still report failed/stale.
+    let failing_git_workspace = dir.path().join("git-repo-gh-error");
+    fs::create_dir_all(failing_git_workspace.join(".git"))?;
+    svc.set_config(AuthConfig::from_provider_names(["gh"], true)?);
+    let (started3, _) = svc.dispatch_action(
+        "workspace_refresh",
+        json!({ "cwd": failing_git_workspace }),
+    )?;
+    assert_eq!(started3.get("refreshing"), Some(&Value::Bool(true)));
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(5);
+    let err_status = loop {
+        let (status, _) = svc.dispatch_action(
+            "workspace_status",
+            json!({ "cwd": failing_git_workspace }),
+        )?;
+        if status.get("refreshing") == Some(&Value::Bool(false)) {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline3 {
+            return Err("timed out waiting for failing-gh workspace_refresh".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(err_status.get("failed"), Some(&Value::Bool(true)));
+    assert_eq!(err_status.get("stale"), Some(&Value::Bool(true)));
+    Ok(())
+}
+
+#[test]
+fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_surfaces_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_authd::handoff::{
+        is_non_empty_handoff_file, wait_for_handoff_files, HandoffDispatchRequest,
+        DEFAULT_HANDOFF_GRACE_TIMEOUT,
+    };
+    use owo_authd::service::HandoffDispatcher;
+
+    #[derive(Default)]
+    struct RecordedDispatch {
+        env_var_name: Option<String>,
+        child_env_matched: bool,
+        profile_env: Vec<(String, String)>,
+        grace_timeout: Duration,
+        handoff_files_existed_before_prompt: Vec<bool>,
+    }
+
+    struct RecordingDispatcher {
+        expected_val: String,
+        fail_with: Arc<std::sync::Mutex<Option<String>>>,
+        records: Arc<std::sync::Mutex<Vec<RecordedDispatch>>>,
+    }
+
+    impl HandoffDispatcher for RecordingDispatcher {
+        fn dispatch_handoff(&self, req: &HandoffDispatchRequest) -> Result<(), AuthError> {
+            if let Ok(guard) = self.fail_with.lock() {
+                if let Some(ref msg) = *guard {
+                    return Err(AuthError::CommandFailed {
+                        command: "ptyd.auth_handoff".to_owned(),
+                        details: msg.clone(),
+                    });
+                }
+            }
+            // Verify direct in-memory child env injection via `/usr/bin/env`.
+            let mut cmd = std::process::Command::new("/usr/bin/env");
+            cmd.env_clear();
+            req.apply_child_env(&mut cmd)?;
+            let out = cmd
+                .output()
+                .map_err(|err| AuthError::InvalidParams(err.to_string()))?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let matched = req.keychain_env_var().is_some_and(|var| {
+                stdout
+                    .lines()
+                    .any(|line| line == format!("{var}={}", self.expected_val))
+            });
+            let existed = req.handoff_files.iter().map(|p| p.exists()).collect();
+            if let Ok(mut guard) = self.records.lock() {
+                guard.push(RecordedDispatch {
+                    env_var_name: req.keychain_env_var().map(str::to_owned),
+                    child_env_matched: matched,
+                    profile_env: req.profile_env.clone(),
+                    grace_timeout: req.grace_timeout,
+                    handoff_files_existed_before_prompt: existed,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("authd.db");
+    let scratch_dir = dir.path().join("handoff-scratch");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    assert_eq!(svc.handoff_grace_timeout(), DEFAULT_HANDOFF_GRACE_TIMEOUT);
+    assert!(svc
+        .set_handoff_grace_timeout(Duration::from_millis(50))
+        .is_err());
+    svc.set_handoff_grace_timeout(Duration::from_secs(12))?;
+    assert_eq!(svc.handoff_grace_timeout(), Duration::from_secs(12));
+    svc.set_handoff_scratch_dir(scratch_dir.clone());
+
+    let fixture_val = synthetic_api_fixture("Tier23Delivery");
+    let fail_with: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let records: Arc<std::sync::Mutex<Vec<RecordedDispatch>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    svc.set_handoff_dispatcher(Box::new(RecordingDispatcher {
+        expected_val: fixture_val.clone(),
+        fail_with: Arc::clone(&fail_with),
+        records: Arc::clone(&records),
+    }));
+
+    // Register Claude (Tier 2) and Codex (Tier 3) profiles with config_dir + Keychain credentials.
+    for (prov, prof, dir_hint, active) in [
+        (AuthProvider::Claude, "personal", "/tmp/claude-personal", true),
+        (AuthProvider::Claude, "team-pro", "/tmp/claude-team", false),
+        (AuthProvider::Codex, "personal", "/tmp/codex-personal", true),
+        (AuthProvider::Codex, "corp", "/tmp/codex-corp", false),
+    ] {
+        let _ = svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".into(),
+            provider: prov,
+            profile: prof.into(),
+            account_label: format!("{}-{prof}", prov.as_str()),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: Some(dir_hint.into()),
+            keychain_ref: None,
+            set_active: active,
+        })?;
+    }
+    let _ = svc.store_credential(
+        "local",
+        AuthProvider::Claude,
+        "team-pro",
+        &CredentialBlob::from_utf8(fixture_val.clone())?,
+    )?;
+    let _ = svc.store_credential(
+        "local",
+        AuthProvider::Codex,
+        "corp",
+        &CredentialBlob::from_utf8(fixture_val.clone())?,
+    )?;
+
+    // Plant a stale pre-existing `handoff-ses_claude_01.md` from a previous switch.
+    fs::create_dir_all(&scratch_dir)?;
+    let stale_file = scratch_dir.join("handoff-ses_claude_01.md");
+    fs::write(&stale_file, "# old switch notes\n")?;
+    assert!(is_non_empty_handoff_file(&stale_file)?);
+
+    // 1. Confirm-gated Tier 2 switch: when dispatcher fails (ResErr), error is surfaced & redacted
+    //    and active profile + pending handoff remain intact for retry.
+    let pending = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Claude,
+        profile: "team-pro".into(),
+        active_sessions: vec!["ses_claude_01".into()],
+        require_immediate: false,
+    })?;
+    let handoff_id = pending
+        .handoff
+        .as_ref()
+        .ok_or("missing pending handoff")?
+        .handoff_id
+        .clone();
+
+    if let Ok(mut g) = fail_with.lock() {
+        *g = Some(format!("ptyd rejected with {fixture_val}"));
+    }
+    let failed_confirm = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("local".into()),
+        handoff_id: handoff_id.clone(),
+        approve: true,
+    });
+    match failed_confirm {
+        Err(AuthError::CommandFailed { command, details }) => {
+            assert_eq!(command, "ptyd.auth_handoff");
+            assert!(!details.contains(&fixture_val));
+            assert!(details.contains("redacted"));
+        }
+        other => {
+            return Err(format!(
+                "expected CommandFailed on handoff error, got {:?}",
+                other.err().map(|e| e.error_code())
+            )
+            .into());
+        }
+    }
+    // Active profile must still be `personal` and handoff still `PendingConfirm`.
+    assert_eq!(
+        svc.store()
+            .get_active_profile("local", AuthProvider::Claude)?
+            .map(|p| p.profile)
+            .as_deref(),
+        Some("personal")
+    );
+
+    // 2. Clear injected failure and retry confirm: stale file is cleaned before prompting,
+    //    resolved Keychain env + CLAUDE_CONFIG_DIR are injected into child env, and DB stays secret-free.
+    fs::write(&stale_file, "# stale again before retry\n")?;
+    if let Ok(mut g) = fail_with.lock() {
+        *g = None;
+    }
+    let confirmed = svc.switch_confirm(&SwitchConfirmRequest {
+        host_id: Some("local".into()),
+        handoff_id,
+        approve: true,
+    })?;
+    assert!(confirmed.applied);
+    assert!(!stale_file.exists());
+
+    // Wait helper must not return in 0ms now that stale file was removed.
+    let empty_wait = wait_for_handoff_files(
+        std::slice::from_ref(&stale_file),
+        Duration::from_millis(40),
+        Some(Duration::from_millis(10)),
+    )?;
+    assert!(empty_wait.timed_out);
+    assert!(empty_wait.elapsed >= Duration::from_millis(30));
+
+    // 3. Auto-confirm Tier 3 (`codex`) switch (`auth.switch_confirm = false`) delivers OPENAI_API_KEY + CODEX_HOME.
+    svc.set_config(AuthConfig::from_provider_names(["claude", "codex"], false)?);
+    let codex_res = svc.switch(&SwitchRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Codex,
+        profile: "corp".into(),
+        active_sessions: vec!["ses_codex_01".into()],
+        require_immediate: false,
+    })?;
+    assert!(codex_res.applied);
+
+    let recorded = records
+        .lock()
+        .map_err(|_| "records lock poisoned")?;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].env_var_name.as_deref(), Some("ANTHROPIC_API_KEY"));
+    assert!(recorded[0].child_env_matched);
+    assert!(recorded[0]
+        .profile_env
+        .iter()
+        .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == "/tmp/claude-team"));
+    assert_eq!(recorded[0].grace_timeout, Duration::from_secs(12));
+    assert_eq!(recorded[0].handoff_files_existed_before_prompt, vec![false]);
+
+    assert_eq!(recorded[1].env_var_name.as_deref(), Some("OPENAI_API_KEY"));
+    assert!(recorded[1].child_env_matched);
+    assert!(recorded[1]
+        .profile_env
+        .iter()
+        .any(|(k, v)| k == "CODEX_HOME" && v == "/tmp/codex-corp"));
+    drop(recorded);
+
+    let summary = svc
+        .last_handoff_summary()
+        .ok_or("missing last_handoff_summary")?;
+    assert_eq!(summary.keychain_env_var.as_deref(), Some("OPENAI_API_KEY"));
+    assert_eq!(summary.grace_timeout_ms, 12_000);
+
+    // Neither JSON outputs nor SQLite may contain the raw credential fixture.
+    assert!(!serde_json::to_string(&confirmed)?.contains(&fixture_val));
+    assert!(!serde_json::to_string(&codex_res)?.contains(&fixture_val));
+    let db_bytes = fs::read(&db_path)?;
+    assert!(!db_bytes
+        .windows(fixture_val.len())
+        .any(|w| w == fixture_val.as_bytes()));
+    Ok(())
 }
