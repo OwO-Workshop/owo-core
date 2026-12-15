@@ -8,6 +8,9 @@ use owo_mux::clock::ManualClock;
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::{BoringShell, PtyShellAction};
+use owo_mux::terminal_input::{
+    encode_key_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
+};
 use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalColor, Vt100Screen};
 use owo_mux::DisplayMode;
 
@@ -457,8 +460,8 @@ fn keyup_preserves_held_modifiers_emits_kitty_release_and_modal_blocks_ctrl() ->
     peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(mux_stream)?;
 
-    // Enable Kitty DISAMBIGUATE_ESC_CODES (1) + REPORT_EVENT_TYPES (2) = flags 3.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
+    // Enable Kitty DISAMBIGUATE_ESC_CODES (1) + REPORT_EVENT_TYPES (2) + REPORT_ALL_KEYS_AS_ESC (8) = flags 11.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>11u");
 
     // Hold Shift, press + release 'a', verify Shift remains held after KeyUp('a'), then release Shift.
     shell.inject_batch(
@@ -658,5 +661,256 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
         (a_offset_cols - 2.0).abs() < 0.5,
         "hidden wide glyph on row 1 must reserve 2 cells before 'a' (got {a_offset_cols})"
     );
+    Ok(())
+}
+
+#[test]
+fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+
+    let mut term = PtyStreamTerminal::new_empty("replay-silent", 80, 10)?;
+    term.set_theme_colors(&theme);
+    term.attach_stream(mux_stream)?;
+
+    // Historical scrollback containing DSR (CSI 6 n / 5 n), DA1 (CSI c), DA2 (CSI > c),
+    // Kitty mode query (CSI ? u), OSC 10/11/12/4 color queries, CSI 14/18 t size queries,
+    // stale OSC 52 clipboard overwrite, historical BEL, passive OSC 2/7 metadata,
+    // visible output, and a truncated ?2026h synchronized update frame.
+    let replay_payload = concat!(
+        "\x1b]2;restored-title\x07",
+        "\x1b]7;file://localhost/tmp/reattached\x07",
+        "REPLAY_LINE_1\r\n",
+        "\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b[?u",
+        "\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07\x1b]4;1;?\x07",
+        "\x1b[14t\x1b[18t",
+        "\x1b]52;c;c3RhbGUtY2xpcGJvYXJk\x07",
+        "\x07",
+        "\x1b[?2026hREPLAY_LINE_2\x1b[6n\x1b]52;c;c3luYy1zdGFsZQ==\x07",
+    );
+    term.feed_replay_bytes(replay_payload.as_bytes());
+
+    assert!(
+        !term.screen().has_pending_pty_writes(),
+        "feed_replay_bytes must discard all DSR/DA/Kitty/OSC/size query replies"
+    );
+    assert!(term.screen_mut().take_pending_pty_writes().is_empty());
+    assert_eq!(
+        term.take_pending_clipboard_store(),
+        None,
+        "feed_replay_bytes must discard stale OSC 52 clipboard writes"
+    );
+    assert!(
+        !term.screen().is_synchronized_update_active(),
+        "truncated ?2026h in replay must be flushed so the screen is immediately visible"
+    );
+    assert_eq!(term.screen().bell_count(), 0);
+    assert_eq!(term.screen().title(), Some("restored-title"));
+    assert_eq!(term.screen().cwd(), Some("/tmp/reattached"));
+    assert_eq!(term.screen().line_text(0).as_deref(), Some("REPLAY_LINE_1"));
+    assert_eq!(term.screen().line_text(1).as_deref(), Some("REPLAY_LINE_2"));
+
+    // Polling the attached live PTY socket must NOT blast any stale replay replies into PTY stdin.
+    let _ = term.poll_output()?;
+    assert_eq!(
+        read_available(&mut peer)?,
+        Vec::<u8>::new(),
+        "live PTY peer must receive zero bytes from historical scrollback replay"
+    );
+
+    // Clear scrollback resets saved history + visible grid + cursor to (0, 0).
+    for i in 0..15 {
+        term.screen_mut()
+            .feed_bytes(format!("hist-{i}\r\n").as_bytes());
+    }
+    assert!(term.screen().scrollback_len() > 0);
+    term.clear_scrollback();
+    assert_eq!(term.screen().scrollback_len(), 0);
+    assert!(term.screen().scrollback().is_empty());
+    assert_eq!(term.screen().scrollback_bytes(), 0);
+    assert_eq!(term.screen().scroll_offset(), 0);
+    assert_eq!(term.screen().cursor(), (0, 0));
+    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+    Ok(())
+}
+
+#[test]
+fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult {
+    let clock = ManualClock::new(100);
+    let mut shell = BoringShell::default();
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+
+    // CSI > 3 u enables DISAMBIGUATE_ESC_CODES | REPORT_EVENT_TYPES without REPORT_ALL_KEYS_AS_ESC.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
+    let csi_3u = shell.terminal().screen().term_mode();
+    let none = TerminalModifiers::default();
+    let shift = TerminalModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let h_key = TerminalKey::Char {
+        base: 'h',
+        shifted: Some('H'),
+        text: Some('h'),
+    };
+
+    assert_eq!(
+        encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_3u),
+        None
+    );
+    assert_eq!(
+        encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_3u),
+        None
+    );
+    assert_eq!(
+        encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_3u),
+        None
+    );
+    assert_eq!(
+        encode_key_event(
+            TerminalKey::Backspace,
+            none,
+            TerminalKeyEventKind::Release,
+            csi_3u,
+        ),
+        None
+    );
+    assert_eq!(
+        encode_key_event(TerminalKey::Enter, shift, TerminalKeyEventKind::Release, csi_3u),
+        Some(b"\x1b[13;2:3u".to_vec())
+    );
+
+    // End-to-end via BoringShell KeyUp: releasing plain 'h', Enter, Tab, Backspace emits zero bytes.
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyUp {
+                key: "h".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Tab".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Backspace".into(),
+                modifiers: Vec::new(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        read_available(&mut peer)?,
+        Vec::<u8>::new(),
+        "CSI > 3 u without REPORT_ALL_KEYS_AS_ESC must NOT emit :3 release for plain keys"
+    );
+
+    // Enabling REPORT_ALL_KEYS_AS_ESC (CSI > 11 u) DOES emit :3 release sequences.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>11u");
+    let csi_11u = shell.terminal().screen().term_mode();
+    assert_eq!(
+        encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_11u),
+        Some(b"\x1b[104;1:3u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_11u),
+        Some(b"\x1b[13;1:3u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_11u),
+        Some(b"\x1b[9;1:3u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event(
+            TerminalKey::Backspace,
+            none,
+            TerminalKeyEventKind::Release,
+            csi_11u,
+        ),
+        Some(b"\x1b[127;1:3u".to_vec())
+    );
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "h".into(),
+            modifiers: Vec::new(),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(read_available(&mut peer)?, b"\x1b[104;1:3u");
+    Ok(())
+}
+
+#[test]
+fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
+    let mut term = PtyStreamTerminal::new_empty("alt-scroll-links", 40, 6)?;
+    assert!(
+        !term.alternate_scroll_enabled(),
+        "primary screen must not enable alternate scroll"
+    );
+
+    // Enter alt screen (less/man/git diff) without mouse reporting: alternate_scroll is enabled.
+    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    assert!(term.alternate_scroll_enabled());
+    assert!(term.screen().alternate_scroll_enabled());
+
+    // Mouse reporting (?1000/?1002/?1003) disables alternate_scroll so mouse wheel goes to app.
+    for (enable, disable) in [
+        (b"\x1b[?1000h".as_slice(), b"\x1b[?1000l".as_slice()),
+        (b"\x1b[?1002h".as_slice(), b"\x1b[?1002l".as_slice()),
+        (b"\x1b[?1003h".as_slice(), b"\x1b[?1003l".as_slice()),
+    ] {
+        term.screen_mut().feed_bytes(enable);
+        assert!(!term.alternate_scroll_enabled());
+        term.screen_mut().feed_bytes(disable);
+        assert!(term.alternate_scroll_enabled());
+    }
+
+    // Explicit ?1007l disables ALTERNATE_SCROLL and ?1007h re-enables it.
+    term.screen_mut().feed_bytes(b"\x1b[?1007l");
+    assert!(!term.alternate_scroll_enabled());
+    term.screen_mut().feed_bytes(b"\x1b[?1007h");
+    assert!(term.alternate_scroll_enabled());
+
+    // Leaving alt screen returns alternate_scroll_enabled() to false.
+    term.screen_mut().feed_bytes(b"\x1b[?1049l");
+    assert!(!term.alternate_scroll_enabled());
+
+    // Tolerant Cmd+Click link identity checks:
+    let mut screen = Vt100Screen::new(20, 6)?;
+    screen.feed_bytes(
+        concat!(
+            "https://a.org/1234567890\r\n",
+            "https://b.org https://b.org\r\n",
+            "\x1b]8;;https://c.org\x07click\x1b]8;;\x07 \x1b]8;;https://c.org\x07again\x1b]8;;\x07",
+        )
+        .as_bytes(),
+    );
+    // Soft-wrapped URL across rows 0 and 1 resolves as the same target.
+    assert!(screen.same_link_target((0, 0), (0, 12)));
+    assert!(screen.same_link_target((0, 4), (1, 2)));
+    assert!(!screen.same_link_target((0, 4), (1, 10)));
+
+    // Two identical URLs on the same line (row 2) are distinct targets.
+    assert!(screen.same_link_target((2, 0), (2, 10)));
+    assert!(screen.same_link_target((2, 14), (2, 19)));
+    assert!(!screen.same_link_target((2, 2), (2, 16)));
+
+    // Same OSC-8 link matches across cells, but separate OSC-8 spans with the same URI do not.
+    assert!(screen.same_link_target((4, 0), (4, 4)));
+    assert!(screen.same_link_target((4, 6), (4, 10)));
+    assert!(!screen.same_link_target((4, 1), (4, 7)));
+    assert!(!screen.same_link_target((4, 1), (4, 5)));
     Ok(())
 }

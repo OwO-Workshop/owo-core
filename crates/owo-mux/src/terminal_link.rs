@@ -31,7 +31,7 @@ fn trim_delimiters(s: &str) -> &str {
     }
 }
 
-fn token(line: &str, offset: usize) -> Option<String> {
+fn token_span(line: &str, offset: usize) -> Option<(usize, usize, String)> {
     let mut start = 0;
     let mut quote = None;
     let mut escaped = false;
@@ -61,7 +61,7 @@ fn token(line: &str, offset: usize) -> Option<String> {
         if (start..i).contains(&offset) {
             let raw = trim_delimiters(&line[start..i]);
             if raw.contains("://") {
-                return validate_hyperlink_uri(raw);
+                return validate_hyperlink_uri(raw).map(|uri| (start, i, uri));
             }
             let path = raw.replace("\\ ", " ");
             if path.is_empty()
@@ -74,33 +74,90 @@ fn token(line: &str, offset: usize) -> Option<String> {
             return (path.contains('/')
                 || path.contains('.')
                 || matches!(raw, "README" | "LICENSE" | "Makefile"))
-            .then_some(path);
+            .then_some((start, i, path));
         }
         start = i + c.len_utf8();
     }
     None
 }
 
+#[cfg(test)]
+fn token(line: &str, offset: usize) -> Option<String> {
+    token_span(line, offset).map(|(_, _, text)| text)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinkSpan {
+    Osc8 {
+        run_start: (usize, usize),
+        uri: String,
+    },
+    Token {
+        first_abs_row: usize,
+        start: usize,
+        end: usize,
+        text: String,
+    },
+}
+
+impl LinkSpan {
+    fn into_text(self) -> String {
+        match self {
+            Self::Osc8 { uri, .. } => uri,
+            Self::Token { text, .. } => text,
+        }
+    }
+}
+
 impl Vt100Screen {
-    /// Reassemble only actual soft wraps, including adjacent off-screen scrollback rows.
-    pub(crate) fn link_at(&self, row: u16, col: u16) -> Option<String> {
-        let row = self.visible_row_to_abs(usize::from(row))?;
-        let col = usize::from(col);
-        if let Some(uri) = self.cell_hyperlink_at_abs(row, col) {
+    fn row_soft_wraps(&self, abs_row: usize) -> bool {
+        self.row_cells_at_abs(abs_row)
+            .and_then(|line| line.last().copied())
+            .is_some_and(|c| c.soft_wrap)
+    }
+
+    fn osc8_uri_at_abs(&self, abs_row: usize, col: usize) -> Option<String> {
+        if let Some(uri) = self.cell_hyperlink_at_abs(abs_row, col) {
             return Some(uri);
         }
-        let row_cells = self.row_cells_at_abs(row)?;
-        let cell = row_cells.get(col)?;
-        if let Some(id) = cell.hyperlink_id {
-            return self.hyperlink_uri(id).map(str::to_owned);
+        let row_cells = self.row_cells_at_abs(abs_row)?;
+        let id = row_cells.get(col)?.hyperlink_id?;
+        self.hyperlink_uri(id).map(str::to_owned)
+    }
+
+    fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
+        let row = self.visible_row_to_abs(usize::from(row))?;
+        let col = usize::from(col);
+        if let Some(uri) = self.osc8_uri_at_abs(row, col) {
+            let mut r = row;
+            let mut c = col;
+            let mut steps = 0usize;
+            while steps < 16_384 {
+                let prev = if c > 0 {
+                    Some((r, c - 1))
+                } else if r > 0 && row - (r - 1) <= 256 && self.row_soft_wraps(r - 1) {
+                    let prev_len = self.row_cells_at_abs(r - 1)?.len();
+                    prev_len.checked_sub(1).map(|last_col| (r - 1, last_col))
+                } else {
+                    None
+                };
+                let Some((pr, pc)) = prev else {
+                    break;
+                };
+                if self.osc8_uri_at_abs(pr, pc).as_deref() != Some(uri.as_str()) {
+                    break;
+                }
+                r = pr;
+                c = pc;
+                steps += 1;
+            }
+            return Some(LinkSpan::Osc8 {
+                run_start: (r, c),
+                uri,
+            });
         }
         let mut first = row;
-        let wraps = |r| {
-            self.row_cells_at_abs(r)
-                .and_then(|line| line.last().copied())
-                .is_some_and(|c| c.soft_wrap)
-        };
-        while first > 0 && wraps(first - 1) {
+        while first > 0 && self.row_soft_wraps(first - 1) {
             first -= 1;
             if row - first > 256 {
                 return None;
@@ -111,20 +168,46 @@ impl Vt100Screen {
         for r in first..=first + 256 {
             for (i, c) in self.row_cells_at_abs(r)?.iter().enumerate() {
                 if r == row && i == col {
-                    offset = Some(line.len())
+                    offset = Some(line.len());
                 }
                 if !c.wide_continuation {
-                    line.push(c.ch)
+                    line.push(c.ch);
                 }
             }
             if line.len() > 16384 {
                 return None;
             }
-            if !wraps(r) {
-                return token(&line, offset?);
+            if !self.row_soft_wraps(r) {
+                let (start, end, text) = token_span(&line, offset?)?;
+                return Some(LinkSpan::Token {
+                    first_abs_row: first,
+                    start,
+                    end,
+                    text,
+                });
             }
         }
         None
+    }
+
+    /// Reassemble only actual soft wraps, including adjacent off-screen scrollback rows.
+    #[must_use]
+    pub fn link_at(&self, row: u16, col: u16) -> Option<String> {
+        self.link_span_at(row, col).map(LinkSpan::into_text)
+    }
+
+    /// Returns `true` when visible cells `a` and `b` land on the same link target
+    /// (same contiguous OSC-8 hyperlink or same token span on the same soft-wrapped line),
+    /// enabling tolerant `Cmd+Click` hit testing without matching distinct links.
+    #[must_use]
+    pub fn same_link_target(&self, a: (u16, u16), b: (u16, u16)) -> bool {
+        let Some(left) = self.link_span_at(a.0, a.1) else {
+            return false;
+        };
+        let Some(right) = self.link_span_at(b.0, b.1) else {
+            return false;
+        };
+        left == right
     }
 }
 

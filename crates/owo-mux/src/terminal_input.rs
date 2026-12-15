@@ -322,13 +322,17 @@ pub fn encode_key_event(
     match key {
         TerminalKey::Enter => {
             if !mods.any() {
-                if kitty_all || (kitty_events && kind != TerminalKeyEventKind::Press) {
+                if kitty_all {
                     Some(format_csi_u(13, None, mods, kind, None, mode))
+                } else if kind == TerminalKeyEventKind::Release {
+                    None
                 } else {
                     Some(b"\r".to_vec())
                 }
-            } else if kitty_disambiguate || kitty_all || kitty_events {
+            } else if kitty_disambiguate || kitty_all {
                 Some(format_csi_u(13, None, mods, kind, None, mode))
+            } else if kind == TerminalKeyEventKind::Release {
+                None
             } else if mods.ctrl {
                 Some(format_csi_u(
                     13,
@@ -346,19 +350,25 @@ pub fn encode_key_event(
         }
         TerminalKey::Tab => {
             if !mods.any() {
-                if kitty_all || (kitty_events && kind != TerminalKeyEventKind::Press) {
+                if kitty_all {
                     Some(format_csi_u(9, None, mods, kind, None, mode))
+                } else if kind == TerminalKeyEventKind::Release {
+                    None
                 } else {
                     Some(b"\t".to_vec())
                 }
             } else if mods.shift && !mods.alt && !mods.ctrl && !mods.super_key {
-                if kitty_all || (kitty_events && kind != TerminalKeyEventKind::Press) {
+                if kitty_all {
                     Some(format_csi_u(9, None, mods, kind, None, mode))
+                } else if kind == TerminalKeyEventKind::Release {
+                    None
                 } else {
                     Some(b"\x1b[Z".to_vec())
                 }
-            } else if kitty_disambiguate || kitty_all || kitty_events {
+            } else if kitty_disambiguate || kitty_all {
                 Some(format_csi_u(9, None, mods, kind, None, mode))
+            } else if kind == TerminalKeyEventKind::Release {
+                None
             } else if mods.ctrl {
                 Some(format_csi_u(
                     9,
@@ -374,13 +384,17 @@ pub fn encode_key_event(
         }
         TerminalKey::Backspace => {
             if !mods.any() {
-                if kitty_all || (kitty_events && kind != TerminalKeyEventKind::Press) {
+                if kitty_all {
                     Some(format_csi_u(127, None, mods, kind, None, mode))
+                } else if kind == TerminalKeyEventKind::Release {
+                    None
                 } else {
                     Some(vec![0x7f])
                 }
-            } else if kitty_disambiguate || kitty_all || kitty_events {
+            } else if kitty_disambiguate || kitty_all {
                 Some(format_csi_u(127, None, mods, kind, None, mode))
+            } else if kind == TerminalKeyEventKind::Release {
+                None
             } else if mods.alt && mods.ctrl {
                 Some(vec![0x1b, 0x08])
             } else if mods.alt {
@@ -392,8 +406,10 @@ pub fn encode_key_event(
             }
         }
         TerminalKey::Escape => {
-            if kitty_disambiguate || kitty_all || kitty_events {
+            if kitty_disambiguate || kitty_all {
                 Some(format_csi_u(27, None, mods, kind, None, mode))
+            } else if kind == TerminalKeyEventKind::Release {
+                None
             } else if mods.alt {
                 Some(vec![0x1b, 0x1b])
             } else {
@@ -477,7 +493,6 @@ pub fn encode_key_event(
                 }
             });
             let use_kitty = kitty_all
-                || (kitty_events && kind != TerminalKeyEventKind::Press)
                 || (kitty_disambiguate && (mods.ctrl || mods.alt || mods.super_key));
             if use_kitty {
                 return Some(format_csi_u(
@@ -488,6 +503,9 @@ pub fn encode_key_event(
                     Some(u32::from(effective)),
                     mode,
                 ));
+            }
+            if kind == TerminalKeyEventKind::Release {
+                return None;
             }
             if mods.ctrl {
                 let ctrl_byte = legacy_ctrl_byte(base)?;
@@ -927,6 +945,114 @@ mod tests {
                 full_kitty,
             ),
             Some(b"\x1b[97;1:3u".to_vec())
+        );
+    }
+
+    #[test]
+    fn kitty_csi_3u_suppresses_plain_text_and_unmodified_key_releases() {
+        let csi_3u = TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_EVENT_TYPES;
+        let csi_11u = csi_3u | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let none = TerminalModifiers::default();
+        let shift = TerminalModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = TerminalModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let h_key = TerminalKey::Char {
+            base: 'h',
+            shifted: Some('H'),
+            text: Some('h'),
+        };
+        let shift_a_key = TerminalKey::Char {
+            base: 'a',
+            shifted: Some('A'),
+            text: Some('A'),
+        };
+
+        // Under CSI > 3 u (no REPORT_ALL_KEYS_AS_ESC), plain/shifted text and unmodified
+        // Enter/Tab/Backspace emit legacy bytes on Press/Repeat and None on Release.
+        assert_eq!(
+            encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(h_key, none, TerminalKeyEventKind::Repeat, csi_3u),
+            Some(b"h".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(shift_a_key, shift, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Repeat, csi_3u),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Repeat, csi_3u),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Backspace, none, TerminalKeyEventKind::Release, csi_3u),
+            None
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Backspace, none, TerminalKeyEventKind::Repeat, csi_3u),
+            Some(vec![0x7f])
+        );
+
+        // Disambiguated modified keys, Escape, and functional keys DO emit :3 release under CSI > 3 u.
+        assert_eq!(
+            encode_key_event(h_key, ctrl, TerminalKeyEventKind::Release, csi_3u),
+            Some(b"\x1b[104;5:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Enter, shift, TerminalKeyEventKind::Release, csi_3u),
+            Some(b"\x1b[13;2:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Escape, none, TerminalKeyEventKind::Release, csi_3u),
+            Some(b"\x1b[27;1:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::ArrowUp, none, TerminalKeyEventKind::Release, csi_3u),
+            Some(b"\x1b[1;1:3A".to_vec())
+        );
+
+        // With REPORT_ALL_KEYS_AS_ESC (CSI > 11 u), all of them emit :3 release CSI-u sequences.
+        assert_eq!(
+            encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_11u),
+            Some(b"\x1b[104;1:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(shift_a_key, shift, TerminalKeyEventKind::Release, csi_11u),
+            Some(b"\x1b[97;2:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_11u),
+            Some(b"\x1b[13;1:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_11u),
+            Some(b"\x1b[9;1:3u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(TerminalKey::Backspace, none, TerminalKeyEventKind::Release, csi_11u),
+            Some(b"\x1b[127;1:3u".to_vec())
         );
     }
 

@@ -1025,7 +1025,7 @@ impl Vt100Screen {
                 rows: self.rows,
             };
             self.processor.stop_sync(&mut handler);
-            self.drain_term_events();
+            self.drain_term_events(false);
             let now_alt = self.in_alternate_screen();
             let mut force_full_sb = false;
             if was_alt != now_alt {
@@ -1154,6 +1154,15 @@ impl Vt100Screen {
     #[must_use]
     pub fn mouse_reporting_enabled(&self) -> bool {
         self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Returns `true` when alternate-screen mouse-wheel translation (`?1007h`) should emit
+    /// cursor keys (`ArrowUp`/`ArrowDown`) instead of scrolling local scrollback.
+    #[must_use]
+    pub fn alternate_scroll_enabled(&self) -> bool {
+        self.in_alternate_screen()
+            && !self.mouse_reporting_enabled()
+            && self.term_mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
     /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
@@ -1428,6 +1437,22 @@ impl Vt100Screen {
         }
     }
 
+    /// Clears visible grid contents, saved scrollback history, and selection, resetting cursor to `(0, 0)`.
+    pub fn clear_scrollback(&mut self) {
+        self.force_flush_sync_update();
+        // Clear viewport first (which pushes viewport lines into primary history), then clear saved history.
+        self.term.clear_screen(ClearMode::All);
+        self.term.clear_screen(ClearMode::Saved);
+        self.term.goto(0, 0);
+        self.term.scroll_display(Scroll::Bottom);
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
+        self.selection = None;
+        self.scrollback_cache.clear();
+        self.scrollback_bytes = 0;
+        self.sync_caches(true);
+    }
+
     /// Zero-allocation slice lookup for visible row `row_idx` (`0..self.rows`) at the current `scroll_offset`.
     #[must_use]
     pub fn viewport_row(&self, row_idx: usize) -> Option<&[TerminalCell]> {
@@ -1536,11 +1561,26 @@ impl Vt100Screen {
 
     /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the `alacritty_terminal` engine.
     pub fn feed_bytes(&mut self, data: &[u8]) {
+        self.feed_bytes_inner(data, false);
+    }
+
+    /// Feeds historical scrollback bytes into `alacritty_terminal` while discarding terminal query
+    /// replies (`DSR`/`DA1`/`DA2`/`Kitty`/`OSC 10-12`/`CSI 14-18 t`) and stale `OSC 52` clipboard
+    /// writes so session reattach never injects stale replies into live PTY stdin or overwrites clipboard.
+    pub fn feed_replay_bytes(&mut self, data: &[u8]) {
+        self.feed_bytes_inner(data, true);
+    }
+
+    fn feed_bytes_inner(&mut self, data: &[u8], replay: bool) {
         if data.is_empty() {
-            let _ = self.flush_expired_sync_update();
+            if !replay {
+                let _ = self.flush_expired_sync_update();
+            }
             return;
         }
-        let _ = self.flush_expired_sync_update();
+        if !replay {
+            let _ = self.flush_expired_sync_update();
+        }
 
         // Observe passive metadata hooks (OSC 7 CWD, OSC 21337/7501 agent status).
         {
@@ -1563,8 +1603,16 @@ impl Vt100Screen {
                 rows: self.rows,
             };
             self.processor.advance(&mut handler, data);
+            // Flush any truncated `?2026h` frame in historical scrollback before discarding side effects.
+            if replay && self.processor.sync_timeout().sync_timeout().is_some() {
+                self.processor.stop_sync(&mut handler);
+            }
         }
-        self.drain_term_events();
+        self.drain_term_events(replay);
+        if replay {
+            self.pending_pty_writes.clear();
+            self.pending_clipboard_store = None;
+        }
 
         // Only refresh visible caches when not paused inside a `?2026h` synchronized update.
         if !self.is_synchronized_update_active() {
@@ -1590,7 +1638,7 @@ impl Vt100Screen {
         }
     }
 
-    fn drain_term_events(&mut self) {
+    fn drain_term_events(&mut self, suppress_side_effects: bool) {
         let drained: Vec<AlacEvent> = match self.events.lock() {
             Ok(mut guard) => guard.drain(..).collect(),
             Err(_) => return,
@@ -1598,22 +1646,28 @@ impl Vt100Screen {
         for event in drained {
             match event {
                 AlacEvent::PtyWrite(text) => {
-                    self.push_pty_reply(text.as_bytes());
+                    if !suppress_side_effects {
+                        self.push_pty_reply(text.as_bytes());
+                    }
                 }
                 AlacEvent::ColorRequest(index, formatter) => {
-                    let rgb = self.palette.resolve_index(index, self.term.colors());
-                    let reply = formatter(rgb);
-                    self.push_pty_reply(reply.as_bytes());
+                    if !suppress_side_effects {
+                        let rgb = self.palette.resolve_index(index, self.term.colors());
+                        let reply = formatter(rgb);
+                        self.push_pty_reply(reply.as_bytes());
+                    }
                 }
                 AlacEvent::TextAreaSizeRequest(formatter) => {
-                    let ws = AlacWindowSize {
-                        num_lines: self.rows,
-                        num_cols: self.cols,
-                        cell_width: TERM_CELL_WIDTH.round() as u16,
-                        cell_height: TERM_LINE_HEIGHT.round() as u16,
-                    };
-                    let reply = formatter(ws);
-                    self.push_pty_reply(reply.as_bytes());
+                    if !suppress_side_effects {
+                        let ws = AlacWindowSize {
+                            num_lines: self.rows,
+                            num_cols: self.cols,
+                            cell_width: TERM_CELL_WIDTH.round() as u16,
+                            cell_height: TERM_LINE_HEIGHT.round() as u16,
+                        };
+                        let reply = formatter(ws);
+                        self.push_pty_reply(reply.as_bytes());
+                    }
                 }
                 AlacEvent::Title(title) => {
                     self.title = Some(title);
@@ -1622,10 +1676,14 @@ impl Vt100Screen {
                     self.title = None;
                 }
                 AlacEvent::Bell => {
-                    self.bell_count = self.bell_count.saturating_add(1);
+                    if !suppress_side_effects {
+                        self.bell_count = self.bell_count.saturating_add(1);
+                    }
                 }
                 AlacEvent::ClipboardStore(_ty, text) => {
-                    self.pending_clipboard_store = Some(text);
+                    if !suppress_side_effects {
+                        self.pending_clipboard_store = Some(text);
+                    }
                 }
                 AlacEvent::MouseCursorDirty
                 | AlacEvent::ClipboardLoad(_, _)
@@ -1939,6 +1997,23 @@ impl PtyStreamTerminal {
     /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
     pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
         self.screen.take_pending_clipboard_store()
+    }
+
+    /// Feeds historical scrollback bytes during attach/reattach without emitting terminal query
+    /// replies into the live PTY or overwriting the clipboard via stale `OSC 52`.
+    pub fn feed_replay_bytes(&mut self, data: &[u8]) {
+        self.screen.feed_replay_bytes(data);
+    }
+
+    /// Clears visible grid contents, saved scrollback history, and selection, resetting cursor to `(0, 0)`.
+    pub fn clear_scrollback(&mut self) {
+        self.screen.clear_scrollback();
+    }
+
+    /// Returns `true` when alternate-screen wheel-to-cursor translation (`?1007h`) is active.
+    #[must_use]
+    pub fn alternate_scroll_enabled(&self) -> bool {
+        self.screen.alternate_scroll_enabled()
     }
 
     /// Number of queued outbound bytes waiting for socket writability (e.g. during large pastes).
