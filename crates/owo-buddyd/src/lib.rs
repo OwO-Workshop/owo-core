@@ -69,7 +69,8 @@ pub use minigame::{
 pub use props::{PropFsm, PropStateSnapshot, PropTransition, parse_prop_trigger_event};
 pub use service::{
     AmbientBuddyState, BuddyActionOutcome, BuddyEffects, BuddyService, BuddyServiceConfig,
-    BuddyStatusResult, DaemonExitReason, EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
+    BuddyStatusResult, CONFIG_KEY_QUIP_MIN_DWELL_MS, DEFAULT_QUIP_MIN_DWELL_MS, DaemonExitReason,
+    EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
     FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
     STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
     run_owod_service_loop, should_self_exit,

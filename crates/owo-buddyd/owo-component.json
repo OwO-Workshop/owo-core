@@ -70,6 +70,16 @@
         "x-owo-scope": "product",
         "x-owo-widget": "select"
       },
+      "buddy.quip_min_dwell_ms": {
+        "type": "integer",
+        "title": "Buddy Quip Minimum Time (ms)",
+        "description": "How long a buddy quip stays on screen before routine events may replace it. Alerts and your own actions always cut in.",
+        "default": 8000,
+        "minimum": 1000,
+        "maximum": 60000,
+        "x-owo-scope": "product",
+        "x-owo-widget": "number"
+      },
       "display.audio": {
         "type": "boolean",
         "x-owo-scope": "global",

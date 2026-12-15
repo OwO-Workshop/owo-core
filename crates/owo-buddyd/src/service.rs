@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use crate::audio::{AudioController, AudioStatus};
 use crate::brain::{
     BrainEvent, BrainKind, BuddyBrainRuntime, BuddyReaction, LocalLlmBrain, BUDDY_SERVICE_ID,
-    resolve_available_biomes,
+    is_alert_event_kind, resolve_available_biomes,
 };
 use crate::care::{CareAction, TamagotchiStats, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS};
 use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
@@ -73,6 +73,15 @@ const AMBIENT_ANIM_STEP_MS: u64 = 330;
 
 /// Duration before transient care/animate reactions auto-revert to `cozy` / `typing`.
 const TRANSIENT_POSE_DURATION_MS: u64 = 2_500;
+
+/// Config key for the minimum time a shown quip (with its pose and marker) stays on screen.
+pub const CONFIG_KEY_QUIP_MIN_DWELL_MS: &str = "buddy.quip_min_dwell_ms";
+
+/// Default [`CONFIG_KEY_QUIP_MIN_DWELL_MS`] (`8 s`).
+pub const DEFAULT_QUIP_MIN_DWELL_MS: u64 = 8_000;
+
+/// Accepted range for [`CONFIG_KEY_QUIP_MIN_DWELL_MS`].
+const QUIP_MIN_DWELL_RANGE_MS: std::ops::RangeInclusive<u64> = 1_000..=60_000;
 
 /// Hold window for the `CrabbyJump` `GAME OVER` banner before releasing Tier 2 -> Tier 1.
 const MINIGAME_GAME_OVER_HOLD_MS: u64 = 3_000;
@@ -419,6 +428,11 @@ pub struct BuddyService {
     animation: String,
     marker: Option<String>,
     quip: Option<String>,
+    /// When the current quip was shown; ambient events may not replace it within the dwell.
+    quip_shown_at_ms: Option<u64>,
+    /// `quip_shown_at_ms` of the line the latest ambient LLM request was made for.
+    llm_requested_for_shown_at_ms: Option<u64>,
+    quip_min_dwell_ms: u64,
     ambient_frame_idx: u16,
     last_ambient_draw_ms: u64,
     transient_pose_until_ms: Option<u64>,
@@ -510,6 +524,9 @@ impl BuddyService {
             animation: "typing".to_owned(),
             marker: None,
             quip: None,
+            quip_shown_at_ms: None,
+            llm_requested_for_shown_at_ms: None,
+            quip_min_dwell_ms: DEFAULT_QUIP_MIN_DWELL_MS,
             ambient_frame_idx: 0,
             last_ambient_draw_ms: now_ms,
             transient_pose_until_ms: None,
@@ -798,10 +815,19 @@ impl BuddyService {
         }
 
         // 1b. Non-blocking drain of any completed background `LocalLlm` ambient quip + battery check.
+        // The LLM line rewrites the line it was requested for, and only while that line is still
+        // up and the buddy is awake; otherwise it is dropped.
+        // shortcut: it rewrites without restarting the dwell, so LocalLlm text can change twice
+        // per dwell; restart the dwell here if that reads as flicker live.
         if let Some(llm_quip) = self.brain.poll_ambient_quip(now_ms) {
-            self.quip = Some(llm_quip.quip);
-            effects.state_dirty = true;
-            ambient_visual_dirty = true;
+            if !self.sleeping
+                && self.quip.is_some()
+                && self.quip_shown_at_ms == self.llm_requested_for_shown_at_ms
+            {
+                self.quip = Some(llm_quip.quip);
+                effects.state_dirty = true;
+                ambient_visual_dirty = true;
+            }
         }
         if self.brain.kind() == BrainKind::LocalLlm
             && now_ms.saturating_sub(self.last_battery_check_ms) >= BATTERY_CHECK_INTERVAL_MS
@@ -845,6 +871,7 @@ impl BuddyService {
                     self.pose = "cozy".to_owned();
                     self.animation = self.resolve_animation_slug("typing");
                     self.quip = None;
+                    self.quip_shown_at_ms = None;
                     self.marker = None;
                     self.ambient_frame_idx = 0;
                     effects.state_dirty = true;
@@ -964,13 +991,22 @@ impl BuddyService {
             return Ok((None, effects));
         };
 
-        self.pose.clone_from(&react.pose);
-        self.animation = self.resolve_animation_slug(&react.animation);
-        self.marker.clone_from(&react.marker);
-        if react.quip.is_some() {
+        // Only speaking reactions touch the bubble, pose and marker, and only once the current
+        // quip has had its minimum dwell, unless this is an alert.
+        let dwell_elapsed = self
+            .quip_shown_at_ms
+            .is_none_or(|shown| now_ms.saturating_sub(shown) >= self.quip_min_dwell_ms);
+        let shown = react.quip.is_some() && (dwell_elapsed || is_alert_event_kind(&event.kind));
+        if shown {
+            self.pose.clone_from(&react.pose);
+            self.animation = self.resolve_animation_slug(&react.animation);
+            self.marker.clone_from(&react.marker);
             self.quip.clone_from(&react.quip);
+            self.quip_shown_at_ms = Some(now_ms);
+            self.llm_requested_for_shown_at_ms = Some(now_ms);
+            self.transient_pose_until_ms = None;
+            self.brain.note_quip_shown(event, &react, now_ms);
         }
-        self.transient_pose_until_ms = None;
 
         if react.xp_delta > 0 || react.happiness_delta != 0 {
             let delta = self.stats.apply(react.happiness_delta, 0, react.xp_delta);
@@ -988,7 +1024,7 @@ impl BuddyService {
             }
         }
 
-        if let Some(ref cue) = react.audio_cue {
+        if let Some(cue) = react.audio_cue.as_ref().filter(|_| shown) {
             if let Some(cmd) = self.audio.play_cue(cue.clone(), None, None) {
                 effects.audio_cmds.push(cmd);
             }
@@ -1239,6 +1275,7 @@ impl BuddyService {
         }
         .to_owned();
         self.quip = None;
+        self.quip_shown_at_ms = None;
         self.marker = None;
         self.ambient_frame_idx = 0;
         self.last_ambient_draw_ms = now_ms;
@@ -1555,6 +1592,7 @@ impl BuddyService {
         };
         self.animation = self.resolve_animation_slug(target_anim);
         self.quip = Some(ask_res.quip.clone());
+        self.quip_shown_at_ms = Some(now_ms);
         self.marker = None;
         self.ambient_frame_idx = 0;
         self.last_ambient_draw_ms = now_ms;
@@ -1674,6 +1712,7 @@ impl BuddyService {
                     Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
         }
+        self.quip_shown_at_ms = Some(now_ms);
         self.ambient_frame_idx = 0;
         self.last_ambient_draw_ms = now_ms;
 
@@ -2078,6 +2117,20 @@ impl BuddyService {
                 self.brain.set_kind_if_active(parsed, allow_active);
                 brain_changed = true;
                 effects.state_dirty = true;
+            }
+        }
+        // owod does not schema-check manifest keys, so a bad stored value is logged and ignored
+        // rather than failing config apply (which would stop the daemon on every start).
+        if let Some(raw) = cfg.get(CONFIG_KEY_QUIP_MIN_DWELL_MS) {
+            match raw.as_u64().filter(|ms| QUIP_MIN_DWELL_RANGE_MS.contains(ms)) {
+                Some(ms) => self.quip_min_dwell_ms = ms,
+                None => eprintln!(
+                    "owo-buddyd: ignoring invalid {CONFIG_KEY_QUIP_MIN_DWELL_MS} {raw} \
+                     (expected ms in {}..={}); keeping {} ms",
+                    QUIP_MIN_DWELL_RANGE_MS.start(),
+                    QUIP_MIN_DWELL_RANGE_MS.end(),
+                    self.quip_min_dwell_ms
+                ),
             }
         }
         if mode_changed || enabled_changed || brain_changed {

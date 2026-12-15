@@ -13,9 +13,10 @@ use std::time::Duration;
 use owo_buddyd::{
     AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BUILTIN_BIOME_IDS, BrainEvent,
     BrainKind, BuddyBrain, BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration,
-    BuddyProfileRow, BuddyService, BuddyServiceConfig, CRABBY_JUMP_ID, CareAction, CodeBrain,
-    DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DaemonExitReason,
-    DbVersionRecord, DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, InferenceDevice,
+    BuddyProfileRow, BuddyService, BuddyServiceConfig, CONFIG_KEY_QUIP_MIN_DWELL_MS,
+    CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
+    DEBOUNCE_STAGE2_MS, DEFAULT_QUIP_MIN_DWELL_MS, DaemonExitReason, DbVersionRecord,
+    DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, InferenceDevice,
     LlmBackend, LlmWorker, LocalLlmBrain, MAX_QUIP_CHARS, MiniGameFrame, MiniGameInput,
     NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, UNTRUSTED_CLOSE_TAG,
     UNTRUSTED_OPEN_TAG, WorkspaceAction, blake3_hex, buddy_db_migrations, build_ambient_prompt,
@@ -1404,29 +1405,13 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
     assert!(q1.chars().count() <= MAX_QUIP_CHARS);
     assert!(!q1.contains('\n'));
 
-    // `pty_out` draws from `quips.work` and `state` draws from `quips.idle`.
+    // Raw `pty_out` is activity only (no quip); owod `state` checkpoints never react (#302).
     let (work_r, _) = svc.observe_log_event(&BrainEvent::new("ptyd", "pty_out"))?;
-    let work_q = work_r.and_then(|r| r.quip).ok_or("missing pincer work quip")?;
-    assert!(
-        [
-            "pinching that bug now",
-            "clamping the diff tight",
-            "cracking open the stack"
-        ]
-        .contains(&work_q.as_str()),
-        "unexpected pincer work quip: {work_q}"
-    );
+    let work_r = work_r.ok_or("pty_out must still count as activity")?;
+    assert_eq!(work_r.quip, None);
+    assert_eq!(work_r.xp_delta, 1);
     let (idle_r, _) = svc.observe_log_event(&BrainEvent::new("owod", "state"))?;
-    let idle_q = idle_r.and_then(|r| r.quip).ok_or("missing pincer idle quip")?;
-    assert!(
-        [
-            "*snip snip* all quiet",
-            "sideways patrol mode",
-            "claws sharp, logs clean"
-        ]
-        .contains(&idle_q.as_str()),
-        "unexpected pincer idle quip: {idle_q}"
-    );
+    assert_eq!(idle_r, None);
 
     // Switching active buddy to `byte` immediately switches CodeBrain quips to Byte's voice!
     let mut sel = Map::new();
@@ -1675,11 +1660,14 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert!(svc.status().model_loaded);
     assert_eq!(svc.status().inference_device, "metal");
 
-    // Flood 10 `pty_out` events within 100 ms -> coalesced to ONLY 1 immediate dispatch!
+    // Only shown lines reach the LLM: 10 events inside one dwell -> ONLY 1 immediate dispatch!
+    let mut dwell_cfg = Map::new();
+    dwell_cfg.insert(CONFIG_KEY_QUIP_MIN_DWELL_MS.into(), json!(1_000));
+    let _ = svc.apply_config_map(&dwell_cfg)?;
     for i in 0..10 {
         clock.advance(10);
         let _ = svc.observe_log_event(
-            &BrainEvent::new("ptyd", "pty_out").with_message(format!("line {i}")),
+            &BrainEvent::new("mux", "mux.session_created").with_message(format!("tab {i}")),
         )?;
     }
     for _ in 0..40 {
@@ -1698,7 +1686,10 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
         Some("metal snip! build crisp!")
     );
 
-    // Advance past `AMBIENT_COOLDOWN_MS` (4_000 ms) -> tick flushes the 1 coalesced pending event!
+    // A second shown line inside `AMBIENT_COOLDOWN_MS` is coalesced; advancing past the
+    // cooldown (4_000 ms) -> tick flushes the 1 coalesced pending event!
+    clock.advance(1_000);
+    let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     clock.advance(AMBIENT_COOLDOWN_MS);
     let _ = svc.tick()?;
     for _ in 0..40 {
@@ -1708,6 +1699,19 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(stats.generate_calls.load(Ordering::SeqCst), 2);
+
+    // A late LLM line never overwrites a newer line (#302): nap before the result drains.
+    let mut nap = Map::new();
+    nap.insert("action".into(), json!("nap"));
+    let _ = svc.dispatch_action("buddy.care", &nap)?;
+    for _ in 0..20 {
+        let _ = svc.tick()?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(svc.ambient_state().quip.as_deref(), Some("zzz..."));
+    let mut wake = Map::new();
+    wake.insert("action".into(), json!("wake"));
+    let _ = svc.dispatch_action("buddy.care", &wake)?;
 
     // 3. Hard ask timeout deadline falls back seamlessly to `CodeBrain` (`brain_used == "code"`).
     stats.delay_ms.store(250, Ordering::SeqCst);
@@ -2289,8 +2293,8 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
         "ambient LLM prompt must redact ghp_* tokens"
     );
 
-    // 2. mux.output_ok -> happy / celebrate + xp boost.
-    clock.advance(AMBIENT_COOLDOWN_MS);
+    // 2. mux.output_ok -> happy / celebrate + xp boost (once the shown quip's dwell has passed).
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let mut ok_params = Map::new();
     ok_params.insert("topic".into(), json!("mux.output_ok"));
     ok_params.insert("source_service".into(), json!("mux"));
@@ -2316,7 +2320,7 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
     assert_eq!(svc.ambient_state().pose, "alarmed");
 
     // 4. mux.biome_changed -> happy/reacting with biome mention.
-    clock.advance(AMBIENT_COOLDOWN_MS);
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let mut biome_params = Map::new();
     biome_params.insert("topic".into(), json!("mux.biome_changed"));
     biome_params.insert("source_service".into(), json!("mux"));
@@ -2347,6 +2351,7 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
     assert_eq!(svc.ambient_state().pose, pose_before);
 
     // 6. pty.command_ok and pty.command_error also route cleanly.
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let mut pty_ok = Map::new();
     pty_ok.insert("topic".into(), json!("pty.command_ok"));
     pty_ok.insert("source_service".into(), json!("ptyd"));
@@ -2548,5 +2553,222 @@ fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
     shutdown.store(true, Ordering::Release);
     let _ = daemon_handle.join();
     hub_server.stop();
+    Ok(())
+}
+
+/// Builds a `pincer` service (real `spec/buddies` quip pools) on a manual clock at `start_ms`.
+fn ticket_302_pincer_service(
+    tmp: &TempDir,
+    start_ms: u64,
+) -> Result<(BuddyService, Arc<FakeClock>), Box<dyn std::error::Error>> {
+    let buddy_root = tmp.path().join("buddy");
+    let src = workspace_root().join("spec/buddies/pincer");
+    let dst = buddy_root.join("global").join("buddies").join("pincer");
+    fs::create_dir_all(&dst)?;
+    fs::copy(src.join("buddy.json"), dst.join("buddy.json"))?;
+    fs::copy(src.join("sheet.png"), dst.join("sheet.png"))?;
+    let clock = FakeClock::new(start_ms);
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.active_buddy_id = Some("pincer".to_owned());
+    let (svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    Ok((svc, clock))
+}
+
+/// Visible bubble surface: `(pose, marker, quip)`.
+fn ticket_302_bubble(svc: &BuddyService) -> (String, Option<String>, Option<String>) {
+    let st = svc.ambient_state();
+    (st.pose, st.marker, st.quip)
+}
+
+fn ticket_302_care(svc: &mut BuddyService, action: &str) -> Result<(), BuddyError> {
+    let mut args = Map::new();
+    args.insert("action".into(), json!(action));
+    svc.dispatch_action("buddy.care", &args).map(|_| ())
+}
+
+const TICKET_302_DWELL_MS: u64 = DEFAULT_QUIP_MIN_DWELL_MS;
+
+#[test]
+fn ticket_302_pty_out_and_state_flood_changes_bubble_at_most_once_per_min_dwell(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_302_flood");
+    let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
+    let xp_before = svc.ambient_state().stats.focus_xp;
+
+    // 1,000 `pty_out` + 60 `state` (checkpoint) events over a simulated 60 s.
+    let mut last = ticket_302_bubble(&svc);
+    let mut changes = 0u64;
+    for i in 0..1_000u64 {
+        clock.advance(60);
+        let _ = svc.observe_log_event(&BrainEvent::new("ptyd", "pty_out"))?;
+        if i % 50 == 49 {
+            for _ in 0..3 {
+                let _ = svc.observe_log_event(
+                    &BrainEvent::new("owod", "state").with_message("state.checkpoint"),
+                )?;
+            }
+        }
+        let now = ticket_302_bubble(&svc);
+        if now != last {
+            changes += 1;
+            last = now;
+        }
+    }
+    assert!(
+        changes <= 60_000 / TICKET_302_DWELL_MS,
+        "bubble changed {changes} times in 60 s (max {})",
+        60_000 / TICKET_302_DWELL_MS
+    );
+    // Activity still counts toward XP even though it never speaks.
+    assert!(svc.ambient_state().stats.focus_xp > xp_before);
+    Ok(())
+}
+
+#[test]
+fn ticket_302_speaking_events_hold_for_min_dwell_and_same_kind_burst_repeats_line(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_302_dwell");
+    let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
+
+    // One non-alert speaking event per second for 60 s, with a `pty_out` flood in between.
+    let mut last = ticket_302_bubble(&svc);
+    let mut shown_at = Vec::new();
+    for sec in 0..60u64 {
+        let kind = if sec % 2 == 0 {
+            "build_green"
+        } else {
+            "mux.session_created"
+        };
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", kind))?;
+        for _ in 0..16 {
+            let _ = svc.observe_log_event(&BrainEvent::new("ptyd", "pty_out"))?;
+        }
+        let now = ticket_302_bubble(&svc);
+        if now != last {
+            shown_at.push(sec * 1_000);
+            last = now;
+        }
+        clock.advance(1_000);
+    }
+    // The first line shows at once, then at most one change per dwell window.
+    assert!(
+        shown_at.len() as u64 <= 60_000 / TICKET_302_DWELL_MS + 1,
+        "bubble changed {} times in 60 s",
+        shown_at.len()
+    );
+    assert!(shown_at.len() >= 2, "dwell never expired: {shown_at:?}");
+    assert!(
+        shown_at
+            .windows(2)
+            .all(|w| w[1].saturating_sub(w[0]) >= TICKET_302_DWELL_MS),
+        "bubble changed inside the dwell: {shown_at:?}"
+    );
+
+    // A burst of one kind inside the dwell repeats one line instead of cycling.
+    clock.advance(TICKET_302_DWELL_MS);
+    let burst: Vec<Option<String>> = (0..5)
+        .map(|_| {
+            svc.observe_log_event(&BrainEvent::new("owod", "build_green"))
+                .map(|(r, _)| r.and_then(|r| r.quip))
+        })
+        .collect::<Result<_, _>>()?;
+    let shown = svc.ambient_state().quip;
+    assert!(shown.is_some());
+    assert_eq!(burst.first(), Some(&shown));
+    assert!(
+        burst.iter().skip(1).all(|q| Some(q) == burst.get(1)),
+        "same-kind burst cycled lines: {burst:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_302_alert_and_direct_interaction_cut_the_dwell_short(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_302_alert");
+    let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
+
+    let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    let green = ticket_302_bubble(&svc);
+    assert!(green.2.is_some());
+
+    // A non-alert event 1 s later is held back.
+    clock.advance(1_000);
+    let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+    assert_eq!(ticket_302_bubble(&svc), green);
+
+    // Every alert kind replaces the bubble at once, still inside the dwell.
+    for kind in [
+        "build_fail",
+        "error",
+        "needs_attention",
+        "mux.output_error",
+        "pty.command_error",
+    ] {
+        ticket_302_care(&mut svc, "pet")?;
+        let before = ticket_302_bubble(&svc);
+        clock.advance(100);
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", kind))?;
+        let after = ticket_302_bubble(&svc);
+        assert_ne!(after, before, "alert {kind} did not cut in");
+        assert!(after.2.is_some());
+    }
+
+    // A direct user interaction cuts in too, then holds against non-alert chatter.
+    clock.advance(100);
+    ticket_302_care(&mut svc, "pet")?;
+    let petted = ticket_302_bubble(&svc);
+    assert_eq!(petted.2.as_deref(), Some("*purr* thanks!"));
+    clock.advance(1_000);
+    let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert_eq!(ticket_302_bubble(&svc), petted);
+    Ok(())
+}
+
+#[test]
+fn ticket_302_min_dwell_setting_applies_and_ignores_bad_values(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_302_setting");
+    let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
+
+    let mut cfg = Map::new();
+    cfg.insert(CONFIG_KEY_QUIP_MIN_DWELL_MS.into(), json!(2_000));
+    let _ = svc.apply_config_map(&cfg)?;
+    let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    let first = ticket_302_bubble(&svc);
+    clock.advance(1_999);
+    let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+    assert_eq!(ticket_302_bubble(&svc), first);
+    clock.advance(1);
+    let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+    assert_ne!(ticket_302_bubble(&svc), first);
+
+    // Bad stored values must not fail config apply (that would stop the daemon on every start):
+    // they are ignored and the previous dwell (2 s) stays in force. Other keys still apply.
+    for bad in [
+        json!(0),
+        json!(999),
+        json!(60_001),
+        json!("8000"),
+        json!(-5),
+        json!(8000.5),
+        Value::Null,
+    ] {
+        let mut bad_cfg = Map::new();
+        bad_cfg.insert(CONFIG_KEY_QUIP_MIN_DWELL_MS.into(), bad.clone());
+        bad_cfg.insert("display.biome".into(), json!("space"));
+        let _ = svc.apply_config_map(&bad_cfg)?;
+        assert_eq!(svc.ambient_state().display_biome, "space");
+        clock.advance(2_000);
+        let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+        let shown = ticket_302_bubble(&svc);
+        clock.advance(1_999);
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+        assert_eq!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
+        clock.advance(1);
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+        assert_ne!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
+    }
     Ok(())
 }
