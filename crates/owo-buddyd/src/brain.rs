@@ -6,7 +6,7 @@
 //! - `LocalLlmBrain` backed by pure-Rust non-blocking `LlmWorker` (`candle` Metal/CPU GGUF)
 //! - Interactive `buddy.ask` structured `WorkspaceAction` planner with fail-closed validation
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -198,6 +198,21 @@ pub struct BuddyAskContext {
     pub available_buddies: Vec<String>,
 }
 
+/// Alert-class event kinds that may replace a quip before its minimum dwell has elapsed.
+pub const ALERT_EVENT_KINDS: &[&str] = &[
+    "error",
+    "build_fail",
+    "needs_attention",
+    "mux.output_error",
+    "pty.command_error",
+];
+
+/// Returns `true` when `kind` is alert-class (see [`ALERT_EVENT_KINDS`]).
+#[must_use]
+pub fn is_alert_event_kind(kind: &str) -> bool {
+    ALERT_EVENT_KINDS.contains(&kind)
+}
+
 /// Control-plane Buddy brain contract (`code | local_llm | off`).
 pub trait BuddyBrain: Send + Sync {
     fn kind(&self) -> BrainKind;
@@ -293,30 +308,18 @@ impl CodeBrain {
                     happiness_delta: 0,
                 })
             }
-            "pty_out" => {
-                let quip = quips.and_then(|q| pick_sanitized_quip(&q.work, seed));
-                Some(BuddyReaction {
-                    pose: "working".to_owned(),
-                    animation: "typing".to_owned(),
-                    marker: None,
-                    quip,
-                    audio_cue: None,
-                    xp_delta: 1,
-                    happiness_delta: 0,
-                })
-            }
-            "state" => {
-                let quip = quips.and_then(|q| pick_sanitized_quip(&q.idle, seed));
-                Some(BuddyReaction {
-                    pose: "thinking".to_owned(),
-                    animation: "typing".to_owned(),
-                    marker: Some("...".to_owned()),
-                    quip,
-                    audio_cue: None,
-                    xp_delta: 0,
-                    happiness_delta: 0,
-                })
-            }
+            // Raw terminal output is activity, not speech: it earns XP but never picks a quip.
+            // owo-mux classifies output at the source into `mux.output_ok` / `mux.output_error`,
+            // and owod's `state` journal checkpoints fall through to `_ => None`.
+            "pty_out" => Some(BuddyReaction {
+                pose: "working".to_owned(),
+                animation: "typing".to_owned(),
+                marker: None,
+                quip: None,
+                audio_cue: None,
+                xp_delta: 1,
+                happiness_delta: 0,
+            }),
             "mux.prompt_submitted" => {
                 let quip = quips
                     .and_then(|q| pick_sanitized_quip(&q.work, seed))
@@ -786,6 +789,8 @@ pub struct BuddyBrainRuntime {
     active_buddy_label: String,
     active_quips: Option<BuddyQuips>,
     quip_seq: u64,
+    /// Ambient quip seed per trigger kind; advances only when that kind's line is shown.
+    quip_seq_by_kind: BTreeMap<String, u64>,
     suppressed_self_logs: u64,
     rejected_cycles: u64,
 }
@@ -827,6 +832,7 @@ impl BuddyBrainRuntime {
             active_buddy_label: "OwO Bot".to_owned(),
             active_quips: None,
             quip_seq: 0,
+            quip_seq_by_kind: BTreeMap::new(),
             suppressed_self_logs: 0,
             rejected_cycles: 0,
         }
@@ -940,13 +946,13 @@ impl BuddyBrainRuntime {
         self.evaluate_at(event, 0)
     }
 
-    /// Evaluates `event` at monotonic timestamp `now_ms`, returning an immediate non-blocking
-    /// reaction (seeded from `buddy.json` `quips`) and queuing coalesced background LLM enrichment
-    /// when `LocalLlm` is active and loaded.
+    /// Evaluates `event`, returning an immediate non-blocking reaction seeded from `buddy.json`
+    /// `quips` by the event kind's own seed. Callers report a displayed quip through
+    /// [`Self::note_quip_shown`], which also queues any `LocalLlm` enrichment.
     pub fn evaluate_at(
         &mut self,
         event: &BrainEvent,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Option<BuddyReaction>, BuddyError> {
         if event.reaction_depth > 0 {
             self.rejected_cycles = self.rejected_cycles.saturating_add(1);
@@ -960,33 +966,32 @@ impl BuddyBrainRuntime {
             return Ok(None);
         }
 
-        let seed = self.quip_seq;
-        let reaction = match self.kind {
+        let seed = self.quip_seq_by_kind.get(&event.kind).copied().unwrap_or(0);
+        Ok(match self.kind {
             BrainKind::Off => OffBrain.react(event),
-            BrainKind::Code => CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed),
-            BrainKind::LocalLlm => {
-                let base = CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed);
-                if let Some(ref react) = base {
-                    if self.local_llm.model_loaded() {
-                        let req = AmbientLlmRequest {
-                            service: event.service.clone(),
-                            event_kind: event.kind.clone(),
-                            message: event.message.clone(),
-                            buddy_label: self.active_buddy_label.clone(),
-                            voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
-                            base_pose: react.pose.clone(),
-                        };
-                        let _ = self.local_llm.submit_ambient(req, now_ms);
-                    }
-                }
-                base
+            BrainKind::Code | BrainKind::LocalLlm => {
+                CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed)
             }
-        };
+        })
+    }
 
-        if reaction.is_some() {
-            self.quip_seq = self.quip_seq.wrapping_add(1);
+    /// Records that `reaction`'s quip for `event` is now on screen: advances that kind's seed
+    /// (so a burst of one kind repeats a line until it is shown) and queues coalesced background
+    /// LLM enrichment when `LocalLlm` is active and loaded.
+    pub fn note_quip_shown(&mut self, event: &BrainEvent, reaction: &BuddyReaction, now_ms: u64) {
+        let seq = self.quip_seq_by_kind.entry(event.kind.clone()).or_insert(0);
+        *seq = seq.wrapping_add(1);
+        if self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded() {
+            let req = AmbientLlmRequest {
+                service: event.service.clone(),
+                event_kind: event.kind.clone(),
+                message: event.message.clone(),
+                buddy_label: self.active_buddy_label.clone(),
+                voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
+                base_pose: reaction.pose.clone(),
+            };
+            let _ = self.local_llm.submit_ambient(req, now_ms);
         }
-        Ok(reaction)
     }
 
     /// Polls for any asynchronously completed ambient quip from the `LocalLlm` worker.
