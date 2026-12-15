@@ -1156,7 +1156,7 @@ impl PtydService {
         self.has_custom_workspace_resolver = true;
     }
 
-    /// Shared receiver for non-blocking edge-scrubbed PTY `pty_in`/`pty_out` log chunks.
+    /// Shared receiver for non-blocking edge-scrubbed PTY `pty_out` log chunks.
     #[must_use]
     pub fn log_receiver(&self) -> Arc<Mutex<Receiver<PtyLogChunk>>> {
         Arc::clone(&self.log_rx)
@@ -2672,7 +2672,7 @@ fn connect_and_register(
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`, and
 /// `hub.draining` frames from `owod` without ever touching or killing live PTYs on disconnect,
-/// while draining queued edge-scrubbed `pty_in`/`pty_out` chunks as non-blocking `log.emit` frames.
+/// while draining queued edge-scrubbed `pty_out` chunks as non-blocking `log.emit` frames.
 fn serve_control_loop(
     stream: &mut UnixStream,
     service: &Arc<Mutex<PtydService>>,

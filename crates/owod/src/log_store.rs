@@ -678,6 +678,13 @@ impl LogStore {
         input: LogEmitInput,
         require_explicit_kind_sub: bool,
     ) -> Result<u64, LogStoreError> {
+        // Keystrokes carry passwords typed at no-echo prompts, so no producer may log them in
+        // the message or the payload (#314).
+        if input.kind == LogKind::PtyIn {
+            return Err(LogStoreError::InvalidParams(
+                "log.emit kind pty_in is refused; PTY input is never logged".into(),
+            ));
+        }
         let service = scrub_text(&input.service).trim().to_owned();
         if service.is_empty() || service.len() > 64 {
             return Err(LogStoreError::InvalidParams(
@@ -1100,7 +1107,88 @@ fn initialize_log_schema(conn: &mut Connection, db_path: &Path) -> Result<(), Lo
         }
         update_db_versions_json(db_path, OWO_LOG_DB_SCHEMA_VERSION, None)?;
     }
+    purge_logged_keystrokes_once(conn, db_path)
+}
+
+/// Marker recording that [`purge_logged_keystrokes_once`] finished on this database.
+const KEYSTROKE_PURGE_MARKER: &str = "issue-314-keystroke-purge";
+
+/// One-time purge of keystrokes logged before #314, as `pty_in` rows and as `rpc` journal rows
+/// of ptyd `session_send`. A marker table records completion instead of a `user_version` bump,
+/// so an older owod can still open the database after a rollback.
+fn purge_logged_keystrokes_once(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<(), LogStoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS owo_log_purges (name TEXT PRIMARY KEY NOT NULL);",
+    )
+    .map_err(|err| LogStoreError::sqlite("create owo-log purge marker table", err))?;
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM owo_log_purges WHERE name = ?1)",
+            [KEYSTROKE_PURGE_MARKER],
+            |r| r.get(0),
+        )
+        .map_err(|err| LogStoreError::sqlite("query owo-log purge marker", err))?;
+    if done {
+        return Ok(());
+    }
+    // `rebuild` regenerates the FTS index from the surviving rows, so no stale token survives even
+    // if an earlier `logs_ad` delete failed to match.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| LogStoreError::sqlite("begin owo-log keystroke purge", err))?;
+    tx.execute_batch(
+        "DELETE FROM logs WHERE kind = 'pty_in';
+         DELETE FROM logs WHERE kind = 'rpc' AND CASE WHEN json_valid(payload_json) THEN
+             json_extract(payload_json, '$.params_redacted.service_id') = 'ptyd'
+             AND json_extract(payload_json, '$.params_redacted.action') = 'session_send' END;
+         INSERT INTO logs_fts(logs_fts) VALUES('rebuild');",
+    )
+    .map_err(|err| LogStoreError::sqlite("purge owo-log keystroke rows", err))?;
+    tx.commit()
+        .map_err(|err| LogStoreError::sqlite("commit owo-log keystroke purge", err))?;
+    // A full VACUUM rebuilds every page from live rows; `secure_delete` plus `incremental_vacuum`
+    // leaves deleted cell bytes in the slack of pages that stay in use.
+    if let Err(err) = vacuum_and_truncate_wal(conn, db_path) {
+        // The rows are already gone; keep owod booting and retry the byte scrub on the next open
+        // (e.g. no disk space for VACUUM's scratch copy, or a busy reader).
+        eprintln!("owod: owo-log keystroke scrub deferred to next start: {err}");
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO owo_log_purges(name) VALUES (?1)",
+        [KEYSTROKE_PURGE_MARKER],
+    )
+    .map_err(|err| LogStoreError::sqlite("record owo-log purge marker", err))?;
     Ok(())
+}
+
+/// Runs `VACUUM` and `wal_checkpoint(TRUNCATE)` without waiting on other connections, so a
+/// contended scrub is deferred instead of stalling owod's boot.
+fn vacuum_and_truncate_wal(conn: &Connection, db_path: &Path) -> Result<(), LogStoreError> {
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|err| LogStoreError::sqlite("owo-log scrub busy_timeout", err))?;
+    let scrub = conn
+        .execute_batch("VACUUM;")
+        .map_err(|err| LogStoreError::sqlite("owo-log keystroke scrub VACUUM", err))
+        .and_then(|()| wal_checkpoint_truncate(conn).map_err(LogStoreError::from))
+        .and_then(|done| {
+            if done {
+                Ok(())
+            } else {
+                Err(LogStoreError::Db(DbError::IntegrityCheckFailed {
+                    path: db_path.to_path_buf(),
+                    details: "owo-log keystroke scrub wal_checkpoint(TRUNCATE) was busy".into(),
+                }))
+            }
+        });
+    conn.busy_timeout(Duration::from_millis(u64::from(
+        crate::db_migrations::DEFAULT_BUSY_TIMEOUT_MS,
+    )))
+    .map_err(|err| LogStoreError::sqlite("restore owo-log busy_timeout", err))?;
+    scrub
 }
 
 fn run_writer_loop(

@@ -40,10 +40,10 @@ const DEFAULT_TERM_PROGRAM: &str = "OwO-Mux";
 /// Fallback UTF-8 locale applied only when neither `LANG` nor `LC_ALL` is configured.
 const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 
-/// Bounded `pty_in`/`pty_out` log capture queue capacity (`try_send`, never blocks PTY I/O).
+/// Bounded `pty_out` log capture queue capacity (`try_send`, never blocks PTY I/O).
 pub const DEFAULT_PTY_LOG_QUEUE_CAPACITY: usize = 256;
 
-/// Hard byte cap per emitted `pty_in`/`pty_out` log chunk message so `log.emit` frames stay small.
+/// Hard byte cap per emitted `pty_out` log chunk message so `log.emit` frames stay small.
 pub const MAX_PTY_LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// PTY master read buffer size (`16 KiB`).
@@ -135,10 +135,10 @@ impl Default for PtySpawnConfig {
     }
 }
 
-/// Direction of captured PTY I/O mapped to `owod` `log.emit` `kind` (`pty_in` / `pty_out`).
+/// Direction of captured PTY I/O mapped to `owod` `log.emit` `kind`. Output only: input is
+/// never logged because it carries passwords typed at no-echo prompts (#314).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtyLogDirection {
-    PtyIn,
     PtyOut,
 }
 
@@ -147,7 +147,6 @@ impl PtyLogDirection {
     #[must_use]
     pub const fn as_log_kind(self) -> &'static str {
         match self {
-            Self::PtyIn => "pty_in",
             Self::PtyOut => "pty_out",
         }
     }
@@ -379,7 +378,6 @@ pub struct LivePtySession {
     size: Mutex<(u16, u16)>,
     next_viewer_id: AtomicU64,
     viewer_threads: Mutex<Vec<ViewerPumpHandles>>,
-    log_tx: Option<SyncSender<PtyLogChunk>>,
     dropped_log_chunks: Arc<AtomicU64>,
     reader_thread: Option<JoinHandle<()>>,
 }
@@ -393,7 +391,7 @@ impl LivePtySession {
     }
 
     /// Spawns a new real POSIX PTY child process and optionally streams edge-scrubbed
-    /// `pty_in` / `pty_out` chunks to a bounded non-blocking [`SyncSender<PtyLogChunk>`].
+    /// `pty_out` chunks to a bounded non-blocking [`SyncSender<PtyLogChunk>`].
     pub fn spawn_with_log_sink(
         session_id: impl Into<String>,
         config: &PtySpawnConfig,
@@ -504,7 +502,7 @@ impl LivePtySession {
         let shutdown_clone = Arc::clone(&shutdown);
         let reader_sink = PtyLogSink {
             session_id: session_id.clone(),
-            tx: log_tx.clone(),
+            tx: log_tx,
             dropped: Arc::clone(&dropped_log_chunks),
         };
         let reader_name = format!("ptyd-read-{child_pid}");
@@ -542,7 +540,6 @@ impl LivePtySession {
             size: Mutex::new((cols, rows)),
             next_viewer_id: AtomicU64::new(1),
             viewer_threads: Mutex::new(Vec::new()),
-            log_tx,
             dropped_log_chunks,
             reader_thread: Some(reader_thread),
         })
@@ -585,8 +582,7 @@ impl LivePtySession {
         probe_foreground_process_name(guard.as_raw_fd())
     }
 
-    /// Writes raw input bytes to the non-blocking PTY master descriptor with a bounded timeout,
-    /// and queues an edge-scrubbed `pty_in` log chunk without blocking PTY I/O.
+    /// Writes raw input bytes to the non-blocking PTY master descriptor with a bounded timeout.
     pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
         if bytes.is_empty() {
             return Ok(0);
@@ -600,13 +596,6 @@ impl LivePtySession {
             .map_err(|_| PtyError::LockPoisoned)?;
         write_all_fd_timeout(guard.as_raw_fd(), bytes, PTY_WRITE_TIMEOUT)?;
         drop(guard);
-        enqueue_pty_log(
-            self.log_tx.as_ref(),
-            &self.dropped_log_chunks,
-            &self.session_id,
-            PtyLogDirection::PtyIn,
-            bytes,
-        );
         Ok(bytes.len())
     }
 
@@ -740,21 +729,10 @@ impl LivePtySession {
         let shutdown_for_in = Arc::clone(&self.shutdown);
         let alive_for_in = Arc::clone(&self.alive);
         let output_for_in = Arc::clone(&self.output);
-        let viewer_sink = PtyLogSink {
-            session_id: self.session_id.clone(),
-            tx: self.log_tx.clone(),
-            dropped: Arc::clone(&self.dropped_log_chunks),
-        };
         let in_thread = match thread::Builder::new()
             .name(format!("ptyd-vin-{viewer_id}"))
             .spawn(move || {
-                viewer_input_loop(
-                    viewer_reader,
-                    master_for_in,
-                    shutdown_for_in,
-                    alive_for_in,
-                    viewer_sink,
-                );
+                viewer_input_loop(viewer_reader, master_for_in, shutdown_for_in, alive_for_in);
                 remove_viewer(&output_for_in, viewer_id);
             }) {
             Ok(h) => h,
@@ -977,7 +955,6 @@ fn viewer_input_loop(
     master_writer: Arc<Mutex<OwnedFd>>,
     shutdown: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
-    log_sink: PtyLogSink,
 ) {
     let mut buf = [0u8; 4096];
     let raw_fd = viewer_reader.as_raw_fd();
@@ -1001,7 +978,6 @@ fn viewer_input_loop(
                 if write_res.is_err() {
                     break;
                 }
-                log_sink.emit(PtyLogDirection::PtyIn, &buf[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,

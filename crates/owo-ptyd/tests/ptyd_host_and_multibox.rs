@@ -1108,20 +1108,13 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
     pty_sock.write_all(b"echo STREAM_IN_MARKER sk-viewerkey987654321\n")?;
     pty_sock.flush()?;
 
-    // 5. Query `owo-log.db` via `owod` `log.query` until both `pty_in` and `pty_out` land.
+    // 5. Query `owo-log.db` via `owod` `log.query` until `pty_out` lands; input is never logged (#314).
     let log_deadline = Instant::now() + Duration::from_secs(4);
-    let mut saw_pty_in_secret_redacted = false;
     let mut saw_pty_out_secret_redacted = false;
-    let mut saw_stream_in_marker = false;
     let mut saw_sub_dir = false;
     let ws_root_str = ws_root.display().to_string();
 
-    while Instant::now() < log_deadline
-        && !(saw_pty_in_secret_redacted
-            && saw_pty_out_secret_redacted
-            && saw_stream_in_marker
-            && saw_sub_dir)
-    {
+    while Instant::now() < log_deadline && !(saw_pty_out_secret_redacted && saw_sub_dir) {
         let log_res = admin.call(
             "log.query",
             to_map(json!({
@@ -1148,15 +1141,7 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
                     !msg.contains(&ws_root_str),
                     "raw OS workspace root leaked into owo-log.db ({kind}): {msg}"
                 );
-                if kind == "pty_in" && msg.contains("OUT_MARKER") && msg.contains("[REDACTED]") {
-                    saw_pty_in_secret_redacted = true;
-                }
-                if kind == "pty_in"
-                    && msg.contains("STREAM_IN_MARKER")
-                    && msg.contains("[REDACTED]")
-                {
-                    saw_stream_in_marker = true;
-                }
+                assert_ne!(kind, "pty_in", "ptyd must never log input: {msg}");
                 if kind == "pty_out" && msg.contains("OUT_MARKER") && msg.contains("[REDACTED]") {
                     saw_pty_out_secret_redacted = true;
                 }
@@ -1168,14 +1153,6 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
         thread::sleep(Duration::from_millis(40));
     }
 
-    assert!(
-        saw_pty_in_secret_redacted,
-        "expected redacted pty_in record in owo-log.db"
-    );
-    assert!(
-        saw_stream_in_marker,
-        "expected redacted stream.open pty_in record in owo-log.db"
-    );
     assert!(
         saw_pty_out_secret_redacted,
         "expected redacted pty_out record in owo-log.db"
@@ -2046,5 +2023,162 @@ fn artifact_owner_limits_scope_and_opens_text() -> TestResult {
                 .collect()
         )
         .is_err());
+    Ok(())
+}
+
+/// Issue #314: a password typed at a `read -s` prompt, through either ptyd input path
+/// (`session_send` and the `stream.open` viewer socket), never reaches `owo-log.db`.
+#[test]
+fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
+    use owo_cli::{execute_log_cmd, rpc_client::RpcClient};
+
+    let scratch = ScratchDir::new("no-keylog")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    let sock_path = scratch.path().join("owod.sock");
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
+    let mut daemon = PtydDaemon::start(
+        sock_path.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected()),
+        "ptyd failed to register: {:?}",
+        daemon.last_error()
+    );
+
+    let mut admin = connect_mux_client(&sock_path, "admin-keylog")?;
+    let send = |admin: &mut CtlClient<UnixStream>, input: &str| -> TestResult {
+        admin.call(
+            "service.call",
+            to_map(json!({
+                "service_id": SERVICE_ID,
+                "action": "session_send",
+                "arguments": { "session_id": "ses-keylog", "input": input }
+            }))?,
+        )?;
+        Ok(())
+    };
+    admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-keylog",
+                "title": "Keylog",
+                "program": "/bin/bash",
+                "args": ["--noprofile", "--norc"],
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+    let viewer = connect_mux_client(&sock_path, "viewer-keylog")?;
+    let (viewer_ctl, mut pty, _) = open_pty_socketpair(viewer, "ses-keylog")?;
+    pty.set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("viewer set_write_timeout: {e}"))?;
+
+    // Obvious test fixtures with distinct lengths so each `GOT_<len>` marker is unambiguous.
+    let sent_secret = format!("{}{}", "FixturePw314", "Send");
+    let streamed_secret = format!("{}{}", "FixturePw314", "Streamed");
+    // Kernel echo off first so no typed byte can come back as `pty_out`; markers are computed
+    // by the shell so the echoed command line never matches them.
+    send(&mut admin, "stty -echo; echo ARMED_$((40+2))\n")?;
+    read_until_contains(&mut pty, b"ARMED_42", Duration::from_secs(5))
+        .map_err(|e| format!("wait ARMED_42: {e}"))?;
+
+    send(
+        &mut admin,
+        "read -s -p ASK_$((1+1)): pw; echo; echo GOT_${#pw}\n",
+    )?;
+    read_until_contains(&mut pty, b"ASK_2:", Duration::from_secs(5))
+        .map_err(|e| format!("wait ASK_2: {e}"))?;
+    send(&mut admin, &format!("{sent_secret}\n"))?;
+    let sent_marker = format!("GOT_{}", sent_secret.len());
+    read_until_contains(&mut pty, sent_marker.as_bytes(), Duration::from_secs(5))
+        .map_err(|e| format!("wait sent marker: {e}"))?;
+
+    pty.write_all(b"read -s -p ASK_$((2+1)): pw; echo; echo GOT_${#pw}\n")
+        .map_err(|e| format!("viewer write read -s: {e}"))?;
+    read_until_contains(&mut pty, b"ASK_3:", Duration::from_secs(5))
+        .map_err(|e| format!("wait ASK_3: {e}"))?;
+    pty.write_all(format!("{streamed_secret}\n").as_bytes())
+        .map_err(|e| format!("viewer write secret: {e}"))?;
+    let streamed_marker = format!("GOT_{}", streamed_secret.len());
+    read_until_contains(&mut pty, streamed_marker.as_bytes(), Duration::from_secs(5))
+        .map_err(|e| format!("wait streamed marker: {e}"))?;
+
+    // ptyd emits log chunks in order, so once the last `pty_out` marker is queryable every
+    // earlier input chunk would be too.
+    let query = to_map(json!({"session_id": "ses-keylog", "kind": "pty_out", "limit": 1000}))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let res = admin.call("log.query", query.clone())?;
+        let seen = res["records"].as_array().is_some_and(|recs| {
+            recs.iter().any(|r| {
+                r["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(&streamed_marker))
+            })
+        });
+        if seen {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pty_out marker never reached owo-log.db"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let pty_in = admin.call(
+        "log.query",
+        to_map(json!({"session_id": "ses-keylog", "kind": "pty_in", "limit": 1000}))?,
+    )?;
+    assert_eq!(pty_in["records"], json!([]), "ptyd must not log input");
+
+    let mut rpc = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
+    for secret in [&sent_secret, &streamed_secret] {
+        let mut out = Vec::new();
+        execute_log_cmd(&mut rpc, "search", std::slice::from_ref(secret), &mut out)?;
+        let found: Value = serde_json::from_slice(&out)?;
+        assert_eq!(
+            found["records"],
+            json!([]),
+            "`owo log search` found the typed secret"
+        );
+    }
+
+    drop(rpc);
+    drop(pty);
+    drop(viewer_ctl);
+    drop(admin);
+    daemon.stop();
+    server.stop();
+
+    // Rows, the FTS index and the WAL all live in these files.
+    for suffix in ["", "-wal", "-shm"] {
+        let path = hub_dir.join(format!("owo-log.db{suffix}"));
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("read {}: {err}", path.display()).into()),
+        };
+        for secret in [&sent_secret, &streamed_secret] {
+            assert!(
+                // Case-insensitive: the unicode61 FTS tokenizer stores tokens lowercased.
+                !bytes
+                    .windows(secret.len())
+                    .any(|w| w.eq_ignore_ascii_case(secret.as_bytes())),
+                "typed secret found in {}",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
